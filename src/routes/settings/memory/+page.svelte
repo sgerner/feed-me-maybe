@@ -2,6 +2,10 @@
   import { tick } from 'svelte';
   import { fly, fade } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    formatPreferenceLabel,
+    formatPreferenceType,
+  } from '#lib/utils/preference-format.ts';
 
   type PreferenceItem = {
     id: string;
@@ -15,93 +19,6 @@
     last_reinforced?: number;
     explanation?: string;
   };
-
-  const SPECIAL_TOKENS: Record<string, string> = {
-    c_plus_plus: 'C++',
-    c_sharp: 'C#',
-    f_sharp: 'F#',
-    dotnet: '.NET',
-    nodejs: 'Node.js',
-    ai: 'AI',
-    llm: 'LLM',
-    llms: 'LLMs',
-    api: 'API',
-    apis: 'APIs',
-    sql: 'SQL',
-    css: 'CSS',
-    html: 'HTML',
-    rss: 'RSS',
-    seo: 'SEO',
-    ui: 'UI',
-    ux: 'UX',
-  };
-
-  function formatWord(word: string): string {
-    const lower = word.toLowerCase();
-    if (SPECIAL_TOKENS[lower]) return SPECIAL_TOKENS[lower];
-    return lower.charAt(0).toUpperCase() + lower.slice(1);
-  }
-
-  function formatLabel(item: PreferenceItem): string {
-    if (item.displayLabel) return item.displayLabel;
-    const raw = (item.label || '').trim();
-    if (!raw) return 'Unnamed preference';
-    const stripped = raw.replace(
-      /^(?:phrase|topic|entity|author|signal|content_type|negative_filter|feed):/i,
-      '',
-    );
-    if (!stripped) return raw;
-    if (
-      (item.type === 'phrase' || /^phrase:/i.test(raw)) &&
-      stripped.includes(':')
-    ) {
-      return stripped
-        .split(':')
-        .map((part) => part.trim())
-        .filter(Boolean)
-        .map(formatWord)
-        .join(' · ');
-    }
-    if (SPECIAL_TOKENS[stripped.toLowerCase()]) {
-      return SPECIAL_TOKENS[stripped.toLowerCase()];
-    }
-    return stripped
-      .split(/(?<!c_plus|c|f)_(?!plus|sharp)|[:\s-]+/)
-      .filter(Boolean)
-      .map(formatWord)
-      .join(' ');
-  }
-
-  function formatType(item: PreferenceItem): string {
-    if (item.displayType) return item.displayType;
-    const normalized = (item.type || '').trim().toLowerCase();
-    switch (normalized) {
-      case 'topic':
-        return 'Topic';
-      case 'entity':
-        return 'Entity';
-      case 'author':
-        return 'Author';
-      case 'signal':
-        return 'Quality Signal';
-      case 'content_type':
-        return 'Content Type';
-      case 'negative_filter':
-        return item.polarity === 'positive'
-          ? 'Content Filter (Allowed)'
-          : 'Content Filter';
-      case 'phrase':
-        return 'Title Phrase';
-      default:
-        return (
-          normalized
-            .split(/[_\s-]+/)
-            .filter(Boolean)
-            .map(formatWord)
-            .join(' ') || 'Preference'
-        );
-    }
-  }
 
   function formatReinforcedAgo(timestamp?: number): string {
     if (!timestamp || !Number.isFinite(timestamp)) return '';
@@ -319,8 +236,9 @@
   </div>
 
   {#snippet preferenceCard(p: PreferenceItem, i: number)}
-    {@const label = formatLabel(p)}
-    {@const typeLabel = formatType(p)}
+    {@const label = p.displayLabel || formatPreferenceLabel(p.label, p.type)}
+    {@const typeLabel =
+      p.displayType || formatPreferenceType(p.type, p.polarity)}
     {@const reinforcedAgo = formatReinforcedAgo(p.last_reinforced)}
     <div
       class="glass-card glass-card-hover p-4"

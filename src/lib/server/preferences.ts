@@ -444,9 +444,18 @@ export function getPreferenceFeatureKeysForArticles(
   return result;
 }
 
-function getDecayMultiplier(lastReinforced: number, now = Date.now()): number {
-  if (!lastReinforced || !Number.isFinite(lastReinforced)) return 1;
-  const ageDays = Math.max(0, (now - lastReinforced) / (24 * 60 * 60 * 1000));
+function getDecayMultiplier(
+  lastReinforced: number,
+  now = Date.now(),
+  decayMissingFromEpoch = false,
+): number {
+  const missing = !lastReinforced || !Number.isFinite(lastReinforced);
+  if (missing && !decayMissingFromEpoch) return 1;
+  const effectiveLastReinforced = missing ? 0 : lastReinforced;
+  const ageDays = Math.max(
+    0,
+    (now - effectiveLastReinforced) / (24 * 60 * 60 * 1000),
+  );
   return Math.pow(0.5, ageDays / DECAY_HALF_LIFE_DAYS);
 }
 
@@ -463,11 +472,24 @@ function getUnclampedDecayedStrength(
 export function getDecayedStrength(
   strength: number,
   lastReinforced: number,
+  options?: { decayMissingFromEpoch?: boolean },
 ): number {
-  if (!lastReinforced || !Number.isFinite(lastReinforced)) return strength;
+  const decayMissingFromEpoch = Boolean(options?.decayMissingFromEpoch);
+  if (
+    !decayMissingFromEpoch &&
+    (!lastReinforced || !Number.isFinite(lastReinforced))
+  ) {
+    return strength;
+  }
+  const normalizedStrength =
+    decayMissingFromEpoch && !Number.isFinite(strength) ? 0 : strength;
   return Math.max(
     0,
-    Math.min(1, strength * getDecayMultiplier(lastReinforced)),
+    Math.min(
+      1,
+      normalizedStrength *
+        getDecayMultiplier(lastReinforced, Date.now(), decayMissingFromEpoch),
+    ),
   );
 }
 
