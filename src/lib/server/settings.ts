@@ -5,10 +5,12 @@ import {
   isRankingProvider,
 } from '#lib/server/ranking-provider.ts';
 import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
-import { refreshCombinedScore } from '#lib/server/scoring.ts';
+import { clearProviderScoresAndRefreshCombinedScores } from '#lib/server/scoring.ts';
 import { reconcileAutoHiddenArticles } from '#lib/server/preferences.ts';
+import { wakePoller } from '#lib/server/poller.ts';
 import {
   getRankingFeedbackRevision,
+  queueActiveWindowRankingRefresh,
   refreshRankingAfterGlobalProfileMutation,
 } from '#lib/server/ranking-freshness.ts';
 
@@ -44,34 +46,28 @@ function updateRankingProvider(value: string): {
       ).run();
 
       // The legacy jev_score column stores whichever selected provider is
-      // active. Clear it before recomputing the fallback ranking so a score
-      // from the old model is never reused under the new selection.
-      db.prepare(
-        `UPDATE articles
-         SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''`,
-      ).run();
+      // active. Clear it and recompute fallback combined scores in one pass so
+      // old provider scores are never reused under the new selection.
+      clearProviderScoresAndRefreshCombinedScores();
       db.prepare('DELETE FROM ranking_refresh_queue').run();
       db.prepare(
         "DELETE FROM jobs WHERE type = 'jev_process' AND status != 'processing'",
       ).run();
 
       const revision = getRankingFeedbackRevision();
-      const articleIds = db.prepare('SELECT id FROM articles').all() as Array<{
-        id: string;
-      }>;
-      const queueRefresh = db.prepare(
-        `INSERT INTO ranking_refresh_queue
-           (article_id, requested_revision, heuristic_revision, not_before, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-      );
-      for (const { id } of articleIds) {
-        queueRefresh.run(id, revision, revision, now, now);
-        refreshCombinedScore(id);
-      }
+      queueActiveWindowRankingRefresh({
+        now,
+        revision,
+        respectRateLimit: false,
+      });
 
       return true;
     })
     .immediate();
+
+  if (changed) {
+    wakePoller();
+  }
 
   return {
     success: true,
@@ -112,7 +108,7 @@ export function applySettingsMutation(
       db.prepare('DELETE FROM user_preference_memory').run();
       reconcileAutoHiddenArticles();
       db.prepare('DELETE FROM user_interactions').run();
-      refreshRankingAfterGlobalProfileMutation();
+      refreshRankingAfterGlobalProfileMutation({ interactionsCleared: true });
     }).immediate();
     return { success: true, message: 'Training data reset' };
   }

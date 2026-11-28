@@ -785,6 +785,14 @@ function runVersionedMigrations(): void {
   }
 }
 
+const initializedConnections = new WeakSet<Database>();
+
+export function ensureDatabaseInitialized(): void {
+  const db = getDb();
+  if (initializedConnections.has(db)) return;
+  initializeDatabase();
+}
+
 export function initializeDatabase(): void {
   const db = getDb();
   registerDbFunctions(db);
@@ -952,6 +960,7 @@ export function initializeDatabase(): void {
     "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('ranking_provider', 'jev', ?)",
   ).run(Date.now());
 
+  initializedConnections.add(db);
   console.log('[db] Database initialized. First run:', !row);
 }
 

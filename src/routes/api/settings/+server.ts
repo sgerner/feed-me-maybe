@@ -1,7 +1,7 @@
 import type { RequestHandler } from './$types';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import { applySettingsMutation } from '#lib/server/settings.ts';
-import { initializeDatabase } from '#lib/server/db/migrate.ts';
+import { ensureDatabaseInitialized } from '#lib/server/db/migrate.ts';
 
 export const POST: RequestHandler = async ({ request, locals }) => {
   if (!locals.sessionId) {
@@ -22,8 +22,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
 
-  // Ensure schema is present for explicit mutation paths in fresh environments.
-  initializeDatabase();
+  // Ensure schema is present once per connection for explicit mutation paths in fresh environments.
+  ensureDatabaseInitialized();
   const result = applySettingsMutation(key, value);
   return Response.json(result, { status: result.success ? 200 : 400 });
 };

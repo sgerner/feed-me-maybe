@@ -802,4 +802,69 @@ describe('ranking freshness after explicit feedback', () => {
       ).heuristic_score,
     ).toBe(50);
   });
+
+  it('executes global profile refresh in a single articles pass without correlated subqueries', async () => {
+    await article('global-single-pass');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { refreshRankingAfterGlobalProfileMutation } =
+      await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at)
+       VALUES ('pref-global-sp', 'topic:science', 'topic', 'positive', 0.8, 3, ?, '', ?)`,
+    ).run(now, now);
+
+    const updatePlans: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (/UPDATE\s+articles\b/i.test(sql)) {
+        const planRows = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+          ...(sql.includes('json_each(?)') ? ['{}'] : []),
+        ) as Array<{ detail: string }>;
+        updatePlans.push(...planRows.map((row) => row.detail));
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    db.exec(`
+      CREATE TEMP TABLE _global_writes (writes INTEGER NOT NULL);
+      INSERT INTO _global_writes VALUES (0);
+      CREATE TEMP TRIGGER _count_global_writes AFTER UPDATE ON main.articles
+      BEGIN
+        UPDATE _global_writes SET writes = writes + 1;
+      END;
+    `);
+
+    const totalArticles = (
+      db.prepare('SELECT COUNT(*) AS count FROM articles').get() as {
+        count: number;
+      }
+    ).count;
+
+    try {
+      refreshRankingAfterGlobalProfileMutation();
+    } finally {
+      prepareSpy.mockRestore();
+      db.exec('DROP TRIGGER IF EXISTS temp._count_global_writes;');
+    }
+
+    const writes = (
+      db.prepare('SELECT writes FROM _global_writes').get() as {
+        writes: number;
+      }
+    ).writes;
+    db.exec('DROP TABLE IF EXISTS temp._global_writes;');
+
+    expect(writes).toBe(totalArticles);
+    expect(
+      updatePlans.filter((detail) =>
+        /CORRELATED SCALAR SUBQUERY/i.test(detail),
+      ),
+    ).toHaveLength(0);
+  });
 });

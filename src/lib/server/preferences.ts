@@ -965,6 +965,168 @@ export function hasExplicitHide(articleId: string): boolean {
   return state?.interaction_type === 'hide';
 }
 
+export function calculateHeuristicScoresForArticles(
+  articleIds: string[],
+  options: { interactionsCleared?: boolean } = {},
+): Map<string, number> {
+  const scores = new Map<string, number>();
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return scores;
+
+  const db = getDb();
+  const now = Date.now();
+  const prefRows = db
+    .prepare(
+      `SELECT type, label, polarity, strength, last_reinforced
+       FROM user_preference_memory`,
+    )
+    .all() as Array<{
+    type: string;
+    label: string;
+    polarity: string;
+    strength: number;
+    last_reinforced: number;
+  }>;
+
+  const prefByKey = new Map<
+    string,
+    Array<{ polarity: string; decayedStrength: number }>
+  >();
+  for (const row of prefRows) {
+    const key = `${row.type}|${row.label}`;
+    const decayMultiplier = getDecayMultiplier(row.last_reinforced || 0, now);
+    const decayedStrength = Math.max(
+      0,
+      Math.min(1, Number(row.strength || 0) * decayMultiplier),
+    );
+    const list = prefByKey.get(key);
+    if (list) {
+      list.push({ polarity: row.polarity, decayedStrength });
+    } else {
+      prefByKey.set(key, [{ polarity: row.polarity, decayedStrength }]);
+    }
+  }
+
+  const explicitHides = new Set<string>();
+  if (!options.interactionsCleared) {
+    for (let offset = 0; offset < uniqueIds.length; offset += 400) {
+      const ids = uniqueIds.slice(offset, offset + 400);
+      const rows = db
+        .prepare(
+          `SELECT article_id
+           FROM (
+             SELECT
+               article_id,
+               interaction_type,
+               ROW_NUMBER() OVER (
+                 PARTITION BY article_id
+                 ORDER BY timestamp DESC, rowid DESC
+               ) AS rn
+             FROM user_interactions
+             WHERE article_id IN (${ids.map(() => '?').join(', ')})
+               AND interaction_type IN ('hide', 'unhide', 'restore', 'boost')
+               AND (interaction_type != 'hide' OR COALESCE(json_extract(
+                 CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+                 '$.auto'
+               ), 0) = 0)
+               AND COALESCE(json_extract(
+                 CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+                 '$.undone_at'
+               ), 0) = 0
+           )
+           WHERE rn = 1 AND interaction_type = 'hide'`,
+        )
+        .all(...ids) as Array<{ article_id: string }>;
+      for (const row of rows) {
+        explicitHides.add(row.article_id);
+      }
+    }
+  }
+
+  for (let offset = 0; offset < uniqueIds.length; offset += 400) {
+    const ids = uniqueIds.slice(offset, offset + 400);
+    if (prefByKey.size > 0) {
+      const rows = db
+        .prepare(
+          `SELECT a.id, a.read, a.saved, a.thumbs_up, a.thumbs_down,
+                  a.title, a.summary, substr(a.content, 1, 8000) AS content,
+                  a.author, a.categories,
+                  COALESCE(am.topics, '[]') AS ai_topics,
+                  COALESCE(am.entities, '[]') AS ai_entities,
+                  COALESCE(am.content_type, '') AS ai_content_type,
+                  COALESCE(am.signals, '[]') AS ai_signals
+           FROM articles a
+           LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
+           WHERE a.id IN (${ids.map(() => '?').join(', ')})`,
+        )
+        .all(...ids) as Array<
+        ArticleContext & {
+          read: number;
+          saved: number;
+          thumbs_up: number;
+          thumbs_down: number;
+        }
+      >;
+
+      for (const row of rows) {
+        const features = extractFeatures(row);
+        let signal = 0;
+        for (const feature of features) {
+          const matches = prefByKey.get(`${feature.type}|${feature.label}`);
+          if (!matches) continue;
+          let posContribution = 0;
+          let negContribution = 0;
+          for (const match of matches) {
+            const contribution = feature.weight * match.decayedStrength;
+            if (match.polarity === 'negative') {
+              negContribution += contribution;
+            } else if (match.polarity === 'positive') {
+              posContribution += contribution;
+            }
+          }
+          signal += posContribution - negContribution;
+        }
+        const adjustment = Math.max(-25, Math.min(25, Math.round(signal * 8)));
+        const score =
+          50 +
+          (row.read ? 2 : 0) +
+          (row.saved ? 10 : 0) +
+          (row.thumbs_up ? 25 : 0) -
+          (row.thumbs_down ? 20 : 0) -
+          (explicitHides.has(row.id) ? 10 : 0) +
+          adjustment;
+        scores.set(row.id, Math.max(0, Math.min(100, score)));
+      }
+    } else {
+      const rows = db
+        .prepare(
+          `SELECT id, read, saved, thumbs_up, thumbs_down
+           FROM articles
+           WHERE id IN (${ids.map(() => '?').join(', ')})`,
+        )
+        .all(...ids) as Array<{
+        id: string;
+        read: number;
+        saved: number;
+        thumbs_up: number;
+        thumbs_down: number;
+      }>;
+      for (const row of rows) {
+        const score =
+          50 +
+          (row.read ? 2 : 0) +
+          (row.saved ? 10 : 0) +
+          (row.thumbs_up ? 25 : 0) -
+          (row.thumbs_down ? 20 : 0) -
+          (explicitHides.has(row.id) ? 10 : 0);
+        scores.set(row.id, Math.max(0, Math.min(100, score)));
+      }
+    }
+  }
+
+  return scores;
+}
+
 export function calculateHeuristicScore(articleId: string): number {
   const db = getDb();
   const article = db
