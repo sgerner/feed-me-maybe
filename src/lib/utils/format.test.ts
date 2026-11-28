@@ -178,6 +178,29 @@ describe('formatContent', () => {
     const md = formatContent('[Post](post/2)', 'https://example.com/blog/');
     expect(md).toContain('href="https://example.com/blog/post/2"');
   });
+
+  it('strips closed and repeated unclosed DOCTYPE declarations in bounded linear time', () => {
+    expect(sanitizeHtml('<!DOCTYPE html><p>Standard document</p>')).toBe(
+      '<p>Standard document</p>',
+    );
+    expect(
+      sanitizeHtml(
+        '<!doctype html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><p>Legacy document</p><!DOCTYPE html',
+      ),
+    ).toBe('<p>Legacy document</p>');
+
+    const smallHtml = '<p>Small marker check</p>' + '<!DOCTYPE '.repeat(3000);
+    const largeHtml = '<p>Large marker check</p>' + '<!DOCTYPE '.repeat(12000);
+
+    expect(sanitizeHtml(smallHtml)).toBe('<p>Small marker check</p>');
+
+    const start = performance.now();
+    const sanitizedLarge = sanitizeHtml(largeHtml);
+    const elapsedMs = performance.now() - start;
+
+    expect(sanitizedLarge).toBe('<p>Large marker check</p>');
+    expect(elapsedMs).toBeLessThan(50);
+  });
 });
 
 describe('reader prose styles, heading outline extraction, and [ shortcut guards', () => {
