@@ -9,7 +9,7 @@ export const load: PageServerLoad = async ({ locals }) => {
   const articles = db
     .prepare(
       `
-    SELECT a.id, a.title, a.url, a.summary, a.image_url, a.published_at, a.fetched_at, a.saved, a.read, a.hidden, a.thumbs_up, a.thumbs_down,
+    SELECT a.id, a.title, a.url, a.summary, a.image_url, a.published_at, a.fetched_at, a.saved, a.read, a.hidden, a.thumbs_up, a.thumbs_down, a.rejected,
            f.title as feed_title, f.open_mode as feed_open_mode
     FROM articles a JOIN feeds f ON f.id = a.feed_id
     WHERE a.saved = 1

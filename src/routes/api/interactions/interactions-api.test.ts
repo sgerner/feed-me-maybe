@@ -150,4 +150,24 @@ describe('interaction API freshness context', () => {
       expect(recordInteractionMock).not.toHaveBeenCalled();
     },
   );
+
+  it('returns post-open read and hidden flags so list cards reconcile with SQLite', async () => {
+    recordInteractionMock.mockReturnValueOnce({ read: false, hidden: true });
+
+    const response = await post({
+      articleId: 'article-hidden',
+      type: 'open',
+    });
+
+    expect(response.status).toBe(200);
+    expect(recordInteractionMock).toHaveBeenCalledWith(
+      'article-hidden',
+      'open',
+    );
+    expect(await response.json()).toEqual({
+      success: true,
+      read: false,
+      hidden: true,
+    });
+  });
 });

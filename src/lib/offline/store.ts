@@ -140,6 +140,7 @@ function hasCachedArticleChanged(
     Boolean(previous.hidden) !== Boolean(next.hidden) ||
     Boolean(previous.thumbs_up) !== Boolean(next.thumbs_up) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
+    (previous.rejected ?? null) !== (next.rejected ?? null) ||
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
     (previous.combined_score ?? null) !== (next.combined_score ?? null) ||
     (previous.offline_rank_score ?? null) !== (next.offline_rank_score ?? null)
@@ -151,6 +152,9 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     ...article,
     ...(article.feed_enabled !== undefined && article.feed_enabled !== null
       ? { feed_enabled: Boolean(article.feed_enabled) }
+      : {}),
+    ...(article.rejected !== undefined && article.rejected !== null
+      ? { rejected: Boolean(article.rejected) }
       : {}),
     read: Boolean(article.read),
     saved: Boolean(article.saved),

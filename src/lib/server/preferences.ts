@@ -965,6 +965,43 @@ export function hasExplicitHide(articleId: string): boolean {
   return state?.interaction_type === 'hide';
 }
 
+export function hasActiveHide(articleId: string): boolean {
+  const db = getDb();
+  const safeMeta =
+    "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+  const state = db
+    .prepare(
+      `
+      SELECT ui.interaction_type
+      FROM user_interactions ui
+      WHERE ui.article_id = ?
+        AND (
+          (
+            ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject')
+            AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+          )
+          OR (
+            ui.interaction_type = 'boost'
+            AND (
+              COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+              OR EXISTS (
+                SELECT 1 FROM article_state_history ash
+                WHERE ash.article_id = ui.article_id
+                  AND ash.operation_id = json_extract(${safeMeta}, '$.operation_id')
+                  AND ash.undone_at IS NULL
+              )
+            )
+          )
+        )
+      ORDER BY ui.timestamp DESC, ui.rowid DESC
+      LIMIT 1
+    `,
+    )
+    .get(articleId) as { interaction_type: string } | undefined;
+
+  return state?.interaction_type === 'hide';
+}
+
 export function calculateHeuristicScore(articleId: string): number {
   const db = getDb();
   const article = db

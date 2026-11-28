@@ -34,6 +34,7 @@
     hidden?: boolean | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
+    rejected?: boolean | null;
   };
 
   type SearchSort = 'relevance' | 'recent';
@@ -192,8 +193,9 @@
       read: Boolean(article.read),
       saved: Boolean(article.saved),
       hidden: Boolean(article.hidden),
-      thumbs_up: Boolean(article.thumbsUp),
-      thumbs_down: Boolean(article.thumbsDown),
+      thumbs_up: Boolean(article.thumbsUp ?? article.thumbs_up),
+      thumbs_down: Boolean(article.thumbsDown ?? article.thumbs_down),
+      rejected: Boolean(article.rejected),
     };
   }
 

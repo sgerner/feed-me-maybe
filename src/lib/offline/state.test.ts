@@ -84,4 +84,44 @@ describe('offline article visibility', () => {
       mutationDedupeKey('article-1', 'unread'),
     );
   });
+
+  it('clears hidden on thumbs_up for rejected cached articles while preserving explicit hidden state', () => {
+    expect(
+      applyMutationToArticle(
+        {
+          id: 'rejected-cached',
+          url: 'https://example.com/rejected',
+          title: 'Rejected Story',
+          hidden: true,
+          thumbs_up: false,
+          thumbs_down: true,
+          rejected: true,
+        },
+        'thumbs_up',
+      ),
+    ).toMatchObject({
+      hidden: false,
+      thumbs_up: true,
+      thumbs_down: false,
+      rejected: false,
+    });
+
+    expect(
+      applyMutationToArticle(
+        {
+          id: 'hidden-cached',
+          url: 'https://example.com/hidden',
+          title: 'Hidden Story',
+          hidden: true,
+          thumbs_up: false,
+          thumbs_down: false,
+        },
+        'thumbs_up',
+      ),
+    ).toMatchObject({
+      hidden: true,
+      thumbs_up: true,
+      thumbs_down: false,
+    });
+  });
 });

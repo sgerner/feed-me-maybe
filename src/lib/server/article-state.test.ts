@@ -1121,4 +1121,202 @@ describe('article state foundation', () => {
       beforeCounts,
     );
   });
+
+  it('restores visibility when liking a rejected item without an active hide, preserves active hides, and supports conflict-safe undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyArticleState,
+      getArticleState,
+      listRecoveryArticles,
+      undoArticleState,
+    } = await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+
+    const insertExtra = db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, author, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    insertExtra.run(
+      'state-manual-hide',
+      'feed-state',
+      'https://example.com/manual-hide',
+      'Manual Hide Story',
+      'Manual Author',
+      now,
+      now,
+      now,
+    );
+    insertExtra.run(
+      'state-model-hide',
+      'feed-state',
+      'https://example.com/model-hide',
+      'Model Hide Story',
+      'Model Author',
+      now,
+      now,
+      now,
+    );
+    insertExtra.run(
+      'state-open-hide',
+      'feed-state',
+      'https://example.com/open-hide',
+      'Open Hide Story',
+      'Open Author',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      "UPDATE articles SET author = 'Rejected Author' WHERE id = ?",
+    ).run('state-a');
+
+    // 1. Rejected item without active hide: thumbs_up restores hidden=false, removes from recovery, and reverses cleanly on undo
+    applyArticleState({ articleIds: ['state-a'], action: 'reject' });
+    expect(
+      listRecoveryArticles({ reason: 'all' }).articles.find(
+        (item) => item.id === 'state-a',
+      )?.hideReason,
+    ).toBe('rejected');
+
+    const likeRejected = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'thumbs_up',
+    });
+    expect(likeRejected.changes[0]?.after).toMatchObject({
+      thumbsUp: true,
+      thumbsDown: false,
+      rejected: false,
+      rejectedAt: null,
+      hidden: false,
+      hiddenAt: null,
+    });
+    expect(getArticleState('state-a')).toMatchObject({
+      thumbsUp: true,
+      thumbsDown: false,
+      rejected: false,
+      hidden: false,
+      hiddenAt: null,
+    });
+    // Must not remain stranded as manual_hide in recovery
+    expect(
+      listRecoveryArticles({ reason: 'all' }).articles.map((a) => a.id),
+    ).not.toContain('state-a');
+    expect(
+      listRecoveryArticles({ reason: 'all' }).reasonCounts.manual_hide,
+    ).toBe(0);
+
+    // Exact undo restores rejected + hidden state and negative preference deltas
+    const undoneLike = undoArticleState({
+      operationId: likeRejected.operationId,
+    });
+    expect(undoneLike.restoredArticleIds).toEqual(['state-a']);
+    expect(undoneLike.conflicts).toEqual([]);
+    expect(getArticleState('state-a')).toMatchObject({
+      thumbsUp: false,
+      thumbsDown: true,
+      rejected: true,
+      hidden: true,
+    });
+    expect(
+      listRecoveryArticles({ reason: 'all' }).articles.find(
+        (item) => item.id === 'state-a',
+      )?.hideReason,
+    ).toBe('rejected');
+
+    // Conflict-safe undo: a subsequent mutation after thumbs_up blocks stale undo from overwriting newer state
+    const likedAgain = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'thumbs_up',
+    });
+    applyArticleState({ articleIds: ['state-a'], action: 'save' });
+    const conflictedUndo = undoArticleState({
+      operationId: likedAgain.operationId,
+    });
+    expect(conflictedUndo.restoredArticleIds).toEqual([]);
+    expect(conflictedUndo.conflicts).toEqual(['state-a']);
+    expect(getArticleState('state-a')).toMatchObject({
+      saved: true,
+      thumbsUp: true,
+      hidden: false,
+      rejected: false,
+    });
+
+    // 2. Retain hidden=1 when manual hide, preference_model, or hide_on_open row is active
+    applyArticleState({ articleIds: ['state-manual-hide'], action: 'hide' });
+    applyArticleState({ articleIds: ['state-manual-hide'], action: 'reject' });
+    applyArticleState({
+      articleIds: ['state-manual-hide'],
+      action: 'thumbs_up',
+    });
+    expect(getArticleState('state-manual-hide')).toMatchObject({
+      hidden: true,
+      thumbsUp: true,
+      rejected: false,
+      thumbsDown: false,
+    });
+
+    db.prepare(
+      "UPDATE articles SET hidden = 1, hidden_at = ? WHERE id = 'state-model-hide'",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'i-state-model-hide',
+      'state-model-hide',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    applyArticleState({
+      articleIds: ['state-model-hide'],
+      action: 'thumbs_up',
+    });
+    expect(getArticleState('state-model-hide')).toMatchObject({
+      hidden: true,
+      thumbsUp: true,
+    });
+
+    recordInteraction('state-open-hide', 'open');
+    applyArticleState({ articleIds: ['state-open-hide'], action: 'reject' });
+    applyArticleState({ articleIds: ['state-open-hide'], action: 'thumbs_up' });
+    expect(getArticleState('state-open-hide')).toMatchObject({
+      hidden: true,
+      thumbsUp: true,
+      rejected: false,
+      thumbsDown: false,
+    });
+
+    const reasonsById = new Map(
+      listRecoveryArticles({ reason: 'all' }).articles.map((item) => [
+        item.id,
+        item.hideReason,
+      ]),
+    );
+    expect(reasonsById.get('state-manual-hide')).toBe('manual_hide');
+    expect(reasonsById.get('state-model-hide')).toBe('preference_model');
+    expect(reasonsById.get('state-open-hide')).toBe('hide_on_open');
+
+    // 3. If an auto-hidden article was boosted, then unliked, then rejected, thumbs_up clears hidden
+    applyArticleState({ articleIds: ['state-model-hide'], action: 'boost' });
+    applyArticleState({
+      articleIds: ['state-model-hide'],
+      action: 'unthumbs_up',
+    });
+    applyArticleState({ articleIds: ['state-model-hide'], action: 'reject' });
+    applyArticleState({
+      articleIds: ['state-model-hide'],
+      action: 'thumbs_up',
+    });
+    expect(getArticleState('state-model-hide')).toMatchObject({
+      hidden: false,
+      thumbsUp: true,
+      rejected: false,
+      thumbsDown: false,
+    });
+  });
 });

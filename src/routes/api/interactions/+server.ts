@@ -152,12 +152,17 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
   }
 
-  if (REACTION_TYPES.has(type as InteractionType)) {
-    recordInteraction(articleId, type as InteractionType, {
-      visibleArticleIds,
+  const state = REACTION_TYPES.has(type as InteractionType)
+    ? recordInteraction(articleId, type as InteractionType, {
+        visibleArticleIds,
+      })
+    : recordInteraction(articleId, type as InteractionType);
+  if (type === 'open' && state) {
+    return Response.json({
+      success: true,
+      read: state.read,
+      hidden: state.hidden,
     });
-  } else {
-    recordInteraction(articleId, type as InteractionType);
   }
   return Response.json({ success: true });
 };

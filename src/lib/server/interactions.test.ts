@@ -477,4 +477,383 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('skips open side effects and positive preference deltas on hidden, rejected, and disliked articles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-guarded-open',
+      'https://example.com/guarded-open.xml',
+      'Guarded Open Source',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, author, read, hidden, rejected, thumbs_down, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'guarded-hidden',
+      'feed-guarded-open',
+      'https://example.com/guarded-hidden',
+      'Auto Hidden Candidate',
+      'Guarded Hidden Author',
+      1,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'auto-hide-guarded',
+      'guarded-hidden',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+
+    insertArticle.run(
+      'guarded-rejected',
+      'feed-guarded-open',
+      'https://example.com/guarded-rejected',
+      'Rejected Candidate',
+      'Guarded Rejected Author',
+      0,
+      1,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'guarded-disliked',
+      'feed-guarded-open',
+      'https://example.com/guarded-disliked',
+      'Disliked Candidate',
+      'Guarded Disliked Author',
+      1,
+      1,
+      1,
+      now,
+      now,
+      now,
+    );
+
+    expect(recordInteraction('guarded-hidden', 'open')).toEqual({
+      read: false,
+      hidden: true,
+    });
+    expect(recordInteraction('guarded-rejected', 'open')).toEqual({
+      read: false,
+      hidden: false,
+    });
+
+    const apiRes = await postInteraction({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ articleId: 'guarded-disliked', type: 'open' }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(apiRes.status).toBe(200);
+    expect(await apiRes.json()).toEqual({
+      success: true,
+      read: false,
+      hidden: true,
+    });
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, read FROM articles WHERE feed_id = 'feed-guarded-open' ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      { id: 'guarded-disliked', read: 0 },
+      { id: 'guarded-hidden', read: 0 },
+      { id: 'guarded-rejected', read: 0 },
+    ]);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_interactions WHERE article_id IN ('guarded-hidden', 'guarded-rejected', 'guarded-disliked') AND interaction_type = 'open'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_preference_memory WHERE label IN ('author:guarded_hidden_author', 'author:guarded_rejected_author', 'author:guarded_disliked_author')",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+    expect(
+      db
+        .prepare(
+          `SELECT COUNT(DISTINCT a.id) AS count
+           FROM user_interactions ui
+           JOIN articles a ON a.id = ui.article_id
+           WHERE a.feed_id = 'feed-guarded-open'
+             AND ui.interaction_type IN ('open', 'read', 'thumbs_up', 'boost', 'save')`,
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+  });
+
+  it('returns post-open read/hidden flags and keeps tab pagination duplicate-free across streams', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+    const { GET: getArticles } =
+      await import('../../routes/api/articles/+server');
+    const { getFeedArticles } = await import('./feed/articles');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'false', now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)',
+    ).run(
+      'feed-tab-paging',
+      'https://example.com/tab-paging.xml',
+      'Tab Paging Feed',
+      'tab',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, saved, read, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+    );
+    const allIds: string[] = [];
+    for (let i = 0; i < 30; i += 1) {
+      const id = `tab-page-${i.toString().padStart(2, '0')}`;
+      allIds.push(id);
+      const ts = now - i * 1000;
+      insertArticle.run(
+        id,
+        'feed-tab-paging',
+        `https://example.com/${id}`,
+        `Tab Story ${i}`,
+        i === 0 ? 1 : 0,
+        ts,
+        ts,
+        now,
+        now,
+      );
+    }
+
+    // Open two Page 1 tab articles while hide_on_open is false
+    for (const openedId of ['tab-page-00', 'tab-page-01']) {
+      const openRes = await postInteraction({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ articleId: openedId, type: 'open' }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(await openRes.json()).toEqual({
+        success: true,
+        read: true,
+        hidden: false,
+      });
+    }
+
+    // Even when hide_on_open is true, saved=1 keeps hidden=false
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+    const savedOpenRes = await postInteraction({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ articleId: 'tab-page-00', type: 'open' }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(await savedOpenRes.json()).toEqual({
+      success: true,
+      read: true,
+      hidden: false,
+    });
+
+    // Normal feed stream keeps all 25 Page 1 IDs in articles (removedFromPage = 0), preventing Page 1 duplicates on loadMore
+    const page1Ids = allIds.slice(0, 25);
+    const feedPage2Res = await getArticles({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/api/articles?feedId=feed-tab-paging&sort=newest&page=2&offset=25&excludeIds=${encodeURIComponent(page1Ids.join(','))}`,
+      ),
+    } as never);
+    const feedPage2 = (await feedPage2Res.json()) as {
+      articles: Array<{ id: string }>;
+    };
+    expect(feedPage2.articles.map((a) => a.id)).toEqual(allIds.slice(25));
+
+    // Unread stream (unread=1) excludes the 2 newly read items, so removedFromPage = 2 and excludeIds holds the 23 remaining Page 1 unread IDs
+    const unreadRemainingPage1 = page1Ids.slice(2);
+    const inboxPage2Res = await getArticles({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/api/articles?feedId=feed-tab-paging&unread=1&sort=newest&page=2&offset=${25 - 2}&excludeIds=${encodeURIComponent(unreadRemainingPage1.join(','))}`,
+      ),
+    } as never);
+    const inboxPage2 = (await inboxPage2Res.json()) as {
+      articles: Array<{ id: string }>;
+    };
+    expect(inboxPage2.articles.map((a) => a.id)).toEqual(allIds.slice(25));
+
+    // Auto-hidden boost candidate remains in showHiddenContent when no hide is sent
+    insertArticle.run(
+      'tab-boost-candidate',
+      'feed-tab-paging',
+      'https://example.com/boost-candidate',
+      'Boost Candidate',
+      0,
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      "UPDATE articles SET hidden = 1, hidden_at = ?, heuristic_score = 48 WHERE id = 'tab-boost-candidate'",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'boost-candidate-auto-hide',
+      'tab-boost-candidate',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    expect(
+      getFeedArticles({
+        feedId: 'feed-tab-paging',
+        showHiddenContent: true,
+      }).articles.map((a) => a.id),
+    ).toContain('tab-boost-candidate');
+  });
+
+  it('clears hidden on thumbs_up when no active hide row remains while retaining active hides', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { listRecoveryArticles } = await import('./article-state');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-like-rejected',
+      'https://example.com/like-rejected.xml',
+      'Like Rejected Feed',
+      now,
+      now,
+    );
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-like-rejected', ?, ?, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'rejected-only-item',
+      'https://example.com/rejected-only',
+      'Rejected Only',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'manual-hidden-rejected',
+      'https://example.com/manual-hidden',
+      'Manual Hidden And Rejected',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'model-hidden-item',
+      'https://example.com/model-hidden',
+      'Model Hidden Item',
+      now,
+      now,
+      now,
+    );
+
+    recordInteraction('rejected-only-item', 'thumbs_down');
+    recordInteraction('rejected-only-item', 'thumbs_up');
+    expect(
+      db
+        .prepare(
+          'SELECT hidden, hidden_at, rejected, thumbs_down, thumbs_up FROM articles WHERE id = ?',
+        )
+        .get('rejected-only-item'),
+    ).toEqual({
+      hidden: 0,
+      hidden_at: null,
+      rejected: 0,
+      thumbs_down: 0,
+      thumbs_up: 1,
+    });
+    expect(
+      listRecoveryArticles({
+        feedId: 'feed-like-rejected',
+        reason: 'all',
+      }).articles.map((a) => a.id),
+    ).not.toContain('rejected-only-item');
+
+    recordInteraction('manual-hidden-rejected', 'hide');
+    recordInteraction('manual-hidden-rejected', 'thumbs_down');
+    recordInteraction('manual-hidden-rejected', 'thumbs_up');
+    expect(
+      db
+        .prepare(
+          'SELECT hidden, rejected, thumbs_down, thumbs_up FROM articles WHERE id = ?',
+        )
+        .get('manual-hidden-rejected'),
+    ).toEqual({
+      hidden: 1,
+      rejected: 0,
+      thumbs_down: 0,
+      thumbs_up: 1,
+    });
+
+    db.prepare(
+      "UPDATE articles SET hidden = 1, hidden_at = ? WHERE id = 'model-hidden-item'",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'model-hide-row',
+      'model-hidden-item',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    recordInteraction('model-hidden-item', 'thumbs_up');
+    expect(
+      db
+        .prepare('SELECT hidden, thumbs_up FROM articles WHERE id = ?')
+        .get('model-hidden-item'),
+    ).toEqual({ hidden: 1, thumbs_up: 1 });
+  });
 });

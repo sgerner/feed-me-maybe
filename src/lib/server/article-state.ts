@@ -6,6 +6,7 @@ import {
   refreshRankingAfterReversal,
 } from '#lib/server/ranking-freshness.ts';
 import {
+  hasActiveHide,
   hasExplicitHide,
   updateHeuristicScore,
   updatePreferenceMemoryFromInteraction,
@@ -173,7 +174,11 @@ function actionChangedState(
     case 'read':
       return !before.read && after.read;
     case 'thumbs_up':
-      return !before.thumbsUp && after.thumbsUp;
+      return (
+        (!before.thumbsUp && after.thumbsUp) ||
+        (before.hidden && !after.hidden) ||
+        (before.rejected && !after.rejected)
+      );
     case 'boost':
       return (
         (!before.thumbsUp && after.thumbsUp) ||
@@ -407,6 +412,7 @@ function stateAfterAction(
   action: HistoryAction,
   now: number,
   patch: ArticleStatePatch = {},
+  options: { keepHiddenOnThumbsUp?: boolean } = {},
 ): ArticleState {
   const after = { ...before };
   switch (action) {
@@ -464,6 +470,10 @@ function stateAfterAction(
       after.thumbsDown = false;
       after.rejected = false;
       after.rejectedAt = null;
+      if (!options.keepHiddenOnThumbsUp) {
+        after.hidden = false;
+        after.hiddenAt = null;
+      }
       break;
     case 'unthumbs_up':
       after.thumbsUp = false;
@@ -757,11 +767,16 @@ export function applyArticleState(
           409,
         );
       }
+      const keepHiddenOnThumbsUp =
+        input.action === 'thumbs_up' && before.hidden
+          ? hasActiveHide(articleId)
+          : false;
       const next = stateAfterAction(
         before,
         input.action,
         stateTimestamp,
         input.patch,
+        { keepHiddenOnThumbsUp },
       );
       // A model or hide-on-open may already have set hidden=1. A user's
       // explicit Hide still needs a reversible state change so its preference
@@ -1207,7 +1222,12 @@ export function undoArticleState(
         row.article_id,
       );
       markUndone.run(now, row.id);
-      if (row.action === 'reject' || row.action === 'hide') {
+      if (
+        row.action === 'reject' ||
+        row.action === 'hide' ||
+        before.hidden !== after.hidden ||
+        before.rejected !== after.rejected
+      ) {
         includeFeedSiblings = true;
       }
       for (const key of markOperationInteractionsUndone(
