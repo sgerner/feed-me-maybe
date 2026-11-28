@@ -137,7 +137,11 @@ export function resolveReaderReturnPath(options: {
 
 export function buildReaderArticleHref(
   articleId: string,
-  options: { mode?: string | null; from?: string | null } = {},
+  options: {
+    mode?: string | null;
+    from?: string | null;
+    queued?: boolean;
+  } = {},
 ): string {
   const params = new URLSearchParams();
   if (options.mode) {
@@ -146,6 +150,9 @@ export function buildReaderArticleHref(
   const validFrom = validateStreamOrigin(options.from);
   if (validFrom) {
     params.set('from', validFrom);
+  }
+  if (options.queued) {
+    params.set('queued', '1');
   }
   const query = params.toString();
   return `/articles/${encodeURIComponent(articleId)}${query ? `?${query}` : ''}`;
@@ -280,15 +287,25 @@ function normalizeQueuePagination(
   return null;
 }
 
-export function serializeReaderQueue(queue: ReaderQueue): string | null {
+export function normalizeReaderQueue(queue: ReaderQueue): ReaderQueue | null {
   const validSource = validateStreamOrigin(queue.source);
   if (!validSource) return null;
   const ids = deduplicateArticleIds(queue.ids);
-  const pagination = normalizeQueuePagination(queue.pagination);
-  return JSON.stringify({
+  const pagination = normalizeQueuePagination(queue.pagination) ?? null;
+  return {
     ids,
     source: validSource,
-    ...(pagination ? { pagination } : { pagination: null }),
+    pagination,
+  };
+}
+
+export function serializeReaderQueue(queue: ReaderQueue): string | null {
+  const normalized = normalizeReaderQueue(queue);
+  if (!normalized) return null;
+  return JSON.stringify({
+    ids: normalized.ids,
+    source: normalized.source,
+    pagination: normalized.pagination ?? null,
   });
 }
 
@@ -358,6 +375,46 @@ export function queueCanLoadMore(
     return pagination.hasMore;
   }
   return Boolean(pagination.nextCursor);
+}
+
+export function canSkipServerNeighbors(
+  queue: ReaderQueue | null | undefined,
+  targetArticleId: string,
+  dismissedIds: readonly string[] = [],
+): boolean {
+  if (!queue || !targetArticleId) return false;
+  const index = queue.ids.indexOf(targetArticleId);
+  if (index < 0) return false;
+
+  const dismissed = new Set(dismissedIds);
+  if (dismissed.has(targetArticleId)) return false;
+
+  let hasQueuedPrevious = false;
+  for (let i = index - 1; i >= 0; i -= 1) {
+    if (!dismissed.has(queue.ids[i])) {
+      hasQueuedPrevious = true;
+      break;
+    }
+  }
+  const hasUncachedPriorPages =
+    queue.pagination?.kind === 'articles' &&
+    (queue.pagination.initialPage ?? 1) > 1;
+  if (!hasQueuedPrevious && hasUncachedPriorPages) {
+    return false;
+  }
+
+  let hasQueuedNext = false;
+  for (let i = index + 1; i < queue.ids.length; i += 1) {
+    if (!dismissed.has(queue.ids[i])) {
+      hasQueuedNext = true;
+      break;
+    }
+  }
+  if (!hasQueuedNext && queueCanLoadMore(queue)) {
+    return false;
+  }
+
+  return true;
 }
 
 export function countRemainingQueueItems(

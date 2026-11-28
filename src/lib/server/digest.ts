@@ -17,7 +17,10 @@ import {
   type WeeklyDigestArticleContext,
 } from '#lib/server/ai/digest-prompts.ts';
 import type { FeedArticleRow } from '#lib/server/feed/articles.ts';
-import { hasExplicitHide } from '#lib/server/preferences.ts';
+import {
+  getExplicitlyHiddenArticleIds,
+  hasExplicitHide,
+} from '#lib/server/preferences.ts';
 import {
   rankingOrderExpression,
   rankingScoreExpression,
@@ -1741,6 +1744,22 @@ function findNeighborsInIds(
   };
 }
 
+const EMPTY_INCLUSION_COUNTS: DigestInclusionCounts = {
+  windowArticles: 0,
+  eligibleArticles: 0,
+  excludedArticles: 0,
+  excludedThumbsDown: 0,
+  excludedRejected: 0,
+  excludedHiddenUnread: 0,
+  visibleUnread: 0,
+  hiddenRead: 0,
+  read: 0,
+  unread: 0,
+  saved: 0,
+  duplicateArticles: 0,
+  deduplicatedArticles: 0,
+};
+
 /**
  * Resolves section neighbors from an already-cached digest in SQLite without
  * ever triggering AI synthesis or network calls.
@@ -1759,10 +1778,10 @@ export function getCachedDigestNeighbors(
     requestedWindowDays <= CALM_BRIEFING_MAX_DAYS
   ) {
     const exact = loadCache(db, cacheKey(requestedWindowDays));
-    if (exact) caches.push(exact);
+    if (exact?.raw) caches.push(exact);
   } else {
     const primary = loadCache(db, WEEKLY_DIGEST_CACHE_KEY);
-    if (primary) caches.push(primary);
+    if (primary?.raw) caches.push(primary);
     const otherRows = db
       .prepare(
         "SELECT value FROM app_settings WHERE key LIKE 'weekly_digest_cache:%' ORDER BY updated_at DESC LIMIT 5",
@@ -1778,6 +1797,47 @@ export function getCachedDigestNeighbors(
     }
   }
 
+  if (caches.length === 0) {
+    return { previous: null, next: null };
+  }
+
+  const target = db
+    .prepare(
+      `
+      SELECT COALESCE(a.published_at, a.fetched_at) AS effective_ts,
+             a.read, a.hidden, a.thumbs_down, a.rejected, a.cleared_at,
+             f.enabled AS feed_enabled
+      FROM articles a
+      JOIN feeds f ON f.id = a.feed_id
+      WHERE a.id = ?
+    `,
+    )
+    .get(articleId) as
+    | {
+        effective_ts: number;
+        read: number;
+        hidden: number;
+        thumbs_down: number;
+        rejected: number | null;
+        cleared_at: number | null;
+        feed_enabled: number;
+      }
+    | undefined;
+
+  if (
+    !target ||
+    !target.feed_enabled ||
+    target.cleared_at ||
+    target.thumbs_down ||
+    target.rejected ||
+    (target.hidden && !target.read)
+  ) {
+    return { previous: null, next: null };
+  }
+
+  const seenWindows = new Set<string>();
+  const select = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND a.cleared_at IS NULL AND COALESCE(a.thumbs_down, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.read, 0) != 0) AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ? ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC`;
+
   for (const cached of caches) {
     if (!cached?.raw) continue;
     const windowDays = normalizeWindowDays(cached.windowDays);
@@ -1785,25 +1845,43 @@ export function getCachedDigestNeighbors(
       ? cached.generatedAt
       : Date.now();
     const windowStart = windowEnd - windowDays * DAY_MS;
-    const select = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND a.cleared_at IS NULL AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ? ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC`;
+
+    if (target.effective_ts < windowStart || target.effective_ts > windowEnd) {
+      continue;
+    }
+
+    const windowKey = `${windowStart}:${windowEnd}:${cached.signature ?? ''}`;
+    if (seenWindows.has(windowKey)) continue;
+    seenWindows.add(windowKey);
+
     const windowArticles = db
       .prepare(select)
       .all(windowStart, windowEnd) as DigestArticleRow[];
+    const hiddenReadIds = windowArticles
+      .filter((article) => Boolean(article.hidden && article.read))
+      .map((article) => article.id);
+    const explicitlyHiddenIds =
+      hiddenReadIds.length > 0
+        ? getExplicitlyHiddenArticleIds(hiddenReadIds)
+        : new Set<string>();
+
+    if (target.hidden && explicitlyHiddenIds.has(articleId)) {
+      return { previous: null, next: null };
+    }
+
     const allArticles = windowArticles.filter(
       (article) =>
         !article.cleared_at &&
         !article.thumbs_down &&
         !article.rejected &&
         (!article.hidden ||
-          (Boolean(article.read) && !hasExplicitHide(article.id))),
+          (Boolean(article.read) && !explicitlyHiddenIds.has(article.id))),
     );
-    const { representatives, clusters } =
-      deduplicateDigestArticles(allArticles);
-    const inclusionCounts = getInclusionCounts(
-      windowArticles,
-      allArticles,
-      representatives.length,
-    );
+    if (!allArticles.some((article) => article.id === articleId)) {
+      continue;
+    }
+
+    const { clusters } = deduplicateDigestArticles(allArticles);
     const digestResult = buildDigestResult(
       cached.raw,
       allArticles,
@@ -1815,7 +1893,7 @@ export function getCachedDigestNeighbors(
       windowEnd,
       false,
       cached.source === 'ai',
-      inclusionCounts,
+      EMPTY_INCLUSION_COUNTS,
       clusters,
       [],
     );

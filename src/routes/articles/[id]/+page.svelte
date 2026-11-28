@@ -30,6 +30,7 @@
     applyQueuePageResponse,
     buildQueueNextPageRequest,
     buildReaderArticleHref,
+    canSkipServerNeighbors,
     extractSameOriginReferrer,
     getPaginationAttemptKey,
     parseStoredReaderQueue,
@@ -1049,7 +1050,7 @@
     const destination = key === 'j' ? nextId : key === 'k' ? previousId : null;
     if (destination) {
       event.preventDefault();
-      void goto(readerHref(destination), { replaceState: true });
+      navigateToReaderNeighbor(destination);
       return;
     }
     if (key === 'j' && !nextId && queueCanLoadMore(readerQueue)) {
@@ -1057,7 +1058,7 @@
       failedPrefetchKey = null;
       void prefetchNextQueuePage().then(() => {
         if (nextId) {
-          void goto(readerHref(nextId), { replaceState: true });
+          navigateToReaderNeighbor(nextId);
         }
       });
       return;
@@ -1246,8 +1247,36 @@
     }
   }
 
-  function readerHref(id: string) {
-    return buildReaderArticleHref(id, { mode, from: preservedFrom });
+  function readerHref(id: string, options: { queued?: boolean } = {}) {
+    return buildReaderArticleHref(id, {
+      mode,
+      from: preservedFrom,
+      queued: options.queued,
+    });
+  }
+
+  function navigateToReaderNeighbor(id: string): void {
+    void goto(
+      readerHref(id, {
+        queued: canSkipServerNeighbors(readerQueue, id, dismissedQueueIds),
+      }),
+      { replaceState: true },
+    );
+  }
+
+  function handleNeighborLinkClick(event: MouseEvent, id: string): void {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    navigateToReaderNeighbor(id);
   }
 
   async function toggleRead() {
@@ -2046,6 +2075,7 @@
       <a
         class="reader-bar-btn"
         href={readerHref(previousId)}
+        onclick={(event) => handleNeighborLinkClick(event, previousId)}
         data-sveltekit-replacestate
         aria-label="Previous article"
         title="Previous article (k)"
@@ -2069,6 +2099,7 @@
       <a
         class="reader-bar-btn"
         href={readerHref(nextId)}
+        onclick={(event) => handleNeighborLinkClick(event, nextId)}
         data-sveltekit-replacestate
         aria-label="Next article"
         title="Next article (j)"

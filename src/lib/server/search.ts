@@ -701,48 +701,72 @@ export function findSearchNeighbors(
 
     const expression = dateExpression();
     const db = getDb();
-    const row = parts.hasPositiveFts
-      ? (db
+    if (!parts.hasPositiveFts) {
+      const target = db
+        .prepare(
+          `SELECT ${expression} AS effective_date
+           ${parts.from}
+           WHERE ${parts.where} AND a.id = ?`,
+        )
+        .get(...parts.params, articleId) as
+        { effective_date: number } | undefined;
+      if (!target) {
+        return { previous: null, next: null };
+      }
+
+      const neighborParts = buildQueryParts(parsed);
+      const queryNeighbor = (seekHigher: boolean): string | null => {
+        const boundOp = seekHigher ? '>=' : '<=';
+        const tupleOp = seekHigher ? '>' : '<';
+        const order = seekHigher ? 'ASC' : 'DESC';
+        const row = db
           .prepare(
-            `WITH matched AS (
-               SELECT a.id,
-                      bm25(article_search) AS relevance,
-                      ${expression} AS effective_date
-               ${parts.from}
-               WHERE ${parts.where}
-             ),
-             ordered AS (
-               SELECT id,
-                      LAG(id) OVER (
-                        ORDER BY ${sort === 'relevance' ? 'relevance ASC, ' : ''}effective_date DESC, id DESC
-                      ) AS previous_id,
-                      LEAD(id) OVER (
-                        ORDER BY ${sort === 'relevance' ? 'relevance ASC, ' : ''}effective_date DESC, id DESC
-                      ) AS next_id
-               FROM matched
-             )
-             SELECT previous_id, next_id FROM ordered WHERE id = ?`,
+            `SELECT a.id
+             ${neighborParts.from}
+             WHERE ${neighborParts.where}
+               AND ${expression} ${boundOp} ?
+               AND (${expression}, a.id) ${tupleOp} (?, ?)
+             ORDER BY ${expression} ${order}, a.id ${order}
+             LIMIT 1`,
           )
-          .get(...parts.params, articleId) as
-          { previous_id: string | null; next_id: string | null } | undefined)
-      : (db
-          .prepare(
-            `WITH matched AS (
-               SELECT a.id,
-                      ${expression} AS effective_date
-               ${parts.from}
-               WHERE ${parts.where}
-             ),
-             ordered AS (
-               SELECT id,
-                      LAG(id) OVER (ORDER BY effective_date DESC, id DESC) AS previous_id,
-                      LEAD(id) OVER (ORDER BY effective_date DESC, id DESC) AS next_id
-               FROM matched
-             )
-             SELECT previous_id, next_id FROM ordered WHERE id = ?`,
-          )
-          .get(...parts.params, articleId) as
-          { previous_id: string | null; next_id: string | null } | undefined);
+          .get(
+            ...neighborParts.params,
+            target.effective_date,
+            target.effective_date,
+            articleId,
+          ) as { id: string } | undefined;
+        return row?.id ?? null;
+      };
+
+      return {
+        previous: queryNeighbor(true),
+        next: queryNeighbor(false),
+      };
+    }
+
+    const row = db
+      .prepare(
+        `WITH matched AS (
+           SELECT a.id,
+                  bm25(article_search) AS relevance,
+                  ${expression} AS effective_date
+           ${parts.from}
+           WHERE ${parts.where}
+         ),
+         ordered AS (
+           SELECT id,
+                  LAG(id) OVER (
+                    ORDER BY ${sort === 'relevance' ? 'relevance ASC, ' : ''}effective_date DESC, id DESC
+                  ) AS previous_id,
+                  LEAD(id) OVER (
+                    ORDER BY ${sort === 'relevance' ? 'relevance ASC, ' : ''}effective_date DESC, id DESC
+                  ) AS next_id
+           FROM matched
+         )
+         SELECT previous_id, next_id FROM ordered WHERE id = ?`,
+      )
+      .get(...parts.params, articleId) as
+      { previous_id: string | null; next_id: string | null } | undefined;
 
     return {
       previous: row?.previous_id ?? null,

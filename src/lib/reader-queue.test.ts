@@ -3,6 +3,7 @@ import {
   applyQueuePageResponse,
   buildQueueNextPageRequest,
   buildReaderArticleHref,
+  canSkipServerNeighbors,
   parseStoredReaderQueue,
   resolveReaderReturnPath,
   serializeReaderQueue,
@@ -125,6 +126,22 @@ describe('reader stream origin validation and returnPath routing', () => {
         from: '/recovery',
       }),
     ).toBe('/articles/art-1?from=%2Frecovery');
+
+    expect(
+      buildReaderArticleHref('art-1', {
+        mode: 'app',
+        from: '/inbox',
+        queued: true,
+      }),
+    ).toBe('/articles/art-1?mode=app&from=%2Finbox&queued=1');
+
+    expect(
+      buildReaderArticleHref('art-1', {
+        mode: 'app',
+        from: '/inbox',
+        queued: false,
+      }),
+    ).toBe('/articles/art-1?mode=app&from=%2Finbox');
   });
 });
 
@@ -347,5 +364,56 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(filteredRecoveryUrl.searchParams.get('reason')).toBe('hide_on_open');
     expect(filteredRecoveryUrl.searchParams.get('feedId')).toBe('feed-1');
     expect(filteredRecoveryUrl.searchParams.get('q')).toBe('paywall');
+  });
+
+  it('marks queue targets eligible to skip server neighbors except at uncached page boundaries', () => {
+    const pageOneQueue: ReaderQueue = {
+      ids: ['p1-1', 'p1-2', 'p1-3'],
+      source: '/inbox',
+      pagination: {
+        kind: 'articles',
+        hasMore: true,
+        page: 1,
+        limit: 25,
+        removedCount: 0,
+        initialPage: 1,
+      },
+    };
+
+    // Page 1 start and interior items have full neighbor coverage from the queue
+    expect(canSkipServerNeighbors(pageOneQueue, 'p1-1')).toBe(true);
+    expect(canSkipServerNeighbors(pageOneQueue, 'p1-2')).toBe(true);
+    // End boundary while hasMore=true falls back to server neighbors if unprefetched
+    expect(canSkipServerNeighbors(pageOneQueue, 'p1-3')).toBe(false);
+    // Missing or null queues cannot skip server neighbors
+    expect(canSkipServerNeighbors(null, 'p1-1')).toBe(false);
+    expect(canSkipServerNeighbors(pageOneQueue, 'outside-queue')).toBe(false);
+
+    // Exhausted or non-paginated queues (e.g. /digest) skip server neighbors even at last item
+    const digestQueue: ReaderQueue = {
+      ids: ['d-1', 'd-2'],
+      source: '/digest',
+      pagination: null,
+    };
+    expect(canSkipServerNeighbors(digestQueue, 'd-1')).toBe(true);
+    expect(canSkipServerNeighbors(digestQueue, 'd-2')).toBe(true);
+
+    // Deep initial page (initialPage > 1) requires server fallback at the start boundary
+    const deepPageQueue: ReaderQueue = {
+      ids: ['p2-1', 'p2-2', 'p2-3'],
+      source: '/?page=2',
+      pagination: {
+        kind: 'articles',
+        hasMore: false,
+        page: 2,
+        limit: 25,
+        removedCount: 0,
+        initialPage: 2,
+      },
+    };
+    expect(canSkipServerNeighbors(deepPageQueue, 'p2-1')).toBe(false);
+    expect(canSkipServerNeighbors(deepPageQueue, 'p2-2')).toBe(true);
+    expect(canSkipServerNeighbors(deepPageQueue, 'p2-2', ['p2-1'])).toBe(false);
+    expect(canSkipServerNeighbors(deepPageQueue, 'p2-3')).toBe(true);
   });
 });

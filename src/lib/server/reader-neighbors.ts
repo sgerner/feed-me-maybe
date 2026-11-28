@@ -31,21 +31,35 @@ function singleFeedNeighbors(
   db: Database.Database,
   article: ArticleNeighborSeed,
 ): ArticleNeighbors {
-  const published = Number(article.published_at ?? article.fetched_at);
-  const queryNeighbor = (previous: boolean): string | null => {
-    const comparison = previous ? '>' : '<';
-    const order = previous ? 'ASC' : 'DESC';
+  const target = db
+    .prepare(
+      `
+      SELECT COALESCE(published_at, fetched_at) AS ts
+      FROM articles
+      WHERE id = ? AND feed_id = ? AND hidden = 0 AND thumbs_down = 0
+    `,
+    )
+    .get(article.id, article.feed_id) as { ts: number } | undefined;
+  if (!target) {
+    return { previous: null, next: null };
+  }
+
+  const queryNeighbor = (seekHigher: boolean): string | null => {
+    const boundOp = seekHigher ? '>=' : '<=';
+    const tupleOp = seekHigher ? '>' : '<';
+    const order = seekHigher ? 'ASC' : 'DESC';
     const row = db
       .prepare(
         `
         SELECT id FROM articles
         WHERE feed_id = ? AND hidden = 0 AND thumbs_down = 0
-          AND (COALESCE(published_at, fetched_at), id) ${comparison} (?, ?)
+          AND COALESCE(published_at, fetched_at) ${boundOp} ?
+          AND (COALESCE(published_at, fetched_at), id) ${tupleOp} (?, ?)
         ORDER BY COALESCE(published_at, fetched_at) ${order}, id ${order}
         LIMIT 1
       `,
       )
-      .get(article.feed_id, published, article.id) as
+      .get(article.feed_id, target.ts, target.ts, article.id) as
       { id: string } | undefined;
     return row?.id ?? null;
   };
@@ -65,6 +79,77 @@ function queryGlobalStreamNeighbors(
     unreadOnly: boolean;
   },
 ): ArticleNeighbors {
+  const targetWhereParts = [
+    'a.id = ?',
+    'f.enabled = 1',
+    'a.hidden = 0',
+    'a.thumbs_down = 0',
+  ];
+  const targetParams: Array<string | number> = [articleId];
+  if (options.category) {
+    targetWhereParts.push('TRIM(f.category) = ?');
+    targetParams.push(options.category);
+  }
+
+  const target = db
+    .prepare(
+      `
+      SELECT COALESCE(a.published_at, a.fetched_at) AS ts
+      FROM articles a
+      JOIN feeds f ON f.id = a.feed_id
+      WHERE ${targetWhereParts.join(' AND ')}
+    `,
+    )
+    .get(...targetParams) as { ts: number } | undefined;
+  if (!target) {
+    return { previous: null, next: null };
+  }
+
+  if (options.sort === 'newest' || options.sort === 'oldest') {
+    const neighborWhereParts = [
+      'f.enabled = 1',
+      'a.hidden = 0',
+      'a.thumbs_down = 0',
+    ];
+    const neighborParams: Array<string | number> = [];
+    if (options.unreadOnly) {
+      neighborWhereParts.push('a.read = 0');
+    }
+    if (options.category) {
+      neighborWhereParts.push('TRIM(f.category) = ?');
+      neighborParams.push(options.category);
+    }
+    const neighborWhere = neighborWhereParts.join(' AND ');
+
+    const queryNeighbor = (seekHigher: boolean): string | null => {
+      const boundOp = seekHigher ? '>=' : '<=';
+      const tupleOp = seekHigher ? '>' : '<';
+      const order = seekHigher ? 'ASC' : 'DESC';
+      const row = db
+        .prepare(
+          `
+          SELECT a.id
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          WHERE ${neighborWhere}
+            AND COALESCE(a.published_at, a.fetched_at) ${boundOp} ?
+            AND (COALESCE(a.published_at, a.fetched_at), a.id) ${tupleOp} (?, ?)
+          ORDER BY COALESCE(a.published_at, a.fetched_at) ${order}, a.id ${order}
+          LIMIT 1
+        `,
+        )
+        .get(...neighborParams, target.ts, target.ts, articleId) as
+        { id: string } | undefined;
+      return row?.id ?? null;
+    };
+
+    const ascending = options.sort === 'oldest';
+    return {
+      previous: queryNeighbor(!ascending),
+      next: queryNeighbor(ascending),
+    };
+  }
+
   const whereParts = ['f.enabled = 1', 'a.hidden = 0', 'a.thumbs_down = 0'];
   const whereParams: Array<string | number> = [];
 
@@ -78,35 +163,6 @@ function queryGlobalStreamNeighbors(
   }
 
   const whereClause = whereParts.join(' AND ');
-
-  if (options.sort === 'newest' || options.sort === 'oldest') {
-    const dir = options.sort === 'oldest' ? 'ASC' : 'DESC';
-    const row = db
-      .prepare(
-        `
-        WITH ordered AS (
-          SELECT a.id,
-                 LAG(a.id) OVER (
-                   ORDER BY COALESCE(a.published_at, a.fetched_at) ${dir}, a.id ${dir}
-                 ) AS previous_id,
-                 LEAD(a.id) OVER (
-                   ORDER BY COALESCE(a.published_at, a.fetched_at) ${dir}, a.id ${dir}
-                 ) AS next_id
-          FROM articles a
-          JOIN feeds f ON f.id = a.feed_id
-          WHERE ${whereClause}
-        )
-        SELECT previous_id, next_id FROM ordered WHERE id = ?
-      `,
-      )
-      .get(...whereParams, articleId) as
-      { previous_id: string | null; next_id: string | null } | undefined;
-    return {
-      previous: row?.previous_id ?? null,
-      next: row?.next_id ?? null,
-    };
-  }
-
   const score = rankingScoreExpression('a');
   const partitionReadExpr = options.unreadOnly
     ? 'CASE WHEN a.id = ? THEN 0 ELSE a.read END'
@@ -195,35 +251,82 @@ function queryFeedStreamNeighbors(
     };
   }
 
-  const whereParts = ['a.hidden = 0', 'a.feed_id = ?'];
-  const whereParams: Array<string | number> = [feedId];
-  if (options.unreadOnly) {
-    whereParts.push('(a.read = 0 OR a.id = ?)');
-    whereParams.push(articleId);
+  const target = db
+    .prepare(
+      `
+      SELECT COALESCE(a.published_at, a.fetched_at) AS ts
+      FROM articles a
+      JOIN feeds f ON f.id = a.feed_id
+      WHERE a.id = ? AND a.hidden = 0 AND a.feed_id = ?
+    `,
+    )
+    .get(articleId, feedId) as { ts: number } | undefined;
+  if (!target) {
+    return { previous: null, next: null };
   }
 
-  const orderBy =
-    options.sort === 'newest'
-      ? 'COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC'
-      : options.sort === 'oldest'
-        ? 'COALESCE(a.published_at, a.fetched_at) ASC, a.id ASC'
-        : `${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC`;
+  const unreadClause = options.unreadOnly ? 'AND a.read = 0' : '';
 
+  if (options.sort === 'newest' || options.sort === 'oldest') {
+    const queryNeighbor = (seekHigher: boolean): string | null => {
+      const boundOp = seekHigher ? '>=' : '<=';
+      const tupleOp = seekHigher ? '>' : '<';
+      const order = seekHigher ? 'ASC' : 'DESC';
+      const row = db
+        .prepare(
+          `
+          SELECT a.id
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          WHERE a.hidden = 0 AND a.feed_id = ? ${unreadClause}
+            AND COALESCE(a.published_at, a.fetched_at) ${boundOp} ?
+            AND (COALESCE(a.published_at, a.fetched_at), a.id) ${tupleOp} (?, ?)
+          ORDER BY COALESCE(a.published_at, a.fetched_at) ${order}, a.id ${order}
+          LIMIT 1
+        `,
+        )
+        .get(feedId, target.ts, target.ts, articleId) as
+        { id: string } | undefined;
+      return row?.id ?? null;
+    };
+
+    const ascending = options.sort === 'oldest';
+    return {
+      previous: queryNeighbor(!ascending),
+      next: queryNeighbor(ascending),
+    };
+  }
+
+  const scoreExpr = rankingOrderExpression('a');
+  const targetScoreExpr = rankingOrderExpression('target');
   const row = db
     .prepare(
       `
-      WITH ordered AS (
-        SELECT a.id,
-               LAG(a.id) OVER (ORDER BY ${orderBy}) AS previous_id,
-               LEAD(a.id) OVER (ORDER BY ${orderBy}) AS next_id
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE ${whereParts.join(' AND ')}
-      )
-      SELECT previous_id, next_id FROM ordered WHERE id = ?
+      SELECT
+        (
+          SELECT a.id
+          FROM articles a
+          WHERE a.hidden = 0 AND a.feed_id = target.feed_id ${unreadClause}
+            AND (${scoreExpr}, COALESCE(a.published_at, a.fetched_at), a.id)
+              > (${targetScoreExpr}, COALESCE(target.published_at, target.fetched_at), target.id)
+          ORDER BY ${scoreExpr} ASC, COALESCE(a.published_at, a.fetched_at) ASC, a.id ASC
+          LIMIT 1
+        ) AS previous_id,
+        (
+          SELECT a.id
+          FROM articles a
+          WHERE a.hidden = 0 AND a.feed_id = target.feed_id ${unreadClause}
+            AND (${scoreExpr}, COALESCE(a.published_at, a.fetched_at), a.id)
+              < (${targetScoreExpr}, COALESCE(target.published_at, target.fetched_at), target.id)
+          ORDER BY ${scoreExpr} DESC, COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC
+          LIMIT 1
+        ) AS next_id
+      FROM articles target
+      JOIN feeds f ON f.id = target.feed_id
+      WHERE target.id = ? AND target.hidden = 0 AND target.feed_id = ?
     `,
     )
-    .get(...whereParams, articleId) as
+    .get(articleId, feedId) as
     { previous_id: string | null; next_id: string | null } | undefined;
 
   return {
@@ -236,30 +339,44 @@ function querySavedNeighbors(
   db: Database.Database,
   articleId: string,
 ): ArticleNeighbors {
-  const row = db
+  const target = db
     .prepare(
       `
-      WITH ordered AS (
-        SELECT a.id,
-               LAG(a.id) OVER (
-                 ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
-               ) AS previous_id,
-               LEAD(a.id) OVER (
-                 ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
-               ) AS next_id
+      SELECT COALESCE(a.saved_at, a.updated_at, a.fetched_at) AS ts
+      FROM articles a
+      JOIN feeds f ON f.id = a.feed_id
+      WHERE a.id = ? AND a.saved = 1
+    `,
+    )
+    .get(articleId) as { ts: number } | undefined;
+  if (!target) {
+    return { previous: null, next: null };
+  }
+
+  const queryNeighbor = (seekHigher: boolean): string | null => {
+    const boundOp = seekHigher ? '>=' : '<=';
+    const tupleOp = seekHigher ? '>' : '<';
+    const order = seekHigher ? 'ASC' : 'DESC';
+    const row = db
+      .prepare(
+        `
+        SELECT a.id
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE a.saved = 1
+          AND COALESCE(a.saved_at, a.updated_at, a.fetched_at) ${boundOp} ?
+          AND (COALESCE(a.saved_at, a.updated_at, a.fetched_at), a.id) ${tupleOp} (?, ?)
+        ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) ${order}, a.id ${order}
+        LIMIT 1
+      `,
       )
-      SELECT previous_id, next_id FROM ordered WHERE id = ?
-    `,
-    )
-    .get(articleId) as
-    { previous_id: string | null; next_id: string | null } | undefined;
+      .get(target.ts, target.ts, articleId) as { id: string } | undefined;
+    return row?.id ?? null;
+  };
 
   return {
-    previous: row?.previous_id ?? null,
-    next: row?.next_id ?? null,
+    previous: queryNeighbor(true),
+    next: queryNeighbor(false),
   };
 }
 
@@ -268,43 +385,61 @@ function queryRecoveryNeighbors(
   articleId: string,
   options: { kind: string; feedId?: string | null },
 ): ArticleNeighbors {
+  const baseRecoveryPredicate =
+    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
   const kindClause =
     options.kind === 'hidden'
-      ? 'a.hidden = 1'
+      ? `${baseRecoveryPredicate} AND a.hidden = 1`
       : options.kind === 'rejected'
-        ? '(a.rejected = 1 OR a.thumbs_down = 1)'
-        : '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
+        ? `${baseRecoveryPredicate} AND (a.rejected = 1 OR a.thumbs_down = 1)`
+        : baseRecoveryPredicate;
   const whereParts = ['a.cleared_at IS NULL', kindClause];
   const whereParams: Array<string | number> = [];
   if (options.feedId) {
     whereParts.push('a.feed_id = ?');
     whereParams.push(options.feedId);
   }
+  const whereClause = whereParts.join(' AND ');
 
-  const row = db
+  const target = db
     .prepare(
       `
-      WITH ordered AS (
-        SELECT a.id,
-               LAG(a.id) OVER (
-                 ORDER BY COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) DESC, a.id DESC
-               ) AS previous_id,
-               LEAD(a.id) OVER (
-                 ORDER BY COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) DESC, a.id DESC
-               ) AS next_id
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE ${whereParts.join(' AND ')}
-      )
-      SELECT previous_id, next_id FROM ordered WHERE id = ?
+      SELECT COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) AS ts
+      FROM articles a
+      JOIN feeds f ON f.id = a.feed_id
+      WHERE a.id = ? AND ${whereClause}
     `,
     )
-    .get(...whereParams, articleId) as
-    { previous_id: string | null; next_id: string | null } | undefined;
+    .get(articleId, ...whereParams) as { ts: number } | undefined;
+  if (!target) {
+    return { previous: null, next: null };
+  }
+
+  const queryNeighbor = (seekHigher: boolean): string | null => {
+    const boundOp = seekHigher ? '>=' : '<=';
+    const tupleOp = seekHigher ? '>' : '<';
+    const order = seekHigher ? 'ASC' : 'DESC';
+    const row = db
+      .prepare(
+        `
+        SELECT a.id
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        WHERE ${whereClause}
+          AND COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) ${boundOp} ?
+          AND (COALESCE(a.hidden_at, a.rejected_at, a.fetched_at), a.id) ${tupleOp} (?, ?)
+        ORDER BY COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) ${order}, a.id ${order}
+        LIMIT 1
+      `,
+      )
+      .get(...whereParams, target.ts, target.ts, articleId) as
+      { id: string } | undefined;
+    return row?.id ?? null;
+  };
 
   return {
-    previous: row?.previous_id ?? null,
-    next: row?.next_id ?? null,
+    previous: queryNeighbor(true),
+    next: queryNeighbor(false),
   };
 }
 

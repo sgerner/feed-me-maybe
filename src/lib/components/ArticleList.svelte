@@ -71,9 +71,12 @@
   } from '#lib/offline/index.ts';
   import {
     buildReaderArticleHref,
+    canSkipServerNeighbors,
+    normalizeReaderQueue,
     READER_QUEUE_STORAGE_KEY,
     serializeReaderQueue,
     validateStreamOrigin,
+    type ReaderQueue,
     type ReaderQueuePagination,
   } from '#lib/reader-queue.ts';
 
@@ -294,9 +297,7 @@
       shouldMarkOpened && articleIndex >= 0 ? articles[articleIndex] : null;
 
     writeScrollRestoreState();
-    if (mode !== 'tab') {
-      writeReaderQueue();
-    }
+    const writtenQueue = mode !== 'tab' ? writeReaderQueue() : null;
 
     if (openingTimeout) clearTimeout(openingTimeout);
     openingArticle = {
@@ -368,6 +369,7 @@
           buildReaderArticleHref(article.id, {
             mode,
             from: currentStreamOrigin(),
+            queued: canSkipServerNeighbors(writtenQueue, article.id),
           }),
         );
       } catch (err) {
@@ -929,18 +931,21 @@
     };
   }
 
-  function writeReaderQueue(): void {
+  function writeReaderQueue(): ReaderQueue | null {
     try {
-      const serialized = serializeReaderQueue({
+      const queue = normalizeReaderQueue({
         ids: articles.map((item: Article) => item.id),
         source: currentStreamOrigin(),
         pagination: currentQueuePagination(),
       });
-      if (serialized) {
-        sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
-      }
+      if (!queue) return null;
+      const serialized = serializeReaderQueue(queue);
+      if (!serialized) return null;
+      sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
+      return queue;
     } catch {
       // Direct reader navigation still works without session storage.
+      return null;
     }
   }
 

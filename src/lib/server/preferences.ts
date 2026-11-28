@@ -965,6 +965,46 @@ export function hasExplicitHide(articleId: string): boolean {
   return state?.interaction_type === 'hide';
 }
 
+export function getExplicitlyHiddenArticleIds(
+  articleIds: readonly string[],
+): Set<string> {
+  const uniqueIds = [...new Set(articleIds.filter(Boolean))];
+  if (uniqueIds.length === 0) return new Set();
+
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `
+      WITH ranked AS (
+        SELECT ui.article_id,
+               ui.interaction_type,
+               ROW_NUMBER() OVER (
+                 PARTITION BY ui.article_id
+                 ORDER BY ui.timestamp DESC, ui.rowid DESC
+               ) AS rn
+        FROM user_interactions ui
+        WHERE ui.article_id IN (SELECT value FROM json_each(?))
+          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'boost')
+          AND (ui.interaction_type != 'hide' OR COALESCE(json_extract(
+            CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+            '$.auto'
+          ), 0) = 0)
+          AND COALESCE(json_extract(
+            CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+            '$.undone_at'
+          ), 0) = 0
+      )
+      SELECT article_id
+      FROM ranked
+      WHERE rn = 1 AND interaction_type = 'hide'
+    `,
+    )
+    .pluck()
+    .all(JSON.stringify(uniqueIds)) as string[];
+
+  return new Set(rows);
+}
+
 export function calculateHeuristicScore(articleId: string): number {
   const db = getDb();
   const article = db

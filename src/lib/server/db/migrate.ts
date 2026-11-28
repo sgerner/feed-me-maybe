@@ -752,6 +752,20 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 14,
+    name: 'visible_chronological_article_indexes',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_visible_order
+          ON articles (COALESCE(published_at, fetched_at) DESC, id DESC)
+          WHERE hidden = 0;
+        CREATE INDEX IF NOT EXISTS idx_articles_feed_visible_order
+          ON articles (feed_id, COALESCE(published_at, fetched_at) DESC, id DESC)
+          WHERE hidden = 0;
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -903,6 +917,12 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_effective_publication ON articles(COALESCE(published_at, fetched_at))',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_visible_order ON articles(COALESCE(published_at, fetched_at) DESC, id DESC) WHERE hidden = 0',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_feed_visible_order ON articles(feed_id, COALESCE(published_at, fetched_at) DESC, id DESC) WHERE hidden = 0',
   ).run();
   db.prepare(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_feed_url_noguid ON articles(feed_id, url) WHERE guid IS NULL OR guid = ''",

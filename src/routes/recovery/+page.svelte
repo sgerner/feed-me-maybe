@@ -14,9 +14,12 @@
   } from '#lib/offline/index.ts';
   import {
     buildReaderArticleHref,
+    canSkipServerNeighbors,
+    normalizeReaderQueue,
     READER_QUEUE_STORAGE_KEY,
     serializeReaderQueue,
     validateStreamOrigin,
+    type ReaderQueue,
   } from '#lib/reader-queue.ts';
 
   type HideReason =
@@ -135,13 +138,19 @@
       '/recovery',
   );
 
-  function recoveryArticleHref(articleId: string): string {
-    return buildReaderArticleHref(articleId, { from: recoverySource });
+  function recoveryArticleHref(
+    articleId: string,
+    options: { queued?: boolean } = {},
+  ): string {
+    return buildReaderArticleHref(articleId, {
+      from: recoverySource,
+      queued: options.queued,
+    });
   }
 
-  function writeRecoveryReaderQueue(): void {
+  function writeRecoveryReaderQueue(): ReaderQueue | null {
     try {
-      const serialized = serializeReaderQueue({
+      const queue = normalizeReaderQueue({
         ids: articles.map((item) => item.id),
         source: recoverySource,
         pagination:
@@ -156,11 +165,14 @@
               }
             : null,
       });
-      if (serialized) {
-        sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
-      }
+      if (!queue) return null;
+      const serialized = serializeReaderQueue(queue);
+      if (!serialized) return null;
+      sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
+      return queue;
     } catch {
       // Direct reader navigation still works without session storage.
+      return null;
     }
   }
 
@@ -629,8 +641,9 @@
     event: MouseEvent,
     article: RecoveryArticle,
   ) {
-    writeRecoveryReaderQueue();
+    const writtenQueue = writeRecoveryReaderQueue();
     if (
+      event.defaultPrevented ||
       event.button !== 0 ||
       event.metaKey ||
       event.ctrlKey ||
@@ -659,7 +672,14 @@
           thumbs_down: article.thumbsDown,
         },
       );
+      return;
     }
+    event.preventDefault();
+    await goto(
+      recoveryArticleHref(article.id, {
+        queued: canSkipServerNeighbors(writtenQueue, article.id),
+      }),
+    );
   }
 
   async function removeArticlesAndRefocus(

@@ -14,6 +14,7 @@ import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
+import { validateStreamOrigin } from '#lib/reader-queue.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
 
@@ -79,7 +80,12 @@ function shouldExtractImmediatelyInAppMode(
   return contentLength <= summaryLength;
 }
 
-export const load: PageServerLoad = async ({ params, locals, url }) => {
+export const load: PageServerLoad = async ({
+  params,
+  locals,
+  url,
+  isDataRequest,
+}) => {
   if (!locals.sessionId) {
     throw error(401, 'Unauthorized');
   }
@@ -143,16 +149,24 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
 
   // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
   // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
-  const { neighbors, returnPath } = resolveStreamNeighbors(
-    db,
-    {
-      id: String(article.id),
-      feed_id: String(article.feed_id),
-      published_at: (article.published_at as number | null) ?? null,
-      fetched_at: (article.fetched_at as number | null) ?? null,
-    },
-    url.searchParams.get('from'),
-  );
+  // Skip server neighbor SQL when an active client queue drives a `/__data.json` transition.
+  const rawFrom = url.searchParams.get('from');
+  const { neighbors, returnPath } =
+    isDataRequest && url.searchParams.get('queued') === '1'
+      ? {
+          neighbors: { previous: null, next: null },
+          returnPath: validateStreamOrigin(rawFrom) ?? '/',
+        }
+      : resolveStreamNeighbors(
+          db,
+          {
+            id: String(article.id),
+            feed_id: String(article.feed_id),
+            published_at: (article.published_at as number | null) ?? null,
+            fetched_at: (article.fetched_at as number | null) ?? null,
+          },
+          rawFrom,
+        );
 
   if (!article.hidden && !article.rejected && !article.thumbs_down) {
     recordInteraction(params.id, 'open');
