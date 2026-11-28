@@ -118,6 +118,9 @@
         background: #020617;
         border: 1px solid #334155;
       }
+      .article-body [id] {
+        scroll-margin-top: 1.5rem;
+      }
       .feed {
         margin: 0 0 0.5rem;
         color: #94a3b8;
@@ -256,10 +259,21 @@
         const SAFE_TAGS = new Set([
           'P',
           'BR',
+          'HR',
           'STRONG',
           'EM',
           'B',
           'I',
+          'SUP',
+          'SUB',
+          'SPAN',
+          'DIV',
+          'SECTION',
+          'DETAILS',
+          'SUMMARY',
+          'DL',
+          'DT',
+          'DD',
           'CODE',
           'PRE',
           'BLOCKQUOTE',
@@ -270,6 +284,8 @@
           'H2',
           'H3',
           'H4',
+          'H5',
+          'H6',
           'A',
           'IMG',
           'FIGURE',
@@ -281,6 +297,112 @@
           'TH',
           'TD',
         ]);
+
+        const USER_CONTENT_ID_PREFIX = 'user-content-';
+        const SAFE_ANCHOR_TOKEN_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]*$/u;
+        const MAX_ANCHOR_TOKEN_LENGTH = 200;
+
+        function normalizeUserContentId(raw) {
+          if (!raw) return null;
+          let token = String(raw).trim();
+          while (token.toLowerCase().startsWith(USER_CONTENT_ID_PREFIX)) {
+            token = token.slice(USER_CONTENT_ID_PREFIX.length);
+          }
+          if (
+            !token ||
+            token.length > MAX_ANCHOR_TOKEN_LENGTH ||
+            !SAFE_ANCHOR_TOKEN_RE.test(token)
+          ) {
+            return null;
+          }
+          return USER_CONTENT_ID_PREFIX + token;
+        }
+
+        function extractSameDocumentFragment(rawHref, baseUrl) {
+          const trimmed = String(rawHref || '').trim();
+          if (!trimmed) return null;
+          if (trimmed.startsWith('#')) {
+            return trimmed.slice(1);
+          }
+          if (!baseUrl || !trimmed.includes('#')) return null;
+          try {
+            const base = new URL(baseUrl);
+            if (base.protocol !== 'http:' && base.protocol !== 'https:') {
+              return null;
+            }
+            const resolved = new URL(trimmed, base);
+            if (
+              resolved.protocol === base.protocol &&
+              resolved.host === base.host &&
+              resolved.pathname === base.pathname &&
+              resolved.search === base.search
+            ) {
+              const hashIndex = trimmed.indexOf('#');
+              return resolved.hash
+                ? resolved.hash.slice(1)
+                : trimmed.slice(hashIndex + 1);
+            }
+          } catch {
+            return null;
+          }
+          return null;
+        }
+
+        function normalizeFragmentHref(rawHref, baseUrl) {
+          const rawFragment = extractSameDocumentFragment(rawHref, baseUrl);
+          if (!rawFragment) return null;
+          let decoded = rawFragment;
+          try {
+            decoded = decodeURIComponent(rawFragment);
+          } catch {
+            // Keep raw fragment when percent-encoding is malformed.
+          }
+          const normalizedId = normalizeUserContentId(decoded);
+          return normalizedId ? '#' + normalizedId : null;
+        }
+
+        function slugifyHeadingText(text) {
+          const slug = String(text || '')
+            .toLowerCase()
+            .trim()
+            .replace(/['’]/g, '')
+            .replace(/[^\p{L}\p{N}]+/gu, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 80)
+            .replace(/-+$/g, '');
+          return slug || 'section';
+        }
+
+        function assignOfflineHeadingIds(container) {
+          const headings = Array.from(
+            container.querySelectorAll('h1, h2, h3, h4'),
+          );
+          if (!headings.length) return;
+          const headingSet = new Set(headings);
+          const usedIds = new Set();
+          for (const el of container.querySelectorAll('[id]')) {
+            if (headingSet.has(el)) continue;
+            const existing = normalizeUserContentId(el.getAttribute('id'));
+            if (existing) usedIds.add(existing);
+          }
+          for (const el of headings) {
+            const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (!text) continue;
+            const existing = normalizeUserContentId(el.getAttribute('id'));
+            const baseId =
+              existing ||
+              normalizeUserContentId(slugifyHeadingText(text)) ||
+              USER_CONTENT_ID_PREFIX + 'section';
+            let finalId = baseId;
+            if (usedIds.has(finalId)) {
+              let suffix = 2;
+              while (usedIds.has(baseId + '-' + suffix)) suffix += 1;
+              finalId = baseId + '-' + suffix;
+            }
+            usedIds.add(finalId);
+            el.setAttribute('id', finalId);
+          }
+        }
 
         function resolveSafeUrl(raw, baseUrl) {
           if (!raw) return null;
@@ -312,11 +434,29 @@
           const container = SAFE_TAGS.has(tag)
             ? document.createElement(tag.toLowerCase())
             : document.createDocumentFragment();
+          if (container instanceof HTMLElement) {
+            const rawId =
+              node.getAttribute('id') ||
+              (tag === 'A' ? node.getAttribute('name') : null);
+            const safeId = normalizeUserContentId(rawId);
+            if (safeId) {
+              container.setAttribute('id', safeId);
+            }
+          }
           if (tag === 'A' && container instanceof HTMLElement) {
-            const safeHref = resolveSafeUrl(node.getAttribute('href'), baseUrl);
-            if (safeHref) {
-              container.setAttribute('href', safeHref);
-              container.setAttribute('rel', 'noopener noreferrer');
+            const rawHref = node.getAttribute('href');
+            if (extractSameDocumentFragment(rawHref, baseUrl) !== null) {
+              const safeFragment = normalizeFragmentHref(rawHref, baseUrl);
+              if (safeFragment) {
+                container.setAttribute('href', safeFragment);
+              }
+            } else {
+              const safeHref = resolveSafeUrl(rawHref, baseUrl);
+              if (safeHref) {
+                container.setAttribute('href', safeHref);
+                container.setAttribute('target', '_blank');
+                container.setAttribute('rel', 'noopener noreferrer');
+              }
             }
           } else if (tag === 'IMG' && container instanceof HTMLElement) {
             const safeSrc = resolveSafeUrl(
@@ -355,6 +495,7 @@
             const clean = sanitizeDomNode(child, baseUrl);
             if (clean) container.append(clean);
           }
+          assignOfflineHeadingIds(container);
           if (
             !container.textContent?.trim() &&
             !container.querySelector('img')
@@ -504,7 +645,7 @@
           ? 'Offline article'
           : titles[path] || 'Offline library';
         for (const link of document.querySelectorAll('nav a')) {
-          if (new URL(link.href).pathname === path)
+          if (new URL(link.href, window.location.origin).pathname === path)
             link.setAttribute('aria-current', 'page');
         }
 
@@ -551,6 +692,40 @@
           }
         }
 
+        function scrollOfflineAnchor(container, rawHref, baseUrl, smooth) {
+          const normalizedHref = normalizeFragmentHref(rawHref, baseUrl);
+          if (!normalizedHref) return false;
+          const targetId = normalizedHref.slice(1);
+          const escaped =
+            typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+              ? CSS.escape(targetId)
+              : targetId.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+          const target = container.querySelector('#' + escaped);
+          if (!target) return false;
+          let ancestor = target.parentElement;
+          while (ancestor && ancestor !== container) {
+            if (
+              ancestor.tagName === 'DETAILS' &&
+              !ancestor.hasAttribute('open')
+            ) {
+              ancestor.setAttribute('open', '');
+            }
+            ancestor = ancestor.parentElement;
+          }
+          const prefersReduced =
+            window.matchMedia &&
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          target.scrollIntoView({
+            behavior: smooth && !prefersReduced ? 'smooth' : 'auto',
+            block: 'start',
+          });
+          if (!target.hasAttribute('tabindex')) {
+            target.setAttribute('tabindex', '-1');
+          }
+          target.focus({ preventScroll: true });
+          return true;
+        }
+
         function renderReader(articles, database, scope) {
           results.replaceChildren();
           const id = decodeURIComponent(path.slice('/articles/'.length));
@@ -568,11 +743,35 @@
           const body = document.createElement('div');
           body.className = 'article-body';
           renderRichBody(body, article.content || article.summary, article.url);
+          body.addEventListener('click', (event) => {
+            if (
+              event.defaultPrevented ||
+              event.button !== 0 ||
+              event.metaKey ||
+              event.ctrlKey ||
+              event.shiftKey ||
+              event.altKey
+            ) {
+              return;
+            }
+            const target =
+              event.target instanceof Element ? event.target : null;
+            const anchor = target ? target.closest('a') : null;
+            if (!anchor) return;
+            const href = anchor.getAttribute('href') || '';
+            if (extractSameDocumentFragment(href, article.url) !== null) {
+              event.preventDefault();
+              scrollOfflineAnchor(body, href, article.url, true);
+            }
+          });
           const rerenderReader = () => renderReader(articles, database, scope);
           results.append(
             body,
             createActionBar(database, scope, article, rerenderReader),
           );
+          if (window.location.hash) {
+            scrollOfflineAnchor(body, window.location.hash, article.url, false);
+          }
         }
 
         function renderDigest(digests) {

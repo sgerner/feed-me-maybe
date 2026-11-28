@@ -99,12 +99,44 @@ export function normalizeUserContentId(
   return `${USER_CONTENT_ID_PREFIX}${token}`;
 }
 
+export function extractSameDocumentFragment(
+  rawHref: string | null | undefined,
+  baseUrl?: string,
+): string | null {
+  const trimmed = rawHref?.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('#')) {
+    return trimmed.slice(1);
+  }
+  if (!baseUrl || !trimmed.includes('#')) return null;
+  try {
+    const base = new URL(baseUrl);
+    if (base.protocol !== 'http:' && base.protocol !== 'https:') {
+      return null;
+    }
+    const resolved = new URL(trimmed, base);
+    if (
+      resolved.protocol === base.protocol &&
+      resolved.host === base.host &&
+      resolved.pathname === base.pathname &&
+      resolved.search === base.search
+    ) {
+      const hashIndex = trimmed.indexOf('#');
+      return resolved.hash
+        ? resolved.hash.slice(1)
+        : trimmed.slice(hashIndex + 1);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export function normalizeFragmentHref(
   rawHref: string | null | undefined,
+  baseUrl?: string,
 ): string | undefined {
-  const trimmed = rawHref?.trim();
-  if (!trimmed || !trimmed.startsWith('#')) return undefined;
-  const rawFragment = trimmed.slice(1);
+  const rawFragment = extractSameDocumentFragment(rawHref, baseUrl);
   if (!rawFragment) return undefined;
   let decoded = rawFragment;
   try {
@@ -486,9 +518,9 @@ export function sanitizeHtml(
 
     if (tagName === 'a') {
       const rawHref = attrs.href?.trim();
-      const isFragment = Boolean(rawHref && rawHref.startsWith('#'));
+      const isFragment = extractSameDocumentFragment(rawHref, baseUrl) !== null;
       if (isFragment) {
-        const normalizedFragment = normalizeFragmentHref(rawHref);
+        const normalizedFragment = normalizeFragmentHref(rawHref, baseUrl);
         if (normalizedFragment) {
           attrs.href = normalizedFragment;
         } else {
@@ -610,9 +642,9 @@ export function formatContent(
     const renderedText = this.parser
       ? this.parser.parseInline(tokens)
       : linkText;
-    const isFragment = Boolean(href?.trim().startsWith('#'));
+    const isFragment = extractSameDocumentFragment(href, baseUrl) !== null;
     if (isFragment) {
-      const normalizedFragment = normalizeFragmentHref(href);
+      const normalizedFragment = normalizeFragmentHref(href, baseUrl);
       const hrefAttr = normalizedFragment
         ? ` href="${escapeAttribute(normalizedFragment)}"`
         : '';

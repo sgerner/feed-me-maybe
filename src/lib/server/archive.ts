@@ -1,7 +1,10 @@
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
 import {
+  decodeHtmlEntities as decodeFormatEntities,
+  extractSameDocumentFragment,
   formatContent,
+  normalizeFragmentHref,
   sanitizeHtml as sanitizeContent,
 } from '../utils/format';
 import {
@@ -252,14 +255,37 @@ function extractTitleFromHtml(html: string, fallback: string): string {
   return fallback;
 }
 
-function absolutizeUrls(html: string, baseUrl: string): string {
+function absolutizeUrls(
+  html: string,
+  baseUrl: string,
+  originalUrl?: string,
+): string {
   const attrRegex = /\b(href|src|poster)=("([^"]*)"|'([^']*)')/gi;
   return html.replace(
     attrRegex,
     (_match, attrName, _value, doubleQuoted, singleQuoted) => {
       const raw = (doubleQuoted || singleQuoted || '').trim();
+      if (!raw) {
+        return `${attrName}="${raw}"`;
+      }
+
+      if (String(attrName).toLowerCase() === 'href') {
+        const decoded = decodeFormatEntities(raw);
+        if (
+          extractSameDocumentFragment(decoded, baseUrl) !== null ||
+          (originalUrl &&
+            extractSameDocumentFragment(decoded, originalUrl) !== null)
+        ) {
+          const normalized =
+            normalizeFragmentHref(decoded, baseUrl) ??
+            (originalUrl
+              ? normalizeFragmentHref(decoded, originalUrl)
+              : undefined);
+          return `${attrName}="${normalized ?? '#'}"`;
+        }
+      }
+
       if (
-        !raw ||
         raw.startsWith('#') ||
         raw.startsWith('mailto:') ||
         raw.startsWith('tel:') ||
@@ -702,8 +728,15 @@ export function validateCssSelector(
   return { valid: true, normalized };
 }
 
-function normalizeContent(html: string, baseUrl: string): string {
-  return sanitizeContent(absolutizeUrls(html, baseUrl), baseUrl);
+function normalizeContent(
+  html: string,
+  baseUrl: string,
+  originalUrl?: string,
+): string {
+  return sanitizeContent(
+    absolutizeUrls(html, baseUrl, originalUrl),
+    originalUrl ?? baseUrl,
+  );
 }
 
 export function extractWithCssSelector(
@@ -764,6 +797,7 @@ export function extractWithCssSelector(
 function extractWithReadability(
   html: string,
   pageUrl: string,
+  originalUrl?: string,
 ): { title: string; content: string } | null {
   try {
     const { document } = parseHTML(html);
@@ -772,7 +806,7 @@ function extractWithReadability(
     if (!article || !article.content) return null;
     return {
       title: article.title || '',
-      content: normalizeContent(article.content, pageUrl),
+      content: normalizeContent(article.content, pageUrl, originalUrl),
     };
   } catch {
     return null;
@@ -805,11 +839,12 @@ function extractWithFallback(
   html: string,
   pageUrl: string,
   fallbackTitle: string,
+  originalUrl?: string,
 ): { title: string; content: string; imageUrl?: string } | null {
   const title = extractTitleFromHtml(html, fallbackTitle);
   const imageUrl = extractImageFromHtml(html, pageUrl);
   const extractedHtml = extractCandidateHtml(html);
-  const content = normalizeContent(extractedHtml, pageUrl);
+  const content = normalizeContent(extractedHtml, pageUrl, originalUrl);
   if (!content.trim()) return null;
   return { title, content, imageUrl };
 }
@@ -852,13 +887,14 @@ async function extractFromSnapshotPage(
   html: string,
   pageUrl: string,
   fallbackTitle: string,
+  originalUrl?: string,
 ): Promise<ArchivedArticle | null> {
   if (isCloudflareChallenge(html)) return null;
   const title = extractTitleFromHtml(html, fallbackTitle);
   const imageUrl = extractImageFromHtml(html, pageUrl);
 
   // Try Readability first for clean extraction
-  const readability = extractWithReadability(html, pageUrl);
+  const readability = extractWithReadability(html, pageUrl, originalUrl);
   if (readability?.content && !isGarbageContent(readability.content)) {
     return {
       archiveUrl: pageUrl,
@@ -869,7 +905,12 @@ async function extractFromSnapshotPage(
   }
 
   // Fallback to regex extraction
-  const fallback = extractWithFallback(html, pageUrl, fallbackTitle);
+  const fallback = extractWithFallback(
+    html,
+    pageUrl,
+    fallbackTitle,
+    originalUrl,
+  );
   if (fallback && !isGarbageContent(fallback.content)) {
     return {
       archiveUrl: pageUrl,
@@ -900,6 +941,7 @@ async function tryArchiveMirror(
       searchPage.html,
       searchPage.url,
       fallbackTitle,
+      originalUrl,
     );
     if (result) {
       return result;
@@ -939,6 +981,7 @@ async function tryArchiveMirror(
           snapshotPage.html,
           snapshotPage.url,
           fallbackTitle,
+          originalUrl,
         );
         if (result) {
           return result;

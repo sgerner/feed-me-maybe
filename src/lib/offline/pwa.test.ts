@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import vm from 'node:vm';
+import { parseHTML } from 'linkedom';
+import { describe, expect, it, vi } from 'vitest';
 
 const root = process.cwd();
 
@@ -77,5 +79,182 @@ describe('offline PWA contract', () => {
     expect(offlinePage).toContain('<a href="/saved">Saved</a>');
     expect(offlinePage).toContain('<a href="/digest">Briefing</a>');
     expect(offlinePage).toContain('queueOfflineAction');
+  });
+
+  it('retains user-content-* IDs, rewrites same-article #fragment links, and scrolls .article-body locally in offline.html', async () => {
+    const offlineHtml = readFileSync(
+      resolve(root, 'static/offline.html'),
+      'utf8',
+    );
+    const scriptMatch = offlineHtml.match(/<script>([\s\S]*?)<\/script>/i);
+    expect(scriptMatch?.[1]).toBeTruthy();
+
+    const { window, document, HTMLElement, Element, Node } =
+      parseHTML(offlineHtml);
+    const scrolledTargets: string[] = [];
+    (
+      HTMLElement.prototype as unknown as Record<string, unknown>
+    ).scrollIntoView = function (this: HTMLElement) {
+      scrolledTargets.push(this.id);
+    };
+    (HTMLElement.prototype as unknown as Record<string, unknown>).focus =
+      vi.fn();
+
+    const articleRecord = {
+      id: 'art-offline-1',
+      scope: 'admin',
+      cacheVersion: 'v1',
+      url: 'https://publisher.example.com/essays/deep-dive',
+      title: 'Offline Footnotes',
+      read: true,
+      saved: false,
+      hidden: false,
+      thumbs_down: false,
+      content: [
+        '<h2 id="heading">Clobber Attempt</h2>',
+        '<h2>Benchmarks</h2>',
+        '<p>Claim <sup id="fnref1"><a id="cite-1" href="/essays/deep-dive#fn1">[1]</a></sup> and <a id="cite-2" href="https://publisher.example.com/essays/deep-dive#fn2">[2]</a> and <a id="ext-link" href="https://other.example.org/ref#fn1">ext</a>.</p>',
+        '<details><summary>Notes</summary><ol><li id="fn1">Note 1 <a id="back-1" href="#fnref1">↩</a></li><li id="fn2">Note 2</li></ol></details>',
+      ].join(''),
+    };
+
+    const fakeIndexedDb = {
+      open: () => {
+        const req: Record<string, unknown> = {
+          result: {
+            objectStoreNames: {
+              contains: (name: string) =>
+                name === 'meta' || name === 'articles' || name === 'digests',
+            },
+            transaction: () => {
+              const tx: Record<string, unknown> = {
+                objectStore: (storeName: string) => {
+                  if (storeName === 'meta') {
+                    return {
+                      get: () => ({ result: { value: 'admin' } }),
+                    };
+                  }
+                  if (storeName === 'articles') {
+                    return {
+                      getAll: () => ({ result: [articleRecord] }),
+                    };
+                  }
+                  return {
+                    getAll: () => ({ result: [] }),
+                  };
+                },
+              };
+              queueMicrotask(() => {
+                if (typeof tx.oncomplete === 'function') tx.oncomplete();
+              });
+              return tx;
+            },
+          },
+        };
+        queueMicrotask(() => {
+          if (typeof req.onsuccess === 'function') req.onsuccess();
+        });
+        return req;
+      },
+    };
+
+    class DomParserShim {
+      parseFromString(markup: string) {
+        return parseHTML(`<!doctype html><html><body>${markup}</body></html>`)
+          .document;
+      }
+    }
+
+    const fakeLocation = {
+      origin: 'http://localhost:4173',
+      pathname: '/articles/art-offline-1',
+      search: '',
+      hash: '#benchmarks',
+      reload: vi.fn(),
+    };
+
+    const fakeNavigator = { onLine: false };
+    const fakeCss = {
+      escape: (val: string) => val.replace(/[^a-zA-Z0-9_-]/g, '\\$&'),
+    };
+    const windowGlobal = new Proxy(
+      window as unknown as Record<string, unknown>,
+      {
+        get(target, prop) {
+          if (prop === 'location') return fakeLocation;
+          if (prop === 'navigator') return fakeNavigator;
+          if (prop === 'indexedDB') return fakeIndexedDb;
+          if (prop === 'DOMParser') return DomParserShim;
+          if (prop === 'CSS') return fakeCss;
+          if (prop === 'matchMedia') return () => ({ matches: true });
+          const val = target[prop as string];
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      },
+    );
+
+    vm.runInNewContext(scriptMatch![1], {
+      window: windowGlobal,
+      document,
+      location: fakeLocation,
+      navigator: fakeNavigator,
+      indexedDB: fakeIndexedDb,
+      DOMParser: DomParserShim,
+      HTMLElement,
+      Element,
+      Node,
+      CSS: fakeCss,
+      URL,
+      URLSearchParams,
+      Promise,
+      Set,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Date,
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+
+    const body = document.querySelector('.article-body')!;
+    expect(body).toBeTruthy();
+    expect(document.getElementById('heading')?.textContent).toBe(
+      'Offline Footnotes',
+    );
+    expect(body.querySelector('#user-content-heading')?.textContent).toBe(
+      'Clobber Attempt',
+    );
+    expect(body.querySelector('#user-content-benchmarks')?.textContent).toBe(
+      'Benchmarks',
+    );
+    expect(body.querySelector('#user-content-fnref1')?.tagName).toBe('SUP');
+    expect(body.querySelector('#user-content-fn1')?.tagName).toBe('LI');
+
+    const cite1 = body.querySelector('#user-content-cite-1')!;
+    const cite2 = body.querySelector('#user-content-cite-2')!;
+    const extLink = body.querySelector('#user-content-ext-link')!;
+    expect(cite1.getAttribute('href')).toBe('#user-content-fn1');
+    expect(cite1.getAttribute('target')).toBeNull();
+    expect(cite2.getAttribute('href')).toBe('#user-content-fn2');
+    expect(extLink.getAttribute('href')).toBe(
+      'https://other.example.org/ref#fn1',
+    );
+    expect(extLink.getAttribute('target')).toBe('_blank');
+
+    // Initial #benchmarks hash scrolled on render
+    expect(scrolledTargets).toContain('user-content-benchmarks');
+
+    // Clicking #user-content-fn1 opens <details>, prevents navigation, and scrolls locally
+    const clickEvent = new window.Event('click', {
+      bubbles: true,
+      cancelable: true,
+    }) as Event & { button: number };
+    Object.defineProperty(clickEvent, 'button', { value: 0 });
+    cite1.dispatchEvent(clickEvent);
+
+    expect(clickEvent.defaultPrevented).toBe(true);
+    expect(body.querySelector('details')?.hasAttribute('open')).toBe(true);
+    expect(scrolledTargets.at(-1)).toBe('user-content-fn1');
   });
 });

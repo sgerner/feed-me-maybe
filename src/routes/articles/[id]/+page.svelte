@@ -8,6 +8,7 @@
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     extractArticleHeadings,
+    extractSameDocumentFragment,
     formatContent,
     normalizeFragmentHref,
     normalizeUserContentId,
@@ -96,6 +97,7 @@
   let lightboxIndex = $state(0);
   let articleContentEl = $state<HTMLDivElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
+  let readerMoreActionsEl = $state<HTMLDivElement | null>(null);
   let lightboxBackdropEl = $state<HTMLDivElement | null>(null);
   let lightboxPreviouslyFocused: HTMLElement | null = null;
   let readerMoreOpen = $state(false);
@@ -112,6 +114,59 @@
   let loadFullTextController: AbortController | null = null;
   let activeArticleId = '';
   let restoringScroll = false;
+  let programmaticScroll = false;
+  let programmaticScrollMode: ScrollBehavior = 'auto';
+  let programmaticScrollTarget: number | null = null;
+  let programmaticScrollTimer: ReturnType<typeof setTimeout> | null = null;
+
+  type AnchorReturnState = {
+    scrollTop: number;
+    targetId: string;
+    triggerEl: HTMLElement | null;
+  };
+  let anchorReturn = $state<AnchorReturnState | null>(null);
+
+  function clearProgrammaticScroll(): void {
+    programmaticScroll = false;
+    programmaticScrollTarget = null;
+    if (programmaticScrollTimer !== null) {
+      clearTimeout(programmaticScrollTimer);
+      programmaticScrollTimer = null;
+    }
+  }
+
+  function beginProgrammaticScroll(
+    behavior: ScrollBehavior = 'smooth',
+    targetTop: number | null = null,
+    scrollEl?: HTMLElement | null,
+  ): void {
+    clearProgrammaticScroll();
+    programmaticScroll = true;
+    programmaticScrollMode = behavior;
+    programmaticScrollTarget =
+      targetTop !== null ? Math.round(targetTop) : null;
+    const timeoutMs = behavior === 'auto' ? 80 : 900;
+    if (behavior === 'smooth' && scrollEl) {
+      scrollEl.addEventListener('scrollend', clearProgrammaticScroll, {
+        once: true,
+      });
+    }
+    programmaticScrollTimer = setTimeout(() => {
+      programmaticScroll = false;
+      programmaticScrollTarget = null;
+      programmaticScrollTimer = null;
+    }, timeoutMs);
+  }
+
+  function closeReaderMoreMenu(): void {
+    readerMoreOpen = false;
+    if (typeof document !== 'undefined') {
+      const openMenu = document.querySelector<HTMLDetailsElement>(
+        '[data-reader-more][open]',
+      );
+      if (openMenu) openMenu.open = false;
+    }
+  }
 
   let readerQueue = $state<ReaderQueue | null>(null);
   let dismissedQueueIds = $state<string[]>([]);
@@ -239,7 +294,14 @@
     scrollTop: number,
     maxScroll: number,
   ): void {
-    if (!targetArticleId || restoringScroll) return;
+    if (
+      !targetArticleId ||
+      restoringScroll ||
+      programmaticScroll ||
+      anchorReturn !== null
+    ) {
+      return;
+    }
     try {
       const map = readProgressMap();
       if (scrollTop <= 0 && !map[targetArticleId]) return;
@@ -273,29 +335,51 @@
     if (typeof document === 'undefined') return;
     restoringScroll = true;
     await tick();
+    if (isReaderMode && articleContentEl) {
+      const headings = extractArticleHeadings(articleContentEl);
+      if (headings.length !== outlineHeadings.length) {
+        outlineHeadings = headings;
+      }
+      await tick();
+    }
     const main = document.querySelector<HTMLElement>('#main-content, main');
     if (!main) {
       restoringScroll = false;
       return;
     }
     main.scrollLeft = 0;
-    const savedProgress = readProgressMap()[targetArticleId];
-    const max = Math.max(0, main.scrollHeight - main.clientHeight);
-    if (
-      savedProgress &&
-      (savedProgress.scrollTop > 0 || savedProgress.ratio > 0)
-    ) {
-      const targetTop =
-        max > 0 && savedProgress.ratio > 0
-          ? Math.round(savedProgress.ratio * max)
-          : savedProgress.scrollTop;
-      main.scrollTop = Math.max(0, Math.min(max || targetTop, targetTop));
-    } else {
-      main.scrollTop = 0;
+    const rawHash = typeof window !== 'undefined' ? window.location.hash : '';
+    const normalizedHash = rawHash
+      ? normalizeFragmentHref(rawHash, article.url)
+      : undefined;
+    const scrolledToHash = Boolean(
+      normalizedHash &&
+      scrollToReaderAnchor(normalizedHash.slice(1), {
+        behavior: 'auto',
+        recordReturn: false,
+      }),
+    );
+    if (!scrolledToHash) {
+      const savedProgress = readProgressMap()[targetArticleId];
+      const max = Math.max(0, main.scrollHeight - main.clientHeight);
+      let nextTop = 0;
+      if (
+        savedProgress &&
+        (savedProgress.scrollTop > 0 || savedProgress.ratio > 0)
+      ) {
+        const targetTop =
+          max > 0 && savedProgress.ratio > 0
+            ? Math.round(savedProgress.ratio * max)
+            : savedProgress.scrollTop;
+        nextTop = Math.max(0, Math.min(max || targetTop, targetTop));
+      }
+      beginProgrammaticScroll('auto', nextTop, main);
+      main.scrollTop = nextTop;
     }
     const updatedMax = Math.max(0, main.scrollHeight - main.clientHeight);
     readingProgress =
       updatedMax > 0 ? Math.round((main.scrollTop / updatedMax) * 100) : 0;
+    syncActiveHeading(main);
     restoringScroll = false;
   }
 
@@ -406,6 +490,7 @@
       heroImageBroken = false;
       outlineHeadings = [];
       activeHeadingId = '';
+      anchorReturn = null;
       readerMoreOpen = false;
       lightboxOpen = false;
       lightboxIndex = 0;
@@ -549,7 +634,19 @@
       if (!main) return;
       const max = Math.max(0, main.scrollHeight - main.clientHeight);
       readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
-      saveArticleScrollProgress(article.id, main.scrollTop, max);
+      if (programmaticScroll) {
+        const atTarget =
+          programmaticScrollTarget !== null &&
+          Math.abs(main.scrollTop - programmaticScrollTarget) <= 2;
+        if (programmaticScrollMode === 'auto' && !atTarget) {
+          clearProgrammaticScroll();
+          saveArticleScrollProgress(article.id, main.scrollTop, max);
+        } else if (atTarget) {
+          clearProgrammaticScroll();
+        }
+      } else {
+        saveArticleScrollProgress(article.id, main.scrollTop, max);
+      }
       syncActiveHeading(main);
     };
 
@@ -557,12 +654,43 @@
 
     return () => {
       main?.removeEventListener('scroll', updateProgress);
+      clearProgrammaticScroll();
+      document.documentElement.style.removeProperty('--fmm-reader-more-offset');
       loadFullTextController?.abort();
       loadFullTextController = null;
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
       isSpeaking = false;
+    };
+  });
+
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    const menuOpen = readerMoreOpen;
+    const menuEl = readerMoreActionsEl;
+    if (!menuOpen || !menuEl) {
+      document.documentElement.style.removeProperty('--fmm-reader-more-offset');
+      return;
+    }
+    const syncMenuOffset = () => {
+      const height = menuEl.offsetHeight;
+      if (height > 0) {
+        document.documentElement.style.setProperty(
+          '--fmm-reader-more-offset',
+          `${height + 8}px`,
+        );
+      }
+    };
+    syncMenuOffset();
+    const observer =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(syncMenuOffset)
+        : null;
+    observer?.observe(menuEl);
+    return () => {
+      observer?.disconnect();
+      document.documentElement.style.removeProperty('--fmm-reader-more-offset');
     };
   });
 
@@ -775,7 +903,14 @@
     activeHeadingId = current;
   }
 
-  function scrollToReaderAnchor(rawId: string): boolean {
+  function scrollToReaderAnchor(
+    rawId: string,
+    options: {
+      behavior?: ScrollBehavior;
+      recordReturn?: boolean;
+      triggerEl?: HTMLElement | null;
+    } = {},
+  ): boolean {
     if (typeof document === 'undefined' || !readerArticleEl) return false;
     const normalizedId = normalizeUserContentId(rawId);
     if (!normalizedId) return false;
@@ -797,19 +932,54 @@
     const prefersReducedMotion =
       typeof window !== 'undefined' &&
       Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
+    const behavior: ScrollBehavior =
+      options.behavior ?? (prefersReducedMotion ? 'auto' : 'smooth');
 
     if (main) {
+      const originScrollTop = main.scrollTop;
       const mainRect = main.getBoundingClientRect();
       const targetRect = targetEl.getBoundingClientRect();
       const scrollMarginTop =
         Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) || 40;
+      const max = Math.max(0, main.scrollHeight - main.clientHeight);
       const nextTop = Math.max(
         0,
-        main.scrollTop + (targetRect.top - mainRect.top) - scrollMarginTop,
+        Math.min(
+          max || Infinity,
+          originScrollTop + (targetRect.top - mainRect.top) - scrollMarginTop,
+        ),
       );
-      main.scrollTo({ top: nextTop, behavior });
+
+      if (options.recordReturn) {
+        if (anchorReturn !== null) {
+          if (Math.abs(nextTop - anchorReturn.scrollTop) <= 80) {
+            beginProgrammaticScroll(behavior, nextTop, main);
+            anchorReturn = null;
+          } else {
+            beginProgrammaticScroll(behavior, nextTop, main);
+            anchorReturn = { ...anchorReturn, targetId: normalizedId };
+          }
+        } else if (Math.abs(nextTop - originScrollTop) >= 4) {
+          beginProgrammaticScroll(behavior, nextTop, main);
+          anchorReturn = {
+            scrollTop: Math.round(originScrollTop),
+            targetId: normalizedId,
+            triggerEl: options.triggerEl ?? null,
+          };
+        } else {
+          beginProgrammaticScroll(behavior, nextTop, main);
+        }
+      } else {
+        beginProgrammaticScroll(behavior, nextTop, main);
+      }
+
+      if (behavior === 'auto') {
+        main.scrollTop = nextTop;
+      } else {
+        main.scrollTo({ top: nextTop, behavior });
+      }
     } else {
+      beginProgrammaticScroll(behavior, null, null);
       targetEl.scrollIntoView({ behavior, block: 'start' });
     }
 
@@ -824,6 +994,60 @@
     return true;
   }
 
+  function returnToReadingPosition(): void {
+    if (!anchorReturn) return;
+    const { scrollTop: savedScrollTop, triggerEl } = anchorReturn;
+    anchorReturn = null;
+    const main = document.querySelector<HTMLElement>('#main-content, main');
+    if (main) {
+      const max = Math.max(0, main.scrollHeight - main.clientHeight);
+      const nextTop = Math.max(0, Math.min(max, savedScrollTop));
+      beginProgrammaticScroll('auto', nextTop, main);
+      main.scrollTop = nextTop;
+      readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
+      syncActiveHeading(main);
+    }
+    if (triggerEl?.isConnected) {
+      triggerEl.focus({ preventScroll: true });
+    }
+  }
+
+  async function jumpToReaderOutline(): Promise<void> {
+    closeReaderMoreMenu();
+    if (!outlineOpen) {
+      outlineOpen = true;
+      await tick();
+    }
+    const outlineListEl = document.getElementById('reader-outline-list');
+    if (!outlineListEl) return;
+    const main = document.querySelector<HTMLElement>('#main-content, main');
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
+
+    if (main) {
+      const mainRect = main.getBoundingClientRect();
+      const targetEl = outlineListEl.closest('nav') ?? outlineListEl;
+      const targetRect = targetEl.getBoundingClientRect();
+      const nextTop = Math.max(
+        0,
+        main.scrollTop + (targetRect.top - mainRect.top) - 16,
+      );
+      beginProgrammaticScroll(behavior, nextTop, main);
+      if (behavior === 'auto') {
+        main.scrollTop = nextTop;
+      } else {
+        main.scrollTo({ top: nextTop, behavior });
+      }
+    } else {
+      beginProgrammaticScroll(behavior, null, null);
+      outlineListEl.scrollIntoView({ behavior, block: 'start' });
+    }
+    const firstLink = outlineListEl.querySelector<HTMLElement>('a[href]');
+    firstLink?.focus({ preventScroll: true });
+  }
+
   function handleOutlineLinkClick(event: MouseEvent, headingId: string): void {
     if (
       event.defaultPrevented ||
@@ -836,7 +1060,8 @@
       return;
     }
     event.preventDefault();
-    scrollToReaderAnchor(headingId);
+    anchorReturn = null;
+    scrollToReaderAnchor(headingId, { recordReturn: false });
   }
 
   $effect(() => {
@@ -877,12 +1102,15 @@
       const anchor = target?.closest('a');
       if (!anchor) return;
       const rawHref = anchor.getAttribute('href')?.trim();
-      if (!rawHref || !rawHref.startsWith('#')) return;
+      if (extractSameDocumentFragment(rawHref, article.url) === null) return;
 
       event.preventDefault();
-      const normalizedHref = normalizeFragmentHref(rawHref);
+      const normalizedHref = normalizeFragmentHref(rawHref, article.url);
       if (!normalizedHref) return;
-      scrollToReaderAnchor(normalizedHref.slice(1));
+      scrollToReaderAnchor(normalizedHref.slice(1), {
+        recordReturn: true,
+        triggerEl: anchor,
+      });
     };
 
     container.addEventListener('click', onReaderClick);
@@ -1800,7 +2028,7 @@
             {#if outlineOpen}
               <ol
                 id="reader-outline-list"
-                class="max-h-60 overflow-y-auto border-t px-2 py-2 text-sm"
+                class="max-h-60 scroll-mt-14 overflow-y-auto border-t px-2 py-2 text-sm"
                 style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
               >
                 {#each outlineHeadings as heading (heading.id)}
@@ -2014,6 +2242,36 @@
     </div>
   {/if}
 
+  {#if isReaderMode && anchorReturn && !readerMoreOpen && !lightboxOpen}
+    <button
+      type="button"
+      class="reader-return-pill"
+      data-reader-return-pill
+      data-no-reader-swipe
+      onclick={returnToReadingPosition}
+      aria-label="Back to reading position"
+      in:fly={{ y: 10, duration: 180 }}
+      out:fade={{ duration: 120 }}
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="15"
+        height="15"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2.25"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M9 14 4 9l5-5" />
+        <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" />
+      </svg>
+      <span>Back to reading</span>
+    </button>
+  {/if}
+
   <div
     class="reader-action-bar"
     role="group"
@@ -2217,6 +2475,7 @@
 
       <div
         id="reader-more-actions"
+        bind:this={readerMoreActionsEl}
         class="absolute bottom-full left-1/2 z-40 mb-2 flex w-[min(24rem,calc(100vw-1rem))] -translate-x-1/2 flex-col items-stretch justify-start gap-1 overflow-y-auto overscroll-contain rounded-sm border p-2 shadow-2xl backdrop-blur-xl"
         role="group"
         aria-label="Additional reader controls"
@@ -2232,7 +2491,10 @@
               ? '!text-primary-400 !bg-primary-500/10 !border-primary-500/30'
               : ''}"
             disabled={Boolean(pendingAction) || reactionsLocked}
-            onclick={() => interact('thumbs_up')}
+            onclick={() => {
+              closeReaderMoreMenu();
+              void interact('thumbs_up');
+            }}
             aria-label={liked ? 'Remove like' : 'Like article'}
             aria-pressed={liked}
             title={liked ? 'Remove like' : 'Like'}
@@ -2258,7 +2520,10 @@
               ? '!text-error-400 !bg-error-500/10 !border-error-500/30'
               : ''}"
             disabled={Boolean(pendingAction) || reactionsLocked}
-            onclick={() => interact('thumbs_down')}
+            onclick={() => {
+              closeReaderMoreMenu();
+              void interact('thumbs_down');
+            }}
             aria-label="Dislike and hide article"
             aria-pressed={disliked}
             title="Dislike and hide"
@@ -2298,10 +2563,45 @@
             >
           </div>
 
+          {#if hasOutline}
+            <button
+              type="button"
+              class="action-btn min-h-11 px-3 rounded-full"
+              onclick={() => void jumpToReaderOutline()}
+              aria-controls="reader-outline-list"
+              aria-label="Jump to outline"
+              title="Jump to table of contents"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <line x1="8" y1="6" x2="21" y2="6" />
+                <line x1="8" y1="12" x2="21" y2="12" />
+                <line x1="8" y1="18" x2="21" y2="18" />
+                <line x1="3" y1="6" x2="3.01" y2="6" />
+                <line x1="3" y1="12" x2="3.01" y2="12" />
+                <line x1="3" y1="18" x2="3.01" y2="18" />
+              </svg>
+              <span class="ml-1.5">Outline ({outlineHeadings.length})</span>
+            </button>
+          {/if}
+
           <button
             type="button"
             class="action-btn min-h-11 px-3 rounded-full"
-            onclick={speakArticle}
+            onclick={() => {
+              closeReaderMoreMenu();
+              speakArticle();
+            }}
             aria-pressed={isSpeaking}
             aria-label={isSpeaking
               ? 'Stop reading aloud'
@@ -2331,6 +2631,7 @@
           href={sourceHref}
           target="_blank"
           rel="noopener noreferrer"
+          onclick={closeReaderMoreMenu}
           class="action-btn min-h-11 px-3 rounded-full no-underline hover:!text-primary-300"
           aria-label={mode === 'archive'
             ? 'Open archived source'
@@ -2366,7 +2667,10 @@
             ? '!text-success-400 hover:!text-success-300'
             : 'hover:!text-error-400'}"
           disabled={Boolean(pendingAction)}
-          onclick={() => interact('hide')}
+          onclick={() => {
+            closeReaderMoreMenu();
+            void interact('hide');
+          }}
           aria-label={canRestore ? 'Restore article' : 'Hide article'}
           aria-pressed={explicitlyHidden}
           title={canRestore ? 'Restore Article' : 'Hide Article'}
