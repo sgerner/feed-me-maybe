@@ -307,6 +307,57 @@ describe('parseRedditPost', () => {
       'https://www.reddit.com/r/a/comments/orig/original_post/',
     );
   });
+
+  it('strips escaped script, img, and wrapper markup from selftext_html and body_html while keeping double-escaped generics intact', async () => {
+    const { formatContent } = await import('#lib/utils/format.ts');
+
+    const selfPost = parseRedditPost({
+      id: 'html1',
+      title: 'Rust Generics on Reddit',
+      permalink: '/r/rust/comments/html1/rust_generics/',
+      is_self: true,
+      selftext: '',
+      selftext_html:
+        '&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;img src="https://example.com/a.png"&gt;&lt;p&gt;Prefer &lt;code&gt;Vec&amp;lt;String&amp;gt;&lt;/code&gt; &amp;amp; check &lt;code&gt;a &amp;lt; b&lt;/code&gt;&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;',
+    });
+    expect(selfPost.content).toBe('Prefer Vec&lt;String&gt; & check a &lt; b');
+    expect(selfPost.content).not.toContain('script');
+    expect(selfPost.content).not.toContain('<img');
+    expect(selfPost.summary).toBe('Prefer Vec&lt;String&gt; & check a &lt; b');
+
+    const imageOnlyPost = parseRedditPost({
+      id: 'html2',
+      title: 'Image Only',
+      permalink: '/r/test/comments/html2/image_only/',
+      is_self: true,
+      selftext: '',
+      selftext_html: '&lt;img src="https://example.com/a.png"&gt;',
+    });
+    expect(imageOnlyPost.content).toBeUndefined();
+
+    const longComment = parseRedditPost(
+      {
+        id: 'com_html1',
+        author: 'dave',
+        subreddit: 'typescript',
+        link_title: 'Type Helpers',
+        permalink: '/r/typescript/comments/abc/type_helpers/com_html1/',
+        body: '',
+        body_html:
+          '&lt;div class="md"&gt;&lt;script&gt;bad()&lt;/script&gt;&lt;img src=x&gt;&lt;p&gt;Use &lt;code&gt;Promise&amp;lt;Result&amp;gt;&lt;/code&gt; ' +
+          'w'.repeat(560) +
+          '&lt;/p&gt;&lt;/div&gt;',
+      },
+      't1',
+    );
+    expect(longComment.content).toContain('Promise&lt;Result&gt;');
+    expect(longComment.content).not.toContain('script');
+    expect(longComment.content).not.toContain('<img');
+    expect(longComment.summary).toContain('Promise&lt;Result&gt;');
+    expect(formatContent(longComment.summary)).toContain(
+      'Promise&lt;Result&gt;',
+    );
+  });
 });
 
 describe('fetchRedditSource', () => {

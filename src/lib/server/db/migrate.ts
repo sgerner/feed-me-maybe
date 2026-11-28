@@ -752,6 +752,133 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 14,
+    name: 'repair_escaped_angle_fts_and_crawl_rows',
+    apply: (db) => {
+      const escapedAngleEntityRe = /&(?:amp;)*(?:lt|gt|#0*6[02]|#x0*3[ce]);/i;
+      const now = Date.now();
+      const revisionRow = db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'ranking_feedback_revision'",
+        )
+        .get() as { value: string | null } | undefined;
+      const parsedRevision = Number(revisionRow?.value || 0);
+      const revision =
+        Number.isSafeInteger(parsedRevision) && parsedRevision >= 0
+          ? parsedRevision
+          : 0;
+
+      const candidateRows = db
+        .prepare(
+          `
+            SELECT a.rowid AS row_id,
+                   a.id,
+                   a.summary,
+                   a.content,
+                   a.cleared_at,
+                   a.hidden,
+                   a.rejected,
+                   a.thumbs_down,
+                   f.enabled AS feed_enabled
+            FROM articles a
+            JOIN feeds f ON f.id = a.feed_id
+            WHERE INSTR(COALESCE(a.summary, ''), '&') > 0
+               OR INSTR(COALESCE(a.content, ''), '&') > 0
+          `,
+        )
+        .all() as Array<{
+        row_id: number;
+        id: string;
+        summary: string | null;
+        content: string | null;
+        cleared_at: number | null;
+        hidden: number | null;
+        rejected: number | null;
+        thumbs_down: number | null;
+        feed_enabled: number | null;
+      }>;
+
+      const deleteSearchRow = db.prepare(
+        'DELETE FROM article_search WHERE rowid = ?',
+      );
+      const insertSearchRow = db.prepare(
+        `
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT a.rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+                 strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+                 COALESCE(f.title, ''),
+                 TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          WHERE a.rowid = ?
+        `,
+      );
+      const queueRankingRefresh = db.prepare(
+        `
+          INSERT INTO ranking_refresh_queue
+            (article_id, requested_revision, heuristic_revision, not_before, created_at)
+          VALUES (?, ?, NULL, ?, ?)
+          ON CONFLICT(article_id) DO UPDATE SET
+            requested_revision = MAX(ranking_refresh_queue.requested_revision, excluded.requested_revision),
+            heuristic_revision = NULL,
+            not_before = MIN(ranking_refresh_queue.not_before, excluded.not_before)
+        `,
+      );
+      const markAiMetadataPending = db.prepare(
+        `
+          UPDATE article_ai_metadata
+          SET analysis_status = 'pending',
+              analysis_error = '',
+              processed_at = NULL
+          WHERE article_id = ?
+        `,
+      );
+
+      for (const row of candidateRows) {
+        if (
+          !escapedAngleEntityRe.test(row.summary || '') &&
+          !escapedAngleEntityRe.test(row.content || '')
+        ) {
+          continue;
+        }
+
+        deleteSearchRow.run(row.row_id);
+        insertSearchRow.run(row.row_id);
+        markAiMetadataPending.run(row.id);
+
+        if (
+          row.feed_enabled &&
+          row.cleared_at == null &&
+          !row.hidden &&
+          !row.rejected &&
+          !row.thumbs_down
+        ) {
+          queueRankingRefresh.run(row.id, revision, now, now);
+        }
+      }
+
+      db.prepare(
+        `
+          DELETE FROM jobs
+          WHERE type = 'article_crawl'
+            AND (
+              status = 'skipped'
+              OR (
+                status = 'completed'
+                AND (
+                  CASE WHEN json_valid(result) = 1
+                       THEN COALESCE(json_extract(result, '$.upgraded'), 0)
+                       ELSE 0 END = 0
+                  OR CASE WHEN json_valid(result) = 1
+                          THEN json_extract(result, '$.status') END IN ('skipped', 'unchanged')
+                )
+              )
+            )
+        `,
+      ).run();
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

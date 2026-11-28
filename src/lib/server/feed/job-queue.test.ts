@@ -1950,4 +1950,65 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('upgrades truncated articles when crawled publisher HTML contains escaped script blocks and generics', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { crawlAndSaveArticleFullText } = await import('./article-crawl');
+    const { searchArticles } = await import('#lib/server/search.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 90_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-crawl-escaped',
+      'https://crawl-escaped.example/rss',
+      'Security Engineering',
+      now,
+      now,
+    );
+
+    const teaser =
+      'Brief RSS teaser describing CSP nonce handling for inline script examples.';
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-crawl-escaped',
+      'feed-crawl-escaped',
+      'https://crawl-escaped.example/csp-guide',
+      'CSP Nonce Guide',
+      teaser,
+      `<p>${teaser}</p>`,
+      now,
+      now,
+      now,
+    );
+
+    const fetchPubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValueOnce({
+        title: 'CSP Nonce Guide',
+        content: `<p>First example: <code>&lt;script&gt;inlineOne()&lt;/script&gt;</code> followed by detailed explanation of <code>PolicySet&lt;NonceDirective&gt;</code> and crawlescapedscriptbody before closing example <code>&lt;script&gt;inlineTwo()&lt;/script&gt;</code>.</p>`,
+        imageUrl: undefined,
+      });
+
+    try {
+      const outcome = await crawlAndSaveArticleFullText('art-crawl-escaped', {
+        now: now + 100,
+      });
+      expect(outcome.status).toBe('upgraded');
+      expect(outcome.upgraded).toBe(true);
+
+      const hits = searchArticles({
+        query: 'crawlescapedscriptbody NonceDirective',
+        sort: 'relevance',
+      });
+      expect(hits.total).toBe(1);
+      expect(hits.articles[0].id).toBe('art-crawl-escaped');
+    } finally {
+      fetchPubSpy.mockRestore();
+    }
+  });
 });

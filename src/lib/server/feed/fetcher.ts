@@ -10,6 +10,7 @@ import {
 } from '#lib/server/network.ts';
 import {
   coerceText,
+  decodeHtmlEntities,
   normalizeTextArray,
   stripHtml,
 } from '#lib/server/normalization.ts';
@@ -105,7 +106,11 @@ export function attachLazySanitizedBodies(
             const clean = sanitizeHtml(bodies.rawSummary, bodies.summaryBase);
             const bounded =
               clean.length > 500
-                ? stripHtml(clean).slice(0, 500).trim()
+                ? stripHtml(clean)
+                    .slice(0, 500)
+                    .trim()
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
                 : clean;
             sanitizedSummary = bounded || undefined;
           }
@@ -424,6 +429,14 @@ function parseAtom(xml: string, baseUrl: string) {
     value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const text = (node: Element, name: string) =>
     children(node, name)[0]?.textContent?.trim();
+  const entityOnlyHtmlTagRe =
+    /<!--[\s\S]*?-->|<\/?(?:br|hr|img|wbr)\b[^>]*\/?>|<(a|abbr|b|bdi|bdo|blockquote|cite|code|del|dfn|div|em|h[1-6]|i|ins|kbd|mark|p|q|s|samp|script|small|span|strong|style|sub|sup|time|u|var)\b[^>]*>[\s\S]*?<\/\1\s*>/i;
+  const isEntityOnlyHtml = (value: string) => {
+    if (/<(?:!--|\/?[a-zA-Z!])/.test(value)) return false;
+    if (!/&(?:lt|gt|#0*6[02]|#x0*3[ce]);/i.test(value)) return false;
+    const decoded = decodeHtmlEntities(value);
+    return decoded !== value && entityOnlyHtmlTagRe.test(decoded);
+  };
   const atomPlainText = (node: Element, name: string) => {
     const element = children(node, name)[0];
     if (!element) return undefined;
@@ -434,7 +447,13 @@ function parseAtom(xml: string, baseUrl: string) {
     const content = element.textContent?.trim() || '';
     if (!content) return undefined;
     if (type === 'html') {
-      return stripHtml(content) || undefined;
+      const htmlContent = isEntityOnlyHtml(content)
+        ? decodeHtmlEntities(content)
+        : content;
+      return stripHtml(htmlContent) || undefined;
+    }
+    if (!type && isEntityOnlyHtml(content)) {
+      return stripHtml(decodeHtmlEntities(content)) || undefined;
     }
     return content;
   };

@@ -10,7 +10,7 @@ import {
   fetchSafe,
   readResponseText,
 } from '#lib/server/network.ts';
-import { stripHtml } from '#lib/server/normalization.ts';
+import { decodeHtmlEntities, stripHtml } from '#lib/server/normalization.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
 
 export type RedditKind =
@@ -242,22 +242,18 @@ export function extractBestRedditImage(post: any): string | undefined {
   return undefined;
 }
 
-function decodeHtmlEntities(str: string): string {
-  return str
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#x27;/g, "'")
-    .replace(/&#x2F;/g, '/')
-    .replace(/&#39;/g, "'")
-    .replace(/&#47;/g, '/');
+function escapeAngleBrackets(value: string): string {
+  return value.replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 function stripHtmlOrDecode(html: string | null | undefined): string | null {
   if (!html) return null;
-  // Reddit HTML entities are often escaped inside the JSON string.
-  return stripHtml(html) || null;
+  // Reddit JSON feeds entity-encode selftext_html and body_html once unless raw_json=1 is used.
+  const unwrapped = /<(?:!--|\/?[a-zA-Z!])/.test(html)
+    ? html
+    : decodeHtmlEntities(html);
+  const plain = stripHtml(unwrapped);
+  return plain ? escapeAngleBrackets(plain) : null;
 }
 
 function absolutizeRedditUrl(value: unknown): string | undefined {
@@ -275,7 +271,7 @@ function absolutizeRedditUrl(value: unknown): string | undefined {
 
 function capSummary(text: string): string {
   if (text.length <= 500) return text;
-  return stripHtml(text).slice(0, 500).trim();
+  return escapeAngleBrackets(stripHtml(text).slice(0, 500).trim());
 }
 
 export function parseRedditPost(post: any, kind?: string): FetchedItem {
@@ -352,7 +348,10 @@ function extractCommentsPreview(commentsListing: any): any[] | undefined {
       return {
         id: c.id,
         author: c.author,
-        body: c.body,
+        body:
+          (typeof c.body === 'string' && c.body) ||
+          stripHtmlOrDecode(c.body_html) ||
+          '',
         score: c.score,
         createdAt: c.created_utc
           ? new Date(c.created_utc * 1000).toISOString()

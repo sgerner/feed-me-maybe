@@ -879,4 +879,76 @@ describe('feed ingester identity and duplicate handling', () => {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
     }
   });
+
+  it('upgrades truncated articles on re-ingest when full feed HTML contains escaped script blocks and generics', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { searchArticles } = await import('#lib/server/search.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-escaped-upgrade',
+      'https://example.com/escaped.xml',
+      'Compiler Notes',
+      now,
+      now,
+    );
+
+    const teaser =
+      'Short teaser introducing inline script injection pitfalls in templates.';
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'escaped-script-1',
+          url: 'https://example.com/posts/escaped-script-1',
+          title: 'Template Escaping Deep Dive',
+          summary: teaser,
+          content: `<p>${teaser}</p>`,
+          categories: [],
+        },
+      ],
+    });
+
+    await ingestFeed({ feedId: 'feed-escaped-upgrade' });
+
+    const fullBody = `<p>${teaser}</p><p>Start with <code>&lt;script&gt;window.boot()&lt;/script&gt;</code> and notice how <code>TemplateBuf&lt;SafeChunk&gt;</code> preserves escapedscriptupgradeprose across paragraphs before <code>&lt;script src="/bundle.js"&gt;&lt;/script&gt;</code>.</p>`;
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'escaped-script-1',
+          url: 'https://example.com/posts/escaped-script-1',
+          title: 'Template Escaping Deep Dive',
+          summary: teaser,
+          content: fullBody,
+          categories: [],
+        },
+      ],
+    });
+
+    const res = await ingestFeed({
+      feedId: 'feed-escaped-upgrade',
+      force: true,
+    });
+    expect(res.success).toBe(true);
+    expect(res.articlesFound).toBe(1);
+
+    const storedContent = db
+      .prepare('SELECT content FROM articles WHERE guid = ?')
+      .pluck()
+      .get('escaped-script-1') as string;
+    expect(storedContent).toContain('escapedscriptupgradeprose');
+    expect(storedContent).toContain('TemplateBuf&lt;SafeChunk&gt;');
+
+    const hits = searchArticles({
+      query: 'escapedscriptupgradeprose SafeChunk',
+      sort: 'relevance',
+    });
+    expect(hits.total).toBe(1);
+  });
 });

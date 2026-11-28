@@ -565,4 +565,242 @@ describe('personal search engine', () => {
       searchArticles({ query: 'climate', sort: 'relevance' }).articles,
     ).toHaveLength(0);
   });
+
+  it('repairs escaped angle-bracket FTS5 rows, queues ranking/AI refreshes, and clears skipped crawls idempotently in Migration 14', async () => {
+    const { searchArticles } = await import('./search');
+    const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-tech',
+      'https://example.com/tech.xml',
+      'Systems Engineering',
+      'rust',
+      now,
+      now,
+    );
+
+    // Insert affected visible article, affected hidden/saved/read article, and unaffected article
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-escaped-visible',
+      'feed-tech',
+      'g-vis',
+      'https://example.com/vis',
+      'Safe Inline Script Guide',
+      'Overview of Vec&lt;String&gt; buffers.',
+      '<p>First <code>&lt;script&gt;boot()&lt;/script&gt;</code> explains zerocopyserialization and <code>HashMap&lt;ArenaKey, SliceBuf&gt;</code> before <code>&lt;script&gt;done()&lt;/script&gt;</code>.</p>',
+      1,
+      1,
+      0,
+      now,
+      now,
+      now,
+      'art-escaped-hidden',
+      'feed-tech',
+      'g-hid',
+      'https://example.com/hid',
+      'Hidden Numeric Entity Guide',
+      'Summary with &#60;template&#62; tag.',
+      '<p>Details about &#x3c;custom-element&#x3e; internals.</p>',
+      0,
+      1,
+      1,
+      now - 10,
+      now - 10,
+      now - 10,
+      'art-unaffected',
+      'feed-tech',
+      'g-plain',
+      'https://example.com/plain',
+      'Plain AT&T Networking Post',
+      'AT&amp;T fiber latency notes.',
+      '<p>AT&amp;T backbone routing analysis.</p>',
+      1,
+      0,
+      0,
+      now - 20,
+      now - 20,
+      now - 20,
+    );
+
+    // Simulate stale pre-fix article_search rows where escaped tags wiped generics and middle prose
+    const visRow = db
+      .prepare('SELECT rowid FROM articles WHERE id = ?')
+      .get('art-escaped-visible') as { rowid: number };
+    const hidRow = db
+      .prepare('SELECT rowid FROM articles WHERE id = ?')
+      .get('art-escaped-hidden') as { rowid: number };
+    const plainRow = db
+      .prepare('SELECT rowid FROM articles WHERE id = ?')
+      .get('art-unaffected') as { rowid: number };
+
+    db.prepare('DELETE FROM article_search WHERE rowid IN (?, ?, ?)').run(
+      visRow.rowid,
+      hidRow.rowid,
+      plainRow.rowid,
+    );
+    const insertStaleSearch = db.prepare(
+      `INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+       VALUES (?, ?, ?, '', ?, ?, 'Systems Engineering', 'rust')`,
+    );
+    insertStaleSearch.run(
+      visRow.rowid,
+      'art-escaped-visible',
+      'Safe Inline Script Guide',
+      'Overview of Vec buffers.',
+      'First .',
+    );
+    insertStaleSearch.run(
+      hidRow.rowid,
+      'art-escaped-hidden',
+      'Hidden Numeric Entity Guide',
+      'Summary with tag.',
+      'Details about internals.',
+    );
+    insertStaleSearch.run(
+      plainRow.rowid,
+      'art-unaffected',
+      'Plain AT&T Networking Post',
+      'UNAFFECTED_SENTINEL_SUMMARY',
+      'AT&T backbone routing analysis.',
+    );
+
+    expect(
+      searchArticles({ query: 'zerocopyserialization', sort: 'relevance' })
+        .total,
+    ).toBe(0);
+    expect(searchArticles({ query: 'SliceBuf', sort: 'relevance' }).total).toBe(
+      0,
+    );
+
+    // Seed AI metadata and article_crawl jobs
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('ai-vis', 'art-escaped-visible', 'Truncated summary', 'ready', '', ?, ?),
+              ('ai-plain', 'art-unaffected', 'Complete summary', 'ready', '', ?, ?)`,
+    ).run(now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, created_at, completed_at)
+       VALUES ('crawl-unchanged', 'article_crawl', 'completed', '{"articleId":"art-escaped-visible"}', '{"upgraded":false,"status":"unchanged"}', ?, ?),
+              ('crawl-skipped', 'article_crawl', 'completed', '{"articleId":"art-unaffected"}', '{"upgraded":false,"status":"skipped","reason":"article_hidden"}', ?, ?),
+              ('crawl-upgraded', 'article_crawl', 'completed', '{"articleId":"art-unaffected"}', '{"upgraded":true,"status":"upgraded"}', ?, ?),
+              ('crawl-queued', 'article_crawl', 'queued', '{"articleId":"art-unaffected"}', '{}', ?, NULL)`,
+    ).run(now, now, now, now, now, now, now);
+
+    // Re-run Migration 14 via initializeDatabase() and verify idempotency on second startup call
+    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    initializeDatabase();
+    initializeDatabase();
+
+    const expectedCount = (
+      db
+        .prepare(
+          'SELECT COUNT(*) AS c FROM articles a JOIN feeds f ON f.id = a.feed_id',
+        )
+        .get() as { c: number }
+    ).c;
+    const searchCount = (
+      db.prepare('SELECT COUNT(*) AS c FROM article_search').get() as {
+        c: number;
+      }
+    ).c;
+    expect(searchCount).toBe(expectedCount);
+
+    // Previously truncated terms now match with safely escaped <mark> snippets
+    const proseHit = searchArticles({
+      query: 'zerocopyserialization',
+      sort: 'relevance',
+    });
+    expect(proseHit.total).toBe(1);
+    expect(proseHit.articles[0].id).toBe('art-escaped-visible');
+    expect(proseHit.articles[0].contentHighlight).toContain(
+      '<mark>zerocopyserialization</mark>',
+    );
+    expect(proseHit.articles[0].contentHighlight).not.toContain('<script>');
+
+    const genericHit = searchArticles({
+      query: 'SliceBuf',
+      sort: 'relevance',
+    });
+    expect(genericHit.total).toBe(1);
+    expect(genericHit.articles[0].contentHighlight).toContain(
+      'HashMap&lt;ArenaKey, <mark>SliceBuf</mark>&gt;',
+    );
+
+    const numericEntityHit = searchArticles({
+      query: 'is:saved template',
+      sort: 'relevance',
+    });
+    expect(numericEntityHit.articles.map((a) => a.id)).toEqual([
+      'art-escaped-hidden',
+    ]);
+
+    // Unaffected article_search row and reader state flags (read, saved, hidden) remain untouched
+    expect(
+      db
+        .prepare('SELECT summary FROM article_search WHERE rowid = ?')
+        .pluck()
+        .get(plainRow.rowid),
+    ).toBe('UNAFFECTED_SENTINEL_SUMMARY');
+
+    expect(
+      db
+        .prepare(
+          'SELECT id, read, saved, hidden FROM articles WHERE id IN (?, ?, ?) ORDER BY id',
+        )
+        .all('art-escaped-visible', 'art-escaped-hidden', 'art-unaffected'),
+    ).toEqual([
+      { id: 'art-escaped-hidden', read: 0, saved: 1, hidden: 1 },
+      { id: 'art-escaped-visible', read: 1, saved: 1, hidden: 0 },
+      { id: 'art-unaffected', read: 1, saved: 0, hidden: 0 },
+    ]);
+
+    // Visible affected article queued for ranking refresh; hidden/unaffected not queued
+    expect(
+      db
+        .prepare(
+          'SELECT article_id, heuristic_revision FROM ranking_refresh_queue ORDER BY article_id',
+        )
+        .all(),
+    ).toEqual([
+      { article_id: 'art-escaped-visible', heuristic_revision: null },
+    ]);
+
+    // Affected AI metadata reset to pending; unaffected stays ready
+    expect(
+      db
+        .prepare(
+          'SELECT article_id, analysis_status, processed_at FROM article_ai_metadata ORDER BY article_id',
+        )
+        .all(),
+    ).toEqual([
+      {
+        article_id: 'art-escaped-visible',
+        analysis_status: 'pending',
+        processed_at: null,
+      },
+      {
+        article_id: 'art-unaffected',
+        analysis_status: 'ready',
+        processed_at: now,
+      },
+    ]);
+
+    // Skipped and unchanged crawl jobs cleared; upgraded and queued crawl jobs preserved
+    expect(
+      db
+        .prepare("SELECT id FROM jobs WHERE type = 'article_crawl' ORDER BY id")
+        .pluck()
+        .all(),
+    ).toEqual(['crawl-queued', 'crawl-upgraded']);
+  });
 });
