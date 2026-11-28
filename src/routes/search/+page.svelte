@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
@@ -12,6 +12,17 @@
     matchesOfflineVisibility,
   } from '#lib/offline/index.ts';
   import type { ReaderQueuePagination } from '#lib/reader-queue.ts';
+  import {
+    canonicalizeSearchQuery,
+    extractSearchStateFilters,
+    hasPositiveSearchTerms,
+    isReadOnlySearchQuery,
+    resolveEffectiveSearchSort,
+    splitSearchStateFilters,
+    stripSearchStateFilters,
+    type SearchFilterPillValue,
+    type SearchSort,
+  } from '#lib/search-query.ts';
 
   type Article = {
     id: string;
@@ -35,8 +46,6 @@
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
   };
-
-  type SearchSort = 'relevance' | 'recent';
 
   type SavedSearchItem = {
     id: string;
@@ -74,11 +83,15 @@
   function normalizeSavedSearchItem(
     raw: Partial<SavedSearchItem>,
   ): SavedSearchItem {
+    const normalizedQuery = String(raw.query || '');
+    const rawSort: SearchSort = raw.sort === 'recent' ? 'recent' : 'relevance';
     return {
       id: String(raw.id || ''),
       name: String(raw.name || ''),
-      query: String(raw.query || ''),
-      sort: raw.sort === 'recent' ? 'recent' : 'relevance',
+      query: normalizedQuery,
+      sort: normalizedQuery.trim()
+        ? resolveEffectiveSearchSort(normalizedQuery, rawSort)
+        : rawSort,
       pinned: Boolean(raw.pinned),
       unreadCount: Number(raw.unreadCount ?? 0),
       totalCount: Number(raw.totalCount ?? 0),
@@ -107,7 +120,7 @@
   );
 
   let query = $state('');
-  let activeFilter = $state<(typeof FILTERS)[number]['value']>('all');
+  let activeFilter = $state<SearchFilterPillValue | null>('all');
   let sort = $state<SearchSort>('relevance');
   let activeSearchQuery = $state('');
   let activeSearchSort = $state<SearchSort>('relevance');
@@ -134,7 +147,7 @@
   let editingSavedSearchQuery = $state('');
   let editingSavedSearchSort = $state<SearchSort>('relevance');
   let editingSavedSearchPinned = $state(false);
-  let lastAppliedUrlSearch = $state<string | null>(null);
+  let lastAppliedUrlSearch: string | null = null;
   let searchSequence = 0;
   let searchController: AbortController | null = null;
   let loadMoreController: AbortController | null = null;
@@ -229,56 +242,57 @@
       : null,
   );
 
-  function tokenizeSearchInput(raw: string): string[] {
-    return raw.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-  }
-
-  function splitPrimaryStateFilter(rawQuery: string): {
-    textQuery: string;
-    primaryFilter: (typeof FILTERS)[number]['value'];
-  } {
-    const tokens = tokenizeSearchInput(rawQuery);
-    const remaining: string[] = [];
-    let primaryFilter: (typeof FILTERS)[number]['value'] | null = null;
-
-    for (const token of tokens) {
-      if (token.startsWith('"') && token.endsWith('"')) {
-        remaining.push(token);
-        continue;
-      }
-      const match = token.match(/^is:(unread|saved|read|hidden|rejected)$/i);
-      if (match && primaryFilter === null) {
-        primaryFilter =
-          match[1].toLowerCase() as (typeof FILTERS)[number]['value'];
-        continue;
-      }
-      remaining.push(token);
-    }
-
-    return {
-      textQuery: remaining.join(' ').trim(),
-      primaryFilter: primaryFilter ?? 'all',
-    };
-  }
-
-  function operatorForFilter(value: string): string {
+  function operatorForFilter(value: SearchFilterPillValue | null): string {
+    if (!value || value === 'all') return '';
     return FILTERS.find((filter) => filter.value === value)?.operator || '';
   }
 
   function buildSearchQuery(): string {
     const operator = operatorForFilter(activeFilter);
     const trimmed = query.trim();
-    if (!operator) return trimmed;
-    const tokens = tokenizeSearchInput(trimmed);
-    const alreadyPresent = tokens.some(
-      (token) =>
-        !(token.startsWith('"') && token.endsWith('"')) &&
-        token.toLowerCase() === operator.toLowerCase(),
-    );
-    return alreadyPresent
-      ? trimmed
-      : [trimmed, operator].filter(Boolean).join(' ').trim();
+    if (!operator || !activeFilter || activeFilter === 'all') return trimmed;
+    const presentStates = extractSearchStateFilters(trimmed);
+    if (presentStates.includes(activeFilter)) {
+      return trimmed;
+    }
+    return [trimmed, operator].filter(Boolean).join(' ').trim();
   }
+
+  const currentBuiltQuery = $derived(buildSearchQuery());
+  const canSortByRelevance = $derived(
+    hasPositiveSearchTerms(currentBuiltQuery),
+  );
+  const effectiveSort = $derived<SearchSort>(
+    canSortByRelevance ? preferredSort : 'recent',
+  );
+  const canEditSortByRelevance = $derived(
+    hasPositiveSearchTerms(editingSavedSearchQuery),
+  );
+  const activeFilterSummary = $derived.by(() => {
+    if (activeFilter === 'all') return '';
+    if (activeFilter !== null) {
+      return (
+        FILTERS.find((filter) => filter.value === activeFilter)?.label || ''
+      );
+    }
+    const states = extractSearchStateFilters(currentBuiltQuery);
+    return states
+      .map(
+        (state) =>
+          FILTERS.find((filter) => filter.value === state)?.label || state,
+      )
+      .join(', ');
+  });
+
+  $effect(() => {
+    if (
+      editingSavedSearchId !== null &&
+      !canEditSortByRelevance &&
+      editingSavedSearchSort === 'relevance'
+    ) {
+      editingSavedSearchSort = 'recent';
+    }
+  });
 
   async function responseError(
     response: Response,
@@ -306,10 +320,23 @@
     errorMessage = '';
     statusAnnouncement = 'Searching your library.';
 
-    const searchText = query.trim();
-    const searchFilter = activeFilter;
-    const searchQuery = buildSearchQuery();
-    const requestedSort = preferredSort;
+    const rawSearchQuery = buildSearchQuery();
+    const split = splitSearchStateFilters(rawSearchQuery);
+    if (split.valid) {
+      query = split.textQuery;
+      activeFilter = split.activeFilter;
+      if (split.stateFilters.length > 0) {
+        showFilters = true;
+      }
+    }
+    const searchQuery = split.valid ? buildSearchQuery() : rawSearchQuery;
+    const searchText = stripSearchStateFilters(searchQuery);
+    const searchStates = extractSearchStateFilters(searchQuery);
+    const requestedSort = resolveEffectiveSearchSort(
+      searchQuery,
+      preferredSort,
+    );
+    sort = requestedSort;
     const params = new SvelteURLSearchParams();
     if (searchQuery) params.set('q', searchQuery);
     params.set('sort', requestedSort);
@@ -334,28 +361,42 @@
 
       const payload = (await response.json()) as SearchResponse;
       if (sequence !== searchSequence) return;
-      sort =
+      const resolvedSort: SearchSort =
         payload.sort === 'recent' || payload.sort === 'relevance'
           ? payload.sort
           : requestedSort;
+      sort = resolvedSort;
       articles = (payload.articles || []).map((article) =>
         toListArticle(article as unknown as Record<string, unknown>),
       );
       activeSearchQuery = searchQuery;
-      activeSearchSort = sort;
+      activeSearchSort = resolvedSort;
       total = payload.total ?? payload.totalArticles ?? articles.length;
       nextCursor = payload.nextCursor ?? null;
       searched = true;
       showFilters = true;
       statusAnnouncement = `${total} ${total === 1 ? 'match' : 'matches'} found.`;
 
+      const urlParams = new SvelteURLSearchParams();
+      if (searchQuery) urlParams.set('q', searchQuery);
+      urlParams.set('sort', resolvedSort);
+      const nextUrlSearch = urlParams.toString() ? `?${urlParams}` : '';
+      const target = `/search${nextUrlSearch}`;
+      const current = `${pageStore.url.pathname}${pageStore.url.search}`;
+
       if (updateUrl) {
-        const target = `/search${params.toString() ? `?${params}` : ''}`;
-        const current = `${pageStore.url.pathname}${pageStore.url.search}`;
         if (target !== current) {
-          lastAppliedUrlSearch = params.toString() ? `?${params}` : '';
+          lastAppliedUrlSearch = nextUrlSearch;
           await goto(target, { reset: false });
         }
+      } else if (
+        !hasPositiveSearchTerms(searchQuery) &&
+        searchQuery &&
+        pageStore.url.searchParams.get('sort') !== resolvedSort &&
+        target !== current
+      ) {
+        lastAppliedUrlSearch = nextUrlSearch;
+        await goto(target, { replaceState: true, reset: false });
       }
     } catch {
       if (controller.signal.aborted || sequence !== searchSequence) return;
@@ -367,18 +408,21 @@
         if (sequence !== searchSequence) return;
         const term = searchText.toLowerCase();
         const filtered = cached.filter((article) => {
-          const visibilityFilter =
-            searchFilter === 'hidden' || searchFilter === 'rejected'
-              ? searchFilter
+          const visibilityFilter = searchStates.includes('rejected')
+            ? 'rejected'
+            : searchStates.includes('hidden')
+              ? 'hidden'
               : 'visible';
           const stateMatches =
             matchesOfflineVisibility(article, visibilityFilter) &&
-            (searchFilter === 'all' ||
-              (searchFilter === 'unread' && article.read !== true) ||
-              (searchFilter === 'saved' && article.saved === true) ||
-              (searchFilter === 'read' && article.read === true) ||
-              (searchFilter === 'hidden' && article.hidden === true) ||
-              (searchFilter === 'rejected' && article.thumbs_down === true));
+            searchStates.every(
+              (state) =>
+                (state === 'unread' && article.read !== true) ||
+                (state === 'saved' && article.saved === true) ||
+                (state === 'read' && article.read === true) ||
+                (state === 'hidden' && article.hidden === true) ||
+                (state === 'rejected' && article.thumbs_down === true),
+            );
           if (!stateMatches) return false;
           if (!term) return true;
           return `${article.title} ${article.summary || ''} ${article.content || ''} ${article.feed_title || ''}`
@@ -389,7 +433,7 @@
           toListArticle(article as unknown as Record<string, unknown>),
         );
         activeSearchQuery = searchQuery;
-        sort = term ? requestedSort : 'recent';
+        sort = hasPositiveSearchTerms(searchQuery) ? requestedSort : 'recent';
         activeSearchSort = sort;
         total = articles.length;
         nextCursor = null;
@@ -426,7 +470,7 @@
       const params = new SvelteURLSearchParams({
         q: buildSearchQuery(),
         cursor,
-        sort,
+        sort: effectiveSort,
       });
       const signal =
         typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
@@ -464,20 +508,15 @@
     }
   }
 
-  function canonicalizeQuery(rawQuery: string): string {
-    const parsed = splitPrimaryStateFilter(rawQuery);
-    const operator = operatorForFilter(parsed.primaryFilter);
-    return [parsed.textQuery, operator].filter(Boolean).join(' ').trim();
-  }
-
   function isSavedSearchCurrentlyLoaded(
     candidate: Pick<SavedSearchItem, 'query' | 'sort'>,
   ): boolean {
     if (!searched) return false;
     return (
-      sort === candidate.sort &&
-      canonicalizeQuery(buildSearchQuery()) ===
-        canonicalizeQuery(candidate.query)
+      effectiveSort ===
+        resolveEffectiveSearchSort(candidate.query, candidate.sort) &&
+      canonicalizeSearchQuery(currentBuiltQuery) ===
+        canonicalizeSearchQuery(candidate.query)
     );
   }
 
@@ -515,7 +554,7 @@
         body: JSON.stringify({
           name,
           query: searchQuery,
-          sort,
+          sort: effectiveSort,
           pinned: true,
         }),
       });
@@ -535,12 +574,11 @@
         ]);
         showSavedSearchDetails = true;
         autoExpandedSavedSearches = true;
+        preferredSort = created.sort;
         if (
           created.sort !== sort ||
-          created.sort !== preferredSort ||
           pageStore.url.searchParams.get('sort') !== created.sort
         ) {
-          preferredSort = created.sort;
           sort = created.sort;
           void runSearch(true);
         }
@@ -562,7 +600,10 @@
     editingSavedSearchId = search.id;
     editingSavedSearchName = search.name;
     editingSavedSearchQuery = search.query;
-    editingSavedSearchSort = search.sort;
+    editingSavedSearchSort = resolveEffectiveSearchSort(
+      search.query,
+      search.sort,
+    );
     editingSavedSearchPinned = search.pinned;
     savedSearchError = '';
     savedSearchErrorId = null;
@@ -637,7 +678,7 @@
     const updated = await updateSavedSearch(previous.id, {
       name,
       query: nextQuery,
-      sort: editingSavedSearchSort,
+      sort: resolveEffectiveSearchSort(nextQuery, editingSavedSearchSort),
       pinned: editingSavedSearchPinned,
     });
     if (updated) {
@@ -697,25 +738,28 @@
   }
 
   function loadSavedSearch(search: Pick<SavedSearchItem, 'query' | 'sort'>) {
-    const parsed = splitPrimaryStateFilter(search.query);
+    const parsed = splitSearchStateFilters(search.query);
     query = parsed.textQuery;
-    activeFilter = parsed.primaryFilter;
-    preferredSort = search.sort;
-    sort = search.sort;
-    showFilters = parsed.primaryFilter !== 'all' || showFilters;
+    activeFilter = parsed.activeFilter;
+    const resolvedSort = resolveEffectiveSearchSort(search.query, search.sort);
+    preferredSort = resolvedSort;
+    sort = resolvedSort;
+    showFilters = parsed.stateFilters.length > 0 || showFilters;
     void runSearch();
   }
 
-  function applyFilter(value: (typeof FILTERS)[number]['value']) {
+  function applyFilter(value: SearchFilterPillValue) {
+    query = stripSearchStateFilters(query);
     activeFilter = value;
     showFilters = true;
     void runSearch();
   }
 
   function applySort(nextSort: SearchSort) {
+    if (nextSort === 'relevance' && !canSortByRelevance) return;
     preferredSort = nextSort;
     sort = nextSort;
-    if (searched || buildSearchQuery()) {
+    if (searched || currentBuiltQuery) {
       void runSearch();
     }
   }
@@ -723,6 +767,7 @@
   $effect(() => {
     const url = pageStore.url;
     if (url.pathname !== '/search') {
+      lastAppliedUrlSearch = null;
       searchSequence += 1;
       searchController?.abort();
       loadMoreController?.abort();
@@ -757,23 +802,41 @@
     }
 
     const initialQuery = url.searchParams.get('q') || '';
-    const parsed = splitPrimaryStateFilter(initialQuery);
+    const parsed = splitSearchStateFilters(initialQuery);
     const nextQuery = parsed.textQuery;
-    const nextFilter = parsed.primaryFilter;
+    const nextFilter = parsed.activeFilter;
+    const effectiveUrlSort = resolveEffectiveSearchSort(initialQuery, urlSort);
 
-    if (
-      nextQuery === query &&
-      nextFilter === activeFilter &&
-      urlSort === preferredSort &&
-      searched
-    ) {
+    const alreadyLoaded = untrack(
+      () =>
+        nextQuery === query &&
+        nextFilter === activeFilter &&
+        effectiveUrlSort === sort &&
+        searched,
+    );
+    if (alreadyLoaded) {
+      if (
+        !hasPositiveSearchTerms(initialQuery) &&
+        url.searchParams.get('sort') !== effectiveUrlSort
+      ) {
+        const canonicalParams = new SvelteURLSearchParams(
+          url.searchParams.toString(),
+        );
+        canonicalParams.set('sort', effectiveUrlSort);
+        const nextUrlSearch = `?${canonicalParams}`;
+        lastAppliedUrlSearch = nextUrlSearch;
+        void goto(`/search${nextUrlSearch}`, {
+          replaceState: true,
+          reset: false,
+        });
+      }
       return;
     }
     query = nextQuery;
     activeFilter = nextFilter;
-    preferredSort = urlSort;
-    sort = urlSort;
-    showFilters = nextFilter !== 'all' || showFilters;
+    preferredSort = effectiveUrlSort;
+    sort = effectiveUrlSort;
+    showFilters = parsed.stateFilters.length > 0 || untrack(() => showFilters);
     void runSearch(false);
   });
 
@@ -877,12 +940,8 @@
       aria-expanded={showFilters}
       aria-controls="search-filter-group"
       onclick={() => (showFilters = !showFilters)}
-      >{showFilters
-        ? 'Hide filters'
-        : 'Show filters'}{#if activeFilter !== 'all'}
-        <span class="ml-1 text-primary-300"
-          >· {FILTERS.find((filter) => filter.value === activeFilter)
-            ?.label}</span
+      >{showFilters ? 'Hide filters' : 'Show filters'}{#if activeFilterSummary}
+        <span class="ml-1 text-primary-300">· {activeFilterSummary}</span
         >{/if}</button
     >
     <div
@@ -906,11 +965,14 @@
     </div>
     <div class="feed-sort-tabs" role="group" aria-label="Sort search results">
       {#each SORT_OPTIONS as option (option.value)}
+        {@const isDisabled =
+          option.value === 'relevance' && !canSortByRelevance}
         <button
           type="button"
           class="feed-sort-tab"
-          class:feed-sort-tab-active={sort === option.value}
-          aria-pressed={sort === option.value}
+          class:feed-sort-tab-active={effectiveSort === option.value}
+          aria-pressed={effectiveSort === option.value}
+          disabled={isDisabled}
           onclick={() => applySort(option.value)}>{option.label}</button
         >
       {/each}
@@ -1042,7 +1104,11 @@
                         bind:value={editingSavedSearchSort}
                       >
                         {#each SORT_OPTIONS as option (option.value)}
-                          <option value={option.value}>{option.label}</option>
+                          <option
+                            value={option.value}
+                            disabled={option.value === 'relevance' &&
+                              !canEditSortByRelevance}>{option.label}</option
+                          >
                         {/each}
                       </select>
                     </label>
@@ -1105,12 +1171,14 @@
                       class="rounded-full border border-white/10 bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-surface-200"
                       >{sortLabel(savedSearch.sort)}</span
                     >
-                    <span
-                      class={savedSearch.unreadCount > 0
-                        ? 'rounded-full bg-primary-500/15 px-2.5 py-0.5 text-[11px] font-bold text-primary-300'
-                        : 'rounded-full bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-surface-300'}
-                      >{savedSearch.unreadCount} unread</span
-                    >
+                    {#if !isReadOnlySearchQuery(savedSearch.query)}
+                      <span
+                        class={savedSearch.unreadCount > 0
+                          ? 'rounded-full bg-primary-500/15 px-2.5 py-0.5 text-[11px] font-bold text-primary-300'
+                          : 'rounded-full bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-surface-300'}
+                        >{savedSearch.unreadCount} unread</span
+                      >
+                    {/if}
                     <span class="text-xs text-surface-300"
                       >{savedSearch.totalCount}
                       {savedSearch.totalCount === 1 ? 'match' : 'matches'}</span

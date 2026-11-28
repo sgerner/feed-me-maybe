@@ -1206,8 +1206,13 @@ main::-webkit-scrollbar-thumb,
   background: var(--color-primary-400);
 }
 
+.feed-sort-tab:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 @media (hover: hover) and (pointer: fine) {
-  .feed-sort-tab:hover {
+  .feed-sort-tab:not(:disabled):hover {
     color: var(--color-surface-100);
   }
 }

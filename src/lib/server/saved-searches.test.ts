@@ -207,14 +207,36 @@ describe('saved searches service, counts, and migration', () => {
     expect(standard.totalCount).toBe(3);
 
     // is:saved includes hidden/paused/rejected bookmarks in totalCount (4 saved items),
-    // but unread badge still excludes paused, hidden, and rejected items (only art-unread counts).
+    // and counts unread saved bookmarks across active, paused, and hidden items while excluding rejected items (art-unread, art-hidden, art-paused).
     const savedBookmarks = createSavedSearch({
       name: 'Saved Quantum',
       query: 'quantum is:saved',
       pinned: true,
     });
     expect(savedBookmarks.totalCount).toBe(4);
-    expect(savedBookmarks.unreadCount).toBe(1);
+    expect(savedBookmarks.unreadCount).toBe(3);
+
+    // Comma-separated filter-only saved search counts paused/hidden unread bookmarks and coerces sort to recent.
+    const unreadSavedComma = createSavedSearch({
+      name: 'Unread Saved Bookmarks',
+      query: 'is:unread,saved',
+      sort: 'relevance',
+      pinned: true,
+    });
+    expect(unreadSavedComma.sort).toBe('recent');
+    expect(unreadSavedComma.totalCount).toBe(4);
+    expect(unreadSavedComma.unreadCount).toBe(3);
+
+    // Read-only saved search reports matched read totalCount and 0 unreadCount.
+    const readOnlyArchive = createSavedSearch({
+      name: 'Read Archive',
+      query: 'is:read',
+      sort: 'relevance',
+      pinned: true,
+    });
+    expect(readOnlyArchive.sort).toBe('recent');
+    expect(readOnlyArchive.totalCount).toBe(1);
+    expect(readOnlyArchive.unreadCount).toBe(0);
 
     // Explicitly targeting a paused feed includes its unread non-hidden non-rejected items.
     const explicitPausedFeed = createSavedSearch({

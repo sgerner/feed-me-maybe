@@ -22,6 +22,11 @@
     canTriggerSingleKeyShortcut,
     createGChordTracker,
   } from '#lib/utils/keyboard-shortcuts.ts';
+  import {
+    canonicalizeSearchQuery,
+    isReadOnlySearchQuery,
+    resolveEffectiveSearchSort,
+  } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
   import {
@@ -564,34 +569,13 @@
 
   const pinnedSearches = $derived(data.pinnedSearches || []);
 
-  function canonicalizeSearchQuery(raw: string): string {
-    const tokens = raw.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-    const remaining: string[] = [];
-    let primaryFilter: string | null = null;
-    for (const token of tokens) {
-      if (token.startsWith('"') && token.endsWith('"')) {
-        remaining.push(token);
-        continue;
-      }
-      const match = token.match(/^is:(unread|saved|read|hidden|rejected)$/i);
-      if (match && primaryFilter === null) {
-        primaryFilter = `is:${match[1].toLowerCase()}`;
-        continue;
-      }
-      remaining.push(token);
-    }
-    return [...remaining, ...(primaryFilter ? [primaryFilter] : [])]
-      .join(' ')
-      .trim();
-  }
-
   function savedSearchHref(search: {
     query: string;
     sort: 'relevance' | 'recent';
   }): string {
     const params = new SvelteURLSearchParams();
     params.set('q', search.query);
-    params.set('sort', search.sort);
+    params.set('sort', resolveEffectiveSearchSort(search.query, search.sort));
     return `/search?${params.toString()}`;
   }
 
@@ -600,11 +584,13 @@
     const rawQuery = (page.url.searchParams.get('q') || '').trim();
     if (!rawQuery) return null;
     const currentQuery = canonicalizeSearchQuery(rawQuery);
-    const currentSort =
-      page.url.searchParams.get('sort') === 'recent' ? 'recent' : 'relevance';
+    const currentSort = resolveEffectiveSearchSort(
+      rawQuery,
+      page.url.searchParams.get('sort'),
+    );
     const matched = pinnedSearches.find(
       (search) =>
-        search.sort === currentSort &&
+        resolveEffectiveSearchSort(search.query, search.sort) === currentSort &&
         canonicalizeSearchQuery(search.query) === currentQuery,
     );
     return matched?.id ?? null;
@@ -1004,6 +990,10 @@
               >
                 {#each pinnedSearches as savedSearch (savedSearch.id)}
                   {@const isActive = activePinnedSearchId === savedSearch.id}
+                  {@const isReadOnly = isReadOnlySearchQuery(savedSearch.query)}
+                  {@const badgeCount = isReadOnly
+                    ? savedSearch.totalCount
+                    : savedSearch.unreadCount}
                   <a
                     href={savedSearchHref(savedSearch)}
                     data-sveltekit-preload-data
@@ -1034,15 +1024,21 @@
                     <span class="min-w-0 flex-1 truncate"
                       >{savedSearch.name}</span
                     >
-                    <span
-                      data-pinned-search-unread={savedSearch.id}
-                      class={savedSearch.unreadCount > 0
-                        ? 'rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300'
-                        : 'rounded-full bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-surface-300'}
-                      >{savedSearch.unreadCount}<span class="sr-only">
-                        unread</span
-                      ></span
-                    >
+                    {#if badgeCount > 0}
+                      <span
+                        data-pinned-search-unread={savedSearch.id}
+                        class={isReadOnly
+                          ? 'rounded-full bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-surface-300'
+                          : 'rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300'}
+                        >{badgeCount}<span class="sr-only">
+                          {isReadOnly
+                            ? badgeCount === 1
+                              ? 'match'
+                              : 'matches'
+                            : 'unread'}</span
+                        ></span
+                      >
+                    {/if}
                   </a>
                 {/each}
               </div>
