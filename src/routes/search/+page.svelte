@@ -5,7 +5,6 @@
   import { page as pageStore } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { canTriggerSingleKeyShortcut } from '#lib/utils/keyboard-shortcuts.ts';
   import { invalidateReaderCounts } from '#lib/client/triage.ts';
   import {
     getCachedArticles,
@@ -790,15 +789,7 @@
   $effect(() => {
     if (!showSavedSearchDetails) showSaveSearch = false;
   });
-
-  function handleSearchKeydown(event: KeyboardEvent) {
-    if (event.key !== '/' || !canTriggerSingleKeyShortcut(event)) return;
-    event.preventDefault();
-    searchInputEl?.focus();
-  }
 </script>
-
-<svelte:window onkeydown={handleSearchKeydown} />
 
 <svelte:head>
   <title>Search · Feed Me Maybe</title>
