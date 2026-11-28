@@ -16,11 +16,19 @@ import {
   type CachedDigest,
   type OfflineArticle,
   type OfflineDigest,
+  type OfflineHideReason,
   type OfflineMutation,
   type OfflineMutationType,
   type OfflineLibrarySnapshot,
   type OfflineStorageLimits,
 } from './types';
+
+const VALID_HIDE_REASONS = new Set<OfflineHideReason>([
+  'preference_model',
+  'manual_hide',
+  'rejected',
+  'hide_on_open',
+]);
 
 const ACTIVE_SCOPE_KEY = 'active-scope';
 
@@ -48,6 +56,12 @@ function normalizeLimits(limits: OfflineStorageLimits = {}) {
     savedArticles: Math.max(
       0,
       Math.floor(limits.savedArticles ?? DEFAULT_OFFLINE_LIMITS.savedArticles),
+    ),
+    recoveryArticles: Math.max(
+      0,
+      Math.floor(
+        limits.recoveryArticles ?? DEFAULT_OFFLINE_LIMITS.recoveryArticles,
+      ),
     ),
     digests: Math.max(
       0,
@@ -138,15 +152,34 @@ function hasCachedArticleChanged(
     Boolean(previous.read) !== Boolean(next.read) ||
     Boolean(previous.saved) !== Boolean(next.saved) ||
     Boolean(previous.hidden) !== Boolean(next.hidden) ||
+    Boolean(previous.rejected) !== Boolean(next.rejected) ||
     Boolean(previous.thumbs_up) !== Boolean(next.thumbs_up) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
+    (previous.hide_reason ?? null) !== (next.hide_reason ?? null) ||
+    (previous.state_changed_at ?? null) !== (next.state_changed_at ?? null) ||
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
     (previous.combined_score ?? null) !== (next.combined_score ?? null) ||
     (previous.offline_rank_score ?? null) !== (next.offline_rank_score ?? null)
   );
 }
 
+function normalizeHideReason(
+  value: unknown,
+): OfflineHideReason | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  return typeof value === 'string' &&
+    VALID_HIDE_REASONS.has(value as OfflineHideReason)
+    ? (value as OfflineHideReason)
+    : null;
+}
+
 function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
+  const hidden = Boolean(article.hidden);
+  const thumbsDown = Boolean(article.thumbs_down);
+  const rejected = Boolean(article.rejected || thumbsDown);
+  const isHiddenOrRejected = hidden || rejected || thumbsDown;
+  const normalizedReason = normalizeHideReason(article.hide_reason);
   return {
     ...article,
     ...(article.feed_enabled !== undefined && article.feed_enabled !== null
@@ -154,9 +187,15 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
       : {}),
     read: Boolean(article.read),
     saved: Boolean(article.saved),
-    hidden: Boolean(article.hidden),
+    hidden,
+    rejected,
     thumbs_up: Boolean(article.thumbs_up),
-    thumbs_down: Boolean(article.thumbs_down),
+    thumbs_down: thumbsDown,
+    ...(normalizedReason !== undefined
+      ? { hide_reason: isHiddenOrRejected ? normalizedReason : null }
+      : !isHiddenOrRejected && article.hide_reason !== undefined
+        ? { hide_reason: null }
+        : {}),
   };
 }
 
@@ -215,6 +254,25 @@ function applyPendingIntent(
     );
 }
 
+function isRecoveryCandidate(article: OfflineArticle): boolean {
+  if (article.cleared_at != null) return false;
+  return (
+    article.hidden === true ||
+    article.rejected === true ||
+    article.thumbs_down === true
+  );
+}
+
+function sortRecoveryArticles(a: CachedArticle, b: CachedArticle): number {
+  const aChanged =
+    a.state_changed_at ?? a.published_at ?? a.fetched_at ?? a.updatedAt;
+  const bChanged =
+    b.state_changed_at ?? b.published_at ?? b.fetched_at ?? b.updatedAt;
+  return (
+    bChanged - aChanged || b.updatedAt - a.updatedAt || b.id.localeCompare(a.id)
+  );
+}
+
 function trimArticles(
   records: CachedArticle[],
   limits: ReturnType<typeof normalizeLimits>,
@@ -232,14 +290,21 @@ function trimArticles(
   const saved = [...protectedSaved, ...otherSaved];
   const savedKeys = new Set(saved.map((article) => article.key));
   const nonSaved = records.filter((article) => !savedKeys.has(article.key));
-  const unreadVisible = nonSaved
+  const recovery = nonSaved
+    .filter((article) => isRecoveryCandidate(article))
+    .sort(sortRecoveryArticles)
+    .slice(0, limits.recoveryArticles);
+  const feedCandidates = nonSaved.filter(
+    (article) => !isRecoveryCandidate(article),
+  );
+  const unreadVisible = feedCandidates
     .filter((article) => !article.read && matchesOfflineVisibility(article))
     .sort(sortArticles);
-  const restNonSaved = nonSaved
+  const restFeed = feedCandidates
     .filter((article) => article.read || !matchesOfflineVisibility(article))
     .sort(sortArticles);
-  const recent = [...unreadVisible, ...restNonSaved].slice(0, limits.articles);
-  return [...saved, ...recent];
+  const recent = [...unreadVisible, ...restFeed].slice(0, limits.articles);
+  return [...saved, ...recent, ...recovery];
 }
 
 function getPendingSaveKeys(
@@ -471,6 +536,7 @@ export async function cacheOfflineSnapshot(
 
     const incomingArticles = [
       ...(snapshot.articles ?? []),
+      ...(snapshot.recoveryArticles ?? []),
       ...(snapshot.savedArticles ?? []).map((article) => ({
         ...article,
         saved: true,
@@ -621,10 +687,13 @@ export async function refreshOfflineArticleBodies(
   const snapshot = payload as {
     articles?: unknown;
     savedArticles?: unknown;
+    recoveryArticles?: unknown;
   };
   if (
     !Array.isArray(snapshot.articles) ||
-    !Array.isArray(snapshot.savedArticles)
+    !Array.isArray(snapshot.savedArticles) ||
+    (snapshot.recoveryArticles !== undefined &&
+      !Array.isArray(snapshot.recoveryArticles))
   ) {
     return false;
   }
@@ -632,8 +701,56 @@ export async function refreshOfflineArticleBodies(
   await cacheOfflineSnapshot(userScope, {
     articles: snapshot.articles.filter(isOfflineArticle),
     savedArticles: snapshot.savedArticles.filter(isOfflineArticle),
+    recoveryArticles: Array.isArray(snapshot.recoveryArticles)
+      ? snapshot.recoveryArticles.filter(isOfflineArticle)
+      : [],
   });
   return true;
+}
+
+export async function applyMutationsToCachedArticles(
+  userScope: string,
+  mutations: ReadonlyArray<{
+    articleId: string;
+    type: OfflineMutationType;
+  }>,
+): Promise<void> {
+  if (mutations.length === 0) return;
+  return serialize(async () => {
+    const scope = normalizeOfflineScope(userScope);
+    const articles = await getScopedArticles(scope);
+    if (articles.length === 0) return;
+    const byId = new Map(articles.map((item) => [item.id, item]));
+    const dirty = new Map<string, CachedArticle>();
+
+    for (const { articleId, type } of mutations) {
+      const current = dirty.get(articleId) ?? byId.get(articleId);
+      if (!current) continue;
+      const original = byId.get(articleId);
+      dirty.set(
+        articleId,
+        makeCachedArticle(
+          scope,
+          applyMutationToArticle(current, type),
+          original,
+        ),
+      );
+    }
+
+    const changed: CachedArticle[] = [];
+    for (const [articleId, updated] of dirty) {
+      const original = byId.get(articleId);
+      if (
+        original &&
+        updated !== original &&
+        hasCachedArticleChanged(original, updated)
+      ) {
+        changed.push(updated);
+      }
+    }
+    if (changed.length === 0) return;
+    await putRecords('articles', changed);
+  });
 }
 
 export async function applyMutationToCachedArticle(
@@ -641,19 +758,7 @@ export async function applyMutationToCachedArticle(
   articleId: string,
   type: OfflineMutationType,
 ): Promise<void> {
-  return serialize(async () => {
-    const scope = normalizeOfflineScope(userScope);
-    const articles = await getScopedArticles(scope);
-    const article = articles.find((item) => item.id === articleId);
-    if (!article) return;
-    const updated = makeCachedArticle(
-      scope,
-      applyMutationToArticle(article, type),
-      article,
-    );
-    if (updated === article) return;
-    await putRecords('articles', [updated]);
-  });
+  return applyMutationsToCachedArticles(userScope, [{ articleId, type }]);
 }
 
 export async function clearOfflinePrivateData(): Promise<void> {

@@ -49,6 +49,7 @@ const memory = vi.hoisted(() => {
 vi.mock('./db', () => memory);
 
 import {
+  applyMutationsToCachedArticles,
   cacheArticles,
   cacheSavedArticles,
   getCachedArticles,
@@ -319,5 +320,132 @@ describe('offline article cache', () => {
     expect(replaceSpy.mock.calls[1][1]).toHaveLength(0);
     expect(replaceSpy.mock.calls[1][2]).toHaveLength(0);
     replaceSpy.mockRestore();
+  });
+
+  it('retains up to 100 recovery items alongside 150 unread and 100 saved slots without eviction', async () => {
+    const unread = Array.from({ length: 150 }, (_, i) => ({
+      id: `unread-${i}`,
+      url: `https://example.com/u/${i}`,
+      title: `Unread ${i}`,
+      read: false,
+      saved: false,
+      hidden: false,
+      offline_rank_score: 200 - i,
+    }));
+    const saved = Array.from({ length: 100 }, (_, i) => ({
+      id: `saved-${i}`,
+      url: `https://example.com/s/${i}`,
+      title: `Saved ${i}`,
+      read: false,
+      saved: true,
+      hidden: i === 0 ? 1 : 0,
+      rejected: i === 1 ? 1 : 0,
+      hide_reason: i === 0 ? 'preference_model' : i === 1 ? 'rejected' : null,
+      state_changed_at: i < 2 ? 10_000 - i : null,
+    }));
+    const recovery = Array.from({ length: 110 }, (_, i) => ({
+      id: `rec-${i.toString().padStart(3, '0')}`,
+      url: `https://example.com/r/${i}`,
+      title: `Recovery ${i}`,
+      read: i % 4 === 3,
+      saved: false,
+      hidden: i % 4 !== 2 ? 1 : 0,
+      rejected: i % 4 === 2 ? 1 : 0,
+      hide_reason: (
+        ['preference_model', 'manual_hide', 'rejected', 'hide_on_open'] as const
+      )[i % 4],
+      state_changed_at: 50_000 - i * 10,
+    }));
+
+    await refreshOfflineArticleBodies('reader', async () =>
+      Response.json({
+        articles: unread,
+        savedArticles: saved,
+        recoveryArticles: recovery,
+      }),
+    );
+
+    const allCached = await getCachedArticles('reader');
+    expect(allCached).toHaveLength(350);
+    expect(allCached.filter((a) => a.saved)).toHaveLength(100);
+    expect(
+      allCached.filter((a) => !a.saved && !a.hidden && !a.rejected),
+    ).toHaveLength(150);
+
+    const nonSavedRecovery = allCached.filter(
+      (a) => !a.saved && (a.hidden || a.rejected),
+    );
+    expect(nonSavedRecovery).toHaveLength(100);
+    expect(nonSavedRecovery.some((a) => a.id === 'rec-000')).toBe(true);
+    expect(nonSavedRecovery.some((a) => a.id === 'rec-099')).toBe(true);
+    expect(nonSavedRecovery.some((a) => a.id === 'rec-100')).toBe(false);
+    expect(nonSavedRecovery.find((a) => a.id === 'rec-000')?.hide_reason).toBe(
+      'preference_model',
+    );
+    expect(nonSavedRecovery.find((a) => a.id === 'rec-003')?.hide_reason).toBe(
+      'hide_on_open',
+    );
+    expect(allCached.find((a) => a.id === 'saved-0')).toMatchObject({
+      saved: true,
+      hidden: true,
+      hide_reason: 'preference_model',
+    });
+    expect(allCached.find((a) => a.id === 'saved-1')).toMatchObject({
+      saved: true,
+      rejected: true,
+      hide_reason: 'rejected',
+    });
+
+    // Caching 150 fresh feed items via cacheArticles must not evict cached recovery items
+    await cacheArticles(
+      'reader',
+      Array.from({ length: 150 }, (_, i) => ({
+        id: `fresh-unread-${i}`,
+        url: `https://example.com/fu/${i}`,
+        title: `Fresh Unread ${i}`,
+        read: false,
+        saved: false,
+        hidden: false,
+        offline_rank_score: 500 - i,
+      })),
+    );
+
+    const afterFeedCache = await getCachedArticles('reader');
+    expect(
+      afterFeedCache.filter((a) => !a.saved && (a.hidden || a.rejected)),
+    ).toHaveLength(100);
+  });
+
+  it('applies batch mutations to cached articles in a single putRecords call', async () => {
+    const recovery = Array.from({ length: 50 }, (_, i) => ({
+      id: `batch-${i}`,
+      url: `https://example.com/b/${i}`,
+      title: `Batch ${i}`,
+      hidden: true,
+      rejected: i % 2 === 0,
+      thumbs_down: i % 2 === 0,
+      hide_reason: (i % 2 === 0 ? 'rejected' : 'preference_model') as
+        'rejected' | 'preference_model',
+    }));
+    await cacheArticles('reader', recovery);
+
+    const putSpy = vi.spyOn(memory, 'putRecords');
+    await applyMutationsToCachedArticles(
+      'reader',
+      recovery.map((item) => ({ articleId: item.id, type: 'restore' })),
+    );
+
+    expect(putSpy).toHaveBeenCalledTimes(1);
+    expect(putSpy.mock.calls[0][0]).toBe('articles');
+    expect(putSpy.mock.calls[0][1]).toHaveLength(50);
+    putSpy.mockRestore();
+
+    const restored = await getCachedArticles('reader');
+    expect(
+      restored.every(
+        (a) =>
+          !a.hidden && !a.rejected && !a.thumbs_down && a.hide_reason === null,
+      ),
+    ).toBe(true);
   });
 });

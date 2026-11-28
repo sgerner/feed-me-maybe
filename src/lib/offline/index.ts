@@ -1,6 +1,7 @@
 export {
   activateOfflineUser,
   applyMutationToCachedArticle,
+  applyMutationsToCachedArticles,
   cacheArticles,
   cacheDigest,
   cacheSavedArticles,
@@ -11,6 +12,7 @@ export {
 } from './store';
 export {
   enqueueOfflineMutation,
+  enqueueOfflineMutations,
   getOfflineSyncStatus,
   installOfflineSync,
   retryBlockedOfflineMutations,
@@ -18,6 +20,7 @@ export {
 export { applyMutationToArticle, matchesOfflineVisibility } from './state';
 export type {
   OfflineArticle,
+  OfflineHideReason,
   OfflineJsonValue,
   OfflineMutationType,
 } from './types';

@@ -1,11 +1,63 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const idbMocks = vi.hoisted(() => {
+  const stores = new Map<string, Map<string, unknown>>([
+    ['articles', new Map()],
+    ['digests', new Map()],
+    ['outbox', new Map()],
+  ]);
+  const meta = new Map<string, string | number>();
+  const keyFor = (record: unknown) => {
+    const value = record as { key?: string; id?: string };
+    return value.key ?? value.id ?? '';
+  };
+  return {
+    stores,
+    meta,
+    reset() {
+      for (const s of stores.values()) s.clear();
+      meta.clear();
+    },
+    normalizeOfflineScope: (scope: string) => scope.trim(),
+    scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
+    getAllRecords: vi.fn(async (name: string) => [
+      ...(stores.get(name)?.values() ?? []),
+    ]),
+    getMetaValue: vi.fn(async (key: string) => meta.get(key)),
+    putMetaValue: vi.fn(async (key: string, value: string | number) => {
+      meta.set(key, value);
+    }),
+    clearOfflineStores: vi.fn(async () => {
+      for (const s of stores.values()) s.clear();
+      meta.clear();
+    }),
+    putRecords: vi.fn(async (name: string, records: unknown[]) => {
+      const store = stores.get(name)!;
+      for (const record of records) store.set(keyFor(record), record);
+    }),
+    replaceRecords: vi.fn(
+      async (name: string, records: unknown[], removed: string[] = []) => {
+        const store = stores.get(name)!;
+        for (const key of removed) store.delete(key);
+        for (const record of records) store.set(keyFor(record), record);
+      },
+    ),
+    settleOutboxReplay: vi.fn(),
+  };
+});
+
+vi.mock('./db', () => idbMocks);
+
 import {
   buildInteractionRequest,
   calculateRetryDelay,
   coalesceMutations,
+  enqueueOfflineMutations,
+  getOfflineMutations,
   requeueBlockedMutations,
   replayMutationBatch,
 } from './outbox';
+import { cacheArticles, getCachedArticles } from './store';
 import { mutationDedupeKey } from './state';
 import type { OfflineMutation, OfflineMutationType } from './types';
 
@@ -32,6 +84,11 @@ function mutation(
 }
 
 describe('offline mutation outbox', () => {
+  beforeEach(() => {
+    idbMocks.reset();
+    vi.clearAllMocks();
+  });
+
   it('preserves FIFO order across articles', async () => {
     const sent: string[] = [];
     const result = await replayMutationBatch(
@@ -258,5 +315,46 @@ describe('offline mutation outbox', () => {
     expect(result.synced).toBe(1);
     expect(result.removedIds).toHaveLength(2);
     expect(result.updated).toEqual([]);
+  });
+
+  it('queues 200 offline restores in one batched outbox and articles pass', async () => {
+    const articles = Array.from({ length: 200 }, (_, i) => ({
+      id: `rec-bulk-${i}`,
+      url: `https://example.com/rb/${i}`,
+      title: `Bulk ${i}`,
+      hidden: true,
+      rejected: i % 3 === 0,
+      thumbs_down: i % 3 === 0,
+      hide_reason: (i % 3 === 0 ? 'rejected' : 'preference_model') as
+        'rejected' | 'preference_model',
+    }));
+    await cacheArticles('test-user', articles, { recoveryArticles: 200 });
+    vi.clearAllMocks();
+
+    const queued = await enqueueOfflineMutations(
+      'test-user',
+      articles.map((item) => ({ articleId: item.id, type: 'restore' })),
+    );
+
+    expect(queued).toHaveLength(200);
+    const outboxWrites = idbMocks.replaceRecords.mock.calls.filter(
+      ([store]) => store === 'outbox',
+    );
+    const articleWrites = idbMocks.putRecords.mock.calls.filter(
+      ([store]) => store === 'articles',
+    );
+    expect(outboxWrites).toHaveLength(1);
+    expect(outboxWrites[0][1]).toHaveLength(200);
+    expect(articleWrites).toHaveLength(1);
+    expect(articleWrites[0][1]).toHaveLength(200);
+
+    const pending = await getOfflineMutations('test-user');
+    expect(pending).toHaveLength(200);
+    const cached = await getCachedArticles('test-user');
+    expect(
+      cached.every(
+        (item) => !item.hidden && !item.rejected && !item.thumbs_down,
+      ),
+    ).toBe(true);
   });
 });

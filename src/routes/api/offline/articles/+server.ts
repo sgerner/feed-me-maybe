@@ -1,22 +1,27 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import type { OfflineArticle } from '#lib/offline/types.ts';
+import { buildRecoveryHideReasonExpression } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { rankingOrderExpression } from '#lib/server/ranking.ts';
 
 const SAVED_ARTICLE_LIMIT = 100;
 const UNREAD_ARTICLE_LIMIT = 150;
+const RECOVERY_ARTICLE_LIMIT = 100;
 const MAX_BODY_CHARS = 30_000;
 
 export const GET: RequestHandler = async ({ locals }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
 
   const db = getDb();
+  const hideReasonExpr = buildRecoveryHideReasonExpression('a');
+  const rejectedExpr = `(CASE WHEN COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN 1 ELSE 0 END)`;
   const columns = `a.id, a.feed_id, a.url, a.title, a.author,
                    substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
                    a.image_url, a.published_at, a.fetched_at, a.read, a.saved,
-                   a.hidden, a.thumbs_up, a.thumbs_down, a.cleared_at,
+                   a.hidden, ${rejectedExpr} AS rejected,
+                   a.thumbs_up, a.thumbs_down, a.cleared_at,
                    a.heuristic_score, a.combined_score,
                    f.title AS feed_title, f.url AS feed_url,
                    f.site_url AS feed_site_url, f.open_mode AS feed_open_mode,
@@ -24,7 +29,17 @@ export const GET: RequestHandler = async ({ locals }) => {
   const savedSort = `ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC`;
   const savedArticles = db
     .prepare(
-      `SELECT ${columns}
+      `SELECT ${columns},
+              CASE
+                WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
+                THEN (${hideReasonExpr})
+                ELSE NULL
+              END AS hide_reason,
+              CASE
+                WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
+                THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)
+                ELSE NULL
+              END AS state_changed_at
        FROM articles a JOIN feeds f ON f.id = a.feed_id
        WHERE a.saved = 1
        ${savedSort}
@@ -67,8 +82,31 @@ export const GET: RequestHandler = async ({ locals }) => {
     )
     .all(UNREAD_ARTICLE_LIMIT, MAX_BODY_CHARS) as OfflineArticle[];
 
+  const recoveryArticles = db
+    .prepare(
+      `WITH recent_recovery AS (
+         SELECT a.id,
+                COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) AS state_changed_at
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE a.saved = 0
+           AND a.cleared_at IS NULL
+           AND (a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)
+         ORDER BY COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) DESC, a.id DESC
+         LIMIT ?
+       )
+       SELECT ${columns},
+              (${hideReasonExpr}) AS hide_reason,
+              r.state_changed_at AS state_changed_at
+       FROM recent_recovery r
+       JOIN articles a ON a.id = r.id
+       JOIN feeds f ON f.id = a.feed_id
+       ORDER BY r.state_changed_at DESC, a.id DESC`,
+    )
+    .all(RECOVERY_ARTICLE_LIMIT, MAX_BODY_CHARS) as OfflineArticle[];
+
   return Response.json(
-    { articles, savedArticles },
+    { articles, savedArticles, recoveryArticles },
     {
       headers: {
         'Cache-Control': 'private, no-store, max-age=0',

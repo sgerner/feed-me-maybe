@@ -392,12 +392,14 @@
 
     window.addEventListener('online', refresh);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('feed-me-maybe:outbox-updated', refresh);
     const statusInterval = window.setInterval(refresh, 15_000);
     refresh();
 
     return () => {
       window.removeEventListener('online', refresh);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('feed-me-maybe:outbox-updated', refresh);
       window.clearInterval(statusInterval);
     };
   });
@@ -1627,12 +1629,16 @@
             disabled={cachedActionPending}
             onclick={() =>
               updateCachedArticle(
-                cachedArticle?.hidden || cachedArticle?.thumbs_down
+                cachedArticle?.hidden ||
+                  cachedArticle?.rejected ||
+                  cachedArticle?.thumbs_down
                   ? 'restore'
                   : 'hide',
               )}
           >
-            {cachedArticle.hidden || cachedArticle.thumbs_down
+            {cachedArticle.hidden ||
+            cachedArticle.rejected ||
+            cachedArticle.thumbs_down
               ? 'Restore'
               : 'Hide'}
           </button>
