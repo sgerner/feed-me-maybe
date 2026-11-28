@@ -11,6 +11,8 @@ data/
 .tmp/
 .vscode/
 build/
+dist/
+.wrangler/
 *.db
 *.db-journal
 *.db-wal
