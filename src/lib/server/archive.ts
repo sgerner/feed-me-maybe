@@ -1,11 +1,13 @@
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
+import { readRetryAt } from '#lib/server/feed/fetcher.ts';
 import {
   formatContent,
   sanitizeHtml as sanitizeContent,
 } from '../utils/format';
 import {
   MAX_HTML_RESPONSE_BYTES,
+  SafeFetchError,
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
@@ -52,12 +54,60 @@ function buildHeaders(): HeadersInit {
   };
 }
 
+export type PublisherArticleResult = {
+  title: string;
+  content: string;
+  imageUrl?: string;
+  retryable?: boolean;
+  retryAt?: number;
+  httpStatus?: number;
+  error?: string;
+};
+
+type FetchPageResult =
+  | { ok: true; url: string; html: string }
+  | {
+      ok: false;
+      error: string;
+      retryable: boolean;
+      httpStatus?: number;
+      retryAt?: number;
+    };
+
+function parseRetryAfterHeader(value: string | null): number | undefined {
+  if (typeof readRetryAt === 'function') {
+    return readRetryAt(value);
+  }
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  const time = /^\d+$/.test(trimmed)
+    ? Date.now() + Number(trimmed) * 1000
+    : Date.parse(trimmed);
+  return Number.isSafeInteger(time) ? time : undefined;
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+  return (
+    status === 408 ||
+    status === 425 ||
+    status === 429 ||
+    (status >= 500 && status <= 599)
+  );
+}
+
+function isRetryableFetchError(error: unknown): boolean {
+  if (error instanceof SafeFetchError) {
+    return error.code === 'dns_failure';
+  }
+  return true;
+}
+
 async function fetchPage(
   url: string,
   timeoutMs = 15000,
   proxyBaseUrl?: string,
   deadline?: AbortSignal,
-): Promise<{ url: string; html: string } | null> {
+): Promise<FetchPageResult> {
   try {
     const { response, finalUrl } = await fetchSafe(
       url,
@@ -74,13 +124,26 @@ async function fetchPage(
       },
     );
     if (!response.ok) {
+      const retryAt = parseRetryAfterHeader(
+        response.headers.get('retry-after'),
+      );
       await response.body?.cancel();
-      return null;
+      return {
+        ok: false,
+        error: `HTTP error ${response.status}`,
+        httpStatus: response.status,
+        retryable: isRetryableHttpStatus(response.status),
+        ...(retryAt !== undefined ? { retryAt } : {}),
+      };
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
-    return { url: finalUrl, html };
-  } catch {
-    return null;
+    return { ok: true, url: finalUrl, html };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error',
+      retryable: isRetryableFetchError(err),
+    };
   }
 }
 
@@ -783,9 +846,20 @@ export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
-) {
+): Promise<PublisherArticleResult | null> {
   const page = await fetchPage(url, 12000, proxyBaseUrl);
-  if (!page || isCloudflareChallenge(page.html)) return null;
+  if (!page.ok) {
+    if (!page.retryable) return null;
+    return {
+      title: '',
+      content: '',
+      retryable: true,
+      error: page.error,
+      ...(page.httpStatus !== undefined ? { httpStatus: page.httpStatus } : {}),
+      ...(page.retryAt !== undefined ? { retryAt: page.retryAt } : {}),
+    };
+  }
+  if (isCloudflareChallenge(page.html)) return null;
   const trimmedSelector = cssSelector?.trim() || '';
   const selectorParsed = trimmedSelector
     ? extractWithCssSelector(page.html, page.url, trimmedSelector)
@@ -890,7 +964,7 @@ async function tryArchiveMirror(
 ): Promise<ArchivedArticle | null> {
   const searchUrl = `${mirror}/${originalUrl}`;
   const searchPage = await fetchPage(searchUrl, 4_000, undefined, deadline);
-  if (!searchPage) {
+  if (!searchPage.ok) {
     return null;
   }
 
@@ -930,7 +1004,7 @@ async function tryArchiveMirror(
         undefined,
         deadline,
       );
-      if (!snapshotPage) {
+      if (!snapshotPage.ok) {
         continue;
       }
 
@@ -1071,7 +1145,7 @@ export async function fetchArchivedArticle(
 
   // 3. Last resort: fetch original directly with Readability
   const originalPage = await fetchPage(originalUrl, 8_000, proxyBaseUrl);
-  if (originalPage && !isCloudflareChallenge(originalPage.html)) {
+  if (originalPage.ok && !isCloudflareChallenge(originalPage.html)) {
     const readability = extractWithReadability(
       originalPage.html,
       originalPage.url,

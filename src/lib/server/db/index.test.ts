@@ -31,6 +31,7 @@ describe('Database initialization', () => {
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'body_origin' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(
@@ -102,7 +103,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",

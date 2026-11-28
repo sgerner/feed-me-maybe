@@ -879,4 +879,125 @@ describe('feed ingester identity and duplicate handling', () => {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
     }
   });
+
+  it('crawls >500-char summary teasers, skips full inline bodies unless css_selector is set, and defers Jev queueing when crawl is pending', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const longTeaser =
+      'Detailed teaser paragraph exceeding five hundred characters without inline full body. '.repeat(
+        8,
+      );
+    expect(longTeaser.length).toBeGreaterThan(500);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-no-selector',
+      'https://example.com/no-selector.xml',
+      '',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-with-selector',
+      'https://example.com/with-selector.xml',
+      'article.custom-body',
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'long-teaser-1',
+          url: 'https://example.com/posts/long-teaser',
+          title: 'Long Teaser Item',
+          summary: longTeaser.slice(0, 500).trim(),
+          content: `<p>${longTeaser}</p>`,
+          bodyOrigin: 'summary',
+          categories: [],
+        },
+        {
+          guid: 'full-inline-1',
+          url: 'https://example.com/posts/full-inline',
+          title: 'Full Inline Item',
+          summary: 'Short summary',
+          content: '<p>Full inline body from content:encoded.</p>',
+          bodyOrigin: 'full',
+          categories: [],
+        },
+      ],
+    });
+
+    const noSelectorRes = await ingestFeed({ feedId: 'feed-no-selector' });
+    expect(noSelectorRes.success).toBe(true);
+
+    const rows = db
+      .prepare(
+        'SELECT guid, id, body_origin FROM articles WHERE feed_id = ? ORDER BY guid ASC',
+      )
+      .all('feed-no-selector') as Array<{
+      guid: string;
+      id: string;
+      body_origin: string;
+    }>;
+    const fullRow = rows.find((r) => r.guid === 'full-inline-1')!;
+    const teaserRow = rows.find((r) => r.guid === 'long-teaser-1')!;
+    expect(fullRow.body_origin).toBe('full');
+    expect(teaserRow.body_origin).toBe('summary');
+
+    const noSelectorCrawls = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl'",
+      )
+      .all() as Array<{ article_id: string }>;
+    expect(noSelectorCrawls).toEqual([{ article_id: teaserRow.id }]);
+
+    // Jev was NOT queued prematurely for teaserRow while crawl is pending,
+    // whereas fullRow (no crawl queued) was eligible immediately.
+    const jevJobs = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'jev_process'",
+      )
+      .all() as Array<{ article_id: string }>;
+    expect(jevJobs.some((j) => j.article_id === teaserRow.id)).toBe(false);
+
+    // With a configured css_selector, even a full inline body is queued for publisher crawl.
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'full-inline-selector',
+          url: 'https://example.com/posts/full-selector',
+          title: 'Full Inline With Selector',
+          summary: 'Short summary',
+          content: '<p>Full inline body overridden by custom CSS selector.</p>',
+          bodyOrigin: 'full',
+          categories: [],
+        },
+      ],
+    });
+    await ingestFeed({ feedId: 'feed-with-selector' });
+
+    const selectorArtId = db
+      .prepare("SELECT id FROM articles WHERE guid = 'full-inline-selector'")
+      .pluck()
+      .get() as string;
+    const selectorCrawl = db
+      .prepare(
+        `SELECT json_extract(payload, '$.cssSelector') AS css_selector
+         FROM jobs
+         WHERE type = 'article_crawl'
+           AND json_extract(payload, '$.articleId') = ?`,
+      )
+      .get(selectorArtId) as { css_selector: string } | undefined;
+    expect(selectorCrawl).toEqual({ css_selector: 'article.custom-body' });
+  });
 });

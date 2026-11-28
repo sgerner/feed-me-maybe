@@ -691,4 +691,325 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
   });
+
+  it('queues crawls only for unread visible stubs on PATCH /api/feeds/[id], preserves ETag/Last-Modified, and ignores tombstones from older extraction settings', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, use_proxy, fetch_full_text, css_selector,
+        etag, last_modified_header, last_fetch_status, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 0, 0, '', '"etag-keep-1"', 'Wed, 28 Nov 2026 10:00:00 GMT', 'success', ?, ?)`,
+    ).run(
+      'feed-backfill-stubs',
+      'https://stubs.example/rss',
+      'Stubs Feed',
+      now,
+      now,
+    );
+
+    const longTeaser = 'Long summary teaser text '.repeat(25);
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin,
+        read, saved, hidden, rejected, thumbs_down, cleared_at,
+        fetched_at, created_at, updated_at
+      ) VALUES (?, 'feed-backfill-stubs', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'stub-unread-empty',
+      'https://stubs.example/1',
+      'Unread Empty Stub',
+      '',
+      '',
+      'empty',
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'stub-unread-long-teaser',
+      'https://stubs.example/2',
+      'Unread >500 Teaser',
+      longTeaser.slice(0, 500),
+      `<p>${longTeaser}</p>`,
+      'summary',
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now - 1,
+      now - 1,
+      now - 1,
+    );
+    insertArticle.run(
+      'art-unread-full',
+      'https://stubs.example/3',
+      'Unread Full Body',
+      'Short summary',
+      '<p>Full inline content:encoded body.</p>',
+      'full',
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now - 2,
+      now - 2,
+      now - 2,
+    );
+    insertArticle.run(
+      'stub-read',
+      'https://stubs.example/4',
+      'Read Stub',
+      'Teaser',
+      '<p>Teaser</p>',
+      'summary',
+      1,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now - 3,
+      now - 3,
+      now - 3,
+    );
+    insertArticle.run(
+      'stub-hidden',
+      'https://stubs.example/5',
+      'Hidden Stub',
+      'Teaser',
+      '<p>Teaser</p>',
+      'summary',
+      0,
+      0,
+      1,
+      0,
+      0,
+      null,
+      now - 4,
+      now - 4,
+      now - 4,
+    );
+    insertArticle.run(
+      'stub-rejected',
+      'https://stubs.example/6',
+      'Rejected Stub',
+      'Teaser',
+      '<p>Teaser</p>',
+      'summary',
+      0,
+      0,
+      0,
+      1,
+      0,
+      null,
+      now - 5,
+      now - 5,
+      now - 5,
+    );
+    insertArticle.run(
+      'stub-downvoted',
+      'https://stubs.example/7',
+      'Downvoted Stub',
+      'Teaser',
+      '<p>Teaser</p>',
+      'summary',
+      0,
+      0,
+      0,
+      0,
+      1,
+      null,
+      now - 6,
+      now - 6,
+      now - 6,
+    );
+    insertArticle.run(
+      'stub-cleared',
+      'https://stubs.example/8',
+      'Cleared Stub',
+      'Teaser',
+      '<p>Teaser</p>',
+      'summary',
+      0,
+      0,
+      0,
+      0,
+      0,
+      now - 10,
+      now - 7,
+      now - 7,
+      now - 7,
+    );
+    insertArticle.run(
+      'art-saved-body',
+      'https://stubs.example/9',
+      'Saved Body Article',
+      'Teaser',
+      '<p>User saved existing article body that must not be overwritten.</p>',
+      'summary',
+      0,
+      1,
+      0,
+      0,
+      0,
+      null,
+      now - 8,
+      now - 8,
+      now - 8,
+    );
+
+    pollerMocks.wakePoller.mockClear();
+    const enableRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { fetch_full_text: true },
+        { id: 'feed-backfill-stubs' },
+      ),
+    );
+    expect(enableRes.status).toBe(200);
+    expect(pollerMocks.wakePoller).toHaveBeenCalled();
+
+    // ETag and Last-Modified remain intact on the feed row and are sent on conditional poll
+    const headersRow = db
+      .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
+      .get('feed-backfill-stubs');
+    expect(headersRow).toEqual({
+      etag: '"etag-keep-1"',
+      last_modified_header: 'Wed, 28 Nov 2026 10:00:00 GMT',
+    });
+
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      items: [],
+      notModified: true,
+      httpStatus: 304,
+    });
+    await ingestFeed({ feedId: 'feed-backfill-stubs' });
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledWith(
+      'https://stubs.example/rss',
+      expect.objectContaining({
+        etag: '"etag-keep-1"',
+        lastModified: 'Wed, 28 Nov 2026 10:00:00 GMT',
+      }),
+    );
+
+    const queuedIds = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs
+         WHERE type = 'article_crawl' AND status = 'queued'
+         ORDER BY article_id ASC`,
+      )
+      .all() as Array<{ article_id: string }>;
+    expect(queuedIds.map((r) => r.article_id)).toEqual([
+      'stub-unread-empty',
+      'stub-unread-long-teaser',
+    ]);
+
+    // Simulate both crawls settling without upgrade (one failed, one unchanged) under cssSelector='' / useProxy=false
+    db.prepare(
+      `UPDATE jobs
+       SET status = CASE
+             WHEN json_extract(payload, '$.articleId') = 'stub-unread-empty' THEN 'failed'
+             ELSE 'completed'
+           END,
+           result = '{"upgraded":false,"status":"unchanged"}',
+           completed_at = ?
+       WHERE type = 'article_crawl'`,
+    ).run(now + 100);
+
+    // Updating css_selector invalidates older crawl tombstones and also includes full-body items
+    const selectorRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { css_selector: 'article.story-body' },
+        { id: 'feed-backfill-stubs' },
+      ),
+    );
+    expect(selectorRes.status).toBe(200);
+
+    const requeuedBySelector = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id,
+                json_extract(payload, '$.cssSelector') AS css_selector,
+                json_extract(payload, '$.useProxy') AS use_proxy
+         FROM jobs
+         WHERE type = 'article_crawl' AND status = 'queued'
+         ORDER BY article_id ASC`,
+      )
+      .all();
+    expect(requeuedBySelector).toEqual([
+      {
+        article_id: 'art-unread-full',
+        css_selector: 'article.story-body',
+        use_proxy: 0,
+      },
+      {
+        article_id: 'stub-unread-empty',
+        css_selector: 'article.story-body',
+        use_proxy: 0,
+      },
+      {
+        article_id: 'stub-unread-long-teaser',
+        css_selector: 'article.story-body',
+        use_proxy: 0,
+      },
+    ]);
+
+    // Settle again as failed under cssSelector='article.story-body', useProxy=false, then toggle use_proxy=true
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'failed', completed_at = ?
+       WHERE type = 'article_crawl' AND status = 'queued'`,
+    ).run(now + 200);
+
+    const proxyRes = await PATCH(
+      requestEvent('PATCH', { use_proxy: true }, { id: 'feed-backfill-stubs' }),
+    );
+    expect(proxyRes.status).toBe(200);
+
+    const requeuedByProxy = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id,
+                json_extract(payload, '$.cssSelector') AS css_selector,
+                json_extract(payload, '$.useProxy') AS use_proxy
+         FROM jobs
+         WHERE type = 'article_crawl' AND status = 'queued'
+         ORDER BY article_id ASC`,
+      )
+      .all();
+    expect(requeuedByProxy).toEqual([
+      {
+        article_id: 'art-unread-full',
+        css_selector: 'article.story-body',
+        use_proxy: 1,
+      },
+      {
+        article_id: 'stub-unread-empty',
+        css_selector: 'article.story-body',
+        use_proxy: 1,
+      },
+      {
+        article_id: 'stub-unread-long-teaser',
+        css_selector: 'article.story-body',
+        use_proxy: 1,
+      },
+    ]);
+  });
 });

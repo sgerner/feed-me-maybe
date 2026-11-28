@@ -588,4 +588,115 @@ describe('Feed Fetcher', () => {
     expect(maxInFlight).toBeLessThanOrEqual(4);
     expect(maxInFlight).toBeGreaterThan(1);
   });
+
+  it('tags bodyOrigin across RSS, Atom, and JSON Feed items including >500-character teasers', async () => {
+    const longTeaser =
+      'Summary teaser sentence with editorial overview. '.repeat(14);
+    expect(longTeaser.length).toBeGreaterThan(500);
+
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Origin Test RSS</title>
+          <item>
+            <guid>rss-empty</guid>
+            <link>https://example.com/rss-empty</link>
+            <title>Empty Item</title>
+          </item>
+          <item>
+            <guid>rss-long-teaser</guid>
+            <link>https://example.com/rss-long-teaser</link>
+            <title>Long Description Teaser</title>
+            <description><![CDATA[<p>${longTeaser}</p>]]></description>
+          </item>
+          <item>
+            <guid>rss-full</guid>
+            <link>https://example.com/rss-full</link>
+            <title>Full Encoded Item</title>
+            <description>Short summary.</description>
+            <content:encoded><![CDATA[<p>Full inline article body delivered via content:encoded.</p>]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Origin Test Atom</title>
+        <entry>
+          <id>urn:uuid:atom-teaser</id>
+          <title>Atom Long Summary</title>
+          <link href="https://example.com/atom-teaser" />
+          <summary>${longTeaser}</summary>
+        </entry>
+        <entry>
+          <id>urn:uuid:atom-full</id>
+          <title>Atom Full Content</title>
+          <link href="https://example.com/atom-full" />
+          <summary>Short summary.</summary>
+          <content type="html">&lt;p&gt;Full inline Atom content body.&lt;/p&gt;</content>
+        </entry>
+      </feed>`;
+
+    const jsonFeed = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Origin Test JSON',
+      items: [
+        {
+          id: 'json-teaser',
+          url: 'https://example.com/json-teaser',
+          title: 'JSON Long Summary',
+          summary: longTeaser,
+        },
+        {
+          id: 'json-full',
+          url: 'https://example.com/json-full',
+          title: 'JSON Full Content',
+          summary: 'Short summary',
+          content_html: '<p>Full inline JSON Feed HTML body.</p>',
+        },
+      ],
+    });
+
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const target = String(input);
+      if (target.endsWith('/rss.xml')) {
+        return new Response(rssXml, {
+          headers: { 'content-type': 'application/rss+xml' },
+        });
+      }
+      if (target.endsWith('/atom.xml')) {
+        return new Response(atomXml, {
+          headers: { 'content-type': 'application/atom+xml' },
+        });
+      }
+      return new Response(jsonFeed, {
+        headers: { 'content-type': 'application/feed+json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const rssRes = await fetchFeed('https://example.com/rss.xml');
+    expect(rssRes.success).toBe(true);
+    expect(rssRes.items.map((item) => [item.guid, item.bodyOrigin])).toEqual([
+      ['rss-empty', 'empty'],
+      ['rss-long-teaser', 'summary'],
+      ['rss-full', 'full'],
+    ]);
+
+    const atomRes = await fetchFeed('https://example.com/atom.xml');
+    expect(atomRes.success).toBe(true);
+    expect(atomRes.items.map((item) => [item.guid, item.bodyOrigin])).toEqual([
+      ['urn:uuid:atom-teaser', 'summary'],
+      ['urn:uuid:atom-full', 'full'],
+    ]);
+
+    const jsonRes = await fetchFeed('https://example.com/feed.json');
+    expect(jsonRes.success).toBe(true);
+    expect(jsonRes.items.map((item) => [item.guid, item.bodyOrigin])).toEqual([
+      ['json-teaser', 'summary'],
+      ['json-full', 'full'],
+    ]);
+  });
 });

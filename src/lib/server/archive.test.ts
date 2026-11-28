@@ -224,4 +224,88 @@ describe('archive fetching safety and challenge detection', () => {
     expect(ssrfBlocked).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('returns retry metadata for HTTP 408/425/429/5xx, timeouts, and DNS errors while returning null for permanent 4xx and SSRF errors', async () => {
+    const before = Date.now();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const target = String(input);
+      if (target.endsWith('/429')) {
+        return new Response('Too Many Requests', {
+          status: 429,
+          headers: { 'content-type': 'text/html', 'retry-after': '45' },
+        });
+      }
+      if (target.endsWith('/503')) {
+        return new Response('Service Unavailable', {
+          status: 503,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (target.endsWith('/408')) {
+        return new Response('Request Timeout', {
+          status: 408,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (target.endsWith('/425')) {
+        return new Response('Too Early', {
+          status: 425,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (target.endsWith('/404')) {
+        return new Response('Not Found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (target.endsWith('/410')) {
+        return new Response('Gone', {
+          status: 410,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      throw new DOMException(
+        'The operation was aborted due to timeout',
+        'TimeoutError',
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const rateLimited = await fetchPublisherArticle(
+      'https://93.184.216.34/429',
+    );
+    expect(rateLimited).toMatchObject({
+      content: '',
+      retryable: true,
+      httpStatus: 429,
+    });
+    expect(rateLimited?.retryAt).toBeGreaterThanOrEqual(before + 44_000);
+
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/503'),
+    ).toMatchObject({ retryable: true, httpStatus: 503 });
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/408'),
+    ).toMatchObject({ retryable: true, httpStatus: 408 });
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/425'),
+    ).toMatchObject({ retryable: true, httpStatus: 425 });
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/timeout'),
+    ).toMatchObject({ retryable: true });
+
+    // DNS lookup failure is transient and retryable
+    vi.spyOn(dns, 'lookup').mockRejectedValueOnce(new Error('EAI_AGAIN'));
+    expect(
+      await fetchPublisherArticle('https://transient-dns.example.com/post'),
+    ).toMatchObject({ retryable: true });
+
+    // Permanent failures return null
+    expect(await fetchPublisherArticle('https://93.184.216.34/404')).toBeNull();
+    expect(await fetchPublisherArticle('https://93.184.216.34/410')).toBeNull();
+    expect(
+      await fetchPublisherArticle('http://private.example.com/secret'),
+    ).toBeNull();
+  });
 });

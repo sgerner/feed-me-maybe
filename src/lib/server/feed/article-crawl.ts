@@ -40,6 +40,9 @@ export type ArticleCrawlOutcome =
       status: 'failed';
       upgraded: false;
       error: string;
+      retryable?: boolean;
+      retryAt?: number;
+      httpStatus?: number;
     };
 
 type ArticleCrawlRow = {
@@ -102,6 +105,10 @@ export async function crawlAndSaveArticleFullText(
     return { status: 'skipped', upgraded: false, reason: 'article_not_found' };
   }
 
+  if (initial.saved && stripHtml(initial.content || '').length > 0) {
+    return { status: 'skipped', upgraded: false, reason: 'article_saved' };
+  }
+
   if (!options.interactive) {
     if (!initial.feed_enabled || !initial.feed_fetch_full_text) {
       return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
@@ -122,6 +129,7 @@ export async function crawlAndSaveArticleFullText(
       status: 'failed',
       upgraded: false,
       error: 'Article has no publisher URL',
+      retryable: false,
     };
   }
 
@@ -138,7 +146,14 @@ export async function crawlAndSaveArticleFullText(
     return {
       status: 'failed',
       upgraded: false,
-      error: 'Failed to extract full text from publisher',
+      error: extracted?.error || 'Failed to extract full text from publisher',
+      retryable: Boolean(extracted?.retryable),
+      ...(extracted?.retryAt !== undefined
+        ? { retryAt: extracted.retryAt }
+        : {}),
+      ...(extracted?.httpStatus !== undefined
+        ? { httpStatus: extracted.httpStatus }
+        : {}),
     };
   }
 
@@ -175,6 +190,19 @@ export async function crawlAndSaveArticleFullText(
           shouldQueueScoring: false,
           feedId: initial.feed_id,
           summary: null as string | null,
+        };
+      }
+
+      if (fresh.saved && stripHtml(fresh.content || '').length > 0) {
+        return {
+          outcome: {
+            status: 'skipped',
+            upgraded: false,
+            reason: 'article_saved',
+          } satisfies ArticleCrawlOutcome,
+          shouldQueueScoring: false,
+          feedId: fresh.feed_id,
+          summary: fresh.summary,
         };
       }
 
@@ -237,6 +265,7 @@ export async function crawlAndSaveArticleFullText(
         `
           UPDATE articles
           SET content = ?,
+              body_origin = 'crawled',
               image_url = COALESCE(NULLIF(image_url, ''), ?),
               jev_score = NULL,
               jev_processed_at = NULL,
@@ -255,7 +284,7 @@ export async function crawlAndSaveArticleFullText(
         `
           DELETE FROM jobs
           WHERE type = 'jev_process'
-            AND status IN ('completed', 'failed')
+            AND status != 'processing'
             AND json_valid(payload) = 1
             AND json_extract(payload, '$.articleId') = ?
         `,

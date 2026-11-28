@@ -36,9 +36,12 @@
   let feedUrl = $state('');
   let feedTitle = $state('');
   let feedCategory = $state('');
+  let fetchFullText = $state(false);
+  let cssSelector = $state('');
   let loading = $state(false);
   let feedError = $state('');
   let feedUrlInvalid = $state(false);
+  let cssSelectorInvalid = $state(false);
   let candidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
   let submittedSiteUrl = $state('');
@@ -79,6 +82,7 @@
     submittedSiteUrl = '';
     feedError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
     await tick();
     urlInputEl?.focus();
   }
@@ -94,6 +98,7 @@
     setBusy(true);
     feedError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
 
     try {
       const response = await fetchWithCsrf('/api/feeds', {
@@ -103,6 +108,8 @@
           url: targetUrl,
           title: feedTitle.trim(),
           category: feedCategory.trim(),
+          fetch_full_text: fetchFullText,
+          css_selector: cssSelector.trim(),
         }),
       });
 
@@ -116,6 +123,7 @@
       if (!response.ok) {
         feedError = payload?.error || 'Failed to add feed';
         feedUrlInvalid = !submittingCandidate && payload?.field === 'url';
+        cssSelectorInvalid = payload?.field === 'css_selector';
         return;
       }
 
@@ -148,6 +156,9 @@
       feedUrl = '';
       feedTitle = '';
       feedCategory = '';
+      fetchFullText = false;
+      cssSelector = '';
+      cssSelectorInvalid = false;
       candidates = [];
       selectedCandidateUrl = '';
       submittedSiteUrl = '';
@@ -163,7 +174,7 @@
 
 <form
   class="space-y-4"
-  aria-describedby={feedError && !feedUrlInvalid
+  aria-describedby={feedError && !feedUrlInvalid && !cssSelectorInvalid
     ? `${idPrefix}-error`
     : undefined}
   onsubmit={handleSubmit}
@@ -315,6 +326,59 @@
       <option value={category}></option>
     {/each}
   </datalist>
+
+  <div class="space-y-1">
+    <label class="flex cursor-pointer items-center gap-3">
+      <input
+        id="{idPrefix}-fetch-full-text"
+        name="fetchFullText"
+        type="checkbox"
+        bind:checked={fetchFullText}
+        class="checkbox"
+        aria-describedby="{idPrefix}-fetch-full-text-help"
+        disabled={formDisabled}
+      />
+      <span class="text-sm font-medium text-surface-200">
+        Fetch full text automatically
+      </span>
+    </label>
+    <p id="{idPrefix}-fetch-full-text-help" class="text-xs text-surface-300">
+      Queue background publisher extraction for summary-only articles.
+    </p>
+  </div>
+
+  <label class="label block">
+    <span class="mb-1 block text-sm font-medium text-surface-200">
+      CSS selector <span class="font-normal text-surface-300">(optional)</span>
+    </span>
+    <input
+      id="{idPrefix}-css-selector"
+      name="cssSelector"
+      type="text"
+      bind:value={cssSelector}
+      oninput={() => {
+        if (cssSelectorInvalid) {
+          feedError = '';
+          cssSelectorInvalid = false;
+        }
+      }}
+      placeholder="e.g. article .post-body, .entry-content"
+      autocomplete="off"
+      spellcheck="false"
+      class="input glass-input w-full font-mono text-sm"
+      aria-invalid={cssSelectorInvalid ? 'true' : undefined}
+      aria-describedby={cssSelectorInvalid
+        ? `${idPrefix}-css-selector-help ${idPrefix}-error`
+        : `${idPrefix}-css-selector-help`}
+      disabled={formDisabled}
+    />
+    <span
+      id="{idPrefix}-css-selector-help"
+      class="mt-1 block text-xs text-surface-300"
+    >
+      Tried before Readability when extracting publisher pages.
+    </span>
+  </label>
 
   {#if feedError}
     <div

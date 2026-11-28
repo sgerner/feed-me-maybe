@@ -85,7 +85,7 @@ export const POST: RequestHandler = async ({ locals, params }) => {
   const updated = db.transaction(() => {
     const update = db
       .prepare(
-        "UPDATE articles SET content = ?, image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ? AND content IS ?",
+        "UPDATE articles SET content = ?, body_origin = 'crawled', image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ? AND content IS ?",
       )
       .run(
         result.content,
@@ -102,6 +102,7 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     ).run(params.id);
     settleArticleCrawlJob(params.id, 'completed', {
       feedId: article.feed_id,
+      recordIfMissing: true,
       result: { upgraded: true, source: 'manual' },
     });
     refreshRankingAfterProfileMutation(params.id);

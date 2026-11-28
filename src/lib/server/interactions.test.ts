@@ -477,4 +477,100 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('gates app-mode extraction on persisted body_origin, protects saved bodies, and retries when crawl settings changed', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, use_proxy, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, 0, ?, ?, ?)',
+    ).run(
+      'feed-origin-open',
+      'https://example.com/origin-open.xml',
+      'Origin Open Feed',
+      '',
+      'app',
+      now,
+      now,
+    );
+
+    const longTeaser = 'Long summary teaser '.repeat(35);
+    db.prepare(
+      `INSERT OR REPLACE INTO articles (
+        id, feed_id, url, title, summary, content, body_origin, saved, state_version, fetched_at, created_at, updated_at
+      ) VALUES
+        ('art-open-long-teaser', 'feed-origin-open', 'https://example.com/open-teaser', 'Long Teaser', ?, ?, 'summary', 0, 0, ?, ?, ?),
+        ('art-open-full', 'feed-origin-open', 'https://example.com/open-full', 'Full Inline', 'Short', '<p>Full inline RSS body.</p>', 'full', 0, 0, ?, ?, ?),
+        ('art-open-saved', 'feed-origin-open', 'https://example.com/open-saved', 'Saved Body', 'Short', '<p>Saved body text.</p>', 'summary', 1, 0, ?, ?, ?)`,
+    ).run(
+      longTeaser.slice(0, 500),
+      `<p>${longTeaser}</p>`,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    // Stale failed crawl tombstone recorded before css_selector changed
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+       VALUES ('stale-tombstone', 'article_crawl', 'failed', ?, 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-open-long-teaser',
+        feedId: 'feed-origin-open',
+        cssSelector: '.legacy-selector',
+        useProxy: false,
+      }),
+      now - 50,
+      now - 100,
+    );
+
+    const spy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValue({
+        title: 'Long Teaser',
+        content: `<p>${longTeaser} Expanded publisher full article body with many additional paragraphs.</p>`,
+      });
+
+    try {
+      // Skips full inline body when no css_selector is configured
+      await load({
+        params: { id: 'art-open-full' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-open-full?mode=app'),
+      } as never);
+      expect(spy).not.toHaveBeenCalled();
+
+      // Skips saved article that already has body text
+      await load({
+        params: { id: 'art-open-saved' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-open-saved?mode=app'),
+      } as never);
+      expect(spy).not.toHaveBeenCalled();
+
+      // Extracts >500-char summary teaser and ignores stale-selector tombstone
+      const loaded = (await load({
+        params: { id: 'art-open-long-teaser' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-open-long-teaser?mode=app'),
+      } as never)) as { article: { content: string; body_origin: string } };
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(loaded.article.content).toContain(
+        'Expanded publisher full article body',
+      );
+      expect(loaded.article.body_origin).toBe('crawled');
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

@@ -7,7 +7,13 @@ import {
 import { getDb } from '#lib/server/db/index.ts';
 import { crawlAndSaveArticleFullText } from '#lib/server/feed/article-crawl.ts';
 import {
+  resolveArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
+import {
   ARTICLE_CRAWL_JOB_TYPE,
+  doesCrawlPayloadMatchSettings,
+  normalizeCrawlSettings,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
@@ -44,28 +50,46 @@ function shouldExtractImmediatelyInAppMode(
   article: Record<string, unknown>,
   articleId: string,
 ): boolean {
+  if (article.saved && stripHtmlText(article.content).length > 0) {
+    return false;
+  }
+
+  const settings = normalizeCrawlSettings({
+    cssSelector:
+      typeof article.feed_css_selector === 'string'
+        ? article.feed_css_selector
+        : '',
+    useProxy: Boolean(article.feed_use_proxy),
+  });
+
   const existingJobs = db
     .prepare(
       `
-        SELECT status FROM jobs
+        SELECT status, payload FROM jobs
         WHERE type = ?
           AND CASE WHEN json_valid(payload) = 1
                    THEN json_extract(payload, '$.articleId') END = ?
-        ORDER BY created_at DESC
+        ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
       `,
     )
-    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{ status: string }>;
+    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
+    status: string;
+    payload: string | null;
+  }>;
 
+  if (existingJobs.some((job) => job.status === 'processing')) {
+    return false;
+  }
   if (existingJobs.some((job) => job.status === 'queued')) {
     return true;
   }
+
+  const latestSettled = existingJobs.find(
+    (job) => job.status === 'completed' || job.status === 'failed',
+  );
   if (
-    existingJobs.some(
-      (job) =>
-        job.status === 'processing' ||
-        job.status === 'completed' ||
-        job.status === 'failed',
-    )
+    latestSettled &&
+    doesCrawlPayloadMatchSettings(latestSettled.payload, settings)
   ) {
     return false;
   }
@@ -74,9 +98,12 @@ function shouldExtractImmediatelyInAppMode(
     return false;
   }
 
-  const contentLength = stripHtmlText(article.content).length;
-  const summaryLength = stripHtmlText(article.summary).length;
-  return contentLength <= summaryLength;
+  const origin = resolveArticleBodyOrigin({
+    bodyOrigin: article.body_origin,
+    summary: article.summary,
+    content: article.content,
+  });
+  return shouldCrawlArticleBody(origin, settings.cssSelector);
 }
 
 export const load: PageServerLoad = async ({ params, locals, url }) => {
@@ -134,6 +161,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     );
     if (outcome.status === 'upgraded') {
       article.content = outcome.content;
+      article.body_origin = 'crawled';
       if (!article.image_url && outcome.imageUrl) {
         article.image_url = outcome.imageUrl;
       }

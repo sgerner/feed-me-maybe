@@ -1,3 +1,4 @@
+import type { ArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import {
   fetchFeed,
   readRetryAt,
@@ -325,6 +326,13 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
   if (post.subreddit) categories.push(`r/${post.subreddit}`);
   if (post.link_flair_text) categories.push(post.link_flair_text);
 
+  const bodyOrigin: ArticleBodyOrigin =
+    cleanContent && !externalUrl
+      ? 'full'
+      : cleanContent || summary
+        ? 'summary'
+        : 'empty';
+
   return {
     guid: `reddit_${post.id}`,
     url: permalink,
@@ -332,6 +340,7 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
     author: post.author ? `u/${post.author}` : undefined,
     summary,
     content: cleanContent,
+    bodyOrigin,
     imageUrl: extractBestRedditImage(post),
     externalUrl:
       externalUrl && externalUrl !== permalink ? externalUrl : undefined,
