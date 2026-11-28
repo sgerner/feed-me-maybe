@@ -435,6 +435,7 @@ export function commitFetchedFeedResult(options: {
 
   const newArticleIds: string[] = [];
   const webhookArticles: Record<string, unknown>[] = [];
+  const crawlQueuedArticleIds = new Set<string>();
   const aiQueuedArticleIds = new Set<string>();
   const rankingArticleIds = new Set<string>();
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
@@ -859,7 +860,9 @@ export function commitFetchedFeedResult(options: {
           const currentPlainLen = stripHtml(currentRow?.content || '').length;
           const summaryPlainLen = stripHtml(existing.summary || '').length;
           if (currentPlainLen <= summaryPlainLen) {
-            enqueueArticleCrawl(existing.id, { feedId });
+            if (enqueueArticleCrawl(existing.id, { feedId })) {
+              crawlQueuedArticleIds.add(existing.id);
+            }
           }
         }
       }
@@ -881,6 +884,12 @@ export function commitFetchedFeedResult(options: {
             `UPDATE article_ai_metadata
              SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
              WHERE article_id = ?`,
+          ).run(existing.id);
+          db.prepare(
+            `DELETE FROM jobs
+             WHERE type = 'ai_process' AND status IN ('completed', 'failed')
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.articleId') = ?`,
           ).run(existing.id);
         }
         if (
@@ -1021,11 +1030,14 @@ export function commitFetchedFeedResult(options: {
         !visibility?.rejected &&
         !visibility?.thumbs_down;
       if (isVisible && queueFullTextCrawl) {
-        enqueueArticleCrawl(articleId, { feedId });
+        if (enqueueArticleCrawl(articleId, { feedId })) {
+          crawlQueuedArticleIds.add(articleId);
+        }
       }
       if (
         isVisible &&
         queueAi &&
+        !crawlQueuedArticleIds.has(articleId) &&
         hasArticleAnalysisText(sanitizedSummary, sanitizedContent)
       ) {
         enqueueAiProcess(articleId, { feedId });
@@ -1121,7 +1133,12 @@ export function commitFetchedFeedResult(options: {
   }
 
   for (const articleId of rankingArticleIds) {
-    if (aiQueuedArticleIds.has(articleId)) continue;
+    if (
+      crawlQueuedArticleIds.has(articleId) ||
+      aiQueuedArticleIds.has(articleId)
+    ) {
+      continue;
+    }
     try {
       enqueueJevProcess(articleId, { feedId });
     } catch (err) {

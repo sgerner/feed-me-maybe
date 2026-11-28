@@ -215,6 +215,12 @@ export async function crawlAndSaveArticleFullText(
         fresh.summary,
       );
       if (extractedPlainLength <= previousLength) {
+        const isVisible =
+          Boolean(fresh.feed_enabled) &&
+          fresh.cleared_at == null &&
+          !fresh.hidden &&
+          !fresh.rejected &&
+          !fresh.thumbs_down;
         return {
           outcome: {
             status: 'unchanged',
@@ -224,7 +230,7 @@ export async function crawlAndSaveArticleFullText(
             extractedLength: extractedPlainLength,
             previousLength,
           } satisfies ArticleCrawlOutcome,
-          shouldQueueScoring: false,
+          shouldQueueScoring: isVisible,
           feedId: fresh.feed_id,
           summary: fresh.summary,
         };
@@ -254,7 +260,7 @@ export async function crawlAndSaveArticleFullText(
       db.prepare(
         `
           DELETE FROM jobs
-          WHERE type = 'jev_process'
+          WHERE type IN ('jev_process', 'ai_process')
             AND status IN ('completed', 'failed')
             AND json_valid(payload) = 1
             AND json_extract(payload, '$.articleId') = ?
@@ -322,6 +328,54 @@ export async function crawlAndSaveArticleFullText(
       enqueueAiProcess(articleId, { feedId: txResult.feedId, now: commitNow });
     } else {
       enqueueJevProcess(articleId, { feedId: txResult.feedId, now: commitNow });
+    }
+  } else if (
+    txResult.outcome.status === 'unchanged' &&
+    txResult.shouldQueueScoring
+  ) {
+    if (
+      queueAi &&
+      hasArticleAnalysisText(txResult.summary, txResult.outcome.content)
+    ) {
+      const alreadySettledAi = db
+        .prepare(
+          `SELECT 1
+           FROM articles a
+           LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+           WHERE a.id = ?
+             AND (
+               am.analysis_status IN ('ready', 'failed', 'skipped')
+               OR EXISTS (
+                 SELECT 1 FROM jobs ai_done
+                 WHERE ai_done.type = 'ai_process'
+                   AND ai_done.status IN ('completed', 'failed')
+                   AND CASE WHEN json_valid(ai_done.payload) = 1
+                            THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
+                   AND COALESCE(
+                     CASE WHEN json_valid(ai_done.result) = 1
+                          THEN json_extract(ai_done.result, '$.skipped') END,
+                     0
+                   ) != 1
+               )
+             )`,
+        )
+        .get(articleId);
+      if (!alreadySettledAi) {
+        enqueueAiProcess(articleId, {
+          feedId: txResult.feedId,
+          now: commitNow,
+        });
+      }
+    } else {
+      const unscored = db
+        .prepare('SELECT 1 FROM articles WHERE id = ? AND jev_score IS NULL')
+        .get(articleId);
+      if (unscored) {
+        enqueueJevProcess(articleId, {
+          feedId: txResult.feedId,
+          now: commitNow,
+        });
+      }
     }
   }
 

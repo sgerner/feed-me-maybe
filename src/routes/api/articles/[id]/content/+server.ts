@@ -100,6 +100,13 @@ export const POST: RequestHandler = async ({ locals, params }) => {
        SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
        WHERE article_id = ?`,
     ).run(params.id);
+    db.prepare(
+      `DELETE FROM jobs
+       WHERE type = 'ai_process'
+         AND status IN ('completed', 'failed')
+         AND json_valid(payload) = 1
+         AND json_extract(payload, '$.articleId') = ?`,
+    ).run(params.id);
     settleArticleCrawlJob(params.id, 'completed', {
       feedId: article.feed_id,
       result: { upgraded: true, source: 'manual' },

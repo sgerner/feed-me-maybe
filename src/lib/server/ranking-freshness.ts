@@ -371,6 +371,18 @@ export function refreshRankingAfterFeedback(input: {
 
   if (!learnedFeatures.size) {
     for (const articleId of articleIds) updateHeuristicScore(articleId);
+    if (input.type === 'boost') {
+      const enabledIds = getExistingIds(articleIds, true);
+      if (enabledIds.length) {
+        db.transaction(() => {
+          for (const articleId of enabledIds) {
+            markArticleForRankingRefresh(articleId, revision, now);
+            refreshTargetImmediately(articleId, revision);
+          }
+        }).immediate();
+        wakePoller();
+      }
+    }
     return { revision, refreshedArticleIds: articleIds };
   }
 
@@ -445,6 +457,8 @@ export async function flushRankingRefreshQueue(
        SELECT 1 FROM articles a WHERE a.id = ranking_refresh_queue.article_id
      )`,
   ).run();
+  const maxQueued = Math.max(1, Math.floor(limit));
+  const scanLimit = Math.max(32, maxQueued * 4);
   const rows = db
     .prepare(
       `SELECT q.article_id, q.requested_revision, q.heuristic_revision,
@@ -466,11 +480,7 @@ export async function flushRankingRefreshQueue(
        ORDER BY q.created_at ASC, q.article_id ASC
        LIMIT ?`,
     )
-    .all(
-      rankingProviderConfigured ? 1 : 0,
-      now,
-      Math.max(1, Math.floor(limit)),
-    ) as Array<{
+    .all(rankingProviderConfigured ? 1 : 0, now, scanLimit) as Array<{
     article_id: string;
     requested_revision: number;
     heuristic_revision: number | null;
@@ -479,7 +489,8 @@ export async function flushRankingRefreshQueue(
   }>;
   if (!rows.length) return 0;
 
-  const { enqueueJevProcess } = await import('#lib/server/feed/job-queue.ts');
+  const { enqueueJevProcess, isArticleReadyForRanking } =
+    await import('#lib/server/feed/job-queue.ts');
 
   let queued = 0;
   for (const row of rows) {
@@ -490,6 +501,7 @@ export async function flushRankingRefreshQueue(
          JOIN feeds f ON f.id = a.feed_id
          WHERE a.id = ?
            AND f.enabled = 1
+           AND a.cleared_at IS NULL
            AND COALESCE(a.hidden, 0) = 0
            AND COALESCE(a.rejected, 0) = 0
            AND COALESCE(a.thumbs_down, 0) = 0`,
@@ -550,6 +562,10 @@ export async function flushRankingRefreshQueue(
       continue;
     }
 
+    if (!isArticleReadyForRanking(row.article_id)) {
+      continue;
+    }
+
     const job = enqueueJevProcess(row.article_id, {
       feedId: row.feed_id,
       now,
@@ -562,7 +578,10 @@ export async function flushRankingRefreshQueue(
         'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ? AND heuristic_revision = ?',
       )
       .run(row.article_id, revision, revision);
-    if (deleted.changes === 1) queued += 1;
+    if (deleted.changes === 1) {
+      queued += 1;
+      if (queued >= maxQueued) break;
+    }
   }
   return queued;
 }
