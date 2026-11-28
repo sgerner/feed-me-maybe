@@ -34,6 +34,7 @@
     type OfflineArticle,
     type OfflineMutationType,
     installOfflineSync,
+    isOfflineQueueDrained,
     retryBlockedOfflineMutations,
   } from '#lib/offline/index.ts';
 
@@ -276,7 +277,7 @@
         result.remaining,
         result.blocked > 0 || result.conflicts > 0,
       );
-      if (result.synced > 0) {
+      if (result.synced > 0 && isOfflineQueueDrained(result)) {
         void refreshAll();
         addToast(
           `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
@@ -346,6 +347,7 @@
 
     const scope = userId;
     let disposed = false;
+    let pendingSyncedCount = 0;
     void activateOfflineUser(scope)
       .then(() => {
         if (disposed) return;
@@ -355,10 +357,13 @@
               result.remaining,
               result.blocked > 0 || result.conflicts > 0,
             );
-            if (result.synced > 0) {
+            pendingSyncedCount += result.synced;
+            if (pendingSyncedCount > 0 && isOfflineQueueDrained(result)) {
+              const syncedCount = pendingSyncedCount;
+              pendingSyncedCount = 0;
               void refreshAll();
               addToast(
-                `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
+                `${syncedCount} offline action${syncedCount === 1 ? '' : 's'} synced`,
                 'success',
               );
             }

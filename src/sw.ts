@@ -185,6 +185,9 @@ async function clearPrivateCaches(): Promise<void> {
 }
 
 async function replayForClients(scope?: string): Promise<void> {
+  if (self.navigator.onLine === false) {
+    return;
+  }
   const resolvedScope = scope ?? (await getMetaValue('active-scope'));
   if (typeof resolvedScope !== 'string' || !resolvedScope) {
     await notifyClients({ type: 'FEED_ME_MAYBE_REPLAY_OUTBOX' });

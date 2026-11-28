@@ -3,6 +3,7 @@ import {
   applyMutationToArticle,
   matchesOfflineVisibility,
   mutationDedupeKey,
+  supersedesMutationType,
 } from './state';
 
 describe('offline article visibility', () => {
@@ -83,5 +84,22 @@ describe('offline article visibility', () => {
     expect(mutationDedupeKey('article-1', 'read')).toBe(
       mutationDedupeKey('article-1', 'unread'),
     );
+  });
+
+  it('drops superseded reactions across hide and thumbs_up groups while keeping independent actions', () => {
+    expect(supersedesMutationType('boost', 'thumbs_down')).toBe(true);
+    expect(supersedesMutationType('boost', 'hide')).toBe(true);
+    expect(supersedesMutationType('boost', 'restore')).toBe(true);
+    expect(supersedesMutationType('boost', 'unhide')).toBe(true);
+    expect(supersedesMutationType('thumbs_down', 'thumbs_up')).toBe(true);
+    expect(supersedesMutationType('thumbs_down', 'boost')).toBe(true);
+    expect(supersedesMutationType('thumbs_down', 'unthumbs_up')).toBe(true);
+    expect(supersedesMutationType('thumbs_up', 'thumbs_down')).toBe(true);
+
+    expect(supersedesMutationType('thumbs_up', 'hide')).toBe(false);
+    expect(supersedesMutationType('hide', 'thumbs_up')).toBe(false);
+    expect(supersedesMutationType('restore', 'boost')).toBe(false);
+    expect(supersedesMutationType('save', 'unsave')).toBe(true);
+    expect(supersedesMutationType('save', 'read')).toBe(false);
   });
 });

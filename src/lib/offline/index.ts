@@ -10,12 +10,18 @@ export {
   reconcileCachedFeed,
 } from './store';
 export {
+  clearSupersededOfflineMutations,
   enqueueOfflineMutation,
   getOfflineSyncStatus,
   installOfflineSync,
+  isOfflineQueueDrained,
   retryBlockedOfflineMutations,
 } from './outbox';
-export { applyMutationToArticle, matchesOfflineVisibility } from './state';
+export {
+  applyMutationToArticle,
+  matchesOfflineVisibility,
+  supersedesMutationType,
+} from './state';
 export type {
   OfflineArticle,
   OfflineJsonValue,

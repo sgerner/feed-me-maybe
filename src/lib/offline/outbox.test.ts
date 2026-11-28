@@ -1,10 +1,78 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const memoryDb = vi.hoisted(() => {
+  const stores = new Map<string, Map<string, unknown>>();
+  const meta = new Map<string, string | number>();
+  const keyFor = (_store: string, record: unknown) => {
+    const value = record as { key?: string; id?: string };
+    return value.key ?? value.id ?? '';
+  };
+
+  for (const name of ['articles', 'digests', 'outbox']) {
+    stores.set(name, new Map());
+  }
+
+  return {
+    stores,
+    meta,
+    reset() {
+      for (const records of stores.values()) records.clear();
+      meta.clear();
+    },
+    normalizeOfflineScope(scope: string) {
+      const normalized = scope.trim();
+      if (!normalized) throw new Error('An offline account scope is required');
+      return normalized;
+    },
+    scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
+    async getAllRecords(name: string) {
+      return [...(stores.get(name)?.values() ?? [])];
+    },
+    async getMetaValue(key: string) {
+      return meta.get(key);
+    },
+    async putMetaValue(key: string, value: string | number) {
+      meta.set(key, value);
+    },
+    async clearOfflineStores() {
+      for (const records of stores.values()) records.clear();
+      meta.clear();
+    },
+    async putRecords(name: string, records: unknown[]) {
+      const store = stores.get(name)!;
+      for (const record of records) store.set(keyFor(name, record), record);
+    },
+    async replaceRecords(name: string, records: unknown[], removed: string[]) {
+      const store = stores.get(name)!;
+      for (const key of removed) store.delete(key);
+      for (const record of records) store.set(keyFor(name, record), record);
+    },
+    async settleOutboxReplay(updated: unknown[], removedIds: string[]) {
+      const store = stores.get('outbox')!;
+      for (const id of removedIds) store.delete(id);
+      for (const record of updated) {
+        const key = keyFor('outbox', record);
+        if (store.has(key)) store.set(key, record);
+      }
+    },
+  };
+});
+
+vi.mock('./db', () => memoryDb);
+
 import {
   buildInteractionRequest,
   calculateRetryDelay,
+  clearSupersededOfflineMutations,
   coalesceMutations,
+  enqueueOfflineMutation,
+  getOfflineMutations,
+  installOfflineSync,
+  isOfflineQueueDrained,
+  replayOfflineMutations,
   requeueBlockedMutations,
   replayMutationBatch,
+  resetPendingMutations,
 } from './outbox';
 import { mutationDedupeKey } from './state';
 import type { OfflineMutation, OfflineMutationType } from './types';
@@ -258,5 +326,399 @@ describe('offline mutation outbox', () => {
     expect(result.synced).toBe(1);
     expect(result.removedIds).toHaveLength(2);
     expect(result.updated).toEqual([]);
+  });
+
+  it('halts batch replay at the first unready pending mutation so newer items never bypass older ones', async () => {
+    const sent: string[] = [];
+    const result = await replayMutationBatch(
+      [
+        mutation(1, 'article-1', 'hide', { nextAttemptAt: 5_000, attempts: 1 }),
+        mutation(2, 'article-2', 'save', { nextAttemptAt: 100 }),
+        mutation(3, 'article-3', 'read', { nextAttemptAt: 200 }),
+      ],
+      async (item) => {
+        sent.push(item.articleId);
+        return { ok: true, status: 200 };
+      },
+      { now: 1_000 },
+    );
+
+    expect(sent).toEqual([]);
+    expect(result.stopped).toBe(true);
+    expect(result.synced).toBe(0);
+    expect(result.updated.map((item) => item.articleId)).toEqual([
+      'article-1',
+      'article-2',
+      'article-3',
+    ]);
+  });
+
+  it('coalesces opposite reactions across groups (thumbs_down <-> boost/thumbs_up)', () => {
+    const coalesced = coalesceMutations([
+      mutation(1, 'article-1', 'thumbs_down'),
+      mutation(2, 'article-1', 'boost'),
+      mutation(3, 'article-2', 'thumbs_up'),
+      mutation(4, 'article-2', 'thumbs_down'),
+      mutation(5, 'article-3', 'thumbs_down'),
+      mutation(6, 'article-3', 'thumbs_up'),
+      mutation(7, 'article-4', 'thumbs_up'),
+      mutation(8, 'article-4', 'hide'),
+    ]);
+
+    expect(coalesced.map((item) => `${item.articleId}:${item.type}`)).toEqual([
+      'article-1:boost',
+      'article-2:thumbs_down',
+      'article-3:thumbs_up',
+      'article-4:thumbs_up',
+      'article-4:hide',
+    ]);
+  });
+
+  it('resets retry timers on backed-off pending mutations without touching blocked or ready items', () => {
+    const backedOff = mutation(1, 'article-1', 'hide', {
+      attempts: 2,
+      nextAttemptAt: 60_000,
+    });
+    const ready = mutation(2, 'article-2', 'read', { nextAttemptAt: 500 });
+    const conflict = mutation(3, 'article-3', 'save', {
+      state: 'conflict',
+      nextAttemptAt: 60_000,
+    });
+
+    const reset = resetPendingMutations([backedOff, ready, conflict], 1_000);
+    expect(reset[0].nextAttemptAt).toBe(1_000);
+    expect(reset[1]).toBe(ready);
+    expect(reset[2]).toBe(conflict);
+  });
+
+  describe('browser connectivity guards and reconnect draining', () => {
+    beforeEach(() => {
+      memoryDb.reset();
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    });
+
+    it('queues four actions offline without SyncManager with zero /api/interactions requests and attempts at 0', async () => {
+      const fetchSpy = vi.fn();
+      const postMessageSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+      vi.stubGlobal('navigator', {
+        onLine: false,
+        serviceWorker: {
+          ready: Promise.resolve({
+            active: { postMessage: postMessageSpy },
+          }),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        },
+      });
+
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-1',
+        type: 'read',
+        queuedAt: 100,
+      });
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-2',
+        type: 'save',
+        queuedAt: 200,
+      });
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-3',
+        type: 'hide',
+        queuedAt: 300,
+      });
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-4',
+        type: 'thumbs_down',
+        queuedAt: 400,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const queued = await getOfflineMutations('user-1');
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(postMessageSpy).not.toHaveBeenCalled();
+      expect(queued).toHaveLength(4);
+      expect(queued.map((item) => item.attempts)).toEqual([0, 0, 0, 0]);
+    });
+
+    it('resets backed-off timers on reconnect and drains all pending mutations in sequence order before refreshAll', async () => {
+      const events: string[] = [];
+      const windowListeners = new Map<string, Set<() => void>>();
+      let online = false;
+
+      const addWindowListener = (event: string, listener: () => void) => {
+        if (!windowListeners.has(event)) windowListeners.set(event, new Set());
+        windowListeners.get(event)!.add(listener);
+      };
+      const removeWindowListener = (event: string, listener: () => void) => {
+        windowListeners.get(event)?.delete(listener);
+      };
+
+      vi.stubGlobal('window', {
+        addEventListener: addWindowListener,
+        removeEventListener: removeWindowListener,
+      });
+      vi.stubGlobal('document', {
+        visibilityState: 'visible',
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      });
+      vi.stubGlobal('navigator', {
+        get onLine() {
+          return online;
+        },
+        serviceWorker: {
+          ready: Promise.resolve({ active: { postMessage: vi.fn() } }),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        },
+      });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url === '/api/interactions') {
+            const body = JSON.parse(String(init?.body || '{}')) as {
+              articleId: string;
+              type: string;
+            };
+            events.push(`send:${body.articleId}:${body.type}`);
+            return new Response(JSON.stringify({ success: true }), {
+              status: 200,
+            });
+          }
+          if (url === '/api/offline/articles') {
+            return Response.json({ articles: [], savedArticles: [] });
+          }
+          return new Response(null, { status: 404 });
+        }),
+      );
+
+      const m1 = await enqueueOfflineMutation('user-1', {
+        articleId: 'article-1',
+        type: 'hide',
+        queuedAt: 100,
+      });
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-2',
+        type: 'save',
+        queuedAt: 200,
+      });
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-3',
+        type: 'read',
+        queuedAt: 300,
+      });
+      // Simulate a previously backed-off head-of-line mutation before reconnect.
+      await memoryDb.putRecords('outbox', [
+        { ...m1, attempts: 2, nextAttemptAt: Date.now() + 300_000 },
+      ]);
+
+      let pendingSyncedCount = 0;
+      const refreshAll = vi.fn(() => {
+        events.push('refreshAll');
+      });
+      const cleanup = installOfflineSync('user-1', {
+        onReplay: (result) => {
+          pendingSyncedCount += result.synced;
+          if (pendingSyncedCount > 0 && isOfflineQueueDrained(result)) {
+            pendingSyncedCount = 0;
+            refreshAll();
+          }
+        },
+      });
+
+      expect(events).toEqual([]);
+
+      online = true;
+      for (const listener of windowListeners.get('online') ?? []) {
+        listener();
+      }
+      await vi.waitFor(() => {
+        expect(refreshAll).toHaveBeenCalledTimes(1);
+      });
+
+      expect(events).toEqual([
+        'send:article-1:hide',
+        'send:article-2:save',
+        'send:article-3:read',
+        'refreshAll',
+      ]);
+      expect(await getOfflineMutations('user-1')).toEqual([]);
+      cleanup();
+    });
+
+    it('defers refreshAll across transient retry batches until the queue finishes draining', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(10_000);
+
+      const events: string[] = [];
+      let failSecondOnce = true;
+
+      vi.stubGlobal('window', {
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      });
+      vi.stubGlobal('document', {
+        visibilityState: 'visible',
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      });
+      vi.stubGlobal('navigator', {
+        onLine: true,
+        serviceWorker: {
+          ready: Promise.resolve({ active: { postMessage: vi.fn() } }),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        },
+      });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url === '/api/interactions') {
+            const body = JSON.parse(String(init?.body || '{}')) as {
+              articleId: string;
+            };
+            if (body.articleId === 'article-2' && failSecondOnce) {
+              failSecondOnce = false;
+              events.push('transient:article-2');
+              return new Response('unavailable', { status: 503 });
+            }
+            events.push(`synced:${body.articleId}`);
+            return Response.json({ success: true });
+          }
+          return Response.json({ articles: [], savedArticles: [] });
+        }),
+      );
+
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-1',
+        type: 'hide',
+        queuedAt: 100,
+      });
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-2',
+        type: 'hide',
+        queuedAt: 200,
+      });
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-3',
+        type: 'hide',
+        queuedAt: 300,
+      });
+
+      let pendingSyncedCount = 0;
+      const refreshAll = vi.fn(() => {
+        events.push(`refreshAll:${pendingSyncedCount}`);
+      });
+
+      const cleanup = installOfflineSync('user-1', {
+        onReplay: (result) => {
+          pendingSyncedCount += result.synced;
+          if (pendingSyncedCount > 0 && isOfflineQueueDrained(result)) {
+            refreshAll();
+            pendingSyncedCount = 0;
+          }
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(50);
+      expect(refreshAll).not.toHaveBeenCalled();
+      expect(events).toEqual(['synced:article-1', 'transient:article-2']);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(refreshAll).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([
+        'synced:article-1',
+        'transient:article-2',
+        'synced:article-2',
+        'synced:article-3',
+        'refreshAll:3',
+      ]);
+      cleanup();
+    });
+
+    it('syncs thumbs_down followed by boost offline on one article cleanly without HTTP 409 conflicts', async () => {
+      vi.stubGlobal('navigator', { onLine: false });
+
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-1',
+        type: 'thumbs_down',
+        queuedAt: 2_000,
+      });
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-1',
+        type: 'boost',
+        queuedAt: 1_900,
+      });
+
+      const queued = await getOfflineMutations('user-1');
+      expect(queued).toHaveLength(1);
+      expect(queued[0].type).toBe('boost');
+
+      let latestServerTimestamp = 0;
+      const appliedActions: string[] = [];
+      const result = await replayOfflineMutations('user-1', {
+        now: 3_000,
+        fetchImpl: async (_input, init) => {
+          const body = JSON.parse(String(init?.body || '{}')) as {
+            type: string;
+            queuedAt: number;
+          };
+          if (latestServerTimestamp > body.queuedAt) {
+            return new Response('Conflict', { status: 409 });
+          }
+          latestServerTimestamp = body.queuedAt;
+          appliedActions.push(body.type);
+          return Response.json({ success: true });
+        },
+      });
+
+      expect(result.conflicts).toBe(0);
+      expect(result.synced).toBe(1);
+      expect(result.remaining).toBe(0);
+      expect(appliedActions).toEqual(['boost']);
+    });
+
+    it('serializes clearSupersededOfflineMutations through Web Locks and preserves unrelated actions', async () => {
+      const lockOrder: string[] = [];
+      vi.stubGlobal('navigator', {
+        onLine: false,
+        locks: {
+          request: async <T>(name: string, callback: () => Promise<T>) => {
+            lockOrder.push(name);
+            return callback();
+          },
+        },
+      });
+
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-1',
+        type: 'unsave',
+        queuedAt: 100,
+      });
+      await enqueueOfflineMutation('user-1', {
+        articleId: 'article-1',
+        type: 'read',
+        queuedAt: 200,
+      });
+
+      const removed = await clearSupersededOfflineMutations(
+        'user-1',
+        'article-1',
+        'save',
+      );
+      expect(removed).toBe(1);
+      expect(lockOrder).toContain('feed-me-maybe-outbox:user-1');
+
+      const remaining = await getOfflineMutations('user-1');
+      expect(remaining.map((item) => item.type)).toEqual(['read']);
+    });
   });
 });

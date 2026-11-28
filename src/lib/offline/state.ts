@@ -35,6 +35,32 @@ export function mutationDedupeKey(
   return `${articleId}:${group}`;
 }
 
+export function supersedesMutationType(
+  incoming: OfflineMutationType,
+  prior: OfflineMutationType,
+): boolean {
+  if (mutationDedupeKey('', incoming) === mutationDedupeKey('', prior)) {
+    return true;
+  }
+  if (incoming === 'boost') {
+    return (
+      prior === 'hide' ||
+      prior === 'unhide' ||
+      prior === 'restore' ||
+      prior === 'thumbs_down'
+    );
+  }
+  if (incoming === 'thumbs_down') {
+    return (
+      prior === 'thumbs_up' || prior === 'unthumbs_up' || prior === 'boost'
+    );
+  }
+  if (incoming === 'thumbs_up') {
+    return prior === 'thumbs_down';
+  }
+  return false;
+}
+
 export function applyMutationToArticle(
   article: OfflineArticle,
   type: OfflineMutationType,

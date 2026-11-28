@@ -161,14 +161,406 @@
       (() => {
         const databaseName = 'feed-me-maybe-offline';
         const cacheVersion = 'v1';
+        const syncTag = 'feed-me-maybe-outbox-v1';
+        const processingLeaseMs = 2 * 60 * 1000;
+        const retryBaseMs = 1000;
+        const retryMaxMs = 5 * 60 * 1000;
         const status = document.getElementById('status');
         const reconnect = document.getElementById('reconnect');
+        let activeDatabase = null;
+        let activeScope = null;
+        let syncedSinceOnline = 0;
+        let retryTimer;
+
+        const clearRetryTimer = () => {
+          if (retryTimer !== undefined) clearTimeout(retryTimer);
+          retryTimer = undefined;
+        };
+
         const updateConnection = () => {
           reconnect.hidden = !navigator.onLine;
         };
+
+        async function getWorkerRegistration() {
+          if (typeof navigator === 'undefined' || !navigator.serviceWorker) {
+            return null;
+          }
+          if (typeof navigator.serviceWorker.getRegistration === 'function') {
+            const registration =
+              await navigator.serviceWorker.getRegistration();
+            if (registration) return registration;
+            if (!navigator.serviceWorker.controller) return null;
+          }
+          return navigator.serviceWorker.ready || null;
+        }
+
+        async function requestOfflineSync(scope) {
+          let registeredSync = false;
+          try {
+            const registration = await getWorkerRegistration();
+            if (
+              registration &&
+              registration.sync &&
+              typeof registration.sync.register === 'function'
+            ) {
+              await registration.sync.register(syncTag);
+              registeredSync = true;
+            }
+            if (navigator.onLine === false) {
+              return registeredSync;
+            }
+            const worker =
+              (registration && registration.active) ||
+              (navigator.serviceWorker && navigator.serviceWorker.controller) ||
+              null;
+            if (worker) {
+              worker.postMessage({
+                type: 'FEED_ME_MAYBE_REPLAY_OUTBOX',
+                scope,
+              });
+              return true;
+            }
+          } catch {
+            return false;
+          }
+          return false;
+        }
+
+        function prepareOutboxForOnlineReplay(database, scope) {
+          return new Promise((resolve) => {
+            if (
+              !database ||
+              !scope ||
+              !database.objectStoreNames.contains('outbox')
+            ) {
+              resolve(0);
+              return;
+            }
+            const tx = database.transaction('outbox', 'readwrite');
+            const store = tx.objectStore('outbox');
+            const req = store.getAll();
+            let pendingCount = 0;
+            req.onsuccess = () => {
+              const now = Date.now();
+              for (const item of req.result || []) {
+                if (item.scope !== scope) continue;
+                if (
+                  item.state === 'processing' &&
+                  (item.processingAt || 0) + processingLeaseMs <= now
+                ) {
+                  pendingCount += 1;
+                  store.put({
+                    ...item,
+                    state: 'pending',
+                    processingAt: undefined,
+                    nextAttemptAt: now,
+                  });
+                } else if (item.state === 'pending') {
+                  pendingCount += 1;
+                  if (item.nextAttemptAt > now) {
+                    store.put({ ...item, nextAttemptAt: now });
+                  }
+                }
+              }
+            };
+            tx.oncomplete = () => resolve(pendingCount);
+            tx.onerror = () => resolve(0);
+          });
+        }
+
+        function compareMutations(a, b) {
+          return (
+            (a.sequence || 0) - (b.sequence || 0) ||
+            (a.queuedAt || 0) - (b.queuedAt || 0) ||
+            String(a.id || '').localeCompare(String(b.id || ''))
+          );
+        }
+
+        function retryDelayForAttempt(attempt) {
+          const exponent = Math.max(0, Math.min(9, attempt - 1));
+          return Math.min(retryBaseMs * 2 ** exponent, retryMaxMs);
+        }
+
+        async function replayOutboxDirectly(database, scope) {
+          const runReplay = async () => {
+            if (
+              !database ||
+              !scope ||
+              !database.objectStoreNames.contains('outbox')
+            ) {
+              return {
+                state: 'idle',
+                synced: 0,
+                retried: 0,
+                blocked: 0,
+                conflicts: 0,
+                remaining: 0,
+                nextAttemptAt: null,
+              };
+            }
+            const all = await new Promise((resolve) => {
+              const tx = database.transaction('outbox', 'readonly');
+              const req = tx.objectStore('outbox').getAll();
+              tx.oncomplete = () =>
+                resolve(
+                  (req.result || [])
+                    .filter((item) => item.scope === scope)
+                    .sort(compareMutations),
+                );
+              tx.onerror = () => resolve([]);
+            });
+
+            const now = Date.now();
+            const ready = [];
+            for (const item of all) {
+              if (item.state === 'processing') break;
+              if (item.state !== 'pending') continue;
+              if (item.nextAttemptAt > now) break;
+              ready.push(item);
+            }
+
+            const removedIds = [];
+            const updated = [];
+            let synced = 0;
+            let retried = 0;
+            let blocked = 0;
+            let conflicts = 0;
+
+            for (const mutation of ready) {
+              let statusCode = 0;
+              let ok = false;
+              let errorText = '';
+              try {
+                const response = await fetch('/api/interactions', {
+                  method: 'POST',
+                  credentials: 'include',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'X-Offline-Mutation-Id': mutation.id,
+                    'X-Offline-Idempotency-Key': mutation.idempotencyKey,
+                    'X-Offline-Protocol': cacheVersion,
+                    'X-Offline-Queued-At': String(mutation.queuedAt),
+                  },
+                  body: JSON.stringify({
+                    articleId: mutation.articleId,
+                    type: mutation.type,
+                    queuedAt: mutation.queuedAt,
+                    ...(Array.isArray(mutation.visibleArticleIds) &&
+                    mutation.visibleArticleIds.length
+                      ? { visibleArticleIds: mutation.visibleArticleIds }
+                      : {}),
+                  }),
+                });
+                ok = response.ok;
+                statusCode = response.status;
+                if (!ok) {
+                  errorText = await response.text().catch(() => '');
+                }
+              } catch (err) {
+                ok = false;
+                statusCode = 0;
+                errorText =
+                  err instanceof Error ? err.message : 'Network request failed';
+              }
+
+              if (
+                ok ||
+                (statusCode >= 200 && statusCode < 300) ||
+                statusCode === 404
+              ) {
+                removedIds.push(mutation.id);
+                if (statusCode !== 404) synced += 1;
+                continue;
+              }
+
+              const message =
+                errorText || `Sync failed with HTTP ${statusCode}`;
+              if (statusCode === 409 || statusCode === 412) {
+                updated.push({
+                  ...mutation,
+                  state: 'conflict',
+                  processingAt: undefined,
+                  lastError: message,
+                  blockedStatus: statusCode,
+                });
+                conflicts += 1;
+                continue;
+              }
+
+              if (
+                statusCode === 0 ||
+                statusCode === 408 ||
+                statusCode === 425 ||
+                statusCode === 429 ||
+                statusCode >= 500
+              ) {
+                const attempts = (mutation.attempts || 0) + 1;
+                updated.push({
+                  ...mutation,
+                  attempts,
+                  state: 'pending',
+                  processingAt: undefined,
+                  nextAttemptAt: Date.now() + retryDelayForAttempt(attempts),
+                  lastError: message,
+                });
+                retried += 1;
+                break;
+              }
+
+              updated.push({
+                ...mutation,
+                state: 'blocked',
+                processingAt: undefined,
+                lastError: message,
+                blockedStatus: statusCode,
+              });
+              blocked += 1;
+              if (statusCode === 401 || statusCode === 403) break;
+            }
+
+            const remaining = await new Promise((resolve) => {
+              const stores = database.objectStoreNames.contains('meta')
+                ? ['outbox', 'meta']
+                : ['outbox'];
+              const tx = database.transaction(stores, 'readwrite');
+              const outboxStore = tx.objectStore('outbox');
+              for (const id of removedIds) outboxStore.delete(id);
+              for (const item of updated) outboxStore.put(item);
+              if (synced > 0 && database.objectStoreNames.contains('meta')) {
+                tx.objectStore('meta').put({
+                  key: `outbox-last-synced:${scope}`,
+                  value: Date.now(),
+                });
+              }
+              const allReq = outboxStore.getAll();
+              tx.oncomplete = () =>
+                resolve(
+                  (allReq.result || []).filter((item) => item.scope === scope),
+                );
+              tx.onerror = () => resolve([]);
+            });
+
+            const pending = remaining.filter(
+              (item) => item.state === 'pending',
+            );
+            const nextAttemptAt =
+              pending
+                .map((item) => item.nextAttemptAt)
+                .sort((a, b) => a - b)[0] ?? null;
+            let state = 'idle';
+            if (retried > 0 || pending.length > 0) state = 'retrying';
+            else if (blocked > 0 || conflicts > 0) state = 'blocked';
+
+            return {
+              state,
+              synced,
+              retried,
+              blocked,
+              conflicts,
+              remaining: remaining.length,
+              nextAttemptAt,
+            };
+          };
+
+          if (typeof navigator !== 'undefined' && navigator.locks) {
+            return navigator.locks.request(
+              `feed-me-maybe-outbox:${scope}`,
+              runReplay,
+            );
+          }
+          return runReplay();
+        }
+
+        function applyReplayResultStatus(result) {
+          if (!result) return;
+          syncedSinceOnline += Number(result.synced) || 0;
+          clearRetryTimer();
+          if (result.blocked > 0 || result.conflicts > 0) {
+            status.textContent =
+              'Some offline actions need attention. Reload online to review.';
+            return;
+          }
+          if (result.state === 'retrying' || result.nextAttemptAt) {
+            status.textContent = 'Back online — retrying queued actions…';
+            if (navigator.onLine !== false && result.nextAttemptAt) {
+              retryTimer = setTimeout(
+                () => void syncOnReconnect(false),
+                Math.max(0, result.nextAttemptAt - Date.now()),
+              );
+            }
+            return;
+          }
+          if (syncedSinceOnline > 0) {
+            status.textContent = `${syncedSinceOnline} offline ${syncedSinceOnline === 1 ? 'action' : 'actions'} synced. Reload online to refresh your feeds.`;
+            return;
+          }
+          if (navigator.onLine !== false) {
+            status.textContent =
+              'Back online. Reload online to refresh your feeds.';
+          }
+        }
+
+        async function syncOnReconnect(resetTimers = true) {
+          if (navigator.onLine === false) return;
+          const database =
+            activeDatabase || (await openDatabase().catch(() => null));
+          if (!database) return;
+          activeDatabase = database;
+          let scope = activeScope;
+          if (!scope && database.objectStoreNames.contains('meta')) {
+            scope = await new Promise((resolve) => {
+              const tx = database.transaction('meta', 'readonly');
+              const req = tx.objectStore('meta').get('active-scope');
+              tx.oncomplete = () => resolve(req.result && req.result.value);
+              tx.onerror = () => resolve(null);
+            });
+            activeScope = scope;
+          }
+          if (!scope) return;
+          const pendingCount = resetTimers
+            ? await prepareOutboxForOnlineReplay(database, scope)
+            : 1;
+          if (pendingCount > 0) {
+            status.textContent = 'Back online — syncing queued actions…';
+          } else if (syncedSinceOnline === 0) {
+            status.textContent =
+              'Back online. Reload online to refresh your feeds.';
+          }
+          const delegatedToWorker = await requestOfflineSync(scope);
+          if (!delegatedToWorker && pendingCount > 0) {
+            const result = await replayOutboxDirectly(database, scope);
+            applyReplayResultStatus(result);
+          }
+        }
+
+        const handleOnline = () => {
+          syncedSinceOnline = 0;
+          clearRetryTimer();
+          updateConnection();
+          void syncOnReconnect(true);
+        };
+        const handleOffline = () => {
+          clearRetryTimer();
+          updateConnection();
+          status.textContent =
+            'Showing cached content. Reconnect to refresh your feeds.';
+        };
+        if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
+          navigator.serviceWorker.addEventListener('message', (event) => {
+            const message = event.data;
+            if (
+              message &&
+              message.type === 'FEED_ME_MAYBE_OUTBOX_RESULT' &&
+              (!activeScope || message.scope === activeScope) &&
+              message.result
+            ) {
+              applyReplayResultStatus(message.result);
+            }
+          });
+        }
         reconnect.addEventListener('click', () => location.reload());
-        window.addEventListener('online', updateConnection);
-        window.addEventListener('offline', updateConnection);
+        window.addEventListener('online', handleOnline);
+        window.addEventListener('offline', handleOffline);
         updateConnection();
 
         function addStore(database, name, options, indexes = []) {
@@ -437,7 +829,17 @@
                 articleStore.put(article);
               };
             };
-            tx.oncomplete = () => resolve(true);
+            tx.oncomplete = () => {
+              void requestOfflineSync(scope).then((delegated) => {
+                if (!delegated && navigator.onLine !== false) {
+                  return replayOutboxDirectly(database, scope).then(
+                    applyReplayResultStatus,
+                  );
+                }
+                return undefined;
+              });
+              resolve(true);
+            };
             tx.onerror = () => reject(tx.error);
           });
         }
@@ -603,6 +1005,8 @@
         openDatabase()
           .then(readLibrary)
           .then(({ database, scope, articles, digests }) => {
+            activeDatabase = database;
+            activeScope = scope;
             const isOwned = (item) =>
               Boolean(scope) &&
               item.scope === scope &&
@@ -686,6 +1090,9 @@
               query.addEventListener('input', renderCurrentRoute);
             }
             renderCurrentRoute();
+            if (navigator.onLine !== false && scope) {
+              void syncOnReconnect(true);
+            }
           })
           .catch(() => {
             status.textContent =

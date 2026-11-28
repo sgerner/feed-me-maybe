@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   fetchWithCsrf: vi.fn(),
   addToast: vi.fn(),
   enqueueOfflineMutation: vi.fn(),
+  clearSupersededOfflineMutations: vi.fn(async () => 0),
   applyMutationToCachedArticle: vi.fn(async () => undefined),
   cacheArticles: vi.fn(async () => undefined),
 }));
@@ -14,6 +15,7 @@ vi.mock('#lib/client/csrf.ts', () => ({ fetchWithCsrf: mocks.fetchWithCsrf }));
 vi.mock('#lib/stores/toast.svelte.ts', () => ({ addToast: mocks.addToast }));
 vi.mock('#lib/offline/index.ts', () => ({
   enqueueOfflineMutation: mocks.enqueueOfflineMutation,
+  clearSupersededOfflineMutations: mocks.clearSupersededOfflineMutations,
   applyMutationToCachedArticle: mocks.applyMutationToCachedArticle,
   cacheArticles: mocks.cacheArticles,
 }));
@@ -120,5 +122,180 @@ describe('shared client triage helper', () => {
 
     expect(writeText).toHaveBeenCalledWith('https://example.com/a');
     expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
+  });
+
+  it('clears superseded outbox mutations before cacheArticles runs on online triage', async () => {
+    const callOrder: string[] = [];
+    mocks.clearSupersededOfflineMutations.mockImplementationOnce(async () => {
+      callOrder.push('clearSupersededOfflineMutations');
+      return 1;
+    });
+    mocks.cacheArticles.mockImplementationOnce(async () => {
+      callOrder.push('cacheArticles');
+    });
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-save',
+        changes: [{ changed: true, after: { saved: true } }],
+      }),
+    );
+
+    await executeArticleTriage({
+      articleId: 'a-1',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: {
+        id: 'a-1',
+        url: 'https://example.com/a-1',
+        title: 'Story 1',
+        saved: true,
+      },
+    });
+
+    expect(mocks.clearSupersededOfflineMutations).toHaveBeenCalledWith(
+      'user-1',
+      'a-1',
+      'save',
+    );
+    expect(callOrder).toEqual([
+      'clearSupersededOfflineMutations',
+      'cacheArticles',
+    ]);
+  });
+
+  it('reconciles queued offline unsave with online save leaving saved: true in cache and removing stale unsave', async () => {
+    const stores = new Map<string, Map<string, unknown>>([
+      ['articles', new Map()],
+      ['digests', new Map()],
+      ['outbox', new Map()],
+    ]);
+    const meta = new Map<string, string | number>();
+    const keyFor = (record: unknown) => {
+      const value = record as { key?: string; id?: string };
+      return value.key ?? value.id ?? '';
+    };
+
+    vi.doMock('#lib/offline/db.ts', () => ({
+      normalizeOfflineScope: (scope: string) => scope.trim(),
+      scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
+      getAllRecords: async (name: string) => [
+        ...(stores.get(name)?.values() ?? []),
+      ],
+      getMetaValue: async (key: string) => meta.get(key),
+      putMetaValue: async (key: string, value: string | number) => {
+        meta.set(key, value);
+      },
+      clearOfflineStores: async () => {
+        for (const map of stores.values()) map.clear();
+        meta.clear();
+      },
+      putRecords: async (name: string, records: unknown[]) => {
+        const store = stores.get(name)!;
+        for (const record of records) store.set(keyFor(record), record);
+      },
+      replaceRecords: async (
+        name: string,
+        records: unknown[],
+        removed: string[],
+      ) => {
+        const store = stores.get(name)!;
+        for (const key of removed) store.delete(key);
+        for (const record of records) store.set(keyFor(record), record);
+      },
+      settleOutboxReplay: async () => undefined,
+    }));
+
+    vi.resetModules();
+    const realOffline = await vi.importActual<
+      typeof import('#lib/offline/index.ts')
+    >('#lib/offline/index.ts');
+    const realOutbox = await vi.importActual<
+      typeof import('#lib/offline/outbox.ts')
+    >('#lib/offline/outbox.ts');
+
+    mocks.enqueueOfflineMutation.mockImplementationOnce((...args: unknown[]) =>
+      realOffline.enqueueOfflineMutation(
+        ...(args as Parameters<typeof realOffline.enqueueOfflineMutation>),
+      ),
+    );
+    mocks.clearSupersededOfflineMutations.mockImplementationOnce(
+      (...args: unknown[]) =>
+        realOffline.clearSupersededOfflineMutations(
+          ...(args as Parameters<
+            typeof realOffline.clearSupersededOfflineMutations
+          >),
+        ),
+    );
+    mocks.cacheArticles.mockImplementationOnce(
+      (...args: unknown[]) =>
+        realOffline.cacheArticles(
+          ...(args as Parameters<typeof realOffline.cacheArticles>),
+        ) as Promise<undefined>,
+    );
+    mocks.applyMutationToCachedArticle.mockImplementationOnce(
+      (...args: unknown[]) =>
+        realOffline.applyMutationToCachedArticle(
+          ...(args as Parameters<
+            typeof realOffline.applyMutationToCachedArticle
+          >),
+        ) as Promise<undefined>,
+    );
+
+    await realOffline.cacheArticles('user-1', [
+      {
+        id: 'a-1',
+        url: 'https://example.com/a-1',
+        title: 'Story 1',
+        saved: true,
+      },
+    ]);
+
+    vi.stubGlobal('navigator', { onLine: false });
+    await executeArticleTriage({
+      articleId: 'a-1',
+      action: 'unsave',
+      scope: 'user-1',
+    });
+    expect(await realOutbox.getOfflineMutations('user-1')).toHaveLength(1);
+    expect((await realOffline.getCachedArticles('user-1'))[0]?.saved).toBe(
+      false,
+    );
+
+    vi.stubGlobal('navigator', { onLine: true });
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-save-live',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: true,
+              hidden: false,
+              thumbsUp: false,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+
+    await executeArticleTriage({
+      articleId: 'a-1',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: {
+        id: 'a-1',
+        url: 'https://example.com/a-1',
+        title: 'Story 1',
+        saved: true,
+      },
+    });
+
+    const cached = await realOffline.getCachedArticles('user-1');
+    const outbox = await realOutbox.getOfflineMutations('user-1');
+    expect(cached).toHaveLength(1);
+    expect(cached[0]?.saved).toBe(true);
+    expect(outbox).toEqual([]);
   });
 });

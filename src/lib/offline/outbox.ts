@@ -7,7 +7,7 @@ import {
   replaceRecords,
   settleOutboxReplay,
 } from './db';
-import { mutationDedupeKey } from './state';
+import { mutationDedupeKey, supersedesMutationType } from './state';
 import {
   OFFLINE_CACHE_VERSION,
   OUTBOX_PROCESSING_LEASE_MS,
@@ -70,11 +70,22 @@ export function calculateRetryDelay(attempt: number): number {
 export function coalesceMutations(
   mutations: OfflineMutation[],
 ): OfflineMutation[] {
-  const latestByKey = new Map<string, OfflineMutation>();
+  const kept: OfflineMutation[] = [];
   for (const mutation of orderMutations(mutations)) {
-    latestByKey.set(mutation.dedupeKey, mutation);
+    for (let index = kept.length - 1; index >= 0; index -= 1) {
+      const prior = kept[index];
+      if (
+        prior.scope === mutation.scope &&
+        prior.articleId === mutation.articleId &&
+        (prior.dedupeKey === mutation.dedupeKey ||
+          supersedesMutationType(mutation.type, prior.type))
+      ) {
+        kept.splice(index, 1);
+      }
+    }
+    kept.push(mutation);
   }
-  return orderMutations([...latestByKey.values()]);
+  return kept;
 }
 
 function isTransientResponse(response: ReplayResponse): boolean {
@@ -135,12 +146,8 @@ export async function replayMutationBatch(
     ),
   );
   const byId = new Map(recovered.map((mutation) => [mutation.id, mutation]));
-  const ready = recovered
-    .filter(
-      (mutation) =>
-        mutation.state === 'pending' && mutation.nextAttemptAt <= currentTime,
-    )
-    .slice(0, options.maxMutations ?? Number.POSITIVE_INFINITY);
+  const maxMutations = options.maxMutations ?? Number.POSITIVE_INFINITY;
+  const ready: OfflineMutation[] = [];
 
   const removedIds: string[] = [];
   let synced = 0;
@@ -149,6 +156,22 @@ export async function replayMutationBatch(
   let conflicts = 0;
   let stopped = false;
   let lastError: string | null = null;
+
+  for (const mutation of recovered) {
+    if (ready.length >= maxMutations) break;
+    if (mutation.state === 'processing') {
+      stopped = true;
+      break;
+    }
+    if (mutation.state !== 'pending') {
+      continue;
+    }
+    if (mutation.nextAttemptAt > currentTime) {
+      stopped = true;
+      break;
+    }
+    ready.push(mutation);
+  }
 
   for (const mutation of ready) {
     byId.set(mutation.id, {
@@ -264,6 +287,24 @@ export function requeueBlockedMutations(
   );
 }
 
+export function resetPendingMutations(
+  mutations: OfflineMutation[],
+  now = Date.now(),
+): OfflineMutation[] {
+  return mutations.map((mutation) =>
+    mutation.state === 'pending' && mutation.nextAttemptAt > now
+      ? {
+          ...mutation,
+          nextAttemptAt: now,
+        }
+      : mutation,
+  );
+}
+
+export function isOfflineQueueDrained(result: OfflineReplayResult): boolean {
+  return result.state !== 'retrying' && result.nextAttemptAt === null;
+}
+
 async function retryUnauthorizedMutations(userScope: string): Promise<void> {
   const mutations = await getOfflineMutations(userScope);
   const unauthorized = mutations.filter(
@@ -335,6 +376,16 @@ function serializeEnqueue<T>(operation: () => Promise<T>): Promise<T> {
   return result;
 }
 
+function withOutboxLock<T>(
+  scope: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.locks) {
+    return navigator.locks.request(`feed-me-maybe-outbox:${scope}`, operation);
+  }
+  return operation();
+}
+
 async function getScopedMutations(scope: string): Promise<OfflineMutation[]> {
   const records = await getAllRecords<OfflineMutation>('outbox');
   return records.filter((mutation) => mutation.scope === scope);
@@ -378,32 +429,78 @@ export async function enqueueOfflineMutation(
     const articleId = input.articleId.trim();
     if (!articleId) throw new Error('An article id is required');
 
-    const existing = await getScopedMutations(scope);
-    const nextSequence =
-      Math.max(
-        Number((await getMetaValue(`outbox-sequence:${scope}`)) || 0),
-        ...existing.map((mutation) => mutation.sequence),
-      ) + 1;
-    const mutation = buildMutation(
-      scope,
-      articleId,
-      input.type,
-      nextSequence,
-      input.queuedAt ?? Date.now(),
-      normalizeVisibleArticleIds(input.visibleArticleIds),
-    );
-    const next = coalesceMutations([...existing, mutation]);
-    const nextKeys = new Set(next.map((item) => item.id));
-    const removed = existing
-      .filter((item) => !nextKeys.has(item.id))
-      .map((item) => item.id);
+    const mutation = await withOutboxLock(scope, async () => {
+      const existing = await getScopedMutations(scope);
+      const nextSequence =
+        Math.max(
+          Number((await getMetaValue(`outbox-sequence:${scope}`)) || 0),
+          ...existing.map((item) => item.sequence),
+        ) + 1;
+      const built = buildMutation(
+        scope,
+        articleId,
+        input.type,
+        nextSequence,
+        input.queuedAt ?? Date.now(),
+        normalizeVisibleArticleIds(input.visibleArticleIds),
+      );
+      const next = coalesceMutations([...existing, built]);
+      const nextKeys = new Set(next.map((item) => item.id));
+      const removed = existing
+        .filter((item) => !nextKeys.has(item.id))
+        .map((item) => item.id);
 
-    await replaceRecords('outbox', next, removed);
-    await putMetaValue(`outbox-sequence:${scope}`, nextSequence);
-    await applyMutationToCachedArticle(scope, articleId, input.type);
+      await replaceRecords('outbox', next, removed);
+      await putMetaValue(`outbox-sequence:${scope}`, nextSequence);
+      await applyMutationToCachedArticle(scope, articleId, input.type);
+      return built;
+    });
     void requestOfflineBackgroundSync(scope);
     return mutation;
   });
+}
+
+export async function clearSupersededOfflineMutations(
+  userScope: string,
+  articleId: string,
+  type: OfflineMutationType,
+): Promise<number> {
+  const normalizedArticleId = articleId.trim();
+  if (!normalizedArticleId) return 0;
+  const scope = normalizeOfflineScope(userScope);
+  return serializeEnqueue(() =>
+    withOutboxLock(scope, async () => {
+      const existing = await getScopedMutations(scope);
+      const removedIds = existing
+        .filter(
+          (mutation) =>
+            mutation.articleId === normalizedArticleId &&
+            supersedesMutationType(type, mutation.type),
+        )
+        .map((mutation) => mutation.id);
+      if (removedIds.length === 0) return 0;
+      await replaceRecords('outbox', [], removedIds);
+      return removedIds.length;
+    }),
+  );
+}
+
+export async function resetPendingOfflineMutations(
+  userScope: string,
+  now = Date.now(),
+): Promise<number> {
+  const scope = normalizeOfflineScope(userScope);
+  return serializeEnqueue(() =>
+    withOutboxLock(scope, async () => {
+      const existing = await getScopedMutations(scope);
+      const reset = resetPendingMutations(existing, now).filter(
+        (mutation, index) => mutation !== existing[index],
+      );
+      if (reset.length === 0) return 0;
+      await putRecords('outbox', reset);
+      return reset.length;
+    }),
+  );
 }
 
 export async function getOfflineMutations(
@@ -422,11 +519,7 @@ export async function replayOfflineMutations(
   } = {},
 ): Promise<OfflineReplayResult> {
   const scope = normalizeOfflineScope(userScope);
-  const replay = () => replayScopedMutations(scope, options);
-  if (typeof navigator !== 'undefined' && navigator.locks) {
-    return navigator.locks.request(`feed-me-maybe-outbox:${scope}`, replay);
-  }
-  return replay();
+  return withOutboxLock(scope, () => replayScopedMutations(scope, options));
 }
 
 async function replayScopedMutations(
@@ -438,47 +531,101 @@ async function replayScopedMutations(
   },
 ): Promise<OfflineReplayResult> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const all = await getOfflineMutations(scope);
-  const currentTime = options.now ?? Date.now();
-  const result = await replayMutationBatch(
-    all,
-    async (mutation) => {
-      try {
-        const requestInit = buildInteractionRequest(mutation);
-        const response = await fetchImpl('/api/interactions', {
-          ...requestInit,
-          ...(typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-            ? { signal: AbortSignal.timeout(15_000) }
-            : {}),
-        });
-        return {
-          ok: response.ok,
-          status: response.status,
-          error: response.ok
-            ? undefined
-            : await response.text().catch(() => undefined),
-        };
-      } catch (error) {
-        return {
-          ok: false,
-          status: 0,
-          error:
-            error instanceof Error ? error.message : 'Network request failed',
-        };
-      }
-    },
-    { now: currentTime, maxMutations: options.maxMutations },
-  );
+  let remainingBudget = options.maxMutations ?? Number.POSITIVE_INFINITY;
+  let synced = 0;
+  let retried = 0;
+  let blocked = 0;
+  let conflicts = 0;
+  let lastError: string | null = null;
+  let lastBatchTime = options.now ?? Date.now();
 
-  const original = new Map(all.map((mutation) => [mutation.id, mutation]));
-  await settleOutboxReplay(
-    result.updated.filter((mutation) => original.get(mutation.id) !== mutation),
-    result.removedIds,
-  );
-  const remaining = await getOfflineMutations(scope);
-  if (result.synced > 0) {
-    await putMetaValue(`outbox-last-synced:${scope}`, currentTime);
+  while (remainingBudget > 0) {
+    const all = await getOfflineMutations(scope);
+    const currentTime = options.now ?? Date.now();
+    lastBatchTime = currentTime;
+    const result = await replayMutationBatch(
+      all,
+      async (mutation) => {
+        try {
+          const requestInit = buildInteractionRequest(mutation);
+          const response = await fetchImpl('/api/interactions', {
+            ...requestInit,
+            ...(typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+              ? { signal: AbortSignal.timeout(15_000) }
+              : {}),
+          });
+          return {
+            ok: response.ok,
+            status: response.status,
+            error: response.ok
+              ? undefined
+              : await response.text().catch(() => undefined),
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            status: 0,
+            error:
+              error instanceof Error ? error.message : 'Network request failed',
+          };
+        }
+      },
+      { now: currentTime, maxMutations: remainingBudget },
+    );
+
+    const original = new Map(all.map((mutation) => [mutation.id, mutation]));
+    await settleOutboxReplay(
+      result.updated.filter(
+        (mutation) => original.get(mutation.id) !== mutation,
+      ),
+      result.removedIds,
+    );
+
+    synced += result.synced;
+    retried += result.retried;
+    blocked += result.blocked;
+    conflicts += result.conflicts;
+    if (result.lastError) lastError = result.lastError;
+
+    const attempted =
+      result.removedIds.length +
+      result.retried +
+      result.blocked +
+      result.conflicts;
+    if (options.maxMutations !== undefined) {
+      remainingBudget -= attempted;
+    }
+    if (
+      result.stopped ||
+      attempted === 0 ||
+      options.maxMutations !== undefined
+    ) {
+      break;
+    }
+
+    const afterBatch = await getOfflineMutations(scope);
+    const checkTime = options.now ?? Date.now();
+    const firstPending = afterBatch.find(
+      (mutation) =>
+        mutation.state === 'pending' || mutation.state === 'processing',
+    );
+    if (
+      !firstPending ||
+      firstPending.state !== 'pending' ||
+      firstPending.nextAttemptAt > checkTime
+    ) {
+      break;
+    }
   }
+
+  const remaining = await getOfflineMutations(scope);
+  if (synced > 0) {
+    await putMetaValue(`outbox-last-synced:${scope}`, lastBatchTime);
+  }
+  const hasPending = remaining.some(
+    (mutation) =>
+      mutation.state === 'pending' || mutation.state === 'processing',
+  );
   const nextAttemptAt =
     remaining
       .filter((mutation) => mutation.state === 'pending')
@@ -486,19 +633,19 @@ async function replayScopedMutations(
       .sort((a, b) => a - b)[0] ?? null;
 
   let state: OfflineSyncStatus['state'] = 'idle';
-  if (result.retried > 0) state = 'retrying';
-  else if (result.blocked > 0 || result.conflicts > 0) state = 'blocked';
-  else if (result.synced > 0) state = 'idle';
+  if (retried > 0 || hasPending) state = 'retrying';
+  else if (blocked > 0 || conflicts > 0) state = 'blocked';
+  else if (synced > 0) state = 'idle';
 
   return {
     state,
-    synced: result.synced,
-    retried: result.retried,
-    blocked: result.blocked,
-    conflicts: result.conflicts,
+    synced,
+    retried,
+    blocked,
+    conflicts,
     remaining: remaining.length,
     nextAttemptAt,
-    lastError: result.lastError,
+    lastError,
   };
 }
 
@@ -562,6 +709,9 @@ export async function requestOfflineBackgroundSync(
       await syncRegistration.sync.register('feed-me-maybe-outbox-v1');
       return true;
     }
+    if (navigator.onLine === false) {
+      return false;
+    }
     syncRegistration.active?.postMessage({
       type: 'FEED_ME_MAYBE_REPLAY_OUTBOX',
       scope: userScope,
@@ -579,6 +729,11 @@ export function installOfflineSync(
   if (typeof window === 'undefined') return () => undefined;
 
   let replaying = false;
+  let queuedReplay: {
+    forceSnapshot: boolean;
+    prerequisite?: Promise<unknown>;
+  } | null = null;
+  let pendingSnapshotForce = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let lastSnapshotRefreshAt = 0;
   let snapshotRefresh: Promise<boolean> | undefined;
@@ -610,23 +765,27 @@ export function installOfflineSync(
       return;
     }
     retryTimer = setTimeout(
-      replay,
+      () => replay(),
       Math.max(0, result.nextAttemptAt - Date.now()),
     );
   };
 
-  const replay = (forceSnapshot = false) => {
-    if (
-      replaying ||
-      navigator.onLine === false ||
-      document.visibilityState === 'hidden'
-    ) {
+  const replay = (forceSnapshot = false, prerequisite?: Promise<unknown>) => {
+    if (navigator.onLine === false || document.visibilityState === 'hidden') {
+      return;
+    }
+    if (replaying) {
+      queuedReplay = {
+        forceSnapshot: Boolean(queuedReplay?.forceSnapshot || forceSnapshot),
+        prerequisite: prerequisite ?? queuedReplay?.prerequisite,
+      };
       return;
     }
     replaying = true;
     clearRetryTimer();
     void (async () => {
       try {
+        await prerequisite;
         await snapshotRefresh;
         if (retryExpiredSession) {
           retryExpiredSession = false;
@@ -635,17 +794,36 @@ export function installOfflineSync(
         const result = await replayOfflineMutations(userScope);
         options.onReplay?.(result);
         scheduleRetry(result);
-        refreshSnapshot(forceSnapshot || result.synced > 0);
+        pendingSnapshotForce =
+          pendingSnapshotForce || forceSnapshot || result.synced > 0;
+        if (isOfflineQueueDrained(result)) {
+          const shouldForce = pendingSnapshotForce;
+          pendingSnapshotForce = false;
+          refreshSnapshot(shouldForce);
+        }
       } finally {
         replaying = false;
+        if (
+          queuedReplay &&
+          navigator.onLine !== false &&
+          document.visibilityState !== 'hidden'
+        ) {
+          const next = queuedReplay;
+          queuedReplay = null;
+          replay(next.forceSnapshot, next.prerequisite);
+        } else {
+          queuedReplay = null;
+        }
       }
     })().catch(() => {
       replaying = false;
+      queuedReplay = null;
     });
   };
   const handleOnline = () => {
     clearRetryTimer();
-    replay(true);
+    const resetPromise = resetPendingOfflineMutations(userScope).catch(() => 0);
+    replay(true, resetPromise);
   };
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
@@ -666,6 +844,7 @@ export function installOfflineSync(
       message.result
     ) {
       options.onReplay?.(message.result);
+      scheduleRetry(message.result);
       return;
     }
     if (
