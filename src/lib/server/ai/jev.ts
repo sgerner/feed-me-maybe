@@ -18,6 +18,7 @@ import {
   type RankingProvider,
 } from '#lib/server/ranking-provider.ts';
 import {
+  getLatestRankingFeedbackTimestamp,
   getRankingFeedbackRevision,
   markArticleForRankingRefresh,
 } from '#lib/server/ranking-freshness.ts';
@@ -42,8 +43,36 @@ type ReaderProfileCacheEntry = {
 
 let readerProfileCache: ReaderProfileCacheEntry | null = null;
 
+type ScoredFeedbackSnapshot = {
+  db: ReturnType<typeof getDb>;
+  scoredAt: number;
+  revision: number;
+  feedbackTimestamp: number;
+};
+
+const MAX_SCORED_SNAPSHOTS = 1000;
+const scoredFeedbackSnapshots = new Map<string, ScoredFeedbackSnapshot>();
+
 export function clearReaderProfileCache(): void {
   readerProfileCache = null;
+  scoredFeedbackSnapshots.clear();
+}
+
+export function wasArticleScoredAtFeedbackState(
+  articleId: string,
+  scoredAt: number,
+  revision: number,
+  feedbackTimestamp: number,
+  db = getDb(),
+): boolean {
+  const snapshot = scoredFeedbackSnapshots.get(articleId);
+  if (!snapshot) return false;
+  return (
+    snapshot.db === db &&
+    snapshot.scoredAt === scoredAt &&
+    snapshot.revision >= revision &&
+    snapshot.feedbackTimestamp >= feedbackTimestamp
+  );
 }
 
 type ArticleJevRow = {
@@ -427,6 +456,8 @@ type RankingScoreResult = {
   score: number;
   model: string;
   usage?: Record<string, unknown>;
+  feedbackRevision?: number;
+  feedbackTimestamp?: number;
 };
 
 async function requestRankingScore(
@@ -507,6 +538,7 @@ async function scoreArticleWithJevInternal(
 
   const db = getDb();
   const profileRevision = getRankingFeedbackRevision();
+  const profileFeedbackTimestamp = getLatestRankingFeedbackTimestamp(db) ?? 0;
   const readAnalysisVersion = db
     .prepare(
       'SELECT processed_at FROM article_ai_metadata WHERE article_id = ?',
@@ -585,10 +617,29 @@ async function scoreArticleWithJevInternal(
           'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision <= ?',
         ).run(articleId, profileRevision);
         refreshCombinedScore(articleId);
+        if (scoredFeedbackSnapshots.size >= MAX_SCORED_SNAPSHOTS) {
+          const oldestKey = scoredFeedbackSnapshots.keys().next().value;
+          if (oldestKey !== undefined) {
+            scoredFeedbackSnapshots.delete(oldestKey);
+          }
+        }
+        scoredFeedbackSnapshots.delete(articleId);
+        scoredFeedbackSnapshots.set(articleId, {
+          db,
+          scoredAt: now,
+          revision: profileRevision,
+          feedbackTimestamp: profileFeedbackTimestamp,
+        });
         return true;
       })
       .immediate();
-    return stored ? outcome : null;
+    return stored
+      ? {
+          ...outcome,
+          feedbackRevision: profileRevision,
+          feedbackTimestamp: profileFeedbackTimestamp,
+        }
+      : null;
   } catch (error) {
     const message = truncateError(error);
     const recordError = db
@@ -626,13 +677,22 @@ export async function scoreArticleWithJev(
   return result ? result.score : null;
 }
 
-export async function processJevArticle(
-  articleId: string,
-): Promise<{ model: string; usage?: Record<string, unknown> } | void> {
+export async function processJevArticle(articleId: string): Promise<{
+  model: string;
+  usage?: Record<string, unknown>;
+  feedbackRevision?: number;
+  feedbackTimestamp?: number;
+} | void> {
   const result = await scoreArticleWithJevInternal(articleId);
   if (!result) return;
   return {
     model: result.model,
     ...(result.usage ? { usage: result.usage } : {}),
+    ...(result.feedbackRevision !== undefined
+      ? { feedbackRevision: result.feedbackRevision }
+      : {}),
+    ...(result.feedbackTimestamp !== undefined
+      ? { feedbackTimestamp: result.feedbackTimestamp }
+      : {}),
   };
 }
