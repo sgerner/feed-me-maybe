@@ -588,4 +588,157 @@ describe('Feed Fetcher', () => {
     expect(maxInFlight).toBeLessThanOrEqual(4);
     expect(maxInFlight).toBeGreaterThan(1);
   });
+
+  it('detects Atom root elements across XML prologs, DOCTYPE quotes/subsets, namespaces, and unclosed tokens', async () => {
+    const { fetchFeed, hasAtomRootElement } = await import('./fetcher');
+
+    expect(
+      hasAtomRootElement(
+        '\uFEFF  <?xml version="1.0"?><?xml-stylesheet href="a.xsl"?><!-- pre -->' +
+          '<!DOCTYPE atom:feed PUBLIC "-//Example//DTD//" "https://example.com/a>b]c.dtd" [' +
+          "  <!ENTITY note 'ignore ] and > inside quotes'>" +
+          '  <!-- comment with ] and > and " -->' +
+          ']>\n<atom:feed xmlns:atom="http://www.w3.org/2005/Atom"></atom:feed>',
+      ),
+    ).toBe(true);
+
+    expect(
+      hasAtomRootElement(
+        '<my-ns.1:FEED\nxmlns:my-ns.1="http://www.w3.org/2005/Atom"/>',
+      ),
+    ).toBe(true);
+
+    // Non-Atom root tags and lookalikes
+    expect(hasAtomRootElement('<rss version="2.0"></rss>')).toBe(false);
+    expect(hasAtomRootElement('<feedback></feedback>')).toBe(false);
+    expect(hasAtomRootElement('<atom:feedback></atom:feedback>')).toBe(false);
+    expect(hasAtomRootElement('   plain text   ')).toBe(false);
+
+    // Unclosed prolog tokens must return false
+    expect(hasAtomRootElement('<?xml version="1.0"<feed>')).toBe(false);
+    expect(hasAtomRootElement('<!-- unclosed comment <feed>')).toBe(false);
+    expect(hasAtomRootElement('<!DOCTYPE feed <feed>')).toBe(false);
+    expect(
+      hasAtomRootElement('<!DOCTYPE feed [ <!ELEMENT feed ANY> <feed>'),
+    ).toBe(false);
+    expect(
+      hasAtomRootElement('<!DOCTYPE feed SYSTEM "unclosed.dtd><feed></feed>'),
+    ).toBe(false);
+    expect(
+      hasAtomRootElement("<!DOCTYPE feed SYSTEM 'unclosed.dtd><feed></feed>"),
+    ).toBe(false);
+    expect(
+      hasAtomRootElement('<!DOCTYPE feed [ <!-- unclosed ]><feed></feed>'),
+    ).toBe(false);
+
+    // End-to-end fetchFeed with namespaced <atom:feed> and quoted > / ] in DOCTYPE
+    const namespacedAtom =
+      '<!DOCTYPE atom:feed SYSTEM "https://example.com/dtd?x=1>2]3" [<!ENTITY tag \'a]b>c\'>]>' +
+      '<atom:feed xmlns:atom="http://www.w3.org/2005/Atom">' +
+      '<atom:title>Namespaced Atom</atom:title>' +
+      '<atom:entry><atom:id>ns-1</atom:id><atom:title>Entry</atom:title>' +
+      '<atom:link href="https://example.com/ns-1"/></atom:entry>' +
+      '</atom:feed>';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(namespacedAtom, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      ),
+    );
+    const result = await fetchFeed('https://example.com/atom.xml');
+    expect(result).toMatchObject({
+      success: true,
+      format: 'atom',
+      title: 'Namespaced Atom',
+    });
+    expect(result.items).toHaveLength(1);
+  });
+
+  it('escapes bare ampersands while preserving valid entities and closed CDATA blocks', async () => {
+    const { escapeBareAmpersands } = await import('./fetcher');
+
+    const input =
+      '<title>R&D &amp; &lt; &gt; &quot; &apos; &nbsp; &my.entity-1_a; ' +
+      '&#38; &#038; &#128512; &#x26; &#x1F600; &; &#; &#x; &trailing</title>' +
+      '<description><![CDATA[Raw & unescaped &; in CDATA 1]]></description>' +
+      '<link>https://example.com/?a=1&b=2</link>' +
+      '<content:encoded><![CDATA[Raw & unescaped in CDATA 2]]></content:encoded>' +
+      '<comments><!-- unclosed <![CDATA[ with A & B and &amp; --></comments>';
+
+    expect(escapeBareAmpersands(input)).toBe(
+      '<title>R&amp;D &amp; &lt; &gt; &quot; &apos; &nbsp; &my.entity-1_a; ' +
+        '&#38; &#038; &#128512; &#x26; &#x1F600; &amp;; &amp;#; &amp;#x; &amp;trailing</title>' +
+        '<description><![CDATA[Raw & unescaped &; in CDATA 1]]></description>' +
+        '<link>https://example.com/?a=1&amp;b=2</link>' +
+        '<content:encoded><![CDATA[Raw & unescaped in CDATA 2]]></content:encoded>' +
+        '<comments><!-- unclosed <![CDATA[ with A &amp; B and &amp; --></comments>',
+    );
+  });
+
+  it('processes pathological DOCTYPE subsets, comment prologs, and unclosed CDATA payloads under 50ms', async () => {
+    const { escapeBareAmpersands, fetchFeed, hasAtomRootElement } =
+      await import('./fetcher');
+
+    const doctypePayload =
+      `<!DOCTYPE rss ${'[]'.repeat(24)}>` +
+      `<rss version="2.0"><channel><title>Subscribed Blog</title></channel></rss>`;
+    const commentPayload =
+      `<?xml version="1.0"?>${'<!--c-->'.repeat(24)}` +
+      `<rss version="2.0"><channel><title>Comment Prolog</title></channel></rss>`;
+    const cdataPayload =
+      `<?xml version="1.0"?><!-- ${'<![CDATA['.repeat(21000)} -->` +
+      `<rss version="2.0"><channel><title>Amp & Fallback</title></channel></rss>`;
+
+    // Warm up V8 JIT for the scanners and rss-parser comment path before timing
+    hasAtomRootElement('<feed>');
+    escapeBareAmpersands('a & b');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(cdataPayload, {
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      ),
+    );
+    await fetchFeed('https://example.com/rss.xml');
+
+    const scannerStart = performance.now();
+    expect(hasAtomRootElement(doctypePayload)).toBe(false);
+    expect(hasAtomRootElement(commentPayload)).toBe(false);
+    expect(hasAtomRootElement(cdataPayload)).toBe(false);
+    const escapedCdata = escapeBareAmpersands(cdataPayload);
+    const scannerElapsedMs = performance.now() - scannerStart;
+    expect(escapedCdata).toContain('<title>Amp &amp; Fallback</title>');
+    expect(scannerElapsedMs).toBeLessThan(50);
+
+    for (const [payload, expectedTitle] of [
+      [doctypePayload, 'Subscribed Blog'],
+      [commentPayload, 'Comment Prolog'],
+      [cdataPayload, 'Amp & Fallback'],
+    ] as const) {
+      let minElapsedMs = Number.POSITIVE_INFINITY;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        vi.stubGlobal(
+          'fetch',
+          vi.fn().mockResolvedValue(
+            new Response(payload, {
+              headers: { 'content-type': 'application/rss+xml' },
+            }),
+          ),
+        );
+        const start = performance.now();
+        const result = await fetchFeed('https://example.com/rss.xml');
+        minElapsedMs = Math.min(minElapsedMs, performance.now() - start);
+
+        expect(result).toMatchObject({
+          success: true,
+          format: 'rss',
+          title: expectedTitle,
+        });
+      }
+      expect(minElapsedMs).toBeLessThan(50);
+    }
+  });
 });
