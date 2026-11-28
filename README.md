@@ -282,6 +282,7 @@ feed-me-maybe/
 | ---------------------- | ---------------------------------------------------------- |
 | `npm run dev`          | Start development server with hot reload                   |
 | `npm run build`        | Build for production                                       |
+| `npm run audit:prod`   | Audit externalized and Vite-bundled production packages    |
 | `npm run preview`      | Preview the production build locally                       |
 | `npm run check`        | Run TypeScript type checking                               |
 | `npm run check:python` | Run mypy checks for Python scripts                         |
