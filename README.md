@@ -278,23 +278,24 @@ feed-me-maybe/
 
 ## Development Commands
 
-| Command                | Description                                                |
-| ---------------------- | ---------------------------------------------------------- |
-| `npm run dev`          | Start development server with hot reload                   |
-| `npm run build`        | Build for production                                       |
-| `npm run preview`      | Preview the production build locally                       |
-| `npm run check`        | Run TypeScript type checking                               |
-| `npm run check:python` | Run mypy checks for Python scripts                         |
-| `npm run check:watch`  | TypeScript type checking in watch mode                     |
-| `npm run lint`         | Run Prettier and ESLint                                    |
-| `npm run lint:python`  | Run Ruff checks for Python scripts                         |
-| `npm run format`       | Auto-format code with Prettier                             |
-| `npm run test`         | Run Vitest and Python unit tests                           |
-| `npm run test:unit`    | Run JavaScript and TypeScript tests with Vitest            |
-| `npm run test:python`  | Run Python unit tests                                      |
-| `npm run test:watch`   | Run tests in watch mode                                    |
-| `npm run db:generate`  | Generate Drizzle migration files                           |
-| `npm run db:migrate`   | Apply generated migrations to the Drizzle scratch database |
+| Command                  | Description                                                  |
+| ------------------------ | ------------------------------------------------------------ |
+| `npm run dev`            | Start development server with hot reload                     |
+| `npm run build`          | Build for production                                         |
+| `npm run preview`        | Preview the production build locally                         |
+| `npm run check`          | Run TypeScript type checking                                 |
+| `npm run check:python`   | Run mypy checks for Python scripts                           |
+| `npm run check:watch`    | TypeScript type checking in watch mode                       |
+| `npm run lint`           | Run Prettier and ESLint                                      |
+| `npm run lint:python`    | Run Ruff checks for Python scripts                           |
+| `npm run format`         | Auto-format code with Prettier                               |
+| `npm run test`           | Run Vitest and Python unit tests                             |
+| `npm run test:container` | Build (if needed) and smoke-check the Docker container image |
+| `npm run test:unit`      | Run JavaScript and TypeScript tests with Vitest              |
+| `npm run test:python`    | Run Python unit tests                                        |
+| `npm run test:watch`     | Run tests in watch mode                                      |
+| `npm run db:generate`    | Generate Drizzle migration files                             |
+| `npm run db:migrate`     | Apply generated migrations to the Drizzle scratch database   |
 
 Install the Python check tools in a virtual environment:
 
