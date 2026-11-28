@@ -1,26 +1,13 @@
 export type DigestArticle = {
   id: string;
-  feed_id: string;
   url: string;
   title: string;
-  author: string | null;
-  summary: string | null;
-  image_url: string | null;
-  categories: string | null;
+  feed_title: string | null;
   published_at: number | null;
   fetched_at: number | null;
   read: number;
   saved: number;
   hidden: number;
-  thumbs_up: number;
-  thumbs_down: number;
-  heuristic_score: number | null;
-  combined_score: number | null;
-  feed_title: string | null;
-  feed_url: string | null;
-  feed_open_mode: string | null;
-  rejected?: number;
-  rank_score?: number;
 };
 
 export type DigestCluster = {
@@ -106,7 +93,6 @@ export type WeeklyDigestResult<TArticle = DigestArticle> = WeeklyDigestStats & {
   limit: number;
   briefing: CalmDailyBriefing<TArticle>;
   inclusionCounts: DigestInclusionCounts;
-  clusters: DigestCluster[];
   history: DigestHistoryEntry[];
   deduplicatedArticles: number;
 };
@@ -158,7 +144,6 @@ export function createEmptyDigest(now = Date.now()): WeeklyDigestResult {
       uncertainty: [],
     },
     inclusionCounts: { ...EMPTY_DIGEST_INCLUSION_COUNTS },
-    clusters: [],
     deduplicatedArticles: 0,
     history: [],
     allArticles: [],

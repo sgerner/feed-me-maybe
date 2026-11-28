@@ -399,14 +399,18 @@ export async function getCachedSavedArticles(
   return getCachedArticles(userScope, { savedOnly: true, limit });
 }
 
-function makeCachedDigest(scope: string, digest: OfflineDigest): CachedDigest {
+function makeCachedDigest(
+  scope: string,
+  digest: OfflineDigest,
+  previous?: CachedDigest,
+): CachedDigest {
   const timestamp = now();
   return {
     ...digest,
     cacheVersion: OFFLINE_CACHE_VERSION,
     scope,
     key: scopedKey(scope, digest.id),
-    cachedAt: timestamp,
+    cachedAt: previous?.cachedAt ?? timestamp,
     updatedAt: timestamp,
   };
 }
@@ -423,7 +427,9 @@ export async function cacheDigest(
         item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
     );
     const merged = new Map(existing.map((item) => [item.key, item]));
-    merged.set(scopedKey(scope, digest.id), makeCachedDigest(scope, digest));
+    const incomingKey = scopedKey(scope, digest.id);
+    const nextRecord = makeCachedDigest(scope, digest, merged.get(incomingKey));
+    merged.set(incomingKey, nextRecord);
     const kept = [...merged.values()]
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, normalizeLimits(limits).digests);
@@ -431,7 +437,8 @@ export async function cacheDigest(
     const deleteKeys = existing
       .filter((item) => !keptKeys.has(item.key))
       .map((item) => item.key);
-    await replaceRecords('digests', kept, deleteKeys);
+    const recordsToWrite = keptKeys.has(nextRecord.key) ? [nextRecord] : [];
+    await replaceRecords('digests', recordsToWrite, deleteKeys);
   });
 }
 
