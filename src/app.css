@@ -239,8 +239,16 @@ body {
   contain-intrinsic-size: auto 180px;
 }
 
+.article-card-wrapper:has([data-article-overflow][open]),
 .article-card:has([data-article-overflow][open]) {
   z-index: 30;
+}
+
+.article-card-wrapper:has([data-article-overflow][open]) {
+  overflow: visible;
+}
+
+.article-card:has([data-article-overflow][open]) {
   contain: none;
   content-visibility: visible;
 }
@@ -284,8 +292,8 @@ body {
   align-items: center;
   justify-content: center;
   gap: 0.3rem;
-  min-width: 2.25rem;
-  min-height: 2.25rem;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
   padding: 0 0.45rem;
   border: 0;
   border-radius: 2px;
@@ -354,9 +362,16 @@ body {
   }
 
   .card-action-btn {
-    min-width: 2rem;
-    min-height: 2rem;
+    min-width: 2.25rem;
+    min-height: 2.25rem;
     padding: 0 0.5rem;
+  }
+}
+
+@media (pointer: coarse) {
+  .card-action-btn {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
   }
 }
 
