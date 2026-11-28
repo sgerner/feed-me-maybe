@@ -1,7 +1,7 @@
 <script lang="ts">
   import { fade, fly } from 'svelte/transition';
   import { onMount, tick, untrack } from 'svelte';
-  import { goto } from '$app/navigation';
+  import { beforeNavigate, goto } from '$app/navigation';
   import {
     canTriggerSingleKeyShortcut,
     getSingleKeyShortcutsEnabled,
@@ -18,6 +18,14 @@
   import { extractArticleImages } from '#lib/utils/article-images.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    computeActiveHeadingId,
+    createReadingProgressCache,
+    createScrollFrameCoalescer,
+    escapeCssIdent,
+    resolveHeadingElements,
+    type CachedHeadingEntry,
+  } from '#lib/client/reader-scroll.ts';
   import {
     executeArticleTriage,
     shareArticleLink,
@@ -112,6 +120,8 @@
   let loadFullTextController: AbortController | null = null;
   let activeArticleId = '';
   let restoringScroll = false;
+  let mainScrollEl: HTMLElement | null = null;
+  let cachedHeadingElements: CachedHeadingEntry[] = [];
 
   let readerQueue = $state<ReaderQueue | null>(null);
   let dismissedQueueIds = $state<string[]>([]);
@@ -212,60 +222,39 @@
   let fontScale = $state(1);
   let isSpeaking = $state(false);
 
-  const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
-  const MAX_READING_PROGRESS_ENTRIES = 200;
-
-  type SavedReadingProgress = {
-    ratio: number;
-    scrollTop: number;
-    updatedAt: number;
-  };
-
-  function readProgressMap(): Record<string, SavedReadingProgress> {
-    try {
-      const raw = localStorage.getItem(READING_PROGRESS_STORAGE_KEY);
-      if (!raw) return {};
-      const parsed = JSON.parse(raw) as unknown;
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, SavedReadingProgress>)
-        : {};
-    } catch {
-      return {};
-    }
-  }
+  const readingProgressCache = createReadingProgressCache();
 
   function saveArticleScrollProgress(
     targetArticleId: string,
     scrollTop: number,
     maxScroll: number,
   ): void {
-    if (!targetArticleId || restoringScroll) return;
-    try {
-      const map = readProgressMap();
-      if (scrollTop <= 0 && !map[targetArticleId]) return;
-      map[targetArticleId] = {
-        ratio:
-          maxScroll > 0 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0,
-        scrollTop: Math.max(0, Math.round(scrollTop)),
-        updatedAt: Date.now(),
-      };
-      const entries = Object.entries(map);
-      if (entries.length > MAX_READING_PROGRESS_ENTRIES) {
-        entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
-        const trimmed = Object.fromEntries(
-          entries.slice(0, MAX_READING_PROGRESS_ENTRIES),
-        );
-        localStorage.setItem(
-          READING_PROGRESS_STORAGE_KEY,
-          JSON.stringify(trimmed),
-        );
-      } else {
-        localStorage.setItem(READING_PROGRESS_STORAGE_KEY, JSON.stringify(map));
-      }
-    } catch {
-      // Storage quota or privacy mode must not break scrolling.
-    }
+    readingProgressCache.record(targetArticleId, scrollTop, maxScroll, {
+      restoringScroll,
+    });
   }
+
+  function updateProgress(): void {
+    if (!mainScrollEl || restoringScroll) return;
+    const currentArticleId = activeArticleId || article.id;
+    const max = Math.max(
+      0,
+      mainScrollEl.scrollHeight - mainScrollEl.clientHeight,
+    );
+    readingProgress =
+      max > 0 ? Math.round((mainScrollEl.scrollTop / max) * 100) : 0;
+    saveArticleScrollProgress(currentArticleId, mainScrollEl.scrollTop, max);
+    syncActiveHeading(mainScrollEl);
+  }
+
+  const scrollCoalescer = createScrollFrameCoalescer(updateProgress, {
+    isRestoringScroll: () => restoringScroll,
+  });
+
+  beforeNavigate(() => {
+    scrollCoalescer.cancel();
+    readingProgressCache.flush();
+  });
 
   async function restoreArticleScrollProgress(
     targetArticleId: string,
@@ -279,7 +268,7 @@
       return;
     }
     main.scrollLeft = 0;
-    const savedProgress = readProgressMap()[targetArticleId];
+    const savedProgress = readingProgressCache.get(targetArticleId);
     const max = Math.max(0, main.scrollHeight - main.clientHeight);
     if (
       savedProgress &&
@@ -296,6 +285,7 @@
     const updatedMax = Math.max(0, main.scrollHeight - main.clientHeight);
     readingProgress =
       updatedMax > 0 ? Math.round((main.scrollTop / updatedMax) * 100) : 0;
+    syncActiveHeading(main);
     restoringScroll = false;
   }
 
@@ -395,6 +385,10 @@
 
     if (activeArticleId !== nextArticleId) {
       const hadPreviousArticle = activeArticleId !== '';
+      scrollCoalescer.cancel();
+      if (hadPreviousArticle) {
+        readingProgressCache.flush();
+      }
       activeArticleId = nextArticleId;
       loadFullTextController?.abort();
       loadFullTextController = null;
@@ -404,6 +398,7 @@
       fullTextConfirmed = false;
       showSummaryInstead = false;
       heroImageBroken = false;
+      cachedHeadingElements = [];
       outlineHeadings = [];
       activeHeadingId = '';
       readerMoreOpen = false;
@@ -542,21 +537,26 @@
       // Reader controls remain useful when storage is unavailable.
     }
 
-    const main = document.querySelector<HTMLElement>('#main-content, main');
+    mainScrollEl = document.querySelector<HTMLElement>('#main-content, main');
     void restoreArticleScrollProgress(article.id);
 
-    const updateProgress = () => {
-      if (!main) return;
-      const max = Math.max(0, main.scrollHeight - main.clientHeight);
-      readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
-      saveArticleScrollProgress(article.id, main.scrollTop, max);
-      syncActiveHeading(main);
+    const handlePageHide = () => {
+      scrollCoalescer.cancel();
+      readingProgressCache.flush();
     };
 
-    main?.addEventListener('scroll', updateProgress, { passive: true });
+    mainScrollEl?.addEventListener('scroll', scrollCoalescer.onScroll, {
+      passive: true,
+    });
+    window.addEventListener('pagehide', handlePageHide);
 
     return () => {
-      main?.removeEventListener('scroll', updateProgress);
+      mainScrollEl?.removeEventListener('scroll', scrollCoalescer.onScroll);
+      window.removeEventListener('pagehide', handlePageHide);
+      scrollCoalescer.cancel();
+      readingProgressCache.flush();
+      cachedHeadingElements = [];
+      mainScrollEl = null;
       loadFullTextController?.abort();
       loadFullTextController = null;
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -742,37 +742,22 @@
     };
   });
 
-  function escapeCssIdent(value: string): string {
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-      return CSS.escape(value);
-    }
-    return value.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-  }
-
   function syncActiveHeading(
     mainEl?: HTMLElement | null,
-    headings: readonly ReaderHeading[] = outlineHeadings,
+    cachedHeadings: readonly CachedHeadingEntry[] = cachedHeadingElements,
   ): void {
-    if (!isReaderMode || headings.length < 2 || !articleContentEl) {
-      activeHeadingId = '';
-      return;
-    }
     const main =
-      mainEl ?? document.querySelector<HTMLElement>('#main-content, main');
-    const threshold = (main?.getBoundingClientRect().top ?? 0) + 96;
-    let current = headings[0]?.id ?? '';
-    for (const heading of headings) {
-      const el = articleContentEl.querySelector<HTMLElement>(
-        `#${escapeCssIdent(heading.id)}`,
-      );
-      if (!el) continue;
-      if (el.getBoundingClientRect().top <= threshold) {
-        current = heading.id;
-      } else {
-        break;
-      }
-    }
-    activeHeadingId = current;
+      mainEl ??
+      mainScrollEl ??
+      (typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('#main-content, main')
+        : null);
+    activeHeadingId = computeActiveHeadingId({
+      isReaderMode,
+      articleContentEl,
+      mainEl: main,
+      cachedHeadings,
+    });
   }
 
   function scrollToReaderAnchor(rawId: string): boolean {
@@ -843,19 +828,28 @@
     const content = articleContentEl;
     const rendered = renderedArticleContent;
     const summaryFallback = !activeBodyContent ? article.summary : null;
+    const articleUrl = article.url;
     const readerActive = isReaderMode;
     void rendered;
     void summaryFallback;
+    void articleUrl;
 
     if (!readerActive || !content) {
+      cachedHeadingElements = [];
       outlineHeadings = [];
       activeHeadingId = '';
       return;
     }
 
     const headings = extractArticleHeadings(content);
+    const resolvedHeadings = resolveHeadingElements(content, headings);
+    cachedHeadingElements = resolvedHeadings;
     outlineHeadings = headings;
-    syncActiveHeading(null, headings);
+    syncActiveHeading(null, resolvedHeadings);
+
+    return () => {
+      cachedHeadingElements = [];
+    };
   });
 
   $effect(() => {
