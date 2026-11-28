@@ -47,14 +47,28 @@ function stripTrailingCommas(text: string): string {
   );
 }
 
+function stripCodeFence(trimmed: string): string {
+  const fenceStart = trimmed.indexOf('```');
+  if (fenceStart < 0) return trimmed;
+  const bodyStart = fenceStart + 3;
+  const fenceEnd = trimmed.indexOf('```', bodyStart);
+  if (fenceEnd < 0) return trimmed;
+
+  const fenced = trimmed.slice(bodyStart, fenceEnd);
+  const withoutLang =
+    fenced.slice(0, 4).toLowerCase() === 'json' ? fenced.slice(4) : fenced;
+  return withoutLang.trim();
+}
+
 export function parseLlmJsonObject(result: string): unknown {
   const trimmed = result.trim();
-  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-  const unfenced = (fenceMatch ? fenceMatch[1] : trimmed).trim();
+  const unfenced = stripCodeFence(trimmed);
   const start = unfenced.indexOf('{');
   const end = unfenced.lastIndexOf('}');
-  const candidate =
-    start >= 0 && end > start ? unfenced.slice(start, end + 1) : unfenced;
+  if (start < 0 || end <= start) {
+    throw new Error('AI provider returned invalid JSON');
+  }
+  const candidate = unfenced.slice(start, end + 1);
 
   const attempts = [
     candidate,

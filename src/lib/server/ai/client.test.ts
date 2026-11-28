@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createAiClient } from './client';
+import { createAiClient, parseLlmJsonObject } from './client';
 
 const validAnalysis = {
   summary: 'A concise article summary.',
@@ -236,5 +236,41 @@ describe('AI provider network restrictions', () => {
       .analyzeArticle({ title: 'Truncated' })
       .catch((e) => e);
     expect(truncatedErr.permanent).toBe(true);
+  });
+
+  it('parses fenced and plain JSON variants and rejects unclosed fences in linear time', () => {
+    expect(parseLlmJsonObject('```JSON\n{"ok":true}\n```')).toEqual({
+      ok: true,
+    });
+    expect(parseLlmJsonObject('```\n{"ok":true}\n```')).toEqual({
+      ok: true,
+    });
+    expect(
+      parseLlmJsonObject('Preface {ignored}\n```json\n{"ok":true,}\n```'),
+    ).toEqual({
+      ok: true,
+    });
+    expect(parseLlmJsonObject('{"text":"line 1\nline 2"}')).toEqual({
+      text: 'line 1\nline 2',
+    });
+
+    const content = '```json\n' + ' '.repeat(1500) + '{';
+    const start = performance.now();
+    expect(() => parseLlmJsonObject(content)).toThrow(
+      'AI provider returned invalid JSON',
+    );
+    expect(performance.now() - start).toBeLessThan(20);
+
+    const megabytesOfWhitespace =
+      '```json\n' + ' '.repeat(2 * 1024 * 1024) + '{';
+    const largeStart = performance.now();
+    expect(() => parseLlmJsonObject(megabytesOfWhitespace)).toThrow(
+      'AI provider returned invalid JSON',
+    );
+    expect(performance.now() - largeStart).toBeLessThan(50);
+
+    expect(() => parseLlmJsonObject('not json at all')).toThrow(
+      'AI provider returned invalid JSON',
+    );
   });
 });
