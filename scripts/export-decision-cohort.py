@@ -400,7 +400,7 @@ def source_counts(
               AND NOT EXISTS (
                 SELECT 1 FROM user_interactions ui_pos
                 WHERE ui_pos.article_id = a.id
-                  AND ui_pos.interaction_type = 'thumbs_up'
+                  AND ui_pos.interaction_type IN ('thumbs_up', 'boost')
                   AND ui_pos.timestamp {comparator} ?
                   AND {active_interaction_sql('ui_pos', before_ms)}
               )
@@ -523,7 +523,7 @@ def temporal_profile(
         feed_id = str(event["feed_id"])
         if interaction_type in ("open", "read", "thumbs_up", "boost", "save"):
             pos_articles[article_id] = feed_id
-            if interaction_type == "thumbs_up":
+            if interaction_type in ("thumbs_up", "boost"):
                 thumbs_up_articles.add(article_id)
         elif interaction_type in ("thumbs_down", "hide"):
             neg_articles[article_id] = feed_id
@@ -551,11 +551,11 @@ def temporal_profile(
                 existing = memory.get(key)
                 if existing:
                     age = max(0.0, (timestamp - int(existing["last_reinforced"])) / HALF_LIFE_MS)
-                    decayed = float(existing["strength"]) * math.pow(0.5, age)
-                    strength = max(0.0, min(1.0, decayed + contribution))
+                    decayed = max(0.0, float(existing["strength"]) * math.pow(0.5, age))
+                    strength = max(0.0, decayed + contribution)
                     evidence = int(existing["evidence_count"]) + 1
                 else:
-                    strength = max(0.02, min(1.0, contribution))
+                    strength = max(0.02, contribution)
                     evidence = 1
                 memory[key] = {"strength": strength, "evidence_count": evidence, "last_reinforced": timestamp}
 
@@ -678,17 +678,26 @@ def candidate_select(
     base_join = """FROM articles a
                  JOIN feeds f ON f.id = a.feed_id"""
     if cutoff_ms is None:
-        # Current mode is a prospective pool; no earlier open/read/down label.
+        # Current mode is a prospective pool; no earlier open/read/down/up/boost label.
         where = f"""a.fetched_at <= ? AND NOT EXISTS (
             SELECT 1 FROM user_interactions ui
-            WHERE ui.article_id = a.id AND ui.interaction_type IN ('open','read','thumbs_down')
+            WHERE ui.article_id = a.id
+              AND ui.interaction_type IN ('open', 'read', 'thumbs_down', 'thumbs_up', 'boost')
               AND {active_interaction_sql('ui', as_of_ms)}
         )"""
         extra = ""
+        if "enabled" in tables["feeds"]:
+            extra += " AND f.enabled = 1"
+        if "cleared_at" in tables["articles"]:
+            extra += " AND a.cleared_at IS NULL"
         if "hidden" in tables["articles"]:
             extra += " AND COALESCE(a.hidden, 0) = 0"
         if "rejected" in tables["articles"]:
             extra += " AND COALESCE(a.rejected, 0) = 0"
+        if "thumbs_down" in tables["articles"]:
+            extra += " AND COALESCE(a.thumbs_down, 0) = 0"
+        if "thumbs_up" in tables["articles"]:
+            extra += " AND COALESCE(a.thumbs_up, 0) = 0"
         rows = connection.execute(
             f"""SELECT a.id, a.feed_id, a.url, a.image_url, a.title, a.author, a.summary, a.content, a.categories,
                        a.published_at, a.fetched_at, a.heuristic_score, a.combined_score, a.jev_score,
@@ -873,7 +882,7 @@ def export_cohort(args: argparse.Namespace) -> dict[str, Any]:
         "labelSemantics": (
             "label=1 when an article's first post-cutoff open/down event set has open and no thumbs_down; label=0 when any thumbs_down exists (down overrides mixed open/down). Open is a weak positive; absent open is not a negative. The database has no impression/rank log."
             if temporal
-            else "No label assigned; candidates have no open/read/thumbs_down interaction and are intended for prospective follow-up."
+            else "No label assigned; candidates are eligible active articles with no open/read/thumbs_down/thumbs_up/boost interaction and are intended for prospective follow-up."
         ),
         "baselineSemantics": "baseline values come from the current stored snapshot and are descriptive only in temporal mode; Jev/combined scores may use future profile feedback or be stale. aiComposite = 0.7*relevance + 0.2*quality + 0.1*novelty.",
         "aiMetadataPolicy": (
