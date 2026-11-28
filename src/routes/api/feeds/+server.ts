@@ -10,6 +10,7 @@ import { validatePublicUrl } from '#lib/server/network.ts';
 import {
   discoverAndValidateFeedSource,
   getAllFeedHealth,
+  normalizeFeedInputUrl,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -123,7 +124,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   // network targets before storing a user-controlled feed URL.
   let url: string;
   try {
-    url = normalizeFeedUrl(validatePublicUrl(requestedUrl).href);
+    url = normalizeFeedUrl(
+      validatePublicUrl(normalizeFeedInputUrl(requestedUrl)).href,
+    );
   } catch {
     return Response.json(
       { error: 'Only public http/https feed URLs are supported', field: 'url' },

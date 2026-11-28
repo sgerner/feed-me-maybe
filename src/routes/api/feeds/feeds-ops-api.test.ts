@@ -691,4 +691,197 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
   });
+
+  it('allows proxy fallback on PATCH when use_proxy is false on a non-proxied feed, but skips fallback when disabling an enabled proxy', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, use_proxy, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+    ).run('feed-patch-proxy', 'https://old.example/rss', 'Old', now, now);
+
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue('https://proxy.test');
+    fetcherMocks.fetchFeed
+      .mockResolvedValueOnce({ success: false, items: [], error: '403' })
+      .mockResolvedValueOnce({
+        success: true,
+        subscriptionUrl: 'https://blocked.example/feed.xml',
+        title: 'Blocked Feed',
+        items: [],
+      });
+
+    // UI settings form sends use_proxy: false when proxy was already off (0)
+    const fallbackRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'blocked.example/feed.xml', use_proxy: false },
+        { id: 'feed-patch-proxy' },
+      ),
+    );
+    expect(fallbackRes.status).toBe(200);
+    const fallbackData = await fallbackRes.json();
+    expect(fallbackData.feed).toMatchObject({
+      url: 'https://blocked.example/feed.xml',
+      use_proxy: 1,
+    });
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(2);
+
+    // Now existing.use_proxy === 1; explicitly sending use_proxy: false must NOT re-enable proxy via fallback
+    fetcherMocks.fetchFeed.mockReset();
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: false,
+      items: [],
+      error: 'Direct fetch blocked',
+    });
+
+    const disableProxyRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'another-blocked.example/rss.xml', use_proxy: false },
+        { id: 'feed-patch-proxy' },
+      ),
+    );
+    expect(disableProxyRes.status).toBe(422);
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns candidates on multi-feed discovery in PATCH /api/feeds/[id] excluding the current feed from alreadySubscribed, then saves the confirmed candidate', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-editing',
+      'https://multi-edit.example/posts.xml',
+      'Editing Feed',
+      now,
+      now,
+      'feed-other',
+      'https://multi-edit.example/taken.xml',
+      'Other Subscribed Feed',
+      now,
+      now,
+    );
+
+    const postsResult = {
+      success: true,
+      subscriptionUrl: 'https://multi-edit.example/posts.xml',
+      title: 'Posts Stream',
+      description: 'Main articles',
+      format: 'rss' as const,
+      items: [],
+    };
+    const takenResult = {
+      success: true,
+      subscriptionUrl: 'https://multi-edit.example/taken.xml',
+      title: 'Taken Stream',
+      description: 'Already subscribed elsewhere',
+      format: 'rss' as const,
+      items: [],
+    };
+    const notesResult = {
+      success: true,
+      subscriptionUrl: 'https://multi-edit.example/notes.atom',
+      title: 'Notes Stream',
+      description: 'Short updates',
+      format: 'atom' as const,
+      items: [],
+    };
+
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      ...postsResult,
+      discoveredFeeds: [
+        {
+          url: 'https://multi-edit.example/posts.xml',
+          linkTitle: 'Posts Stream',
+          format: 'rss',
+          fetchResult: postsResult,
+        },
+        {
+          url: 'https://multi-edit.example/taken.xml',
+          linkTitle: 'Taken Stream',
+          format: 'rss',
+          fetchResult: takenResult,
+        },
+        {
+          url: 'https://multi-edit.example/notes.atom',
+          linkTitle: 'Notes Stream',
+          format: 'atom',
+          fetchResult: notesResult,
+        },
+      ],
+    });
+
+    const discoveryRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'multi-edit.example', category: 'Updated' },
+        { id: 'feed-editing' },
+      ),
+    );
+    expect(discoveryRes.status).toBe(200);
+    const discoveryBody = await discoveryRes.json();
+    expect(discoveryBody.feed).toBeUndefined();
+    expect(discoveryBody.candidates).toEqual([
+      {
+        url: 'https://multi-edit.example/posts.xml',
+        title: 'Posts Stream',
+        type: 'rss',
+        format: 'rss',
+        description: 'Main articles',
+        alreadySubscribed: false,
+      },
+      {
+        url: 'https://multi-edit.example/taken.xml',
+        title: 'Taken Stream',
+        type: 'rss',
+        format: 'rss',
+        description: 'Already subscribed elsewhere',
+        alreadySubscribed: true,
+      },
+      {
+        url: 'https://multi-edit.example/notes.atom',
+        title: 'Notes Stream',
+        type: 'atom',
+        format: 'atom',
+        description: 'Short updates',
+        alreadySubscribed: false,
+      },
+    ]);
+
+    // DB was not mutated before confirmation
+    expect(
+      db
+        .prepare('SELECT url, category FROM feeds WHERE id = ?')
+        .get('feed-editing'),
+    ).toEqual({
+      url: 'https://multi-edit.example/posts.xml',
+      category: '',
+    });
+
+    // Confirming the selected candidate saves the new URL and settings
+    fetcherMocks.fetchFeed.mockResolvedValueOnce(notesResult);
+    const confirmRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://multi-edit.example/notes.atom',
+          category: 'Updated',
+        },
+        { id: 'feed-editing' },
+      ),
+    );
+    expect(confirmRes.status).toBe(200);
+    const confirmBody = await confirmRes.json();
+    expect(confirmBody.feed).toMatchObject({
+      url: 'https://multi-edit.example/notes.atom',
+      title: 'Notes Stream',
+      category: 'Updated',
+    });
+  });
 });

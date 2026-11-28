@@ -111,7 +111,9 @@ describe('feed management', () => {
   });
 
   it('normalizes feed URLs without changing trailing slashes or query strings', async () => {
-    const { normalizeFeedUrl } = await import('./feed-management');
+    const { normalizeFeedInputUrl, normalizeFeedUrl } =
+      await import('./feed-management');
+    const { validatePublicUrl } = await import('./network');
 
     expect(
       normalizeFeedUrl('HTTPS://EXAMPLE.COM:443/rss/?b=2&a=1#tracking'),
@@ -119,6 +121,30 @@ describe('feed management', () => {
     expect(normalizeFeedUrl('https://example.com/feed/?rss')).toBe(
       'https://example.com/feed/?rss',
     );
+    expect(
+      normalizeFeedUrl(
+        validatePublicUrl(normalizeFeedInputUrl('example.com/feed.xml')).href,
+      ),
+    ).toBe('https://example.com/feed.xml');
+    expect(
+      normalizeFeedUrl(
+        validatePublicUrl(normalizeFeedInputUrl('r/sveltejs')).href,
+      ),
+    ).toBe('https://www.reddit.com/r/sveltejs');
+    expect(
+      normalizeFeedUrl(
+        validatePublicUrl(normalizeFeedInputUrl('/u/sgerner')).href,
+      ),
+    ).toBe('https://www.reddit.com/u/sgerner');
+
+    for (const unsafe of [
+      'ftp://example.com/rss.xml',
+      'javascript:alert(1)',
+      'localhost:5173/rss',
+      '10.0.0.1/rss',
+    ]) {
+      expect(() => validatePublicUrl(normalizeFeedInputUrl(unsafe))).toThrow();
+    }
   });
 
   it('calculates adaptive polling intervals', async () => {

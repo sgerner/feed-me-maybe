@@ -4,6 +4,7 @@ import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import {
   discoverAndValidateFeedSource,
   getFeedHealth,
+  normalizeFeedInputUrl,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
@@ -131,6 +132,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(body.enabled ? 1 : 0);
   }
 
+  let nextUseProxy: boolean | undefined;
   if (body.use_proxy !== undefined) {
     if (typeof body.use_proxy !== 'boolean') {
       return Response.json(
@@ -138,9 +140,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         { status: 400 },
       );
     }
-    useProxyChanged = (body.use_proxy ? 1 : 0) !== existing.use_proxy;
-    updates.push('use_proxy = ?');
-    values.push(body.use_proxy ? 1 : 0);
+    nextUseProxy = body.use_proxy;
   }
 
   if (body.fetch_full_text !== undefined) {
@@ -211,7 +211,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     let url: string;
     try {
       if (typeof body.url !== 'string') throw new Error('Invalid URL');
-      url = normalizeFeedUrl(validatePublicUrl(body.url.trim()).href);
+      url = normalizeFeedUrl(
+        validatePublicUrl(normalizeFeedInputUrl(body.url)).href,
+      );
     } catch {
       return Response.json(
         { error: 'Enter a public HTTP or HTTPS feed URL' },
@@ -224,6 +226,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         typeof body.use_proxy === 'boolean'
           ? body.use_proxy
           : Boolean(existing.use_proxy);
+      const explicitlyDisabledProxy =
+        body.use_proxy === false && Boolean(existing.use_proxy);
       const isReddit = isRedditUrl(url);
       if (
         (existing.source_type === 'reddit' || isReddit) &&
@@ -239,10 +243,41 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         url,
         proxyBaseUrl,
         requestedUseProxy,
-        allowProxyFallback: !requestedUseProxy && body.use_proxy === undefined,
+        allowProxyFallback: !requestedUseProxy && !explicitlyDisabledProxy,
       });
       if (!discovered.ok) {
         return Response.json({ error: discovered.error }, { status: 422 });
+      }
+
+      if (discovered.sourceType === 'rss' && discovered.candidates.length > 1) {
+        const placeholders = discovered.candidates.map(() => '?').join(', ');
+        const existingRows = db
+          .prepare(
+            `SELECT url FROM feeds WHERE id != ? AND url IN (${placeholders})`,
+          )
+          .all(
+            params.id,
+            ...discovered.candidates.map((candidate) => candidate.url),
+          ) as Array<{ url: string }>;
+        const existingUrls = new Set(existingRows.map((row) => row.url));
+
+        return Response.json(
+          {
+            candidates: discovered.candidates.map((candidate) => ({
+              url: candidate.url,
+              title: candidate.title,
+              type: candidate.type,
+              format: candidate.format,
+              ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+              ...(candidate.siteUrl ? { siteUrl: candidate.siteUrl } : {}),
+              ...(candidate.description
+                ? { description: candidate.description }
+                : {}),
+              alreadySubscribed: existingUrls.has(candidate.url),
+            })),
+          },
+          { status: 200 },
+        );
       }
 
       url = discovered.normalizedUrl;
@@ -252,8 +287,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         values.push(discovered.sourceMetadata);
       }
       if (discovered.autoEnabledProxy) {
-        useProxyChanged = !existing.use_proxy;
-        updates.push('use_proxy = 1');
+        nextUseProxy = true;
       }
       if (url !== existing.url) {
         urlChanged = true;
@@ -288,6 +322,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         );
       }
     }
+  }
+
+  if (nextUseProxy !== undefined) {
+    useProxyChanged = (nextUseProxy ? 1 : 0) !== existing.use_proxy;
+    updates.push('use_proxy = ?');
+    values.push(nextUseProxy ? 1 : 0);
   }
 
   if (!urlChanged && (useProxyChanged || reEnabled)) {

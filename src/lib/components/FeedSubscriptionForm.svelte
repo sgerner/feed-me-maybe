@@ -1,6 +1,9 @@
 <script lang="ts">
-  import { tick } from 'svelte';
-  import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import { onDestroy, tick } from 'svelte';
+  import {
+    FEED_DISCOVERY_TIMEOUT_MS,
+    fetchWithCsrf,
+  } from '#lib/client/csrf.ts';
 
   export type DiscoveredCandidateOption = {
     url: string;
@@ -44,12 +47,29 @@
   let submittedSiteUrl = $state('');
   let urlInputEl = $state<HTMLInputElement | null>(null);
   let candidateFieldsetEl = $state<HTMLFieldSetElement | null>(null);
+  let changeUrlButtonEl = $state<HTMLButtonElement | null>(null);
+  let unmounted = false;
+  let activeController: AbortController | null = null;
+
+  onDestroy(() => {
+    unmounted = true;
+    activeController?.abort();
+    activeController = null;
+    if (loading) {
+      onBusyChange?.(false);
+    }
+  });
 
   const isSelectingCandidate = $derived(candidates.length > 1);
   const selectedCandidate = $derived(
-    candidates.find((candidate) => candidate.url === selectedCandidateUrl) ??
-      candidates[0] ??
-      null,
+    candidates.find(
+      (candidate) =>
+        candidate.url === selectedCandidateUrl && !candidate.alreadySubscribed,
+    ) ?? null,
+  );
+  const allCandidatesSubscribed = $derived(
+    isSelectingCandidate &&
+      candidates.every((candidate) => Boolean(candidate.alreadySubscribed)),
   );
   const formDisabled = $derived(loading || disabled);
   const uniqueCategories = $derived(
@@ -89,8 +109,18 @@
       ? selectedCandidateUrl.trim()
       : feedUrl.trim();
     if (!targetUrl || formDisabled) return;
+    if (isSelectingCandidate && !selectedCandidate) return;
 
     const submittingCandidate = isSelectingCandidate;
+    activeController?.abort();
+    const controller = new AbortController();
+    activeController = controller;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, FEED_DISCOVERY_TIMEOUT_MS);
+
     setBusy(true);
     feedError = '';
     feedUrlInvalid = false;
@@ -104,6 +134,8 @@
           title: feedTitle.trim(),
           category: feedCategory.trim(),
         }),
+        signal: controller.signal,
+        timeoutMs: FEED_DISCOVERY_TIMEOUT_MS,
       });
 
       const payload = (await response.json().catch(() => null)) as {
@@ -130,18 +162,21 @@
         );
         candidates = discoveredCandidates;
         submittedSiteUrl = targetUrl;
-        selectedCandidateUrl = (firstUnsubscribed ?? discoveredCandidates[0])
-          .url;
+        selectedCandidateUrl = firstUnsubscribed?.url ?? '';
         setBusy(false);
         await tick();
-        const focusTarget =
-          candidateFieldsetEl?.querySelector<HTMLInputElement>(
-            'input[type="radio"]:checked',
-          ) ??
-          candidateFieldsetEl?.querySelector<HTMLInputElement>(
-            'input[type="radio"]',
-          );
-        focusTarget?.focus();
+        if (firstUnsubscribed) {
+          const focusTarget =
+            candidateFieldsetEl?.querySelector<HTMLInputElement>(
+              'input[type="radio"]:checked',
+            ) ??
+            candidateFieldsetEl?.querySelector<HTMLInputElement>(
+              'input[type="radio"]:not(:disabled)',
+            );
+          focusTarget?.focus();
+        } else {
+          changeUrlButtonEl?.focus();
+        }
         return;
       }
 
@@ -153,10 +188,25 @@
       submittedSiteUrl = '';
       setBusy(false);
       await onSuccess?.(payload?.feed ?? {});
+      if (!unmounted) {
+        await tick();
+        if (urlInputEl?.isConnected) {
+          urlInputEl.focus();
+        }
+      }
     } catch {
-      feedError = 'Failed to add feed. Check your connection and try again.';
+      if (unmounted) return;
+      if (timedOut) {
+        feedError = 'Feed discovery timed out. Check the URL and try again.';
+      } else if (!controller.signal.aborted) {
+        feedError = 'Failed to add feed. Check your connection and try again.';
+      }
     } finally {
-      if (loading) setBusy(false);
+      clearTimeout(timeoutId);
+      if (activeController === controller) {
+        activeController = null;
+      }
+      if (!unmounted && loading) setBusy(false);
     }
   }
 </script>
@@ -181,6 +231,7 @@
         </p>
       </div>
       <button
+        bind:this={changeUrlButtonEl}
         type="button"
         class="shrink-0 text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
         onclick={resetCandidateSelection}
@@ -200,10 +251,13 @@
       </legend>
       {#each candidates as candidate (candidate.url)}
         {@const isSelected = selectedCandidateUrl === candidate.url}
+        {@const isSubscribed = Boolean(candidate.alreadySubscribed)}
         <label
-          class="flex cursor-pointer items-start gap-3 rounded-sm border p-3 transition {isSelected
-            ? 'border-primary-400/60 bg-primary-500/12'
-            : 'border-white/10 bg-white/5 hover:border-white/25'}"
+          class="flex items-start gap-3 rounded-sm border p-3 transition {isSubscribed
+            ? 'cursor-not-allowed border-white/10 bg-white/[0.03] opacity-60'
+            : isSelected
+              ? 'cursor-pointer border-primary-400/60 bg-primary-500/12'
+              : 'cursor-pointer border-white/10 bg-white/5 hover:border-white/25'}"
         >
           <input
             type="radio"
@@ -214,7 +268,7 @@
               feedError = '';
             }}
             class="mt-1 shrink-0 accent-primary-500"
-            disabled={formDisabled}
+            disabled={formDisabled || isSubscribed}
           />
           <span class="min-w-0 flex-1">
             <span class="flex flex-wrap items-center gap-2">
@@ -226,7 +280,7 @@
               >
                 {formatBadgeLabel(candidate.format ?? candidate.type)}
               </span>
-              {#if candidate.alreadySubscribed}
+              {#if isSubscribed}
                 <span
                   class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
                 >
@@ -234,6 +288,11 @@
                 </span>
               {/if}
             </span>
+            {#if candidate.description}
+              <span class="mt-1 block line-clamp-2 text-xs text-surface-200">
+                {candidate.description}
+              </span>
+            {/if}
             <span class="mt-1 block break-all text-xs text-surface-300">
               {candidate.url}
             </span>
@@ -241,6 +300,15 @@
         </label>
       {/each}
     </fieldset>
+    {#if allCandidatesSubscribed}
+      <p
+        class="rounded-sm border border-warning-500/25 bg-warning-500/10 px-3 py-2 text-xs text-warning-200"
+        role="status"
+      >
+        You're already subscribed to every feed discovered at this URL. Choose a
+        different URL to add another source.
+      </p>
+    {/if}
   {:else}
     <label class="label block">
       <span class="mb-1 block text-sm font-medium text-surface-200"
@@ -250,7 +318,10 @@
         bind:this={urlInputEl}
         id="{idPrefix}-url"
         name="feedUrl"
-        type="url"
+        type="text"
+        inputmode="url"
+        autocapitalize="none"
+        spellcheck="false"
         bind:value={feedUrl}
         oninput={() => {
           feedError = '';
@@ -358,7 +429,7 @@
         type="submit"
         class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2"
         disabled={formDisabled ||
-          (isSelectingCandidate ? !selectedCandidateUrl : !feedUrl.trim())}
+          (isSelectingCandidate ? !selectedCandidate : !feedUrl.trim())}
       >
         {#if loading}
           <svg
@@ -381,7 +452,7 @@
       type="submit"
       class="btn preset-filled-primary-500 inline-flex min-h-11 w-full items-center justify-center gap-2"
       disabled={formDisabled ||
-        (isSelectingCandidate ? !selectedCandidateUrl : !feedUrl.trim())}
+        (isSelectingCandidate ? !selectedCandidate : !feedUrl.trim())}
     >
       {#if loading}
         <svg

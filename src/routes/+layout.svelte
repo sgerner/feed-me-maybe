@@ -52,6 +52,7 @@
   let syncNeedsAttention = $state(false);
   let syncNeedsSignIn = $state(false);
   let showAddFeedModal = $state(false);
+  let addFeedBusy = $state(false);
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
   const toasts = getToasts();
@@ -144,6 +145,7 @@
 
   afterNavigate(() => {
     gChordTracker.reset();
+    addFeedBusy = false;
     showAddFeedModal = false;
     showShortcuts = false;
     if (cachedReader?.open) {
@@ -212,6 +214,7 @@
         ? mobileMoreButtonEl
         : (document.activeElement as HTMLElement | null);
     if (isMobileViewport && sidebarOpen) closeSidebar(false);
+    addFeedBusy = false;
     showAddFeedModal = true;
   }
 
@@ -324,6 +327,7 @@
   });
 
   async function handleFeedSubscribed() {
+    addFeedBusy = false;
     showAddFeedModal = false;
     addToast('Feed added successfully', 'success');
     // Refresh the page to show the new feed in the sidebar
@@ -408,11 +412,23 @@
     if (!addFeedPreviouslyFocused) {
       addFeedPreviouslyFocused = document.activeElement as HTMLElement | null;
     }
-    requestAnimationFrame(() => addFeedDialogEl?.focus());
+    requestAnimationFrame(() => {
+      if (!showAddFeedModal) return;
+      const urlInput =
+        addFeedDialogEl?.querySelector<HTMLInputElement>('#modal-feed-url') ??
+        (document.getElementById('modal-feed-url') as HTMLInputElement | null);
+      if (urlInput && !urlInput.disabled) {
+        urlInput.focus();
+      } else {
+        addFeedDialogEl?.focus();
+      }
+    });
     const handleKeydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        showAddFeedModal = false;
+        if (!addFeedBusy) {
+          showAddFeedModal = false;
+        }
         return;
       }
 
@@ -1732,7 +1748,9 @@
         class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-md"
         transition:fade={{ duration: 200 }}
         onclick={(event) => {
-          if (event.target === event.currentTarget) showAddFeedModal = false;
+          if (event.target === event.currentTarget && !addFeedBusy) {
+            showAddFeedModal = false;
+          }
         }}
         role="presentation"
       >
@@ -1743,13 +1761,18 @@
           role="dialog"
           aria-modal="true"
           aria-labelledby="add-feed-title"
+          aria-busy={addFeedBusy}
           tabindex="-1"
         >
           <div class="mb-4 flex items-center justify-between">
             <h3 id="add-feed-title" class="text-lg font-bold">Add New Feed</h3>
             <button
+              type="button"
               class="btn-icon"
-              onclick={() => (showAddFeedModal = false)}
+              onclick={() => {
+                if (!addFeedBusy) showAddFeedModal = false;
+              }}
+              disabled={addFeedBusy}
               aria-label="Close"
             >
               <svg
@@ -1769,7 +1792,12 @@
             categories={modalCategories}
             submitLabel="Add Feed"
             submittingLabel="Adding..."
-            onCancel={() => (showAddFeedModal = false)}
+            onBusyChange={(busy) => {
+              addFeedBusy = busy;
+            }}
+            onCancel={() => {
+              if (!addFeedBusy) showAddFeedModal = false;
+            }}
             onSuccess={handleFeedSubscribed}
           />
         </div>

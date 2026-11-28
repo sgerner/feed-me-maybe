@@ -394,4 +394,172 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       });
     },
   );
+
+  it('normalizes bare domains and r/ or u/ shorthands in POST /api/feeds while rejecting non-http schemes and private hosts', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { fetchRedditSource } = await import('#lib/server/sources/reddit.ts');
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://bare.example.com/rss.xml',
+      title: 'Bare Domain Feed',
+      items: [],
+    });
+
+    const bareRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: 'bare.example.com' }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(bareRes.status).toBe(201);
+    expect(fetchFeed).toHaveBeenCalledWith(
+      'https://bare.example.com/',
+      expect.any(Object),
+    );
+
+    vi.mocked(fetchRedditSource).mockResolvedValueOnce({
+      success: true,
+      title: 'r/sveltejs',
+      items: [],
+    });
+    const redditShortRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: 'r/sveltejs' }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(redditShortRes.status).toBe(201);
+    expect((await redditShortRes.json()).feed).toMatchObject({
+      url: 'https://www.reddit.com/r/sveltejs',
+      source_type: 'reddit',
+    });
+
+    vi.mocked(fetchRedditSource).mockResolvedValueOnce({
+      success: true,
+      title: 'u/sgerner',
+      items: [],
+    });
+    const redditUserRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: 'u/sgerner' }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(redditUserRes.status).toBe(201);
+    expect((await redditUserRes.json()).feed).toMatchObject({
+      url: 'https://www.reddit.com/u/sgerner',
+      source_type: 'reddit',
+    });
+
+    for (const invalidUrl of [
+      'ftp://example.com/feed.xml',
+      'javascript:alert(1)',
+      'localhost:3000/feed.xml',
+      '127.0.0.1/feed.xml',
+    ]) {
+      const badRes = await POST({
+        locals: { sessionId: 'sess-1' },
+        request: new Request('http://localhost/api/feeds', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url: invalidUrl }),
+        }),
+      } as Parameters<typeof POST>[0]);
+      expect(badRes.status).toBe(400);
+    }
+  });
+
+  it('marks alreadySubscribed candidates and includes candidate descriptions on multi-feed discovery', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'sub-1',
+      'https://multi.example.com/posts.xml',
+      'Subscribed Posts',
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://multi.example.com/posts.xml',
+      title: 'Multi Site',
+      format: 'rss',
+      items: [],
+      discoveredFeeds: [
+        {
+          url: 'https://multi.example.com/posts.xml',
+          linkTitle: 'Main Posts',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: {
+            success: true,
+            subscriptionUrl: 'https://multi.example.com/posts.xml',
+            title: 'Main Posts',
+            description: 'All feature articles',
+            format: 'rss',
+            items: [],
+          },
+        },
+        {
+          url: 'https://multi.example.com/notes.atom',
+          linkTitle: 'Short Notes',
+          mimeType: 'application/atom+xml',
+          format: 'atom',
+          fetchResult: {
+            success: true,
+            subscriptionUrl: 'https://multi.example.com/notes.atom',
+            title: 'Short Notes',
+            description: 'Quick links and release notes',
+            format: 'atom',
+            items: [],
+          },
+        },
+      ],
+    });
+
+    const res = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: 'multi.example.com' }),
+      }),
+    } as Parameters<typeof POST>[0]);
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.candidates).toEqual([
+      {
+        url: 'https://multi.example.com/posts.xml',
+        title: 'Main Posts',
+        type: 'rss',
+        format: 'rss',
+        mimeType: 'application/rss+xml',
+        description: 'All feature articles',
+        alreadySubscribed: true,
+      },
+      {
+        url: 'https://multi.example.com/notes.atom',
+        title: 'Short Notes',
+        type: 'atom',
+        format: 'atom',
+        mimeType: 'application/atom+xml',
+        description: 'Quick links and release notes',
+        alreadySubscribed: false,
+      },
+    ]);
+  });
 });

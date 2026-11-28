@@ -1,4 +1,7 @@
-import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
+import {
+  normalizeFeedInputUrl,
+  normalizeFeedSourceUrl,
+} from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   fetchFeed,
@@ -24,7 +27,7 @@ import { readJsonObject } from '#lib/server/request-body.ts';
 
 const MIN_POLL_INTERVAL_MINS = 1;
 const MAX_POLL_INTERVAL_MINS = 24 * 60;
-const DISCOVERY_OVERALL_TIMEOUT_MS = 30_000;
+export const DISCOVERY_OVERALL_TIMEOUT_MS = 30_000;
 const DISCOVERY_ATTEMPT_TIMEOUT_MS = 15_000;
 
 export type FeedHealthStatus =
@@ -90,6 +93,8 @@ function parsePollInterval(
     Math.max(MIN_POLL_INTERVAL_MINS, Math.floor(parsed)),
   );
 }
+
+export { normalizeFeedInputUrl };
 
 export function normalizeFeedUrl(value: string): string {
   return normalizeFeedSourceUrl(value);

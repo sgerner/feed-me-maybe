@@ -5,6 +5,13 @@
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import FeedSubscriptionForm from '#lib/components/FeedSubscriptionForm.svelte';
 
+  type AddedOnboardingFeed = {
+    id: string;
+    url: string;
+    title: string;
+    category: string;
+  };
+
   let step = $state(1);
   const totalSteps = 2;
   let loading = $state(false);
@@ -15,15 +22,57 @@
     'info',
   );
   let setupError = $state('');
+  let addedFeeds = $state<AddedOnboardingFeed[]>([]);
+  let importedFeedCount = $state(0);
   const existingCategories = $derived<string[]>(
     Array.isArray(page.data.feedCategories) ? page.data.feedCategories : [],
   );
+  const onboardingCategories = $derived(
+    Array.from(
+      new Set([
+        ...existingCategories,
+        ...addedFeeds.map((feed) => feed.category).filter(Boolean),
+      ]),
+    ).sort((left, right) => left.localeCompare(right)),
+  );
+  const hasAddedFeeds = $derived(
+    addedFeeds.length > 0 || importedFeedCount > 0,
+  );
+
+  function handleFeedAdded(feed: Record<string, unknown>) {
+    const url = typeof feed.url === 'string' ? feed.url : '';
+    const id =
+      typeof feed.id === 'string' && feed.id
+        ? feed.id
+        : url || `added-${addedFeeds.length + 1}`;
+    const title =
+      typeof feed.title === 'string' && feed.title.trim()
+        ? feed.title.trim()
+        : url || 'Added feed';
+    const category =
+      typeof feed.category === 'string' ? feed.category.trim() : '';
+
+    if (
+      !addedFeeds.some(
+        (entry) => entry.id === id || Boolean(url && entry.url === url),
+      )
+    ) {
+      addedFeeds = [...addedFeeds, { id, url, title, category }];
+    }
+    opmlError = '';
+  }
 
   function finishFeeds(preserveImportStatus = false) {
     step = 2;
     opmlError = '';
     setupError = '';
     if (!preserveImportStatus) feedImportStatus = '';
+  }
+
+  function backToFeeds() {
+    if (loading) return;
+    step = 1;
+    setupError = '';
   }
 
   async function importOpml() {
@@ -76,7 +125,10 @@
           feedImportStatusKind = 'info';
         }
 
-        if (importedCount > 0) finishFeeds(true);
+        if (importedCount > 0) {
+          importedFeedCount += importedCount;
+          finishFeeds(true);
+        }
       } catch {
         opmlError = 'Connection error';
       } finally {
@@ -161,17 +213,49 @@
 
       <FeedSubscriptionForm
         idPrefix="onboarding-feed"
-        categories={existingCategories}
+        categories={onboardingCategories}
         submitLabel="Add feed"
         submittingLabel="Adding feed..."
         disabled={importing}
         onBusyChange={(busy) => {
           loading = busy;
         }}
-        onSuccess={() => {
-          finishFeeds();
-        }}
+        onSuccess={handleFeedAdded}
       />
+
+      {#if addedFeeds.length > 0}
+        <div
+          class="mt-5 rounded-sm border border-white/10 bg-white/5 p-3.5"
+          aria-live="polite"
+        >
+          <p
+            class="text-xs font-semibold uppercase tracking-wider text-success-300"
+          >
+            Added ({addedFeeds.length})
+          </p>
+          <ul class="mt-2 space-y-2">
+            {#each addedFeeds as feed (feed.id)}
+              <li
+                class="flex items-start justify-between gap-2 text-sm text-surface-100"
+              >
+                <div class="min-w-0">
+                  <p class="truncate font-medium">{feed.title}</p>
+                  {#if feed.url && feed.url !== feed.title}
+                    <p class="truncate text-xs text-surface-300">{feed.url}</p>
+                  {/if}
+                </div>
+                {#if feed.category}
+                  <span
+                    class="shrink-0 rounded-sm bg-white/10 px-2 py-0.5 text-[11px] text-surface-200"
+                  >
+                    {feed.category}
+                  </span>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
 
       <div
         class="mt-5 flex flex-col gap-3 border-t border-white/10 pt-5 sm:flex-row sm:items-center sm:justify-between"
@@ -185,14 +269,25 @@
         >
           {#if importing}Importing...{:else}Import OPML{/if}
         </button>
-        <button
-          type="button"
-          class="min-h-11 px-2 py-2 text-sm text-surface-300 underline decoration-surface-500 underline-offset-4 hover:text-surface-100"
-          onclick={() => finishFeeds()}
-          disabled={loading || importing}
-        >
-          I'll add feeds later
-        </button>
+        {#if hasAddedFeeds}
+          <button
+            type="button"
+            class="btn preset-filled-primary-500 min-h-11 px-5 py-2"
+            onclick={() => finishFeeds(Boolean(feedImportStatus))}
+            disabled={loading || importing}
+          >
+            Continue
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="min-h-11 px-2 py-2 text-sm text-surface-300 underline decoration-surface-500 underline-offset-4 hover:text-surface-100"
+            onclick={() => finishFeeds()}
+            disabled={loading || importing}
+          >
+            I'll add feeds later
+          </button>
+        {/if}
       </div>
       {#if feedImportStatus}
         <p
@@ -254,6 +349,14 @@
       <div
         class="mt-8 flex flex-col items-stretch justify-center gap-3 sm:flex-row sm:items-center"
       >
+        <button
+          type="button"
+          class="btn preset-tonal inline-flex min-h-11 items-center justify-center px-4"
+          onclick={backToFeeds}
+          disabled={loading}
+        >
+          Back
+        </button>
         <button
           type="button"
           class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2"

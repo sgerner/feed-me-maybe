@@ -1,13 +1,18 @@
 <script lang="ts">
+  import { onDestroy, tick } from 'svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import type { DiscoveredCandidateOption } from '#lib/components/FeedSubscriptionForm.svelte';
   import { syncFeed } from '#lib/feeds.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { fly, fade } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
-  import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    FEED_DISCOVERY_TIMEOUT_MS,
+    fetchWithCsrf,
+  } from '#lib/client/csrf.ts';
   import { reconcileCachedFeed } from '#lib/offline/index.ts';
 
   type FeedArticle = {
@@ -89,6 +94,47 @@
   let useProxy = $state(false);
   let fetchFullText = $state(false);
   let cssSelector = $state('');
+  let urlCandidates = $state<DiscoveredCandidateOption[]>([]);
+  let selectedCandidateUrl = $state('');
+  let submittedDiscoveryUrl = $state('');
+  let feedUrlInputEl = $state<HTMLInputElement | null>(null);
+  let candidateFieldsetEl = $state<HTMLFieldSetElement | null>(null);
+  let changeCandidateUrlBtnEl = $state<HTMLButtonElement | null>(null);
+  let activeSaveController: AbortController | null = null;
+  let unmounted = false;
+
+  onDestroy(() => {
+    unmounted = true;
+    activeSaveController?.abort();
+    activeSaveController = null;
+  });
+
+  const isSelectingCandidate = $derived(urlCandidates.length > 1);
+  const selectedCandidate = $derived(
+    urlCandidates.find(
+      (candidate) =>
+        candidate.url === selectedCandidateUrl && !candidate.alreadySubscribed,
+    ) ?? null,
+  );
+  const allCandidatesSubscribed = $derived(
+    isSelectingCandidate &&
+      urlCandidates.every((candidate) => Boolean(candidate.alreadySubscribed)),
+  );
+
+  function formatBadgeLabel(format: string | undefined): string {
+    if (format === 'atom') return 'Atom';
+    if (format === 'json') return 'JSON';
+    return 'RSS';
+  }
+
+  async function resetCandidateSelection() {
+    urlCandidates = [];
+    selectedCandidateUrl = '';
+    submittedDiscoveryUrl = '';
+    saveError = '';
+    await tick();
+    feedUrlInputEl?.focus();
+  }
 
   let syncing = $state(false);
 
@@ -184,6 +230,9 @@
     useProxy = Boolean(pageData.feed.use_proxy);
     fetchFullText = Boolean(pageData.feed.fetch_full_text);
     cssSelector = String(pageData.feed.css_selector ?? '');
+    urlCandidates = [];
+    selectedCandidateUrl = '';
+    submittedDiscoveryUrl = '';
   });
 
   async function handleSync() {
@@ -204,12 +253,36 @@
   }
 
   async function saveSettings() {
+    const submittingCandidate = isSelectingCandidate;
+    const targetUrl = submittingCandidate
+      ? selectedCandidateUrl.trim()
+      : feedUrl.trim();
+    if (!targetUrl) {
+      saveError = submittingCandidate
+        ? 'Select an available feed stream to continue.'
+        : 'Enter a public HTTP or HTTPS feed URL';
+      return;
+    }
+    if (submittingCandidate && !selectedCandidate) {
+      saveError = 'Select an available feed stream to continue.';
+      return;
+    }
+
+    activeSaveController?.abort();
+    const controller = new AbortController();
+    activeSaveController = controller;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, FEED_DISCOVERY_TIMEOUT_MS);
+
     saving = true;
     saveSuccess = false;
     saveError = '';
     try {
       const payload: Record<string, unknown> = {
-        url: feedUrl,
+        url: targetUrl,
         category,
         enabled,
         open_mode: openMode || null,
@@ -241,10 +314,45 @@
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: controller.signal,
+        timeoutMs: FEED_DISCOVERY_TIMEOUT_MS,
       });
       if (res.ok) {
-        saveSuccess = true;
         const data = await res.json();
+        if (
+          !submittingCandidate &&
+          Array.isArray(data?.candidates) &&
+          data.candidates.length > 1
+        ) {
+          const discoveredCandidates =
+            data.candidates as DiscoveredCandidateOption[];
+          const firstUnsubscribed = discoveredCandidates.find(
+            (candidate) => !candidate.alreadySubscribed,
+          );
+          urlCandidates = discoveredCandidates;
+          submittedDiscoveryUrl = targetUrl;
+          selectedCandidateUrl = firstUnsubscribed?.url ?? '';
+          saving = false;
+          await tick();
+          if (firstUnsubscribed) {
+            const focusTarget =
+              candidateFieldsetEl?.querySelector<HTMLInputElement>(
+                'input[type="radio"]:checked',
+              ) ??
+              candidateFieldsetEl?.querySelector<HTMLInputElement>(
+                'input[type="radio"]:not(:disabled)',
+              );
+            focusTarget?.focus();
+          } else {
+            changeCandidateUrlBtnEl?.focus();
+          }
+          return;
+        }
+
+        urlCandidates = [];
+        selectedCandidateUrl = '';
+        submittedDiscoveryUrl = '';
+        saveSuccess = true;
         if (data.feed) {
           feed = data.feed;
           title = data.feed.title || '';
@@ -279,10 +387,21 @@
         throw new Error(result?.error || 'Failed to save settings');
       }
     } catch (error) {
-      saveError =
-        error instanceof Error ? error.message : 'Failed to save settings';
+      if (unmounted) return;
+      if (timedOut) {
+        saveError = 'Feed discovery timed out. Check the URL and try again.';
+      } else if (!controller.signal.aborted) {
+        saveError =
+          error instanceof Error ? error.message : 'Failed to save settings';
+      }
     } finally {
-      saving = false;
+      clearTimeout(timeoutId);
+      if (activeSaveController === controller) {
+        activeSaveController = null;
+      }
+      if (!unmounted) {
+        saving = false;
+      }
     }
   }
 
@@ -584,15 +703,123 @@
           <span class="mb-1 block text-sm font-medium">Title</span>
           <input class="input glass-input" type="text" bind:value={title} />
         </label>
-        <label class="label">
-          <span class="mb-1 block text-sm font-medium">Feed URL</span>
-          <input
-            class="input glass-input"
-            type="url"
-            bind:value={feedUrl}
-            required
-          />
-        </label>
+        {#if isSelectingCandidate}
+          <div class="space-y-3 md:col-span-2">
+            <div
+              class="flex items-start justify-between gap-3 rounded-sm border border-white/10 bg-white/5 px-3 py-2.5 text-xs text-surface-200"
+            >
+              <div class="min-w-0">
+                <p class="font-semibold text-surface-100">
+                  Multiple feeds found ({urlCandidates.length})
+                </p>
+                <p
+                  class="mt-0.5 truncate text-surface-300"
+                  title={submittedDiscoveryUrl}
+                >
+                  Choose a stream from {submittedDiscoveryUrl}
+                </p>
+              </div>
+              <button
+                bind:this={changeCandidateUrlBtnEl}
+                type="button"
+                class="shrink-0 text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
+                onclick={resetCandidateSelection}
+                disabled={saving}
+              >
+                Change URL
+              </button>
+            </div>
+
+            <fieldset
+              bind:this={candidateFieldsetEl}
+              class="space-y-2"
+              disabled={saving}
+            >
+              <legend class="mb-1 block text-sm font-medium text-surface-200">
+                Select a feed stream
+              </legend>
+              {#each urlCandidates as candidate (candidate.url)}
+                {@const isSelected = selectedCandidateUrl === candidate.url}
+                {@const isSubscribed = Boolean(candidate.alreadySubscribed)}
+                <label
+                  class="flex items-start gap-3 rounded-sm border p-3 transition {isSubscribed
+                    ? 'cursor-not-allowed border-white/10 bg-white/[0.03] opacity-60'
+                    : isSelected
+                      ? 'cursor-pointer border-primary-400/60 bg-primary-500/12'
+                      : 'cursor-pointer border-white/10 bg-white/5 hover:border-white/25'}"
+                >
+                  <input
+                    type="radio"
+                    name="feed-settings-candidate"
+                    value={candidate.url}
+                    bind:group={selectedCandidateUrl}
+                    onchange={() => {
+                      saveError = '';
+                    }}
+                    class="mt-1 shrink-0 accent-primary-500"
+                    disabled={saving || isSubscribed}
+                  />
+                  <span class="min-w-0 flex-1">
+                    <span class="flex flex-wrap items-center gap-2">
+                      <span class="font-medium text-sm text-surface-100">
+                        {candidate.title}
+                      </span>
+                      <span
+                        class="rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-surface-200"
+                      >
+                        {formatBadgeLabel(candidate.format ?? candidate.type)}
+                      </span>
+                      {#if isSubscribed}
+                        <span
+                          class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
+                        >
+                          Subscribed
+                        </span>
+                      {/if}
+                    </span>
+                    {#if candidate.description}
+                      <span
+                        class="mt-1 block line-clamp-2 text-xs text-surface-200"
+                      >
+                        {candidate.description}
+                      </span>
+                    {/if}
+                    <span class="mt-1 block break-all text-xs text-surface-300">
+                      {candidate.url}
+                    </span>
+                  </span>
+                </label>
+              {/each}
+            </fieldset>
+
+            {#if allCandidatesSubscribed}
+              <p
+                class="rounded-sm border border-warning-500/25 bg-warning-500/10 px-3 py-2 text-xs text-warning-200"
+                role="status"
+              >
+                You're already subscribed to every other feed discovered at this
+                URL. Choose a different URL to update this feed.
+              </p>
+            {/if}
+          </div>
+        {:else}
+          <label class="label">
+            <span class="mb-1 block text-sm font-medium">Feed URL</span>
+            <input
+              bind:this={feedUrlInputEl}
+              class="input glass-input"
+              type="text"
+              inputmode="url"
+              autocapitalize="none"
+              spellcheck="false"
+              bind:value={feedUrl}
+              oninput={() => {
+                saveError = '';
+              }}
+              required
+            />
+          </label>
+        {/if}
         <label class="label">
           <span class="mb-1 block text-sm font-medium">Category</span>
           <input
@@ -681,11 +908,16 @@
           <button
             class="btn preset-filled-primary-500"
             onclick={saveSettings}
-            disabled={saving}
+            disabled={saving ||
+              (isSelectingCandidate ? !selectedCandidate : !feedUrl.trim())}
             aria-busy={saving}
             type="button"
           >
-            {saving ? 'Saving...' : 'Save Changes'}
+            {saving
+              ? 'Saving...'
+              : isSelectingCandidate
+                ? 'Confirm & Save Changes'
+                : 'Save Changes'}
           </button>
           {#if saveSuccess}
             <span class="text-sm text-success-400" role="status" in:fade
