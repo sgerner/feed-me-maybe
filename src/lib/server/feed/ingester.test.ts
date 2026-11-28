@@ -879,4 +879,111 @@ describe('feed ingester identity and duplicate handling', () => {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
     }
   });
+
+  it('persists external_url and comments_url and backfills empty values on re-ingest while keeping canonical url identity', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-reddit-parity',
+      'https://www.reddit.com/r/programming/.rss',
+      'reddit',
+      now,
+      now,
+    );
+
+    // First ingest simulates an older row before aggregator URLs were extracted.
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 't3_backfill1',
+          url: 'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+          title: 'Link Story',
+          summary: 'Submitted link',
+          categories: ['r/programming'],
+        },
+        {
+          guid: 't3_fresh1',
+          url: 'https://www.reddit.com/r/programming/comments/fresh1/fresh_story/',
+          externalUrl: 'https://publisher.example/fresh-story',
+          commentsUrl:
+            'https://www.reddit.com/r/programming/comments/fresh1/fresh_story/',
+          title: 'Fresh Story',
+          summary: 'Fresh link',
+          categories: ['r/programming'],
+        },
+      ],
+    });
+
+    const first = await ingestFeed({ feedId: 'feed-reddit-parity' });
+    expect(first.success).toBe(true);
+    expect(first.articlesNew).toBe(2);
+
+    const freshRow = db
+      .prepare(
+        'SELECT url, external_url, comments_url FROM articles WHERE guid = ?',
+      )
+      .get('t3_fresh1') as {
+      url: string;
+      external_url: string;
+      comments_url: string;
+    };
+    expect(freshRow).toEqual({
+      url: 'https://www.reddit.com/r/programming/comments/fresh1/fresh_story',
+      external_url: 'https://publisher.example/fresh-story',
+      comments_url:
+        'https://www.reddit.com/r/programming/comments/fresh1/fresh_story/',
+    });
+
+    // Re-ingest with extracted externalUrl and commentsUrl backfills the older row
+    // without creating a duplicate or changing its canonical url/id.
+    const originalId = db
+      .prepare('SELECT id FROM articles WHERE guid = ?')
+      .pluck()
+      .get('t3_backfill1') as string;
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 't3_backfill1',
+          url: 'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+          externalUrl: 'https://publisher.example/link-story',
+          commentsUrl:
+            'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+          title: 'Link Story',
+          summary: 'Submitted link',
+          categories: ['r/programming'],
+        },
+      ],
+    });
+
+    const second = await ingestFeed({ feedId: 'feed-reddit-parity' });
+    expect(second.success).toBe(true);
+    expect(second.articlesNew).toBe(0);
+
+    const backfilledRow = db
+      .prepare(
+        'SELECT id, url, external_url, comments_url FROM articles WHERE guid = ?',
+      )
+      .get('t3_backfill1') as {
+      id: string;
+      url: string;
+      external_url: string;
+      comments_url: string;
+    };
+    expect(backfilledRow).toEqual({
+      id: originalId,
+      url: 'https://www.reddit.com/r/programming/comments/backfill1/link_story',
+      external_url: 'https://publisher.example/link-story',
+      comments_url:
+        'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+    });
+  });
 });

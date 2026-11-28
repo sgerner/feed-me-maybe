@@ -56,6 +56,7 @@ export interface FetchedItem {
   content?: string;
   imageUrl?: string;
   externalUrl?: string;
+  commentsUrl?: string;
   categories: string[];
   publishedAt?: Date;
 }
@@ -332,6 +333,88 @@ function safeHttpUrl(value: unknown, baseUrl: string): string {
   }
 }
 
+function isRedditHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'reddit.com' || lower.endsWith('.reddit.com');
+}
+
+function isRedditHostUrl(value: string): boolean {
+  if (!value) return false;
+  try {
+    return isRedditHostname(new URL(value).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function areEquivalentEntryUrls(left: string, right: string): boolean {
+  if (!left || !right) return false;
+  if (left === right) return true;
+  try {
+    const parsedLeft = new URL(left);
+    const parsedRight = new URL(right);
+    if (
+      isRedditHostname(parsedLeft.hostname) &&
+      isRedditHostname(parsedRight.hostname)
+    ) {
+      const normalizePath = (pathname: string) =>
+        pathname
+          .replace(/\.(?:rss|json)$/i, '')
+          .replace(/\/+$/, '')
+          .toLowerCase();
+      return (
+        normalizePath(parsedLeft.pathname) ===
+          normalizePath(parsedRight.pathname) &&
+        parsedLeft.search === parsedRight.search
+      );
+    }
+    return normalizeFeedSourceUrl(left) === normalizeFeedSourceUrl(right);
+  } catch {
+    return false;
+  }
+}
+
+function extractRedditAtomLinks(
+  html: string,
+  baseUrl: string,
+  entryUrl: string,
+): { externalUrl?: string; commentsUrl?: string } {
+  let externalUrl: string | undefined;
+  let commentsUrl: string | undefined;
+
+  if (html) {
+    const doc = new DOMParser().parseFromString(
+      html,
+      'text/html',
+    ) as unknown as Document;
+    for (const anchor of doc.querySelectorAll('a')) {
+      const label = anchor.textContent?.trim().toLowerCase();
+      if (label !== '[link]' && label !== '[comments]') continue;
+      const href = safeHttpUrl(anchor.getAttribute('href'), baseUrl);
+      if (!href) continue;
+      if (label === '[link]' && !externalUrl) {
+        if (!entryUrl || !areEquivalentEntryUrls(href, entryUrl)) {
+          externalUrl = href;
+        }
+      } else if (label === '[comments]' && !commentsUrl) {
+        commentsUrl = href;
+      }
+    }
+  }
+
+  if (!commentsUrl && isRedditHostUrl(entryUrl)) {
+    try {
+      if (/\/comments\/[a-z0-9]+/i.test(new URL(entryUrl).pathname)) {
+        commentsUrl = entryUrl;
+      }
+    } catch {
+      // Ignore malformed entry URL
+    }
+  }
+
+  return { externalUrl, commentsUrl };
+}
+
 export function readRetryAt(value: string | null): number | undefined {
   if (!value) return undefined;
   const time = /^\d+$/.test(value)
@@ -465,11 +548,44 @@ function parseAtom(xml: string, baseUrl: string) {
     }
     return '';
   };
+  const repliesLink = (node: Element) => {
+    let fallbackHref = '';
+    for (const element of children(node, 'link')) {
+      const relations = (element.getAttribute('rel') || '')
+        .trim()
+        .toLowerCase()
+        .split(/\s+/);
+      if (!relations.includes('replies')) continue;
+      const resolvedBase = resolveDeclaredXmlBase(element, baseUrl) || baseUrl;
+      const href = safeHttpUrl(element.getAttribute('href'), resolvedBase);
+      if (!href) continue;
+      const mimeType = (element.getAttribute('type') || '')
+        .toLowerCase()
+        .split(';')[0]
+        .trim();
+      if (
+        !mimeType ||
+        mimeType === 'text/html' ||
+        mimeType === 'application/xhtml+xml'
+      ) {
+        return href;
+      }
+      if (!fallbackHref && !DISCOVERY_LINK_MIME_TYPES.has(mimeType)) {
+        fallbackHref = href;
+      }
+    }
+    return fallbackHref;
+  };
   const feedDeclaredBase = resolveDeclaredXmlBase(root, baseUrl) || baseUrl;
+  const feedLink = link(root);
+  const feedIsReddit =
+    isRedditHostUrl(baseUrl) ||
+    isRedditHostUrl(feedDeclaredBase) ||
+    isRedditHostUrl(feedLink);
   return {
     title: atomPlainText(root, 'title'),
     description: atomPlainText(root, 'subtitle'),
-    link: link(root),
+    link: feedLink,
     image: {
       url:
         safeHttpUrl(
@@ -518,10 +634,28 @@ function parseAtom(xml: string, baseUrl: string) {
           ? resolveDeclaredXmlBase(mediaDescriptionEl, baseUrl)
           : undefined);
       const entryDeclaredBase = resolveDeclaredXmlBase(entry, baseUrl);
+      const entryLink = link(entry);
+      const atomRepliesUrl = repliesLink(entry);
+      const entryHtmlBase =
+        content.base ||
+        summary.base ||
+        entryDeclaredBase ||
+        entryLink ||
+        baseUrl;
+      const redditLinks =
+        feedIsReddit || isRedditHostUrl(entryLink)
+          ? extractRedditAtomLinks(
+              content.value || summary.value || '',
+              entryHtmlBase,
+              entryLink,
+            )
+          : undefined;
       return {
         id: text(entry, 'id'),
         title: atomPlainText(entry, 'title'),
-        link: link(entry),
+        link: entryLink,
+        externalUrl: redditLinks?.externalUrl,
+        commentsUrl: atomRepliesUrl || redditLinks?.commentsUrl || undefined,
         baseUrl: entryDeclaredBase,
         author: authors.map((author) => text(author, 'name')).find(Boolean),
         summary: summaryValue,
@@ -936,7 +1070,11 @@ export async function fetchFeed(
           itemBase;
         const mediaBase = pickedMedia.baseUrl || itemBase;
         const safeImageUrl = safeHttpUrl(imageUrl, mediaBase);
-        const externalUrl = safeHttpUrl(item.externalUrl, finalUrl);
+        const externalUrl = safeHttpUrl(item.externalUrl, itemBase);
+        const commentsUrl = safeHttpUrl(
+          coerceText(item.commentsUrl) || coerceText(item.comments),
+          itemBase,
+        );
 
         return attachLazySanitizedBodies(
           {
@@ -950,7 +1088,10 @@ export async function fetchFeed(
               undefined,
             imageUrl: safeImageUrl || undefined,
             externalUrl:
-              externalUrl && externalUrl !== safeUrl ? externalUrl : undefined,
+              externalUrl && !areEquivalentEntryUrls(externalUrl, safeUrl)
+                ? externalUrl
+                : undefined,
+            commentsUrl: commentsUrl || undefined,
             categories: normalizeTextArray(item.categories),
             publishedAt: parsePublicationDate(
               item.pubDate,

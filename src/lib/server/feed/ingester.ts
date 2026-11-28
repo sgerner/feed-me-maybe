@@ -439,6 +439,7 @@ export function commitFetchedFeedResult(options: {
   const rankingArticleIds = new Set<string>();
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
+  const supportsCommentsUrl = hasArticleColumn('comments_url');
   const feedCrawlConfig = hasFeedColumn('fetch_full_text')
     ? (db
         .prepare('SELECT enabled, fetch_full_text FROM feeds WHERE id = ?')
@@ -480,6 +481,7 @@ export function commitFetchedFeedResult(options: {
       author: string | null;
       categories: string | null;
       external_url: string | null;
+      comments_url: string | null;
     };
 
     const existingRows = db
@@ -500,7 +502,8 @@ export function commitFetchedFeedResult(options: {
                  COALESCE(rejected, 0) AS rejected,
                  COALESCE(thumbs_down, 0) AS thumbs_down,
                  author, categories,
-                 ${supportsExternalUrl ? 'external_url' : "'' AS external_url"}
+                 ${supportsExternalUrl ? 'external_url' : "'' AS external_url"},
+                 ${supportsCommentsUrl ? 'comments_url' : "'' AS comments_url"}
           FROM articles WHERE feed_id = ?
         `,
       )
@@ -815,6 +818,13 @@ export function commitFetchedFeedResult(options: {
         needsUpdate = true;
       }
 
+      if (supportsCommentsUrl && !existing.comments_url && item.commentsUrl) {
+        articleUpdates.push('comments_url = ?');
+        params.push(item.commentsUrl);
+        existing.comments_url = item.commentsUrl;
+        needsUpdate = true;
+      }
+
       if (shouldUpgradeContent) {
         const upgradedContent = item.content;
         articleUpdates.push('content = ?');
@@ -968,43 +978,36 @@ export function commitFetchedFeedResult(options: {
       const sanitizedSummary = item.summary || '';
       const sanitizedContent = item.content || '';
 
-      const articleColumns = supportsExternalUrl
-        ? 'id, feed_id, guid, url, title, author, summary, content, image_url, external_url, categories, published_at, fetched_at, created_at, updated_at'
-        : 'id, feed_id, guid, url, title, author, summary, content, image_url, categories, published_at, fetched_at, created_at, updated_at';
-      const articleValues = supportsExternalUrl
-        ? [
-            articleId,
-            feedId,
-            guid,
-            normalizedUrl,
-            item.title,
-            item.author || '',
-            sanitizedSummary,
-            sanitizedContent,
-            item.imageUrl || '',
-            item.externalUrl || '',
-            JSON.stringify(item.categories),
-            storedPublishedAt,
-            fetchedAt,
-            batchFetchedAt,
-            batchFetchedAt,
-          ]
-        : [
-            articleId,
-            feedId,
-            guid,
-            normalizedUrl,
-            item.title,
-            item.author || '',
-            sanitizedSummary,
-            sanitizedContent,
-            item.imageUrl || '',
-            JSON.stringify(item.categories),
-            storedPublishedAt,
-            fetchedAt,
-            batchFetchedAt,
-            batchFetchedAt,
-          ];
+      const articleColumnEntries: Array<[string, unknown]> = [
+        ['id', articleId],
+        ['feed_id', feedId],
+        ['guid', guid],
+        ['url', normalizedUrl],
+        ['title', item.title],
+        ['author', item.author || ''],
+        ['summary', sanitizedSummary],
+        ['content', sanitizedContent],
+        ['image_url', item.imageUrl || ''],
+        ...(supportsExternalUrl
+          ? ([['external_url', item.externalUrl || '']] as Array<
+              [string, unknown]
+            >)
+          : []),
+        ...(supportsCommentsUrl
+          ? ([['comments_url', item.commentsUrl || '']] as Array<
+              [string, unknown]
+            >)
+          : []),
+        ['categories', JSON.stringify(item.categories)],
+        ['published_at', storedPublishedAt],
+        ['fetched_at', fetchedAt],
+        ['created_at', batchFetchedAt],
+        ['updated_at', batchFetchedAt],
+      ];
+      const articleColumns = articleColumnEntries
+        .map(([column]) => column)
+        .join(', ');
+      const articleValues = articleColumnEntries.map(([, value]) => value);
       db.prepare(
         `INSERT INTO articles (${articleColumns}) VALUES (${articleValues.map(() => '?').join(', ')})`,
       ).run(...articleValues);
@@ -1060,6 +1063,7 @@ export function commitFetchedFeedResult(options: {
           ? JSON.stringify(item.categories)
           : '[]',
         external_url: item.externalUrl || null,
+        comments_url: item.commentsUrl || null,
       };
       existingById.set(articleId, inserted);
       addToUrlIndex(normalizedUrl, inserted);

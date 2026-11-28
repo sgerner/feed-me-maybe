@@ -278,6 +278,19 @@ function capSummary(text: string): string {
   return stripHtml(text).slice(0, 500).trim();
 }
 
+function normalizeComparableRedditUrl(value: string | undefined): string {
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    if (!REDDIT_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return parsed.href;
+    }
+    return `https://www.reddit.com${parsed.pathname.replace(/\/+$/, '').toLowerCase()}${parsed.search}`;
+  } catch {
+    return value;
+  }
+}
+
 export function parseRedditPost(post: any, kind?: string): FetchedItem {
   const isComment =
     kind === 't1' ||
@@ -288,11 +301,16 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
 
   const externalUrl = post.is_self ? undefined : absolutizeRedditUrl(post.url);
 
-  const permalink =
+  const threadPermalink =
     absolutizeRedditUrl(post.permalink) ||
-    absolutizeRedditUrl(post.link_permalink) ||
-    externalUrl ||
-    '';
+    absolutizeRedditUrl(post.link_permalink);
+
+  const permalink = threadPermalink || externalUrl || '';
+  const commentsUrl =
+    threadPermalink ||
+    (permalink.includes('reddit.com') && permalink.includes('/comments/')
+      ? permalink
+      : undefined);
 
   const rawBody =
     (typeof post.selftext === 'string' && post.selftext) ||
@@ -334,7 +352,12 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
     content: cleanContent,
     imageUrl: extractBestRedditImage(post),
     externalUrl:
-      externalUrl && externalUrl !== permalink ? externalUrl : undefined,
+      externalUrl &&
+      normalizeComparableRedditUrl(externalUrl) !==
+        normalizeComparableRedditUrl(permalink)
+        ? externalUrl
+        : undefined,
+    commentsUrl,
     categories,
     publishedAt: post.created_utc
       ? new Date(post.created_utc * 1000)

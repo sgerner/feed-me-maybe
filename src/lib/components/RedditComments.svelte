@@ -2,9 +2,22 @@
   import { onMount } from 'svelte';
   import { formatContent } from '#lib/utils/format.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { type RedditComment } from '#lib/reddit-comments.ts';
+  import {
+    type RedditComment,
+    type RedditCommentSort,
+    type RedditCommentsPayload,
+  } from '#lib/reddit-comments.ts';
 
   type Comment = RedditComment;
+
+  const SORT_OPTIONS: Array<{ value: RedditCommentSort; label: string }> = [
+    { value: 'confidence', label: 'Best' },
+    { value: 'top', label: 'Top' },
+    { value: 'new', label: 'New' },
+    { value: 'controversial', label: 'Controversial' },
+    { value: 'old', label: 'Old' },
+    { value: 'qa', label: 'Q&A' },
+  ];
 
   let {
     permalink,
@@ -16,6 +29,9 @@
   } = $props();
 
   let comments = $state<Comment[]>([]);
+  let moreCount = $state(0);
+  let threadUrl = $state('');
+  let sort = $state<RedditCommentSort>('confidence');
   let loading = $state(true);
   let error = $state('');
   let expanded = $state(true);
@@ -24,9 +40,12 @@
 
   const MAX_VISUAL_INDENT_DEPTH = 4;
   const commentsId = $props.id();
+  const effectiveThreadUrl = $derived(threadUrl || permalink);
 
   function timeAgo(iso: string): string {
+    if (!iso) return '';
     const then = new Date(iso).getTime();
+    if (!Number.isFinite(then)) return '';
     const now = Date.now();
     const diff = Math.max(0, Math.floor((now - then) / 1000));
     if (diff < 60) return `${diff}s`;
@@ -35,11 +54,14 @@
     return `${Math.floor(diff / 86400)}d`;
   }
 
-  async function fetchCommentsFromServer(url: string): Promise<Comment[]> {
+  async function fetchCommentsFromServer(
+    url: string,
+    selectedSort: RedditCommentSort,
+  ): Promise<RedditCommentsPayload> {
     const res = await fetchWithCsrf('/api/reddit/comments', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, useProxy }),
+      body: JSON.stringify({ url, useProxy, sort: selectedSort }),
     });
 
     if (!res.ok) {
@@ -48,22 +70,41 @@
     }
 
     const data = await res.json();
-    return data.comments || [];
+    return {
+      comments: Array.isArray(data.comments) ? data.comments : [],
+      moreCount:
+        typeof data.moreCount === 'number' && Number.isFinite(data.moreCount)
+          ? Math.max(0, Math.floor(data.moreCount))
+          : 0,
+      threadUrl:
+        typeof data.threadUrl === 'string' && data.threadUrl
+          ? data.threadUrl
+          : url,
+    };
   }
 
-  async function loadComments(targetPermalink = permalink) {
+  async function loadComments(
+    targetPermalink = permalink,
+    selectedSort = sort,
+  ) {
     const seq = ++requestSeq;
     loading = true;
     error = '';
     collapsedComments = {};
     try {
-      const loaded = await fetchCommentsFromServer(targetPermalink);
+      const loaded = await fetchCommentsFromServer(
+        targetPermalink,
+        selectedSort,
+      );
       if (seq !== requestSeq) return;
-      comments = loaded;
+      comments = loaded.comments;
+      moreCount = loaded.moreCount;
+      threadUrl = loaded.threadUrl || targetPermalink;
       error = '';
     } catch (err: unknown) {
       if (seq !== requestSeq) return;
       comments = [];
+      moreCount = 0;
       error = err instanceof Error ? err.message : 'Failed to load comments';
     } finally {
       if (seq === requestSeq) {
@@ -72,12 +113,18 @@
     }
   }
 
+  function selectSort(nextSort: RedditCommentSort) {
+    if (nextSort === sort && !error) return;
+    sort = nextSort;
+    void loadComments(permalink, nextSort);
+  }
+
   function toggleComment(id: string) {
     collapsedComments[id] = !collapsedComments[id];
   }
 
   onMount(() => {
-    void loadComments(permalink);
+    void loadComments(permalink, sort);
   });
 </script>
 
@@ -112,7 +159,9 @@
       </span>
       {#if !loading && !error}
         <span class="text-sm" style="color: var(--color-surface-300);">
-          {comments.length} top-level
+          {comments.length} top-level{moreCount > 0
+            ? ` (+${moreCount} more)`
+            : ''}
         </span>
       {/if}
     </div>
@@ -133,6 +182,41 @@
   </button>
 
   <div id={commentsId} class="mt-3 space-y-3" hidden={!expanded}>
+    <div
+      class="flex flex-wrap items-center justify-between gap-2 border-b pb-1.5"
+      style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
+    >
+      <div
+        class="feed-sort-tabs flex-wrap"
+        role="group"
+        aria-label="Sort Reddit comments"
+      >
+        {#each SORT_OPTIONS as option (option.value)}
+          <button
+            type="button"
+            class="feed-sort-tab !min-h-8 !px-2.5 !text-xs"
+            class:feed-sort-tab-active={sort === option.value}
+            aria-pressed={sort === option.value}
+            disabled={loading && sort === option.value}
+            onclick={() => selectSort(option.value)}
+          >
+            {option.label}
+          </button>
+        {/each}
+      </div>
+      {#if effectiveThreadUrl}
+        <a
+          href={effectiveThreadUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="text-xs font-medium underline decoration-white/25 underline-offset-2 transition hover:text-primary-300"
+          style="color: var(--color-surface-300);"
+        >
+          Open thread ↗
+        </a>
+      {/if}
+    </div>
+
     {#if loading}
       <div
         role="status"
@@ -154,7 +238,7 @@
         <button
           type="button"
           class="btn btn-sm preset-tonal"
-          onclick={() => void loadComments(permalink)}
+          onclick={() => void loadComments(permalink, sort)}
         >
           Retry
         </button>
@@ -165,6 +249,20 @@
       </div>
     {:else}
       {@render commentList(comments)}
+      {#if moreCount > 0 && effectiveThreadUrl}
+        <div class="pt-1">
+          <a
+            href={effectiveThreadUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-flex items-center gap-1.5 rounded-sm border px-3 py-1.5 text-xs font-medium no-underline transition hover:border-primary-400/50 hover:text-primary-300"
+            style="border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent); background: color-mix(in oklch, var(--color-surface-800) 35%, transparent); color: var(--color-primary-300);"
+          >
+            View {moreCount} more {moreCount === 1 ? 'comment' : 'comments'} on Reddit
+            →
+          </a>
+        </div>
+      {/if}
     {/if}
   </div>
 </div>
@@ -178,6 +276,7 @@
   >
     {#each items as comment (comment.id)}
       {@const isCollapsed = Boolean(collapsedComments[comment.id])}
+      {@const continuationHref = comment.permalink || effectiveThreadUrl}
       <li
         class="min-w-0 rounded-sm px-2.5 py-2 sm:px-3"
         style={depth > 0
@@ -201,12 +300,35 @@
             >
               u/{comment.author}
             </span>
+            {#if comment.isSubmitter}
+              <span
+                class="rounded-sm px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide"
+                style="background: color-mix(in oklch, var(--color-primary-500) 22%, transparent); color: var(--color-primary-200);"
+                title="Original poster"
+              >
+                OP
+              </span>
+            {/if}
             <span style="color: var(--color-surface-300);">
               {comment.score} pts
             </span>
-            <span style="color: var(--color-surface-300);">
-              {timeAgo(comment.createdAt)}
-            </span>
+            {#if comment.createdAt}
+              <span style="color: var(--color-surface-300);">
+                {timeAgo(comment.createdAt)}
+              </span>
+            {/if}
+            {#if comment.permalink}
+              <a
+                href={comment.permalink}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="underline decoration-white/25 underline-offset-2 transition hover:text-primary-300"
+                style="color: var(--color-surface-300);"
+                aria-label="Permalink to comment by {comment.author}"
+              >
+                Permalink
+              </a>
+            {/if}
           </div>
           <button
             type="button"
@@ -233,6 +355,25 @@
           </div>
           {#if comment.replies?.length}
             {@render commentList(comment.replies, depth + 1)}
+          {/if}
+          {#if (comment.moreCount || comment.continueThread) && continuationHref}
+            <div class="mt-2 pl-2 sm:pl-3">
+              <a
+                href={continuationHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-1 text-xs font-medium underline decoration-primary-400/40 underline-offset-2 transition hover:text-primary-200"
+                style="color: var(--color-primary-300);"
+              >
+                {#if comment.moreCount}
+                  {comment.moreCount} more {comment.moreCount === 1
+                    ? 'reply'
+                    : 'replies'} on Reddit →
+                {:else}
+                  Continue this thread on Reddit →
+                {/if}
+              </a>
+            </div>
           {/if}
         {/if}
       </li>

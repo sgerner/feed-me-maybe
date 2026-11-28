@@ -7,8 +7,9 @@ import {
   readResponseText,
 } from '#lib/server/network.ts';
 import {
+  normalizeRedditCommentSort,
   normalizeRedditCommentsUrl,
-  parseRedditCommentsResponse,
+  parseRedditCommentsPayload,
 } from '#lib/reddit-comments.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 
@@ -31,9 +32,18 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return Response.json({ error: 'Not a Reddit URL' }, { status: 400 });
   }
 
+  let requestedSort: string | undefined;
+  if (body.sort !== undefined && body.sort !== null && body.sort !== '') {
+    const normalizedSort = normalizeRedditCommentSort(body.sort);
+    if (!normalizedSort) {
+      return Response.json({ error: 'Invalid comment sort' }, { status: 400 });
+    }
+    requestedSort = normalizedSort;
+  }
+
   let jsonUrl: string;
   try {
-    jsonUrl = normalizeRedditCommentsUrl(url);
+    jsonUrl = normalizeRedditCommentsUrl(url, requestedSort);
   } catch {
     return Response.json({ error: 'Invalid URL' }, { status: 400 });
   }
@@ -165,7 +175,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
 
-    return Response.json({ comments: parseRedditCommentsResponse(data) });
+    return Response.json(parseRedditCommentsPayload(data, url));
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Fetch failed';
     recordAppError({

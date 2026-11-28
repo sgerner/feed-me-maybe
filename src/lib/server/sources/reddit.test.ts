@@ -307,6 +307,37 @@ describe('parseRedditPost', () => {
       'https://www.reddit.com/r/a/comments/orig/original_post/',
     );
   });
+
+  it('populates commentsUrl on posts and omits externalUrl when URL matches thread permalink', () => {
+    const linkPost = parseRedditPost({
+      id: 'lp1',
+      title: 'External Link Post',
+      permalink: '/r/programming/comments/lp1/external_link_post/',
+      url: 'https://publisher.example/story',
+      is_self: false,
+      selftext: '',
+    });
+    expect(linkPost.url).toBe(
+      'https://www.reddit.com/r/programming/comments/lp1/external_link_post/',
+    );
+    expect(linkPost.externalUrl).toBe('https://publisher.example/story');
+    expect(linkPost.commentsUrl).toBe(
+      'https://www.reddit.com/r/programming/comments/lp1/external_link_post/',
+    );
+
+    const selfPostWithUrl = parseRedditPost({
+      id: 'sp1',
+      title: 'Self Post With Permalink URL',
+      permalink: '/r/programming/comments/sp1/self_post/',
+      url: 'https://old.reddit.com/r/programming/comments/sp1/self_post',
+      is_self: false,
+      selftext: 'Discussion text',
+    });
+    expect(selfPostWithUrl.externalUrl).toBeUndefined();
+    expect(selfPostWithUrl.commentsUrl).toBe(
+      'https://www.reddit.com/r/programming/comments/sp1/self_post/',
+    );
+  });
 });
 
 describe('fetchRedditSource', () => {
