@@ -559,10 +559,379 @@ describe('personal search engine', () => {
       'article-quantum',
     );
 
-    // Trigger delete removes row from article_search via rowid lookup
+    // Trigger delete removes row from article_search via article_search_map lookup
     db.prepare('DELETE FROM articles WHERE id = ?').run('article-climate');
     expect(
       searchArticles({ query: 'climate', sort: 'relevance' }).articles,
+    ).toHaveLength(0);
+  });
+
+  it('preserves quoted NOT phrases across search and recovery without splitting inside quotes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
+    const { listRecoveryArticles } =
+      await import('#lib/server/article-state.ts');
+    const { countSearchMatches, normalizeFtsSearchQuery, searchArticles } =
+      await import('./search');
+    const db = getDb();
+
+    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    initializeDatabase();
+    initializeDatabase();
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, hidden_at, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    insertArticle.run(
+      'article-do-not-merge',
+      'feed-science',
+      'https://example.com/dnm',
+      'Draft PR: do NOT merge this branch',
+      'Linus',
+      'Work in progress.',
+      'Contains quantum draft notes; do NOT merge.',
+      '["dev"]',
+      now - 100,
+      now - 100,
+      0,
+      0,
+      0,
+      null,
+      0,
+      50,
+      50,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'article-do-merge',
+      'feed-science',
+      'https://example.com/dm',
+      'Ready PR: please do merge today',
+      'Linus',
+      'Reviewed quantum patch.',
+      'Safe to do merge now.',
+      '["dev"]',
+      now - 200,
+      now - 200,
+      0,
+      0,
+      0,
+      null,
+      0,
+      50,
+      50,
+      now,
+      now,
+    );
+
+    expect(normalizeFtsSearchQuery('NOT "do NOT merge"')).toEqual({
+      ftsQuery: 'NOT "do NOT merge"',
+      standaloneNegation: '"do NOT merge"',
+      emptyMatch: false,
+    });
+    expect(normalizeFtsSearchQuery('-"do NOT merge" -"NOT urgent"')).toEqual({
+      ftsQuery: 'NOT "do NOT merge" NOT "NOT urgent"',
+      standaloneNegation: '"do NOT merge" OR "NOT urgent"',
+      emptyMatch: false,
+    });
+
+    // Positive quoted NOT phrase matches only the exact phrase
+    expect(
+      searchArticles({
+        query: '"do NOT merge"',
+        sort: 'relevance',
+      }).articles.map((a) => a.id),
+    ).toEqual(['article-do-not-merge']);
+
+    // Standalone NOT "do NOT merge" and -"do NOT merge" exclude article-do-not-merge
+    // while keeping article-do-merge (which contains "do" and "merge" without "NOT")
+    for (const query of ['NOT "do NOT merge"', '-"do NOT merge"']) {
+      const ids = searchArticles({ query, sort: 'recent' }).articles.map(
+        (a) => a.id,
+      );
+      expect(ids).not.toContain('article-do-not-merge');
+      expect(ids).toContain('article-do-merge');
+      expect(countSearchMatches(query).totalCount).toBe(ids.length);
+    }
+
+    // Combined positive term + quoted NOT exclusion
+    expect(
+      searchArticles({
+        query: 'quantum NOT "do NOT merge"',
+        sort: 'recent',
+      }).articles.map((a) => a.id),
+    ).toEqual(['article-do-merge', 'article-quantum']);
+
+    // Recovery search stays aligned on standalone quoted NOT exclusions
+    insertArticle.run(
+      'recovery-do-not-merge',
+      'feed-science',
+      'https://example.com/rec-dnm',
+      'Hidden draft: do NOT merge',
+      'Reviewer',
+      'Draft summary.',
+      'Body says do NOT merge.',
+      '["dev"]',
+      now - 50,
+      now - 50,
+      0,
+      0,
+      1,
+      now - 50,
+      0,
+      10,
+      10,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'recovery-do-merge',
+      'feed-science',
+      'https://example.com/rec-dm',
+      'Hidden ready: do merge',
+      'Reviewer',
+      'Ready summary.',
+      'Body says do merge.',
+      '["dev"]',
+      now - 60,
+      now - 60,
+      0,
+      0,
+      1,
+      now - 60,
+      0,
+      10,
+      10,
+      now,
+      now,
+    );
+
+    const recoveryFiltered = listRecoveryArticles({
+      feedId: 'feed-science',
+      reason: 'all',
+      q: 'NOT "do NOT merge"',
+    });
+    expect(recoveryFiltered.articles.map((a) => a.id)).toEqual([
+      'recovery-do-merge',
+    ]);
+    expect(
+      listRecoveryArticles({
+        feedId: 'feed-science',
+        reason: 'all',
+        q: '-"do NOT merge"',
+      }).articles.map((a) => a.id),
+    ).toEqual(['recovery-do-merge']);
+  });
+
+  it('keeps article_search synchronized across INSERT OR REPLACE updates and articles table rebuilds', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
+    const { listRecoveryArticles } =
+      await import('#lib/server/article-state.ts');
+    const { countSearchMatches, findSearchNeighbors, searchArticles } =
+      await import('./search');
+    const db = getDb();
+
+    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    initializeDatabase();
+
+    // 1. INSERT OR REPLACE on primary key (same id) removes stale terms and indexes updated terms
+    db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, guid, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 0, 0, 80, 80, ?, ?)`,
+    ).run(
+      'article-quantum',
+      'feed-science',
+      'https://example.com/quantum',
+      'Topological qubit breakthrough',
+      'Ada Lovelace',
+      'Replaced summary with topological braiding.',
+      'Completely replaced body without old keyword.',
+      '["research"]',
+      now - 500,
+      now - 500,
+      now,
+      now,
+    );
+
+    expect(
+      searchArticles({ query: 'topological', sort: 'relevance' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-quantum']);
+    expect(
+      searchArticles({ query: '"error correction"', sort: 'relevance' })
+        .articles,
+    ).toHaveLength(0);
+
+    // 2. INSERT OR REPLACE on unique (feed_id, url) with empty guid and a new id cleans up replaced old id
+    db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, guid, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 0, 0, 85, 85, ?, ?)`,
+    ).run(
+      'article-quantum-v2',
+      'feed-science',
+      'https://example.com/quantum',
+      'Majorana fermion verification',
+      'Ada Lovelace',
+      'Updated URL conflict replacement.',
+      'Majorana zero mode measurements.',
+      '["research"]',
+      now - 400,
+      now - 400,
+      now,
+      now,
+    );
+
+    expect(
+      searchArticles({ query: 'topological', sort: 'relevance' }).articles,
+    ).toHaveLength(0);
+    expect(
+      searchArticles({ query: 'Majorana', sort: 'relevance' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-quantum-v2']);
+    expect(
+      (
+        db.prepare('SELECT COUNT(*) AS count FROM article_search').get() as {
+          count: number;
+        }
+      ).count,
+    ).toBe(4);
+    expect(
+      (
+        db
+          .prepare('SELECT COUNT(*) AS count FROM article_search_map')
+          .get() as { count: number }
+      ).count,
+    ).toBe(4);
+
+    // 3. Rebuild articles with shifted implicit rowids so articles.rowid != article_search.rowid
+    const createArticlesSql = (
+      db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'articles'",
+        )
+        .get() as { sql: string }
+    ).sql;
+    const articleTriggers = db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'articles' AND sql IS NOT NULL",
+      )
+      .pluck()
+      .all() as string[];
+    const articleIndexes = db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles' AND sql IS NOT NULL",
+      )
+      .pluck()
+      .all() as string[];
+
+    db.pragma('foreign_keys = OFF');
+    db.pragma('legacy_alter_table = ON');
+    try {
+      db.transaction(() => {
+        db.exec(
+          createArticlesSql.replace(
+            /^CREATE TABLE (?:"articles"|articles)/i,
+            'CREATE TABLE articles_rebuilt',
+          ),
+        );
+        db.exec(
+          'INSERT INTO articles_rebuilt SELECT * FROM articles ORDER BY id DESC',
+        );
+        // Shift implicit rowids far past article_search_map.fts_rowid
+        db.exec('UPDATE articles_rebuilt SET rowid = rowid + 5000');
+        db.exec('DROP TABLE articles');
+        db.exec('ALTER TABLE articles_rebuilt RENAME TO articles');
+        for (const indexSql of articleIndexes) {
+          db.exec(indexSql);
+        }
+        for (const triggerSql of articleTriggers) {
+          db.exec(triggerSql);
+        }
+      })();
+    } finally {
+      db.pragma('legacy_alter_table = OFF');
+      db.pragma('foreign_keys = ON');
+    }
+
+    const rowidMismatch = db
+      .prepare(
+        `SELECT a.rowid AS article_rowid, s.rowid AS search_rowid
+         FROM articles a
+         JOIN article_search s ON s.article_id = a.id
+         WHERE a.id = 'article-quantum-v2'`,
+      )
+      .get() as { article_rowid: number; search_rowid: number };
+    expect(rowidMismatch.article_rowid).toBeGreaterThan(5000);
+    expect(rowidMismatch.article_rowid).not.toBe(rowidMismatch.search_rowid);
+
+    // Positive FTS + highlights, standalone negation, counts, neighbors, and recovery all work with decoupled rowids
+    const afterRebuild = searchArticles({
+      query: 'Majorana',
+      sort: 'relevance',
+    });
+    expect(afterRebuild.articles.map((a) => a.id)).toEqual([
+      'article-quantum-v2',
+    ]);
+    expect(afterRebuild.articles[0]?.titleHighlight).toContain(
+      '<mark>Majorana</mark>',
+    );
+    expect(
+      searchArticles({ query: '-Majorana', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-climate']);
+    expect(countSearchMatches('Majorana')).toEqual({
+      unreadCount: 1,
+      totalCount: 1,
+    });
+    expect(
+      findSearchNeighbors('article-quantum-v2', {
+        query: 'Majorana OR climate',
+        sort: 'recent',
+      }),
+    ).toEqual({
+      previous: null,
+      next: 'article-climate',
+    });
+    expect(
+      listRecoveryArticles({ reason: 'all', q: 'quantum' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-hidden', 'article-rejected']);
+
+    // Subsequent UPDATE and DELETE triggers still clean up via article_search_map
+    db.prepare('UPDATE articles SET title = ?, content = ? WHERE id = ?').run(
+      'Bosonic code milestone',
+      'Cat qubit coherence measurements.',
+      'article-quantum-v2',
+    );
+    expect(
+      searchArticles({ query: 'Bosonic', sort: 'relevance' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-quantum-v2']);
+    expect(
+      searchArticles({ query: 'Majorana', sort: 'relevance' }).articles,
+    ).toHaveLength(0);
+
+    db.prepare('DELETE FROM articles WHERE id = ?').run('article-quantum-v2');
+    expect(
+      searchArticles({ query: 'Bosonic', sort: 'relevance' }).articles,
     ).toHaveLength(0);
   });
 });

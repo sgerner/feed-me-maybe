@@ -333,4 +333,81 @@ describe('saved searches service, counts, and migration', () => {
       { id: 'legacy-text', sort: 'relevance' },
     ]);
   });
+
+  it('allows unpinning and renaming legacy saved searches with invalid stored queries while coercing sort to recent', () => {
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO saved_searches (id, name, query, description, sort, pinned, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'relevance', 1, ?, ?),
+              (?, ?, ?, ?, 'relevance', 1, ?, ?)`,
+    ).run(
+      'legacy-invalid-date',
+      'Legacy Bad Date',
+      'quantum before:not-a-valid-date',
+      'Imported legacy rule',
+      now,
+      now,
+      'legacy-unsupported-flag',
+      'Legacy Flag',
+      'is:starred',
+      '',
+      now,
+      now,
+    );
+
+    const pinnedBefore = listPinnedSavedSearches();
+    expect(pinnedBefore).toEqual([
+      expect.objectContaining({
+        id: 'legacy-invalid-date',
+        query: 'quantum before:not-a-valid-date',
+        sort: 'recent',
+        pinned: true,
+        unreadCount: 0,
+        totalCount: 0,
+      }),
+      expect.objectContaining({
+        id: 'legacy-unsupported-flag',
+        query: 'is:starred',
+        sort: 'recent',
+        pinned: true,
+        unreadCount: 0,
+        totalCount: 0,
+      }),
+    ]);
+
+    const unpinned = updateSavedSearch('legacy-invalid-date', {
+      pinned: false,
+    });
+    expect(unpinned).toMatchObject({
+      id: 'legacy-invalid-date',
+      name: 'Legacy Bad Date',
+      query: 'quantum before:not-a-valid-date',
+      sort: 'recent',
+      pinned: false,
+      unreadCount: 0,
+      totalCount: 0,
+    });
+
+    const renamed = updateSavedSearch('legacy-unsupported-flag', {
+      name: 'Archived Starred Rule',
+      description: 'Kept for reference',
+      sort: 'relevance',
+    });
+    expect(renamed).toMatchObject({
+      id: 'legacy-unsupported-flag',
+      name: 'Archived Starred Rule',
+      query: 'is:starred',
+      description: 'Kept for reference',
+      sort: 'recent',
+      pinned: true,
+    });
+
+    expect(() =>
+      updateSavedSearch('legacy-invalid-date', {
+        query: 'quantum before:still-invalid',
+      }),
+    ).toThrow(SavedSearchError);
+  });
 });

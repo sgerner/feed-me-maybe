@@ -200,4 +200,57 @@ describe('/api/searches endpoints', () => {
     const deletedAgain = await send(DELETE, 'DELETE', { id: search.id });
     expect(deletedAgain.status).toBe(404);
   });
+
+  it('allows PATCH /api/searches metadata edits on legacy rows without re-validating untouched queries', async () => {
+    const now = Date.now();
+    testDb.db
+      .prepare(
+        `INSERT INTO saved_searches (id, name, query, description, sort, pinned, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'relevance', 1, ?, ?)`,
+      )
+      .run(
+        'legacy-api-row',
+        'Legacy Pinned Search',
+        'rust before:not-a-date',
+        'Legacy filter',
+        now,
+        now,
+      );
+
+    const unpinRes = await send(PATCH, 'PATCH', {
+      id: 'legacy-api-row',
+      pinned: false,
+    });
+    expect(unpinRes.status).toBe(200);
+    expect((await unpinRes.json()).search).toMatchObject({
+      id: 'legacy-api-row',
+      name: 'Legacy Pinned Search',
+      query: 'rust before:not-a-date',
+      sort: 'recent',
+      pinned: false,
+      unreadCount: 0,
+      totalCount: 0,
+    });
+
+    const renameRes = await send(PATCH, 'PATCH', {
+      id: 'legacy-api-row',
+      name: 'Legacy Renamed Search',
+      description: 'Updated description',
+    });
+    expect(renameRes.status).toBe(200);
+    expect((await renameRes.json()).search).toMatchObject({
+      id: 'legacy-api-row',
+      name: 'Legacy Renamed Search',
+      query: 'rust before:not-a-date',
+      description: 'Updated description',
+      sort: 'recent',
+      pinned: false,
+    });
+
+    const explicitInvalidQuery = await send(PATCH, 'PATCH', {
+      id: 'legacy-api-row',
+      query: 'is:unknown-state',
+    });
+    expect(explicitInvalidQuery.status).toBe(400);
+  });
 });
