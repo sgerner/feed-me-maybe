@@ -97,6 +97,28 @@ export function pruneOperationalHistory(now: number): void {
            ) WHERE newest = 1
          )`,
     ).run(cutoff);
+    const hasContentExtracted = (
+      db.prepare('PRAGMA table_info(articles)').all() as Array<{ name: string }>
+    ).some((col) => col.name === 'content_extracted');
+    if (hasContentExtracted) {
+      db.prepare(
+        `UPDATE articles
+         SET content_extracted = 1
+         WHERE content_extracted = 0
+           AND id IN (
+             SELECT CASE WHEN json_valid(payload) = 1
+                         THEN json_extract(payload, '$.articleId') END
+             FROM jobs
+             WHERE type = 'article_crawl'
+               AND status = 'completed'
+               AND completed_at < ?
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.articleId') IS NOT NULL
+               AND json_valid(result) = 1
+               AND COALESCE(json_extract(result, '$.upgraded'), 0) = 1
+           )`,
+      ).run(cutoff);
+    }
     db.prepare(
       `DELETE FROM jobs
        WHERE status IN ('completed', 'failed')

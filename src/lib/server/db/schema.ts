@@ -76,6 +76,9 @@ export const articles = sqliteTable(
     author: text('author').default(''),
     summary: text('summary').default(''),
     content: text('content').default(''),
+    contentExtracted: integer('content_extracted', { mode: 'boolean' })
+      .notNull()
+      .default(false),
     imageUrl: text('image_url').default(''),
     externalUrl: text('external_url').default(''),
     categories: text('categories').default(''), // JSON array of category strings

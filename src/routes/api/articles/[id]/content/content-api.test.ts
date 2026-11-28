@@ -82,20 +82,30 @@ describe('POST /api/articles/[id]/content', () => {
 
     const art = db
       .prepare(
-        'SELECT content, image_url, heuristic_score, jev_score, combined_score FROM articles WHERE id = ?',
+        'SELECT content, content_extracted, image_url, heuristic_score, jev_score, combined_score FROM articles WHERE id = ?',
       )
       .get('art-upgrade') as {
       content: string;
+      content_extracted: number;
       image_url: string;
       heuristic_score: number;
       jev_score: number | null;
       combined_score: number | null;
     };
     expect(art.content).toContain('Full extracted article body');
+    expect(art.content_extracted).toBe(1);
     expect(art.image_url).toBe('https://example.com/hero.jpg');
     expect(art.heuristic_score).toBe(50);
     expect(art.jev_score).toBeNull();
     expect(art.combined_score).toBeNull();
+
+    expect(
+      db
+        .prepare(
+          "SELECT status, json_extract(result, '$.upgraded') AS upgraded FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .get('art-upgrade'),
+    ).toEqual({ status: 'completed', upgraded: 1 });
 
     const meta = db
       .prepare(
@@ -166,9 +176,16 @@ describe('POST /api/articles/[id]/content', () => {
     expect(body.alreadyFullText).toBe(true);
 
     const art = db
-      .prepare('SELECT content, summary FROM articles WHERE id = ?')
-      .get('art-summary-longer') as { content: string; summary: string };
+      .prepare(
+        'SELECT content, content_extracted, summary FROM articles WHERE id = ?',
+      )
+      .get('art-summary-longer') as {
+      content: string;
+      content_extracted: number;
+      summary: string;
+    };
     expect(art.content).toBe('');
+    expect(art.content_extracted).toBe(0);
     expect(art.summary).toContain('substantial multi-sentence overview');
   });
 

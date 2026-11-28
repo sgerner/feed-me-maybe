@@ -237,6 +237,7 @@ export async function crawlAndSaveArticleFullText(
         `
           UPDATE articles
           SET content = ?,
+              content_extracted = 1,
               image_url = COALESCE(NULLIF(image_url, ''), ?),
               jev_score = NULL,
               jev_processed_at = NULL,

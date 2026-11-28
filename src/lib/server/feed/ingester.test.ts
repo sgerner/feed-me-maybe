@@ -367,7 +367,7 @@ describe('feed ingester identity and duplicate handling', () => {
     ).run('feed-content-upgrade', 'https://example.com/rss', 'rss', now, now);
 
     const item = {
-      guid: 'stable-guid',
+      guid: '',
       url: 'https://example.com/story',
       title: 'Story',
       summary: 'Short summary',
@@ -759,6 +759,9 @@ describe('feed ingester identity and duplicate handling', () => {
         (await ingestFeed({ feedId: 'feed-lazy-sanitize' })).articlesNew,
       ).toBe(1);
       expect(sanitizeSpy).toHaveBeenCalled();
+      db.prepare(
+        'UPDATE articles SET content_extracted = 1 WHERE feed_id = ?',
+      ).run('feed-lazy-sanitize');
 
       // Poll 2: identical item should not run sanitizeHtml at all
       sanitizeSpy.mockClear();
@@ -877,6 +880,728 @@ describe('feed ingester identity and duplicate handling', () => {
       ]);
     } finally {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
+    }
+  });
+
+  it('applies shorter RSS retractions and <a href> link repairs on GUID matches while deferring sanitizeHtml on unchanged polls', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { attachLazySanitizedBodies } =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const formatMod = await import('#lib/utils/format.ts');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, created_at, updated_at) VALUES (?, ?, ?, ?)',
+    ).run('feed-retraction', 'https://example.com/news.xml', now, now);
+
+    const makeLazyItem = (rawSummary: string, rawContent: string) =>
+      attachLazySanitizedBodies(
+        {
+          guid: 'retract-guid-1',
+          url: 'https://example.com/news/1',
+          title: 'Breaking Report',
+          categories: ['news'],
+        },
+        {
+          rawSummary,
+          summaryBase: 'https://example.com/news/1',
+          rawContent,
+          contentBase: 'https://example.com/news/1',
+        },
+      );
+
+    const initialSummary =
+      'Read the <a href="https://broken.example.com/doc">full report</a>.';
+    const initialBody =
+      '<p>Detailed initial claim containing Uniqueretractedclaim benchmark numbers and <a href="https://broken.example.com/doc">source link</a> across multiple sentences.</p>';
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [makeLazyItem(initialSummary, initialBody)],
+    });
+    expect((await ingestFeed({ feedId: 'feed-retraction' })).articlesNew).toBe(
+      1,
+    );
+
+    const storedAfterPoll1 = db
+      .prepare('SELECT id, summary, content FROM articles WHERE guid = ?')
+      .get('retract-guid-1') as {
+      id: string;
+      summary: string;
+      content: string;
+    };
+    expect(storedAfterPoll1.summary).toContain(
+      'href="https://broken.example.com/doc"',
+    );
+    expect(storedAfterPoll1.content).toContain(
+      'href="https://broken.example.com/doc"',
+    );
+
+    // Unchanged repoll when rawContent/rawSummary match stored sanitized HTML defers sanitizeHtml
+    const sanitizeSpy = vi.spyOn(formatMod, 'sanitizeHtml');
+    try {
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          makeLazyItem(storedAfterPoll1.summary, storedAfterPoll1.content),
+        ],
+      });
+      await ingestFeed({ feedId: 'feed-retraction' });
+      expect(sanitizeSpy).not.toHaveBeenCalled();
+
+      // Long (>500 char) tag-free summary also fast-skips sanitizeHtml on unchanged polls
+      const longTagFree = 'Plain summary sentence without tags. '.repeat(20);
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [makeLazyItem(longTagFree, storedAfterPoll1.content)],
+      });
+      await ingestFeed({ feedId: 'feed-retraction' });
+      sanitizeSpy.mockClear();
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [makeLazyItem(longTagFree, storedAfterPoll1.content)],
+      });
+      await ingestFeed({ feedId: 'feed-retraction' });
+      expect(sanitizeSpy).not.toHaveBeenCalled();
+    } finally {
+      sanitizeSpy.mockRestore();
+    }
+
+    // <a href> repair in summary ONLY (while content stays unchanged) updates summary even with identical plain text
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        makeLazyItem(
+          'Read the <a href="https://broken.example.com/doc">full report</a>.',
+          storedAfterPoll1.content,
+        ),
+      ],
+    });
+    await ingestFeed({ feedId: 'feed-retraction' });
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        makeLazyItem(
+          'Read the <a href="https://repaired-summary.example.com/doc">full report</a>.',
+          storedAfterPoll1.content,
+        ),
+      ],
+    });
+    await ingestFeed({ feedId: 'feed-retraction' });
+    expect(
+      db
+        .prepare('SELECT summary FROM articles WHERE id = ?')
+        .pluck()
+        .get(storedAfterPoll1.id),
+    ).toContain('href="https://repaired-summary.example.com/doc"');
+
+    // <a href> repair in body + summary with identical plain text updates both
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        makeLazyItem(
+          'Read the <a href="https://repaired.example.com/doc">full report</a>.',
+          '<p>Detailed initial claim containing Uniqueretractedclaim benchmark numbers and <a href="https://repaired.example.com/doc">source link</a> across multiple sentences.</p>',
+        ),
+      ],
+    });
+    await ingestFeed({ feedId: 'feed-retraction' });
+    const repaired = db
+      .prepare('SELECT summary, content FROM articles WHERE id = ?')
+      .get(storedAfterPoll1.id) as { summary: string; content: string };
+    expect(repaired.summary).toContain(
+      'href="https://repaired.example.com/doc"',
+    );
+    expect(repaired.content).toContain(
+      'href="https://repaired.example.com/doc"',
+    );
+
+    // Shorter RSS retraction replaces stale body & summary and updates FTS5 index
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        makeLazyItem(
+          'Correction: we retracted our earlier claim.',
+          '<p>Correction: we retracted our earlier claim.</p>',
+        ),
+      ],
+    });
+    expect((await ingestFeed({ feedId: 'feed-retraction' })).articlesNew).toBe(
+      0,
+    );
+
+    const retracted = db
+      .prepare('SELECT summary, content FROM articles WHERE id = ?')
+      .get(storedAfterPoll1.id) as { summary: string; content: string };
+    expect(retracted).toEqual({
+      summary: 'Correction: we retracted our earlier claim.',
+      content: '<p>Correction: we retracted our earlier claim.</p>',
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT article_id FROM article_search WHERE article_search MATCH 'Uniqueretractedclaim'",
+        )
+        .all(),
+    ).toEqual([]);
+    expect(
+      db
+        .prepare(
+          "SELECT article_id FROM article_search WHERE article_search MATCH 'retracted'",
+        )
+        .all(),
+    ).toEqual([{ article_id: storedAfterPoll1.id }]);
+  });
+
+  it('reconciles JSON Feed edits, external_url, author, categories, and thumbnails while preserving omitted URLs', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { attachLazySanitizedBodies } =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-json-edits', 'https://example.com/feed.json', 'rss', now, now);
+
+    // Poll 1: initial JSON Feed item
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        attachLazySanitizedBodies(
+          {
+            guid: 'json-item-1',
+            url: 'https://example.com/notes/1',
+            externalUrl: 'https://typo.example.org/post',
+            imageUrl: 'https://cdn.example.com/thumb-v1.jpg',
+            title: 'Linkblog Note',
+            author: 'Ada Lovelace',
+            categories: ['draft'],
+          },
+          {
+            rawSummary: 'Initial JSON summary',
+            summaryBase: 'https://example.com/notes/1',
+            rawContent: '<p>Initial JSON content_html body with typo.</p>',
+            contentBase: 'https://example.com/notes/1',
+          },
+        ),
+      ],
+    });
+    expect((await ingestFeed({ feedId: 'feed-json-edits' })).articlesNew).toBe(
+      1,
+    );
+
+    // Poll 2: in-place JSON Feed edit across body, summary, external_url, image_url, author, and categories
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        attachLazySanitizedBodies(
+          {
+            guid: 'json-item-1',
+            url: 'https://example.com/notes/1',
+            externalUrl: 'https://fixed.example.org/post',
+            imageUrl: 'https://cdn.example.com/thumb-v2.jpg',
+            title: 'Linkblog Note (Updated)',
+            author: 'Grace Hopper',
+            categories: ['compilers', 'history'],
+          },
+          {
+            rawSummary: 'Updated JSON summary',
+            summaryBase: 'https://example.com/notes/1',
+            rawContent: '<p>Updated JSON body.</p>',
+            contentBase: 'https://example.com/notes/1',
+          },
+        ),
+      ],
+    });
+    expect((await ingestFeed({ feedId: 'feed-json-edits' })).articlesNew).toBe(
+      0,
+    );
+
+    const updated = db
+      .prepare(
+        'SELECT id, title, author, summary, content, image_url, external_url, categories FROM articles WHERE guid = ?',
+      )
+      .get('json-item-1') as {
+      id: string;
+      title: string;
+      author: string;
+      summary: string;
+      content: string;
+      image_url: string;
+      external_url: string;
+      categories: string;
+    };
+    expect(updated).toMatchObject({
+      title: 'Linkblog Note (Updated)',
+      author: 'Grace Hopper',
+      summary: 'Updated JSON summary',
+      content: '<p>Updated JSON body.</p>',
+      image_url: 'https://cdn.example.com/thumb-v2.jpg',
+      external_url: 'https://fixed.example.org/post',
+      categories: '["compilers","history"]',
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT article_id FROM article_search WHERE article_search MATCH 'Hopper AND compilers'",
+        )
+        .all(),
+    ).toEqual([{ article_id: updated.id }]);
+
+    // Poll 3: repolled item omits imageUrl, externalUrl, author, and categories -> existing values stay intact
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        attachLazySanitizedBodies(
+          {
+            guid: 'json-item-1',
+            url: 'https://example.com/notes/1',
+            title: 'Linkblog Note (Updated)',
+            categories: [],
+          },
+          {
+            rawSummary: 'Updated JSON summary',
+            summaryBase: 'https://example.com/notes/1',
+            rawContent: '<p>Updated JSON body.</p>',
+            contentBase: 'https://example.com/notes/1',
+          },
+        ),
+      ],
+    });
+    await ingestFeed({ feedId: 'feed-json-edits' });
+
+    const afterOmittedPoll = db
+      .prepare(
+        'SELECT author, image_url, external_url, categories FROM articles WHERE id = ?',
+      )
+      .get(updated.id);
+    expect(afterOmittedPoll).toEqual({
+      author: 'Grace Hopper',
+      image_url: 'https://cdn.example.com/thumb-v2.jpg',
+      external_url: 'https://fixed.example.org/post',
+      categories: '["compilers","history"]',
+    });
+  });
+
+  it('runs auto-hide preference checks on GUID metadata and body edits before queueing crawl, AI, or Jev jobs', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { applyPreferenceModelToArticle } =
+      await import('#lib/server/preferences.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const originalJevApiKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-key';
+
+    const config = encrypt(JSON.stringify({ apiKey: 'fixture-key' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, enabled, api_key_encrypted, api_key_nonce, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)',
+    ).run(
+      'provider-autohide-edit',
+      'test-provider',
+      'test-model',
+      config.encrypted,
+      config.nonce,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+    ).run('feed-autohide-edit', 'https://example.com/edit-hide.xml', now, now);
+
+    vi.mocked(applyPreferenceModelToArticle).mockImplementation(
+      (articleId: string) => {
+        const row = db
+          .prepare('SELECT title, categories FROM articles WHERE id = ?')
+          .get(articleId) as
+          { title: string; categories: string | null } | undefined;
+        if (
+          row?.title.includes('[Sponsored]') ||
+          row?.categories?.includes('sponsored')
+        ) {
+          db.prepare('UPDATE articles SET hidden = 1 WHERE id = ?').run(
+            articleId,
+          );
+        }
+      },
+    );
+
+    try {
+      // Poll 1: clean article with longer body than summary so crawl is not queued initially
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            guid: 'meta-hide-1',
+            url: 'https://example.com/posts/meta-hide-1',
+            title: 'Engineering Digest',
+            summary: 'Short summary.',
+            content:
+              '<p>Short summary. Extra body paragraph so initial poll does not queue crawl.</p>',
+            categories: ['engineering'],
+          },
+          {
+            guid: 'body-hide-2',
+            url: 'https://example.com/posts/body-hide-2',
+            title: 'Partner Post',
+            summary: 'Partner summary.',
+            content:
+              '<p>Partner summary. Extra body paragraph before sponsored edit.</p>',
+            categories: ['news'],
+          },
+        ],
+      });
+      expect(
+        (await ingestFeed({ feedId: 'feed-autohide-edit' })).articlesNew,
+      ).toBe(2);
+
+      db.prepare('DELETE FROM jobs').run();
+      vi.mocked(applyPreferenceModelToArticle).mockClear();
+
+      // Poll 2:
+      // - meta-hide-1 gets a title-only edit ("[Sponsored]") without changing content
+      // - body-hide-2 gets a categories + shortened teaser edit (which would otherwise queue crawl + AI/Jev)
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            guid: 'meta-hide-1',
+            url: 'https://example.com/posts/meta-hide-1',
+            title: 'Engineering Digest [Sponsored]',
+            summary: 'Short summary.',
+            content:
+              '<p>Short summary. Extra body paragraph so initial poll does not queue crawl.</p>',
+            categories: ['engineering'],
+          },
+          {
+            guid: 'body-hide-2',
+            url: 'https://example.com/posts/body-hide-2',
+            title: 'Partner Post',
+            summary: 'Partner summary.',
+            content: '<p>Partner summary.</p>',
+            categories: ['sponsored'],
+          },
+        ],
+      });
+      expect(
+        (await ingestFeed({ feedId: 'feed-autohide-edit' })).articlesNew,
+      ).toBe(0);
+      expect(applyPreferenceModelToArticle).toHaveBeenCalledTimes(2);
+
+      const hiddenStates = db
+        .prepare(
+          'SELECT guid, hidden FROM articles WHERE feed_id = ? ORDER BY guid',
+        )
+        .all('feed-autohide-edit');
+      expect(hiddenStates).toEqual([
+        { guid: 'body-hide-2', hidden: 1 },
+        { guid: 'meta-hide-1', hidden: 1 },
+      ]);
+
+      // Auto-hidden edits must skip crawl, AI, and Jev queues
+      const queuedJobs = db
+        .prepare(
+          "SELECT type, status FROM jobs WHERE type IN ('article_crawl', 'ai_process', 'jev_process')",
+        )
+        .all();
+      expect(queuedJobs).toEqual([]);
+    } finally {
+      vi.mocked(applyPreferenceModelToArticle).mockReset();
+      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = originalJevApiKey;
+    }
+  });
+
+  it('preserves crawled publisher text across repolls and 30-day job pruning, allows edits after failed/unchanged crawls, and resets content_extracted on longer feed upgrades', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { crawlAndSaveArticleFullText } = await import('./article-crawl');
+    const { settleArticleCrawlJob } = await import('./job-queue');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 100_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+    ).run('feed-crawl-preserve', 'https://example.com/crawl.xml', now, now);
+
+    // Poll 1: ingest 3 truncated feed items
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'crawled-ok',
+          url: 'https://example.com/p/ok',
+          title: 'Crawled Story',
+          summary: 'Teaser v1.',
+          content: '<p>Teaser v1.</p>',
+          categories: [],
+        },
+        {
+          guid: 'crawl-failed',
+          url: 'https://example.com/p/failed',
+          title: 'Failed Crawl Story',
+          summary: 'Failed teaser v1.',
+          content: '<p>Failed teaser v1.</p>',
+          categories: [],
+        },
+        {
+          guid: 'crawl-unchanged',
+          url: 'https://example.com/p/unchanged',
+          title: 'Unchanged Crawl Story',
+          summary: 'Unchanged teaser v1 with extra context.',
+          content: '<p>Unchanged teaser v1 with extra context.</p>',
+          categories: [],
+        },
+      ],
+    });
+    expect(
+      (await ingestFeed({ feedId: 'feed-crawl-preserve' })).articlesNew,
+    ).toBe(3);
+
+    const idByGuid = Object.fromEntries(
+      (
+        db
+          .prepare('SELECT guid, id FROM articles WHERE feed_id = ?')
+          .all('feed-crawl-preserve') as Array<{ guid: string; id: string }>
+      ).map((r) => [r.guid, r.id]),
+    );
+
+    const fetchPubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url) => {
+        if (url.endsWith('/ok')) {
+          return {
+            title: 'Crawled Story',
+            content:
+              '<p>Extracted full publisher article prose with complete analysis and details.</p>',
+            imageUrl: 'https://example.com/crawled-hero.jpg',
+          };
+        }
+        if (url.endsWith('/unchanged')) {
+          return {
+            title: 'Unchanged Crawl Story',
+            content: '<p>Tiny stub.</p>',
+            imageUrl: undefined,
+          };
+        }
+        return null;
+      });
+
+    try {
+      const okOutcome = await crawlAndSaveArticleFullText(
+        idByGuid['crawled-ok'],
+        { now: now + 10 },
+      );
+      expect(okOutcome.status).toBe('upgraded');
+      settleArticleCrawlJob(idByGuid['crawled-ok'], 'completed', {
+        feedId: 'feed-crawl-preserve',
+        recordIfMissing: true,
+        now: now + 10,
+        result: { upgraded: true, status: 'upgraded' },
+      });
+
+      const failedOutcome = await crawlAndSaveArticleFullText(
+        idByGuid['crawl-failed'],
+        { now: now + 10 },
+      );
+      expect(failedOutcome.status).toBe('failed');
+      settleArticleCrawlJob(idByGuid['crawl-failed'], 'failed', {
+        feedId: 'feed-crawl-preserve',
+        recordIfMissing: true,
+        now: now + 10,
+        errorMessage: 'Publisher blocked',
+      });
+
+      const unchangedOutcome = await crawlAndSaveArticleFullText(
+        idByGuid['crawl-unchanged'],
+        { now: now + 10 },
+      );
+      expect(unchangedOutcome.status).toBe('unchanged');
+      settleArticleCrawlJob(idByGuid['crawl-unchanged'], 'completed', {
+        feedId: 'feed-crawl-preserve',
+        recordIfMissing: true,
+        now: now + 10,
+        result: { upgraded: false, status: 'unchanged' },
+      });
+
+      expect(
+        db
+          .prepare('SELECT content_extracted FROM articles WHERE id = ?')
+          .pluck()
+          .get(idByGuid['crawled-ok']),
+      ).toBe(1);
+
+      // Simulate legacy row upgraded before content_extracted existed (content_extracted = 0 in DB, upgraded = true in jobs)
+      db.prepare('UPDATE articles SET content_extracted = 0 WHERE id = ?').run(
+        idByGuid['crawled-ok'],
+      );
+
+      // Poll 2: publisher edits teasers on all 3 items
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            guid: 'crawled-ok',
+            url: 'https://example.com/p/ok',
+            title: 'Crawled Story',
+            summary: 'Teaser v2 edited.',
+            content: '<p>Teaser v2 edited.</p>',
+            categories: [],
+          },
+          {
+            guid: 'crawl-failed',
+            url: 'https://example.com/p/failed',
+            title: 'Failed Crawl Story',
+            summary: 'Corrected teaser after failed crawl.',
+            content: '<p>Corrected body after failed crawl.</p>',
+            categories: [],
+          },
+          {
+            guid: 'crawl-unchanged',
+            url: 'https://example.com/p/unchanged',
+            title: 'Unchanged Crawl Story',
+            summary: 'Shortened correction.',
+            content: '<p>Shortened correction.</p>',
+            categories: [],
+          },
+        ],
+      });
+      await ingestFeed({ feedId: 'feed-crawl-preserve' });
+
+      // Crawled article keeps extracted body + crawled image_url while updating summary;
+      // failed and unchanged crawls accept in-place feed body edits!
+      expect(
+        db
+          .prepare(
+            'SELECT summary, content, image_url FROM articles WHERE id = ?',
+          )
+          .get(idByGuid['crawled-ok']),
+      ).toEqual({
+        summary: 'Teaser v2 edited.',
+        content:
+          '<p>Extracted full publisher article prose with complete analysis and details.</p>',
+        image_url: 'https://example.com/crawled-hero.jpg',
+      });
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get(idByGuid['crawl-failed']),
+      ).toBe('<p>Corrected body after failed crawl.</p>');
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get(idByGuid['crawl-unchanged']),
+      ).toBe('<p>Shortened correction.</p>');
+
+      // Prune jobs after 31 days: pruneOperationalHistory backfills content_extracted = 1 before deleting job
+      const thirtyOneDaysMs = 31 * 24 * 60 * 60 * 1000;
+      pruneOperationalHistory(now + 10 + thirtyOneDaysMs);
+      expect(
+        db
+          .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl'")
+          .pluck()
+          .get(),
+      ).toBe(0);
+      expect(
+        db
+          .prepare('SELECT content_extracted FROM articles WHERE id = ?')
+          .pluck()
+          .get(idByGuid['crawled-ok']),
+      ).toBe(1);
+
+      // Poll 3 after 30-day job pruning STILL preserves crawled full text over shorter feed teaser
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            guid: 'crawled-ok',
+            url: 'https://example.com/p/ok',
+            title: 'Crawled Story',
+            summary: 'Teaser v3.',
+            content: '<p>Teaser v3.</p>',
+            categories: [],
+          },
+        ],
+      });
+      await ingestFeed({ feedId: 'feed-crawl-preserve' });
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get(idByGuid['crawled-ok']),
+      ).toBe(
+        '<p>Extracted full publisher article prose with complete analysis and details.</p>',
+      );
+
+      // Poll 4: feed later publishes a genuinely longer full-text body (> +50 chars and longer plain text) -> upgrades & resets content_extracted = 0
+      const longerFeedBody =
+        '<p>' +
+        'Expanded canonical feed edition with comprehensive postscript and appendices. '.repeat(
+          3,
+        ) +
+        '</p>';
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            guid: 'crawled-ok',
+            url: 'https://example.com/p/ok',
+            title: 'Crawled Story',
+            summary: 'Expanded summary.',
+            content: longerFeedBody,
+            categories: [],
+          },
+        ],
+      });
+      await ingestFeed({ feedId: 'feed-crawl-preserve' });
+      expect(
+        db
+          .prepare(
+            'SELECT content, content_extracted FROM articles WHERE id = ?',
+          )
+          .get(idByGuid['crawled-ok']),
+      ).toEqual({
+        content: longerFeedBody,
+        content_extracted: 0,
+      });
+
+      // Poll 5: subsequent shorter feed edit now applies since content is feed-sourced (content_extracted = 0)
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            guid: 'crawled-ok',
+            url: 'https://example.com/p/ok',
+            title: 'Crawled Story',
+            summary: 'Trimmed feed edition.',
+            content: '<p>Trimmed feed edition after full-text switch.</p>',
+            categories: [],
+          },
+        ],
+      });
+      await ingestFeed({ feedId: 'feed-crawl-preserve' });
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get(idByGuid['crawled-ok']),
+      ).toBe('<p>Trimmed feed edition after full-text switch.</p>');
+    } finally {
+      fetchPubSpy.mockRestore();
     }
   });
 });

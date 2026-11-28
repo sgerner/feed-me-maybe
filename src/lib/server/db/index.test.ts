@@ -31,6 +31,7 @@ describe('Database initialization', () => {
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'content_extracted' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(

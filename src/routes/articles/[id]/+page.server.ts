@@ -134,6 +134,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     );
     if (outcome.status === 'upgraded') {
       article.content = outcome.content;
+      article.content_extracted = 1;
       if (!article.image_url && outcome.imageUrl) {
         article.image_url = outcome.imageUrl;
       }
@@ -201,8 +202,9 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
             countUserContentIds(archived.content) >
               countUserContentIds(previousContent))
         ) {
+          article.content_extracted = 1;
           db.prepare(
-            "UPDATE articles SET content = ?, image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ?",
+            "UPDATE articles SET content = ?, content_extracted = 1, image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ?",
           ).run(
             archived.content,
             archived.imageUrl ?? null,

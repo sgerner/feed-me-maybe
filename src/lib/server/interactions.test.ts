@@ -461,11 +461,14 @@ describe('interaction side effects', () => {
 
       expect(
         db
-          .prepare('SELECT content, image_url FROM articles WHERE id = ?')
+          .prepare(
+            'SELECT content, content_extracted, image_url FROM articles WHERE id = ?',
+          )
           .get('article-pending-app'),
       ).toEqual({
         content:
           '<p>Immediate app mode extracted full article body with rich details saved directly to SQLite.</p>',
+        content_extracted: 1,
         image_url: 'https://example.com/story-cover.jpg',
       });
       expect(
@@ -473,6 +476,47 @@ describe('interaction side effects', () => {
           .prepare("SELECT status FROM jobs WHERE id = 'pending-crawl-job'")
           .get(),
       ).toEqual({ status: 'completed' });
+
+      db.prepare(
+        `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+      ).run(
+        'article-archive-mode',
+        'feed-app-open',
+        'https://example.com/archive-story',
+        'Archive Story',
+        'Short teaser.',
+        '<p>Short teaser.</p>',
+        now,
+        now,
+        now,
+      );
+      const archiveSpy = vi
+        .spyOn(archiveMod, 'fetchArchivedArticle')
+        .mockResolvedValueOnce({
+          title: 'Archive Story',
+          content:
+            '<p>Archived full article body with expanded historical details that exceed the short feed teaser.</p>',
+          archiveUrl: 'https://archive.example.org/story',
+          imageUrl: 'https://archive.example.org/cover.jpg',
+        });
+      try {
+        await load({
+          params: { id: 'article-archive-mode' },
+          locals: { sessionId: 'sess' },
+          url: new URL(
+            'http://localhost/articles/article-archive-mode?mode=archive',
+          ),
+        } as never);
+        expect(
+          db
+            .prepare('SELECT content_extracted FROM articles WHERE id = ?')
+            .pluck()
+            .get('article-archive-mode'),
+        ).toBe(1);
+      } finally {
+        archiveSpy.mockRestore();
+      }
     } finally {
       spy.mockRestore();
     }
