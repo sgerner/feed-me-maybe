@@ -24,7 +24,14 @@ import {
   SavedSearchError,
   updateSavedSearch,
 } from './saved-searches';
+import * as searchModule from './search';
+import {
+  buildBatchCountQuery,
+  countSearchMatches,
+  parseSearchQuery,
+} from './search';
 import { load as loadLayout } from '../../routes/+layout.server';
+import { load as loadSearchPage } from '../../routes/search/+page.server';
 
 describe('saved searches service, counts, and migration', () => {
   let testDb: TestDbHandle;
@@ -332,5 +339,175 @@ describe('saved searches service, counts, and migration', () => {
       { id: 'legacy-filter', sort: 'recent' },
       { id: 'legacy-text', sort: 'relevance' },
     ]);
+  });
+
+  it('matches per-query countSearchMatches across negations, filters, and states in <= 2 SQLite statements', () => {
+    const db = getDb();
+
+    // Empty saved_searches executes 1 SQLite statement
+    const emptyPrepareSpy = vi.spyOn(db, 'prepare');
+    expect(listPinnedSavedSearches()).toEqual([]);
+    expect(emptyPrepareSpy).toHaveBeenCalledTimes(1);
+    emptyPrepareSpy.mockRestore();
+
+    const queries = [
+      { name: 'Standard Quantum', query: 'quantum', pinned: true },
+      { name: 'Positive Minus Hype', query: 'quantum -hype', pinned: true },
+      { name: 'Standalone Negation A', query: '-rumor -hype', pinned: true },
+      {
+        name: 'Standalone Negation Shared',
+        query: '-rumor -hype category:science',
+        pinned: true,
+      },
+      { name: 'Saved Quantum', query: 'quantum is:saved', pinned: true },
+      { name: 'Hidden Quantum', query: 'quantum is:hidden', pinned: false },
+      { name: 'Rejected Quantum', query: 'quantum is:rejected', pinned: false },
+      { name: 'Read Quantum', query: 'quantum is:read', pinned: true },
+      {
+        name: 'Paused Feed Explicit',
+        query: 'quantum feed:"Paused Lab Notes"',
+        pinned: true,
+      },
+      {
+        name: 'Recent Date Filter',
+        query: 'category:science after:2020-01-01',
+        pinned: false,
+      },
+    ];
+
+    for (const item of queries) {
+      createSavedSearch(item);
+    }
+
+    const prepareSpy = vi.spyOn(db, 'prepare');
+    const parseSpy = vi.spyOn(searchModule, 'parseSearchQuery');
+    const allSaved = listSavedSearches();
+    expect(prepareSpy.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(parseSpy).toHaveBeenCalledTimes(queries.length);
+    prepareSpy.mockClear();
+    parseSpy.mockClear();
+
+    const pinnedCount = queries.filter((q) => q.pinned).length;
+    const pinnedSaved = listPinnedSavedSearches();
+    expect(prepareSpy.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(parseSpy).toHaveBeenCalledTimes(pinnedCount);
+    prepareSpy.mockRestore();
+    parseSpy.mockRestore();
+
+    expect(allSaved).toHaveLength(queries.length);
+    for (const entry of allSaved) {
+      const single = countSearchMatches(entry.query);
+      expect({
+        query: entry.query,
+        unreadCount: entry.unreadCount,
+        totalCount: entry.totalCount,
+      }).toEqual({
+        query: entry.query,
+        unreadCount: single.unreadCount,
+        totalCount: single.totalCount,
+      });
+    }
+
+    // Sidebar pinned searches skip unused totalCount and match exact unreadCount
+    expect(pinnedSaved).toHaveLength(queries.filter((q) => q.pinned).length);
+    for (const entry of pinnedSaved) {
+      const single = countSearchMatches(entry.query);
+      expect(entry.unreadCount).toBe(single.unreadCount);
+      expect(entry.totalCount).toBe(0);
+    }
+  });
+
+  it('uses covering indexes and materializes negated FTS5 rowids once in EXPLAIN QUERY PLAN', () => {
+    const db = getDb();
+    const parsedBatch = [
+      parseSearchQuery('quantum'),
+      parseSearchQuery('-clickbait -rumor'),
+      parseSearchQuery('-clickbait -rumor category:science'),
+    ];
+
+    const builtUnread = buildBatchCountQuery(parsedBatch, {
+      includeTotal: false,
+    });
+    const planRows = db
+      .prepare(`EXPLAIN QUERY PLAN ${builtUnread.sql}`)
+      .all(...builtUnread.params) as Array<{ detail: string }>;
+    const details = planRows.map((row) => row.detail);
+
+    expect(
+      details.some((detail) =>
+        detail.includes('COVERING INDEX idx_articles_search_counts'),
+      ),
+    ).toBe(true);
+    expect(
+      details.filter((detail) => detail.startsWith('MATERIALIZE fts_neg_')),
+    ).toHaveLength(1);
+
+    const pinnedListPlan = db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT id, name, query, description, sort, pinned, created_at, updated_at
+         FROM saved_searches
+         WHERE pinned = 1
+         ORDER BY lower(name) ASC, updated_at DESC`,
+      )
+      .all() as Array<{ detail: string }>;
+    expect(
+      pinnedListPlan.some((row) =>
+        row.detail.includes('COVERING INDEX idx_saved_searches_pinned_order'),
+      ),
+    ).toBe(true);
+  });
+
+  it('shares per-request savedSearches on event.locals across +layout.server.ts and /search/+page.server.ts', async () => {
+    const pinned = createSavedSearch({
+      name: 'Pinned Quantum',
+      query: 'quantum',
+      pinned: true,
+    });
+    const unpinned = createSavedSearch({
+      name: 'Unpinned Science',
+      query: 'category:science',
+      pinned: false,
+    });
+
+    const db = getDb();
+    const prepareSpy = vi.spyOn(db, 'prepare');
+    const sharedLocals: App.Locals = { sessionId: 'session-shared' };
+    const layoutDepends = vi.fn();
+    const pageDepends = vi.fn();
+
+    const layoutData = (await loadLayout({
+      locals: sharedLocals,
+      depends: layoutDepends,
+      url: new URL('http://localhost/search?q=quantum'),
+    } as never)) as { pinnedSearches: Array<{ id: string }> };
+
+    const callsAfterLayout = prepareSpy.mock.calls.length;
+
+    const pageData = (await loadSearchPage({
+      locals: sharedLocals,
+      depends: pageDepends,
+    } as never)) as {
+      savedSearches: Array<{
+        id: string;
+        unreadCount: number;
+        totalCount: number;
+      }>;
+    };
+
+    // +page.server.ts reuses event.locals.savedSearches with zero extra DB queries
+    expect(prepareSpy.mock.calls.length).toBe(callsAfterLayout);
+    prepareSpy.mockRestore();
+
+    expect(layoutDepends).toHaveBeenCalledWith('app:reader-counts');
+    expect(pageDepends).toHaveBeenCalledWith('app:reader-counts');
+    expect(layoutData.pinnedSearches.map((item) => item.id)).toEqual([
+      pinned.id,
+    ]);
+    expect(pageData.savedSearches.map((item) => item.id)).toEqual([
+      pinned.id,
+      unpinned.id,
+    ]);
+    expect(pageData.savedSearches[0]?.totalCount).toBe(3);
   });
 });

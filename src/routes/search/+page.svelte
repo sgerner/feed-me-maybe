@@ -8,10 +8,18 @@
   import { canTriggerSingleKeyShortcut } from '#lib/utils/keyboard-shortcuts.ts';
   import { invalidateReaderCounts } from '#lib/client/triage.ts';
   import {
+    createSavedSearchesLoader,
+    normalizeSavedSearchItem,
+    sortSavedSearches,
+    type SavedSearchItem,
+    type SearchSort,
+  } from '#lib/client/saved-searches.ts';
+  import {
     getCachedArticles,
     matchesOfflineVisibility,
   } from '#lib/offline/index.ts';
   import type { ReaderQueuePagination } from '#lib/reader-queue.ts';
+  import type { PageProps } from './$types';
 
   type Article = {
     id: string;
@@ -36,19 +44,6 @@
     thumbs_down?: boolean | null;
   };
 
-  type SearchSort = 'relevance' | 'recent';
-
-  type SavedSearchItem = {
-    id: string;
-    name: string;
-    query: string;
-    sort: SearchSort;
-    pinned: boolean;
-    unreadCount: number;
-    totalCount: number;
-    updatedAt?: number;
-  };
-
   type SearchResponse = {
     articles?: Article[];
     total?: number;
@@ -56,6 +51,8 @@
     nextCursor?: string | null;
     sort?: SearchSort;
   };
+
+  let { data: pageData }: PageProps = $props();
 
   const FILTERS = [
     { value: 'all', label: 'Everything', operator: '' },
@@ -71,38 +68,17 @@
     { value: 'recent', label: 'Newest' },
   ];
 
-  function normalizeSavedSearchItem(
-    raw: Partial<SavedSearchItem>,
-  ): SavedSearchItem {
-    return {
-      id: String(raw.id || ''),
-      name: String(raw.name || ''),
-      query: String(raw.query || ''),
-      sort: raw.sort === 'recent' ? 'recent' : 'relevance',
-      pinned: Boolean(raw.pinned),
-      unreadCount: Number(raw.unreadCount ?? 0),
-      totalCount: Number(raw.totalCount ?? 0),
-      updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : undefined,
-    };
-  }
-
-  function sortSavedSearches(items: SavedSearchItem[]): SavedSearchItem[] {
-    return [...items].sort(
-      (left, right) =>
-        Number(right.pinned) - Number(left.pinned) ||
-        left.name.toLowerCase().localeCompare(right.name.toLowerCase()) ||
-        (right.updatedAt ?? 0) - (left.updatedAt ?? 0),
-    );
-  }
-
   function sortLabel(value: SearchSort): string {
     return value === 'recent' ? 'Newest' : 'Relevance';
   }
 
-  const initialPinnedSearches = sortSavedSearches(
+  const initialSavedSearches = sortSavedSearches(
     (
+      (pageStore.data.savedSearches as
+        Partial<SavedSearchItem>[] | undefined) ??
       (pageStore.data.pinnedSearches as
-        Partial<SavedSearchItem>[] | undefined) || []
+        Partial<SavedSearchItem>[] | undefined) ??
+      []
     ).map(normalizeSavedSearchItem),
   );
 
@@ -120,10 +96,10 @@
   let searched = $state(false);
   let errorMessage = $state('');
   let statusAnnouncement = $state('');
-  let savedSearches = $state<SavedSearchItem[]>(initialPinnedSearches);
+  let savedSearches = $state<SavedSearchItem[]>(initialSavedSearches);
   let showSaveSearch = $state(false);
-  let showSavedSearchDetails = $state(initialPinnedSearches.length > 0);
-  let autoExpandedSavedSearches = initialPinnedSearches.length > 0;
+  let showSavedSearchDetails = $state(initialSavedSearches.length > 0);
+  let autoExpandedSavedSearches = initialSavedSearches.length > 0;
   let showFilters = $state(false);
   let saveSearchName = $state('');
   let savedSearchError = $state('');
@@ -481,25 +457,26 @@
     );
   }
 
-  async function loadSavedSearches() {
-    try {
-      const response = await fetch('/api/searches');
-      if (response.ok) {
-        const payload = (await response.json()) as {
-          searches?: Partial<SavedSearchItem>[];
-        };
-        const next = sortSavedSearches(
-          (payload.searches || []).map(normalizeSavedSearchItem),
-        );
-        savedSearches = next;
-        if (next.length > 0 && !autoExpandedSavedSearches) {
-          showSavedSearchDetails = true;
-          autoExpandedSavedSearches = true;
-        }
-      }
-    } catch {
-      // Saved searches are an enhancement; the main search remains available.
+  function applySavedSearchesList(next: SavedSearchItem[]) {
+    savedSearches = next;
+    if (
+      editingSavedSearchId &&
+      !next.some((item) => item.id === editingSavedSearchId)
+    ) {
+      editingSavedSearchId = null;
     }
+    if (next.length > 0 && !autoExpandedSavedSearches) {
+      showSavedSearchDetails = true;
+      autoExpandedSavedSearches = true;
+    }
+  }
+
+  const savedSearchesLoader = createSavedSearchesLoader({
+    onLoaded: applySavedSearchesList,
+  });
+
+  async function loadSavedSearches() {
+    await savedSearchesLoader.load();
   }
 
   async function saveCurrentSearch() {
@@ -589,6 +566,9 @@
         body: JSON.stringify({ id, ...updates }),
       });
       if (!response.ok) {
+        if (response.status === 404) {
+          void loadSavedSearches();
+        }
         throw new Error(
           await responseError(response, 'Could not update this saved search.'),
         );
@@ -666,6 +646,9 @@
         body: JSON.stringify({ id }),
       });
       if (!response.ok) {
+        if (response.status === 404) {
+          void loadSavedSearches();
+        }
         throw new Error(
           await responseError(response, 'Could not delete this saved search.'),
         );
@@ -726,6 +709,7 @@
       searchSequence += 1;
       searchController?.abort();
       loadMoreController?.abort();
+      savedSearchesLoader.cancel();
       loading = false;
       loadingMore = false;
       return;
@@ -778,8 +762,20 @@
   });
 
   $effect(() => {
-    void pageStore.data.pinnedSearches;
-    void loadSavedSearches();
+    const rawServerSearches =
+      (pageData.savedSearches as Partial<SavedSearchItem>[] | undefined) ??
+      (pageStore.data.savedSearches as Partial<SavedSearchItem>[] | undefined);
+    if (!rawServerSearches) return;
+    savedSearchesLoader.cancel();
+    applySavedSearchesList(
+      sortSavedSearches(rawServerSearches.map(normalizeSavedSearchItem)),
+    );
+  });
+
+  $effect(() => () => {
+    searchController?.abort();
+    loadMoreController?.abort();
+    savedSearchesLoader.cancel();
   });
 
   function toggleSaveSearchForm() {

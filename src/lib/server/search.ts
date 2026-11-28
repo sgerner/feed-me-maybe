@@ -480,6 +480,21 @@ export type SearchMatchCounts = {
   totalCount: number;
 };
 
+export type BatchCountOptions = {
+  includeTotal?: boolean;
+};
+
+export type BuiltBatchCountQuery = {
+  sql: string;
+  params: Array<string | number>;
+};
+
+const MAX_QUERIES_PER_BATCH = 400;
+
+function hasPositiveFtsQuery(parsed: ParsedSearchQuery): boolean {
+  return Boolean(parsed.text && !extractStandaloneNegation(parsed.text));
+}
+
 export function resolveSearchSort(
   parsed: ParsedSearchQuery,
   requestedSort?: SearchSort,
@@ -491,44 +506,299 @@ export function resolveSearchSort(
   ) {
     throw new SearchQueryError('sort must be recent or relevance');
   }
-  const parts = buildQueryParts(parsed);
-  if (!parts.hasPositiveFts) {
+  if (!hasPositiveFtsQuery(parsed)) {
     return 'recent';
   }
   return requestedSort ?? 'relevance';
 }
 
-export function countSearchMatches(rawQuery: string): SearchMatchCounts {
-  const parsed = parseSearchQuery(rawQuery);
-  const parts = buildQueryParts(parsed);
-  const unreadConditions: string[] = ['a.read = 0'];
+function appendFeedFilter(
+  conds: string[],
+  params: Array<string | number>,
+  feed: string,
+): void {
+  conds.push(
+    "(LOWER(TRIM(f.id)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.title, ''))) = LOWER(TRIM(?)) OR LOWER(TRIM(f.url)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.site_url, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(f.title, '')) LIKE '%' || LOWER(TRIM(?)) || '%')",
+  );
+  params.push(feed, feed, feed, feed, feed);
+}
 
-  if (!parsed.filters.feed) {
-    unreadConditions.push('f.enabled = 1');
-  }
-  if (!parsed.filters.hidden && !parsed.filters.rejected) {
-    unreadConditions.push('a.hidden = 0');
-  }
-  if (!parsed.filters.rejected) {
-    unreadConditions.push(
-      'COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0',
-    );
+function appendCategoryFilter(
+  conds: string[],
+  params: Array<string | number>,
+  category: string,
+): void {
+  conds.push(
+    "(LOWER(TRIM(COALESCE(f.category, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(a.categories, '')) LIKE '%' || LOWER(TRIM(?)) || '%')",
+  );
+  params.push(category, category);
+}
+
+export function buildBatchCountQuery(
+  queries: ParsedSearchQuery[],
+  options: BatchCountOptions = {},
+): BuiltBatchCountQuery {
+  if (queries.length === 0) {
+    return { sql: 'SELECT 1 WHERE 0', params: [] };
   }
 
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT COUNT(*) AS total,
-              COUNT(CASE WHEN ${unreadConditions.join(' AND ')} THEN 1 END) AS unread
-       ${parts.from}
-       WHERE ${parts.where}`,
-    )
-    .get(...parts.params) as { total: number; unread: number } | undefined;
+  const includeTotal = options.includeTotal ?? true;
+  const positiveFtsMap = new Map<string, string>();
+  const negatedFtsMap = new Map<string, string>();
+  const cteDefs: string[] = [];
+  const cteParams: Array<string | number> = [];
+
+  for (const parsed of queries) {
+    if (!parsed.text) continue;
+    const standaloneNegation = extractStandaloneNegation(parsed.text);
+    if (standaloneNegation) {
+      if (!negatedFtsMap.has(standaloneNegation)) {
+        const cteName = `fts_neg_${negatedFtsMap.size}`;
+        negatedFtsMap.set(standaloneNegation, cteName);
+        cteDefs.push(
+          `${cteName}(article_rowid) AS MATERIALIZED (SELECT rowid FROM article_search WHERE article_search MATCH ?)`,
+        );
+        cteParams.push(standaloneNegation);
+      }
+    } else if (!positiveFtsMap.has(parsed.text)) {
+      const cteName = `fts_pos_${positiveFtsMap.size}`;
+      positiveFtsMap.set(parsed.text, cteName);
+      cteDefs.push(
+        `${cteName}(article_rowid) AS MATERIALIZED (SELECT rowid FROM article_search WHERE article_search MATCH ?)`,
+      );
+      cteParams.push(parsed.text);
+    }
+  }
+
+  const outerWhere: string[] = [];
+  const alwaysUnread = includeTotal
+    ? queries.every((q) => Boolean(q.filters.unread && !q.filters.read))
+    : true;
+  const alwaysVisible = includeTotal
+    ? queries.every(
+        (q) => !q.filters.hidden && !q.filters.rejected && !q.filters.saved,
+      )
+    : queries.every((q) => !q.filters.hidden && !q.filters.rejected);
+  const alwaysNotRejected = includeTotal
+    ? false
+    : queries.every((q) => !q.filters.rejected);
+  const alwaysEnabledFeed = includeTotal
+    ? queries.every(
+        (q) =>
+          !q.filters.feed &&
+          !q.filters.saved &&
+          !q.filters.hidden &&
+          !q.filters.rejected,
+      )
+    : queries.every((q) => !q.filters.feed);
+
+  if (alwaysUnread) outerWhere.push('a.read = 0');
+  if (alwaysVisible) outerWhere.push('a.hidden = 0');
+  if (alwaysNotRejected) {
+    outerWhere.push('a.rejected = 0', 'a.thumbs_down = 0');
+  }
+  if (alwaysEnabledFeed) outerWhere.push('f.enabled = 1');
+
+  const withPrefix = cteDefs.length > 0 ? `WITH ${cteDefs.join(', ')}\n` : '';
+  const whereClause =
+    outerWhere.length > 0 ? `\nWHERE ${outerWhere.join(' AND ')}` : '';
+  const exprParams: Array<string | number> = [];
+
+  if (!includeTotal) {
+    const selectCols = queries.map((parsed, index) => {
+      const { filters } = parsed;
+      if (filters.read) {
+        return `0 AS u_${index}`;
+      }
+      const conds: string[] = [];
+      if (parsed.text) {
+        const standaloneNegation = extractStandaloneNegation(parsed.text);
+        if (standaloneNegation) {
+          conds.push(
+            `a.rowid NOT IN (SELECT article_rowid FROM ${negatedFtsMap.get(standaloneNegation)!})`,
+          );
+        } else {
+          conds.push(
+            `a.rowid IN (SELECT article_rowid FROM ${positiveFtsMap.get(parsed.text)!})`,
+          );
+        }
+      }
+      if (filters.feed) appendFeedFilter(conds, exprParams, filters.feed);
+      if (filters.category) {
+        appendCategoryFilter(conds, exprParams, filters.category);
+      }
+      if (filters.before !== undefined) {
+        conds.push(`${dateExpression()} < ?`);
+        exprParams.push(filters.before);
+      }
+      if (filters.after !== undefined) {
+        conds.push(`${dateExpression()} >= ?`);
+        exprParams.push(filters.after);
+      }
+      if (!alwaysUnread) conds.push('a.read = 0');
+      if (filters.saved) conds.push('a.saved = 1');
+      if (!filters.feed && !alwaysEnabledFeed) conds.push('f.enabled = 1');
+      if (filters.hidden) {
+        conds.push('a.hidden = 1');
+      } else if (!filters.rejected && !alwaysVisible) {
+        conds.push('a.hidden = 0');
+      }
+      if (filters.rejected) {
+        conds.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+      } else if (!alwaysNotRejected) {
+        conds.push('a.rejected = 0 AND a.thumbs_down = 0');
+      }
+
+      const sumExpr =
+        conds.length > 0
+          ? `CASE WHEN ${conds.join(' AND ')} THEN 1 ELSE 0 END`
+          : '1';
+      return `COALESCE(SUM(${sumExpr}), 0) AS u_${index}`;
+    });
+
+    return {
+      sql: `${withPrefix}SELECT ${selectCols.join(', ')}\nFROM articles a\nJOIN feeds f ON f.id = a.feed_id${whereClause}`,
+      params: [...cteParams, ...exprParams],
+    };
+  }
+
+  const innerFlags: string[] = [
+    'a.read AS read_flag',
+    'a.hidden AS hidden_flag',
+    'a.rejected AS rejected_flag',
+    'a.thumbs_down AS thumbs_down_flag',
+    'f.enabled AS feed_enabled',
+  ];
+  const innerMatchCols = queries.map((parsed, index) => {
+    const { filters } = parsed;
+    const conds: string[] = [];
+    if (parsed.text) {
+      const standaloneNegation = extractStandaloneNegation(parsed.text);
+      if (standaloneNegation) {
+        conds.push(
+          `a.rowid NOT IN (SELECT article_rowid FROM ${negatedFtsMap.get(standaloneNegation)!})`,
+        );
+      } else {
+        conds.push(
+          `a.rowid IN (SELECT article_rowid FROM ${positiveFtsMap.get(parsed.text)!})`,
+        );
+      }
+    }
+    if (filters.feed) appendFeedFilter(conds, exprParams, filters.feed);
+    if (filters.category) {
+      appendCategoryFilter(conds, exprParams, filters.category);
+    }
+    if (filters.before !== undefined) {
+      conds.push(`${dateExpression()} < ?`);
+      exprParams.push(filters.before);
+    }
+    if (filters.after !== undefined) {
+      conds.push(`${dateExpression()} >= ?`);
+      exprParams.push(filters.after);
+    }
+    if (filters.unread && !alwaysUnread) conds.push('a.read = 0');
+    if (filters.read) conds.push('a.read = 1');
+    if (filters.saved) conds.push('a.saved = 1');
+    if (
+      !filters.feed &&
+      !filters.saved &&
+      !filters.hidden &&
+      !filters.rejected &&
+      !alwaysEnabledFeed
+    ) {
+      conds.push('f.enabled = 1');
+    }
+    if (
+      !filters.hidden &&
+      !filters.rejected &&
+      !filters.saved &&
+      !alwaysVisible
+    ) {
+      conds.push('a.hidden = 0');
+    }
+    if (filters.hidden) conds.push('a.hidden = 1');
+    if (filters.rejected) conds.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+
+    const matchExpr =
+      conds.length > 0
+        ? `CASE WHEN ${conds.join(' AND ')} THEN 1 ELSE 0 END`
+        : '1';
+    return `${matchExpr} AS m_${index}`;
+  });
+
+  const outerSelectCols = queries.flatMap((parsed, index) => {
+    const { filters } = parsed;
+    const totalCol = `COALESCE(SUM(m_${index}), 0) AS t_${index}`;
+    if (filters.read) {
+      return [totalCol, `0 AS u_${index}`];
+    }
+    const unreadExtra: string[] = [`m_${index} = 1`];
+    if (!filters.unread && !alwaysUnread) unreadExtra.push('read_flag = 0');
+    if (
+      !filters.feed &&
+      !alwaysEnabledFeed &&
+      (filters.saved || filters.hidden || filters.rejected)
+    ) {
+      unreadExtra.push('feed_enabled = 1');
+    }
+    if (
+      !filters.hidden &&
+      !filters.rejected &&
+      !alwaysVisible &&
+      filters.saved
+    ) {
+      unreadExtra.push('hidden_flag = 0');
+    }
+    if (!filters.rejected && !alwaysNotRejected) {
+      unreadExtra.push('rejected_flag = 0 AND thumbs_down_flag = 0');
+    }
+    const unreadCol = `COALESCE(SUM(CASE WHEN ${unreadExtra.join(' AND ')} THEN 1 ELSE 0 END), 0) AS u_${index}`;
+    return [totalCol, unreadCol];
+  });
 
   return {
-    unreadCount: Number(row?.unread ?? 0),
-    totalCount: Number(row?.total ?? 0),
+    sql: `${withPrefix}SELECT ${outerSelectCols.join(', ')}\nFROM (\n  SELECT ${[...innerFlags, ...innerMatchCols].join(', ')}\n  FROM articles a\n  JOIN feeds f ON f.id = a.feed_id${whereClause}\n) matched`,
+    params: [...cteParams, ...exprParams],
   };
+}
+
+export function countSearchMatchesBatch(
+  queries: ParsedSearchQuery[],
+  options: BatchCountOptions = {},
+): SearchMatchCounts[] {
+  if (queries.length === 0) return [];
+  const includeTotal = options.includeTotal ?? true;
+  const db = getDb();
+  const results: SearchMatchCounts[] = [];
+
+  for (
+    let offset = 0;
+    offset < queries.length;
+    offset += MAX_QUERIES_PER_BATCH
+  ) {
+    const chunk = queries.slice(offset, offset + MAX_QUERIES_PER_BATCH);
+    const built = buildBatchCountQuery(chunk, { includeTotal });
+    const row = db.prepare(built.sql).get(...built.params) as
+      Record<string, number | null> | undefined;
+    for (let index = 0; index < chunk.length; index += 1) {
+      results.push({
+        unreadCount: Number(row?.[`u_${index}`] ?? 0),
+        totalCount: includeTotal ? Number(row?.[`t_${index}`] ?? 0) : 0,
+      });
+    }
+  }
+
+  return results;
+}
+
+export function countSearchMatches(rawQuery: string): SearchMatchCounts {
+  const parsed = parseSearchQuery(rawQuery);
+  return (
+    countSearchMatchesBatch([parsed], { includeTotal: true })[0] ?? {
+      unreadCount: 0,
+      totalCount: 0,
+    }
+  );
 }
 
 export function searchArticles(

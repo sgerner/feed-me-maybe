@@ -905,10 +905,16 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_articles_effective_publication ON articles(COALESCE(published_at, fetched_at))',
   ).run();
   db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_search_counts ON articles(read, hidden, rejected, thumbs_down, saved, feed_id, COALESCE(published_at, fetched_at), categories)',
+  ).run();
+  db.prepare(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_feed_url_noguid ON articles(feed_id, url) WHERE guid IS NULL OR guid = ''",
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_feed_url_lookup ON articles(feed_id, url)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_saved_searches_pinned_order ON saved_searches(pinned DESC, lower(name) ASC, updated_at DESC, id, name, query, description, sort, created_at)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_fetch_logs_feed_id ON feed_fetch_logs(feed_id)',

@@ -1,8 +1,11 @@
 import { getDb } from '#lib/server/db/index.ts';
-import { listPinnedSavedSearches } from '#lib/server/saved-searches.ts';
+import {
+  listPinnedSavedSearches,
+  listSavedSearches,
+} from '#lib/server/saved-searches.ts';
 import type { LayoutServerLoad } from './$types';
 
-export const load: LayoutServerLoad = async ({ locals, depends }) => {
+export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
   if (!locals.sessionId) {
     return {
       feeds: [],
@@ -35,7 +38,19 @@ export const load: LayoutServerLoad = async ({ locals, depends }) => {
     category: string | null;
     unread_count: number;
   }>;
-  const pinnedSearches = listPinnedSavedSearches();
+  const isSearchRoute =
+    url?.pathname === '/search' ||
+    Boolean(url?.pathname?.startsWith('/search/'));
+  const pinnedSearches = locals.savedSearches
+    ? (locals.pinnedSearches ??= locals.savedSearches.filter(
+        (search) => search.pinned,
+      ))
+    : isSearchRoute
+      ? ((locals.savedSearches = listSavedSearches()),
+        (locals.pinnedSearches = locals.savedSearches.filter(
+          (search) => search.pinned,
+        )))
+      : (locals.pinnedSearches ??= listPinnedSavedSearches());
 
   const feedSummary = db
     .prepare(
