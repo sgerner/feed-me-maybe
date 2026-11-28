@@ -506,4 +506,477 @@ describe('stream-aware reader server neighbors', () => {
       expect(result.returnPath).toBe('/');
     }
   });
+
+  it('retains valid previous and next neighbors across reloads after hide, thumbs_down, unsave, restore, and default hide_on_open', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const { refreshCombinedScore } = await import('#lib/server/scoring.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    // Seed `hide_on_open = true` (the app's default seeded setting)
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+
+    const feedId = insertTestFeed(db, {
+      id: 'mut-feed',
+      title: 'Mutation Feed',
+      category: 'Systems',
+      now,
+    });
+
+    for (const [idx, id] of ['m-1', 'm-2', 'm-3'].entries()) {
+      const aiScore = idx === 0 ? 1.0 : idx === 1 ? 0.55 : 0.05;
+      insertTestArticle(db, {
+        id,
+        feedId,
+        title: `Systems Kernel Story ${idx + 1}`,
+        content: 'kernel scheduler latency deep dive',
+        heuristicScore: 50,
+        publishedAt: now - (idx + 1) * 10_000,
+        fetchedAt: now - (idx + 1) * 10_000,
+        saved: 0,
+        read: 0,
+        now,
+      });
+      db.prepare(
+        `INSERT OR REPLACE INTO article_ai_metadata (
+          article_id, analysis_status, ai_relevance_score, quality_score, novelty_score, created_at
+        ) VALUES (?, 'ready', ?, ?, ?, ?)`,
+      ).run(id, aiScore, aiScore, aiScore, now);
+      refreshCombinedScore(id);
+    }
+
+    // Populate 7-day heuristic digest cache before mutations
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'false', now);
+    await getWeeklyDigestArticles({ now, windowDays: 7 });
+
+    // 1. Open `m-2` from `/inbox` with default `hide_on_open` (true) -> marks `m-2` read=1, hidden=1
+    const firstInboxLoad = (await load({
+      params: { id: 'm-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/m-2?from=%2Finbox'),
+    } as never)) as {
+      article: { hidden: number; read: number };
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(firstInboxLoad.article.hidden).toBe(1);
+    expect(firstInboxLoad.neighbors).toEqual({
+      previous: 'm-1',
+      next: 'm-3',
+    });
+
+    // Reloading `m-2` while `hidden = 1` still preserves neighbors on `/inbox`, `/?sort=newest`, `/feeds/mut-feed`, `/search`, and `/digest`
+    for (const fromPath of [
+      '/inbox',
+      '/?sort=newest',
+      '/feeds/mut-feed?sort=newest',
+      '/search?q=kernel&sort=recent',
+      '/digest',
+    ]) {
+      const reloaded = (await load({
+        params: { id: 'm-2' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          `http://localhost/articles/m-2?from=${encodeURIComponent(fromPath)}`,
+        ),
+      } as never)) as {
+        neighbors: { previous: string | null; next: string | null };
+      };
+      expect(reloaded.neighbors).toEqual({
+        previous: 'm-1',
+        next: 'm-3',
+      });
+    }
+
+    // 2. Thumbs down / explicit hide on `m-2`, then reload -> still preserves neighbors
+    recordInteraction('m-2', 'thumbs_down');
+    const afterThumbsDown = (await load({
+      params: { id: 'm-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/m-2?from=%2F%3Fsort%3Dnewest'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(afterThumbsDown.neighbors).toEqual({
+      previous: 'm-1',
+      next: 'm-3',
+    });
+
+    // 3. Save all 3 with distinct `saved_at` ranks, unsave `m-2` via `applyArticleState` (which clears `saved_at = NULL` and bumps `updated_at`), then reload `?from=/saved` and `?from=/search?q=is:saved&sort=recent` -> preserves middle rank!
+    for (const [idx, id] of ['m-1', 'm-2', 'm-3'].entries()) {
+      db.prepare(
+        'UPDATE articles SET saved = 1, saved_at = ? WHERE id = ?',
+      ).run(now - (idx + 1) * 1_000, id);
+    }
+    applyArticleState({ articleIds: ['m-2'], action: 'unsave' });
+    const afterUnsave = (await load({
+      params: { id: 'm-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/m-2?from=%2Fsaved'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(afterUnsave.neighbors).toEqual({
+      previous: 'm-1',
+      next: 'm-3',
+    });
+
+    const afterUnsaveSearch = (await load({
+      params: { id: 'm-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/m-2?from=%2Fsearch%3Fq%3Dis%253Asaved%26sort%3Drecent',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(afterUnsaveSearch.neighbors).toEqual({
+      previous: 'm-1',
+      next: 'm-3',
+    });
+
+    // 4. Recovery rank preservation after `restore`: create 3 manual_hide recovery items, restore middle item, and reload `?from=/recovery`
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'false', now);
+
+    for (const [idx, id] of ['r-top', 'r-mid', 'r-bot'].entries()) {
+      insertTestArticle(db, {
+        id,
+        feedId,
+        title: `Recovery Audit ${idx + 1}`,
+        hidden: 1,
+        fetchedAt: now - 100_000 - idx * 5_000,
+        now,
+      });
+      db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+        now - (idx + 1) * 2_000,
+        id,
+      );
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(`ui-${id}`, id, 'hide', now - (idx + 1) * 2_000, '{}');
+    }
+
+    applyArticleState({
+      articleIds: ['r-mid'],
+      action: 'restore',
+    });
+
+    const afterRestoreRecovery = (await load({
+      params: { id: 'r-mid' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/r-mid?from=%2Frecovery'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(afterRestoreRecovery.neighbors).toEqual({
+      previous: 'r-top',
+      next: 'r-bot',
+    });
+  });
+
+  it('excludes hide_on_open items by default on /recovery and honors reason, feedId, and FTS q filters', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'false', now);
+
+    const feedAlpha = insertTestFeed(db, {
+      id: 'rec-alpha',
+      title: 'Alpha Feed',
+      now,
+    });
+    const feedBeta = insertTestFeed(db, {
+      id: 'rec-beta',
+      title: 'Beta Feed',
+      now,
+    });
+
+    // Actionable manual hide #1 (newest)
+    insertTestArticle(db, {
+      id: 'act-1',
+      feedId: feedAlpha,
+      title: 'Compiler Optimization Notes',
+      content: 'llvm vectorization pass details',
+      hidden: 1,
+      now,
+    });
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 1_000,
+      'act-1',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('ui-act-1', 'act-1', 'hide', now - 1_000, '{}');
+
+    // hide_on_open item sitting in between `act-1` and `act-2`!
+    insertTestArticle(db, {
+      id: 'hoo-middle',
+      feedId: feedAlpha,
+      title: 'Compiler Auto Hidden On Open',
+      content: 'llvm auto hidden story',
+      read: 1,
+      hidden: 1,
+      now,
+    });
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 2_000,
+      'hoo-middle',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-hoo-1',
+      'hoo-middle',
+      'hide',
+      now - 2_000,
+      JSON.stringify({ auto: true, reason: 'hide_on_open' }),
+    );
+
+    // Preference-model auto-hidden item
+    insertTestArticle(db, {
+      id: 'act-2',
+      feedId: feedAlpha,
+      title: 'Compiler False Positive',
+      content: 'llvm register allocation',
+      read: 0,
+      hidden: 1,
+      now,
+    });
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 3_000,
+      'act-2',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-pref-2',
+      'act-2',
+      'hide',
+      now - 3_000,
+      JSON.stringify({ auto: true, reason: 'preference_model' }),
+    );
+
+    // Another feed item + paywall keyword item
+    insertTestArticle(db, {
+      id: 'act-beta',
+      feedId: feedBeta,
+      title: 'Compiler Beta Sponsor Paywall',
+      content: 'llvm paywall edition',
+      read: 0,
+      hidden: 1,
+      now,
+    });
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 4_000,
+      'act-beta',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-pref-beta',
+      'act-beta',
+      'hide',
+      now - 4_000,
+      JSON.stringify({ auto: true, reason: 'preference_model' }),
+    );
+
+    insertTestArticle(db, {
+      id: 'act-3',
+      feedId: feedAlpha,
+      title: 'Compiler Backend Clean',
+      content: 'llvm instruction selection',
+      read: 0,
+      hidden: 1,
+      now,
+    });
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 5_000,
+      'act-3',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-pref-3',
+      'act-3',
+      'hide',
+      now - 5_000,
+      JSON.stringify({ auto: true, reason: 'preference_model' }),
+    );
+
+    // Default `?from=/recovery` (`actionable`) skips `hoo-middle`!
+    const defaultRecovery = (await load({
+      params: { id: 'act-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/act-1?from=%2Frecovery'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(defaultRecovery.neighbors).toEqual({
+      previous: null,
+      next: 'act-2',
+    });
+
+    // `?from=/recovery?reason=all` includes `hoo-middle`!
+    const allRecovery = (await load({
+      params: { id: 'act-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/act-1?from=%2Frecovery%3Freason%3Dall',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(allRecovery.neighbors).toEqual({
+      previous: null,
+      next: 'hoo-middle',
+    });
+
+    // `?from=/recovery?reason=preference_model&feedId=rec-alpha` excludes manual `act-1` and `rec-beta`!
+    const prefAlphaRecovery = (await load({
+      params: { id: 'act-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/act-2?from=%2Frecovery%3Freason%3Dpreference_model%26feedId%3Drec-alpha',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(prefAlphaRecovery.neighbors).toEqual({
+      previous: null,
+      next: 'act-3',
+    });
+
+    // `?from=/recovery?reason=preference_model&q=-paywall` excludes `act-beta` via standalone negation!
+    const negatedQueryRecovery = (await load({
+      params: { id: 'act-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/act-2?from=%2Frecovery%3Freason%3Dpreference_model%26q%3D-paywall',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(negatedQueryRecovery.neighbors).toEqual({
+      previous: null,
+      next: 'act-3',
+    });
+  });
+
+  it('resolves cached /digest neighbors for ?days=14 and active ?q= filters without AI calls', async () => {
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const { refreshCombinedScore } = await import('#lib/server/scoring.ts');
+    const db = testDb.db;
+    const now = Date.now();
+    const dayMs = 86_400_000;
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'false', now);
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'false', now);
+
+    const feedId = insertTestFeed(db, {
+      id: 'dig14-feed',
+      title: 'Systems Weekly',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'd14-recent-rust',
+      feedId,
+      title: 'Rust Async Traits Update',
+      heuristicScore: 50,
+      publishedAt: now - 2 * dayMs,
+      fetchedAt: now - 2 * dayMs,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'd14-older-go',
+      feedId,
+      title: 'Go Runtime Garbage Collector',
+      heuristicScore: 50,
+      publishedAt: now - 10 * dayMs,
+      fetchedAt: now - 10 * dayMs,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'd14-older-rust',
+      feedId,
+      title: 'Rust Borrow Checker Internals',
+      heuristicScore: 50,
+      publishedAt: now - 11 * dayMs,
+      fetchedAt: now - 11 * dayMs,
+      now,
+    });
+
+    for (const [id, aiScore] of [
+      ['d14-recent-rust', 1.0],
+      ['d14-older-go', 0.55],
+      ['d14-older-rust', 0.05],
+    ] as const) {
+      db.prepare(
+        `INSERT OR REPLACE INTO article_ai_metadata (
+          article_id, analysis_status, ai_relevance_score, quality_score, novelty_score, created_at
+        ) VALUES (?, 'ready', ?, ?, ?, ?)`,
+      ).run(id, aiScore, aiScore, aiScore, now);
+      refreshCombinedScore(id);
+    }
+
+    await getWeeklyDigestArticles({ now, windowDays: 7 });
+    await getWeeklyDigestArticles({ now, windowDays: 14 });
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'true', now);
+    aiSpy.mockClear();
+
+    // 7-day digest only contains `d14-recent-rust`, while `?from=/digest?days=14` resolves 14-day neighbors!
+    const load14 = (await load({
+      params: { id: 'd14-recent-rust' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/d14-recent-rust?from=%2Fdigest%3Fdays%3D14',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(load14.returnPath).toBe('/digest?days=14');
+    expect(load14.neighbors.next).toBe('d14-older-go');
+
+    // Filtered `?from=/digest?days=14&q=Rust` skips `d14-older-go` in the All Included list!
+    const load14Filtered = (await load({
+      params: { id: 'd14-recent-rust' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/d14-recent-rust?from=%2Fdigest%3Fdays%3D14%26q%3DRust',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(load14Filtered.returnPath).toBe('/digest?days=14&q=Rust');
+    expect(load14Filtered.neighbors).toEqual({
+      previous: null,
+      next: 'd14-older-rust',
+    });
+
+    aiSpy.mockRestore();
+  });
 });

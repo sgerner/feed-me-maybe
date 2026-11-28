@@ -3,7 +3,11 @@ import {
   applyQueuePageResponse,
   buildQueueNextPageRequest,
   buildReaderArticleHref,
+  getQueueDismissalChange,
+  MAX_OVERLAPPING_QUEUE_PAGES,
   parseStoredReaderQueue,
+  queueCanLoadMore,
+  readDismissedQueueIds,
   resolveReaderReturnPath,
   serializeReaderQueue,
   shouldPrefetchReaderQueue,
@@ -347,5 +351,172 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(filteredRecoveryUrl.searchParams.get('reason')).toBe('hide_on_open');
     expect(filteredRecoveryUrl.searchParams.get('feedId')).toBe('feed-1');
     expect(filteredRecoveryUrl.searchParams.get('q')).toBe('paywall');
+  });
+
+  it('persists dismissedIds across reloads and accepts queues when context.articleId was dismissed', () => {
+    // Case 1: Reader keeps `ids` intact while recording `dismissedIds`
+    const anchoredRaw = serializeReaderQueue({
+      ids: ['s-1', 's-2', 's-3'],
+      dismissedIds: ['s-2'],
+      source: '/saved',
+      pagination: {
+        kind: 'articles',
+        hasMore: false,
+        page: 1,
+        limit: 25,
+        removedCount: 0,
+        params: { saved: '1' },
+      },
+    });
+    const parsedAnchored = parseStoredReaderQueue(anchoredRaw, {
+      articleId: 's-2',
+      rawFrom: '/saved',
+    });
+    expect(parsedAnchored).toMatchObject({
+      ids: ['s-1', 's-2', 's-3'],
+      dismissedIds: ['s-2'],
+      source: '/saved',
+    });
+
+    // Case 2: Queue where `articleId` only appears in `dismissedIds` is still accepted for same source
+    const strippedRaw = serializeReaderQueue({
+      ids: ['s-1', 's-3'],
+      dismissedIds: ['s-2'],
+      source: '/saved',
+      pagination: null,
+    });
+    const parsedStripped = parseStoredReaderQueue(strippedRaw, {
+      articleId: 's-2',
+      rawFrom: '/saved',
+    });
+    expect(parsedStripped).toMatchObject({
+      ids: ['s-1', 's-3'],
+      dismissedIds: ['s-2'],
+      source: '/saved',
+    });
+
+    // Mismatched origin or unknown article is still rejected
+    expect(
+      parseStoredReaderQueue(strippedRaw, {
+        articleId: 's-2',
+        rawFrom: '/inbox',
+      }),
+    ).toBeNull();
+    expect(
+      parseStoredReaderQueue(strippedRaw, {
+        articleId: 's-999',
+        rawFrom: '/saved',
+      }),
+    ).toBeNull();
+
+    // readDismissedQueueIds only returns dismissed IDs when source matches
+    expect(readDismissedQueueIds(anchoredRaw, '/saved')).toEqual(['s-2']);
+    expect(readDismissedQueueIds(anchoredRaw, '/recovery')).toEqual([]);
+  });
+
+  it('computes stream-aware dismissal and restoration transitions for saved, recovery, search, and feeds', () => {
+    // /saved: unsave dismisses, save restores, hide is neutral on saved shelf
+    expect(getQueueDismissalChange('/saved', 'unsave')).toBe(true);
+    expect(getQueueDismissalChange('/saved', 'save')).toBe(false);
+    expect(getQueueDismissalChange('/saved', 'hide')).toBeNull();
+
+    // /recovery: restore / unhide / boost dismisses; hide / thumbs_down restores on actionable/all
+    expect(getQueueDismissalChange('/recovery', 'restore')).toBe(true);
+    expect(getQueueDismissalChange('/recovery', 'unhide')).toBe(true);
+    expect(getQueueDismissalChange('/recovery', 'boost')).toBe(true);
+    expect(getQueueDismissalChange('/recovery', 'hide')).toBe(false);
+    expect(
+      getQueueDismissalChange('/recovery?reason=preference_model', 'hide'),
+    ).toBe(true);
+
+    // /search state filters
+    expect(getQueueDismissalChange('/search?q=is%3Asaved', 'unsave')).toBe(
+      true,
+    );
+    expect(getQueueDismissalChange('/search?q=is%3Asaved', 'save')).toBe(false);
+    expect(getQueueDismissalChange('/search?q=is%3Ahidden', 'restore')).toBe(
+      true,
+    );
+    expect(getQueueDismissalChange('/search?q=is%3Arejected', 'boost')).toBe(
+      true,
+    );
+    expect(getQueueDismissalChange('/search?q=rust', 'hide')).toBe(true);
+    expect(getQueueDismissalChange('/search?q=rust', 'thumbs_down')).toBe(true);
+
+    // Standard streams (/inbox, /, /digest)
+    expect(getQueueDismissalChange('/inbox', 'hide')).toBe(true);
+    expect(getQueueDismissalChange('/inbox', 'thumbs_down')).toBe(true);
+    expect(getQueueDismissalChange('/inbox', 'unhide')).toBe(false);
+    expect(getQueueDismissalChange('/digest?days=14', 'save')).toBeNull();
+  });
+
+  it('continues across overlapping full /api/articles pages before exhausting the queue', () => {
+    const firstPageIds = Array.from(
+      { length: 25 },
+      (_, idx) => `ov-${idx + 1}`,
+    );
+    let queue: ReaderQueue = {
+      ids: firstPageIds,
+      source: '/?sort=newest',
+      pagination: {
+        kind: 'articles',
+        hasMore: true,
+        page: 1,
+        limit: 25,
+        removedCount: 0,
+        initialPage: 1,
+      },
+    };
+
+    // Full overlapping page (25 rows all already in queue/dismissed -> 0 appended, >= limit)
+    const overlappingPayload = {
+      articles: firstPageIds.map((id) => ({ id })),
+    };
+
+    queue = applyQueuePageResponse(queue, overlappingPayload);
+    expect(queueCanLoadMore(queue)).toBe(true);
+    expect(queue.pagination).toMatchObject({
+      kind: 'articles',
+      page: 2,
+      hasMore: true,
+      overlapPages: 1,
+    });
+
+    // Next request advances offset past the overlapping page (25 + 1*25 = 50)
+    const retryUrl = new URL(
+      buildQueueNextPageRequest(queue)!,
+      'http://localhost',
+    );
+    expect(retryUrl.searchParams.get('page')).toBe('3');
+    expect(retryUrl.searchParams.get('offset')).toBe('50');
+
+    // Once unseen items arrive, overlapPages resets to 0 and items append
+    const unseenQueue = applyQueuePageResponse(queue, {
+      articles: Array.from({ length: 25 }, (_, idx) => ({
+        id: `ov-${idx + 26}`,
+      })),
+    });
+    expect(unseenQueue.ids).toHaveLength(50);
+    expect(unseenQueue.ids[25]).toBe('ov-26');
+    expect(unseenQueue.pagination).toMatchObject({
+      kind: 'articles',
+      page: 3,
+      hasMore: true,
+    });
+    expect(
+      (unseenQueue.pagination as { overlapPages?: number }).overlapPages,
+    ).toBeUndefined();
+
+    // Exceeding MAX_OVERLAPPING_QUEUE_PAGES consecutive overlapping pages stops cleanly
+    let loopingQueue = unseenQueue;
+    const allFiftyOverlap = {
+      articles: unseenQueue.ids.slice(0, 25).map((id) => ({ id })),
+    };
+    for (let step = 0; step < MAX_OVERLAPPING_QUEUE_PAGES; step += 1) {
+      loopingQueue = applyQueuePageResponse(loopingQueue, allFiftyOverlap);
+      expect(queueCanLoadMore(loopingQueue)).toBe(true);
+    }
+    loopingQueue = applyQueuePageResponse(loopingQueue, allFiftyOverlap);
+    expect(queueCanLoadMore(loopingQueue)).toBe(false);
   });
 });

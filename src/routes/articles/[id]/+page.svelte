@@ -32,6 +32,8 @@
     buildReaderArticleHref,
     extractSameOriginReferrer,
     getPaginationAttemptKey,
+    getQueueDismissalChange,
+    MAX_OVERLAPPING_QUEUE_PAGES,
     parseStoredReaderQueue,
     queueCanLoadMore,
     READER_QUEUE_STORAGE_KEY,
@@ -117,6 +119,7 @@
   let dismissedQueueIds = $state<string[]>([]);
   let referrerStream = $state<string | null>(null);
   let prefetchInFlight: Promise<void> | null = null;
+  let prefetchingQueue = $state(false);
   let failedPrefetchKey = $state<string | null>(null);
 
   const rawFrom = $derived(page.url.searchParams.get('from'));
@@ -142,7 +145,7 @@
     return fallbackPrev &&
       fallbackPrev !== article.id &&
       !dismissedQueueIds.includes(fallbackPrev) &&
-      !(readerQueue?.ids.includes(fallbackPrev) ?? false)
+      !(readerIndex >= 0 && (readerQueue?.ids.includes(fallbackPrev) ?? false))
       ? fallbackPrev
       : null;
   });
@@ -155,18 +158,19 @@
           return candidate;
         }
       }
-      if (!queueCanLoadMore(readerQueue)) {
-        return null;
-      }
+      return null;
     }
     const fallbackNext = pageData.neighbors?.next ?? null;
     return fallbackNext &&
       fallbackNext !== article.id &&
-      !dismissedQueueIds.includes(fallbackNext) &&
-      !(readerQueue?.ids.includes(fallbackNext) ?? false)
+      !dismissedQueueIds.includes(fallbackNext)
       ? fallbackNext
       : null;
   });
+
+  const canLoadMoreNext = $derived(
+    Boolean(readerIndex >= 0 && readerQueue && queueCanLoadMore(readerQueue)),
+  );
 
   const returnPath = $derived(
     resolveReaderReturnPath({
@@ -305,9 +309,9 @@
   ): void {
     if (!queue) return;
     try {
-      const filteredIds = queue.ids.filter((id) => !nextDismissed.includes(id));
       const serialized = serializeReaderQueue({
-        ids: filteredIds,
+        ids: queue.ids,
+        dismissedIds: [...nextDismissed],
         source: queue.source,
         pagination: queue.pagination ?? null,
       });
@@ -326,7 +330,11 @@
   async function prefetchNextQueuePage(): Promise<void> {
     if (prefetchInFlight) return prefetchInFlight;
     if (!readerQueue || !queueCanLoadMore(readerQueue)) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const attemptKey = getPaginationAttemptKey(readerQueue);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      failedPrefetchKey = attemptKey;
+      return;
+    }
 
     const snapshotQueue = readerQueue;
     const requestUrl = buildQueueNextPageRequest(
@@ -335,7 +343,7 @@
     );
     if (!requestUrl) return;
 
-    const attemptKey = getPaginationAttemptKey(snapshotQueue);
+    prefetchingQueue = true;
     let task: Promise<void> | null = null;
     task = (async () => {
       try {
@@ -366,12 +374,38 @@
       } finally {
         if (prefetchInFlight === task) {
           prefetchInFlight = null;
+          prefetchingQueue = false;
         }
       }
     })();
 
     prefetchInFlight = task;
     return task;
+  }
+
+  async function handleLoadMoreNext(): Promise<void> {
+    if (nextId) {
+      await goto(readerHref(nextId), { replaceState: true });
+      return;
+    }
+    const requestedArticleId = article.id;
+    for (
+      let step = 0;
+      step <= MAX_OVERLAPPING_QUEUE_PAGES &&
+      !nextId &&
+      readerQueue &&
+      queueCanLoadMore(readerQueue);
+      step += 1
+    ) {
+      failedPrefetchKey = null;
+      await prefetchNextQueuePage();
+      if (failedPrefetchKey !== null || article.id !== requestedArticleId) {
+        break;
+      }
+    }
+    if (nextId && article.id === requestedArticleId) {
+      await goto(readerHref(nextId), { replaceState: true });
+    }
   }
 
   function markQueueArticleDismissed(id: string, dismissed: boolean): void {
@@ -381,6 +415,16 @@
         : [...dismissedQueueIds, id]
       : dismissedQueueIds.filter((item) => item !== id);
     dismissedQueueIds = next;
+    if (readerQueue) {
+      readerQueue =
+        next.length > 0
+          ? { ...readerQueue, dismissedIds: next }
+          : {
+              ids: readerQueue.ids,
+              source: readerQueue.source,
+              pagination: readerQueue.pagination ?? null,
+            };
+    }
     syncQueueSessionStorage(next);
   }
 
@@ -573,12 +617,16 @@
     const expectedSource =
       currentRawFrom !== null ? validatedFrom : referrerStream;
     const currentQueue = untrack(() => readerQueue);
+    const currentDismissed = untrack(() => dismissedQueueIds);
 
     if (
       currentQueue &&
       expectedSource &&
       currentQueue.source === expectedSource &&
-      (currentQueue.ids.includes(currentId) || prefetchInFlight !== null)
+      (currentQueue.ids.includes(currentId) ||
+        Boolean(currentQueue.dismissedIds?.includes(currentId)) ||
+        currentDismissed.includes(currentId) ||
+        prefetchInFlight !== null)
     ) {
       return;
     }
@@ -596,7 +644,7 @@
         },
       );
       readerQueue = stored;
-      dismissedQueueIds = [];
+      dismissedQueueIds = stored?.dismissedIds ? [...stored.dismissedIds] : [];
       failedPrefetchKey = null;
     } catch {
       readerQueue = null;
@@ -1052,14 +1100,9 @@
       void goto(readerHref(destination), { replaceState: true });
       return;
     }
-    if (key === 'j' && !nextId && queueCanLoadMore(readerQueue)) {
+    if (key === 'j' && !nextId && canLoadMoreNext) {
       event.preventDefault();
-      failedPrefetchKey = null;
-      void prefetchNextQueuePage().then(() => {
-        if (nextId) {
-          void goto(readerHref(nextId), { replaceState: true });
-        }
-      });
+      void handleLoadMoreNext();
       return;
     }
     if (key === 'o') {
@@ -1122,6 +1165,21 @@
     const shouldHide =
       (!restoring && type === 'hide') || type === 'thumbs_down';
 
+    const wasDismissedBeforeInteract =
+      dismissedQueueIds.includes(targetArticleId);
+    const actualType: TriageAction =
+      type === 'save' && prevSaved
+        ? 'unsave'
+        : type === 'thumbs_up' && prevLiked
+          ? 'unthumbs_up'
+          : type === 'thumbs_up' && (prevHidden || prevDisliked)
+            ? 'boost'
+            : type === 'hide' && restoring
+              ? restoringRejection
+                ? 'restore'
+                : 'unhide'
+              : type;
+
     if (type === 'thumbs_up') {
       liked = !liked;
       if (liked) {
@@ -1144,26 +1202,16 @@
       if (type === 'hide') explicitlyHidden = true;
     }
 
-    if (shouldHide) {
-      markQueueArticleDismissed(targetArticleId, true);
-    } else if (restoring || (type === 'thumbs_up' && !prevLiked)) {
-      markQueueArticleDismissed(targetArticleId, false);
+    const activeStreamOrigin = preservedFrom ?? returnPath;
+    const dismissalChange = getQueueDismissalChange(
+      activeStreamOrigin,
+      actualType,
+    );
+    if (dismissalChange !== null) {
+      markQueueArticleDismissed(targetArticleId, dismissalChange);
     }
 
     try {
-      const actualType: TriageAction =
-        type === 'save' && prevSaved
-          ? 'unsave'
-          : type === 'thumbs_up' && prevLiked
-            ? 'unthumbs_up'
-            : type === 'thumbs_up' && (prevHidden || prevDisliked)
-              ? 'boost'
-              : type === 'hide' && restoring
-                ? restoringRejection
-                  ? 'restore'
-                  : 'unhide'
-                : type;
-
       const result = await executeArticleTriage({
         articleId: targetArticleId,
         action: actualType,
@@ -1180,7 +1228,7 @@
           }
           markQueueArticleDismissed(
             targetArticleId,
-            prevHidden || prevDisliked,
+            wasDismissedBeforeInteract,
           );
           void cacheReaderState(
             {
@@ -1239,7 +1287,7 @@
         explicitlyHidden = prevExplicitlyHidden;
         read = prevRead;
       }
-      markQueueArticleDismissed(targetArticleId, prevHidden || prevDisliked);
+      markQueueArticleDismissed(targetArticleId, wasDismissedBeforeInteract);
       addToast('Action failed', 'error');
     } finally {
       pendingAction = null;
@@ -2087,6 +2135,40 @@
           ><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg
         >
       </a>
+    {:else if canLoadMoreNext}
+      <button
+        type="button"
+        class="reader-bar-btn"
+        aria-label="Next article"
+        aria-busy={prefetchingQueue}
+        title={prefetchingQueue
+          ? 'Loading next article…'
+          : failedPrefetchKey
+            ? 'Retry loading next article (j)'
+            : 'Next article (j)'}
+        onclick={() => void handleLoadMoreNext()}
+      >
+        {#if prefetchingQueue}
+          <span
+            class="inline-block h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent"
+            aria-hidden="true"
+          ></span>
+        {:else}
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            ><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg
+          >
+        {/if}
+      </button>
     {/if}
 
     <div class="reader-bar-divider" aria-hidden="true"></div>

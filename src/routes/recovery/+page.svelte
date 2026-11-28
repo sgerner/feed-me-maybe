@@ -1,7 +1,7 @@
 <script lang="ts">
   import { getContext, onDestroy, onMount, tick } from 'svelte';
   import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
-  import { goto, invalidate } from '$app/navigation';
+  import { beforeNavigate, goto, invalidate } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -15,6 +15,7 @@
   import {
     buildReaderArticleHref,
     READER_QUEUE_STORAGE_KEY,
+    readDismissedQueueIds,
     serializeReaderQueue,
     validateStreamOrigin,
   } from '#lib/reader-queue.ts';
@@ -58,6 +59,16 @@
 
   const MAX_BATCH_RESTORE = 500;
   const PAGE_LIMIT = 50;
+  const MAX_SNAPSHOT_ITEMS = 250;
+  const RECOVERY_SNAPSHOT_KEY_PREFIX = 'feed-me-maybe:recovery-snapshot:';
+
+  type RecoverySessionSnapshot = {
+    articles: RecoveryArticle[];
+    nextCursor: string | null;
+    reasonCounts: RecoveryReasonCounts;
+    feeds: RecoveryFeedOption[];
+    scrollTop: number;
+  };
 
   const REASON_OPTIONS: ReadonlyArray<{
     value: RecoveryReasonFilter;
@@ -97,11 +108,16 @@
   let batchRestoring = $state(false);
   let heading = $state<HTMLHeadingElement>();
   let nextCursor = $state<string | null>(null);
+  let boundedNextCursor = $state<string | null>(null);
   let offlineFallback = $state(false);
 
   let requestSequence = 0;
   let activeController: AbortController | null = null;
   let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let scrollContainerEl: HTMLElement | null = null;
+  let lastKnownScrollTop = 0;
+  let restoringRecoveryScroll = false;
+  let scrollSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
 
   const openCachedArticle = getContext<
     ((article: OfflineArticle) => Promise<void>) | undefined
@@ -130,10 +146,151 @@
     return String(pageStore.data.userId || 'admin');
   }
 
+  function buildRecoveryOrigin(opts: {
+    reason: RecoveryReasonFilter;
+    feedId: string;
+    query: string;
+  }): string {
+    const params = new SvelteURLSearchParams();
+    if (opts.reason !== 'actionable') {
+      params.set('reason', opts.reason);
+    }
+    if (opts.feedId) {
+      params.set('feedId', opts.feedId);
+    }
+    if (opts.query.trim()) {
+      params.set('q', opts.query.trim());
+    }
+    const qs = params.toString();
+    return `/recovery${qs ? `?${qs}` : ''}`;
+  }
+
+  const canonicalRecoveryOrigin = $derived(
+    buildRecoveryOrigin({
+      reason: selectedReason,
+      feedId: selectedFeedId,
+      query: appliedQuery,
+    }),
+  );
+
   const recoverySource = $derived(
     validateStreamOrigin(`${pageStore.url.pathname}${pageStore.url.search}`) ??
-      '/recovery',
+      canonicalRecoveryOrigin,
   );
+
+  function recoverySnapshotKey(origin: string): string {
+    return `${RECOVERY_SNAPSHOT_KEY_PREFIX}${origin}`;
+  }
+
+  function writeRecoverySnapshot(explicitScrollTop?: number): void {
+    if (
+      typeof window === 'undefined' ||
+      loading ||
+      offlineFallback ||
+      errorMessage
+    ) {
+      return;
+    }
+    const origin = canonicalRecoveryOrigin;
+    const scrollTop =
+      explicitScrollTop !== undefined
+        ? Math.max(0, Math.round(explicitScrollTop))
+        : lastKnownScrollTop;
+    const boundedArticles = articles.slice(0, MAX_SNAPSHOT_ITEMS);
+    const cursorForSnapshot =
+      articles.length <= MAX_SNAPSHOT_ITEMS ? nextCursor : boundedNextCursor;
+    const snapshot: RecoverySessionSnapshot = {
+      articles: boundedArticles,
+      nextCursor: cursorForSnapshot,
+      reasonCounts: { ...reasonCounts },
+      feeds: [...feeds],
+      scrollTop,
+    };
+    try {
+      sessionStorage.setItem(
+        recoverySnapshotKey(origin),
+        JSON.stringify(snapshot),
+      );
+      if (recoverySource !== origin) {
+        sessionStorage.setItem(
+          recoverySnapshotKey(recoverySource),
+          JSON.stringify(snapshot),
+        );
+      }
+    } catch {
+      // Session snapshot is an enhancement; ignore quota failures.
+    }
+  }
+
+  function readRecoverySnapshot(
+    origin: string,
+  ): RecoverySessionSnapshot | null {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = sessionStorage.getItem(recoverySnapshotKey(origin));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<RecoverySessionSnapshot> | null;
+      if (!parsed || !Array.isArray(parsed.articles)) return null;
+      const rc: Partial<RecoveryReasonCounts> = parsed.reasonCounts ?? {};
+      return {
+        articles: parsed.articles.slice(0, MAX_SNAPSHOT_ITEMS),
+        nextCursor:
+          typeof parsed.nextCursor === 'string' && parsed.nextCursor.trim()
+            ? parsed.nextCursor
+            : null,
+        reasonCounts: {
+          actionable: Number(rc.actionable || 0),
+          all: Number(rc.all || 0),
+          preference_model: Number(rc.preference_model || 0),
+          manual_hide: Number(rc.manual_hide || 0),
+          rejected: Number(rc.rejected || 0),
+          hide_on_open: Number(rc.hide_on_open || 0),
+        },
+        feeds: Array.isArray(parsed.feeds) ? parsed.feeds : [],
+        scrollTop: Math.max(0, Math.round(Number(parsed.scrollTop ?? 0) || 0)),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function clearRecoverySnapshot(origin: string): void {
+    if (typeof window === 'undefined') return;
+    try {
+      sessionStorage.removeItem(recoverySnapshotKey(origin));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function flushRecoverySnapshot(): void {
+    if (scrollSnapshotTimer) {
+      clearTimeout(scrollSnapshotTimer);
+      scrollSnapshotTimer = null;
+    }
+    if (loading || offlineFallback) return;
+    const domScroll = scrollContainerEl
+      ? Math.max(0, Math.round(scrollContainerEl.scrollTop))
+      : lastKnownScrollTop;
+    lastKnownScrollTop = domScroll;
+    writeRecoverySnapshot(domScroll);
+  }
+
+  async function restoreRecoveryScrollPosition(
+    targetTop: number,
+  ): Promise<void> {
+    restoringRecoveryScroll = true;
+    lastKnownScrollTop = Math.max(0, Math.round(targetTop));
+    await tick();
+    const container =
+      scrollContainerEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
+    scrollContainerEl = container;
+    if (container) {
+      container.scrollTop = lastKnownScrollTop;
+    }
+    restoringRecoveryScroll = false;
+  }
 
   function recoveryArticleHref(articleId: string): string {
     return buildReaderArticleHref(articleId, { from: recoverySource });
@@ -240,11 +397,16 @@
   function parseInitialFiltersFromUrl() {
     const searchParams = pageStore.url.searchParams;
     const rawReason = searchParams.get('reason')?.trim().toLowerCase();
+    const rawKind = searchParams.get('kind')?.trim().toLowerCase();
     if (
       rawReason &&
       REASON_OPTIONS.some((option) => option.value === rawReason)
     ) {
       selectedReason = rawReason as RecoveryReasonFilter;
+    } else if (rawKind === 'rejected') {
+      selectedReason = 'rejected';
+    } else if (rawKind === 'all') {
+      selectedReason = 'all';
     }
     const rawFeedId = searchParams.get('feedId')?.trim();
     if (rawFeedId) {
@@ -435,14 +597,20 @@
 
       offlineFallback = false;
       const incoming = payload.articles || [];
+      const incomingCursor = payload.nextCursor ?? null;
       if (append) {
         const existingIds = new SvelteSet(articles.map((item) => item.id));
         const deduped = incoming.filter((item) => !existingIds.has(item.id));
-        articles = [...articles, ...deduped];
+        const merged = [...articles, ...deduped];
+        if (merged.length <= MAX_SNAPSHOT_ITEMS) {
+          boundedNextCursor = incomingCursor;
+        }
+        articles = merged;
       } else {
         articles = incoming;
+        boundedNextCursor = incomingCursor;
       }
-      nextCursor = payload.nextCursor ?? null;
+      nextCursor = incomingCursor;
       if (append) {
         writeRecoveryReaderQueue();
       }
@@ -459,6 +627,7 @@
       if (Array.isArray(payload.feeds)) {
         feeds = payload.feeds;
       }
+      writeRecoverySnapshot(append ? undefined : 0);
       if (!silent) {
         statusAnnouncement = buildLoadedAnnouncement(articles.length, false);
       }
@@ -486,7 +655,14 @@
 
   function resetPaginationAndSelection() {
     nextCursor = null;
+    boundedNextCursor = null;
     selectedIds.clear();
+    lastKnownScrollTop = 0;
+    if (scrollContainerEl) {
+      scrollContainerEl.scrollTop = 0;
+    }
+    clearRecoverySnapshot(canonicalRecoveryOrigin);
+    clearRecoverySnapshot(recoverySource);
   }
 
   function handleReasonChange(nextReason: RecoveryReasonFilter) {
@@ -629,6 +805,7 @@
     event: MouseEvent,
     article: RecoveryArticle,
   ) {
+    flushRecoverySnapshot();
     writeRecoveryReaderQueue();
     if (
       event.button !== 0 ||
@@ -680,6 +857,10 @@
     }
     articles = articles.filter((item) => !removedSet.has(item.id));
     adjustLocalCounts(removedArticles, -1);
+    if (articles.length <= MAX_SNAPSHOT_ITEMS) {
+      boundedNextCursor = nextCursor;
+    }
+    writeRecoverySnapshot();
 
     await tick();
     if (
@@ -751,6 +932,7 @@
         ].sort(compareRecoveryOrder);
         articles = merged;
         adjustLocalCounts(revertedItems, 1);
+        writeRecoverySnapshot();
 
         if (!nextCursor) {
           void loadRecovery({ silent: true });
@@ -958,9 +1140,95 @@
     return `${days} days ago`;
   }
 
+  beforeNavigate(() => {
+    flushRecoverySnapshot();
+  });
+
+  function tryRestoreRecoveryFromSnapshot(): boolean {
+    if (typeof window === 'undefined' || navigator.onLine === false) {
+      return false;
+    }
+    const urlOrigin = validateStreamOrigin(
+      `${pageStore.url.pathname}${pageStore.url.search}`,
+    );
+    const targetOrigin = urlOrigin ?? canonicalRecoveryOrigin;
+    const snapshot =
+      readRecoverySnapshot(targetOrigin) ??
+      readRecoverySnapshot(canonicalRecoveryOrigin);
+    if (!snapshot) return false;
+
+    const dismissedIds = new SvelteSet([
+      ...readDismissedQueueIds(
+        sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
+        targetOrigin,
+      ),
+      ...readDismissedQueueIds(
+        sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
+        canonicalRecoveryOrigin,
+      ),
+    ]);
+    const kept: RecoveryArticle[] = [];
+    const pruned: RecoveryArticle[] = [];
+    for (const item of snapshot.articles) {
+      if (dismissedIds.has(item.id)) {
+        pruned.push(item);
+      } else {
+        kept.push(item);
+      }
+    }
+    if (kept.length === 0 && pruned.length > 0 && snapshot.nextCursor) {
+      return false;
+    }
+
+    reasonCounts = { ...snapshot.reasonCounts };
+    feeds = [...snapshot.feeds];
+    if (pruned.length > 0) {
+      adjustLocalCounts(pruned, -1);
+    }
+    articles = kept;
+    nextCursor = snapshot.nextCursor;
+    boundedNextCursor = snapshot.nextCursor;
+    offlineFallback = false;
+    errorMessage = '';
+    loading = false;
+    loadingMore = false;
+    statusAnnouncement = buildLoadedAnnouncement(kept.length, false);
+    writeRecoveryReaderQueue();
+    writeRecoverySnapshot(snapshot.scrollTop);
+    void restoreRecoveryScrollPosition(snapshot.scrollTop);
+    return true;
+  }
+
   onMount(() => {
     parseInitialFiltersFromUrl();
-    void loadRecovery();
+    scrollContainerEl = document.querySelector<HTMLElement>(
+      '#main-content, main',
+    );
+    const onScroll = () => {
+      if (
+        restoringRecoveryScroll ||
+        !scrollContainerEl ||
+        loading ||
+        offlineFallback
+      ) {
+        return;
+      }
+      lastKnownScrollTop = Math.max(0, Math.round(scrollContainerEl.scrollTop));
+      if (scrollSnapshotTimer) clearTimeout(scrollSnapshotTimer);
+      scrollSnapshotTimer = setTimeout(() => {
+        scrollSnapshotTimer = null;
+        writeRecoverySnapshot(lastKnownScrollTop);
+      }, 150);
+    };
+    const onPageHide = () => {
+      flushRecoverySnapshot();
+    };
+    scrollContainerEl?.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('pagehide', onPageHide);
+
+    if (!tryRestoreRecoveryFromSnapshot()) {
+      void loadRecovery();
+    }
     const handleOfflineArticleUpdated = (event: Event) => {
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
       if (!updated?.id) return;
@@ -974,6 +1242,8 @@
       handleOfflineArticleUpdated,
     );
     return () => {
+      scrollContainerEl?.removeEventListener('scroll', onScroll);
+      window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener(
         'feed-me-maybe:offline-article-updated',
         handleOfflineArticleUpdated,
@@ -985,6 +1255,10 @@
     activeController?.abort();
     if (searchDebounceTimer) {
       clearTimeout(searchDebounceTimer);
+    }
+    if (scrollSnapshotTimer) {
+      clearTimeout(scrollSnapshotTimer);
+      scrollSnapshotTimer = null;
     }
   });
 </script>
@@ -1130,7 +1404,10 @@
       <button
         type="button"
         class="btn preset-tonal mt-4"
-        onclick={() => void loadRecovery()}>Try again</button
+        onclick={() => {
+          resetPaginationAndSelection();
+          void loadRecovery();
+        }}>Try again</button
       >
     </div>
   {:else if articles.length === 0}
@@ -1294,7 +1571,10 @@
                 class="block font-semibold text-surface-100 no-underline transition hover:text-primary-300"
                 href={recoveryArticleHref(article.id)}
                 onauxclick={(e) => {
-                  if (e.button === 1) writeRecoveryReaderQueue();
+                  if (e.button === 1) {
+                    flushRecoverySnapshot();
+                    writeRecoveryReaderQueue();
+                  }
                 }}
                 onclick={(e) => void openRecoveryArticle(e, article)}
                 >{article.title}</a
@@ -1307,7 +1587,10 @@
               class="btn preset-tonal no-underline"
               href={recoveryArticleHref(article.id)}
               onauxclick={(e) => {
-                if (e.button === 1) writeRecoveryReaderQueue();
+                if (e.button === 1) {
+                  flushRecoverySnapshot();
+                  writeRecoveryReaderQueue();
+                }
               }}
               onclick={(e) => void openRecoveryArticle(e, article)}
               aria-label="Review {article.title}">Review</a

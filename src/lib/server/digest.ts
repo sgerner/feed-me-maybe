@@ -1748,6 +1748,11 @@ function findNeighborsInIds(
 export function getCachedDigestNeighbors(
   articleId: string,
   requestedWindowDays?: number | null,
+  filters?: {
+    query?: string | null;
+    clusterId?: string | null;
+    showAll?: boolean;
+  },
 ): { previous: string | null; next: string | null } {
   const db = getDb();
   const caches: DigestCachePayload[] = [];
@@ -1778,6 +1783,10 @@ export function getCachedDigestNeighbors(
     }
   }
 
+  const normalizedQuery = filters?.query?.trim().toLowerCase() || '';
+  const requestedClusterId = filters?.clusterId?.trim() || '';
+  const hasIncludedFilter = Boolean(normalizedQuery || requestedClusterId);
+
   for (const cached of caches) {
     if (!cached?.raw) continue;
     const windowDays = normalizeWindowDays(cached.windowDays);
@@ -1785,17 +1794,18 @@ export function getCachedDigestNeighbors(
       ? cached.generatedAt
       : Date.now();
     const windowStart = windowEnd - windowDays * DAY_MS;
-    const select = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND a.cleared_at IS NULL AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ? ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC`;
+    const select = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND (a.cleared_at IS NULL OR a.id = ?) AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ? ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC`;
     const windowArticles = db
       .prepare(select)
-      .all(windowStart, windowEnd) as DigestArticleRow[];
+      .all(articleId, windowStart, windowEnd) as DigestArticleRow[];
     const allArticles = windowArticles.filter(
       (article) =>
-        !article.cleared_at &&
-        !article.thumbs_down &&
-        !article.rejected &&
-        (!article.hidden ||
-          (Boolean(article.read) && !hasExplicitHide(article.id))),
+        article.id === articleId ||
+        (!article.cleared_at &&
+          !article.thumbs_down &&
+          !article.rejected &&
+          (!article.hidden ||
+            (Boolean(article.read) && !hasExplicitHide(article.id)))),
     );
     const { representatives, clusters } =
       deduplicateDigestArticles(allArticles);
@@ -1819,6 +1829,41 @@ export function getCachedDigestNeighbors(
       clusters,
       [],
     );
+
+    if (hasIncludedFilter) {
+      const matchedCluster = requestedClusterId
+        ? digestResult.clusters.find(
+            (cluster) =>
+              cluster.representativeId === requestedClusterId ||
+              cluster.id === requestedClusterId ||
+              cluster.articleIds.includes(requestedClusterId),
+          )
+        : null;
+      const clusterIds = matchedCluster
+        ? new Set(matchedCluster.articleIds)
+        : requestedClusterId
+          ? new Set([requestedClusterId])
+          : null;
+      const filteredIncludedIds = digestResult.allArticles
+        .filter((article) => {
+          if (article.id === articleId) {
+            if (clusterIds && !clusterIds.has(article.id)) return false;
+            if (!normalizedQuery) return true;
+            return `${article.title} ${article.feed_title || ''}`
+              .toLowerCase()
+              .includes(normalizedQuery);
+          }
+          if (clusterIds && !clusterIds.has(article.id)) return false;
+          if (!normalizedQuery) return true;
+          return `${article.title} ${article.feed_title || ''}`
+            .toLowerCase()
+            .includes(normalizedQuery);
+        })
+        .map((item) => item.id);
+      const filteredMatch = findNeighborsInIds(filteredIncludedIds, articleId);
+      if (filteredMatch) return filteredMatch;
+      continue;
+    }
 
     const rankedIds = [
       ...(digestResult.briefing?.topSignal || digestResult.topStories || []),
