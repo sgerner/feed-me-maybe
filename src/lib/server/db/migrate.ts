@@ -752,6 +752,20 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 14,
+    name: 'ai_cache_lookup_and_status_indexes',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_url
+          ON articles(url);
+        CREATE INDEX IF NOT EXISTS idx_articles_normalized_title
+          ON articles(LOWER(TRIM(title)));
+        CREATE INDEX IF NOT EXISTS idx_article_ai_metadata_status_recency
+          ON article_ai_metadata(analysis_status, COALESCE(processed_at, created_at) DESC);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -909,6 +923,15 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_feed_url_lookup ON articles(feed_id, url)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_url ON articles(url)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_normalized_title ON articles(LOWER(TRIM(title)))',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_article_ai_metadata_status_recency ON article_ai_metadata(analysis_status, COALESCE(processed_at, created_at) DESC)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_fetch_logs_feed_id ON feed_fetch_logs(feed_id)',

@@ -52,6 +52,8 @@ type CachedAiMetadataRow = {
   likely_user_interest: string | null;
   signals: string | null;
   explanation: string | null;
+  cached_processed_at?: number | null;
+  cached_created_at?: number | null;
 };
 
 export type ProcessArticleTelemetry = {
@@ -137,41 +139,74 @@ function parseCachedStringArray(raw: string | null | undefined): string[] {
   return parseJsonTextArray(raw);
 }
 
+const REUSABLE_METADATA_COLUMNS = `
+  am.summary, am.topics, am.entities, am.content_type,
+  am.ai_relevance_score, am.novelty_score, am.quality_score,
+  am.likely_user_interest, am.signals, am.explanation
+`;
+
+export function buildReusableAnalysisQuery(
+  articleId: string,
+  article: Pick<ArticleAnalysisRow, 'url' | 'title' | 'content'>,
+): { sql: string; params: string[] } {
+  const hasContentMatch = (article.content || '').trim().length > 100;
+  if (!hasContentMatch) {
+    return {
+      sql: `
+        SELECT ${REUSABLE_METADATA_COLUMNS}
+        FROM articles a
+        JOIN article_ai_metadata am ON am.article_id = a.id
+        WHERE a.url = ?
+          AND a.id != ?
+          AND am.analysis_status = 'ready'
+        ORDER BY am.processed_at DESC, am.created_at DESC
+        LIMIT 1
+      `,
+      params: [article.url, articleId],
+    };
+  }
+
+  return {
+    sql: `
+      SELECT ${REUSABLE_METADATA_COLUMNS},
+             am.processed_at AS cached_processed_at,
+             am.created_at AS cached_created_at
+      FROM articles a
+      JOIN article_ai_metadata am ON am.article_id = a.id
+      WHERE a.url = ?
+        AND a.id != ?
+        AND am.analysis_status = 'ready'
+      UNION ALL
+      SELECT ${REUSABLE_METADATA_COLUMNS},
+             am.processed_at AS cached_processed_at,
+             am.created_at AS cached_created_at
+      FROM articles a
+      JOIN article_ai_metadata am ON am.article_id = a.id
+      WHERE LOWER(TRIM(a.title)) = LOWER(TRIM(?))
+        AND a.content = ?
+        AND a.id != ?
+        AND am.analysis_status = 'ready'
+      ORDER BY cached_processed_at DESC, cached_created_at DESC
+      LIMIT 1
+    `,
+    params: [
+      article.url,
+      articleId,
+      article.title || '',
+      article.content || '',
+      articleId,
+    ],
+  };
+}
+
 function findReusableAnalysis(
   articleId: string,
   article: ArticleAnalysisRow,
 ): Partial<ArticleScore> | null {
   const db = getDb();
-  const hasContentMatch = (article.content || '').trim().length > 100;
-  const cached = db
-    .prepare(
-      `
-        SELECT am.summary, am.topics, am.entities, am.content_type,
-               am.ai_relevance_score, am.novelty_score, am.quality_score,
-               am.likely_user_interest, am.signals, am.explanation
-        FROM article_ai_metadata am
-        JOIN articles a ON a.id = am.article_id
-        WHERE a.id != ?
-          AND am.analysis_status = 'ready'
-          AND (
-            a.url = ?
-            OR (
-              ? = 1
-              AND LOWER(TRIM(a.title)) = LOWER(TRIM(?))
-              AND a.content = ?
-            )
-          )
-        ORDER BY am.processed_at DESC, am.created_at DESC
-        LIMIT 1
-      `,
-    )
-    .get(
-      articleId,
-      article.url,
-      hasContentMatch ? 1 : 0,
-      article.title || '',
-      article.content || '',
-    ) as CachedAiMetadataRow | undefined;
+  const { sql, params } = buildReusableAnalysisQuery(articleId, article);
+  const cached = db.prepare(sql).get(...params) as
+    CachedAiMetadataRow | undefined;
   if (!cached) return null;
 
   return {
