@@ -1121,4 +1121,313 @@ describe('article state foundation', () => {
       beforeCounts,
     );
   });
+
+  it('scopes feed selector counts to active reason and search operators, keeps recovery constrained to hidden/rejected items, and paginates 65 preference_model restores cleanly', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, listRecoveryArticles } =
+      await import('./article-state');
+    const { GET: getStateRecovery } =
+      await import('../../routes/api/article-state/recovery/+server');
+    const { GET: getOfflineArticles } =
+      await import('../../routes/api/offline/articles/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    const insertFeed = db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    );
+    insertFeed.run(
+      'feed-alpha',
+      'https://alpha.example/rss.xml',
+      'Alpha Tech',
+      'Tech',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-open-only',
+      'https://open.example/rss.xml',
+      'Open Only Feed',
+      'Tech',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-culture',
+      'https://culture.example/rss.xml',
+      'Culture Weekly',
+      'Culture',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, categories, published_at, read, saved,
+         hidden, hidden_at, rejected, thumbs_down, rejected_at,
+         fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertInteraction = db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    );
+
+    // Non-hidden unread and saved articles in Tech must NEVER leak into recovery search
+    insertArticle.run(
+      'visible-unread-tech',
+      'feed-alpha',
+      'https://alpha.example/visible-unread',
+      'Visible Unread Tech Story',
+      '["Tech"]',
+      Date.parse('2026-06-01T00:00:00Z'),
+      0,
+      0,
+      0,
+      null,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'visible-saved-tech',
+      'feed-alpha',
+      'https://alpha.example/visible-saved',
+      'Visible Saved Tech Story',
+      '["Tech"]',
+      Date.parse('2026-06-01T00:00:00Z'),
+      0,
+      1,
+      0,
+      null,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+
+    // 65 preference_model items in feed-alpha (Tech)
+    db.transaction(() => {
+      for (let i = 0; i < 65; i += 1) {
+        const id = `alpha-pref-${i.toString().padStart(2, '0')}`;
+        const ts = now - i * 100;
+        insertArticle.run(
+          id,
+          'feed-alpha',
+          `https://alpha.example/${id}`,
+          `Alpha Compiler Note ${i}`,
+          '["Systems"]',
+          Date.parse('2026-05-15T00:00:00Z') - i * 1000,
+          0,
+          i === 0 ? 1 : 0,
+          1,
+          ts,
+          0,
+          0,
+          null,
+          ts,
+          now,
+          now,
+        );
+        insertInteraction.run(
+          `i-${id}`,
+          id,
+          'hide',
+          ts,
+          '{"auto":true,"reason":"preference_model"}',
+        );
+      }
+    })();
+
+    // 3 hide_on_open items in feed-open-only (Tech)
+    for (let i = 0; i < 3; i += 1) {
+      const id = `open-only-${i}`;
+      const ts = now - 10_000 - i * 100;
+      insertArticle.run(
+        id,
+        'feed-open-only',
+        `https://open.example/${id}`,
+        `Opened Tech Brief ${i}`,
+        '["Briefs"]',
+        Date.parse('2026-04-10T00:00:00Z'),
+        1,
+        0,
+        1,
+        ts,
+        0,
+        0,
+        null,
+        ts,
+        now,
+        now,
+      );
+      insertInteraction.run(
+        `i-${id}`,
+        id,
+        'hide',
+        ts,
+        '{"auto":true,"reason":"hide_on_open"}',
+      );
+    }
+
+    // 2 manual_hide items in feed-culture (Culture)
+    for (let i = 0; i < 2; i += 1) {
+      const id = `culture-manual-${i}`;
+      const ts = now - 20_000 - i * 100;
+      insertArticle.run(
+        id,
+        'feed-culture',
+        `https://culture.example/${id}`,
+        `Culture Essay ${i}`,
+        '["Essays"]',
+        Date.parse('2026-03-01T00:00:00Z'),
+        0,
+        0,
+        1,
+        ts,
+        0,
+        0,
+        null,
+        ts,
+        now,
+        now,
+      );
+      insertInteraction.run(`i-${id}`, id, 'hide', ts, '{}');
+    }
+
+    // Feed counts match active reason: feed-open-only shows 0 under actionable and 3 under hide_on_open/all
+    const actionableList = listRecoveryArticles({
+      reason: 'actionable',
+      limit: 50,
+    });
+    expect(actionableList.feeds).toEqual([
+      { id: 'feed-alpha', title: 'Alpha Tech', enabled: true, count: 65 },
+      { id: 'feed-culture', title: 'Culture Weekly', enabled: true, count: 2 },
+      {
+        id: 'feed-open-only',
+        title: 'Open Only Feed',
+        enabled: true,
+        count: 0,
+      },
+    ]);
+
+    const openOnlyUnderActionable = listRecoveryArticles({
+      reason: 'actionable',
+      feedId: 'feed-open-only',
+    });
+    expect(openOnlyUnderActionable.articles).toEqual([]);
+    expect(openOnlyUnderActionable.reasonCounts).toEqual({
+      actionable: 0,
+      all: 3,
+      preference_model: 0,
+      manual_hide: 0,
+      rejected: 0,
+      hide_on_open: 3,
+    });
+
+    // Search operators: category:, feed:, from:, before:, after:, is:unread, is:saved
+    const categoryTech = listRecoveryArticles({
+      reason: 'actionable',
+      q: 'category:Tech',
+      limit: 50,
+    });
+    expect(categoryTech.reasonCounts).toEqual({
+      actionable: 65,
+      all: 68,
+      preference_model: 65,
+      manual_hide: 0,
+      rejected: 0,
+      hide_on_open: 3,
+    });
+    expect(categoryTech.feeds).toEqual([
+      { id: 'feed-alpha', title: 'Alpha Tech', enabled: true, count: 65 },
+      {
+        id: 'feed-open-only',
+        title: 'Open Only Feed',
+        enabled: true,
+        count: 0,
+      },
+    ]);
+
+    const feedAlpha = listRecoveryArticles({
+      reason: 'actionable',
+      q: 'feed:Alpha',
+      limit: 50,
+    });
+    expect(feedAlpha.reasonCounts.actionable).toBe(65);
+    expect(feedAlpha.feeds).toEqual([
+      { id: 'feed-alpha', title: 'Alpha Tech', enabled: true, count: 65 },
+    ]);
+
+    const savedHidden = listRecoveryArticles({
+      reason: 'all',
+      q: 'is:saved',
+    });
+    expect(savedHidden.articles.map((a) => a.id)).toEqual(['alpha-pref-00']);
+
+    const unreadAfterMay = listRecoveryArticles({
+      reason: 'all',
+      q: 'is:unread after:2026-05-01',
+      limit: 100,
+    });
+    expect(unreadAfterMay.articles).toHaveLength(65);
+    expect(
+      unreadAfterMay.articles.some((a) => a.id === 'visible-unread-tech'),
+    ).toBe(false);
+
+    const badOperator = await getStateRecovery({
+      url: new URL('http://localhost/api/article-state/recovery?q=is%3Abogus'),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(badOperator.status).toBe(400);
+
+    // Offline snapshot endpoint preserves hide_reason across savedArticles and recoveryArticles
+    const offlineRes = await getOfflineArticles({
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(offlineRes.status).toBe(200);
+    const offlineJson = (await offlineRes.json()) as {
+      savedArticles: Array<{ id: string; hide_reason: string | null }>;
+      recoveryArticles: Array<{ id: string; hide_reason: string | null }>;
+    };
+    expect(
+      offlineJson.savedArticles.find((a) => a.id === 'alpha-pref-00')
+        ?.hide_reason,
+    ).toBe('preference_model');
+    expect(
+      offlineJson.savedArticles.find((a) => a.id === 'visible-saved-tech')
+        ?.hide_reason,
+    ).toBeNull();
+    expect(
+      offlineJson.recoveryArticles.some(
+        (a) => a.hide_reason === 'preference_model',
+      ),
+    ).toBe(true);
+
+    // Restoring the first 50 of 65 preference_model items allows nextCursor to load the remaining 15
+    const page1 = listRecoveryArticles({
+      reason: 'preference_model',
+      limit: 50,
+    });
+    expect(page1.articles).toHaveLength(50);
+    expect(page1.nextCursor).toBeTruthy();
+
+    applyArticleState({
+      articleIds: page1.articles.map((a) => a.id),
+      action: 'restore',
+    });
+
+    const refilled = listRecoveryArticles({
+      reason: 'preference_model',
+      limit: 50,
+      cursor: page1.nextCursor!,
+    });
+    expect(refilled.articles).toHaveLength(15);
+    expect(refilled.nextCursor).toBeNull();
+    expect(refilled.reasonCounts.preference_model).toBe(15);
+  });
 });

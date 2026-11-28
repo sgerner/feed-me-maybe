@@ -1,15 +1,31 @@
 <script lang="ts">
-  import { getContext, onDestroy, onMount, tick } from 'svelte';
+  import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
   import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
-  import { goto, invalidate } from '$app/navigation';
+  import { afterNavigate, goto, invalidate } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
+    buildRecoveryUrlSearch,
+    compareRecoveryOrder,
+    describeRecoveryEmptyState,
+    effectiveHideReason,
+    EMPTY_COUNTS,
+    parseRecoveryUrlFilters,
+    projectOfflineRecovery,
+    REASON_OPTIONS,
+    toOfflineCacheArticle,
+    type HideReason,
+    type RecoveryArticle,
+    type RecoveryFeedOption,
+    type RecoveryReasonCounts,
+    type RecoveryReasonFilter,
+  } from '#lib/client/recovery.ts';
+  import {
     applyMutationToCachedArticle,
+    cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
-    matchesOfflineVisibility,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
   import {
@@ -19,66 +35,8 @@
     validateStreamOrigin,
   } from '#lib/reader-queue.ts';
 
-  type HideReason =
-    'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open';
-
-  type RecoveryReasonFilter = 'actionable' | 'all' | HideReason;
-
-  type RecoveryReasonCounts = {
-    actionable: number;
-    all: number;
-    preference_model: number;
-    manual_hide: number;
-    rejected: number;
-    hide_on_open: number;
-  };
-
-  type RecoveryFeedOption = {
-    id: string;
-    title: string;
-    enabled: boolean;
-    count: number;
-  };
-
-  type RecoveryArticle = {
-    id: string;
-    title: string;
-    url: string;
-    feedId?: string;
-    feedTitle: string;
-    read: boolean;
-    saved: boolean;
-    hidden: boolean;
-    rejected: boolean;
-    thumbsDown: boolean;
-    hideReason?: HideReason;
-    stateChangedAt?: number | null;
-    cached?: OfflineArticle;
-  };
-
   const MAX_BATCH_RESTORE = 500;
   const PAGE_LIMIT = 50;
-
-  const REASON_OPTIONS: ReadonlyArray<{
-    value: RecoveryReasonFilter;
-    label: string;
-  }> = [
-    { value: 'actionable', label: 'Actionable' },
-    { value: 'preference_model', label: 'Auto-hidden' },
-    { value: 'manual_hide', label: 'Manual' },
-    { value: 'rejected', label: 'Rejected' },
-    { value: 'hide_on_open', label: 'Hidden on open' },
-    { value: 'all', label: 'All' },
-  ];
-
-  const EMPTY_COUNTS: RecoveryReasonCounts = {
-    actionable: 0,
-    all: 0,
-    preference_model: 0,
-    manual_hide: 0,
-    rejected: 0,
-    hide_on_open: 0,
-  };
 
   let articles = $state<RecoveryArticle[]>([]);
   let reasonCounts = $state<RecoveryReasonCounts>({ ...EMPTY_COUNTS });
@@ -99,6 +57,7 @@
   let nextCursor = $state<string | null>(null);
   let offlineFallback = $state(false);
 
+  let lastAppliedUrlSearch: string | null = null;
   let requestSequence = 0;
   let activeController: AbortController | null = null;
   let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -164,12 +123,6 @@
     }
   }
 
-  function effectiveHideReason(article: RecoveryArticle): HideReason {
-    if (article.hideReason) return article.hideReason;
-    if (article.rejected || article.thumbsDown) return 'rejected';
-    return 'manual_hide';
-  }
-
   function reasonBadge(reason: HideReason): {
     label: string;
     classes: string;
@@ -206,15 +159,6 @@
     );
   }
 
-  function matchesActiveReason(
-    reason: HideReason,
-    filter: RecoveryReasonFilter,
-  ): boolean {
-    if (filter === 'all') return true;
-    if (filter === 'actionable') return reason !== 'hide_on_open';
-    return reason === filter;
-  }
-
   function buildLoadedAnnouncement(count: number, cached = false): string {
     const label = reasonFilterLabel(selectedReason).toLowerCase();
     const parts: string[] = [];
@@ -237,40 +181,15 @@
     return `${prefix}${count} ${cachedWord}${label} recovery ${noun}${suffix} loaded.`;
   }
 
-  function parseInitialFiltersFromUrl() {
-    const searchParams = pageStore.url.searchParams;
-    const rawReason = searchParams.get('reason')?.trim().toLowerCase();
-    if (
-      rawReason &&
-      REASON_OPTIONS.some((option) => option.value === rawReason)
-    ) {
-      selectedReason = rawReason as RecoveryReasonFilter;
-    }
-    const rawFeedId = searchParams.get('feedId')?.trim();
-    if (rawFeedId) {
-      selectedFeedId = rawFeedId;
-    }
-    const rawQuery = searchParams.get('q');
-    if (rawQuery !== null) {
-      searchInput = rawQuery;
-      appliedQuery = rawQuery.trim();
-    }
-  }
-
   async function syncUrlFilters() {
-    const params = new SvelteURLSearchParams();
-    if (selectedReason !== 'actionable') {
-      params.set('reason', selectedReason);
-    }
-    if (selectedFeedId) {
-      params.set('feedId', selectedFeedId);
-    }
-    if (appliedQuery.trim()) {
-      params.set('q', appliedQuery.trim());
-    }
-    const queryString = params.toString();
-    const target = `/recovery${queryString ? `?${queryString}` : ''}`;
+    const nextSearch = buildRecoveryUrlSearch({
+      reason: selectedReason,
+      feedId: selectedFeedId,
+      appliedQuery,
+    });
+    const target = `/recovery${nextSearch}`;
     const current = `${pageStore.url.pathname}${pageStore.url.search}`;
+    lastAppliedUrlSearch = nextSearch;
     if (target !== current) {
       try {
         await goto(target, {
@@ -286,77 +205,24 @@
   async function loadCachedRecoveryFallback(): Promise<boolean> {
     try {
       const cached = await getCachedArticles(offlineScope());
-      const hiddenOrRejected = cached.filter(
-        (item) =>
-          item.cleared_at == null &&
-          (matchesOfflineVisibility(item, 'hidden') ||
-            matchesOfflineVisibility(item, 'rejected')),
+      const projected = projectOfflineRecovery(
+        cached,
+        {
+          reason: selectedReason,
+          feedId: selectedFeedId,
+          appliedQuery,
+        },
+        feeds,
       );
-
-      const feedMap: Record<string, RecoveryFeedOption> = Object.create(null);
-      for (const item of hiddenOrRejected) {
-        const id = String(item.feed_id || '');
-        if (!id) continue;
-        const entry =
-          feedMap[id] ||
-          (feedMap[id] = {
-            id,
-            title: item.feed_title || 'Unknown source',
-            enabled: true,
-            count: 0,
-          });
-        entry.count += 1;
-      }
-      feeds = Object.values(feedMap).sort((a, b) =>
-        a.title.localeCompare(b.title),
-      );
-
-      const mapped: RecoveryArticle[] = hiddenOrRejected.map((item) => {
-        const hideReason: HideReason = item.thumbs_down
-          ? 'rejected'
-          : 'manual_hide';
-        return {
-          id: item.id,
-          title: item.title,
-          url: item.url,
-          feedId: item.feed_id ?? undefined,
-          feedTitle: item.feed_title || 'Unknown source',
-          read: Boolean(item.read),
-          saved: Boolean(item.saved),
-          hidden: Boolean(item.hidden),
-          rejected: Boolean(item.thumbs_down),
-          thumbsDown: Boolean(item.thumbs_down),
-          hideReason,
-          stateChangedAt: item.updatedAt,
-          cached: item,
-        };
-      });
-
-      const queryTerm = appliedQuery.trim().toLowerCase();
-      const feedAndQueryMatched = mapped.filter((article) => {
-        if (selectedFeedId && article.feedId !== selectedFeedId) return false;
-        if (!queryTerm) return true;
-        const blob =
-          `${article.title} ${article.feedTitle} ${article.cached?.author || ''} ${article.cached?.summary || ''} ${article.cached?.content || ''}`.toLowerCase();
-        return blob.includes(queryTerm);
-      });
-
-      const nextCounts: RecoveryReasonCounts = { ...EMPTY_COUNTS };
-      for (const item of feedAndQueryMatched) {
-        const reason = effectiveHideReason(item);
-        nextCounts[reason] += 1;
-        nextCounts.all += 1;
-        if (reason !== 'hide_on_open') nextCounts.actionable += 1;
-      }
-      reasonCounts = nextCounts;
-
-      articles = feedAndQueryMatched.filter((item) =>
-        matchesActiveReason(effectiveHideReason(item), selectedReason),
-      );
+      feeds = projected.feeds;
+      reasonCounts = projected.reasonCounts;
+      articles = projected.articles;
       nextCursor = null;
       offlineFallback = true;
-      errorMessage = '';
-      statusAnnouncement = buildLoadedAnnouncement(articles.length, true);
+      errorMessage = projected.errorMessage || '';
+      statusAnnouncement = projected.errorMessage
+        ? projected.errorMessage
+        : buildLoadedAnnouncement(articles.length, true);
       return true;
     } catch {
       return false;
@@ -435,6 +301,12 @@
 
       offlineFallback = false;
       const incoming = payload.articles || [];
+      if (incoming.length > 0) {
+        void cacheArticles(
+          offlineScope(),
+          incoming.map(toOfflineCacheArticle),
+        ).catch(() => undefined);
+      }
       if (append) {
         const existingIds = new SvelteSet(articles.map((item) => item.id));
         const deduped = incoming.filter((item) => !existingIds.has(item.id));
@@ -472,6 +344,9 @@
       );
       if (!append && !isHttpError && (await loadCachedRecoveryFallback())) {
         return;
+      }
+      if (!append) {
+        articles = [];
       }
       errorMessage =
         error instanceof Error ? error.message : 'Recovery failed.';
@@ -615,16 +490,6 @@
     }
   }
 
-  function compareRecoveryOrder(
-    left: RecoveryArticle,
-    right: RecoveryArticle,
-  ): number {
-    const leftTime = left.stateChangedAt ?? 0;
-    const rightTime = right.stateChangedAt ?? 0;
-    if (rightTime !== leftTime) return rightTime - leftTime;
-    return right.id.localeCompare(left.id);
-  }
-
   async function openRecoveryArticle(
     event: MouseEvent,
     article: RecoveryArticle,
@@ -656,7 +521,9 @@
           read: article.read,
           saved: article.saved,
           hidden: article.hidden,
+          rejected: article.rejected,
           thumbs_down: article.thumbsDown,
+          hide_reason: effectiveHideReason(article),
         },
       );
     }
@@ -680,6 +547,14 @@
     }
     articles = articles.filter((item) => !removedSet.has(item.id));
     adjustLocalCounts(removedArticles, -1);
+
+    if (articles.length === 0 && nextCursor && !offlineFallback) {
+      if (navigator.onLine === false) {
+        errorMessage = 'You appear to be offline. Load more when reconnected.';
+      } else {
+        await loadRecovery({ append: true, silent: true });
+      }
+    }
 
     await tick();
     if (
@@ -958,15 +833,84 @@
     return `${days} days ago`;
   }
 
+  $effect(() => {
+    const url = pageStore.url;
+    const pathname = url.pathname;
+    const urlSearch = url.search;
+    if (pathname !== '/recovery') {
+      untrack(() => {
+        requestSequence += 1;
+        activeController?.abort();
+        if (searchDebounceTimer) {
+          clearTimeout(searchDebounceTimer);
+          searchDebounceTimer = null;
+        }
+        lastAppliedUrlSearch = null;
+        loading = false;
+        loadingMore = false;
+      });
+      return;
+    }
+
+    if (lastAppliedUrlSearch === urlSearch) return;
+    lastAppliedUrlSearch = urlSearch;
+    const parsed = parseRecoveryUrlFilters(url.searchParams);
+
+    untrack(() => {
+      if (searchDebounceTimer) {
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = null;
+      }
+
+      selectedReason = parsed.reason;
+      selectedFeedId = parsed.feedId;
+      searchInput = parsed.searchInput;
+      appliedQuery = parsed.appliedQuery;
+      resetPaginationAndSelection();
+      void loadRecovery();
+    });
+  });
+
+  afterNavigate(({ to }) => {
+    if (to?.url.pathname !== '/recovery' || to.url.search !== '') return;
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+    if (
+      selectedReason !== 'actionable' ||
+      selectedFeedId !== '' ||
+      searchInput !== '' ||
+      appliedQuery !== ''
+    ) {
+      selectedReason = 'actionable';
+      selectedFeedId = '';
+      searchInput = '';
+      appliedQuery = '';
+      lastAppliedUrlSearch = '';
+      resetPaginationAndSelection();
+      void loadRecovery();
+    }
+  });
+
   onMount(() => {
-    parseInitialFiltersFromUrl();
-    void loadRecovery();
     const handleOfflineArticleUpdated = (event: Event) => {
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
       if (!updated?.id) return;
-      if (!updated.hidden && !updated.thumbs_down) {
+      if (offlineFallback) {
+        if (!updated.hidden && !updated.thumbs_down && !updated.rejected) {
+          selectedIds.delete(updated.id);
+        }
+        void loadCachedRecoveryFallback();
+        return;
+      }
+      if (!updated.hidden && !updated.thumbs_down && !updated.rejected) {
+        const existing = articles.find((item) => item.id === updated.id);
         selectedIds.delete(updated.id);
         articles = articles.filter((item) => item.id !== updated.id);
+        if (existing) {
+          adjustLocalCounts([existing], -1);
+        }
       }
     };
     window.addEventListener(
@@ -1114,7 +1058,7 @@
     </div>
   </section>
 
-  {#if loading}
+  {#if loading || (loadingMore && articles.length === 0)}
     <div
       class="glass-card flex min-h-48 items-center justify-center p-8"
       aria-busy="true"
@@ -1124,7 +1068,7 @@
         class="h-8 w-8 animate-spin rounded-full border-2 border-secondary-400 border-t-transparent"
       ></div>
     </div>
-  {:else if errorMessage}
+  {:else if errorMessage && !nextCursor && articles.length === 0}
     <div class="glass-card p-8 text-center">
       <p class="text-error-300" role="alert">{errorMessage}</p>
       <button
@@ -1134,55 +1078,45 @@
       >
     </div>
   {:else if articles.length === 0}
+    {@const emptyState = describeRecoveryEmptyState({
+      nextCursor,
+      selectedReason,
+      selectedFeedId,
+      appliedQuery,
+      hideOnOpenCount: reasonCounts.hide_on_open,
+    })}
     <div class="glass-card p-10 text-center">
+      {#if errorMessage}
+        <p class="mb-3 text-sm text-error-300" role="alert">{errorMessage}</p>
+      {/if}
       <p class="text-lg font-semibold text-surface-100" role="status">
-        {#if appliedQuery || selectedFeedId}
-          No matching recovery articles
-        {:else if selectedReason === 'actionable' && reasonCounts.hide_on_open > 0}
-          No actionable hidden or rejected articles
-        {:else}
-          No hidden or rejected articles
-        {/if}
+        {emptyState.heading}
       </p>
       <p class="section-subtitle mt-2">
-        {#if appliedQuery || selectedFeedId}
-          Try adjusting your search query, feed filter, or hide reason.
-        {:else if selectedReason === 'actionable' && reasonCounts.hide_on_open > 0}
-          {reasonCounts.hide_on_open}
-          {reasonCounts.hide_on_open === 1 ? 'article was' : 'articles were'}
-          hidden automatically after opening.
-        {:else}
-          Articles you restore will appear in your feeds again.
-        {/if}
+        {emptyState.subtitle}
       </p>
-      {#if appliedQuery || selectedFeedId || (selectedReason !== 'actionable' && selectedReason !== 'all')}
+      {#if emptyState.showResetFilters || emptyState.showHiddenOnOpen}
         <div class="mt-5 flex flex-wrap justify-center gap-2">
-          <button
-            type="button"
-            class="btn preset-tonal"
-            onclick={resetAllFilters}
-          >
-            Reset filters
-          </button>
-          {#if selectedReason === 'actionable' && reasonCounts.hide_on_open > 0}
+          {#if emptyState.showResetFilters}
             <button
               type="button"
-              class="btn preset-filled-secondary-500"
+              class="btn preset-tonal"
+              onclick={resetAllFilters}
+            >
+              Reset filters
+            </button>
+          {/if}
+          {#if emptyState.showHiddenOnOpen}
+            <button
+              type="button"
+              class="btn {emptyState.showResetFilters
+                ? 'preset-filled-secondary-500'
+                : 'preset-tonal'}"
               onclick={() => handleReasonChange('hide_on_open')}
             >
               Show hidden on open ({reasonCounts.hide_on_open})
             </button>
           {/if}
-        </div>
-      {:else if selectedReason === 'actionable' && reasonCounts.hide_on_open > 0}
-        <div class="mt-5 flex justify-center">
-          <button
-            type="button"
-            class="btn preset-tonal"
-            onclick={() => handleReasonChange('hide_on_open')}
-          >
-            Show hidden on open ({reasonCounts.hide_on_open})
-          </button>
         </div>
       {/if}
     </div>
@@ -1328,18 +1262,21 @@
         </article>
       {/each}
     </div>
+  {/if}
 
-    {#if nextCursor}
-      <div class="flex justify-center py-8">
-        <button
-          type="button"
-          class="btn preset-tonal"
-          disabled={loadingMore || batchRestoring}
-          onclick={() => void loadRecovery({ append: true })}
-        >
-          {loadingMore ? 'Loading…' : 'Load more'}
-        </button>
-      </div>
-    {/if}
+  {#if !loading && nextCursor}
+    <div class="flex flex-col items-center gap-3 py-8">
+      {#if errorMessage && articles.length > 0}
+        <p class="text-sm text-error-300" role="alert">{errorMessage}</p>
+      {/if}
+      <button
+        type="button"
+        class="btn preset-tonal"
+        disabled={loadingMore || batchRestoring}
+        onclick={() => void loadRecovery({ append: true })}
+      >
+        {loadingMore ? 'Loading…' : 'Load more'}
+      </button>
+    </div>
   {/if}
 </div>

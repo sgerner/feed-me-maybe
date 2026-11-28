@@ -15,9 +15,15 @@ export {
   installOfflineSync,
   retryBlockedOfflineMutations,
 } from './outbox';
-export { applyMutationToArticle, matchesOfflineVisibility } from './state';
+export {
+  applyMutationToArticle,
+  isValidOfflineHideReason,
+  matchesOfflineVisibility,
+  resolveOfflineHideReason,
+} from './state';
 export type {
   OfflineArticle,
+  OfflineHideReason,
   OfflineJsonValue,
   OfflineMutationType,
 } from './types';

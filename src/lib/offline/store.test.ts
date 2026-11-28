@@ -320,4 +320,93 @@ describe('offline article cache', () => {
     expect(replaceSpy.mock.calls[1][2]).toHaveLength(0);
     replaceSpy.mockRestore();
   });
+
+  it('preserves hide_reason across recovery snapshots, partial updates, and cached mutations without bumping DB version', async () => {
+    const { OFFLINE_DB_VERSION } = await import('./types');
+    const { applyMutationToCachedArticle } = await import('./store');
+    expect(OFFLINE_DB_VERSION).toBe(1);
+
+    await refreshOfflineArticleBodies('reader', async () =>
+      Response.json({
+        articles: [
+          {
+            id: 'unread-1',
+            url: 'https://example.com/u1',
+            title: 'Unread 1',
+            read: false,
+            hidden: false,
+            offline_rank_score: 90,
+          },
+        ],
+        savedArticles: [],
+        recoveryArticles: [
+          {
+            id: 'open-1',
+            url: 'https://example.com/open-1',
+            title: 'Opened 1',
+            feed_id: 'feed-open',
+            feed_title: 'Open Feed',
+            read: true,
+            hidden: 1,
+            hide_reason: 'hide_on_open',
+            fetched_at: 200,
+          },
+          {
+            id: 'pref-1',
+            url: 'https://example.com/pref-1',
+            title: 'Auto Hidden 1',
+            feed_id: 'feed-alpha',
+            feed_title: 'Alpha',
+            read: false,
+            hidden: 1,
+            hide_reason: 'preference_model',
+            fetched_at: 100,
+          },
+        ],
+      }),
+    );
+
+    // Partial reader cache update without hide_reason preserves preference_model
+    await cacheArticles('reader', [
+      {
+        id: 'pref-1',
+        url: 'https://example.com/pref-1',
+        title: 'Auto Hidden 1',
+        content: '<p>Upgraded reader body</p>',
+        read: true,
+        saved: false,
+        hidden: true,
+        thumbs_up: false,
+        thumbs_down: false,
+      },
+    ]);
+
+    await applyMutationToCachedArticle('reader', 'pref-1', 'save');
+
+    const cached = await getCachedArticles('reader');
+    const pref = cached.find((item) => item.id === 'pref-1');
+    const opened = cached.find((item) => item.id === 'open-1');
+    expect(pref).toMatchObject({
+      id: 'pref-1',
+      read: true,
+      saved: true,
+      hidden: true,
+      hide_reason: 'preference_model',
+      content: '<p>Upgraded reader body</p>',
+    });
+    expect(opened).toMatchObject({
+      id: 'open-1',
+      hidden: true,
+      hide_reason: 'hide_on_open',
+    });
+
+    await applyMutationToCachedArticle('reader', 'pref-1', 'restore');
+    const afterRestore = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'pref-1',
+    );
+    expect(afterRestore).toMatchObject({
+      hidden: false,
+      hide_reason: null,
+    });
+  });
 });
