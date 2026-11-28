@@ -41,6 +41,10 @@
 
 <script lang="ts">
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import {
+    closeDisclosureMenu,
+    disclosureMenu,
+  } from '#lib/utils/disclosure-menu.ts';
   import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
   import { getContext, onMount, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
@@ -808,17 +812,6 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && !e.defaultPrevented) {
-      const openMenu = document.querySelector<HTMLDetailsElement>(
-        '[data-article-overflow][open]',
-      );
-      if (openMenu) {
-        e.preventDefault();
-        openMenu.open = false;
-        return;
-      }
-    }
-
     const key = e.key.toLowerCase();
     if (
       !canTriggerSingleKeyShortcut(e, {
@@ -1300,15 +1293,6 @@
       syncShortcutPreference,
     );
     window.addEventListener('keydown', handleKeydown);
-    const onDocumentPointerDown = (event: PointerEvent) => {
-      const target = event.target as Element | null;
-      if (!target?.closest('[data-article-overflow]')) {
-        document
-          .querySelectorAll<HTMLDetailsElement>('[data-article-overflow]')
-          .forEach((menu) => (menu.open = false));
-      }
-    };
-    document.addEventListener('pointerdown', onDocumentPointerDown);
     scrollContainerEl = document.querySelector('main');
 
     const isOfflineFallback =
@@ -1449,7 +1433,6 @@
         syncShortcutPreference,
       );
       window.removeEventListener('keydown', handleKeydown);
-      document.removeEventListener('pointerdown', onDocumentPointerDown);
       if (scrollContainerEl) {
         scrollContainerEl.removeEventListener('scroll', onScroll);
       }
@@ -2074,6 +2057,9 @@
                 <details
                   class="pointer-events-auto relative"
                   data-article-overflow
+                  use:disclosureMenu={{
+                    groupSelector: '[data-article-overflow]',
+                  }}
                 >
                   <summary
                     class="card-action-btn list-none"
@@ -2105,9 +2091,7 @@
                       aria-label="Hide {article.title}"
                       disabled={isPending}
                       onclick={(e) => {
-                        (e.currentTarget as HTMLElement)
-                          .closest('details')
-                          ?.removeAttribute('open');
+                        closeDisclosureMenu(e.currentTarget);
                         interact(article.id, 'hide');
                       }}
                     >
@@ -2133,9 +2117,7 @@
                       class="article-menu-item"
                       aria-label="Share {article.title}"
                       onclick={(e) => {
-                        (e.currentTarget as HTMLElement)
-                          .closest('details')
-                          ?.removeAttribute('open');
+                        closeDisclosureMenu(e.currentTarget);
                         void shareArticle(article);
                       }}
                     >
@@ -2171,9 +2153,7 @@
                         : 'Mark as read (m)'}
                       disabled={isPending}
                       onclick={(e) => {
-                        (e.currentTarget as HTMLElement)
-                          .closest('details')
-                          ?.removeAttribute('open');
+                        closeDisclosureMenu(e.currentTarget);
                         interact(article.id, article.read ? 'unread' : 'read');
                       }}
                     >
