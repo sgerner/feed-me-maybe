@@ -879,4 +879,175 @@ describe('feed ingester identity and duplicate handling', () => {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
     }
   });
+
+  it('staggers crawl batches within a poll and retries transient failed crawls after cooldown while keeping permanent failures blocked', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const {
+      ARTICLE_CRAWL_BATCH_STAGGER_MS,
+      ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+    ).run('feed-stagger', 'https://example.com/stagger.xml', now, now);
+
+    const items = Array.from({ length: 7 }, (_, index) => ({
+      guid: `stagger-guid-${index}`,
+      url: `https://example.com/stagger/${index}`,
+      title: `Stagger Story ${index}`,
+      summary: 'Short RSS teaser.',
+      content: '<p>Short RSS teaser.</p>',
+      categories: [] as string[],
+    }));
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items,
+    });
+
+    const firstPoll = await ingestFeed({ feedId: 'feed-stagger', force: true });
+    expect(firstPoll.success).toBe(true);
+    expect(firstPoll.articlesNew).toBe(7);
+
+    const scheduledRows = db
+      .prepare(
+        `SELECT scheduled_at, created_at, json_extract(payload, '$.articleId') AS article_id
+         FROM jobs
+         WHERE type = 'article_crawl'
+         ORDER BY scheduled_at ASC, rowid ASC`,
+      )
+      .all() as Array<{
+      scheduled_at: number;
+      created_at: number;
+      article_id: string;
+    }>;
+    expect(scheduledRows).toHaveLength(7);
+    const baseScheduled = scheduledRows[0]!.scheduled_at;
+    expect(scheduledRows.map((r) => r.scheduled_at - baseScheduled)).toEqual([
+      0,
+      0,
+      0,
+      ARTICLE_CRAWL_BATCH_STAGGER_MS,
+      ARTICLE_CRAWL_BATCH_STAGGER_MS,
+      ARTICLE_CRAWL_BATCH_STAGGER_MS,
+      ARTICLE_CRAWL_BATCH_STAGGER_MS * 2,
+    ]);
+
+    // Simulate one transient failure and one permanent failure, then verify poll reconciliation
+    const transientArticleId = scheduledRows[0]!.article_id;
+    const permanentArticleId = scheduledRows[1]!.article_id;
+    db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+
+    const transientFailedAt = Date.now();
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('transient-fail', 'article_crawl', 'failed', ?, ?, 'HTTP error 503', 3, 3, ?, ?),
+              ('permanent-fail', 'article_crawl', 'failed', ?, ?, 'HTTP error 404', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: transientArticleId,
+        feedId: 'feed-stagger',
+      }),
+      JSON.stringify({
+        retryable: true,
+        permanent: false,
+        httpStatus: 503,
+        cooldownUntil: transientFailedAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+      }),
+      transientFailedAt,
+      transientFailedAt,
+      JSON.stringify({
+        articleId: permanentArticleId,
+        feedId: 'feed-stagger',
+      }),
+      JSON.stringify({
+        retryable: false,
+        permanent: true,
+        httpStatus: 404,
+      }),
+      transientFailedAt - ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS * 4,
+      transientFailedAt - ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS * 4,
+    );
+
+    // Poll while transient failure is still cooling down -> neither transient nor permanent re-queues
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: items.slice(0, 2),
+    });
+    await ingestFeed({ feedId: 'feed-stagger', force: true });
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .all(transientArticleId),
+    ).toEqual([{ status: 'failed' }]);
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .all(permanentArticleId),
+    ).toEqual([{ status: 'failed' }]);
+
+    // Expire transient cooldown -> next poll re-queues transient article and leaves permanent failure blocked
+    const expiredAt = Date.now() - ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS - 10_000;
+    db.prepare(
+      `UPDATE jobs SET completed_at = ?, result = ? WHERE id = 'transient-fail'`,
+    ).run(
+      expiredAt,
+      JSON.stringify({
+        retryable: true,
+        permanent: false,
+        httpStatus: 503,
+        cooldownUntil: expiredAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+      }),
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: items.slice(0, 2),
+    });
+    await ingestFeed({ feedId: 'feed-stagger', force: true });
+
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .all(transientArticleId),
+    ).toEqual([{ status: 'queued' }]);
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .all(permanentArticleId),
+    ).toEqual([{ status: 'failed' }]);
+
+    const pubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValueOnce({
+        title: 'Stagger Story 0',
+        content:
+          '<p>Recovered full publisher text after transient 503 cooldown expired during poll reconciliation.</p>',
+        imageUrl: undefined,
+      });
+    try {
+      await runDueJobs({ now: Date.now() + 1_000, maxJobs: 4 });
+      const upgradedContent = db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .pluck()
+        .get(transientArticleId) as string;
+      expect(upgradedContent).toContain('Recovered full publisher text');
+    } finally {
+      pubSpy.mockRestore();
+    }
+  });
 });

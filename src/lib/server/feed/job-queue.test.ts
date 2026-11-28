@@ -1950,4 +1950,352 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('retries transient 429 Retry-After, 503, DNS, and timeout crawl errors with backoff and logs jobs.worker only when exhausted', async () => {
+    const dns = (await import('node:dns/promises')).default;
+    const {
+      ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+      enqueueArticleCrawl,
+      getJob,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 95_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-transient-crawl',
+      'https://transient-crawl.example/rss',
+      'Transient Crawl Feed',
+      now,
+      now,
+    );
+
+    const insertTeaser = (id: string, slug: string) => {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-transient-crawl', ?, ?, 'Short teaser.', '<p>Short teaser.</p>', ?, ?, ?)`,
+      ).run(
+        id,
+        `https://transient-crawl.example/${slug}`,
+        `Post ${slug}`,
+        now,
+        now,
+        now,
+      );
+    };
+    insertTeaser('art-429', 'rate-limited');
+    insertTeaser('art-dns-timeout', 'flaky-net');
+    insertTeaser('art-503-exhaust', 'overload');
+
+    const fullHtml = `<!doctype html><html><head><title>Recovered Full Story</title></head><body><article><p>${'Recovered full body paragraph with substantial text for extraction. '.repeat(12)}</p></article></body></html>`;
+
+    let dnsFailOnce = true;
+    const dnsSpy = vi
+      .spyOn(dns, 'lookup')
+      .mockImplementation(async (hostname: string) => {
+        if (hostname === 'transient-crawl.example' && dnsFailOnce) {
+          dnsFailOnce = false;
+          throw Object.assign(new Error('getaddrinfo EAI_AGAIN'), {
+            code: 'EAI_AGAIN',
+          });
+        }
+        return [{ address: '93.184.216.34', family: 4 }] as never;
+      });
+
+    let rateLimitedCalls = 0;
+    let flakyNetFetchCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/rate-limited')) {
+        rateLimitedCalls += 1;
+        if (rateLimitedCalls === 1) {
+          return new Response('Too Many Requests', {
+            status: 429,
+            headers: {
+              'Content-Type': 'text/html',
+              'Retry-After': '45',
+            },
+          });
+        }
+        return new Response(fullHtml, {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        });
+      }
+      if (url.endsWith('/flaky-net')) {
+        flakyNetFetchCalls += 1;
+        if (flakyNetFetchCalls === 1) {
+          throw new DOMException(
+            'The operation was aborted due to timeout',
+            'TimeoutError',
+          );
+        }
+        return new Response(fullHtml, {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response('Service Unavailable', {
+        status: 503,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      // 1. DNS failure on attempt 1 -> timeout on attempt 2 -> recovers on attempt 3 without worker error logs
+      const flakyJob = enqueueArticleCrawl('art-dns-timeout', {
+        feedId: 'feed-transient-crawl',
+        now,
+      })!;
+      await runDueJobs({ now: now + 10, maxJobs: 1 });
+      const afterDns = getJob(flakyJob.id)!;
+      expect(afterDns.status).toBe('queued');
+      expect(afterDns.attempts).toBe(1);
+      expect(afterDns.maxAttempts).toBe(3);
+      expect(afterDns.result).toMatchObject({
+        retryable: true,
+      });
+      expect(afterDns.result).not.toHaveProperty('httpStatus');
+
+      await runDueJobs({
+        now: (afterDns.scheduledAt ?? now) + 10,
+        maxJobs: 1,
+      });
+      const afterTimeout = getJob(flakyJob.id)!;
+      expect(afterTimeout.status).toBe('queued');
+      expect(afterTimeout.attempts).toBe(2);
+      expect(afterTimeout.result).toMatchObject({
+        retryable: true,
+      });
+      expect(afterTimeout.result).not.toHaveProperty('httpStatus');
+
+      await runDueJobs({
+        now: (afterTimeout.scheduledAt ?? now) + 10,
+        maxJobs: 1,
+      });
+      expect(getJob(flakyJob.id)?.status).toBe('completed');
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get('art-dns-timeout'),
+      ).toContain('Recovered full body paragraph');
+
+      // 2. 429 with Retry-After: 45 honors upstream deadline before retrying
+      const realNow = Date.now();
+      const rateJob = enqueueArticleCrawl('art-429', {
+        feedId: 'feed-transient-crawl',
+        now: realNow,
+      })!;
+      await runDueJobs({ now: realNow + 10, maxJobs: 1 });
+      const after429 = getJob(rateJob.id)!;
+      expect(after429.status).toBe('queued');
+      expect(after429.attempts).toBe(1);
+      expect(after429.scheduledAt).toBeGreaterThanOrEqual(realNow + 44_000);
+      expect(after429.result).toMatchObject({
+        retryable: true,
+        httpStatus: 429,
+      });
+
+      await runDueJobs({
+        now: (after429.scheduledAt ?? realNow) + 10,
+        maxJobs: 1,
+      });
+      expect(getJob(rateJob.id)?.status).toBe('completed');
+
+      // Neither transient retry sequence logged an app error
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM app_error_logs WHERE source = 'jobs.worker'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+
+      // 3. Persistent 503 exhausts all 3 attempts, records cooldown metadata, and logs once on exhaustion
+      const exhaustJob = enqueueArticleCrawl('art-503-exhaust', {
+        feedId: 'feed-transient-crawl',
+        now,
+      })!;
+      await runDueJobs({ now: now + 10, maxJobs: 1 });
+      const attempt1 = getJob(exhaustJob.id)!;
+      expect(attempt1.status).toBe('queued');
+      expect(attempt1.attempts).toBe(1);
+
+      await runDueJobs({
+        now: (attempt1.scheduledAt ?? now) + 10,
+        maxJobs: 1,
+      });
+      const attempt2 = getJob(exhaustJob.id)!;
+      expect(attempt2.status).toBe('queued');
+      expect(attempt2.attempts).toBe(2);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM app_error_logs WHERE source = 'jobs.worker'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+
+      const finalRunAt = (attempt2.scheduledAt ?? now) + 10;
+      await runDueJobs({ now: finalRunAt, maxJobs: 1 });
+      const exhausted = getJob(exhaustJob.id)!;
+      expect(exhausted.status).toBe('failed');
+      expect(exhausted.attempts).toBe(3);
+      expect(exhausted.result).toMatchObject({
+        retryable: true,
+        permanent: false,
+        httpStatus: 503,
+        cooldownUntil: finalRunAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+      });
+
+      const workerLogs = db
+        .prepare(
+          "SELECT message, details FROM app_error_logs WHERE source = 'jobs.worker'",
+        )
+        .all() as Array<{ message: string; details: string }>;
+      expect(workerLogs).toHaveLength(1);
+      expect(JSON.parse(workerLogs[0].details)).toMatchObject({
+        jobId: exhaustJob.id,
+        jobType: 'article_crawl',
+        disposition: 'failed',
+        feedId: 'feed-transient-crawl',
+        articleId: 'art-503-exhaust',
+        httpStatus: 503,
+        attempts: 3,
+      });
+    } finally {
+      dnsSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('fails permanent 404, 410, challenge, and unextractable HTML crawls immediately on attempt 1', async () => {
+    const dns = (await import('node:dns/promises')).default;
+    const { enqueueArticleCrawl, getJob, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 96_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-perm-crawl',
+      'https://perm-crawl.example/rss',
+      'Permanent Crawl Feed',
+      now,
+      now,
+    );
+
+    const cases = [
+      { id: 'art-404', slug: 'missing', expectedStatus: 404 },
+      { id: 'art-410', slug: 'gone', expectedStatus: 410 },
+      { id: 'art-cf', slug: 'challenge', expectedStatus: undefined },
+      { id: 'art-empty', slug: 'empty', expectedStatus: undefined },
+    ];
+    for (const item of cases) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-perm-crawl', ?, ?, 'Teaser', '<p>Teaser</p>', ?, ?, ?)`,
+      ).run(
+        item.id,
+        `https://perm-crawl.example/${item.slug}`,
+        `Post ${item.slug}`,
+        now,
+        now,
+        now,
+      );
+    }
+
+    const dnsSpy = vi
+      .spyOn(dns, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/missing')) {
+        return new Response('Not Found', {
+          status: 404,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
+      if (url.endsWith('/gone')) {
+        return new Response('Gone', {
+          status: 410,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
+      if (url.endsWith('/challenge')) {
+        return new Response(
+          '<!doctype html><html><head><title>Just a moment...</title></head><body>Enable JavaScript and cookies to continue cf-chl-bypass</body></html>',
+          { status: 200, headers: { 'Content-Type': 'text/html' } },
+        );
+      }
+      return new Response(
+        '<!doctype html><html><head><title>Empty</title></head><body><div></div></body></html>',
+        { status: 200, headers: { 'Content-Type': 'text/html' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const jobs = cases.map((item, index) => ({
+        ...item,
+        job: enqueueArticleCrawl(item.id, {
+          feedId: 'feed-perm-crawl',
+          now: now + index,
+        })!,
+      }));
+
+      await runDueJobs({ now: now + 100, maxJobs: 10 });
+
+      for (const entry of jobs) {
+        const settled = getJob(entry.job.id)!;
+        expect(settled.status).toBe('failed');
+        expect(settled.attempts).toBe(1);
+        expect(settled.result).toMatchObject({
+          retryable: false,
+          permanent: true,
+          ...(entry.expectedStatus !== undefined
+            ? { httpStatus: entry.expectedStatus }
+            : {}),
+        });
+        if (entry.expectedStatus === undefined) {
+          expect(settled.result).not.toHaveProperty('httpStatus');
+        }
+        expect(settled.result).not.toHaveProperty('cooldownUntil');
+      }
+
+      const logs = db
+        .prepare(
+          "SELECT details FROM app_error_logs WHERE source = 'jobs.worker' ORDER BY created_at ASC",
+        )
+        .all() as Array<{ details: string }>;
+      expect(logs).toHaveLength(4);
+      const loggedArticles = logs.map((row) => JSON.parse(row.details));
+      expect(loggedArticles).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            feedId: 'feed-perm-crawl',
+            articleId: 'art-404',
+            httpStatus: 404,
+          }),
+          expect.objectContaining({
+            feedId: 'feed-perm-crawl',
+            articleId: 'art-410',
+            httpStatus: 410,
+          }),
+        ]),
+      );
+    } finally {
+      dnsSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
 });

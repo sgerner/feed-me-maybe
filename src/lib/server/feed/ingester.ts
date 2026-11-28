@@ -35,9 +35,12 @@ import { broadcast } from '#lib/server/realtime.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import {
+  ARTICLE_CRAWL_BATCH_STAGGER_MS,
   enqueueAiProcess,
   enqueueArticleCrawl,
   enqueueJevProcess,
+  MAX_CONCURRENT_ARTICLE_CRAWLS,
+  shouldBlockAutomaticArticleCrawl,
 } from '#lib/server/feed/job-queue.ts';
 import { normalizeFeedUrl } from '#lib/server/feed-management.ts';
 import crypto from 'node:crypto';
@@ -55,6 +58,7 @@ interface IngestResult {
   skipped?: boolean;
   status?: 'completed' | 'already_running';
   error?: string;
+  httpStatus?: number;
   retryAt?: number;
   permanentFailure?: boolean;
   feedTitle?: string;
@@ -354,6 +358,7 @@ export async function ingestFeed(
         articlesFound: 0,
         articlesNew: 0,
         error: fetchResult.error,
+        httpStatus: fetchResult.httpStatus,
         retryAt: fetchResult.retryAt,
         permanentFailure: Boolean(
           fetchResult.permanentFailure || fetchResult.httpStatus === 410,
@@ -460,7 +465,22 @@ export function commitFetchedFeedResult(options: {
     }
 
     let articlesNew = 0;
+    let crawlBatchQueued = 0;
     const batchFetchedAt = Date.now();
+    const queueStaggeredArticleCrawl = (targetArticleId: string) => {
+      const scheduledAt =
+        batchFetchedAt +
+        Math.floor(crawlBatchQueued / MAX_CONCURRENT_ARTICLE_CRAWLS) *
+          ARTICLE_CRAWL_BATCH_STAGGER_MS;
+      const queuedJob = enqueueArticleCrawl(targetArticleId, {
+        feedId,
+        now: batchFetchedAt,
+        scheduledAt,
+      });
+      if (queuedJob) {
+        crawlBatchQueued += 1;
+      }
+    };
     type ExistingArticle = {
       id: string;
       url: string;
@@ -844,22 +864,15 @@ export function commitFetchedFeedResult(options: {
         !existing.hidden && !existing.rejected && !existing.thumbs_down;
 
       if (queueFullTextCrawl && existingVisible && !existing.read) {
-        const hasPriorCrawl = db
-          .prepare(
-            `SELECT 1 FROM jobs
-             WHERE type = 'article_crawl'
-               AND CASE WHEN json_valid(payload) = 1
-                        THEN json_extract(payload, '$.articleId') END = ?
-             LIMIT 1`,
-          )
-          .get(existing.id);
-        if (!hasPriorCrawl) {
+        if (
+          !shouldBlockAutomaticArticleCrawl(existing.id, batchFetchedAt, db)
+        ) {
           const currentRow = readExistingContent.get(existing.id) as
             { content: string | null } | undefined;
           const currentPlainLen = stripHtml(currentRow?.content || '').length;
           const summaryPlainLen = stripHtml(existing.summary || '').length;
           if (currentPlainLen <= summaryPlainLen) {
-            enqueueArticleCrawl(existing.id, { feedId });
+            queueStaggeredArticleCrawl(existing.id);
           }
         }
       }
@@ -1021,7 +1034,7 @@ export function commitFetchedFeedResult(options: {
         !visibility?.rejected &&
         !visibility?.thumbs_down;
       if (isVisible && queueFullTextCrawl) {
-        enqueueArticleCrawl(articleId, { feedId });
+        queueStaggeredArticleCrawl(articleId);
       }
       if (
         isVisible &&

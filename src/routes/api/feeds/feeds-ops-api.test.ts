@@ -691,4 +691,265 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
   });
+
+  it('clears failed article_crawl lockouts for unread teasers when use_proxy, css_selector, or fetch_full_text changes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, use_proxy, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 0, 0, ?, ?, ?), (?, ?, ?, 1, 0, 1, ?, ?, ?)',
+    ).run(
+      'feed-lockout-clear',
+      'https://lockout-clear.example/rss',
+      'Lockout Clear Feed',
+      '',
+      now,
+      now,
+      'feed-other-keep',
+      'https://other-keep.example/rss',
+      'Other Feed',
+      '',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, fetched_at, created_at, updated_at)
+       VALUES ('art-unread-teaser', 'feed-lockout-clear', 'https://lockout-clear.example/1', 'Unread Teaser', 'Teaser', '<p>Teaser</p>', 0, ?, ?, ?),
+              ('art-read-teaser', 'feed-lockout-clear', 'https://lockout-clear.example/2', 'Read Teaser', 'Teaser', '<p>Teaser</p>', 1, ?, ?, ?),
+              ('art-other-feed', 'feed-other-keep', 'https://other-keep.example/1', 'Other Unread', 'Teaser', '<p>Teaser</p>', 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now);
+
+    const seedFailedJobs = () => {
+      db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+         VALUES ('fail-unread', 'article_crawl', 'failed', ?, '{"retryable":false,"httpStatus":403}', 'HTTP error 403', 1, 3, ?, ?),
+                ('fail-read', 'article_crawl', 'failed', ?, '{"retryable":false,"httpStatus":403}', 'HTTP error 403', 1, 3, ?, ?),
+                ('done-unread', 'article_crawl', 'completed', ?, '{"upgraded":true}', '', 1, 3, ?, ?),
+                ('fail-other', 'article_crawl', 'failed', ?, '{"retryable":false,"httpStatus":403}', 'HTTP error 403', 1, 3, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'art-unread-teaser',
+          feedId: 'feed-lockout-clear',
+        }),
+        now,
+        now,
+        JSON.stringify({
+          articleId: 'art-read-teaser',
+          feedId: 'feed-lockout-clear',
+        }),
+        now,
+        now,
+        JSON.stringify({
+          articleId: 'art-unread-teaser',
+          feedId: 'feed-lockout-clear',
+        }),
+        now,
+        now,
+        JSON.stringify({
+          articleId: 'art-other-feed',
+          feedId: 'feed-other-keep',
+        }),
+        now,
+        now,
+      );
+    };
+
+    // 1. fetch_full_text change clears failed crawl for unread teaser only
+    seedFailedJobs();
+    const fullTextRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { fetch_full_text: true },
+        { id: 'feed-lockout-clear' },
+      ),
+    );
+    expect(fullTextRes.status).toBe(200);
+    expect(
+      db
+        .prepare("SELECT id FROM jobs WHERE type = 'article_crawl' ORDER BY id")
+        .all(),
+    ).toEqual([
+      { id: 'done-unread' },
+      { id: 'fail-other' },
+      { id: 'fail-read' },
+    ]);
+
+    // 2. css_selector change clears failed crawl for unread teaser
+    seedFailedJobs();
+    const selectorRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { css_selector: 'article .story-body' },
+        { id: 'feed-lockout-clear' },
+      ),
+    );
+    expect(selectorRes.status).toBe(200);
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'fail-unread'").get(),
+    ).toBeUndefined();
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'fail-read'").get(),
+    ).toEqual({ id: 'fail-read' });
+
+    // 3. use_proxy change clears failed crawl for unread teaser
+    seedFailedJobs();
+    const proxyRes = await PATCH(
+      requestEvent('PATCH', { use_proxy: true }, { id: 'feed-lockout-clear' }),
+    );
+    expect(proxyRes.status).toBe(200);
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'fail-unread'").get(),
+    ).toBeUndefined();
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'fail-other'").get(),
+    ).toEqual({ id: 'fail-other' });
+  });
+
+  it('caps POST /api/feeds/crawl-retry at 25 active full-text articles, staggers batches, and enforces auth and CSRF', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: crawlRetryPost } = await import('./crawl-retry/+server');
+    const { isValidMutationCsrf } = await import('#lib/server/auth/csrf.ts');
+    const { retryFailedCrawls } = await import('#lib/feeds.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // Unauthenticated requests are rejected with 401
+    const unauthRes = await crawlRetryPost({
+      request: new Request('http://localhost/api/feeds/crawl-retry', {
+        method: 'POST',
+      }),
+      locals: { sessionId: null },
+    } as unknown as Parameters<typeof crawlRetryPost>[0]);
+    expect(unauthRes.status).toBe(401);
+
+    // Invalid limit is rejected with 400
+    const badLimitRes = await crawlRetryPost(
+      requestEvent('POST', { limit: 0 }) as unknown as Parameters<
+        typeof crawlRetryPost
+      >[0],
+    );
+    expect(badLimitRes.status).toBe(400);
+
+    // Cross-site POST without CSRF header is blocked by CSRF guard, while retryFailedCrawls attaches x-csrf-token
+    const crossSiteReq = new Request('http://localhost/api/feeds/crawl-retry', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example',
+        'Sec-Fetch-Site': 'cross-site',
+      },
+    });
+    expect(
+      isValidMutationCsrf(crossSiteReq, 'http://localhost', 'csrf-token-123'),
+    ).toBe(false);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-retry-active', 'https://retry-active.example/rss', 'Active Full Text', 1, 1, ?, ?),
+              ('feed-retry-disabled', 'https://retry-disabled.example/rss', 'Disabled Feed', 0, 1, ?, ?),
+              ('feed-retry-teaser', 'https://retry-teaser.example/rss', 'Teaser Only Feed', 1, 0, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // Seed 30 failed articles on active full-text feed + 2 ineligible failed articles
+    for (let i = 0; i < 30; i += 1) {
+      const artId = `art-retry-${String(i).padStart(2, '0')}`;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-retry-active', ?, ?, 'Teaser', '<p>Teaser</p>', ?, ?, ?)`,
+      ).run(
+        artId,
+        `https://retry-active.example/${i}`,
+        `Story ${i}`,
+        now + i,
+        now + i,
+        now + i,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, 'article_crawl', 'failed', ?, '{"retryable":true,"httpStatus":429}', 'HTTP error 429', 3, 3, ?, ?)`,
+      ).run(
+        `job-fail-${i}`,
+        JSON.stringify({ articleId: artId, feedId: 'feed-retry-active' }),
+        now + i,
+        now + i,
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+       VALUES ('art-disabled', 'feed-retry-disabled', 'https://retry-disabled.example/1', 'Disabled', ?, ?, ?),
+              ('art-no-ft', 'feed-retry-teaser', 'https://retry-teaser.example/1', 'No FT', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-fail-disabled', 'article_crawl', 'failed', '{"articleId":"art-disabled","feedId":"feed-retry-disabled"}', 'HTTP error 503', 3, 3, ?, ?),
+              ('job-fail-no-ft', 'article_crawl', 'failed', '{"articleId":"art-no-ft","feedId":"feed-retry-teaser"}', 'HTTP error 503', 3, 3, ?, ?)`,
+    ).run(now + 100, now + 100, now + 100, now + 100);
+
+    // Invoke via retryFailedCrawls() client helper to verify fetchWithCsrf header forwarding + endpoint cap
+    const prevDoc = globalThis.document;
+    Object.defineProperty(globalThis, 'document', {
+      value: { cookie: 'feed-me-maybe-csrf=csrf-token-123' },
+      configurable: true,
+    });
+    let capturedCsrfHeader: string | null = null;
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const req = new Request(
+          typeof input === 'string'
+            ? `http://localhost${input}`
+            : input.toString(),
+          init,
+        );
+        capturedCsrfHeader = req.headers.get('x-csrf-token');
+        expect(
+          isValidMutationCsrf(req, 'http://localhost', 'csrf-token-123'),
+        ).toBe(true);
+        return crawlRetryPost({
+          request: req,
+          locals: { sessionId: 'test-session' },
+        } as unknown as Parameters<typeof crawlRetryPost>[0]);
+      });
+
+    try {
+      pollerMocks.wakePoller.mockClear();
+      const res = await retryFailedCrawls();
+      expect(capturedCsrfHeader).toBe('csrf-token-123');
+      expect(res).toEqual({ queued: 25, limit: 25 });
+      expect(pollerMocks.wakePoller).toHaveBeenCalledOnce();
+
+      const queuedJobs = db
+        .prepare(
+          "SELECT scheduled_at FROM jobs WHERE type = 'article_crawl' AND status = 'queued' ORDER BY scheduled_at ASC",
+        )
+        .all() as Array<{ scheduled_at: number }>;
+      expect(queuedJobs).toHaveLength(25);
+      // Staggered in batches of 3 by 2_000ms -> 9th batch (index 24) is +16_000ms after batch 0
+      expect(queuedJobs[3].scheduled_at - queuedJobs[0].scheduled_at).toBe(
+        2_000,
+      );
+      expect(queuedJobs[24].scheduled_at - queuedJobs[0].scheduled_at).toBe(
+        16_000,
+      );
+
+      // Remaining 5 active-feed failed jobs + 2 ineligible failed jobs stay untouched until next manual retry
+      const remainingFailed = db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'failed'",
+        )
+        .pluck()
+        .get();
+      expect(remainingFailed).toBe(7);
+    } finally {
+      fetchSpy.mockRestore();
+      Object.defineProperty(globalThis, 'document', {
+        value: prevDoc,
+        configurable: true,
+      });
+    }
+  });
 });

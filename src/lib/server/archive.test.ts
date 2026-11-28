@@ -4,6 +4,7 @@ import {
   extractWithCssSelector,
   fetchArchivedArticle,
   fetchPublisherArticle,
+  fetchPublisherArticleDetailed,
   isCloudflareChallenge,
   isGarbageContent,
   isJinaErrorPayload,
@@ -223,5 +224,167 @@ describe('archive fetching safety and challenge detection', () => {
     );
     expect(ssrfBlocked).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('classifies 408, 425, 429 (with Retry-After), 5xx, DNS failures, and timeouts as retryable and 401/403/404/410/challenges/empty HTML as permanent', async () => {
+    const baseNow = 1_700_000_000_000;
+    const retryDate = 'Wed, 21 Oct 2037 07:28:00 GMT';
+
+    for (const status of [408, 425, 500, 502, 503, 504]) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('Temporary upstream error', { status })),
+      );
+      const res = await fetchPublisherArticleDetailed(
+        'https://93.184.216.34/transient',
+        undefined,
+        undefined,
+        { now: baseNow },
+      );
+      expect(res.article).toBeNull();
+      expect(res.failure).toMatchObject({
+        retryable: true,
+        httpStatus: status,
+        reason: 'http_error',
+      });
+    }
+
+    // 429 with numeric Retry-After seconds
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response('Too Many Requests', {
+            status: 429,
+            headers: { 'Retry-After': '90' },
+          }),
+      ),
+    );
+    const rateLimitedSeconds = await fetchPublisherArticleDetailed(
+      'https://93.184.216.34/rate-limited',
+      undefined,
+      undefined,
+      { now: baseNow },
+    );
+    expect(rateLimitedSeconds.article).toBeNull();
+    expect(rateLimitedSeconds.failure).toEqual({
+      error: 'HTTP error 429',
+      retryable: true,
+      httpStatus: 429,
+      retryAt: baseNow + 90_000,
+      reason: 'http_error',
+    });
+
+    // 429 with HTTP-date Retry-After
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response('Too Many Requests', {
+            status: 429,
+            headers: { 'Retry-After': retryDate },
+          }),
+      ),
+    );
+    const rateLimitedDate = await fetchPublisherArticleDetailed(
+      'https://93.184.216.34/rate-limited-date',
+      undefined,
+      undefined,
+      { now: baseNow },
+    );
+    expect(rateLimitedDate.failure).toMatchObject({
+      retryable: true,
+      httpStatus: 429,
+      retryAt: Date.parse(retryDate),
+    });
+
+    // Timeout
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new DOMException(
+          'The operation was aborted due to timeout',
+          'TimeoutError',
+        );
+      }),
+    );
+    const timedOut = await fetchPublisherArticleDetailed(
+      'https://93.184.216.34/slow',
+    );
+    expect(timedOut.article).toBeNull();
+    expect(timedOut.failure).toMatchObject({
+      retryable: true,
+      reason: 'timeout',
+    });
+
+    // DNS failure
+    vi.spyOn(dns, 'lookup').mockRejectedValueOnce(
+      Object.assign(new Error('queryA EAI_AGAIN example.com'), {
+        code: 'EAI_AGAIN',
+      }),
+    );
+    const dnsFailed = await fetchPublisherArticleDetailed(
+      'https://publisher.example/story',
+    );
+    expect(dnsFailed.article).toBeNull();
+    expect(dnsFailed.failure).toMatchObject({
+      retryable: true,
+      reason: 'dns_failure',
+    });
+
+    // Permanent HTTP statuses (401, 403, 404, 410)
+    for (const status of [401, 403, 404, 410]) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('Permanent failure', { status })),
+      );
+      const permanentHttp = await fetchPublisherArticleDetailed(
+        'https://93.184.216.34/gone',
+      );
+      expect(permanentHttp.article).toBeNull();
+      expect(permanentHttp.failure).toMatchObject({
+        retryable: false,
+        httpStatus: status,
+        reason: 'http_error',
+      });
+      expect(permanentHttp.failure?.retryAt).toBeUndefined();
+    }
+
+    // Challenge HTML and unextractable empty HTML are permanent
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            '<html><body>Just a moment... Enable JavaScript and cookies to continue</body></html>',
+            { status: 200, headers: { 'content-type': 'text/html' } },
+          ),
+      ),
+    );
+    const challengeRes = await fetchPublisherArticleDetailed(
+      'https://93.184.216.34/challenge',
+    );
+    expect(challengeRes.failure).toMatchObject({
+      retryable: false,
+      reason: 'challenge',
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response('<html><body><div></div></body></html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+      ),
+    );
+    const emptyRes = await fetchPublisherArticleDetailed(
+      'https://93.184.216.34/empty',
+    );
+    expect(emptyRes.failure).toMatchObject({
+      retryable: false,
+      reason: 'empty_extraction',
+    });
   });
 });

@@ -7,8 +7,8 @@ import {
 import { getDb } from '#lib/server/db/index.ts';
 import { crawlAndSaveArticleFullText } from '#lib/server/feed/article-crawl.ts';
 import {
-  ARTICLE_CRAWL_JOB_TYPE,
   settleArticleCrawlJob,
+  shouldExtractArticleCrawlInAppMode,
 } from '#lib/server/feed/job-queue.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
@@ -43,30 +43,13 @@ function shouldExtractImmediatelyInAppMode(
   db: ReturnType<typeof getDb>,
   article: Record<string, unknown>,
   articleId: string,
+  now: number,
 ): boolean {
-  const existingJobs = db
-    .prepare(
-      `
-        SELECT status FROM jobs
-        WHERE type = ?
-          AND CASE WHEN json_valid(payload) = 1
-                   THEN json_extract(payload, '$.articleId') END = ?
-        ORDER BY created_at DESC
-      `,
-    )
-    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{ status: string }>;
-
-  if (existingJobs.some((job) => job.status === 'queued')) {
+  const decision = shouldExtractArticleCrawlInAppMode(articleId, now, db);
+  if (decision === 'extract_queued') {
     return true;
   }
-  if (
-    existingJobs.some(
-      (job) =>
-        job.status === 'processing' ||
-        job.status === 'completed' ||
-        job.status === 'failed',
-    )
-  ) {
+  if (decision === 'skip') {
     return false;
   }
 
@@ -111,12 +94,14 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     url.searchParams.get('mode'),
     article.feed_open_mode,
   );
+  const openNow = Date.now();
   if (
     effectiveMode === 'app' &&
-    shouldExtractImmediatelyInAppMode(db, article, params.id)
+    shouldExtractImmediatelyInAppMode(db, article, params.id, openNow)
   ) {
     const outcome = await crawlAndSaveArticleFullText(params.id, {
       interactive: true,
+      now: openNow,
     });
     settleArticleCrawlJob(
       params.id,
@@ -124,12 +109,20 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       {
         feedId: String(article.feed_id || ''),
         recordIfMissing: true,
+        now: openNow,
         result: {
           upgraded: outcome.upgraded,
           status: outcome.status,
           source: 'app_open',
         },
-        ...(outcome.status === 'failed' ? { errorMessage: outcome.error } : {}),
+        ...(outcome.status === 'failed'
+          ? {
+              errorMessage: outcome.error,
+              retryable: outcome.retryable,
+              httpStatus: outcome.httpStatus,
+              retryAt: outcome.retryAt,
+            }
+          : {}),
       },
     );
     if (outcome.status === 'upgraded') {

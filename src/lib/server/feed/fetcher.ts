@@ -332,11 +332,16 @@ function safeHttpUrl(value: unknown, baseUrl: string): string {
   }
 }
 
-export function readRetryAt(value: string | null): number | undefined {
+export function readRetryAt(
+  value: string | null,
+  now = Date.now(),
+): number | undefined {
   if (!value) return undefined;
-  const time = /^\d+$/.test(value)
-    ? Date.now() + Number(value) * 1000
-    : Date.parse(value);
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const time = /^\d+$/.test(trimmed)
+    ? now + Number(trimmed) * 1000
+    : Date.parse(trimmed);
   return Number.isSafeInteger(time) ? time : undefined;
 }
 

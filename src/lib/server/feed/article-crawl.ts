@@ -1,6 +1,9 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
-import { fetchPublisherArticle } from '#lib/server/archive.ts';
+import {
+  fetchPublisherArticle,
+  withPublisherFetchDiagnostics,
+} from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   enqueueAiProcess,
@@ -40,6 +43,9 @@ export type ArticleCrawlOutcome =
       status: 'failed';
       upgraded: false;
       error: string;
+      retryable: boolean;
+      httpStatus?: number;
+      retryAt?: number;
     };
 
 type ArticleCrawlRow = {
@@ -122,6 +128,7 @@ export async function crawlAndSaveArticleFullText(
       status: 'failed',
       upgraded: false,
       error: 'Article has no publisher URL',
+      retryable: false,
     };
   }
 
@@ -129,16 +136,20 @@ export async function crawlAndSaveArticleFullText(
     ? getConfiguredProxyBaseUrl()
     : undefined;
   const cssSelector = initial.feed_css_selector?.trim() || undefined;
-  const extracted = await fetchPublisherArticle(
-    targetUrl,
-    proxyBaseUrl,
-    cssSelector,
+  const { value: extracted, failure } = await withPublisherFetchDiagnostics(
+    () => fetchPublisherArticle(targetUrl, proxyBaseUrl, cssSelector),
+    { now: options.now },
   );
   if (!extracted || !extracted.content?.trim()) {
     return {
       status: 'failed',
       upgraded: false,
-      error: 'Failed to extract full text from publisher',
+      error: failure?.error || 'Failed to extract full text from publisher',
+      retryable: failure?.retryable ?? false,
+      ...(failure?.httpStatus !== undefined
+        ? { httpStatus: failure.httpStatus }
+        : {}),
+      ...(failure?.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
     };
   }
 

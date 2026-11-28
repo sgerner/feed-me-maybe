@@ -477,4 +477,137 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('retries app-mode extraction after transient crawl cooldown expires and skips permanent failures', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-app-cooldown',
+      'https://example.com/cooldown.xml',
+      'Cooldown Feed',
+      'app',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      'art-transient-open',
+      'feed-app-cooldown',
+      'https://example.com/transient-open',
+      'Transient Story',
+      'Short teaser.',
+      '<p>Short teaser.</p>',
+      now,
+      now,
+      now,
+      'art-permanent-open',
+      'feed-app-cooldown',
+      'https://example.com/permanent-open',
+      'Permanent 404 Story',
+      'Short teaser.',
+      '<p>Short teaser.</p>',
+      now,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-transient-open', 'article_crawl', 'failed', ?, ?, 'Publisher request timed out', 3, 3, ?, ?),
+              ('job-permanent-open', 'article_crawl', 'failed', ?, ?, 'HTTP error 404', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-transient-open',
+        feedId: 'feed-app-cooldown',
+      }),
+      JSON.stringify({
+        retryable: true,
+        permanent: false,
+        cooldownUntil: now + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+      }),
+      now,
+      now,
+      JSON.stringify({
+        articleId: 'art-permanent-open',
+        feedId: 'feed-app-cooldown',
+      }),
+      JSON.stringify({
+        retryable: false,
+        permanent: true,
+        httpStatus: 404,
+      }),
+      now - ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS * 3,
+      now - ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS * 3,
+    );
+
+    const spy = vi.spyOn(archiveMod, 'fetchPublisherArticle');
+    try {
+      // 1. During active transient cooldown: skips extraction
+      const duringCooldown = (await load({
+        params: { id: 'art-transient-open' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-transient-open?mode=app'),
+      } as never)) as { article: { content: string } };
+      expect(spy).not.toHaveBeenCalled();
+      expect(duringCooldown.article.content).toBe('<p>Short teaser.</p>');
+
+      // 2. Permanent failure: skips extraction even after cooldown window passes
+      await load({
+        params: { id: 'art-permanent-open' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-permanent-open?mode=app'),
+      } as never);
+      expect(spy).not.toHaveBeenCalled();
+
+      // 3. After transient cooldown expires: retries extraction, upgrades article, and marks crawl job completed
+      const expiredAt =
+        Date.now() - ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS - 5_000;
+      db.prepare(
+        `UPDATE jobs SET completed_at = ?, result = ? WHERE id = 'job-transient-open'`,
+      ).run(
+        expiredAt,
+        JSON.stringify({
+          retryable: true,
+          permanent: false,
+          cooldownUntil: expiredAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+        }),
+      );
+
+      spy.mockResolvedValueOnce({
+        title: 'Transient Story',
+        content:
+          '<p>Full article body recovered on reader app-mode open after transient timeout cooled down.</p>',
+        imageUrl: 'https://example.com/recovered.png',
+      });
+
+      const afterCooldown = (await load({
+        params: { id: 'art-transient-open' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-transient-open?mode=app'),
+      } as never)) as { article: { content: string; image_url: string } };
+
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(afterCooldown.article.content).toContain(
+        'Full article body recovered on reader app-mode open',
+      );
+      expect(
+        db
+          .prepare("SELECT status FROM jobs WHERE id = 'job-transient-open'")
+          .get(),
+      ).toEqual({ status: 'completed' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
