@@ -323,7 +323,8 @@
     };
   });
 
-  async function handleFeedSubscribed() {
+  async function handleFeedSubscribed(createdFeed: Record<string, unknown>) {
+    if (!createdFeed || Object.keys(createdFeed).length === 0) return;
     showAddFeedModal = false;
     addToast('Feed added successfully', 'success');
     // Refresh the page to show the new feed in the sidebar

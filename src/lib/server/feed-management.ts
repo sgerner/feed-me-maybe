@@ -21,11 +21,14 @@ import {
 import { recordAppError } from '#lib/server/logging.ts';
 import { scheduleNextPoll, wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+import crypto from 'node:crypto';
 
 const MIN_POLL_INTERVAL_MINS = 1;
 const MAX_POLL_INTERVAL_MINS = 24 * 60;
 const DISCOVERY_OVERALL_TIMEOUT_MS = 30_000;
 const DISCOVERY_ATTEMPT_TIMEOUT_MS = 15_000;
+export const DISCOVERY_CACHE_TTL_MS = 5 * 60 * 1000;
+export const MAX_DISCOVERY_CACHE_ENTRIES = 64;
 
 export type FeedHealthStatus =
   'healthy' | 'queued' | 'stale' | 'error' | 'fetching' | 'never' | 'disabled';
@@ -502,23 +505,142 @@ export type DiscoveredFeedCandidate = {
   mimeType?: string;
   siteUrl?: string;
   description?: string;
+  useProxy: boolean;
+  autoEnabledProxy: boolean;
+  hasStreamTitle: boolean;
   fetchResult: FetchResult;
 };
 
 const GENERIC_FEED_FORMAT_LABEL =
   /^(?:rss(?:\s*2(?:\.0)?)?|atom(?:\s*1(?:\.0)?)?|json(?:\s*feed)?|xml|feed)$/i;
 
+export function isGenericFeedFormatLabel(value: string): boolean {
+  return GENERIC_FEED_FORMAT_LABEL.test(value.trim());
+}
+
 function resolveDiscoveredCandidateTitle(
   linkTitle: string | undefined,
   feedTitle: string | undefined,
   fallbackUrl: string,
-): string {
+): { title: string; hasStreamTitle: boolean } {
   const trimmedLinkTitle = linkTitle?.trim() || '';
   const trimmedFeedTitle = feedTitle?.trim() || '';
   if (trimmedLinkTitle && !GENERIC_FEED_FORMAT_LABEL.test(trimmedLinkTitle)) {
-    return trimmedLinkTitle;
+    return {
+      title: trimmedLinkTitle,
+      hasStreamTitle: true,
+    };
   }
-  return trimmedFeedTitle || trimmedLinkTitle || fallbackUrl;
+  if (trimmedFeedTitle) {
+    return {
+      title: trimmedFeedTitle,
+      hasStreamTitle: false,
+    };
+  }
+  if (trimmedLinkTitle) {
+    return {
+      title: trimmedLinkTitle,
+      hasStreamTitle: true,
+    };
+  }
+  return {
+    title: fallbackUrl,
+    hasStreamTitle: false,
+  };
+}
+
+type CachedDiscoveryEntry = {
+  token: string;
+  sessionId: string;
+  sourceUrl: string;
+  createdAt: number;
+  expiresAt: number;
+  candidates: Map<string, DiscoveredFeedCandidate>;
+};
+
+const discoveryCandidateCache = new Map<string, CachedDiscoveryEntry>();
+
+function pruneExpiredDiscoveryCache(now: number): void {
+  for (const [token, entry] of discoveryCandidateCache) {
+    if (entry.expiresAt <= now) {
+      discoveryCandidateCache.delete(token);
+    }
+  }
+}
+
+export function cacheDiscoveredFeedCandidates(input: {
+  sessionId: string;
+  sourceUrl: string;
+  candidates: readonly DiscoveredFeedCandidate[];
+  now?: number;
+}): string {
+  const now = input.now ?? Date.now();
+  pruneExpiredDiscoveryCache(now);
+
+  while (discoveryCandidateCache.size >= MAX_DISCOVERY_CACHE_ENTRIES) {
+    const oldestKey = discoveryCandidateCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    discoveryCandidateCache.delete(oldestKey);
+  }
+
+  const token = crypto.randomUUID();
+  const candidateMap = new Map<string, DiscoveredFeedCandidate>();
+  for (const candidate of input.candidates) {
+    candidateMap.set(normalizeFeedUrl(candidate.url), candidate);
+  }
+
+  discoveryCandidateCache.set(token, {
+    token,
+    sessionId: input.sessionId,
+    sourceUrl: input.sourceUrl,
+    createdAt: now,
+    expiresAt: now + DISCOVERY_CACHE_TTL_MS,
+    candidates: candidateMap,
+  });
+
+  return token;
+}
+
+export function getCachedDiscoveryCandidate(input: {
+  token: string;
+  sessionId: string;
+  url: string;
+  now?: number;
+}): DiscoveredFeedCandidate | null {
+  const now = input.now ?? Date.now();
+  pruneExpiredDiscoveryCache(now);
+
+  const trimmedToken = input.token.trim();
+  if (!trimmedToken || !input.sessionId) return null;
+
+  const entry = discoveryCandidateCache.get(trimmedToken);
+  if (!entry) return null;
+  if (entry.sessionId !== input.sessionId) return null;
+  if (entry.expiresAt <= now) {
+    discoveryCandidateCache.delete(trimmedToken);
+    return null;
+  }
+
+  const normalizedUrl = normalizeFeedUrl(input.url);
+  return entry.candidates.get(normalizedUrl) ?? null;
+}
+
+export function deleteCachedDiscovery(token: string, sessionId: string): void {
+  const trimmedToken = token.trim();
+  if (!trimmedToken || !sessionId) return;
+  const entry = discoveryCandidateCache.get(trimmedToken);
+  if (entry && entry.sessionId === sessionId) {
+    discoveryCandidateCache.delete(trimmedToken);
+  }
+}
+
+export function clearDiscoveryCache(): void {
+  discoveryCandidateCache.clear();
+}
+
+export function getDiscoveryCacheSize(now = Date.now()): number {
+  pruneExpiredDiscoveryCache(now);
+  return discoveryCandidateCache.size;
 }
 
 export type DiscoveredFeedSource =
@@ -547,12 +669,14 @@ export async function discoverAndValidateFeedSource(input: {
   proxyBaseUrl?: string;
   requestedUseProxy?: boolean;
   allowProxyFallback?: boolean;
+  discover?: boolean;
 }): Promise<DiscoveredFeedSource> {
   const {
     url,
     proxyBaseUrl,
     requestedUseProxy = false,
     allowProxyFallback = true,
+    discover = true,
   } = input;
   const overallDeadline = AbortSignal.timeout(DISCOVERY_OVERALL_TIMEOUT_MS);
   const nextAttemptDeadline = () =>
@@ -621,13 +745,15 @@ export async function discoverAndValidateFeedSource(input: {
     !useProxy && allowProxyFallback && proxyBaseUrl,
   );
   let result = await fetchFeed(url, {
-    discover: true,
+    discover,
     proxyBaseUrl: useProxy ? proxyBaseUrl : undefined,
-    deadline: canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
+    fallbackProxyBaseUrl: canFallbackToProxy ? proxyBaseUrl : undefined,
+    deadline:
+      discover || !canFallbackToProxy ? overallDeadline : nextAttemptDeadline(),
   });
   if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
     const proxied = await fetchFeed(url, {
-      discover: true,
+      discover,
       proxyBaseUrl,
       deadline: nextAttemptDeadline(),
     });
@@ -655,18 +781,22 @@ export async function discoverAndValidateFeedSource(input: {
       const candidateUrl = normalizeFeedUrl(entry.url);
       if (seenUrls.has(candidateUrl)) continue;
       seenUrls.add(candidateUrl);
+      const resolvedTitle = resolveDiscoveredCandidateTitle(
+        entry.linkTitle,
+        entry.fetchResult.title,
+        candidateUrl,
+      );
       candidates.push({
         url: candidateUrl,
-        title: resolveDiscoveredCandidateTitle(
-          entry.linkTitle,
-          entry.fetchResult.title,
-          candidateUrl,
-        ),
+        title: resolvedTitle.title,
         format: entry.format,
         type: entry.format,
         mimeType: entry.mimeType,
         siteUrl: entry.fetchResult.link,
         description: entry.fetchResult.description,
+        useProxy: Boolean(useProxy || entry.useProxy),
+        autoEnabledProxy: Boolean(autoEnabledProxy || entry.autoEnabledProxy),
+        hasStreamTitle: resolvedTitle.hasStreamTitle,
         fetchResult: entry.fetchResult,
       });
     }
@@ -681,6 +811,9 @@ export async function discoverAndValidateFeedSource(input: {
         type: format,
         siteUrl: result.link,
         description: result.description,
+        useProxy,
+        autoEnabledProxy,
+        hasStreamTitle: false,
         fetchResult: result,
       },
     ];
@@ -692,12 +825,13 @@ export async function discoverAndValidateFeedSource(input: {
     sourceType: 'rss',
     normalizedUrl: primary.url,
     sourceMetadata: '{}',
-    useProxy,
-    autoEnabledProxy,
+    useProxy: primary.useProxy,
+    autoEnabledProxy: primary.autoEnabledProxy,
     fetchResult: primary.fetchResult,
-    defaultTitle:
-      primary.fetchResult.title ||
-      (primary.title !== primary.url ? primary.title : ''),
+    defaultTitle: primary.hasStreamTitle
+      ? primary.title
+      : primary.fetchResult.title ||
+        (primary.title !== primary.url ? primary.title : ''),
     format: primary.format,
     candidates,
   };

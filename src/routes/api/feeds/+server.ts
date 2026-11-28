@@ -8,8 +8,12 @@ import { recordAppError } from '#lib/server/logging.ts';
 import { validateCssSelector } from '#lib/server/archive.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import {
+  cacheDiscoveredFeedCandidates,
+  deleteCachedDiscovery,
   discoverAndValidateFeedSource,
   getAllFeedHealth,
+  getCachedDiscoveryCandidate,
+  isGenericFeedFormatLabel,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -78,6 +82,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     typeof body.category === 'string' ? body.category.trim() : '';
   const requestedTitle =
     typeof body.title === 'string' ? body.title.trim() : '';
+  const discoveryToken =
+    typeof body.discoveryToken === 'string' ? body.discoveryToken.trim() : '';
+  const candidateTitle =
+    typeof body.candidateTitle === 'string' ? body.candidateTitle.trim() : '';
   let title = requestedTitle;
 
   if (!requestedUrl || typeof requestedUrl !== 'string') {
@@ -147,72 +155,141 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
   }
 
-  const discovered = await discoverAndValidateFeedSource({
-    url,
-    proxyBaseUrl,
-  });
-  if (!discovered.ok) {
-    if (discovered.sourceType === 'reddit') {
-      recordAppError({
-        source: 'api.feeds.create',
-        error: new Error(discovered.error || 'Reddit validation failed'),
-        details: {
-          url,
-          proxyConfigured: Boolean(proxyBaseUrl),
-          proxyUsed: discovered.useProxy,
-        },
-        path: '/api/feeds',
-        method: 'POST',
-      });
+  const cachedCandidate = discoveryToken
+    ? getCachedDiscoveryCandidate({
+        token: discoveryToken,
+        sessionId: locals.sessionId,
+        url,
+      })
+    : null;
+
+  let sourceType: 'reddit' | 'rss';
+  let normalizedUrl: string;
+  let sourceMetadata: string;
+  let useProxy: boolean;
+  let fetchResult: typeof cachedCandidate extends null
+    ? never
+    : NonNullable<typeof cachedCandidate>['fetchResult'];
+  let isCustomTitle = Boolean(requestedTitle);
+
+  if (cachedCandidate) {
+    sourceType = 'rss';
+    normalizedUrl = cachedCandidate.url;
+    sourceMetadata = '{}';
+    useProxy = cachedCandidate.useProxy;
+    fetchResult = cachedCandidate.fetchResult;
+    if (normalizedUrl !== url) {
+      const existingNormalized = db
+        .prepare('SELECT id FROM feeds WHERE url = ?')
+        .get(normalizedUrl);
+      if (existingNormalized) {
+        return Response.json(
+          { error: 'Feed URL already exists', field: 'url' },
+          { status: 409 },
+        );
+      }
     }
-    return Response.json(
-      {
-        error: discovered.error,
-        field: 'url',
-      },
-      { status: 422 },
-    );
+    if (!title) {
+      title = cachedCandidate.hasStreamTitle
+        ? cachedCandidate.title
+        : cachedCandidate.fetchResult.title ||
+          (cachedCandidate.title !== cachedCandidate.url
+            ? cachedCandidate.title
+            : '');
+      isCustomTitle = cachedCandidate.hasStreamTitle;
+    }
+  } else {
+    const discovered = await discoverAndValidateFeedSource({
+      url,
+      proxyBaseUrl,
+      discover: !discoveryToken,
+    });
+    if (!discovered.ok) {
+      if (discovered.sourceType === 'reddit') {
+        recordAppError({
+          source: 'api.feeds.create',
+          error: new Error(discovered.error || 'Reddit validation failed'),
+          details: {
+            url,
+            proxyConfigured: Boolean(proxyBaseUrl),
+            proxyUsed: discovered.useProxy,
+          },
+          path: '/api/feeds',
+          method: 'POST',
+        });
+      }
+      return Response.json(
+        {
+          error: discovered.error,
+          field: 'url',
+        },
+        { status: 422 },
+      );
+    }
+
+    if (
+      !discoveryToken &&
+      discovered.sourceType === 'rss' &&
+      discovered.candidates.length > 1
+    ) {
+      const placeholders = discovered.candidates.map(() => '?').join(', ');
+      const existingRows = db
+        .prepare(`SELECT url FROM feeds WHERE url IN (${placeholders})`)
+        .all(
+          ...discovered.candidates.map((candidate) => candidate.url),
+        ) as Array<{
+        url: string;
+      }>;
+      const existingUrls = new Set(existingRows.map((row) => row.url));
+      const nextDiscoveryToken = cacheDiscoveredFeedCandidates({
+        sessionId: locals.sessionId,
+        sourceUrl: url,
+        candidates: discovered.candidates,
+      });
+
+      return Response.json(
+        {
+          discoveryToken: nextDiscoveryToken,
+          candidates: discovered.candidates.map((candidate) => ({
+            url: candidate.url,
+            title: candidate.title,
+            type: candidate.type,
+            format: candidate.format,
+            ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+            ...(candidate.siteUrl ? { siteUrl: candidate.siteUrl } : {}),
+            ...(candidate.description
+              ? { description: candidate.description }
+              : {}),
+            alreadySubscribed: existingUrls.has(candidate.url),
+          })),
+        },
+        { status: 200 },
+      );
+    }
+
+    sourceType = discovered.sourceType;
+    normalizedUrl = discovered.normalizedUrl;
+    sourceMetadata = discovered.sourceMetadata;
+    useProxy = discovered.useProxy;
+    fetchResult = discovered.fetchResult;
+
+    if (!title) {
+      if (
+        discoveryToken &&
+        candidateTitle &&
+        !isGenericFeedFormatLabel(candidateTitle) &&
+        candidateTitle !== normalizedUrl
+      ) {
+        title = candidateTitle;
+        isCustomTitle =
+          candidateTitle !== (fetchResult.title?.trim() || '') ||
+          Boolean(discovered.candidates[0]?.hasStreamTitle);
+      } else {
+        title = discovered.defaultTitle;
+        isCustomTitle = Boolean(discovered.candidates[0]?.hasStreamTitle);
+      }
+    }
   }
-
-  if (discovered.sourceType === 'rss' && discovered.candidates.length > 1) {
-    const placeholders = discovered.candidates.map(() => '?').join(', ');
-    const existingRows = db
-      .prepare(`SELECT url FROM feeds WHERE url IN (${placeholders})`)
-      .all(
-        ...discovered.candidates.map((candidate) => candidate.url),
-      ) as Array<{
-      url: string;
-    }>;
-    const existingUrls = new Set(existingRows.map((row) => row.url));
-
-    return Response.json(
-      {
-        candidates: discovered.candidates.map((candidate) => ({
-          url: candidate.url,
-          title: candidate.title,
-          type: candidate.type,
-          format: candidate.format,
-          ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
-          ...(candidate.siteUrl ? { siteUrl: candidate.siteUrl } : {}),
-          ...(candidate.description
-            ? { description: candidate.description }
-            : {}),
-          alreadySubscribed: existingUrls.has(candidate.url),
-        })),
-      },
-      { status: 200 },
-    );
-  }
-
-  const {
-    sourceType,
-    normalizedUrl,
-    sourceMetadata,
-    useProxy,
-    fetchResult,
-    defaultTitle,
-  } = discovered;
-  if (!title) title = defaultTitle;
 
   try {
     db.transaction(() => {
@@ -228,7 +305,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         id,
         normalizedUrl,
         title || '',
-        requestedTitle ? 1 : 0,
+        isCustomTitle ? 1 : 0,
         fetchResult.description || '',
         fetchResult.link || '',
         fetchResult.imageUrl || '',
@@ -250,7 +327,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       feedId: id,
       fetchResult,
       startedAt: nowMs,
-      customTitle: Boolean(requestedTitle),
+      customTitle: isCustomTitle,
       fetchCountSinceChange: 0,
     });
   } catch (err: unknown) {
@@ -262,6 +339,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
     return Response.json({ error: 'Failed to create feed' }, { status: 500 });
+  }
+
+  if (cachedCandidate && discoveryToken) {
+    deleteCachedDiscovery(discoveryToken, locals.sessionId);
   }
 
   wakePoller();

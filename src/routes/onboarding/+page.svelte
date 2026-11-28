@@ -168,8 +168,10 @@
         onBusyChange={(busy) => {
           loading = busy;
         }}
-        onSuccess={() => {
-          finishFeeds();
+        onSuccess={(createdFeed) => {
+          if (createdFeed && Object.keys(createdFeed).length > 0) {
+            finishFeeds();
+          }
         }}
       />
 

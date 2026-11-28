@@ -40,6 +40,9 @@ describe('POST /api/feeds discovery timeout budgets', () => {
     testDb.reset();
     const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
     const { fetchRedditSource } = await import('#lib/server/sources/reddit.ts');
+    const { clearDiscoveryCache } =
+      await import('#lib/server/feed-management.ts');
+    clearDiscoveryCache();
     vi.mocked(fetchFeed).mockReset();
     vi.mocked(fetchRedditSource).mockReset();
   });
@@ -394,4 +397,280 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       });
     },
   );
+
+  it('confirms cached multi-feed candidates with zero network requests under HTTP 429, saves per-candidate use_proxy and <link title>, and protects stream title across refreshes', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const postsFetchResult = {
+      success: true,
+      subscriptionUrl: 'https://rate-limited.example.com/posts.xml',
+      title: 'Shared Website Name',
+      description: 'Engineering stream',
+      link: 'https://rate-limited.example.com',
+      format: 'rss' as const,
+      etag: '"posts-etag"',
+      items: [
+        {
+          guid: 'rl-post-1',
+          url: 'https://rate-limited.example.com/articles/1',
+          title: 'Cached Article 1',
+          summary: 'Cached summary',
+          content: '<p>Cached body</p>',
+          categories: [],
+        },
+      ],
+    };
+    const commentsFetchResult = {
+      success: true,
+      subscriptionUrl: 'https://rate-limited.example.com/comments.atom',
+      title: 'Shared Website Name',
+      format: 'atom' as const,
+      items: [],
+    };
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      ...postsFetchResult,
+      discoveredFeeds: [
+        {
+          url: 'https://rate-limited.example.com/posts.xml',
+          linkTitle: 'Engineering Articles',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          useProxy: true,
+          autoEnabledProxy: true,
+          fetchResult: postsFetchResult,
+        },
+        {
+          url: 'https://rate-limited.example.com/comments.atom',
+          linkTitle: 'Reader Comments',
+          mimeType: 'application/atom+xml',
+          format: 'atom',
+          useProxy: false,
+          autoEnabledProxy: false,
+          fetchResult: commentsFetchResult,
+        },
+      ],
+    });
+
+    // Any upstream refetch in Step 2 would fail with HTTP 429
+    vi.mocked(fetchFeed).mockResolvedValue({
+      success: false,
+      httpStatus: 429,
+      error: 'HTTP error 429',
+      items: [],
+    });
+
+    const discoverRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://rate-limited.example.com',
+          title: '',
+          category: 'Engineering',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+
+    expect(discoverRes.status).toBe(200);
+    const discoverBody = (await discoverRes.json()) as {
+      discoveryToken: string;
+      candidates: Array<{ url: string; title: string }>;
+    };
+    expect(discoverBody.discoveryToken).toBeTruthy();
+    expect(discoverBody.candidates.map((c) => c.title)).toEqual([
+      'Engineering Articles',
+      'Reader Comments',
+    ]);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+    // Another session cannot consume sess-1's discoveryToken (hits 429 fallback)
+    const wrongSessionRes = await POST({
+      locals: { sessionId: 'sess-other' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://rate-limited.example.com/posts.xml',
+          title: '',
+          discoveryToken: discoverBody.discoveryToken,
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(wrongSessionRes.status).toBe(422);
+
+    const callsBeforeStep2 = vi.mocked(fetchFeed).mock.calls.length;
+
+    // Step 2 for sess-1 confirms cached candidate with ZERO upstream HTTP calls
+    const confirmRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://rate-limited.example.com/posts.xml',
+          title: '',
+          category: 'Engineering',
+          discoveryToken: discoverBody.discoveryToken,
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+
+    expect(confirmRes.status).toBe(201);
+    expect(vi.mocked(fetchFeed).mock.calls.length).toBe(callsBeforeStep2);
+    const confirmedBody = (await confirmRes.json()) as {
+      feed: {
+        id: string;
+        url: string;
+        title: string;
+        custom_title: number;
+        use_proxy: number;
+        category: string;
+      };
+    };
+    expect(confirmedBody.feed).toMatchObject({
+      url: 'https://rate-limited.example.com/posts.xml',
+      title: 'Engineering Articles',
+      custom_title: 1,
+      use_proxy: 1,
+      category: 'Engineering',
+    });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get(confirmedBody.feed.id),
+    ).toBe(1);
+
+    // Future background refresh must preserve advertised <link title> over XML <title>
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      ...postsFetchResult,
+      etag: '"posts-etag-2"',
+      title: 'Shared Website Name',
+    });
+    const refreshResult = await ingestFeed({
+      feedId: confirmedBody.feed.id,
+      force: true,
+    });
+    expect(refreshResult.success).toBe(true);
+    expect(
+      db
+        .prepare('SELECT title, custom_title FROM feeds WHERE id = ?')
+        .get(confirmedBody.feed.id),
+    ).toEqual({
+      title: 'Engineering Articles',
+      custom_title: 1,
+    });
+  });
+
+  it('validates expired discovery tokens in direct feed mode (discover: false) while enforcing public URL checks', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { DISCOVERY_CACHE_TTL_MS } =
+      await import('#lib/server/feed-management.ts');
+
+    // Rejects private URLs on expired/fallback direct requests
+    const privateRes = await POST({
+      locals: { sessionId: 'sess-exp' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'http://127.0.0.1/feed.json',
+          discoveryToken: 'expired-token',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(privateRes.status).toBe(400);
+    expect(fetchFeed).not.toHaveBeenCalled();
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-11-28T12:00:00Z'));
+      const jsonFeed = {
+        success: true,
+        subscriptionUrl: 'https://negotiated.example.com/feed',
+        title: 'Site Default Title',
+        format: 'json' as const,
+        items: [],
+      };
+      const commentsFeed = {
+        success: true,
+        subscriptionUrl: 'https://negotiated.example.com/comments.xml',
+        title: 'Site Default Title',
+        format: 'rss' as const,
+        items: [],
+      };
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        ...jsonFeed,
+        discoveredFeeds: [
+          {
+            url: 'https://negotiated.example.com/feed',
+            linkTitle: 'JSON Articles',
+            mimeType: 'application/feed+json',
+            format: 'json',
+            fetchResult: jsonFeed,
+          },
+          {
+            url: 'https://negotiated.example.com/comments.xml',
+            linkTitle: 'Comments',
+            mimeType: 'application/rss+xml',
+            format: 'rss',
+            fetchResult: commentsFeed,
+          },
+        ],
+      });
+
+      const step1 = await POST({
+        locals: { sessionId: 'sess-exp' },
+        request: new Request('http://localhost/api/feeds', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url: 'https://negotiated.example.com' }),
+        }),
+      } as Parameters<typeof POST>[0]);
+      expect(step1.status).toBe(200);
+      const { discoveryToken } = (await step1.json()) as {
+        discoveryToken: string;
+      };
+
+      // Advance past 5-minute TTL
+      vi.advanceTimersByTime(DISCOVERY_CACHE_TTL_MS + 1_000);
+
+      vi.mocked(fetchFeed).mockImplementationOnce(async (targetUrl, opts) => {
+        expect(targetUrl).toBe('https://negotiated.example.com/feed');
+        expect(opts?.discover).toBe(false);
+        return jsonFeed;
+      });
+
+      const step2 = await POST({
+        locals: { sessionId: 'sess-exp' },
+        request: new Request('http://localhost/api/feeds', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            url: 'https://negotiated.example.com/feed',
+            title: '',
+            candidateTitle: 'JSON Articles',
+            discoveryToken,
+          }),
+        }),
+      } as Parameters<typeof POST>[0]);
+
+      expect(step2.status).toBe(201);
+      const created = (await step2.json()) as {
+        feed: { url: string; title: string; custom_title: number };
+      };
+      expect(created.feed).toMatchObject({
+        url: 'https://negotiated.example.com/feed',
+        title: 'JSON Articles',
+        custom_title: 1,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -42,10 +42,11 @@
   let candidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
   let submittedSiteUrl = $state('');
+  let discoveryToken = $state('');
   let urlInputEl = $state<HTMLInputElement | null>(null);
   let candidateFieldsetEl = $state<HTMLFieldSetElement | null>(null);
 
-  const isSelectingCandidate = $derived(candidates.length > 1);
+  const isSelectingCandidate = $derived(candidates.length > 0);
   const selectedCandidate = $derived(
     candidates.find((candidate) => candidate.url === selectedCandidateUrl) ??
       candidates[0] ??
@@ -77,6 +78,7 @@
     candidates = [];
     selectedCandidateUrl = '';
     submittedSiteUrl = '';
+    discoveryToken = '';
     feedError = '';
     feedUrlInvalid = false;
     await tick();
@@ -91,6 +93,21 @@
     if (!targetUrl || formDisabled) return;
 
     const submittingCandidate = isSelectingCandidate;
+    const trimmedTitle = feedTitle.trim();
+    const requestBody: Record<string, unknown> = {
+      url: targetUrl,
+      title: trimmedTitle,
+      category: feedCategory.trim(),
+    };
+    if (submittingCandidate) {
+      if (discoveryToken) {
+        requestBody.discoveryToken = discoveryToken;
+      }
+      if (!trimmedTitle && selectedCandidate?.title) {
+        requestBody.candidateTitle = selectedCandidate.title;
+      }
+    }
+
     setBusy(true);
     feedError = '';
     feedUrlInvalid = false;
@@ -99,17 +116,14 @@
       const response = await fetchWithCsrf('/api/feeds', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          url: targetUrl,
-          title: feedTitle.trim(),
-          category: feedCategory.trim(),
-        }),
+        body: JSON.stringify(requestBody),
       });
 
       const payload = (await response.json().catch(() => null)) as {
         error?: string;
         field?: string;
         feed?: Record<string, unknown>;
+        discoveryToken?: string;
         candidates?: DiscoveredCandidateOption[];
       } | null;
 
@@ -119,17 +133,17 @@
         return;
       }
 
-      if (
-        !submittingCandidate &&
-        Array.isArray(payload?.candidates) &&
-        payload.candidates.length > 1
-      ) {
+      if (Array.isArray(payload?.candidates) && payload.candidates.length > 0) {
         const discoveredCandidates = payload.candidates;
         const firstUnsubscribed = discoveredCandidates.find(
           (candidate) => !candidate.alreadySubscribed,
         );
         candidates = discoveredCandidates;
         submittedSiteUrl = targetUrl;
+        discoveryToken =
+          typeof payload.discoveryToken === 'string'
+            ? payload.discoveryToken
+            : '';
         selectedCandidateUrl = (firstUnsubscribed ?? discoveredCandidates[0])
           .url;
         setBusy(false);
@@ -145,14 +159,26 @@
         return;
       }
 
+      if (
+        response.status !== 201 ||
+        !payload?.feed ||
+        typeof payload.feed !== 'object'
+      ) {
+        feedError = payload?.error || 'Failed to add feed';
+        setBusy(false);
+        return;
+      }
+
+      const createdFeed = payload.feed;
       feedUrl = '';
       feedTitle = '';
       feedCategory = '';
       candidates = [];
       selectedCandidateUrl = '';
       submittedSiteUrl = '';
+      discoveryToken = '';
       setBusy(false);
-      await onSuccess?.(payload?.feed ?? {});
+      await onSuccess?.(createdFeed);
     } catch {
       feedError = 'Failed to add feed. Check your connection and try again.';
     } finally {

@@ -2,8 +2,12 @@ import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import {
+  cacheDiscoveredFeedCandidates,
+  deleteCachedDiscovery,
   discoverAndValidateFeedSource,
+  getCachedDiscoveryCandidate,
   getFeedHealth,
+  isGenericFeedFormatLabel,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
@@ -82,11 +86,17 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const updates: string[] = [];
   const values: (string | number | boolean | null)[] = [];
   let nextCustomTitle = Boolean(existing.custom_title);
+  let customTitleUpdateIndex = -1;
+  let explicitTitleCleared = false;
   let nextEnabled = Boolean(existing.enabled);
   let useProxyChanged = false;
   let fullTextDisabledNow = false;
   let reEnabled = false;
   let pollIntervalChanged = false;
+  const discoveryToken =
+    typeof body.discoveryToken === 'string' ? body.discoveryToken.trim() : '';
+  const candidateTitle =
+    typeof body.candidateTitle === 'string' ? body.candidateTitle.trim() : '';
 
   if (body.title !== undefined) {
     if (typeof body.title !== 'string') {
@@ -98,12 +108,17 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       // Clearing the title releases custom_title without blanking feeds.title
       // or wiping article_search.feed_title.
       nextCustomTitle = false;
+      explicitTitleCleared = true;
+      customTitleUpdateIndex = updates.length;
       updates.push('custom_title = 0');
     } else if (trimmedTitle !== existingTitle) {
       nextCustomTitle = true;
-      updates.push('title = ?', 'custom_title = 1');
+      updates.push('title = ?');
+      customTitleUpdateIndex = updates.length;
+      updates.push('custom_title = 1');
       values.push(trimmedTitle);
     } else {
+      customTitleUpdateIndex = updates.length;
       updates.push(
         existing.custom_title ? 'custom_title = 1' : 'custom_title = 0',
       );
@@ -235,39 +250,148 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         );
       }
 
-      const discovered = await discoverAndValidateFeedSource({
-        url,
-        proxyBaseUrl,
-        requestedUseProxy,
-        allowProxyFallback: !requestedUseProxy && body.use_proxy === undefined,
-      });
-      if (!discovered.ok) {
-        return Response.json({ error: discovered.error }, { status: 422 });
+      const allowProxyFallback =
+        !requestedUseProxy && body.use_proxy === undefined;
+      const cachedCandidate = discoveryToken
+        ? getCachedDiscoveryCandidate({
+            token: discoveryToken,
+            sessionId: locals.sessionId,
+            url,
+          })
+        : null;
+
+      let resolvedSourceType: 'reddit' | 'rss';
+      let resolvedMetadata = '{}';
+      let resolvedFetchResult: FetchResult;
+      let resolvedAutoEnabledProxy: boolean;
+      let resolvedUseProxy: boolean;
+      let resolvedTitle: string | undefined;
+      let protectStreamTitle: boolean;
+
+      if (cachedCandidate) {
+        url = cachedCandidate.url;
+        resolvedSourceType = 'rss';
+        resolvedFetchResult = cachedCandidate.fetchResult;
+        resolvedAutoEnabledProxy = cachedCandidate.autoEnabledProxy;
+        resolvedUseProxy = cachedCandidate.useProxy;
+        resolvedTitle = cachedCandidate.hasStreamTitle
+          ? cachedCandidate.title
+          : cachedCandidate.fetchResult.title;
+        protectStreamTitle = cachedCandidate.hasStreamTitle;
+      } else {
+        const discovered = await discoverAndValidateFeedSource({
+          url,
+          proxyBaseUrl,
+          requestedUseProxy,
+          allowProxyFallback,
+          discover: !discoveryToken,
+        });
+        if (!discovered.ok) {
+          return Response.json({ error: discovered.error }, { status: 422 });
+        }
+
+        if (
+          !discoveryToken &&
+          discovered.sourceType === 'rss' &&
+          discovered.candidates.length > 1
+        ) {
+          const placeholders = discovered.candidates.map(() => '?').join(', ');
+          const existingRows = db
+            .prepare(
+              `SELECT url FROM feeds WHERE url IN (${placeholders}) AND id != ?`,
+            )
+            .all(
+              ...discovered.candidates.map((candidate) => candidate.url),
+              params.id,
+            ) as Array<{ url: string }>;
+          const existingUrls = new Set(existingRows.map((row) => row.url));
+          const nextDiscoveryToken = cacheDiscoveredFeedCandidates({
+            sessionId: locals.sessionId,
+            sourceUrl: url,
+            candidates: discovered.candidates,
+          });
+
+          return Response.json(
+            {
+              discoveryToken: nextDiscoveryToken,
+              candidates: discovered.candidates.map((candidate) => ({
+                url: candidate.url,
+                title: candidate.title,
+                type: candidate.type,
+                format: candidate.format,
+                ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+                ...(candidate.siteUrl ? { siteUrl: candidate.siteUrl } : {}),
+                ...(candidate.description
+                  ? { description: candidate.description }
+                  : {}),
+                alreadySubscribed: existingUrls.has(candidate.url),
+              })),
+            },
+            { status: 200 },
+          );
+        }
+
+        url = discovered.normalizedUrl;
+        resolvedSourceType = discovered.sourceType;
+        resolvedMetadata = discovered.sourceMetadata;
+        resolvedFetchResult = discovered.fetchResult;
+        resolvedAutoEnabledProxy = discovered.autoEnabledProxy;
+        resolvedUseProxy = discovered.useProxy;
+
+        if (
+          discoveryToken &&
+          candidateTitle &&
+          !isGenericFeedFormatLabel(candidateTitle) &&
+          candidateTitle !== url
+        ) {
+          resolvedTitle = candidateTitle;
+          protectStreamTitle =
+            candidateTitle !== (discovered.fetchResult.title?.trim() || '') ||
+            Boolean(discovered.candidates[0]?.hasStreamTitle);
+        } else if (discovered.candidates[0]?.hasStreamTitle) {
+          resolvedTitle = discovered.candidates[0].title;
+          protectStreamTitle = true;
+        } else {
+          resolvedTitle = discovered.fetchResult.title;
+          protectStreamTitle = false;
+        }
       }
 
-      url = discovered.normalizedUrl;
-      validatedUrlResult = discovered.fetchResult;
-      if (discovered.sourceType === 'reddit') {
+      validatedUrlResult = resolvedFetchResult;
+      if (resolvedSourceType === 'reddit') {
         updates.push('source_metadata = ?');
-        values.push(discovered.sourceMetadata);
+        values.push(resolvedMetadata);
       }
-      if (discovered.autoEnabledProxy) {
+      if (
+        resolvedAutoEnabledProxy ||
+        (body.use_proxy === undefined &&
+          resolvedUseProxy &&
+          !existing.use_proxy)
+      ) {
         useProxyChanged = !existing.use_proxy;
         updates.push('use_proxy = 1');
       }
       if (url !== existing.url) {
         urlChanged = true;
-        if (discovered.sourceType === 'rss') {
+        if (resolvedSourceType === 'rss') {
           updates.push('description = ?', 'site_url = ?', 'icon_url = ?');
           values.push(
-            discovered.fetchResult.description ?? '',
-            discovered.fetchResult.link ?? '',
-            discovered.fetchResult.imageUrl ?? '',
+            resolvedFetchResult.description ?? '',
+            resolvedFetchResult.link ?? '',
+            resolvedFetchResult.imageUrl ?? '',
           );
         }
-        if (!nextCustomTitle && discovered.fetchResult.title) {
+        if (!nextCustomTitle && resolvedTitle) {
           updates.push('title = ?');
-          values.push(discovered.fetchResult.title);
+          values.push(resolvedTitle);
+          if (protectStreamTitle && !explicitTitleCleared) {
+            nextCustomTitle = true;
+            if (customTitleUpdateIndex >= 0) {
+              updates[customTitleUpdateIndex] = 'custom_title = 1';
+            } else {
+              updates.push('custom_title = 1');
+            }
+          }
         }
       }
       if (urlChanged) {
@@ -283,8 +407,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         );
         values.push(
           url,
-          discovered.fetchResult.etag || null,
-          discovered.fetchResult.lastModified || null,
+          resolvedFetchResult.etag || null,
+          resolvedFetchResult.lastModified || null,
         );
       }
     }
@@ -299,6 +423,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   if (updates.length === 0) {
+    if (discoveryToken && body.url !== undefined) {
+      deleteCachedDiscovery(discoveryToken, locals.sessionId);
+      const feed = readFeedWithCounts(params.id);
+      return Response.json({ feed, health: getFeedHealth(params.id) });
+    }
     return Response.json(
       { error: 'No valid fields to update' },
       { status: 400 },
@@ -372,6 +501,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     return Response.json({ error: 'Failed to update feed' }, { status: 500 });
+  }
+
+  if (discoveryToken) {
+    deleteCachedDiscovery(discoveryToken, locals.sessionId);
   }
 
   if ((urlChanged || useProxyChanged || reEnabled) && nextEnabled) {

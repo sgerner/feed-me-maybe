@@ -229,16 +229,223 @@ describe('feed management', () => {
           title: 'Example Site',
           format: 'rss',
           type: 'rss',
+          hasStreamTitle: false,
         });
         expect(discovered.candidates[1]).toMatchObject({
           url: 'https://example.com/comments.atom',
           title: 'Comments Feed',
           format: 'atom',
           type: 'atom',
+          hasStreamTitle: true,
         });
       }
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  it('caches discovered candidates per session with 5-minute TTL, strict max entry bounds, and untouched lazy sanitization getters', async () => {
+    const { vi } = await import('vitest');
+    const {
+      DISCOVERY_CACHE_TTL_MS,
+      MAX_DISCOVERY_CACHE_ENTRIES,
+      cacheDiscoveredFeedCandidates,
+      clearDiscoveryCache,
+      deleteCachedDiscovery,
+      getCachedDiscoveryCandidate,
+      getDiscoveryCacheSize,
+    } = await import('./feed-management');
+    const { attachLazySanitizedBodies, getRawFetchedItemBodies } =
+      await import('#lib/server/feed/fetcher.ts');
+    const formatMod = await import('#lib/utils/format.ts');
+
+    clearDiscoveryCache();
+    const sanitizeSpy = vi.spyOn(formatMod, 'sanitizeHtml');
+    try {
+      const lazyItem = attachLazySanitizedBodies(
+        {
+          guid: 'lazy-cached-1',
+          url: 'https://example.com/posts/1',
+          title: 'Lazy Cached Post',
+          categories: [],
+        },
+        {
+          rawSummary: '<p>Lazy summary</p>',
+          summaryBase: 'https://example.com/posts/1',
+          rawContent: '<p><strong>Lazy content</strong></p>',
+          contentBase: 'https://example.com/posts/1',
+        },
+      );
+      const baseTime = 1_700_000_000_000;
+      const candidate = {
+        url: 'https://example.com/posts.xml',
+        title: 'Articles Stream',
+        format: 'rss' as const,
+        type: 'rss' as const,
+        useProxy: true,
+        autoEnabledProxy: true,
+        hasStreamTitle: true,
+        fetchResult: {
+          success: true,
+          subscriptionUrl: 'https://example.com/posts.xml',
+          title: 'Example Site',
+          items: [lazyItem],
+        },
+      };
+
+      const token = cacheDiscoveredFeedCandidates({
+        sessionId: 'session-a',
+        sourceUrl: 'https://example.com',
+        candidates: [candidate],
+        now: baseTime,
+      });
+
+      // Caching and reading must not trigger sanitizeHtml or strip raw bodies symbol
+      expect(sanitizeSpy).not.toHaveBeenCalled();
+
+      // Wrong session cannot read or delete session-a's cached entry
+      expect(
+        getCachedDiscoveryCandidate({
+          token,
+          sessionId: 'session-b',
+          url: 'https://example.com/posts.xml',
+          now: baseTime + 1_000,
+        }),
+      ).toBeNull();
+      deleteCachedDiscovery(token, 'session-b');
+
+      const hit = getCachedDiscoveryCandidate({
+        token,
+        sessionId: 'session-a',
+        url: 'HTTPS://EXAMPLE.COM:443/posts.xml#frag',
+        now: baseTime + DISCOVERY_CACHE_TTL_MS - 1,
+      });
+      expect(hit).not.toBeNull();
+      expect(hit?.useProxy).toBe(true);
+      expect(hit?.hasStreamTitle).toBe(true);
+      expect(sanitizeSpy).not.toHaveBeenCalled();
+      expect(getRawFetchedItemBodies(hit!.fetchResult.items[0])).toMatchObject({
+        rawSummary: '<p>Lazy summary</p>',
+        rawContent: '<p><strong>Lazy content</strong></p>',
+      });
+
+      // Expires strictly at 5 minutes
+      expect(
+        getCachedDiscoveryCandidate({
+          token,
+          sessionId: 'session-a',
+          url: 'https://example.com/posts.xml',
+          now: baseTime + DISCOVERY_CACHE_TTL_MS,
+        }),
+      ).toBeNull();
+
+      // Strictly enforces MAX_DISCOVERY_CACHE_ENTRIES by evicting oldest entries
+      const tokens: string[] = [];
+      for (let i = 0; i < MAX_DISCOVERY_CACHE_ENTRIES + 5; i += 1) {
+        tokens.push(
+          cacheDiscoveredFeedCandidates({
+            sessionId: 'session-a',
+            sourceUrl: `https://example.com/${i}`,
+            candidates: [candidate],
+            now: baseTime + i,
+          }),
+        );
+      }
+      expect(getDiscoveryCacheSize(baseTime + 100)).toBe(
+        MAX_DISCOVERY_CACHE_ENTRIES,
+      );
+      expect(
+        getCachedDiscoveryCandidate({
+          token: tokens[0],
+          sessionId: 'session-a',
+          url: 'https://example.com/posts.xml',
+          now: baseTime + 100,
+        }),
+      ).toBeNull();
+      expect(
+        getCachedDiscoveryCandidate({
+          token: tokens.at(-1)!,
+          sessionId: 'session-a',
+          url: 'https://example.com/posts.xml',
+          now: baseTime + 100,
+        }),
+      ).not.toBeNull();
+    } finally {
+      sanitizeSpy.mockRestore();
+      clearDiscoveryCache();
+    }
+  });
+
+  it('retries blocked primary candidate via proxyBaseUrl while preserving unproxied sibling candidates', async () => {
+    const { vi } = await import('vitest');
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const target = String(input);
+      if (target === 'https://multi.example.com/') {
+        return new Response(
+          `<!doctype html><html><head>
+            <link rel="alternate" type="application/rss+xml" title="Articles" href="/posts.xml">
+            <link rel="alternate" type="application/rss+xml" title="Comments" href="/comments.xml">
+          </head></html>`,
+          { headers: { 'content-type': 'text/html' } },
+        );
+      }
+      if (target === 'https://multi.example.com/posts.xml') {
+        return new Response('Blocked', {
+          status: 403,
+          headers: { 'content-type': 'text/plain' },
+        });
+      }
+      if (
+        target ===
+        'https://proxy.example.workers.dev/?url=https%3A%2F%2Fmulti.example.com%2Fposts.xml'
+      ) {
+        return new Response(
+          '<rss version="2.0"><channel><title>Multi Site</title></channel></rss>',
+          { headers: { 'content-type': 'application/rss+xml' } },
+        );
+      }
+      if (target === 'https://multi.example.com/comments.xml') {
+        return new Response(
+          '<rss version="2.0"><channel><title>Multi Site</title></channel></rss>',
+          { headers: { 'content-type': 'application/rss+xml' } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${target}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const { discoverAndValidateFeedSource } =
+        await import('./feed-management');
+      const discovered = await discoverAndValidateFeedSource({
+        url: 'https://multi.example.com/',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+      });
+      expect(discovered.ok).toBe(true);
+      if (discovered.ok) {
+        expect(discovered.candidates).toHaveLength(2);
+        expect(discovered.candidates[0]).toMatchObject({
+          url: 'https://multi.example.com/posts.xml',
+          title: 'Articles',
+          useProxy: true,
+          autoEnabledProxy: true,
+          hasStreamTitle: true,
+        });
+        expect(discovered.candidates[1]).toMatchObject({
+          url: 'https://multi.example.com/comments.xml',
+          title: 'Comments',
+          useProxy: false,
+          autoEnabledProxy: false,
+          hasStreamTitle: true,
+        });
+      }
+    } finally {
+      dnsSpy.mockRestore();
+      vi.unstubAllGlobals();
     }
   });
 });

@@ -43,8 +43,11 @@ describe('feed settings, refresh, and batch APIs', () => {
     testDb = createTestDb('feed-me-maybe-feeds-ops-api-');
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
     testDb.reset();
+    const { clearDiscoveryCache } =
+      await import('#lib/server/feed-management.ts');
+    clearDiscoveryCache();
     pollerMocks.wakePoller.mockReset();
     pollerMocks.scheduleNextPoll.mockReset();
     fetcherMocks.fetchFeed.mockReset();
@@ -690,5 +693,145 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
+  });
+
+  it('returns HTTP 200 candidate choices when editing a feed URL to a multi-feed page and updates only after explicit candidate selection', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, custom_title, use_proxy, created_at, updated_at) VALUES (?, ?, ?, 0, 0, ?, ?), (?, ?, ?, 0, 0, ?, ?)',
+    ).run(
+      'feed-edit-multi',
+      'https://broken.example/old.xml',
+      'Broken Feed',
+      now,
+      now,
+      'feed-existing-posts',
+      'https://hub.example/posts.xml',
+      'Existing Posts',
+      now,
+      now,
+    );
+
+    const postsResult = {
+      success: true,
+      subscriptionUrl: 'https://hub.example/posts.xml',
+      title: 'Hub Site',
+      format: 'rss' as const,
+      items: [],
+    };
+    const releasesResult = {
+      success: true,
+      subscriptionUrl: 'https://hub.example/releases.atom',
+      title: 'Hub Site',
+      description: 'Release notes',
+      link: 'https://hub.example',
+      format: 'atom' as const,
+      items: [
+        {
+          guid: 'rel-1',
+          url: 'https://hub.example/releases/1',
+          title: 'v1.0',
+          categories: [],
+        },
+      ],
+    };
+
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue('https://proxy.test');
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      ...postsResult,
+      discoveredFeeds: [
+        {
+          url: 'https://hub.example/posts.xml',
+          linkTitle: 'Main Posts',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          useProxy: false,
+          fetchResult: postsResult,
+        },
+        {
+          url: 'https://hub.example/releases.atom',
+          linkTitle: 'Release Notes',
+          mimeType: 'application/atom+xml',
+          format: 'atom',
+          useProxy: true,
+          autoEnabledProxy: true,
+          fetchResult: releasesResult,
+        },
+      ],
+    });
+
+    const step1 = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'https://hub.example' },
+        { id: 'feed-edit-multi', sessionId: 'sess-patch' },
+      ),
+    );
+    expect(step1.status).toBe(200);
+    const step1Body = await step1.json();
+    expect(step1Body.feed).toBeUndefined();
+    expect(step1Body.discoveryToken).toBeTruthy();
+    expect(step1Body.candidates).toEqual([
+      {
+        url: 'https://hub.example/posts.xml',
+        title: 'Main Posts',
+        type: 'rss',
+        format: 'rss',
+        mimeType: 'application/rss+xml',
+        alreadySubscribed: true,
+      },
+      {
+        url: 'https://hub.example/releases.atom',
+        title: 'Release Notes',
+        type: 'atom',
+        format: 'atom',
+        mimeType: 'application/atom+xml',
+        siteUrl: 'https://hub.example',
+        description: 'Release notes',
+        alreadySubscribed: false,
+      },
+    ]);
+
+    // Existing feed URL must NOT be overwritten before explicit selection
+    expect(
+      db
+        .prepare('SELECT url, title FROM feeds WHERE id = ?')
+        .get('feed-edit-multi'),
+    ).toEqual({
+      url: 'https://broken.example/old.xml',
+      title: 'Broken Feed',
+    });
+
+    // Step 2: selecting Release Notes commits cached result with zero additional fetchFeed calls
+    const step2 = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://hub.example/releases.atom',
+          discoveryToken: step1Body.discoveryToken,
+        },
+        { id: 'feed-edit-multi', sessionId: 'sess-patch' },
+      ),
+    );
+    expect(step2.status).toBe(200);
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
+    const step2Body = await step2.json();
+    expect(step2Body.feed).toMatchObject({
+      id: 'feed-edit-multi',
+      url: 'https://hub.example/releases.atom',
+      title: 'Release Notes',
+      custom_title: 1,
+      use_proxy: 1,
+    });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('feed-edit-multi'),
+    ).toBe(1);
   });
 });
