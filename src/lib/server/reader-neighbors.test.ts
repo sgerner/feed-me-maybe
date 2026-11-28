@@ -506,4 +506,123 @@ describe('stream-aware reader server neighbors', () => {
       expect(result.returnPath).toBe('/');
     }
   });
+
+  it('resolves scoped and historical /digest neighbors without invoking AI', async () => {
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'false', now);
+
+    const newsFeed = insertTestFeed(db, {
+      id: 'nbr-news-feed',
+      title: 'News Feed',
+      category: 'News',
+      now,
+    });
+    const workFeed = insertTestFeed(db, {
+      id: 'nbr-work-feed',
+      title: 'Work Feed',
+      category: 'Work',
+      now,
+    });
+
+    insertTestArticle(db, {
+      id: 'nbr-news-1',
+      feedId: newsFeed,
+      title: 'Breaking News One',
+      heuristicScore: 95,
+      publishedAt: now - 5_000,
+      fetchedAt: now - 5_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'nbr-work-1',
+      feedId: workFeed,
+      title: 'Work Update One',
+      heuristicScore: 80,
+      publishedAt: now - 10_000,
+      fetchedAt: now - 10_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'nbr-work-2',
+      feedId: workFeed,
+      title: 'Work Update Two',
+      heuristicScore: 60,
+      publishedAt: now - 20_000,
+      fetchedAt: now - 20_000,
+      now,
+    });
+
+    const workDigest = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      category: 'Work',
+    });
+
+    // Insert a newer Work story and refresh so workDigest becomes a historical snapshot
+    insertTestArticle(db, {
+      id: 'nbr-work-3',
+      feedId: workFeed,
+      title: 'Work Update Three',
+      heuristicScore: 90,
+      publishedAt: now - 1_000,
+      fetchedAt: now - 1_000,
+      now: now + 5_000,
+    });
+    await getWeeklyDigestArticles({
+      now: now + 5_000,
+      windowDays: 7,
+      category: 'Work',
+      forceRefresh: true,
+    });
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'true', now + 6_000);
+    aiSpy.mockClear();
+
+    const scopedLoad = (await load({
+      params: { id: 'nbr-work-3' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/articles/nbr-work-3?mode=app&from=${encodeURIComponent('/digest?category=Work')}`,
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(scopedLoad.returnPath).toBe('/digest?category=Work');
+    expect(scopedLoad.neighbors).toEqual({
+      previous: null,
+      next: 'nbr-work-1',
+    });
+
+    const historicalFrom = `/digest?category=Work&signature=${workDigest.signature}`;
+    const historicalLoad = (await load({
+      params: { id: 'nbr-work-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/articles/nbr-work-1?mode=app&from=${encodeURIComponent(historicalFrom)}`,
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(historicalLoad.returnPath).toBe(historicalFrom);
+    expect(historicalLoad.neighbors).toEqual({
+      previous: null,
+      next: 'nbr-work-2',
+    });
+
+    aiSpy.mockRestore();
+  });
 });

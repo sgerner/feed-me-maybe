@@ -1,4 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
 describe('weekly digest', () => {
@@ -911,5 +919,284 @@ describe('weekly digest', () => {
     expect(empty.aiEnabled).toBe(false);
     expect(empty.aiGenerated).toBe(false);
     expect(empty.inclusionCounts.eligibleArticles).toBe(0);
+  });
+
+  it('reserves global prompt slots across categories so 20 News feeds never crowd out 3 Work feeds, and isolates category and feed scopes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      deduplicateDigestArticles,
+      getWeeklyDigestArticles,
+      getWeeklyDigestSelectionPreview,
+    } = await import('./digest');
+    const db = getDb();
+    const now = Date.now();
+
+    const newsSubjects = [
+      'semiconductor',
+      'solar',
+      'maritime',
+      'railways',
+      'aviation',
+      'biotech',
+      'fusion',
+      'robotics',
+      'quantum',
+      'telecom',
+      'agriculture',
+      'hydrology',
+      'geothermal',
+      'satellites',
+      'metallurgy',
+      'ceramics',
+      'photonics',
+      'acoustics',
+      'logistics',
+      'immunology',
+    ];
+    const newsVerbs = ['expands', 'revises', 'benchmarks', 'launches'];
+
+    for (let f = 1; f <= 20; f += 1) {
+      const feedId = `news-feed-${f}`;
+      const subject = newsSubjects[f - 1];
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        feedId,
+        `https://news-${f}.example.com/rss`,
+        `News Source ${f}`,
+        'News',
+        now,
+        now,
+      );
+      for (let a = 1; a <= 4; a += 1) {
+        const id = `news-${f}-${a}`;
+        const verb = newsVerbs[a - 1];
+        const publishedAt = now - (f * 10 + a) * 60_000;
+        db.prepare(
+          `INSERT INTO articles
+             (id, feed_id, url, title, summary, published_at, fetched_at,
+              heuristic_score, combined_score, categories, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '["news"]', ?, ?)`,
+        ).run(
+          id,
+          feedId,
+          `https://news-${f}.example.com/${subject}-${verb}`,
+          `${subject} ${verb} regional milestone ${f * 100 + a}`,
+          `Unique ${subject} ${verb} briefing note.`,
+          publishedAt,
+          publishedAt,
+          95 - a,
+          95 - a,
+          now,
+          now,
+        );
+      }
+    }
+
+    const workSubjects = ['compiler', 'database', 'scheduler'];
+    const workAspects = ['latency', 'migration'];
+
+    for (let f = 1; f <= 3; f += 1) {
+      const feedId = `work-feed-${f}`;
+      const subject = workSubjects[f - 1];
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        feedId,
+        `https://work-${f}.example.com/rss`,
+        `Work Team ${f}`,
+        'Work',
+        now,
+        now,
+      );
+      for (let a = 1; a <= 2; a += 1) {
+        const id = `work-${f}-${a}`;
+        const aspect = workAspects[a - 1];
+        const publishedAt = now - (200 + f * 10 + a) * 60_000;
+        db.prepare(
+          `INSERT INTO articles
+             (id, feed_id, url, title, summary, published_at, fetched_at,
+              heuristic_score, combined_score, categories, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '["engineering"]', ?, ?)`,
+        ).run(
+          id,
+          feedId,
+          `https://work-${f}.example.com/${subject}-${aspect}`,
+          `${subject} ${aspect} retrospectives memo ${f * 10 + a}`,
+          `Quiet folder ${subject} ${aspect} writeup.`,
+          publishedAt,
+          publishedAt,
+          45 - a,
+          45 - a,
+          now,
+          now,
+        );
+      }
+    }
+
+    const globalResult = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    expect(globalResult.limit).toBe(60);
+    expect(globalResult.totalArticles).toBe(86);
+    expect(globalResult.category).toBeNull();
+    expect(globalResult.feedId).toBeNull();
+
+    const { representatives } = deduplicateDigestArticles(
+      globalResult.allArticles,
+    );
+    const selectedPromptItems =
+      getWeeklyDigestSelectionPreview(representatives);
+    expect(selectedPromptItems).toHaveLength(60);
+    const selectedWorkItems = selectedPromptItems.filter((item) =>
+      item.id.startsWith('work-'),
+    );
+    expect(selectedWorkItems).toHaveLength(6);
+    expect(
+      globalResult.topStories.some(
+        (story) => story.article.feed_category === 'Work',
+      ),
+    ).toBe(true);
+
+    const workResult = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      category: 'Work',
+    });
+    expect(workResult.category).toBe('Work');
+    expect(workResult.feedId).toBeNull();
+    expect(workResult.totalFeeds).toBe(3);
+    expect(workResult.totalArticles).toBe(6);
+    expect(
+      workResult.allArticles.every((item) => item.feed_category === 'Work'),
+    ).toBe(true);
+    expect(
+      workResult.briefing.topSignal.every(
+        (story) => story.article.feed_category === 'Work',
+      ),
+    ).toBe(true);
+
+    const feedResult = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      feedId: 'work-feed-2',
+    });
+    expect(feedResult.feedId).toBe('work-feed-2');
+    expect(feedResult.category).toBeNull();
+    expect(feedResult.totalFeeds).toBe(1);
+    expect(feedResult.totalArticles).toBe(2);
+    expect(
+      feedResult.allArticles.every((item) => item.feed_id === 'work-feed-2'),
+    ).toBe(true);
+
+    const globalCache = db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache'",
+      )
+      .get() as { value: string } | undefined;
+    const workCache = db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache:7:category:Work'",
+      )
+      .get() as { value: string } | undefined;
+    const feedCache = db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache:7:feed:work-feed-2'",
+      )
+      .get() as { value: string } | undefined;
+    expect(globalCache).toBeTruthy();
+    expect(workCache).toBeTruthy();
+    expect(feedCache).toBeTruthy();
+  });
+
+  it('retains 12 WeeklyDigestRaw snapshots in app_settings and reopens any retained snapshot without calling the AI provider', async () => {
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'hist-feed',
+      'https://hist.example.com/rss',
+      'History Feed',
+      'Work',
+      now,
+      now,
+    );
+
+    for (let i = 1; i <= 14; i += 1) {
+      const ts = now + i * 5_000;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, published_at, fetched_at,
+            heuristic_score, combined_score, categories, created_at, updated_at)
+         VALUES (?, 'hist-feed', ?, ?, ?, ?, ?, 80, 80, '["work"]', ?, ?)`,
+      ).run(
+        `hist-art-${i}`,
+        `https://hist.example.com/post-${i}`,
+        `Milestone briefing story ${i}`,
+        `Grounded summary for story ${i}`,
+        ts - 1_000,
+        ts - 1_000,
+        ts,
+        ts,
+      );
+      await getWeeklyDigestArticles({
+        now: ts,
+        windowDays: 7,
+        category: i % 2 === 0 ? 'Work' : null,
+      });
+    }
+
+    const historyRow = db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'calm_daily_briefing_history'",
+      )
+      .get() as { value: string } | undefined;
+    expect(historyRow).toBeTruthy();
+    const storedHistory = JSON.parse(historyRow!.value) as Array<{
+      signature: string;
+      totalArticles: number;
+      raw?: { headline: string; topStories: unknown[] };
+      articleIds?: string[];
+    }>;
+    expect(storedHistory).toHaveLength(12);
+    for (const entry of storedHistory) {
+      expect(entry.raw).toBeTruthy();
+      expect(typeof entry.raw?.headline).toBe('string');
+      expect(Array.isArray(entry.articleIds)).toBe(true);
+    }
+
+    // Enable AI and verify reopening the oldest retained snapshot never calls getConfiguredAiClient
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now + 100_000);
+    aiSpy.mockClear();
+
+    const oldestSnapshot = storedHistory[11];
+    expect(oldestSnapshot.totalArticles).toBe(3);
+
+    const reopened = await getWeeklyDigestArticles({
+      now: now + 200_000,
+      signature: oldestSnapshot.signature,
+    });
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(reopened.isHistorical).toBe(true);
+    expect(reopened.cacheHit).toBe(true);
+    expect(reopened.signature).toBe(oldestSnapshot.signature);
+    expect(reopened.totalArticles).toBe(3);
+    expect(reopened.allArticles.map((item) => item.id)).toEqual([
+      'hist-art-3',
+      'hist-art-2',
+      'hist-art-1',
+    ]);
+
+    aiSpy.mockRestore();
   });
 });

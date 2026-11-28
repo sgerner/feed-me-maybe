@@ -403,9 +403,20 @@ export function resolveStreamNeighbors(
       rawDays !== null && rawDays !== '' && /^\d+$/.test(rawDays)
         ? Number(rawDays)
         : null;
+    const category = fromUrl.searchParams.get('category')?.trim() || null;
+    const feedId =
+      (
+        fromUrl.searchParams.get('feedId') ?? fromUrl.searchParams.get('feed')
+      )?.trim() || null;
+    const signature = fromUrl.searchParams.get('signature')?.trim() || null;
     return {
       returnPath: validFrom,
-      neighbors: getCachedDigestNeighbors(article.id, parsedDays),
+      neighbors: getCachedDigestNeighbors(article.id, {
+        windowDays: parsedDays,
+        category,
+        feedId,
+        signature,
+      }),
     };
   }
 

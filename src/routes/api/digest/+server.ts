@@ -1,5 +1,6 @@
 import type { RequestHandler } from './$types';
 import {
+  DigestQueryError,
   getWeeklyDigestArticles,
   parseDigestQuery,
 } from '#lib/server/digest.ts';
@@ -13,11 +14,14 @@ export const GET: RequestHandler = async ({ locals, url, request }) => {
     const query = parseDigestQuery(url);
     const digest = await getWeeklyDigestArticles({
       ...query,
-      signal: request.signal,
+      signal: request?.signal,
     });
     return Response.json(digest);
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith('days must be')) {
+    if (
+      err instanceof DigestQueryError ||
+      (err instanceof Error && err.message.startsWith('days must be'))
+    ) {
       return Response.json({ error: err.message }, { status: 400 });
     }
     console.error('[api] Failed to build weekly digest:', err);

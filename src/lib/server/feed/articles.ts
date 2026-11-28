@@ -29,6 +29,7 @@ export type FeedArticleRow = {
   feed_title: string | null;
   feed_url: string | null;
   feed_open_mode: string | null;
+  feed_category?: string | null;
 };
 
 export type FeedArticlesQueryResult = {

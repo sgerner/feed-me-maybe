@@ -1,15 +1,26 @@
 <script lang="ts">
-  import { getContext, onMount } from 'svelte';
+  import { getContext, onMount, tick, untrack } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
+  import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { syncFeeds } from '#lib/feeds.ts';
   import {
+    executeArticleTriage,
+    type TriageAction,
+  } from '#lib/client/triage.ts';
+  import {
+    canTriggerSingleKeyShortcut,
+    getSingleKeyShortcutsEnabled,
+    SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
+  } from '#lib/utils/keyboard-shortcuts.ts';
+  import {
+    cacheArticles,
     cacheDigest,
     getCachedArticles,
     getCachedDigests,
     type OfflineArticle,
+    type OfflineJsonValue,
   } from '#lib/offline/index.ts';
-  import type { OfflineJsonValue } from '#lib/offline/index.ts';
   import { formatContent } from '#lib/utils/format.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import {
@@ -22,6 +33,7 @@
   import {
     EMPTY_DIGEST,
     type DigestArticle,
+    type DigestHistoryEntry,
     type WeeklyDigestResult as WeeklyDigest,
     type WeeklyDigestStory as DigestStory,
   } from '#lib/digest-types.ts';
@@ -31,22 +43,130 @@
     accent: string;
   };
 
-  let digest = $state<WeeklyDigest>(EMPTY_DIGEST);
-  let loading = $state(true);
-  let hasLoaded = $state(false);
+  type ScopeFeedOption = {
+    id: string;
+    title: string;
+    category: string | null;
+  };
+
+  type DigestQueryParams = {
+    days: number;
+    category: string | null;
+    feedId: string | null;
+    signature: string | null;
+  };
+
+  let { data }: { data: WeeklyDigest } = $props();
+
+  const STANDARD_WINDOWS = [1, 3, 7, 14, 30];
+
+  function parseUrlQueryParams(
+    searchParams: Pick<URLSearchParams, 'get'>,
+  ): DigestQueryParams {
+    const rawDays =
+      searchParams.get('days') ?? searchParams.get('windowDays') ?? '7';
+    const parsedDays = Number(rawDays);
+    const days =
+      Number.isInteger(parsedDays) && parsedDays >= 1 && parsedDays <= 30
+        ? parsedDays
+        : 7;
+    const category = searchParams.get('category')?.trim() || null;
+    const feedId = !category
+      ? searchParams.get('feedId')?.trim() || null
+      : null;
+    const signature = searchParams.get('signature')?.trim() || null;
+    return { days, category, feedId, signature };
+  }
+
+  function buildQueryKey(params: DigestQueryParams): string {
+    return `${params.days}|${params.category ?? ''}|${params.feedId ?? ''}|${params.signature ?? ''}`;
+  }
+
+  function briefingFromLegacy(rawData: WeeklyDigest): WeeklyDigest {
+    if (rawData.briefing) {
+      return {
+        ...rawData,
+        category: rawData.category ?? null,
+        feedId: rawData.feedId ?? null,
+        signature: rawData.signature ?? '',
+        isHistorical: Boolean(rawData.isHistorical),
+        aiEnabled: Boolean(rawData.aiEnabled),
+        aiGenerated: Boolean(rawData.aiGenerated),
+      };
+    }
+    return {
+      ...rawData,
+      category: rawData.category ?? null,
+      feedId: rawData.feedId ?? null,
+      signature: rawData.signature ?? '',
+      isHistorical: Boolean(rawData.isHistorical),
+      aiEnabled: Boolean(rawData.aiEnabled),
+      aiGenerated: Boolean(rawData.aiGenerated),
+      briefing: {
+        headline: rawData.headline,
+        summary: rawData.summary,
+        topSignal: rawData.topStories || [],
+        worthYourTime: rawData.missedStories || [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: rawData.inclusionCounts || EMPTY_DIGEST.inclusionCounts,
+      allArticles: rawData.allArticles || [],
+      history: rawData.history || [],
+      clusters: rawData.clusters || [],
+      deduplicatedArticles:
+        rawData.deduplicatedArticles || rawData.totalArticles,
+    };
+  }
+
+  const initialSnapshot = untrack(() => {
+    const query = parseUrlQueryParams(pageStore.url.searchParams);
+    const hasSnapshot = Boolean(
+      data?.isHistorical &&
+      data?.signature &&
+      data.signature === query.signature,
+    );
+    const days = data?.windowDays || query.days;
+    const category = data?.category ?? query.category;
+    const feedId = data?.feedId ?? query.feedId;
+    const signature = hasSnapshot ? data.signature : query.signature;
+    return {
+      digest: data ? briefingFromLegacy(data) : EMPTY_DIGEST,
+      hasSnapshot,
+      days,
+      category,
+      feedId,
+      signature,
+      loadedKey: hasSnapshot
+        ? buildQueryKey({ days, category, feedId, signature })
+        : '',
+    };
+  });
+
+  let digest = $state<WeeklyDigest>(initialSnapshot.digest);
+  let loading = $state(!initialSnapshot.hasSnapshot);
+  let hasLoaded = $state(initialSnapshot.hasSnapshot);
   let refreshing = $state(false);
   let errorMessage = $state('');
   let statusAnnouncement = $state('');
-  let selectedDays = $state(7);
+  let selectedDays = $state(initialSnapshot.days);
+  let selectedCategory = $state<string | null>(initialSnapshot.category);
+  let selectedFeedId = $state<string | null>(initialSnapshot.feedId);
+  let selectedSignature = $state<string | null>(initialSnapshot.signature);
+  let lastLoadedQueryKey = $state(initialSnapshot.loadedKey);
   let showAll = $state(false);
   let allQuery = $state('');
   let activeClusterFilter = $state<{
     title: string;
     articleIds: string[];
   } | null>(null);
+  let pendingArticleIds = $state<Record<string, boolean>>({});
+  let focusedCardKey = $state<string | null>(null);
+  let singleKeyShortcutsEnabled = $state(true);
   let requestId = 0;
   let abortController: AbortController | null = null;
   let usingCachedFallback = $state(false);
+
   const openCachedArticle = getContext<
     ((article: OfflineArticle) => Promise<void>) | undefined
   >('openCachedArticle');
@@ -55,10 +175,99 @@
     return String(pageStore.data.userId || 'admin');
   }
 
+  const availableCategories = $derived.by<string[]>(() => {
+    const raw = pageStore.data.feedCategories;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter(
+        (item): item is string =>
+          typeof item === 'string' && item.trim().length > 0,
+      )
+      .map((item) => item.trim());
+  });
+
+  const availableFeeds = $derived.by<ScopeFeedOption[]>(() => {
+    const raw = pageStore.data.feeds;
+    if (!Array.isArray(raw)) return [];
+    return (
+      raw as Array<{
+        id?: unknown;
+        title?: unknown;
+        url?: unknown;
+        category?: unknown;
+      }>
+    )
+      .filter(
+        (
+          feed,
+        ): feed is {
+          id: string;
+          title?: unknown;
+          url?: unknown;
+          category?: unknown;
+        } => typeof feed?.id === 'string' && feed.id.trim().length > 0,
+      )
+      .map((feed) => ({
+        id: feed.id.trim(),
+        title:
+          (typeof feed.title === 'string' && feed.title.trim()) ||
+          (typeof feed.url === 'string' && feed.url.trim()) ||
+          feed.id.trim(),
+        category:
+          typeof feed.category === 'string' && feed.category.trim()
+            ? feed.category.trim()
+            : null,
+      }));
+  });
+
+  const selectedScopeValue = $derived(
+    selectedCategory
+      ? `category:${selectedCategory}`
+      : selectedFeedId
+        ? `feed:${selectedFeedId}`
+        : '',
+  );
+
+  const selectedFeedTitle = $derived.by<string | null>(() => {
+    if (!selectedFeedId) return null;
+    const match = availableFeeds.find((feed) => feed.id === selectedFeedId);
+    if (match) return match.title;
+    const fromActive = digest.activeFeeds?.[0]?.title;
+    return fromActive || selectedFeedId;
+  });
+
+  const activeScopeLabel = $derived(
+    selectedCategory
+      ? `Category: ${selectedCategory}`
+      : selectedFeedId
+        ? `Feed: ${selectedFeedTitle}`
+        : null,
+  );
+
   const digestSource = $derived(
     validateStreamOrigin(`${pageStore.url.pathname}${pageStore.url.search}`) ??
       '/digest',
   );
+
+  function buildDigestHref(params: DigestQueryParams): string {
+    const search = new SvelteURLSearchParams();
+    if (params.days !== 7) search.set('days', String(params.days));
+    if (params.category) search.set('category', params.category);
+    else if (params.feedId) search.set('feedId', params.feedId);
+    if (params.signature) search.set('signature', params.signature);
+    const qs = search.toString();
+    return qs ? `/digest?${qs}` : '/digest';
+  }
+
+  function syncDigestUrl(params: DigestQueryParams): void {
+    const target = buildDigestHref(params);
+    const current = `${pageStore.url.pathname}${pageStore.url.search}`;
+    if (target !== current) {
+      void goto(target, { replaceState: true, reset: false }).catch(
+        () => undefined,
+      );
+    }
+  }
 
   function digestArticleHref(articleId: string): string {
     return buildReaderArticleHref(articleId, {
@@ -128,6 +337,43 @@
         },
       );
     }
+  }
+
+  async function openArticleViaKeyboard(
+    article: DigestArticle,
+    sectionIds: readonly string[],
+    options: { forceTab?: boolean } = {},
+  ): Promise<void> {
+    writeDigestSectionQueue(sectionIds);
+    const openInTab =
+      options.forceTab ||
+      pageStore.data.globalSettings?.articleOpenMode === 'tab';
+    if (openInTab) {
+      window.open(article.url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    if (
+      (usingCachedFallback || navigator.onLine === false) &&
+      openCachedArticle
+    ) {
+      const cached = await getCachedArticles(offlineScope()).catch(() => []);
+      const found = cached.find((item) => item.id === article.id);
+      await openCachedArticle(
+        found ?? {
+          id: article.id,
+          url: article.url,
+          title: article.title,
+          feed_title: article.feed_title ?? null,
+          published_at: article.published_at ?? null,
+          fetched_at: article.fetched_at ?? null,
+          read: isTrue(article.read),
+          saved: isTrue(article.saved),
+          hidden: isTrue(article.hidden),
+        },
+      );
+      return;
+    }
+    await goto(digestArticleHref(article.id));
   }
 
   function renderDigestMarkdown(text: string | null | undefined): string {
@@ -203,9 +449,11 @@
   function isTrue(value: boolean | number | undefined): boolean {
     return value === true || value === 1;
   }
+
   function articleDate(article: DigestArticle): number {
     return article.published_at || article.fetched_at || Date.now();
   }
+
   function timeAgo(date: number): string {
     const seconds = Math.max(0, Math.floor((Date.now() - date) / 1000));
     if (seconds < 60) return 'just now';
@@ -214,12 +462,23 @@
     if (seconds < 2592000) return `${Math.floor(seconds / 86400)}d ago`;
     return new Date(date).toLocaleDateString();
   }
+
   function windowLabel(value: number): string {
     return new Date(value).toLocaleDateString(undefined, {
       month: 'short',
       day: 'numeric',
     });
   }
+
+  function snapshotDateLabel(value: number): string {
+    return new Date(value).toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+
   function formatError(value: unknown): string {
     return value instanceof Error
       ? value.message
@@ -228,32 +487,409 @@
         : 'Unable to load the calm daily briefing.';
   }
 
-  function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
-    if (data.briefing) {
+  function findDigestArticle(
+    state: WeeklyDigest,
+    articleId: string,
+  ): DigestArticle | null {
+    const fromAll = state.allArticles.find((item) => item.id === articleId);
+    if (fromAll) return fromAll;
+    for (const story of [
+      ...(state.briefing?.topSignal || []),
+      ...(state.briefing?.worthYourTime || []),
+      ...(state.briefing?.whatChanged || []),
+      ...(state.topStories || []),
+      ...(state.missedStories || []),
+    ]) {
+      if (story.article.id === articleId) return story.article;
+    }
+    for (const theme of state.themes || []) {
+      const found = theme.articles.find((item) => item.id === articleId);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function toOfflineSnapshot(
+    article: DigestArticle,
+    overrides: Partial<OfflineArticle> = {},
+  ): OfflineArticle {
+    return {
+      id: article.id,
+      url: article.url,
+      title: article.title,
+      author: article.author ?? null,
+      summary: article.summary ?? null,
+      image_url: article.image_url ?? null,
+      published_at: article.published_at ?? null,
+      fetched_at: article.fetched_at ?? null,
+      feed_id: article.feed_id ?? null,
+      feed_title: article.feed_title ?? null,
+      read: isTrue(article.read),
+      saved: isTrue(article.saved),
+      hidden: isTrue(article.hidden),
+      thumbs_up: isTrue(article.thumbs_up),
+      thumbs_down: isTrue(article.thumbs_down),
+      ...overrides,
+    };
+  }
+
+  function patchArticleForAction(
+    article: DigestArticle,
+    action: TriageAction,
+  ): DigestArticle {
+    if (action === 'save' || action === 'unsave') {
+      return { ...article, saved: action === 'save' ? 1 : 0 };
+    }
+    if (action === 'read' || action === 'unread') {
+      return { ...article, read: action === 'read' ? 1 : 0 };
+    }
+    if (action === 'thumbs_up' || action === 'unthumbs_up') {
       return {
-        ...data,
-        aiEnabled: Boolean(data.aiEnabled),
-        aiGenerated: Boolean(data.aiGenerated),
+        ...article,
+        thumbs_up: action === 'thumbs_up' ? 1 : 0,
+        thumbs_down: 0,
       };
     }
+    return article;
+  }
+
+  function patchStoryForAction(
+    story: DigestStory,
+    articleId: string,
+    action: TriageAction,
+  ): DigestStory {
+    if (story.article.id !== articleId) return story;
     return {
-      ...data,
-      aiEnabled: Boolean(data.aiEnabled),
-      aiGenerated: Boolean(data.aiGenerated),
-      briefing: {
-        headline: data.headline,
-        summary: data.summary,
-        topSignal: data.topStories || [],
-        worthYourTime: data.missedStories || [],
-        whatChanged: [],
-        uncertainty: [],
-      },
-      inclusionCounts: data.inclusionCounts || EMPTY_DIGEST.inclusionCounts,
-      allArticles: data.allArticles || [],
-      history: data.history || [],
-      clusters: data.clusters || [],
-      deduplicatedArticles: data.deduplicatedArticles || data.totalArticles,
+      ...story,
+      article: patchArticleForAction(story.article, action),
     };
+  }
+
+  function applyOptimisticDigestTriage(
+    current: WeeklyDigest,
+    articleId: string,
+    action: TriageAction,
+  ): WeeklyDigest {
+    const shouldRemove = action === 'hide' || action === 'thumbs_down';
+    const nextAllArticles = shouldRemove
+      ? current.allArticles.filter((item) => item.id !== articleId)
+      : current.allArticles.map((item) =>
+          item.id === articleId ? patchArticleForAction(item, action) : item,
+        );
+
+    const updateStories = (
+      stories: DigestStory[] | undefined,
+    ): DigestStory[] =>
+      shouldRemove
+        ? (stories || []).filter((story) => story.article.id !== articleId)
+        : (stories || []).map((story) =>
+            patchStoryForAction(story, articleId, action),
+          );
+
+    const nextThemes = (current.themes || []).map((theme) => ({
+      ...theme,
+      articles: shouldRemove
+        ? theme.articles.filter((item) => item.id !== articleId)
+        : theme.articles.map((item) =>
+            item.id === articleId ? patchArticleForAction(item, action) : item,
+          ),
+    }));
+
+    let readCount = 0;
+    let unreadCount = 0;
+    let savedCount = 0;
+    let hiddenReadCount = 0;
+    for (const item of nextAllArticles) {
+      if (isTrue(item.read)) {
+        readCount += 1;
+        if (isTrue(item.hidden)) hiddenReadCount += 1;
+      } else {
+        unreadCount += 1;
+      }
+      if (isTrue(item.saved)) savedCount += 1;
+    }
+
+    const removedCount = Math.max(
+      0,
+      current.allArticles.length - nextAllArticles.length,
+    );
+    const nextDeduplicated = Math.max(
+      0,
+      (current.inclusionCounts?.deduplicatedArticles ??
+        current.deduplicatedArticles ??
+        nextAllArticles.length) - removedCount,
+    );
+
+    return {
+      ...current,
+      totalArticles: nextAllArticles.length,
+      unreadArticles: unreadCount,
+      savedArticles: savedCount,
+      deduplicatedArticles: nextDeduplicated,
+      allArticles: nextAllArticles,
+      topStories: updateStories(current.topStories),
+      missedStories: updateStories(current.missedStories),
+      themes: nextThemes,
+      briefing: current.briefing
+        ? {
+            ...current.briefing,
+            topSignal: updateStories(current.briefing.topSignal),
+            worthYourTime: updateStories(current.briefing.worthYourTime),
+            whatChanged: updateStories(current.briefing.whatChanged),
+          }
+        : current.briefing,
+      inclusionCounts: {
+        ...current.inclusionCounts,
+        eligibleArticles: nextAllArticles.length,
+        read: readCount,
+        unread: unreadCount,
+        visibleUnread: unreadCount,
+        saved: savedCount,
+        hiddenRead: hiddenReadCount,
+        deduplicatedArticles: nextDeduplicated,
+        duplicateArticles: Math.max(
+          0,
+          nextAllArticles.length - nextDeduplicated,
+        ),
+      },
+    };
+  }
+
+  function getVisibleDigestCardElements(): HTMLElement[] {
+    if (typeof document === 'undefined') return [];
+    return Array.from(
+      document.querySelectorAll<HTMLElement>('[data-digest-card]'),
+    ).filter((element) => element.getClientRects().length > 0);
+  }
+
+  function collectVisibleDigestArticleIds(targetArticleId: string): string[] {
+    const ids = getVisibleDigestCardElements()
+      .map((el) => el.dataset.articleId || '')
+      .filter((id) => id.length > 0);
+    if (!ids.includes(targetArticleId)) ids.unshift(targetArticleId);
+    return deduplicateArticleIds(ids);
+  }
+
+  function resolveEffectiveTriageAction(
+    article: DigestArticle,
+    requested: 'save' | 'read' | 'hide' | 'thumbs_up' | 'thumbs_down',
+  ): TriageAction {
+    if (requested === 'save') {
+      return isTrue(article.saved) ? 'unsave' : 'save';
+    }
+    if (requested === 'read') {
+      return isTrue(article.read) ? 'unread' : 'read';
+    }
+    if (requested === 'thumbs_up') {
+      return isTrue(article.thumbs_up) ? 'unthumbs_up' : 'thumbs_up';
+    }
+    return requested;
+  }
+
+  async function interactDigestArticle(
+    articleId: string,
+    requested: 'save' | 'read' | 'hide' | 'thumbs_up' | 'thumbs_down',
+  ): Promise<void> {
+    if (pendingArticleIds[articleId]) return;
+    const targetArticle = findDigestArticle(digest, articleId);
+    if (!targetArticle) return;
+
+    const action = resolveEffectiveTriageAction(targetArticle, requested);
+    const shouldRemove = action === 'hide' || action === 'thumbs_down';
+    const previousDigest = structuredClone($state.snapshot(digest));
+    const previousOfflineSnapshot = toOfflineSnapshot(targetArticle);
+    const visibleCardsBefore = getVisibleDigestCardElements();
+    const activeEl =
+      typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedCardIndex = visibleCardsBefore.findIndex(
+      (el) =>
+        el.dataset.digestCard === focusedCardKey ||
+        (activeEl instanceof Node && el.contains(activeEl)),
+    );
+    const wasFocusedOnRemovedArticle =
+      shouldRemove &&
+      focusedCardIndex >= 0 &&
+      visibleCardsBefore[focusedCardIndex]?.dataset.articleId === articleId;
+
+    const visibleArticleIds =
+      action === 'thumbs_up' ||
+      action === 'unthumbs_up' ||
+      action === 'thumbs_down' ||
+      action === 'save' ||
+      action === 'hide'
+        ? collectVisibleDigestArticleIds(articleId)
+        : undefined;
+
+    pendingArticleIds = { ...pendingArticleIds, [articleId]: true };
+    digest = applyOptimisticDigestTriage(digest, articleId, action);
+
+    if (wasFocusedOnRemovedArticle) {
+      await tick();
+      const remainingCards = getVisibleDigestCardElements();
+      const nextCard =
+        remainingCards[Math.min(focusedCardIndex, remainingCards.length - 1)] ??
+        null;
+      focusedCardKey = nextCard?.dataset.digestCard ?? null;
+      nextCard
+        ?.querySelector<HTMLElement>('[data-digest-primary-link]')
+        ?.focus({ preventScroll: true });
+    }
+
+    try {
+      const cacheSnapshot =
+        action === 'save'
+          ? toOfflineSnapshot(targetArticle, { saved: true })
+          : action === 'thumbs_up'
+            ? toOfflineSnapshot(targetArticle, {
+                thumbs_up: true,
+                thumbs_down: false,
+              })
+            : undefined;
+
+      await executeArticleTriage({
+        articleId,
+        action,
+        scope: offlineScope(),
+        visibleArticleIds,
+        cacheSnapshot,
+        onUndo: () => {
+          void cacheArticles(offlineScope(), [previousOfflineSnapshot]).catch(
+            () => undefined,
+          );
+          digest = previousDigest;
+        },
+      });
+    } catch (err) {
+      digest = previousDigest;
+      console.error('Briefing triage action failed', err);
+      addToast('Action failed', 'error');
+    } finally {
+      const { [articleId]: _done, ...rest } = pendingArticleIds;
+      pendingArticleIds = rest;
+    }
+  }
+
+  function resolveFocusedCardContext(): {
+    element: HTMLElement;
+    article: DigestArticle;
+    sectionIds: string[];
+  } | null {
+    const visibleCards = getVisibleDigestCardElements();
+    if (visibleCards.length === 0) return null;
+
+    const activeEl =
+      typeof document !== 'undefined' ? document.activeElement : null;
+    const fromDomFocus =
+      activeEl instanceof HTMLElement
+        ? activeEl.closest<HTMLElement>('[data-digest-card]')
+        : null;
+    const cardElement =
+      (fromDomFocus && visibleCards.includes(fromDomFocus)
+        ? fromDomFocus
+        : null) ??
+      visibleCards.find((el) => el.dataset.digestCard === focusedCardKey) ??
+      visibleCards[0];
+
+    const articleId = cardElement.dataset.articleId || '';
+    const article = findDigestArticle(digest, articleId);
+    if (!article) return null;
+
+    const sectionAttr = cardElement.dataset.digestSection || 'recommended';
+    let sectionIds: string[] = rankedStoryIds;
+    if (sectionAttr === 'included') {
+      sectionIds = filteredAllArticleIds;
+    } else if (sectionAttr.startsWith('theme:')) {
+      const themeIndex = Number(sectionAttr.slice('theme:'.length));
+      const theme = digest.themes?.[themeIndex];
+      if (theme) {
+        sectionIds = theme.articles.slice(0, 3).map((item) => item.id);
+      }
+    }
+    return { element: cardElement, article, sectionIds };
+  }
+
+  function handleDigestKeydown(event: KeyboardEvent): void {
+    const key = event.key.toLowerCase();
+    if (
+      !canTriggerSingleKeyShortcut(event, {
+        allowRepeat: key === 'j' || key === 'k',
+        enabled: singleKeyShortcutsEnabled,
+      })
+    ) {
+      return;
+    }
+
+    if (key === 'j' || key === 'k') {
+      const visibleCards = getVisibleDigestCardElements();
+      if (visibleCards.length === 0) return;
+      event.preventDefault();
+      const activeEl = document.activeElement;
+      const currentIndex = visibleCards.findIndex(
+        (el) =>
+          el.dataset.digestCard === focusedCardKey ||
+          (activeEl instanceof Node && el.contains(activeEl)),
+      );
+      const nextIndex =
+        currentIndex < 0
+          ? 0
+          : key === 'j'
+            ? Math.min(currentIndex + 1, visibleCards.length - 1)
+            : Math.max(currentIndex - 1, 0);
+      const target = visibleCards[nextIndex];
+      focusedCardKey = target.dataset.digestCard ?? null;
+      target
+        .querySelector<HTMLElement>('[data-digest-primary-link]')
+        ?.focus({ preventScroll: true });
+      target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      return;
+    }
+
+    if (
+      key !== 'o' &&
+      key !== 'v' &&
+      key !== 's' &&
+      key !== 'f' &&
+      key !== 'm' &&
+      key !== 'h' &&
+      key !== 'l' &&
+      key !== 'x'
+    ) {
+      return;
+    }
+
+    const context = resolveFocusedCardContext();
+    if (!context) return;
+
+    event.preventDefault();
+    focusedCardKey = context.element.dataset.digestCard ?? focusedCardKey;
+
+    if (key === 'o') {
+      void openArticleViaKeyboard(context.article, context.sectionIds);
+      return;
+    }
+    if (key === 'v') {
+      window.open(context.article.url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    if (key === 's' || key === 'f') {
+      void interactDigestArticle(context.article.id, 'save');
+      return;
+    }
+    if (key === 'm') {
+      void interactDigestArticle(context.article.id, 'read');
+      return;
+    }
+    if (key === 'h') {
+      void interactDigestArticle(context.article.id, 'hide');
+      return;
+    }
+    if (key === 'l') {
+      void interactDigestArticle(context.article.id, 'thumbs_up');
+      return;
+    }
+    if (key === 'x') {
+      void interactDigestArticle(context.article.id, 'thumbs_down');
+    }
   }
 
   function filterByCluster(story: DigestStory) {
@@ -284,20 +920,42 @@
     allQuery = '';
   }
 
-  async function loadDigest(options: { sync?: boolean; force?: boolean } = {}) {
+  async function loadDigest(
+    options: {
+      sync?: boolean;
+      force?: boolean;
+      query?: DigestQueryParams;
+    } = {},
+  ) {
+    const query = options.query ?? {
+      days: selectedDays,
+      category: selectedCategory,
+      feedId: selectedFeedId,
+      signature: selectedSignature,
+    };
+    lastLoadedQueryKey = buildQueryKey(query);
     const currentRequest = ++requestId;
     abortController?.abort();
     abortController = new AbortController();
     if (!hasLoaded) loading = true;
     else refreshing = true;
-    statusAnnouncement = hasLoaded
-      ? 'Refreshing briefing.'
-      : 'Loading briefing.';
+    statusAnnouncement = query.signature
+      ? 'Opening saved briefing snapshot.'
+      : hasLoaded
+        ? 'Refreshing briefing.'
+        : 'Loading briefing.';
     errorMessage = '';
+
     try {
-      if (options.sync) await syncFeeds({ silent: true });
-      const params = new SvelteURLSearchParams({ days: String(selectedDays) });
-      if (options.force) params.set('refresh', '1');
+      if (options.sync && !query.signature) {
+        await syncFeeds({ silent: true });
+      }
+      const params = new SvelteURLSearchParams({ days: String(query.days) });
+      if (query.category) params.set('category', query.category);
+      else if (query.feedId) params.set('feedId', query.feedId);
+      if (query.signature) params.set('signature', query.signature);
+      if (options.force && !query.signature) params.set('refresh', '1');
+
       const signal =
         typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
           ? AbortSignal.any([
@@ -309,48 +967,68 @@
         headers: { Accept: 'application/json' },
         signal,
       });
-      if (!res.ok)
+      if (!res.ok) {
         throw new Error(
           res.status === 401 ? 'Unauthorized' : 'Failed to load the briefing.',
         );
-      const data = briefingFromLegacy((await res.json()) as WeeklyDigest);
+      }
+      const loaded = briefingFromLegacy((await res.json()) as WeeklyDigest);
       if (currentRequest !== requestId) return;
       usingCachedFallback = false;
-      digest = data;
-      selectedDays = data.windowDays || selectedDays;
+      digest = loaded;
+      selectedDays = loaded.windowDays || query.days;
+      selectedCategory = loaded.category ?? query.category;
+      selectedFeedId = loaded.feedId ?? query.feedId;
+      selectedSignature = loaded.isHistorical ? loaded.signature : null;
       hasLoaded = true;
-      if (data.aiEnabled && !data.aiGenerated) {
-        statusAnnouncement = `AI synthesis unavailable; showing heuristic fallback briefing for ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
+
+      if (loaded.isHistorical) {
+        statusAnnouncement = `Viewing saved briefing snapshot from ${snapshotDateLabel(loaded.generatedAt)}.`;
+      } else if (loaded.aiEnabled && !loaded.aiGenerated) {
+        statusAnnouncement = `AI synthesis unavailable; showing heuristic fallback briefing for ${loaded.totalArticles} eligible stories from ${loaded.totalFeeds} feeds.`;
         if (options.force) {
           addToast(
             'AI synthesis unavailable — showing heuristic fallback briefing.',
             'warning',
           );
         }
-      } else if (!data.aiEnabled) {
-        statusAnnouncement = `Heuristic briefing ready (AI disabled). ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
+      } else if (!loaded.aiEnabled) {
+        statusAnnouncement = `Heuristic briefing ready (AI disabled). ${loaded.totalArticles} eligible stories from ${loaded.totalFeeds} feeds.`;
       } else {
-        statusAnnouncement = `AI briefing ready. ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
+        statusAnnouncement = `AI briefing ready. ${loaded.totalArticles} eligible stories from ${loaded.totalFeeds} feeds.`;
       }
+
+      const scopeCacheTag = loaded.category
+        ? `cat-${loaded.category}`
+        : loaded.feedId
+          ? `feed-${loaded.feedId}`
+          : 'all';
       void cacheDigest(offlineScope(), {
-        id: `briefing-${data.windowDays || selectedDays}-${data.generatedAt}`,
-        generatedAt: data.generatedAt,
-        payload: JSON.parse(JSON.stringify(data)) as OfflineJsonValue,
+        id: `briefing-${scopeCacheTag}-${loaded.windowDays || selectedDays}-${loaded.generatedAt}`,
+        generatedAt: loaded.generatedAt,
+        payload: JSON.parse(JSON.stringify(loaded)) as OfflineJsonValue,
       }).catch(() => undefined);
     } catch (err) {
       if (abortController?.signal.aborted) return;
       if (currentRequest !== requestId) return;
-      const cached = await getCachedDigests(offlineScope(), 8).catch(() => []);
+      const cached = await getCachedDigests(offlineScope(), 12).catch(() => []);
       const cachedBriefing =
         cached.find((item) => {
           const payload = item.payload as Partial<WeeklyDigest>;
-          return payload.windowDays === selectedDays;
+          if (query.signature) {
+            return payload.signature === query.signature;
+          }
+          return (
+            payload.windowDays === query.days &&
+            (payload.category ?? null) === query.category &&
+            (payload.feedId ?? null) === query.feedId
+          );
         }) ?? cached[0];
       if (cachedBriefing) {
         digest = briefingFromLegacy(
           cachedBriefing.payload as unknown as WeeklyDigest,
         );
-        selectedDays = digest.windowDays || selectedDays;
+        selectedDays = digest.windowDays || query.days;
         usingCachedFallback = true;
         hasLoaded = true;
         errorMessage = '';
@@ -369,18 +1047,163 @@
   }
 
   onMount(() => {
-    void loadDigest();
-    return () => abortController?.abort();
+    const syncShortcutPreference = () => {
+      singleKeyShortcutsEnabled = getSingleKeyShortcutsEnabled();
+    };
+    syncShortcutPreference();
+    window.addEventListener(
+      SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
+      syncShortcutPreference,
+    );
+
+    const currentQuery = parseUrlQueryParams(pageStore.url.searchParams);
+    if (buildQueryKey(currentQuery) !== lastLoadedQueryKey) {
+      void loadDigest({ query: currentQuery });
+    }
+
+    return () => {
+      abortController?.abort();
+      window.removeEventListener(
+        SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
+        syncShortcutPreference,
+      );
+    };
   });
+
+  $effect(() => {
+    const urlQuery = parseUrlQueryParams(pageStore.url.searchParams);
+    const nextKey = buildQueryKey(urlQuery);
+    if (!lastLoadedQueryKey || nextKey === lastLoadedQueryKey) return;
+    selectedDays = urlQuery.days;
+    selectedCategory = urlQuery.category;
+    selectedFeedId = urlQuery.feedId;
+    selectedSignature = urlQuery.signature;
+    activeClusterFilter = null;
+    focusedCardKey = null;
+    void loadDigest({ query: urlQuery });
+  });
+
   function handleRefresh() {
-    void loadDigest({ force: true });
+    selectedSignature = null;
+    const nextQuery: DigestQueryParams = {
+      days: selectedDays,
+      category: selectedCategory,
+      feedId: selectedFeedId,
+      signature: null,
+    };
+    syncDigestUrl(nextQuery);
+    void loadDigest({ force: true, query: nextQuery });
   }
+
   function handleWindowChange(event: Event) {
     selectedDays =
       Number((event.currentTarget as HTMLSelectElement).value) || 7;
-    void loadDigest();
+    selectedSignature = null;
+    focusedCardKey = null;
+    const nextQuery: DigestQueryParams = {
+      days: selectedDays,
+      category: selectedCategory,
+      feedId: selectedFeedId,
+      signature: null,
+    };
+    syncDigestUrl(nextQuery);
+    void loadDigest({ query: nextQuery });
+  }
+
+  function handleScopeChange(event: Event) {
+    const value = (event.currentTarget as HTMLSelectElement).value;
+    if (value.startsWith('category:')) {
+      selectedCategory = value.slice('category:'.length) || null;
+      selectedFeedId = null;
+    } else if (value.startsWith('feed:')) {
+      selectedFeedId = value.slice('feed:'.length) || null;
+      selectedCategory = null;
+    } else {
+      selectedCategory = null;
+      selectedFeedId = null;
+    }
+    selectedSignature = null;
+    activeClusterFilter = null;
+    focusedCardKey = null;
+    const nextQuery: DigestQueryParams = {
+      days: selectedDays,
+      category: selectedCategory,
+      feedId: selectedFeedId,
+      signature: null,
+    };
+    syncDigestUrl(nextQuery);
+    void loadDigest({ query: nextQuery });
+  }
+
+  function clearScope() {
+    selectedCategory = null;
+    selectedFeedId = null;
+    selectedSignature = null;
+    activeClusterFilter = null;
+    focusedCardKey = null;
+    const nextQuery: DigestQueryParams = {
+      days: selectedDays,
+      category: null,
+      feedId: null,
+      signature: null,
+    };
+    syncDigestUrl(nextQuery);
+    void loadDigest({ query: nextQuery });
+  }
+
+  function scrollBriefingToTop(): void {
+    if (typeof window === 'undefined') return;
+    document
+      .getElementById('main-content')
+      ?.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function openHistorySnapshot(item: DigestHistoryEntry) {
+    selectedDays = item.windowDays || selectedDays;
+    selectedCategory = item.category ?? null;
+    selectedFeedId = !item.category ? (item.feedId ?? null) : null;
+    selectedSignature = item.signature;
+    activeClusterFilter = null;
+    focusedCardKey = null;
+    const nextQuery: DigestQueryParams = {
+      days: selectedDays,
+      category: selectedCategory,
+      feedId: selectedFeedId,
+      signature: item.signature,
+    };
+    syncDigestUrl(nextQuery);
+    scrollBriefingToTop();
+    void loadDigest({ query: nextQuery });
+  }
+
+  function returnToLiveBriefing() {
+    selectedSignature = null;
+    focusedCardKey = null;
+    const nextQuery: DigestQueryParams = {
+      days: selectedDays,
+      category: selectedCategory,
+      feedId: selectedFeedId,
+      signature: null,
+    };
+    syncDigestUrl(nextQuery);
+    scrollBriefingToTop();
+    void loadDigest({ query: nextQuery });
+  }
+
+  function isActiveHistoryItem(item: DigestHistoryEntry): boolean {
+    if (!digest.signature) return false;
+    if (digest.isHistorical) {
+      return item.signature === digest.signature;
+    }
+    return (
+      item.signature === digest.signature &&
+      item.generatedAt === digest.generatedAt
+    );
   }
 </script>
+
+<svelte:window onkeydown={handleDigestKeydown} />
 
 <svelte:head>
   <title>Calm Daily Briefing · Feed Me Maybe</title>
@@ -389,6 +1212,217 @@
     content="A calm, source-grounded briefing from your complete eligible reading set."
   />
 </svelte:head>
+
+{#snippet triageButtons(article: DigestArticle, compact: boolean = false)}
+  {@const isPending = Boolean(pendingArticleIds[article.id])}
+  {@const saved = isTrue(article.saved)}
+  {@const read = isTrue(article.read)}
+  {@const liked = isTrue(article.thumbs_up)}
+  {@const disliked = isTrue(article.thumbs_down)}
+  <div
+    class="flex flex-wrap items-center gap-1"
+    role="group"
+    aria-label="Triage actions for {article.title}"
+  >
+    <button
+      type="button"
+      class="card-action-btn"
+      class:card-action-btn-saved={saved}
+      disabled={isPending}
+      aria-pressed={saved}
+      aria-label="{saved ? 'Unsave' : 'Save'} {article.title}"
+      title={saved ? 'Remove from Saved (s or f)' : 'Save for later (s or f)'}
+      onclick={() => void interactDigestArticle(article.id, 'save')}
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill={saved ? 'currentColor' : 'none'}
+        stroke="currentColor"
+        stroke-width="2"
+        aria-hidden="true"
+        ><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg
+      >
+      <span class={compact ? 'sr-only sm:not-sr-only' : ''}
+        >{saved ? 'Saved' : 'Save'}</span
+      >
+    </button>
+
+    <button
+      type="button"
+      class="card-action-btn {read ? 'text-primary-300' : ''}"
+      disabled={isPending}
+      aria-pressed={read}
+      aria-label="Mark {article.title} as {read ? 'unread' : 'read'}"
+      title={read ? 'Mark as unread (m)' : 'Mark as read (m)'}
+      onclick={() => void interactDigestArticle(article.id, 'read')}
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+        >{#if read}<path d="M20 6 9 17l-5-5" />{:else}<circle
+            cx="12"
+            cy="12"
+            r="9"
+          />{/if}</svg
+      >
+      <span class={compact ? 'sr-only sm:not-sr-only' : ''}
+        >{read ? 'Unread' : 'Read'}</span
+      >
+    </button>
+
+    <button
+      type="button"
+      class="card-action-btn"
+      disabled={isPending}
+      aria-label="Hide {article.title}"
+      title="Hide story (h)"
+      onclick={() => void interactDigestArticle(article.id, 'hide')}
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+        ><path d="M3 6h18" /><path
+          d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+        /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
+      >
+      <span class={compact ? 'sr-only sm:not-sr-only' : ''}>Hide</span>
+    </button>
+
+    <button
+      type="button"
+      class="card-action-btn"
+      class:card-action-btn-liked={liked}
+      disabled={isPending}
+      aria-pressed={liked}
+      aria-label="{liked ? 'Remove like for' : 'Like'} {article.title}"
+      title={liked ? 'Remove like (l)' : 'Like story (l)'}
+      onclick={() => void interactDigestArticle(article.id, 'thumbs_up')}
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill={liked ? 'currentColor' : 'none'}
+        stroke="currentColor"
+        stroke-width="2"
+        aria-hidden="true"
+        ><path d="M7 10v12" /><path
+          d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
+        /></svg
+      >
+      <span class={compact ? 'sr-only' : 'hidden xl:inline'}>Like</span>
+    </button>
+
+    <button
+      type="button"
+      class="card-action-btn"
+      class:card-action-btn-disliked={disliked}
+      disabled={isPending}
+      aria-pressed={disliked}
+      aria-label="Dislike and hide {article.title}"
+      title="Dislike and hide story (x)"
+      onclick={() => void interactDigestArticle(article.id, 'thumbs_down')}
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill={disliked ? 'currentColor' : 'none'}
+        stroke="currentColor"
+        stroke-width="2"
+        aria-hidden="true"
+        ><path d="M17 14V2" /><path
+          d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
+        /></svg
+      >
+      <span class={compact ? 'sr-only' : 'hidden xl:inline'}>Dislike</span>
+    </button>
+  </div>
+{/snippet}
+
+{#snippet historyPanel()}
+  {#if digest.history.length > 0}
+    <details
+      open
+      class="rounded-2xl border border-surface-200/10 bg-surface-900/20 p-5"
+    >
+      <summary
+        class="flex min-h-7 cursor-pointer items-center text-lg font-semibold text-surface-50"
+      >
+        Briefing history
+        <span class="ml-1 text-xs font-normal text-surface-300"
+          >({Math.min(digest.history.length, 12)})</span
+        >
+      </summary>
+      <div class="mt-4 space-y-2">
+        {#each digest.history.slice(0, 12) as item (item.signature)}
+          {@const active = isActiveHistoryItem(item)}
+          <button
+            type="button"
+            aria-current={active ? 'true' : undefined}
+            class="flex w-full items-start justify-between gap-3 rounded-xl border px-3 py-2.5 text-left text-xs transition {active
+              ? 'border-primary-400/45 bg-primary-500/15 text-surface-50'
+              : 'border-surface-200/10 bg-surface-950/20 text-surface-200 hover:border-primary-300/35 hover:bg-surface-900/50'}"
+            onclick={() => openHistorySnapshot(item)}
+          >
+            <div class="min-w-0 flex-1">
+              <div class="line-clamp-2 font-medium text-surface-100">
+                {item.headline}
+              </div>
+              <div
+                class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-surface-400"
+              >
+                <span>{item.windowDays}d · {item.totalArticles} stories</span>
+                {#if item.category}
+                  <span>·</span>
+                  <span class="text-primary-300">{item.category}</span>
+                {:else if item.feedTitle || item.feedId}
+                  <span>·</span>
+                  <span class="truncate text-primary-300"
+                    >{item.feedTitle || item.feedId}</span
+                  >
+                {/if}
+                {#if active}
+                  <span>·</span>
+                  <span class="font-semibold text-primary-300"
+                    >{digest.isHistorical ? 'Viewing' : 'Latest'}</span
+                  >
+                {/if}
+              </div>
+            </div>
+            <time class="flex-none text-[11px] text-surface-400">
+              {new Date(item.generatedAt).toLocaleDateString(undefined, {
+                month: 'short',
+                day: 'numeric',
+              })}
+            </time>
+          </button>
+        {/each}
+      </div>
+    </details>
+  {/if}
+{/snippet}
 
 <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">
   {statusAnnouncement}
@@ -431,11 +1465,18 @@
     >
       <div class="min-w-0">
         <div
-          class="mb-3 flex items-center gap-2 text-xs font-bold uppercase tracking-[0.2em] text-primary-300"
+          class="mb-3 flex flex-wrap items-center gap-2 text-xs font-bold uppercase tracking-[0.2em] text-primary-300"
         >
           <span
             class="inline-block h-2 w-2 rounded-full bg-primary-300 shadow-[0_0_18px_var(--color-primary-300)]"
           ></span>Calm Daily Briefing
+          {#if activeScopeLabel}
+            <span
+              class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-[11px] tracking-normal normal-case text-primary-200"
+            >
+              {activeScopeLabel}
+            </span>
+          {/if}
         </div>
         <h1
           class="max-w-3xl text-3xl font-semibold tracking-tight text-surface-50 md:text-5xl"
@@ -450,17 +1491,66 @@
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
+        <label class="sr-only" for="briefing-scope">Briefing scope</label>
+        <select
+          id="briefing-scope"
+          class="input w-auto min-w-44 max-w-64"
+          value={selectedScopeValue}
+          onchange={handleScopeChange}
+        >
+          <option value="">All feeds</option>
+          {#if availableCategories.length > 0 || selectedCategory}
+            <optgroup label="Categories">
+              {#if selectedCategory && !availableCategories.includes(selectedCategory)}
+                <option value="category:{selectedCategory}"
+                  >{selectedCategory}</option
+                >
+              {/if}
+              {#each availableCategories as category (category)}
+                <option value="category:{category}">{category}</option>
+              {/each}
+            </optgroup>
+          {/if}
+          {#if availableFeeds.length > 0 || selectedFeedId}
+            <optgroup label="Feeds">
+              {#if selectedFeedId && !availableFeeds.some((feed) => feed.id === selectedFeedId)}
+                <option value="feed:{selectedFeedId}"
+                  >{selectedFeedTitle}</option
+                >
+              {/if}
+              {#each availableFeeds as feed (feed.id)}
+                <option value="feed:{feed.id}">{feed.title}</option>
+              {/each}
+            </optgroup>
+          {/if}
+        </select>
+
+        {#if activeScopeLabel}
+          <button
+            type="button"
+            class="btn preset-outlined-surface-300-700"
+            onclick={clearScope}
+            aria-label="Reset briefing scope to all feeds"
+          >
+            All feeds
+          </button>
+        {/if}
+
         <label class="sr-only" for="briefing-window">Briefing window</label
         ><select
           id="briefing-window"
-          class="input min-w-32"
+          class="input w-auto min-w-36"
           value={selectedDays}
           onchange={handleWindowChange}
-          ><option value="1">Past day</option><option value="3"
+        >
+          {#if !STANDARD_WINDOWS.includes(selectedDays)}
+            <option value={selectedDays}>Past {selectedDays} days</option>
+          {/if}
+          <option value={1}>Past day</option><option value={3}
             >Past 3 days</option
-          ><option value="7">Past 7 days</option><option value="14"
+          ><option value={7}>Past 7 days</option><option value={14}
             >Past 14 days</option
-          ><option value="30">Past 30 days</option></select
+          ><option value={30}>Past 30 days</option></select
         ><button
           type="button"
           class="btn preset-filled-surface-200-800"
@@ -474,6 +1564,33 @@
         >
       </div>
     </header>
+
+    {#if digest.isHistorical}
+      <div
+        class="mb-6 flex flex-col gap-3 rounded-2xl border border-primary-400/30 bg-primary-500/10 p-4 text-sm text-surface-100 sm:flex-row sm:items-center sm:justify-between"
+        role="status"
+      >
+        <div class="flex flex-wrap items-center gap-2.5">
+          <span
+            class="inline-flex flex-none items-center rounded-full bg-primary-500/20 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-primary-200"
+          >
+            Saved snapshot
+          </span>
+          <p class="leading-relaxed text-surface-200">
+            Viewing past briefing generated {snapshotDateLabel(
+              digest.generatedAt,
+            )}. Triage actions still update your live reading state.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="btn preset-filled-primary-500 flex-none"
+          onclick={returnToLiveBriefing}
+        >
+          Return to live briefing
+        </button>
+      </div>
+    {/if}
 
     {#if !digest.aiGenerated}
       <div
@@ -591,7 +1708,10 @@
         >{#if digest.inclusionCounts.duplicateArticles > 0}<span
             class="rounded-full bg-warning-500/10 px-3 py-1.5 text-warning-300"
             >{digest.inclusionCounts.duplicateArticles} related duplicates grouped</span
-          >{/if}{#if digest.cacheHit}<span
+          >{/if}{#if digest.isHistorical}<span
+            class="rounded-full bg-primary-500/15 px-3 py-1.5 text-primary-200"
+            >Snapshot · {snapshotDateLabel(digest.generatedAt)}</span
+          >{:else if digest.cacheHit}<span
             class="rounded-full bg-surface-200/10 px-3 py-1.5"
             >Cached · {timeAgo(digest.generatedAt)}</span
           >{:else}<span class="rounded-full bg-surface-200/10 px-3 py-1.5"
@@ -636,14 +1756,25 @@
       </details>{/if}
 
     {#if digest.totalArticles === 0}
-      <div class="glass-card p-10 text-center">
-        <p class="mb-2 text-lg font-medium text-surface-100">
-          Nothing needs your attention yet
-        </p>
-        <p class="section-subtitle">
-          No eligible articles arrived in the selected window. Rejected,
-          thumbs-down, and hidden-unread items stay out of the briefing.
-        </p>
+      <div
+        class="grid gap-8 {digest.history.length > 0
+          ? 'lg:grid-cols-[minmax(0,1.55fr)_minmax(18rem,0.75fr)]'
+          : ''}"
+      >
+        <div class="glass-card p-10 text-center">
+          <p class="mb-2 text-lg font-medium text-surface-100">
+            Nothing needs your attention yet
+          </p>
+          <p class="section-subtitle">
+            No eligible articles arrived in the selected window. Rejected,
+            thumbs-down, and hidden-unread items stay out of the briefing.
+          </p>
+        </div>
+        {#if digest.history.length > 0}
+          <aside aria-label="Briefing history">
+            {@render historyPanel()}
+          </aside>
+        {/if}
       </div>
     {:else}
       <div
@@ -669,8 +1800,19 @@
             >
           </div>
           {#if rankedStories.length > 0}<div class="space-y-3">
-              {#each rankedStories as story, index (story.article.id)}<article
-                  class="group rounded-2xl border border-surface-200/10 bg-surface-900/25 p-4 transition duration-300 hover:-translate-y-0.5 hover:border-primary-300/35 hover:bg-surface-900/45 md:p-5"
+              {#each rankedStories as story, index (story.article.id)}
+                {@const cardKey = `recommended:${story.article.id}`}
+                <article
+                  data-digest-card={cardKey}
+                  data-digest-section="recommended"
+                  data-article-id={story.article.id}
+                  onfocusin={() => {
+                    focusedCardKey = cardKey;
+                  }}
+                  class="group rounded-2xl border bg-surface-900/25 p-4 transition duration-300 hover:-translate-y-0.5 hover:border-primary-300/35 hover:bg-surface-900/45 md:p-5 {focusedCardKey ===
+                  cardKey
+                    ? 'border-primary-300/50 ring-1 ring-primary-300/45'
+                    : 'border-surface-200/10'}"
                 >
                   <div class="flex gap-4">
                     <div
@@ -710,6 +1852,7 @@
                           >{/if}
                       </div>
                       <a
+                        data-digest-primary-link
                         href={digestArticleHref(story.article.id)}
                         onauxclick={(e) => {
                           if (e.button === 1) {
@@ -738,29 +1881,29 @@
                           )}
                         </div>{/if}
                       <div
-                        class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs"
+                        class="mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t border-surface-200/10 pt-2.5 text-xs"
                       >
-                        <a
-                          href={story.article.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          aria-label="Open source for {story.article.title}"
-                          class="inline-flex min-h-6 items-center py-1 text-primary-300 underline decoration-primary-400/30 underline-offset-2 hover:text-primary-200"
-                          >Open source ↗</a
-                        >{#if isTrue(story.article.saved)}<span
-                            class="text-success-300">Saved</span
-                          >{/if}{#if isTrue(story.article.read)}<span
-                            class="text-surface-300">Read</span
-                          >{:else}<span class="text-secondary-300">Unread</span
-                          >{/if}{#if story.relatedArticleIds.length > 1}<button
-                            type="button"
-                            class="inline-flex min-h-6 items-center rounded px-1.5 py-0.5 text-surface-300 underline decoration-surface-400/40 underline-offset-2 transition hover:text-primary-300"
-                            aria-label="Show {story.relatedArticleIds
-                              .length} related stories for {story.article
-                              .title}"
-                            onclick={() => filterByCluster(story)}
-                            >+{story.relatedArticleIds.length - 1} related</button
-                          >{/if}
+                        <div
+                          class="flex flex-wrap items-center gap-x-3 gap-y-1"
+                        >
+                          <a
+                            href={story.article.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            aria-label="Open source for {story.article.title}"
+                            class="inline-flex min-h-6 items-center py-1 text-primary-300 underline decoration-primary-400/30 underline-offset-2 hover:text-primary-200"
+                            >Open source ↗</a
+                          >{#if story.relatedArticleIds.length > 1}<button
+                              type="button"
+                              class="inline-flex min-h-6 items-center rounded px-1.5 py-0.5 text-surface-300 underline decoration-surface-400/40 underline-offset-2 transition hover:text-primary-300"
+                              aria-label="Show {story.relatedArticleIds
+                                .length} related stories for {story.article
+                                .title}"
+                              onclick={() => filterByCluster(story)}
+                              >+{story.relatedArticleIds.length - 1} related</button
+                            >{/if}
+                        </div>
+                        {@render triageButtons(story.article, false)}
                       </div>
                     </div>
                   </div>
@@ -774,6 +1917,7 @@
 
         <aside class="space-y-8" aria-label="Themes and source coverage">
           <details
+            open={digest.themes.length > 0}
             class="rounded-2xl border border-surface-200/10 bg-surface-900/20 p-5"
           >
             <summary
@@ -785,7 +1929,7 @@
               >
             </summary>
             <div class="mt-4 space-y-4">
-              {#each digest.themes as theme (theme.name)}<div>
+              {#each digest.themes as theme, themeIndex (theme.name)}<div>
                   <div class="text-sm font-semibold text-surface-100">
                     {theme.name}
                   </div>
@@ -795,25 +1939,58 @@
                     <!-- eslint-disable-next-line svelte/no-at-html-tags -->
                     {@html renderDigestMarkdown(theme.summary)}
                   </div>
-                  <div class="mt-2 space-y-1.5">
-                    {#each theme.articles.slice(0, 3) as article (article.id)}<a
-                        href={digestArticleHref(article.id)}
-                        onauxclick={(e) => {
-                          if (e.button === 1) {
-                            writeDigestSectionQueue(
-                              theme.articles.slice(0, 3).map((item) => item.id),
-                            );
-                          }
+                  <div class="mt-2 space-y-2">
+                    {#each theme.articles.slice(0, 3) as article (article.id)}
+                      {@const cardKey = `theme:${themeIndex}:${article.id}`}
+                      <article
+                        data-digest-card={cardKey}
+                        data-digest-section="theme:{themeIndex}"
+                        data-article-id={article.id}
+                        onfocusin={() => {
+                          focusedCardKey = cardKey;
                         }}
-                        onclick={(e) =>
-                          void openDigestArticle(
-                            e,
-                            article,
-                            theme.articles.slice(0, 3).map((item) => item.id),
-                          )}
-                        class="flex min-h-7 items-center truncate py-1.5 text-xs text-primary-300 hover:text-primary-200"
-                        >{article.title}</a
-                      >{/each}
+                        class="rounded-xl border bg-surface-950/25 p-2.5 transition {focusedCardKey ===
+                        cardKey
+                          ? 'border-primary-300/50 ring-1 ring-primary-300/45'
+                          : 'border-surface-200/10 hover:border-primary-300/30'}"
+                      >
+                        <div class="flex items-start justify-between gap-2">
+                          <a
+                            data-digest-primary-link
+                            href={digestArticleHref(article.id)}
+                            onauxclick={(e) => {
+                              if (e.button === 1) {
+                                writeDigestSectionQueue(
+                                  theme.articles
+                                    .slice(0, 3)
+                                    .map((item) => item.id),
+                                );
+                              }
+                            }}
+                            onclick={(e) =>
+                              void openDigestArticle(
+                                e,
+                                article,
+                                theme.articles
+                                  .slice(0, 3)
+                                  .map((item) => item.id),
+                              )}
+                            class="line-clamp-2 min-h-6 flex-1 py-0.5 text-xs font-medium text-primary-300 hover:text-primary-200"
+                            >{article.title}</a
+                          >
+                          <a
+                            href={article.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            aria-label="Open source for {article.title}"
+                            class="inline-flex min-h-6 min-w-6 flex-none items-center justify-center text-xs text-surface-400 hover:text-primary-200"
+                            >↗</a
+                          >
+                        </div>
+                        <div class="mt-1.5 border-t border-surface-200/10 pt-1">
+                          {@render triageButtons(article, true)}
+                        </div>
+                      </article>{/each}
                   </div>
                 </div>{/each}{#if digest.themes.length === 0}<p
                   class="text-sm text-surface-300"
@@ -849,36 +2026,7 @@
               {/each}
             </div>
           </details>
-          {#if digest.history.length > 1}<details
-              class="rounded-2xl border border-surface-200/10 bg-surface-900/20 p-5"
-            >
-              <summary
-                class="flex min-h-7 cursor-pointer items-center text-lg font-semibold text-surface-50"
-              >
-                Briefing history <span
-                  class="ml-1 text-xs font-normal text-surface-300"
-                  >({digest.history.length})</span
-                >
-              </summary>
-              <div class="mt-4 space-y-3">
-                {#each digest.history.slice(0, 5) as item (item.signature)}<div
-                    class="flex items-start justify-between gap-3 text-xs"
-                  >
-                    <div>
-                      <div class="text-surface-200">{item.headline}</div>
-                      <div class="mt-1 text-surface-500">
-                        {item.windowDays}d · {item.totalArticles} stories
-                      </div>
-                    </div>
-                    <time class="flex-none text-surface-500"
-                      >{new Date(item.generatedAt).toLocaleDateString(
-                        undefined,
-                        { month: 'short', day: 'numeric' },
-                      )}</time
-                    >
-                  </div>{/each}
-              </div>
-            </details>{/if}
+          {@render historyPanel()}
         </aside>
       </div>
 
@@ -964,44 +2112,65 @@
           </div>
         {/if}
         {#if isAllListVisible}<div class="mt-5 grid gap-2 md:grid-cols-2">
-            {#each filteredAllArticles as article (article.id)}<article
-                class="flex items-start gap-3 rounded-xl border border-surface-200/10 bg-surface-900/20 p-3"
+            {#each filteredAllArticles as article (article.id)}
+              {@const cardKey = `included:${article.id}`}
+              <article
+                data-digest-card={cardKey}
+                data-digest-section="included"
+                data-article-id={article.id}
+                onfocusin={() => {
+                  focusedCardKey = cardKey;
+                }}
+                class="flex flex-col gap-2 rounded-xl border bg-surface-900/20 p-3 transition {focusedCardKey ===
+                cardKey
+                  ? 'border-primary-300/50 ring-1 ring-primary-300/45'
+                  : 'border-surface-200/10 hover:border-primary-300/30'}"
               >
-                <div class="min-w-0 flex-1">
-                  <a
-                    href={digestArticleHref(article.id)}
-                    onauxclick={(e) => {
-                      if (e.button === 1) {
-                        writeDigestSectionQueue(filteredAllArticleIds);
-                      }
-                    }}
-                    onclick={(e) =>
-                      void openDigestArticle(e, article, filteredAllArticleIds)}
-                    class="line-clamp-2 min-h-6 py-0.5 text-sm font-medium text-surface-100 hover:text-primary-200"
-                    >{article.title}</a
-                  >
-                  <div
-                    class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-surface-500"
-                  >
-                    <span>{article.feed_title || 'Unknown feed'}</span><span
-                      >·</span
-                    ><span>{timeAgo(articleDate(article))}</span
-                    >{#if isTrue(article.read)}<span class="text-surface-300"
-                        >read</span
-                      >{:else}<span class="text-secondary-300">unread</span
-                      >{/if}{#if isTrue(article.hidden)}<span
-                        class="text-warning-300">hidden read</span
-                      >{/if}
+                <div class="flex items-start gap-3">
+                  <div class="min-w-0 flex-1">
+                    <a
+                      data-digest-primary-link
+                      href={digestArticleHref(article.id)}
+                      onauxclick={(e) => {
+                        if (e.button === 1) {
+                          writeDigestSectionQueue(filteredAllArticleIds);
+                        }
+                      }}
+                      onclick={(e) =>
+                        void openDigestArticle(
+                          e,
+                          article,
+                          filteredAllArticleIds,
+                        )}
+                      class="line-clamp-2 min-h-6 py-0.5 text-sm font-medium text-surface-100 hover:text-primary-200"
+                      >{article.title}</a
+                    >
+                    <div
+                      class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-surface-500"
+                    >
+                      <span>{article.feed_title || 'Unknown feed'}</span><span
+                        >·</span
+                      ><span>{timeAgo(articleDate(article))}</span
+                      >{#if isTrue(article.read)}<span class="text-surface-300"
+                          >read</span
+                        >{:else}<span class="text-secondary-300">unread</span
+                        >{/if}{#if isTrue(article.hidden)}<span
+                          class="text-warning-300">hidden read</span
+                        >{/if}
+                    </div>
                   </div>
+                  <a
+                    href={article.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label="Open source for {article.title}"
+                    class="inline-flex min-h-6 min-w-6 flex-none items-center justify-center text-xs text-primary-300"
+                    >↗</a
+                  >
                 </div>
-                <a
-                  href={article.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  aria-label="Open source for {article.title}"
-                  class="inline-flex min-h-6 min-w-6 flex-none items-center justify-center text-xs text-primary-300"
-                  >↗</a
-                >
+                <div class="border-t border-surface-200/10 pt-1.5">
+                  {@render triageButtons(article, true)}
+                </div>
               </article>{/each}
           </div>
           {#if filteredAllArticles.length === 0}<p
