@@ -36,6 +36,7 @@
   let feedUrl = $state('');
   let feedTitle = $state('');
   let feedCategory = $state('');
+  let fetchFullText = $state(false);
   let loading = $state(false);
   let feedError = $state('');
   let feedUrlInvalid = $state(false);
@@ -103,6 +104,7 @@
           url: targetUrl,
           title: feedTitle.trim(),
           category: feedCategory.trim(),
+          fetch_full_text: fetchFullText,
         }),
       });
 
@@ -148,6 +150,7 @@
       feedUrl = '';
       feedTitle = '';
       feedCategory = '';
+      fetchFullText = false;
       candidates = [];
       selectedCandidateUrl = '';
       submittedSiteUrl = '';
@@ -315,6 +318,26 @@
       <option value={category}></option>
     {/each}
   </datalist>
+
+  <div class="flex flex-col gap-1.5">
+    <label class="flex cursor-pointer items-center gap-3">
+      <input
+        id="{idPrefix}-fetch-full-text"
+        name="fetchFullText"
+        type="checkbox"
+        bind:checked={fetchFullText}
+        aria-describedby="{idPrefix}-fetch-full-text-help"
+        class="checkbox"
+        disabled={formDisabled}
+      />
+      <span class="text-sm font-medium text-surface-200">
+        Fetch full text automatically
+      </span>
+    </label>
+    <p id="{idPrefix}-fetch-full-text-help" class="text-xs text-surface-300">
+      Queue background publisher extraction for summary-only articles.
+    </p>
+  </div>
 
   {#if feedError}
     <div

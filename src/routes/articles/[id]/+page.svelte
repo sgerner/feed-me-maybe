@@ -1327,8 +1327,9 @@
       if (!response.ok) {
         if (
           response.status === 422 &&
-          (result.alreadyFullText ||
-            result.error?.includes('more text than is already available'))
+          (result.alreadyFullText === true ||
+            (result.alreadyFullText !== false &&
+              result.error?.includes('more text than is already available')))
         ) {
           fullTextConfirmed = true;
           fetchContentError = '';

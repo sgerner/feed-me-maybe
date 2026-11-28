@@ -32,6 +32,8 @@ export const JEV_PROCESS_LEASE_MS = 5 * 60 * 1000;
 export const DEFAULT_RETRY_BASE_MS = 30 * 1000;
 export const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
 const FAILED_JEV_BACKFILL_COOLDOWN_MS = MAX_RETRY_DELAY_MS;
+export const FAILED_ARTICLE_CRAWL_COOLDOWN_MS = MAX_RETRY_DELAY_MS;
+export const DEFAULT_FEED_CRAWL_BACKFILL_LIMIT = 25;
 
 export type JobStatus = 'queued' | 'processing' | 'completed' | 'failed';
 
@@ -566,6 +568,36 @@ export function enqueueFeedFetch(
   );
 }
 
+export function isFailedArticleCrawlInCooldown(
+  row: {
+    completed_at?: number | null;
+    created_at?: number | null;
+    result?: string | Record<string, unknown> | null;
+  },
+  now = Date.now(),
+): boolean {
+  const parsedResult =
+    typeof row.result === 'string'
+      ? parseJsonObject(row.result)
+      : row.result && typeof row.result === 'object'
+        ? row.result
+        : {};
+  if (parsedResult.ssrfBlocked === true) {
+    return true;
+  }
+  const failedAt = Number(row.completed_at ?? row.created_at ?? 0);
+  const retryAt =
+    typeof parsedResult.retryAt === 'number' &&
+    Number.isFinite(parsedResult.retryAt)
+      ? parsedResult.retryAt
+      : 0;
+  const cooldownUntil = Math.max(
+    failedAt + FAILED_ARTICLE_CRAWL_COOLDOWN_MS,
+    retryAt,
+  );
+  return now < cooldownUntil;
+}
+
 export function enqueueArticleCrawl(
   articleId: string,
   options: { feedId?: string; now?: number } = {},
@@ -602,13 +634,74 @@ export function enqueueArticleCrawl(
     return null;
   }
 
+  const now = options.now ?? Date.now();
+  const feedId = options.feedId ?? article.feed_id;
+  const reused = db
+    .transaction(() => {
+      const active = readActiveJob(
+        ARTICLE_CRAWL_JOB_TYPE,
+        'articleId',
+        articleId,
+      );
+      if (active) return active;
+
+      const finishedRows = db
+        .prepare(
+          `
+            SELECT * FROM jobs
+            WHERE type = ?
+              AND status IN ('completed', 'failed')
+              AND CASE WHEN json_valid(payload) = 1
+                       THEN json_extract(payload, '$.articleId') END = ?
+            ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC, id DESC
+          `,
+        )
+        .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as RawJobRow[];
+      if (finishedRows.length === 0) return null;
+
+      const [primary, ...duplicates] = finishedRows;
+      if (duplicates.length > 0) {
+        const placeholders = duplicates.map(() => '?').join(', ');
+        db.prepare(`DELETE FROM jobs WHERE id IN (${placeholders})`).run(
+          ...duplicates.map((row) => row.id),
+        );
+      }
+      db.prepare(
+        `
+          UPDATE jobs
+          SET status = 'queued',
+              payload = ?,
+              result = '{}',
+              error_message = '',
+              attempts = 0,
+              max_attempts = ?,
+              scheduled_at = ?,
+              started_at = NULL,
+              completed_at = NULL
+          WHERE id = ?
+        `,
+      ).run(
+        JSON.stringify({
+          articleId,
+          feedId,
+        } satisfies ArticleCrawlJobPayload),
+        DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+        now,
+        primary.id,
+      );
+      return readJob(primary.id);
+    })
+    .immediate();
+
+  if (reused) return reused;
+
   return enqueueJob(
     ARTICLE_CRAWL_JOB_TYPE,
-    { articleId, feedId: options.feedId ?? article.feed_id },
+    { articleId, feedId },
     'articleId',
     articleId,
     {
-      now: options.now,
+      now,
       maxAttempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
     },
   );
@@ -621,17 +714,32 @@ export function settleArticleCrawlJob(
     feedId?: string;
     result?: Record<string, unknown>;
     errorMessage?: string;
+    retryable?: boolean;
+    explicitPermanent?: boolean;
+    ssrfBlocked?: boolean;
+    retryAt?: number;
     recordIfMissing?: boolean;
     now?: number;
   } = {},
 ): void {
   const db = getDb();
   const now = options.now ?? Date.now();
-  const serializedResult = JSON.stringify(options.result ?? {});
+  const resultPayload: Record<string, unknown> = {
+    ...(options.result ?? {}),
+    ...(disposition === 'failed' && options.retryAt !== undefined
+      ? { retryAt: options.retryAt }
+      : {}),
+    ...(disposition === 'failed' && options.ssrfBlocked
+      ? { ssrfBlocked: true }
+      : {}),
+  };
+  const serializedResult = JSON.stringify(resultPayload);
   const errorMessage =
     disposition === 'failed'
       ? options.errorMessage || 'Failed to extract full text from publisher'
       : '';
+  const explicitPermanent =
+    options.explicitPermanent === true || options.ssrfBlocked === true;
 
   db.transaction(() => {
     const queued = readActiveJobByStatus(
@@ -641,31 +749,184 @@ export function settleArticleCrawlJob(
       'queued',
     );
     if (queued) {
+      if (disposition === 'completed') {
+        db.prepare(
+          `
+            UPDATE jobs
+            SET status = 'completed',
+                attempts = MAX(attempts, 1),
+                result = ?,
+                error_message = '',
+                completed_at = ?,
+                started_at = NULL,
+                scheduled_at = NULL
+            WHERE id = ? AND status = 'queued'
+          `,
+        ).run(serializedResult, now, queued.id);
+        return;
+      }
+
+      if (!explicitPermanent && queued.maxAttempts > 1) {
+        const nextAttempts = Math.min(
+          Math.max(queued.attempts, 1),
+          Math.max(1, queued.maxAttempts - 1),
+        );
+        const scheduledAt = Math.max(
+          queued.scheduledAt ?? 0,
+          now + getRetryDelayMs(nextAttempts),
+          options.retryAt ?? 0,
+        );
+        db.prepare(
+          `
+            UPDATE jobs
+            SET status = 'queued',
+                attempts = ?,
+                result = ?,
+                error_message = ?,
+                scheduled_at = ?,
+                started_at = NULL
+            WHERE id = ? AND status = 'queued'
+          `,
+        ).run(
+          nextAttempts,
+          serializedResult,
+          errorMessage,
+          scheduledAt,
+          queued.id,
+        );
+        return;
+      }
+
       db.prepare(
         `
           UPDATE jobs
-          SET status = ?, result = ?, error_message = ?,
-              completed_at = ?, started_at = NULL, scheduled_at = NULL
+          SET status = 'failed',
+              attempts = attempts + 1,
+              result = ?,
+              error_message = ?,
+              completed_at = ?,
+              started_at = NULL,
+              scheduled_at = NULL
           WHERE id = ? AND status = 'queued'
         `,
-      ).run(disposition, serializedResult, errorMessage, now, queued.id);
+      ).run(serializedResult, errorMessage, now, queued.id);
+      return;
+    }
+
+    if (
+      readActiveJobByStatus(
+        ARTICLE_CRAWL_JOB_TYPE,
+        'articleId',
+        articleId,
+        'processing',
+      )
+    ) {
+      return;
+    }
+
+    const existingRows = db
+      .prepare(
+        `
+          SELECT * FROM jobs
+          WHERE type = ?
+            AND CASE WHEN json_valid(payload) = 1
+                     THEN json_extract(payload, '$.articleId') END = ?
+          ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC, id DESC
+        `,
+      )
+      .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as RawJobRow[];
+
+    if (existingRows.length > 0) {
+      const [latest, ...duplicates] = existingRows;
+      if (duplicates.length > 0) {
+        const placeholders = duplicates.map(() => '?').join(', ');
+        db.prepare(`DELETE FROM jobs WHERE id IN (${placeholders})`).run(
+          ...duplicates.map((row) => row.id),
+        );
+      }
+      if (disposition === 'completed') {
+        db.prepare(
+          `
+            UPDATE jobs
+            SET status = 'completed',
+                attempts = MAX(attempts, 1),
+                result = ?,
+                error_message = '',
+                completed_at = ?,
+                started_at = NULL,
+                scheduled_at = NULL
+            WHERE id = ?
+          `,
+        ).run(serializedResult, now, latest.id);
+        return;
+      }
+      if (latest.status === 'failed') {
+        db.prepare(
+          `
+            UPDATE jobs
+            SET status = 'failed',
+                attempts = attempts + 1,
+                result = ?,
+                error_message = ?,
+                completed_at = ?,
+                started_at = NULL,
+                scheduled_at = NULL
+            WHERE id = ?
+          `,
+        ).run(serializedResult, errorMessage, now, latest.id);
+      }
       return;
     }
 
     if (!options.recordIfMissing) return;
 
-    const existing = db
-      .prepare(
-        `
-          SELECT 1 FROM jobs
-          WHERE type = ?
-            AND CASE WHEN json_valid(payload) = 1
-                     THEN json_extract(payload, '$.articleId') END = ?
-          LIMIT 1
-        `,
-      )
-      .get(ARTICLE_CRAWL_JOB_TYPE, articleId);
-    if (existing) return;
+    if (
+      disposition === 'failed' &&
+      options.retryable &&
+      !explicitPermanent &&
+      DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS > 1
+    ) {
+      const eligible = db
+        .prepare(
+          `SELECT 1 FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+           WHERE a.id = ?
+             AND f.enabled = 1
+             AND f.fetch_full_text = 1
+             AND a.cleared_at IS NULL
+             AND COALESCE(a.hidden, 0) = 0
+             AND COALESCE(a.rejected, 0) = 0
+             AND COALESCE(a.thumbs_down, 0) = 0`,
+        )
+        .get(articleId);
+      if (eligible) {
+        const scheduledAt = Math.max(
+          now + getRetryDelayMs(1),
+          options.retryAt ?? 0,
+        );
+        db.prepare(
+          `
+            INSERT INTO jobs (
+              id, type, status, payload, result, error_message, attempts,
+              max_attempts, scheduled_at, completed_at, created_at
+            ) VALUES (?, ?, 'queued', ?, ?, ?, 1, ?, ?, NULL, ?)
+          `,
+        ).run(
+          crypto.randomUUID(),
+          ARTICLE_CRAWL_JOB_TYPE,
+          JSON.stringify({
+            articleId,
+            ...(options.feedId ? { feedId: options.feedId } : {}),
+          } satisfies ArticleCrawlJobPayload),
+          serializedResult,
+          errorMessage,
+          DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+          scheduledAt,
+          now,
+        );
+        return;
+      }
+    }
 
     db.prepare(
       `
@@ -689,6 +950,127 @@ export function settleArticleCrawlJob(
       now,
     );
   }).immediate();
+}
+
+export function requeueUnreadArticleCrawlsForFeed(
+  feedId: string,
+  options: {
+    limit?: number;
+    now?: number;
+    db?: ReturnType<typeof getDb>;
+  } = {},
+): number {
+  const db = options.db ?? getDb();
+  const now = options.now ?? Date.now();
+  const requestedLimit = Math.floor(
+    options.limit ?? DEFAULT_FEED_CRAWL_BACKFILL_LIMIT,
+  );
+  const limit = Number.isFinite(requestedLimit)
+    ? Math.max(0, Math.min(DEFAULT_FEED_CRAWL_BACKFILL_LIMIT, requestedLimit))
+    : 0;
+
+  // Clear finished crawl tombstones for unread visible articles in this feed
+  // so updated extraction settings apply cleanly.
+  db.prepare(
+    `
+      DELETE FROM jobs
+      WHERE type = ?
+        AND status IN ('completed', 'failed')
+        AND json_valid(payload) = 1
+        AND json_extract(payload, '$.articleId') IN (
+          SELECT id FROM articles
+          WHERE feed_id = ?
+            AND cleared_at IS NULL
+            AND COALESCE(read, 0) = 0
+            AND COALESCE(hidden, 0) = 0
+            AND COALESCE(rejected, 0) = 0
+            AND COALESCE(thumbs_down, 0) = 0
+        )
+    `,
+  ).run(ARTICLE_CRAWL_JOB_TYPE, feedId);
+
+  // Reset any queued crawl retries on this feed so they run immediately with
+  // a fresh attempt budget under the new feed settings.
+  db.prepare(
+    `
+      UPDATE jobs
+      SET attempts = 0,
+          max_attempts = ?,
+          scheduled_at = ?,
+          error_message = '',
+          result = '{}'
+      WHERE type = ?
+        AND status = 'queued'
+        AND json_valid(payload) = 1
+        AND (
+          json_extract(payload, '$.feedId') = ?
+          OR json_extract(payload, '$.articleId') IN (
+            SELECT id FROM articles WHERE feed_id = ?
+          )
+        )
+    `,
+  ).run(
+    DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+    now,
+    ARTICLE_CRAWL_JOB_TYPE,
+    feedId,
+    feedId,
+  );
+
+  if (limit === 0) return 0;
+
+  const candidates = db
+    .prepare(
+      `
+        SELECT a.id
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        WHERE a.feed_id = ?
+          AND f.enabled = 1
+          AND f.fetch_full_text = 1
+          AND a.cleared_at IS NULL
+          AND COALESCE(a.read, 0) = 0
+          AND COALESCE(a.hidden, 0) = 0
+          AND COALESCE(a.rejected, 0) = 0
+          AND COALESCE(a.thumbs_down, 0) = 0
+          AND NOT EXISTS (
+            SELECT 1 FROM jobs j
+            WHERE j.type = ?
+              AND j.status IN ('queued', 'processing')
+              AND CASE WHEN json_valid(j.payload) = 1
+                       THEN json_extract(j.payload, '$.articleId') END = +a.id
+          )
+        ORDER BY COALESCE(a.published_at, a.fetched_at) DESC,
+                 a.fetched_at DESC,
+                 a.id DESC
+        LIMIT ?
+      `,
+    )
+    .all(feedId, ARTICLE_CRAWL_JOB_TYPE, limit) as Array<{ id: string }>;
+
+  const insert = db.prepare(
+    `
+      INSERT INTO jobs (
+        id, type, status, payload, result, error_message, attempts,
+        max_attempts, scheduled_at, created_at
+      ) VALUES (?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)
+    `,
+  );
+  for (const candidate of candidates) {
+    insert.run(
+      crypto.randomUUID(),
+      ARTICLE_CRAWL_JOB_TYPE,
+      JSON.stringify({
+        articleId: candidate.id,
+        feedId,
+      } satisfies ArticleCrawlJobPayload),
+      DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+      now,
+      now,
+    );
+  }
+
+  return candidates.length;
 }
 
 export function enqueueAiProcess(
@@ -1571,8 +1953,9 @@ class FeedJobError extends Error {
     message: string,
     readonly permanent = false,
     readonly retryAt?: number,
+    cause?: unknown,
   ) {
-    super(message);
+    super(message, cause !== undefined ? { cause } : undefined);
   }
 }
 
@@ -1599,7 +1982,18 @@ function failOrRetryJob(
       now,
     );
   }
+  const retryAt =
+    providerRejection instanceof ProviderHttpError
+      ? providerRejection.retryAt
+      : undefined;
+  const feedRetryAt = error instanceof FeedJobError ? error.retryAt : undefined;
+  const effectiveRetryAt = retryAt ?? feedRetryAt;
   const networkError = error instanceof SafeFetchError ? error : cause;
+  const ssrfBlocked =
+    networkError instanceof SafeFetchError &&
+    (networkError.code === 'private_network' ||
+      networkError.code === 'invalid_url' ||
+      networkError.code === 'unsafe_redirect');
   const permanentFlag =
     (error instanceof Error &&
       (error as { permanent?: unknown }).permanent === true) ||
@@ -1613,22 +2007,32 @@ function failOrRetryJob(
     (networkError instanceof SafeFetchError &&
       networkError.code !== 'dns_failure');
   if (exhausted) {
-    db.prepare(
-      `
-        UPDATE jobs
-        SET status = 'failed', error_message = ?, completed_at = ?, started_at = NULL
-        WHERE id = ? AND status = 'processing'
-      `,
-    ).run(message, now, job.id);
+    if (job.type === ARTICLE_CRAWL_JOB_TYPE) {
+      const failedResult = JSON.stringify({
+        ...(effectiveRetryAt !== undefined
+          ? { retryAt: effectiveRetryAt }
+          : {}),
+        ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+      });
+      db.prepare(
+        `
+          UPDATE jobs
+          SET status = 'failed', error_message = ?, completed_at = ?, started_at = NULL, scheduled_at = NULL, result = ?
+          WHERE id = ? AND status = 'processing'
+        `,
+      ).run(message, now, failedResult, job.id);
+    } else {
+      db.prepare(
+        `
+          UPDATE jobs
+          SET status = 'failed', error_message = ?, completed_at = ?, started_at = NULL
+          WHERE id = ? AND status = 'processing'
+        `,
+      ).run(message, now, job.id);
+    }
     return 'failed';
   }
 
-  const retryAt =
-    providerRejection instanceof ProviderHttpError
-      ? providerRejection.retryAt
-      : undefined;
-  const feedRetryAt = error instanceof FeedJobError ? error.retryAt : undefined;
-  const effectiveRetryAt = retryAt ?? feedRetryAt;
   const scheduledAt = Math.max(
     now + getRetryDelayMs(job.attempts),
     effectiveRetryAt ?? 0,
@@ -1692,7 +2096,9 @@ async function executeJob(
     if (outcome.status === 'failed') {
       throw new FeedJobError(
         outcome.error || 'Failed to extract full text from publisher',
-        true,
+        outcome.permanent ?? !outcome.retryable,
+        outcome.retryAt,
+        outcome.cause,
       );
     }
     return {

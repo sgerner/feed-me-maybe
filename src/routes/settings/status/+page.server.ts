@@ -8,6 +8,8 @@ import {
 import { getRankingProvider } from '#lib/server/ranking-provider.ts';
 import {
   AI_PROCESS_JOB_TYPE,
+  ARTICLE_CRAWL_JOB_TYPE,
+  ARTICLE_CRAWL_LEASE_MS,
   getProviderCooldown,
   JEV_PROCESS_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
@@ -37,7 +39,9 @@ export const load: PageServerLoad = async ({ locals }) => {
   const now = Date.now();
   const jobCount = (
     db
-      .prepare("SELECT COUNT(*) as c FROM jobs WHERE status = 'queued'")
+      .prepare(
+        "SELECT COUNT(*) as c FROM jobs WHERE status = 'queued' OR status = 'processing'",
+      )
       .get() as { c: number }
   ).c;
   const oldestQueuedRow = db
@@ -143,12 +147,125 @@ export const load: PageServerLoad = async ({ locals }) => {
     details: parseDetails(row.details),
   }));
 
+  const crawlJobsByStatus = db
+    .prepare(
+      `
+      SELECT status, COUNT(*) AS count FROM jobs
+      WHERE type = ? GROUP BY status
+    `,
+    )
+    .all(ARTICLE_CRAWL_JOB_TYPE) as Array<{ status: string; count: number }>;
+  const countByCrawlStatus = (status: string) =>
+    Number(
+      crawlJobsByStatus.find((group) => group.status === status)?.count ?? 0,
+    );
+  const activeCrawlLeases = (
+    db
+      .prepare(
+        `
+        SELECT j.id,
+               CASE WHEN json_valid(j.payload) = 1
+                    THEN json_extract(j.payload, '$.articleId') END AS article_id,
+               a.title AS article_title,
+               f.title AS feed_title,
+               j.attempts,
+               j.max_attempts,
+               j.started_at
+        FROM jobs j
+        LEFT JOIN articles a ON a.id = CASE
+          WHEN json_valid(j.payload) = 1
+          THEN json_extract(j.payload, '$.articleId')
+        END
+        LEFT JOIN feeds f ON f.id = COALESCE(
+          a.feed_id,
+          CASE WHEN json_valid(j.payload) = 1
+               THEN json_extract(j.payload, '$.feedId') END
+        )
+        WHERE j.type = ? AND j.status = 'processing'
+        ORDER BY j.started_at ASC, j.id ASC
+        LIMIT 10
+      `,
+      )
+      .all(ARTICLE_CRAWL_JOB_TYPE) as Array<{
+      id: string;
+      article_id: string | null;
+      article_title: string | null;
+      feed_title: string | null;
+      attempts: number;
+      max_attempts: number;
+      started_at: number | null;
+    }>
+  ).map((lease) => ({
+    ...lease,
+    lease_expires_at:
+      typeof lease.started_at === 'number' && Number.isFinite(lease.started_at)
+        ? lease.started_at + ARTICLE_CRAWL_LEASE_MS
+        : null,
+  }));
+  const recentCrawlFailures = db
+    .prepare(
+      `
+      SELECT j.id,
+             j.status,
+             CASE WHEN json_valid(j.payload) = 1
+                  THEN json_extract(j.payload, '$.articleId') END AS article_id,
+             a.title AS article_title,
+             f.title AS feed_title,
+             j.attempts,
+             j.max_attempts,
+             j.scheduled_at,
+             j.completed_at,
+             j.created_at,
+             j.error_message
+      FROM jobs j
+      LEFT JOIN articles a ON a.id = CASE
+        WHEN json_valid(j.payload) = 1
+        THEN json_extract(j.payload, '$.articleId')
+      END
+      LEFT JOIN feeds f ON f.id = COALESCE(
+        a.feed_id,
+        CASE WHEN json_valid(j.payload) = 1
+             THEN json_extract(j.payload, '$.feedId') END
+      )
+      WHERE j.type = ?
+        AND (
+          j.status = 'failed'
+          OR (j.status = 'queued' AND j.attempts > 0 AND COALESCE(j.error_message, '') != '')
+        )
+      ORDER BY COALESCE(j.completed_at, j.scheduled_at, j.created_at) DESC, j.id DESC
+      LIMIT 10
+    `,
+    )
+    .all(ARTICLE_CRAWL_JOB_TYPE) as Array<{
+    id: string;
+    status: string;
+    article_id: string | null;
+    article_title: string | null;
+    feed_title: string | null;
+    attempts: number;
+    max_attempts: number;
+    scheduled_at: number | null;
+    completed_at: number | null;
+    created_at: number;
+    error_message: string | null;
+  }>;
+  const crawl = {
+    queuedCount: countByCrawlStatus('queued'),
+    processingCount: countByCrawlStatus('processing'),
+    completedCount: countByCrawlStatus('completed'),
+    failedCount: countByCrawlStatus('failed'),
+    jobs: crawlJobsByStatus,
+    activeLeases: activeCrawlLeases,
+    recentFailures: recentCrawlFailures,
+  };
+
   return {
     feedCount,
     articleCount,
     jobCount,
     oldestQueuedJobAt,
     aiCooldownUntil,
+    crawl,
     recentJobs,
     recentErrors,
     jev,

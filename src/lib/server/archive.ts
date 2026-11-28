@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
 import {
@@ -6,6 +7,7 @@ import {
 } from '../utils/format';
 import {
   MAX_HTML_RESPONSE_BYTES,
+  SafeFetchError,
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
@@ -31,6 +33,71 @@ export type ArchivedArticle = {
   content: string;
   imageUrl?: string;
 };
+
+import {
+  MIN_CSS_SELECTOR_TEXT_LENGTH,
+  MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+} from '#lib/constants/article-extraction.ts';
+
+export { MIN_CSS_SELECTOR_TEXT_LENGTH, MIN_EXTRACTED_ARTICLE_TEXT_LENGTH };
+
+export type PublisherFetchFailure = {
+  error: string;
+  retryable: boolean;
+  permanent: boolean;
+  httpStatus?: number;
+  retryAt?: number;
+  ssrfBlocked?: boolean;
+  cause?: unknown;
+};
+
+type PublisherDiagnosticsStore = {
+  failure: PublisherFetchFailure | null;
+};
+
+const publisherDiagnosticsStorage =
+  new AsyncLocalStorage<PublisherDiagnosticsStore>();
+
+function recordPublisherFailure(failure: PublisherFetchFailure): void {
+  const store = publisherDiagnosticsStorage.getStore();
+  if (store) {
+    store.failure = failure;
+  }
+}
+
+export async function capturePublisherFetchFailure<T>(
+  fn: () => Promise<T>,
+): Promise<{ value: T; failure: PublisherFetchFailure | null }> {
+  const store: PublisherDiagnosticsStore = { failure: null };
+  const value = await publisherDiagnosticsStorage.run(store, fn);
+  return { value, failure: store.failure };
+}
+
+function parseRetryAfterHeader(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const parsed = /^\d+$/.test(trimmed)
+    ? Date.now() + Number(trimmed) * 1000
+    : Date.parse(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function isTransientHttpStatus(status: number): boolean {
+  return (
+    status === 408 ||
+    status === 425 ||
+    status === 429 ||
+    (status >= 500 && status <= 599)
+  );
+}
+
+function plainTextLength(html: string): number {
+  return html
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim().length;
+}
 
 function buildHeaders(): HeadersInit {
   return {
@@ -74,12 +141,47 @@ async function fetchPage(
       },
     );
     if (!response.ok) {
+      const retryAt = parseRetryAfterHeader(
+        response.headers.get('retry-after'),
+      );
+      const retryable = isTransientHttpStatus(response.status);
+      recordPublisherFailure({
+        error: `Publisher returned HTTP ${response.status}`,
+        retryable,
+        permanent: !retryable,
+        httpStatus: response.status,
+        ...(retryAt !== undefined ? { retryAt } : {}),
+      });
       await response.body?.cancel();
       return null;
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
     return { url: finalUrl, html };
-  } catch {
+  } catch (error) {
+    if (error instanceof SafeFetchError) {
+      const retryable = error.code === 'dns_failure';
+      const ssrfBlocked =
+        error.code === 'private_network' ||
+        error.code === 'invalid_url' ||
+        error.code === 'unsafe_redirect';
+      recordPublisherFailure({
+        error: error.message,
+        retryable,
+        permanent: !retryable,
+        ssrfBlocked,
+        cause: error,
+      });
+    } else {
+      recordPublisherFailure({
+        error:
+          error instanceof Error && error.message
+            ? error.message
+            : 'Publisher request failed',
+        retryable: true,
+        permanent: false,
+        cause: error,
+      });
+    }
     return null;
   }
 }
@@ -746,6 +848,7 @@ export function extractWithCssSelector(
     const content = normalizeContent(combinedHtml, pageUrl);
     if (
       !content.trim() ||
+      plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
       isCloudflareChallenge(content) ||
       isGarbageContent(content)
     ) {
@@ -785,7 +888,15 @@ export async function fetchPublisherArticle(
   cssSelector?: string | null,
 ) {
   const page = await fetchPage(url, 12000, proxyBaseUrl);
-  if (!page || isCloudflareChallenge(page.html)) return null;
+  if (!page) return null;
+  if (isCloudflareChallenge(page.html)) {
+    recordPublisherFailure({
+      error: 'Publisher returned a bot challenge page',
+      retryable: false,
+      permanent: true,
+    });
+    return null;
+  }
   const trimmedSelector = cssSelector?.trim() || '';
   const selectorParsed = trimmedSelector
     ? extractWithCssSelector(page.html, page.url, trimmedSelector)
@@ -796,6 +907,11 @@ export async function fetchPublisherArticle(
     isCloudflareChallenge(parsed.content) ||
     isGarbageContent(parsed.content)
   ) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+    });
     return null;
   }
   return { ...parsed, imageUrl: extractImageFromHtml(page.html, page.url) };

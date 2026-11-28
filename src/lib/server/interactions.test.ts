@@ -477,4 +477,168 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('preserves queued worker retries and records app_error_logs on failed reader-open crawl, then permits retry after cooldown', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { FAILED_ARTICLE_CRAWL_COOLDOWN_MS, getJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-outage-open',
+      'https://93.184.216.34/outage.xml',
+      'Outage Feed',
+      'app',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      'article-outage-queued',
+      'feed-outage-open',
+      'https://93.184.216.34/outage-story',
+      'Outage Story',
+      'Short teaser during outage.',
+      '<p>Short teaser during outage.</p>',
+      now,
+      now,
+      now,
+      'article-cooldown-open',
+      'feed-outage-open',
+      'https://93.184.216.34/cooldown-story',
+      'Cooldown Story',
+      'Short teaser before cooldown.',
+      '<p>Short teaser before cooldown.</p>',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('outage-crawl-job', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'article-outage-queued',
+        feedId: 'feed-outage-open',
+      }),
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+       VALUES ('cooldown-crawl-job', 'article_crawl', 'failed', ?, 2, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'article-cooldown-open',
+        feedId: 'feed-outage-open',
+      }),
+      now - 60_000,
+      now - 60_000,
+    );
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/outage-story')) {
+        return new Response('Gateway Timeout', {
+          status: 504,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response(
+        '<html><body><article><h1>Cooldown Story</h1><p>Full article prose recovered on reader open after the failure cooldown expired cleanly.</p></article></body></html>',
+        {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      // 1. Reader open fails during HTTP 504 outage -> logs error & keeps queued worker retry!
+      await load({
+        params: { id: 'article-outage-queued' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          'http://localhost/articles/article-outage-queued?mode=app',
+        ),
+      } as never);
+
+      const preserved = getJob('outage-crawl-job');
+      expect(preserved?.status).toBe('queued');
+      expect(preserved?.attempts).toBe(1);
+      expect(preserved?.errorMessage).toContain('HTTP 504');
+
+      const loggedErr = db
+        .prepare(
+          "SELECT source, message FROM app_error_logs WHERE source = 'articles.reader.crawl' ORDER BY created_at DESC LIMIT 1",
+        )
+        .get() as { source: string; message: string } | undefined;
+      expect(loggedErr).toMatchObject({
+        source: 'articles.reader.crawl',
+      });
+      expect(loggedErr?.message).toContain('HTTP 504');
+
+      // Publisher recovers -> background worker completes the remaining retry!
+      fetchMock.mockImplementationOnce(
+        async () =>
+          new Response(
+            '<html><body><article><h1>Outage Story</h1><p>Recovered full article text fetched by background worker using preserved retry attempt.</p></article></body></html>',
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            },
+          ),
+      );
+      await runDueJobs({ now: Date.now() + 120_000, maxJobs: 4 });
+      expect(getJob('outage-crawl-job')?.status).toBe('completed');
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get('article-outage-queued'),
+      ).toContain('Recovered full article text fetched by background worker');
+
+      // 2. While failed job is still in cooldown, reader open does NOT re-crawl
+      const spy = vi.spyOn(archiveMod, 'fetchPublisherArticle');
+      await load({
+        params: { id: 'article-cooldown-open' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          'http://localhost/articles/article-cooldown-open?mode=app',
+        ),
+      } as never);
+      expect(spy).not.toHaveBeenCalled();
+
+      // Once failure cooldown expires, reader open crawls and settles job to completed
+      db.prepare('UPDATE articles SET read = 0 WHERE id = ?').run(
+        'article-cooldown-open',
+      );
+      db.prepare('UPDATE jobs SET completed_at = ? WHERE id = ?').run(
+        Date.now() - FAILED_ARTICLE_CRAWL_COOLDOWN_MS - 5000,
+        'cooldown-crawl-job',
+      );
+      const recoveredLoad = (await load({
+        params: { id: 'article-cooldown-open' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          'http://localhost/articles/article-cooldown-open?mode=app',
+        ),
+      } as never)) as { article: { content: string } };
+      expect(recoveredLoad.article.content).toContain(
+        'Full article prose recovered on reader open',
+      );
+      expect(getJob('cooldown-crawl-job')?.status).toBe('completed');
+      spy.mockRestore();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

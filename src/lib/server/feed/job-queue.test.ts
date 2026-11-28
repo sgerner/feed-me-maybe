@@ -1950,4 +1950,278 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('retries transient HTTP 5xx, 429, and timeout crawl errors up to DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS while failing SSRF and 404 on attempt 1', async () => {
+    const {
+      DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+      enqueueArticleCrawl,
+      getJob,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 100_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-retry-crawl',
+      'https://93.184.216.34/rss.xml',
+      'Retry Crawl Feed',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, saved, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, 0, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, 0, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, 0, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      'art-503-recover',
+      'feed-retry-crawl',
+      'https://93.184.216.34/503-recover',
+      'Recovering 503 Post',
+      'Short teaser.',
+      '<p>Short teaser.</p>',
+      now,
+      now,
+      now,
+      'art-429-exhaust',
+      'feed-retry-crawl',
+      'https://93.184.216.34/429-exhaust',
+      'Rate Limited 429 Post',
+      'Short teaser.',
+      '<p>Short teaser.</p>',
+      now,
+      now,
+      now,
+      'art-timeout-recover',
+      'feed-retry-crawl',
+      'https://93.184.216.34/timeout-recover',
+      'Timeout Post',
+      'Short teaser.',
+      '<p>Short teaser.</p>',
+      now,
+      now,
+      now,
+      'art-404-perm',
+      'feed-retry-crawl',
+      'https://93.184.216.34/404-missing',
+      'Missing 404 Post',
+      'Short teaser.',
+      '<p>Short teaser.</p>',
+      now,
+      now,
+      now,
+      'art-ssrf-perm',
+      'feed-retry-crawl',
+      'http://127.0.0.1:8080/internal-admin',
+      'SSRF Blocked Post',
+      'Short teaser.',
+      '<p>Short teaser.</p>',
+      now,
+      now,
+      now,
+    );
+
+    const counts = new Map<string, number>();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const attempt = (counts.get(url) ?? 0) + 1;
+      counts.set(url, attempt);
+
+      if (url.endsWith('/503-recover')) {
+        if (attempt === 1) {
+          return new Response('Service Unavailable', {
+            status: 503,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response(
+          '<html><body><article><h1>Recovering 503 Post</h1><p>Full recovered publisher text after a transient HTTP 503 outage with detailed technical content and preserved bookmark state.</p></article></body></html>',
+          {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          },
+        );
+      }
+      if (url.endsWith('/429-exhaust')) {
+        return new Response('Rate limited', {
+          status: 429,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      if (url.endsWith('/timeout-recover')) {
+        if (attempt === 1) {
+          const timeoutErr = new Error(
+            'The operation was aborted due to timeout',
+          );
+          timeoutErr.name = 'TimeoutError';
+          throw timeoutErr;
+        }
+        return new Response(
+          '<html><body><article><h1>Timeout Post</h1><p>Full recovered publisher text after a transient request timeout during the first crawl attempt.</p></article></body></html>',
+          {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          },
+        );
+      }
+      return new Response('Not Found', {
+        status: 404,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const j503 = enqueueArticleCrawl('art-503-recover', { now })!;
+      const j429 = enqueueArticleCrawl('art-429-exhaust', { now })!;
+      const jTimeout = enqueueArticleCrawl('art-timeout-recover', { now })!;
+      const j404 = enqueueArticleCrawl('art-404-perm', { now })!;
+      const jSsrf = enqueueArticleCrawl('art-ssrf-perm', { now })!;
+
+      // Attempt 1
+      await runDueJobs({ now: now + 10, maxJobs: 10 });
+
+      expect(getJob(j503.id)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+      });
+      expect(getJob(j429.id)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+      });
+      expect(getJob(jTimeout.id)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+      });
+      // Permanent 404 and SSRF fail immediately on attempt 1
+      expect(getJob(j404.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+      });
+      expect(getJob(jSsrf.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+        result: { ssrfBlocked: true },
+      });
+      expect(
+        counts.get('http://127.0.0.1:8080/internal-admin'),
+      ).toBeUndefined();
+
+      // Attempt 2 after retry backoff
+      await runDueJobs({ now: now + 60_000, maxJobs: 10 });
+
+      expect(getJob(j503.id)).toMatchObject({
+        status: 'completed',
+        attempts: 2,
+      });
+      expect(getJob(jTimeout.id)).toMatchObject({
+        status: 'completed',
+        attempts: 2,
+      });
+      expect(getJob(j429.id)).toMatchObject({
+        status: 'failed',
+        attempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+      });
+
+      const savedRecovered = db
+        .prepare('SELECT content, saved FROM articles WHERE id = ?')
+        .get('art-503-recover') as { content: string; saved: number };
+      expect(savedRecovered.saved).toBe(1);
+      expect(savedRecovered.content).toContain(
+        'Full recovered publisher text after a transient HTTP 503 outage',
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('retains only the latest completed crawl marker per unread summary-only article across 30-day pruning', async () => {
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { getJob } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 200_000_000;
+    const thirtyOneDaysMs = 31 * 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run('feed-ret', 'https://ret.example/rss', 'Retention Feed', now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, 1, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      'art-unread-summary',
+      'feed-ret',
+      'https://ret.example/1',
+      'Unread Summary Item',
+      'Summary only body.',
+      '<p>Summary only body.</p>',
+      now,
+      now,
+      now,
+      'art-read-summary',
+      'feed-ret',
+      'https://ret.example/2',
+      'Read Summary Item',
+      'Summary only body.',
+      '<p>Summary only body.</p>',
+      now,
+      now,
+      now,
+      'art-unread-upgraded',
+      'feed-ret',
+      'https://ret.example/3',
+      'Unread Upgraded Item',
+      'Short summary.',
+      '<p>Short summary plus full extracted article body that is much longer than the RSS summary.</p>',
+      now,
+      now,
+      now,
+    );
+
+    const insertCrawl = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES (?, 'article_crawl', 'completed', ?, '{}', 1, 2, ?, ?)`,
+    );
+    insertCrawl.run(
+      'crawl-older-dup',
+      JSON.stringify({ articleId: 'art-unread-summary', feedId: 'feed-ret' }),
+      now - 1000,
+      now - 1000,
+    );
+    insertCrawl.run(
+      'crawl-newest-unread-summary',
+      JSON.stringify({ articleId: 'art-unread-summary', feedId: 'feed-ret' }),
+      now,
+      now,
+    );
+    insertCrawl.run(
+      'crawl-read-summary',
+      JSON.stringify({ articleId: 'art-read-summary', feedId: 'feed-ret' }),
+      now,
+      now,
+    );
+    insertCrawl.run(
+      'crawl-unread-upgraded',
+      JSON.stringify({ articleId: 'art-unread-upgraded', feedId: 'feed-ret' }),
+      now,
+      now,
+    );
+
+    pruneOperationalHistory(now + thirtyOneDaysMs);
+
+    expect(getJob('crawl-newest-unread-summary')?.status).toBe('completed');
+    expect(getJob('crawl-older-dup')).toBeNull();
+    expect(getJob('crawl-read-summary')).toBeNull();
+    expect(getJob('crawl-unread-upgraded')).toBeNull();
+  });
 });

@@ -199,4 +199,113 @@ describe('settings status page load', () => {
       oldestQueuedJobAt: 42_000,
     });
   });
+
+  it('reports active processing crawl leases, crawl status counts, and recent crawl failures in load and UI', async () => {
+    const { render } = await import('svelte/server');
+    const { default: StatusPage } = await import('./+page.svelte');
+    const startedAt = 1_700_000_000_000;
+
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => ({
+        get: vi.fn(() => {
+          if (sql.includes('FROM feeds')) return { c: 3 };
+          if (sql.includes('COUNT(jev_score)')) {
+            return { total: 10, scored: 8, missing: 2 };
+          }
+          if (sql.includes('FROM articles')) return { c: 10 };
+          if (sql.includes("status = 'queued' OR status = 'processing'")) {
+            return { c: 4 };
+          }
+          return undefined;
+        }),
+        all: vi.fn((param?: string) => {
+          if (sql.includes('GROUP BY status') && param === 'article_crawl') {
+            return [
+              { status: 'processing', count: 1 },
+              { status: 'queued', count: 3 },
+              { status: 'completed', count: 12 },
+              { status: 'failed', count: 2 },
+            ];
+          }
+          if (
+            sql.includes("j.status = 'processing'") &&
+            param === 'article_crawl'
+          ) {
+            return [
+              {
+                id: 'crawl-lease-1',
+                article_id: 'art-lease-1',
+                article_title: 'In-Flight Publisher Story',
+                feed_title: 'Systems Blog',
+                attempts: 1,
+                max_attempts: 2,
+                started_at: startedAt,
+              },
+            ];
+          }
+          if (
+            sql.includes("j.status = 'failed'") &&
+            param === 'article_crawl'
+          ) {
+            return [
+              {
+                id: 'crawl-err-1',
+                status: 'failed',
+                article_id: 'art-err-1',
+                article_title: 'Timed Out Story',
+                feed_title: 'News Wire',
+                attempts: 2,
+                max_attempts: 2,
+                scheduled_at: null,
+                completed_at: startedAt - 5000,
+                created_at: startedAt - 40_000,
+                error_message: 'Publisher returned HTTP 503',
+              },
+            ];
+          }
+          return [];
+        }),
+      })),
+    });
+    mockIsJevConfigured.mockReturnValue(true);
+    mockIsRankingProviderConfigured.mockReturnValue(true);
+    mockIsSubqConfigured.mockReturnValue(false);
+    mockGetRankingProvider.mockReturnValue('jev');
+
+    const data = await load(eventWithSession('user-session'));
+    expect(data).toMatchObject({
+      jobCount: 4,
+      crawl: {
+        processingCount: 1,
+        queuedCount: 3,
+        completedCount: 12,
+        failedCount: 2,
+        activeLeases: [
+          {
+            id: 'crawl-lease-1',
+            article_id: 'art-lease-1',
+            article_title: 'In-Flight Publisher Story',
+            feed_title: 'Systems Blog',
+            attempts: 1,
+            max_attempts: 2,
+            started_at: startedAt,
+            lease_expires_at: startedAt + 120_000,
+          },
+        ],
+        recentFailures: [
+          expect.objectContaining({
+            id: 'crawl-err-1',
+            article_title: 'Timed Out Story',
+            error_message: 'Publisher returned HTTP 503',
+          }),
+        ],
+      },
+    });
+
+    const rendered = render(StatusPage, { props: { data: data as never } });
+    expect(rendered.body).toContain('Full-Text Extraction');
+    expect(rendered.body).toContain('1 active crawl lease');
+    expect(rendered.body).toContain('In-Flight Publisher Story');
+    expect(rendered.body).toContain('Publisher returned HTTP 503');
+  });
 });

@@ -394,4 +394,73 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       });
     },
   );
+
+  it('renders the full-text option in FeedSubscriptionForm and queues initial article_crawl jobs when POST /api/feeds receives fetch_full_text: true', async () => {
+    const { render } = await import('svelte/server');
+    const { default: FeedSubscriptionForm } =
+      await import('#lib/components/FeedSubscriptionForm.svelte');
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { wakePoller } = await import('#lib/server/poller.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const rendered = render(FeedSubscriptionForm, {
+      props: { idPrefix: 'sub-test', categories: ['Tech'] },
+    });
+    expect(rendered.body).toContain('id="sub-test-fetch-full-text"');
+    expect(rendered.body).toContain('Fetch full text automatically');
+
+    vi.mocked(wakePoller).mockClear();
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://example.com/fulltext-feed.xml',
+      title: 'Full Text Feed',
+      format: 'rss',
+      items: [
+        {
+          guid: 'ft-1',
+          url: 'https://example.com/ft/1',
+          title: 'Summary Only Story 1',
+          summary: 'Teaser 1',
+          content: '<p>Teaser 1</p>',
+          categories: [],
+        },
+        {
+          guid: 'ft-2',
+          url: 'https://example.com/ft/2',
+          title: 'Summary Only Story 2',
+          summary: 'Teaser 2',
+          content: '<p>Teaser 2</p>',
+          categories: [],
+        },
+      ],
+    });
+
+    const res = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://example.com/fulltext-feed.xml',
+          fetch_full_text: true,
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+
+    expect(res.status).toBe(201);
+    const created = (await res.json()) as {
+      feed: { id: string; fetch_full_text: number };
+    };
+    expect(created.feed.fetch_full_text).toBe(1);
+    expect(wakePoller).toHaveBeenCalled();
+
+    const queuedCrawls = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.feedId') = ?",
+      )
+      .pluck()
+      .get(created.feed.id);
+    expect(queuedCrawls).toBe(2);
+  });
 });

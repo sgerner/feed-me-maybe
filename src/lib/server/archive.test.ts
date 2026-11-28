@@ -224,4 +224,97 @@ describe('archive fetching safety and challenge detection', () => {
     expect(ssrfBlocked).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('falls back to Readability when a CSS selector matches only a tiny badge or stub and classifies HTTP/SSRF errors', async () => {
+    const { capturePublisherFetchFailure } = await import('./archive');
+    const badgeHtml = `<!doctype html>
+      <html>
+        <head><title>Badge Selector Story</title></head>
+        <body>
+          <span class="tiny-badge">LIVE</span>
+          <article>
+            <h1>Badge Selector Story</h1>
+            <p>Readability fallback paragraph one with substantive reporting and complete sentences explaining the outage timeline in detail.</p>
+            <p>Readability fallback paragraph two providing concrete architectural root-cause analysis and remediation steps for readers.</p>
+          </article>
+        </body>
+      </html>`;
+
+    expect(
+      extractWithCssSelector(
+        badgeHtml,
+        'https://93.184.216.34/posts/badge',
+        '.tiny-badge',
+      ),
+    ).toBeNull();
+
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(badgeHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const recovered = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/badge',
+      undefined,
+      '.tiny-badge',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(recovered?.content).toContain('Readability fallback paragraph one');
+    expect(recovered?.content).not.toContain('tiny-badge');
+
+    // Transient HTTP 429 with Retry-After is marked retryable
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response('Too many requests', {
+          status: 429,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'retry-after': '45',
+          },
+        }),
+    );
+    const rateLimited = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('https://93.184.216.34/posts/rate-limited'),
+    );
+    expect(rateLimited.value).toBeNull();
+    expect(rateLimited.failure).toMatchObject({
+      httpStatus: 429,
+      retryable: true,
+      permanent: false,
+    });
+    expect(rateLimited.failure?.retryAt).toBeGreaterThan(Date.now());
+
+    // Permanent HTTP 404 is marked permanent
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+    );
+    const missing = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('https://93.184.216.34/posts/missing'),
+    );
+    expect(missing.value).toBeNull();
+    expect(missing.failure).toMatchObject({
+      httpStatus: 404,
+      retryable: false,
+      permanent: true,
+    });
+
+    // Blocked private network target is marked permanent + ssrfBlocked
+    const ssrf = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('http://127.0.0.1:9000/secret'),
+    );
+    expect(ssrf.value).toBeNull();
+    expect(ssrf.failure).toMatchObject({
+      retryable: false,
+      permanent: true,
+      ssrfBlocked: true,
+    });
+  });
 });

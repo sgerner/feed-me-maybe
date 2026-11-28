@@ -38,6 +38,7 @@ import {
   enqueueAiProcess,
   enqueueArticleCrawl,
   enqueueJevProcess,
+  isFailedArticleCrawlInCooldown,
 } from '#lib/server/feed/job-queue.ts';
 import { normalizeFeedUrl } from '#lib/server/feed-management.ts';
 import crypto from 'node:crypto';
@@ -844,22 +845,35 @@ export function commitFetchedFeedResult(options: {
         !existing.hidden && !existing.rejected && !existing.thumbs_down;
 
       if (queueFullTextCrawl && existingVisible && !existing.read) {
-        const hasPriorCrawl = db
+        const priorCrawls = db
           .prepare(
-            `SELECT 1 FROM jobs
+            `SELECT status, completed_at, created_at, result FROM jobs
              WHERE type = 'article_crawl'
                AND CASE WHEN json_valid(payload) = 1
-                        THEN json_extract(payload, '$.articleId') END = ?
-             LIMIT 1`,
+                        THEN json_extract(payload, '$.articleId') END = ?`,
           )
-          .get(existing.id);
-        if (!hasPriorCrawl) {
+          .all(existing.id) as Array<{
+          status: string;
+          completed_at: number | null;
+          created_at: number | null;
+          result: string | null;
+        }>;
+        const crawlCheckNow = options.startedAt ?? batchFetchedAt;
+        const hasBlockingCrawl = priorCrawls.some(
+          (crawl) =>
+            crawl.status === 'queued' ||
+            crawl.status === 'processing' ||
+            crawl.status === 'completed' ||
+            (crawl.status === 'failed' &&
+              isFailedArticleCrawlInCooldown(crawl, crawlCheckNow)),
+        );
+        if (!hasBlockingCrawl) {
           const currentRow = readExistingContent.get(existing.id) as
             { content: string | null } | undefined;
           const currentPlainLen = stripHtml(currentRow?.content || '').length;
           const summaryPlainLen = stripHtml(existing.summary || '').length;
           if (currentPlainLen <= summaryPlainLen) {
-            enqueueArticleCrawl(existing.id, { feedId });
+            enqueueArticleCrawl(existing.id, { feedId, now: crawlCheckNow });
           }
         }
       }

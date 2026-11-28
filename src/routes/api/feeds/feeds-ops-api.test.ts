@@ -691,4 +691,139 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
   });
+
+  it('clears finished crawl tombstones, caps backfill to recent unread visible articles, and wakes poller when fetch_full_text, css_selector, or use_proxy changes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { DEFAULT_FEED_CRAWL_BACKFILL_LIMIT } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { wakePoller } = await import('#lib/server/poller.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, use_proxy, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 0, 0, ?, ?, ?)',
+    ).run(
+      'feed-backfill',
+      'https://backfill.example/rss',
+      'Backfill Feed',
+      '',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-backfill', ?, ?, 'Summary', '<p>Summary</p>', ?, ?, ?, ?, ?, ?)`,
+    );
+    for (let i = 0; i < 30; i++) {
+      insertArticle.run(
+        `bf-unread-${i}`,
+        `https://backfill.example/item-${i}`,
+        `Unread ${i}`,
+        0,
+        0,
+        now - i * 1000,
+        now - i * 1000,
+        now,
+        now,
+      );
+    }
+    insertArticle.run(
+      'bf-read-item',
+      'https://backfill.example/read',
+      'Already Read',
+      1,
+      0,
+      now + 5000,
+      now + 5000,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'bf-hidden-item',
+      'https://backfill.example/hidden',
+      'Hidden Item',
+      0,
+      1,
+      now + 6000,
+      now + 6000,
+      now,
+      now,
+    );
+
+    // Seed finished tombstones on two recent unread items and one read item
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+       VALUES ('tomb-failed', 'article_crawl', 'failed', ?, 2, 2, ?, ?),
+              ('tomb-completed', 'article_crawl', 'completed', ?, 1, 2, ?, ?),
+              ('tomb-read', 'article_crawl', 'completed', ?, 1, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'bf-unread-0', feedId: 'feed-backfill' }),
+      now,
+      now,
+      JSON.stringify({ articleId: 'bf-unread-1', feedId: 'feed-backfill' }),
+      now,
+      now,
+      JSON.stringify({ articleId: 'bf-read-item', feedId: 'feed-backfill' }),
+      now,
+      now,
+    );
+
+    vi.mocked(wakePoller).mockClear();
+    const enableRes = await PATCH(
+      requestEvent('PATCH', { fetch_full_text: true }, { id: 'feed-backfill' }),
+    );
+    expect(enableRes.status).toBe(200);
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+
+    // Finished tombstones on unread items cleared; read item tombstone untouched; queued capped at limit
+    expect(
+      db
+        .prepare(
+          "SELECT id FROM jobs WHERE id IN ('tomb-failed', 'tomb-completed')",
+        )
+        .all(),
+    ).toEqual([]);
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'tomb-read'").get(),
+    ).toEqual({ id: 'tomb-read' });
+
+    const queuedIds = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl' AND status = 'queued' ORDER BY created_at ASC",
+      )
+      .pluck()
+      .all() as string[];
+    expect(queuedIds).toHaveLength(DEFAULT_FEED_CRAWL_BACKFILL_LIMIT);
+    expect(queuedIds).toContain('bf-unread-0');
+    expect(queuedIds).toContain('bf-unread-1');
+    expect(queuedIds).not.toContain('bf-unread-29');
+    expect(queuedIds).not.toContain('bf-read-item');
+    expect(queuedIds).not.toContain('bf-hidden-item');
+
+    // Simulate jobs finishing with an old selector, then edit css_selector -> clears tombstones, re-queues, and wakes poller
+    db.prepare(
+      "UPDATE jobs SET status = 'completed', completed_at = ? WHERE type = 'article_crawl' AND status = 'queued'",
+    ).run(now + 100);
+    vi.mocked(wakePoller).mockClear();
+
+    const selectorRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { css_selector: 'article .main-prose' },
+        { id: 'feed-backfill' },
+      ),
+    );
+    expect(selectorRes.status).toBe(200);
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(DEFAULT_FEED_CRAWL_BACKFILL_LIMIT);
+  });
 });

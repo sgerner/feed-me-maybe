@@ -1,5 +1,6 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { MIN_EXTRACTED_ARTICLE_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
 import { fetchPublisherArticle } from '#lib/server/archive.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
@@ -67,16 +68,42 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     nextLength === existingLength &&
     plainText(result.content) === plainText(article.content) &&
     countUserContentIds(result.content) > countUserContentIds(article.content);
+  const hasCustomSelector = Boolean(article.css_selector?.trim());
+  const alreadyHasFullBody =
+    textLength(article.content) > textLength(article.summary) &&
+    plainText(result.content) === plainText(article.content);
   if (
     existingLength > 0 &&
     nextLength <= existingLength &&
     !restoresMissingIds
   ) {
+    if (hasCustomSelector && !alreadyHasFullBody) {
+      return Response.json(
+        {
+          error:
+            'Extracted text was shorter than the feed summary. Check the feed CSS selector or try again.',
+          alreadyFullText: false,
+        },
+        { status: 422 },
+      );
+    }
     return Response.json(
       {
         error:
           'The publisher did not return more text than is already available.',
         alreadyFullText: true,
+      },
+      { status: 422 },
+    );
+  }
+
+  if (!restoresMissingIds && nextLength < MIN_EXTRACTED_ARTICLE_TEXT_LENGTH) {
+    return Response.json(
+      {
+        error: hasCustomSelector
+          ? 'The configured CSS selector matched too little article text. Check the selector or try again.'
+          : 'The publisher did not return enough readable article text. Try again or open the original page.',
+        alreadyFullText: false,
       },
       { status: 422 },
     );

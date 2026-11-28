@@ -14,9 +14,11 @@ import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
+  DEFAULT_FEED_CRAWL_BACKFILL_LIMIT,
   deleteJobsForFeeds,
   enqueueFeedFetch,
   FEED_FETCH_JOB_TYPE,
+  requeueUnreadArticleCrawlsForFeed,
 } from '#lib/server/feed/job-queue.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { scheduleNextPoll, wakePoller } from '#lib/server/poller.ts';
@@ -83,8 +85,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const values: (string | number | boolean | null)[] = [];
   let nextCustomTitle = Boolean(existing.custom_title);
   let nextEnabled = Boolean(existing.enabled);
+  let nextFetchFullText = Boolean(existing.fetch_full_text);
   let useProxyChanged = false;
+  let fullTextEnabledNow = false;
   let fullTextDisabledNow = false;
+  let cssSelectorChanged = false;
   let reEnabled = false;
   let pollIntervalChanged = false;
 
@@ -150,6 +155,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         { status: 400 },
       );
     }
+    nextFetchFullText = body.fetch_full_text;
+    fullTextEnabledNow =
+      !existing.fetch_full_text && Boolean(body.fetch_full_text);
     fullTextDisabledNow =
       Boolean(existing.fetch_full_text) && !body.fetch_full_text;
     updates.push('fetch_full_text = ?');
@@ -170,6 +178,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         { status: 400 },
       );
     }
+    const existingValidation = validateCssSelector(existing.css_selector ?? '');
+    const normalizedExisting = existingValidation.valid
+      ? existingValidation.normalized
+      : (existing.css_selector ?? '').trim();
+    cssSelectorChanged = validation.normalized !== normalizedExisting;
     updates.push('css_selector = ?');
     values.push(validation.normalized);
   }
@@ -307,6 +320,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const now = Date.now();
   const disabledNow = Boolean(existing.enabled) && !nextEnabled;
+  const shouldBackfillCrawls =
+    nextEnabled &&
+    nextFetchFullText &&
+    (fullTextEnabledNow || cssSelectorChanged || useProxyChanged || reEnabled);
   updates.push('updated_at = ?');
   values.push(now);
   values.push(params.id);
@@ -325,6 +342,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else if (fullTextDisabledNow) {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
+        } else if (shouldBackfillCrawls) {
+          requeueUnreadArticleCrawlsForFeed(params.id, {
+            now,
+            limit: DEFAULT_FEED_CRAWL_BACKFILL_LIMIT,
+            db,
+          });
         }
 
         if (urlChanged) {
@@ -374,7 +397,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     return Response.json({ error: 'Failed to update feed' }, { status: 500 });
   }
 
-  if ((urlChanged || useProxyChanged || reEnabled) && nextEnabled) {
+  if (
+    (urlChanged || useProxyChanged || reEnabled || shouldBackfillCrawls) &&
+    nextEnabled
+  ) {
     wakePoller();
   } else if (pollIntervalChanged && nextEnabled) {
     scheduleNextPoll();

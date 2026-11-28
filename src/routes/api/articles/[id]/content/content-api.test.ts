@@ -333,4 +333,82 @@ describe('POST /api/articles/[id]/content', () => {
         .get('art-equal-length'),
     ).toEqual({ content: '<p>Original story body.</p>' });
   });
+
+  it('returns an actionable non-locking 422 error when a feed CSS selector matches short text, allowing retry after selector fix', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)',
+    ).run(
+      'feed-short-sel',
+      'https://example.com/short-sel.xml',
+      'Short Selector Feed',
+      '.tiny-badge',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)`,
+    ).run(
+      'art-short-sel',
+      'feed-short-sel',
+      'https://example.com/short-sel-story',
+      'Short Selector Story',
+      'Feed summary with two clear sentences describing the announcement before full extraction.',
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Short Selector Story',
+      content: '<span class="tiny-badge">LIVE</span>',
+      imageUrl: undefined,
+    });
+
+    const firstAttempt = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-short-sel' },
+    } as Parameters<typeof POST>[0]);
+
+    expect(firstAttempt.status).toBe(422);
+    const errBody = (await firstAttempt.json()) as {
+      error: string;
+      alreadyFullText?: boolean;
+    };
+    expect(errBody.alreadyFullText).toBe(false);
+    expect(errBody.error).toContain('CSS selector');
+    expect(errBody.error).not.toContain('more text than is already available');
+
+    // Also refuses to save a 4-char stub onto an empty-summary article
+    db.prepare('UPDATE articles SET summary = ? WHERE id = ?').run(
+      '',
+      'art-short-sel',
+    );
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Short Selector Story',
+      content: '<span class="tiny-badge">LIVE</span>',
+      imageUrl: undefined,
+    });
+    const emptySummaryAttempt = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-short-sel' },
+    } as Parameters<typeof POST>[0]);
+    expect(emptySummaryAttempt.status).toBe(422);
+    const emptyErrBody = (await emptySummaryAttempt.json()) as {
+      error: string;
+      alreadyFullText?: boolean;
+    };
+    expect(emptyErrBody.alreadyFullText).toBe(false);
+    expect(
+      db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .pluck()
+        .get('art-short-sel'),
+    ).toBe('');
+  });
 });

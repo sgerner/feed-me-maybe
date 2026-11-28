@@ -49,6 +49,36 @@
       jobCount?: number;
       oldestQueuedJobAt?: number | null;
       aiCooldownUntil?: number | null;
+      crawl?: {
+        queuedCount: number;
+        processingCount: number;
+        completedCount: number;
+        failedCount: number;
+        jobs: Array<{ status: string; count: number }>;
+        activeLeases: Array<{
+          id: string;
+          article_id: string | null;
+          article_title: string | null;
+          feed_title: string | null;
+          attempts: number;
+          max_attempts: number;
+          started_at: number | null;
+          lease_expires_at: number | null;
+        }>;
+        recentFailures: Array<{
+          id: string;
+          status: string;
+          article_id: string | null;
+          article_title: string | null;
+          feed_title: string | null;
+          attempts: number;
+          max_attempts: number;
+          scheduled_at: number | null;
+          completed_at: number | null;
+          created_at: number;
+          error_message: string | null;
+        }>;
+      };
       recentJobs?: RecentJob[];
       failingFeeds?: Array<{
         id: string;
@@ -107,8 +137,90 @@
     >
       Pending Jobs
     </p>
+    {#if pageData.crawl && (pageData.crawl.processingCount > 0 || pageData.crawl.queuedCount > 0 || pageData.crawl.failedCount > 0)}
+      <p class="mt-1 text-[11px]" style="color: var(--color-surface-300);">
+        {[
+          `${pageData.crawl.processingCount} active crawl ${pageData.crawl.processingCount === 1 ? 'lease' : 'leases'}`,
+          `${pageData.crawl.queuedCount} queued`,
+          pageData.crawl.failedCount > 0
+            ? `${pageData.crawl.failedCount} failed`
+            : '',
+        ]
+          .filter(Boolean)
+          .join(' · ')}
+      </p>
+    {/if}
   </div>
 </div>
+
+{#if pageData.crawl}
+  <h3 class="mb-3 mt-8 text-sm font-semibold">Full-Text Extraction</h3>
+  <div class="glass-card space-y-2 p-3 text-xs">
+    <p>
+      <span class="mr-3">{pageData.crawl.processingCount} processing</span>
+      <span class="mr-3">{pageData.crawl.queuedCount} queued</span>
+      <span class="mr-3">{pageData.crawl.completedCount} completed</span>
+      <span>{pageData.crawl.failedCount} failed</span>
+    </p>
+    {#if pageData.crawl.activeLeases.length > 0}
+      <div class="space-y-1.5 border-t border-white/10 pt-2">
+        <p class="font-medium">Active extraction leases</p>
+        {#each pageData.crawl.activeLeases as lease (lease.id)}
+          <div class="text-surface-200">
+            {#if lease.article_id}
+              <a class="underline" href="/articles/{lease.article_id}"
+                >{lease.article_title || lease.article_id}</a
+              >
+            {:else}
+              <span>{lease.article_title || lease.id}</span>
+            {/if}
+            <span class="text-surface-300"
+              >{` · ${[
+                lease.feed_title,
+                `attempt ${lease.attempts}/${lease.max_attempts}`,
+                lease.lease_expires_at
+                  ? `lease until ${new Date(lease.lease_expires_at).toLocaleTimeString()}`
+                  : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}`}</span
+            >
+          </div>
+        {/each}
+      </div>
+    {/if}
+    {#if pageData.crawl.recentFailures.length > 0}
+      <div class="space-y-1.5 border-t border-white/10 pt-2">
+        <p class="font-medium">Recent extraction errors</p>
+        {#each pageData.crawl.recentFailures as failure (failure.id)}
+          <div class="text-error-300">
+            {#if failure.article_id}
+              <a class="underline" href="/articles/{failure.article_id}"
+                >{failure.article_title || failure.article_id}</a
+              >
+            {:else}
+              <span>{failure.article_title || failure.id}</span>
+            {/if}
+            {#if failure.feed_title}
+              <span class="text-surface-300">{` · ${failure.feed_title}`}</span>
+            {/if}
+            <span
+              >{` · ${[
+                `${failure.status === 'queued' ? 'retry scheduled' : 'failed'} (attempt ${failure.attempts}/${failure.max_attempts})`,
+                failure.status === 'queued' && failure.scheduled_at
+                  ? `next at ${new Date(failure.scheduled_at).toLocaleTimeString()}`
+                  : '',
+                failure.error_message,
+              ]
+                .filter(Boolean)
+                .join(' · ')}`}</span
+            >
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </div>
+{/if}
 
 {#if pageData.failingFeeds?.length}
   <h3 class="mb-3 mt-8 text-sm font-semibold">Failing feeds</h3>

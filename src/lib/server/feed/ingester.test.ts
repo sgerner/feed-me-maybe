@@ -879,4 +879,113 @@ describe('feed ingester identity and duplicate handling', () => {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
     }
   });
+
+  it('prevents Day-31 re-crawl storms on unread summary-only articles and retries failed crawls once cooldown expires', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { FAILED_ARTICLE_CRAWL_COOLDOWN_MS } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const t0 = Date.now() - 32 * 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+    ).run('feed-day31', 'https://example.com/day31.xml', t0, t0);
+
+    const items = [
+      {
+        guid: 'day31-completed-summary',
+        url: 'https://example.com/posts/day31-1',
+        title: 'Summary-Only Completed 32 Days Ago',
+        summary: 'Summary text only.',
+        content: '<p>Summary text only.</p>',
+        categories: [],
+      },
+      {
+        guid: 'cooldown-failed-summary',
+        url: 'https://example.com/posts/cooldown-2',
+        title: 'Temporarily Failed Story',
+        summary: 'Summary text awaiting cooldown.',
+        content: '<p>Summary text awaiting cooldown.</p>',
+        categories: [],
+      },
+    ];
+
+    vi.mocked(fetchFeed).mockResolvedValue({
+      success: true,
+      items,
+    });
+
+    await ingestFeed({ feedId: 'feed-day31', force: true });
+
+    const completedArtId = db
+      .prepare("SELECT id FROM articles WHERE guid = 'day31-completed-summary'")
+      .pluck()
+      .get() as string;
+    const failedArtId = db
+      .prepare("SELECT id FROM articles WHERE guid = 'cooldown-failed-summary'")
+      .pluck()
+      .get() as string;
+
+    // Simulate: first article crawl completed 32 days ago (unchanged summary-only),
+    // second article crawl failed 10 minutes ago (within cooldown).
+    const tenMinsAgo = Date.now() - 10 * 60 * 1000;
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'completed', attempts = 1, completed_at = ?, scheduled_at = NULL
+       WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?`,
+    ).run(t0 + 1000, completedArtId);
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'failed', attempts = 2, completed_at = ?, scheduled_at = NULL, error_message = 'HTTP 503'
+       WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?`,
+    ).run(tenMinsAgo, failedArtId);
+
+    // Run 30-day cleanup (Day 31+ relative to t0) and poll feed
+    pruneOperationalHistory(Date.now());
+    await ingestFeed({ feedId: 'feed-day31', force: true });
+
+    // Completed summary-only marker survived cleanup -> NOT re-queued!
+    // Recent failed marker is still within cooldown -> NOT re-queued yet!
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .pluck()
+        .get(completedArtId),
+    ).toBe('completed');
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .pluck()
+        .get(failedArtId),
+    ).toBe('failed');
+
+    // Age failed marker past FAILED_ARTICLE_CRAWL_COOLDOWN_MS and poll again
+    db.prepare(
+      `UPDATE jobs SET completed_at = ?
+       WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?`,
+    ).run(Date.now() - FAILED_ARTICLE_CRAWL_COOLDOWN_MS - 5000, failedArtId);
+
+    await ingestFeed({ feedId: 'feed-day31', force: true });
+
+    const failedRows = db
+      .prepare(
+        "SELECT status, attempts FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+      )
+      .all(failedArtId);
+    expect(failedRows).toEqual([{ status: 'queued', attempts: 0 }]);
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .pluck()
+        .get(completedArtId),
+    ).toBe('completed');
+  });
 });

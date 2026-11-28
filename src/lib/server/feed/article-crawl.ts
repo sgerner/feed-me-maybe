@@ -1,6 +1,10 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
-import { fetchPublisherArticle } from '#lib/server/archive.ts';
+import { MIN_EXTRACTED_ARTICLE_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
+import {
+  capturePublisherFetchFailure,
+  fetchPublisherArticle,
+} from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   enqueueAiProcess,
@@ -9,6 +13,7 @@ import {
 import { stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
+  hasExplicitHide,
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
@@ -40,6 +45,13 @@ export type ArticleCrawlOutcome =
       status: 'failed';
       upgraded: false;
       error: string;
+      retryable?: boolean;
+      permanent?: boolean;
+      explicitPermanent?: boolean;
+      ssrfBlocked?: boolean;
+      httpStatus?: number;
+      retryAt?: number;
+      cause?: unknown;
     };
 
 type ArticleCrawlRow = {
@@ -70,6 +82,36 @@ function getStoredPlainTextLength(
     stripHtml(content || '').length,
     stripHtml(summary || '').length,
   );
+}
+
+function isHiddenForBackgroundCrawl(
+  db: ReturnType<typeof getDb>,
+  row: Pick<ArticleCrawlRow, 'id' | 'read' | 'hidden'>,
+): boolean {
+  if (!row.hidden) return false;
+  if (!row.read || hasExplicitHide(row.id)) return true;
+  const autoHiddenOnOpen = db
+    .prepare(
+      `
+        SELECT 1 FROM user_interactions
+        WHERE article_id = ?
+          AND interaction_type = 'hide'
+          AND json_extract(
+            CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+            '$.reason'
+          ) = 'hide_on_open'
+          AND COALESCE(
+            json_extract(
+              CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+              '$.undone_at'
+            ),
+            0
+          ) = 0
+        LIMIT 1
+      `,
+    )
+    .get(row.id);
+  return !autoHiddenOnOpen;
 }
 
 export async function crawlAndSaveArticleFullText(
@@ -108,7 +150,7 @@ export async function crawlAndSaveArticleFullText(
     }
     if (
       initial.cleared_at != null ||
-      initial.hidden ||
+      isHiddenForBackgroundCrawl(db, initial) ||
       initial.rejected ||
       initial.thumbs_down
     ) {
@@ -122,6 +164,9 @@ export async function crawlAndSaveArticleFullText(
       status: 'failed',
       upgraded: false,
       error: 'Article has no publisher URL',
+      retryable: false,
+      permanent: true,
+      explicitPermanent: true,
     };
   }
 
@@ -129,16 +174,33 @@ export async function crawlAndSaveArticleFullText(
     ? getConfiguredProxyBaseUrl()
     : undefined;
   const cssSelector = initial.feed_css_selector?.trim() || undefined;
-  const extracted = await fetchPublisherArticle(
-    targetUrl,
-    proxyBaseUrl,
-    cssSelector,
-  );
+  const { value: extracted, failure } =
+    typeof capturePublisherFetchFailure === 'function'
+      ? await capturePublisherFetchFailure(() =>
+          fetchPublisherArticle(targetUrl, proxyBaseUrl, cssSelector),
+        )
+      : {
+          value: await fetchPublisherArticle(
+            targetUrl,
+            proxyBaseUrl,
+            cssSelector,
+          ),
+          failure: null,
+        };
   if (!extracted || !extracted.content?.trim()) {
     return {
       status: 'failed',
       upgraded: false,
-      error: 'Failed to extract full text from publisher',
+      error: failure?.error || 'Failed to extract full text from publisher',
+      retryable: failure?.retryable ?? false,
+      permanent: failure?.permanent ?? true,
+      explicitPermanent: failure ? failure.permanent : false,
+      ...(failure?.ssrfBlocked ? { ssrfBlocked: true } : {}),
+      ...(failure?.httpStatus !== undefined
+        ? { httpStatus: failure.httpStatus }
+        : {}),
+      ...(failure?.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
+      ...(failure?.cause !== undefined ? { cause: failure.cause } : {}),
     };
   }
 
@@ -193,7 +255,7 @@ export async function crawlAndSaveArticleFullText(
         }
         if (
           fresh.cleared_at != null ||
-          fresh.hidden ||
+          isHiddenForBackgroundCrawl(db, fresh) ||
           fresh.rejected ||
           fresh.thumbs_down
         ) {
@@ -223,6 +285,22 @@ export async function crawlAndSaveArticleFullText(
             imageUrl: fresh.image_url || '',
             extractedLength: extractedPlainLength,
             previousLength,
+          } satisfies ArticleCrawlOutcome,
+          shouldQueueScoring: false,
+          feedId: fresh.feed_id,
+          summary: fresh.summary,
+        };
+      }
+
+      if (extractedPlainLength < MIN_EXTRACTED_ARTICLE_TEXT_LENGTH) {
+        return {
+          outcome: {
+            status: 'failed',
+            upgraded: false,
+            error: 'Extracted publisher text was too short',
+            retryable: false,
+            permanent: true,
+            explicitPermanent: true,
           } satisfies ArticleCrawlOutcome,
           shouldQueueScoring: false,
           feedId: fresh.feed_id,

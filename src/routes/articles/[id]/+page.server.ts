@@ -8,8 +8,10 @@ import { getDb } from '#lib/server/db/index.ts';
 import { crawlAndSaveArticleFullText } from '#lib/server/feed/article-crawl.ts';
 import {
   ARTICLE_CRAWL_JOB_TYPE,
+  isFailedArticleCrawlInCooldown,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
+import { recordAppError } from '#lib/server/logging.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
@@ -43,18 +45,24 @@ function shouldExtractImmediatelyInAppMode(
   db: ReturnType<typeof getDb>,
   article: Record<string, unknown>,
   articleId: string,
+  now = Date.now(),
 ): boolean {
   const existingJobs = db
     .prepare(
       `
-        SELECT status FROM jobs
+        SELECT status, completed_at, created_at, result FROM jobs
         WHERE type = ?
           AND CASE WHEN json_valid(payload) = 1
                    THEN json_extract(payload, '$.articleId') END = ?
         ORDER BY created_at DESC
       `,
     )
-    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{ status: string }>;
+    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
+    status: string;
+    completed_at: number | null;
+    created_at: number | null;
+    result: string | null;
+  }>;
 
   if (existingJobs.some((job) => job.status === 'queued')) {
     return true;
@@ -64,7 +72,7 @@ function shouldExtractImmediatelyInAppMode(
       (job) =>
         job.status === 'processing' ||
         job.status === 'completed' ||
-        job.status === 'failed',
+        (job.status === 'failed' && isFailedArticleCrawlInCooldown(job, now)),
     )
   ) {
     return false;
@@ -115,21 +123,48 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     effectiveMode === 'app' &&
     shouldExtractImmediatelyInAppMode(db, article, params.id)
   ) {
+    const crawlNow = Date.now();
     const outcome = await crawlAndSaveArticleFullText(params.id, {
       interactive: true,
+      now: crawlNow,
     });
+    if (outcome.status === 'failed') {
+      recordAppError({
+        source: 'articles.reader.crawl',
+        error: outcome.cause ?? new Error(outcome.error),
+        details: {
+          articleId: params.id,
+          feedId: String(article.feed_id || ''),
+          retryable: Boolean(outcome.retryable),
+          ...(outcome.httpStatus !== undefined
+            ? { httpStatus: outcome.httpStatus }
+            : {}),
+        },
+        path: url.pathname,
+        method: 'GET',
+      });
+    }
     settleArticleCrawlJob(
       params.id,
       outcome.status === 'failed' ? 'failed' : 'completed',
       {
         feedId: String(article.feed_id || ''),
         recordIfMissing: true,
+        now: crawlNow,
         result: {
           upgraded: outcome.upgraded,
           status: outcome.status,
           source: 'app_open',
         },
-        ...(outcome.status === 'failed' ? { errorMessage: outcome.error } : {}),
+        ...(outcome.status === 'failed'
+          ? {
+              errorMessage: outcome.error,
+              retryable: outcome.retryable,
+              explicitPermanent: outcome.explicitPermanent,
+              ssrfBlocked: outcome.ssrfBlocked,
+              retryAt: outcome.retryAt,
+            }
+          : {}),
       },
     );
     if (outcome.status === 'upgraded') {
