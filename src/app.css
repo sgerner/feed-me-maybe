@@ -1052,14 +1052,14 @@ main::-webkit-scrollbar-thumb,
   font-size: 1.25rem;
 }
 
-.prose-glass a {
+.prose-glass a[href] {
   color: var(--color-primary-400);
   text-decoration: underline;
   text-underline-offset: 2px;
   transition: color var(--fmm-duration-fast) ease-out;
 }
 @media (hover: hover) and (pointer: fine) {
-  .prose-glass a:hover {
+  .prose-glass a[href]:hover {
     color: var(--color-primary-300);
   }
 }

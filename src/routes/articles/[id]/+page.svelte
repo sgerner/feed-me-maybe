@@ -1,3 +1,282 @@
+<script module lang="ts">
+  import {
+    normalizeUserContentId,
+    slugifyHeadingText,
+    type ReaderHeading,
+  } from '#lib/utils/format.ts';
+
+  const TRACKING_SEARCH_PARAM_RE =
+    /^(?:utm_|fbclid$|gclid$|mc_cid$|mc_eid$|ref$|rss$|feed$|source$)/i;
+
+  export function escapeReaderCssIdent(value: string): string {
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      return CSS.escape(value);
+    }
+    return value.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+  }
+
+  export function normalizeHeadingComparisonText(
+    value: string | null | undefined,
+  ): string {
+    return (value ?? '')
+      .replace(/['’‘]/g, "'")
+      .replace(/[“”]/g, '"')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
+  function isInsideBlockquote(
+    element: Element | null,
+    boundary: ParentNode,
+  ): boolean {
+    let node: Element | null = element;
+    while (node && node !== boundary) {
+      if (node.tagName.toLowerCase() === 'blockquote') {
+        return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  export function filterReaderOutlineHeadings(
+    container: ParentNode | null | undefined,
+    headings: readonly ReaderHeading[],
+    articleTitle: string | null | undefined,
+  ): ReaderHeading[] {
+    if (!container || headings.length === 0) return [];
+    const normalizedTitle = normalizeHeadingComparisonText(articleTitle);
+    const filtered: ReaderHeading[] = [];
+    let seenLeadingHeading = false;
+
+    for (const heading of headings) {
+      const el = container.querySelector<HTMLElement>(
+        `#${escapeReaderCssIdent(heading.id)}`,
+      );
+      if (isInsideBlockquote(el, container)) {
+        continue;
+      }
+      if (!seenLeadingHeading) {
+        if (
+          heading.level === 1 &&
+          normalizedTitle.length > 0 &&
+          normalizeHeadingComparisonText(heading.text) === normalizedTitle
+        ) {
+          continue;
+        }
+        seenLeadingHeading = true;
+      }
+      filtered.push(heading);
+    }
+
+    return filtered;
+  }
+
+  function safeDecodeURIComponent(value: string): string {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  }
+
+  function normalizeComparablePathname(pathname: string): string {
+    const decoded = safeDecodeURIComponent(pathname);
+    return decoded.replace(/\/+$/, '') || '/';
+  }
+
+  function normalizeComparableHostname(hostname: string): string {
+    return hostname.toLowerCase().replace(/^www\./, '');
+  }
+
+  function stripTrackingSearchParams(search: string): string {
+    if (!search) return '';
+    const params = new URLSearchParams(search);
+    const kept: Array<[string, string]> = [];
+    for (const [key, val] of params.entries()) {
+      if (!TRACKING_SEARCH_PARAM_RE.test(key)) {
+        kept.push([key, val]);
+      }
+    }
+    kept.sort(([a], [b]) => a.localeCompare(b));
+    return new URLSearchParams(kept).toString();
+  }
+
+  function urlsReferToSameDocument(candidate: URL, reference: URL): boolean {
+    if (
+      (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') ||
+      (reference.protocol !== 'http:' && reference.protocol !== 'https:')
+    ) {
+      return false;
+    }
+    if (
+      normalizeComparableHostname(candidate.hostname) !==
+        normalizeComparableHostname(reference.hostname) ||
+      candidate.port !== reference.port
+    ) {
+      return false;
+    }
+    if (
+      normalizeComparablePathname(candidate.pathname) !==
+      normalizeComparablePathname(reference.pathname)
+    ) {
+      return false;
+    }
+    return (
+      stripTrackingSearchParams(candidate.search) ===
+      stripTrackingSearchParams(reference.search)
+    );
+  }
+
+  export type SameArticleFragmentMatch = {
+    isSameArticle: true;
+    fragment: string | null;
+  };
+
+  export function resolveSameArticleFragment(
+    rawHref: string | null | undefined,
+    articleUrl: string | null | undefined,
+    archiveUrl?: string | null,
+  ): SameArticleFragmentMatch | null {
+    const trimmed = rawHref?.trim();
+    if (!trimmed) return null;
+
+    if (trimmed.startsWith('#')) {
+      const fragment = trimmed.slice(1).trim();
+      return {
+        isSameArticle: true,
+        fragment: fragment ? safeDecodeURIComponent(fragment) : null,
+      };
+    }
+
+    if (/^(?:mailto|tel|javascript|data|blob|about):/i.test(trimmed)) {
+      return null;
+    }
+
+    const hashIndex = trimmed.indexOf('#');
+    if (hashIndex === -1) return null;
+    const rawFragment = trimmed.slice(hashIndex + 1).trim();
+    if (!rawFragment) return null;
+    const decodedFragment = safeDecodeURIComponent(rawFragment);
+
+    const candidateBases = [articleUrl, archiveUrl].filter(
+      (value): value is string => Boolean(value && value.trim()),
+    );
+    const isExplicitHttpUrl = /^(?:https?:)?\/\//i.test(trimmed);
+
+    for (let idx = 0; idx < candidateBases.length; idx++) {
+      const baseStr = candidateBases[idx];
+      if (idx > 0 && !isExplicitHttpUrl) continue;
+      try {
+        const base = new URL(baseStr);
+        const resolved = new URL(trimmed, base);
+        if (urlsReferToSameDocument(resolved, base)) {
+          return { isSameArticle: true, fragment: decodedFragment };
+        }
+      } catch {
+        // Ignore malformed URLs and continue checking remaining bases.
+      }
+    }
+
+    return null;
+  }
+
+  export function stripSameArticleNewTabAttrs(
+    root: ParentNode | null | undefined,
+    articleUrl: string | null | undefined,
+    archiveUrl?: string | null,
+  ): void {
+    if (!root) return;
+    const anchors = root.querySelectorAll<HTMLAnchorElement>(
+      '.prose-glass a[href]',
+    );
+    for (const anchor of Array.from(anchors)) {
+      const rawHref = anchor.getAttribute('href');
+      if (resolveSameArticleFragment(rawHref, articleUrl, archiveUrl)) {
+        anchor.removeAttribute('target');
+        anchor.removeAttribute('rel');
+      }
+    }
+  }
+
+  export function findReaderFragmentTarget(
+    container: ParentNode | null | undefined,
+    rawFragment: string | null | undefined,
+  ): HTMLElement | null {
+    if (!container || !rawFragment) return null;
+    const decoded = safeDecodeURIComponent(rawFragment.trim());
+    if (!decoded) return null;
+
+    const candidates: string[] = [];
+    const directId = normalizeUserContentId(decoded);
+    if (directId) candidates.push(directId);
+
+    const slugId = normalizeUserContentId(slugifyHeadingText(decoded));
+    if (slugId && !candidates.includes(slugId)) {
+      candidates.push(slugId);
+    }
+
+    for (const candidateId of candidates) {
+      const target = container.querySelector<HTMLElement>(
+        `#${escapeReaderCssIdent(candidateId)}`,
+      );
+      if (target) return target;
+    }
+
+    return null;
+  }
+
+  export type ActiveOutlineHeadingInput = {
+    headings: readonly ReaderHeading[];
+    container: ParentNode | null | undefined;
+    mainTop: number;
+    mainBottom: number;
+    scrollTop: number;
+    maxScrollTop: number;
+    lockedHeadingId?: string;
+  };
+
+  export function computeActiveOutlineHeadingId({
+    headings,
+    container,
+    mainTop,
+    mainBottom,
+    scrollTop,
+    maxScrollTop,
+    lockedHeadingId,
+  }: ActiveOutlineHeadingInput): string {
+    if (!container || headings.length < 2) return '';
+    if (
+      lockedHeadingId &&
+      headings.some((heading) => heading.id === lockedHeadingId)
+    ) {
+      return lockedHeadingId;
+    }
+
+    const threshold = mainTop + 96;
+    const atBottom = maxScrollTop > 0 && scrollTop >= maxScrollTop - 2;
+    let current = headings[0]?.id ?? '';
+
+    for (const heading of headings) {
+      const el = container.querySelector<HTMLElement>(
+        `#${escapeReaderCssIdent(heading.id)}`,
+      );
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.top <= threshold) {
+        current = heading.id;
+      } else if (atBottom && rect.top < mainBottom && rect.bottom > mainTop) {
+        current = heading.id;
+      } else {
+        break;
+      }
+    }
+
+    return current;
+  }
+</script>
+
 <script lang="ts">
   import { fade, fly } from 'svelte/transition';
   import { onMount, tick, untrack } from 'svelte';
@@ -9,11 +288,8 @@
   import {
     extractArticleHeadings,
     formatContent,
-    normalizeFragmentHref,
-    normalizeUserContentId,
     renderContent,
     shouldToggleReaderOutline,
-    type ReaderHeading,
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
@@ -107,8 +383,22 @@
   let showSummaryInstead = $state(false);
   let heroImageBroken = $state(false);
   let outlineHeadings = $state<ReaderHeading[]>([]);
-  let outlineOpen = $state(true);
+  let outlineOpen = $state(false);
+  let outlineNavEl = $state<HTMLElement | null>(null);
   let activeHeadingId = $state('');
+  type ReaderReturnSpot = {
+    scrollTop: number;
+    proseOffsetTop: number | null;
+  };
+  let returnSpot = $state<ReaderReturnSpot | null>(null);
+  let pauseProgressWrites = false;
+  let pauseProgressReason: 'footnote' | 'outline' | null = null;
+  let lockedOutlineHeadingId = '';
+  let outlineScrollSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  let outlineScrollMaxTimer: ReturnType<typeof setTimeout> | null = null;
+  let returnScrollSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  let returnScrollMaxTimer: ReturnType<typeof setTimeout> | null = null;
+  let resumingProgressAfterScroll = false;
   let loadFullTextController: AbortController | null = null;
   let activeArticleId = '';
   let restoringScroll = false;
@@ -239,7 +529,7 @@
     scrollTop: number,
     maxScroll: number,
   ): void {
-    if (!targetArticleId || restoringScroll) return;
+    if (!targetArticleId || restoringScroll || pauseProgressWrites) return;
     try {
       const map = readProgressMap();
       if (scrollTop <= 0 && !map[targetArticleId]) return;
@@ -405,7 +695,13 @@
       showSummaryInstead = false;
       heroImageBroken = false;
       outlineHeadings = [];
+      outlineOpen = false;
       activeHeadingId = '';
+      returnSpot = null;
+      pauseProgressWrites = false;
+      pauseProgressReason = null;
+      clearOutlineHeadingLock();
+      clearReturnScrollSettleTimer();
       readerMoreOpen = false;
       lightboxOpen = false;
       lightboxIndex = 0;
@@ -550,13 +846,29 @@
       const max = Math.max(0, main.scrollHeight - main.clientHeight);
       readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
       saveArticleScrollProgress(article.id, main.scrollTop, max);
+      bumpOutlineLockSettleTimer();
+      bumpReturnScrollSettleTimer();
       syncActiveHeading(main);
     };
 
+    const handleUserScrollInput = () => {
+      if (lockedOutlineHeadingId) {
+        clearOutlineHeadingLock();
+      }
+    };
+
     main?.addEventListener('scroll', updateProgress, { passive: true });
+    main?.addEventListener('wheel', handleUserScrollInput, { passive: true });
+    main?.addEventListener('touchmove', handleUserScrollInput, {
+      passive: true,
+    });
 
     return () => {
       main?.removeEventListener('scroll', updateProgress);
+      main?.removeEventListener('wheel', handleUserScrollInput);
+      main?.removeEventListener('touchmove', handleUserScrollInput);
+      clearOutlineHeadingLock();
+      clearReturnScrollSettleTimer();
       loadFullTextController?.abort();
       loadFullTextController = null;
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -742,11 +1054,266 @@
     };
   });
 
-  function escapeCssIdent(value: string): string {
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-      return CSS.escape(value);
+  function clearOutlineHeadingLock(): void {
+    lockedOutlineHeadingId = '';
+    if (outlineScrollSettleTimer !== null) {
+      clearTimeout(outlineScrollSettleTimer);
+      outlineScrollSettleTimer = null;
     }
-    return value.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+    if (outlineScrollMaxTimer !== null) {
+      clearTimeout(outlineScrollMaxTimer);
+      outlineScrollMaxTimer = null;
+    }
+  }
+
+  function bumpOutlineLockSettleTimer(): void {
+    if (!lockedOutlineHeadingId) return;
+    if (outlineScrollSettleTimer !== null) {
+      clearTimeout(outlineScrollSettleTimer);
+    }
+    outlineScrollSettleTimer = setTimeout(() => {
+      clearOutlineHeadingLock();
+    }, 150);
+  }
+
+  function lockOutlineHeadingDuringScroll(
+    headingId: string,
+    behavior: ScrollBehavior,
+  ): void {
+    clearOutlineHeadingLock();
+    lockedOutlineHeadingId = headingId;
+    activeHeadingId = headingId;
+    if (behavior === 'auto') {
+      outlineScrollSettleTimer = setTimeout(() => {
+        clearOutlineHeadingLock();
+      }, 60);
+      return;
+    }
+    outlineScrollSettleTimer = setTimeout(() => {
+      clearOutlineHeadingLock();
+    }, 200);
+    outlineScrollMaxTimer = setTimeout(() => {
+      clearOutlineHeadingLock();
+    }, 1200);
+  }
+
+  function clearReturnScrollSettleTimer(): void {
+    resumingProgressAfterScroll = false;
+    if (returnScrollSettleTimer !== null) {
+      clearTimeout(returnScrollSettleTimer);
+      returnScrollSettleTimer = null;
+    }
+    if (returnScrollMaxTimer !== null) {
+      clearTimeout(returnScrollMaxTimer);
+      returnScrollMaxTimer = null;
+    }
+  }
+
+  function finishResumeProgressWrites(): void {
+    clearReturnScrollSettleTimer();
+    pauseProgressWrites = false;
+    pauseProgressReason = null;
+  }
+
+  function bumpReturnScrollSettleTimer(): void {
+    if (!resumingProgressAfterScroll) return;
+    if (returnScrollSettleTimer !== null) {
+      clearTimeout(returnScrollSettleTimer);
+    }
+    returnScrollSettleTimer = setTimeout(() => {
+      finishResumeProgressWrites();
+    }, 160);
+  }
+
+  function scheduleResumeProgressWrites(behavior: ScrollBehavior): void {
+    clearReturnScrollSettleTimer();
+    if (behavior === 'auto') {
+      returnScrollSettleTimer = setTimeout(() => {
+        finishResumeProgressWrites();
+      }, 60);
+      return;
+    }
+    resumingProgressAfterScroll = true;
+    returnScrollSettleTimer = setTimeout(() => {
+      finishResumeProgressWrites();
+    }, 220);
+    returnScrollMaxTimer = setTimeout(() => {
+      finishResumeProgressWrites();
+    }, 1600);
+  }
+
+  function getReaderScrollBehavior(): ScrollBehavior {
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    return prefersReducedMotion ? 'auto' : 'smooth';
+  }
+
+  function getElementMeasuredHeight(el: HTMLElement | null): number {
+    if (!el) return 0;
+    return el.getBoundingClientRect().height || el.offsetHeight || 0;
+  }
+
+  function getProseOffsetInMain(main: HTMLElement | null): number | null {
+    if (!main || !articleContentEl) return null;
+    const mainRect = main.getBoundingClientRect();
+    const proseRect = articleContentEl.getBoundingClientRect();
+    return main.scrollTop + (proseRect.top - mainRect.top);
+  }
+
+  function captureReaderReturnSpot(main: HTMLElement | null): ReaderReturnSpot {
+    return {
+      scrollTop: Math.max(0, Math.round(main?.scrollTop ?? 0)),
+      proseOffsetTop: getProseOffsetInMain(main),
+    };
+  }
+
+  function computeReturnTargetTop(
+    main: HTMLElement,
+    spot: ReaderReturnSpot,
+  ): number {
+    let targetTop = spot.scrollTop;
+    const currentProseOffset = getProseOffsetInMain(main);
+    if (
+      spot.proseOffsetTop !== null &&
+      currentProseOffset !== null &&
+      spot.scrollTop >= spot.proseOffsetTop - 24
+    ) {
+      targetTop = spot.scrollTop + (currentProseOffset - spot.proseOffsetTop);
+    }
+    const maxScrollTop = Math.max(0, main.scrollHeight - main.clientHeight);
+    return Math.max(
+      0,
+      Math.min(maxScrollTop || targetTop, Math.round(targetTop)),
+    );
+  }
+
+  function scrollMainTo(
+    main: HTMLElement,
+    top: number,
+    behavior: ScrollBehavior,
+  ): void {
+    if (typeof main.scrollTo === 'function') {
+      main.scrollTo({ top, behavior });
+    } else {
+      main.scrollTop = top;
+    }
+  }
+
+  function restoreReturnSpot(): void {
+    const spot = returnSpot;
+    if (!spot) return;
+    returnSpot = null;
+    const main = document.querySelector<HTMLElement>('#main-content, main');
+    const behavior = getReaderScrollBehavior();
+    if (main) {
+      const targetTop = computeReturnTargetTop(main, spot);
+      pauseProgressWrites = true;
+      scrollMainTo(main, targetTop, behavior);
+      scheduleResumeProgressWrites(behavior);
+    } else {
+      pauseProgressWrites = false;
+      pauseProgressReason = null;
+    }
+  }
+
+  function dismissReturnSpot(): void {
+    clearReturnScrollSettleTimer();
+    returnSpot = null;
+    pauseProgressWrites = false;
+    pauseProgressReason = null;
+  }
+
+  async function toggleOutline(): Promise<void> {
+    if (!hasOutline) return;
+    const main = document.querySelector<HTMLElement>('#main-content, main');
+    const navEl = outlineNavEl;
+
+    if (!outlineOpen) {
+      const mainRect = main?.getBoundingClientRect();
+      const navRect = navEl?.getBoundingClientRect();
+      const isOffScreenAbove = Boolean(
+        main && mainRect && navRect && navRect.bottom <= mainRect.top,
+      );
+
+      if (isOffScreenAbove && main) {
+        if (!returnSpot) {
+          returnSpot = captureReaderReturnSpot(main);
+        }
+        clearReturnScrollSettleTimer();
+        pauseProgressWrites = true;
+        if (!pauseProgressReason) {
+          pauseProgressReason = 'outline';
+        }
+        outlineOpen = true;
+        await tick();
+        if (outlineNavEl && main) {
+          const updatedMainRect = main.getBoundingClientRect();
+          const updatedNavRect = outlineNavEl.getBoundingClientRect();
+          const nextTop = Math.max(
+            0,
+            main.scrollTop + (updatedNavRect.top - updatedMainRect.top) - 24,
+          );
+          scrollMainTo(main, nextTop, getReaderScrollBehavior());
+        }
+        return;
+      }
+
+      outlineOpen = true;
+      return;
+    }
+
+    const beforeScrollTop = main?.scrollTop ?? 0;
+    const beforeHeight = getElementMeasuredHeight(navEl);
+    const beforeProseTop =
+      articleContentEl?.getBoundingClientRect().top ?? null;
+    const shouldCompensate = Boolean(
+      main &&
+      navEl &&
+      navEl.getBoundingClientRect().top < main.getBoundingClientRect().top,
+    );
+
+    outlineOpen = false;
+    await tick();
+
+    if (shouldCompensate && main && outlineNavEl) {
+      const afterHeight = getElementMeasuredHeight(outlineNavEl);
+      const heightDelta = afterHeight - beforeHeight;
+      const afterProseTop =
+        articleContentEl?.getBoundingClientRect().top ?? null;
+
+      if (beforeProseTop !== null && afterProseTop !== null) {
+        const remainingProseShift = afterProseTop - beforeProseTop;
+        if (Math.abs(remainingProseShift) >= 0.5) {
+          main.scrollTop = Math.max(
+            0,
+            Math.round(main.scrollTop + remainingProseShift),
+          );
+        } else if (
+          heightDelta !== 0 &&
+          main.scrollTop === beforeScrollTop &&
+          beforeProseTop === 0 &&
+          afterProseTop === 0
+        ) {
+          main.scrollTop = Math.max(
+            0,
+            Math.round(beforeScrollTop + heightDelta),
+          );
+        }
+      } else if (heightDelta !== 0) {
+        const browserAppliedDelta = main.scrollTop - beforeScrollTop;
+        const remainingDelta = heightDelta - browserAppliedDelta;
+        if (Math.abs(remainingDelta) >= 0.5) {
+          main.scrollTop = Math.max(
+            0,
+            Math.round(main.scrollTop + remainingDelta),
+          );
+        }
+      }
+
+      const max = Math.max(0, main.scrollHeight - main.clientHeight);
+      readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
+    }
   }
 
   function syncActiveHeading(
@@ -759,32 +1326,43 @@
     }
     const main =
       mainEl ?? document.querySelector<HTMLElement>('#main-content, main');
-    const threshold = (main?.getBoundingClientRect().top ?? 0) + 96;
-    let current = headings[0]?.id ?? '';
-    for (const heading of headings) {
-      const el = articleContentEl.querySelector<HTMLElement>(
-        `#${escapeCssIdent(heading.id)}`,
-      );
-      if (!el) continue;
-      if (el.getBoundingClientRect().top <= threshold) {
-        current = heading.id;
-      } else {
-        break;
-      }
-    }
-    activeHeadingId = current;
+    const mainRect = main?.getBoundingClientRect();
+    const maxScrollTop = main
+      ? Math.max(0, main.scrollHeight - main.clientHeight)
+      : 0;
+    activeHeadingId = computeActiveOutlineHeadingId({
+      headings,
+      container: articleContentEl,
+      mainTop: mainRect?.top ?? 0,
+      mainBottom:
+        mainRect?.bottom ??
+        (typeof window !== 'undefined' ? window.innerHeight : 800),
+      scrollTop: main?.scrollTop ?? 0,
+      maxScrollTop,
+      lockedHeadingId: lockedOutlineHeadingId,
+    });
   }
 
-  function scrollToReaderAnchor(rawId: string): boolean {
-    if (typeof document === 'undefined' || !readerArticleEl) return false;
-    const normalizedId = normalizeUserContentId(rawId);
-    if (!normalizedId) return false;
-
-    const targetEl = readerArticleEl.querySelector<HTMLElement>(
-      `#${escapeCssIdent(normalizedId)}`,
+  function computeTargetScrollTopInMain(
+    main: HTMLElement,
+    targetEl: HTMLElement,
+  ): number {
+    const mainRect = main.getBoundingClientRect();
+    const targetRect = targetEl.getBoundingClientRect();
+    const scrollMarginTop =
+      Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) || 40;
+    const maxScrollTop = Math.max(0, main.scrollHeight - main.clientHeight);
+    const unclamped = Math.max(
+      0,
+      main.scrollTop + (targetRect.top - mainRect.top) - scrollMarginTop,
     );
-    if (!targetEl) return false;
+    return maxScrollTop > 0 ? Math.min(maxScrollTop, unclamped) : unclamped;
+  }
 
+  function scrollToReaderTargetElement(
+    targetEl: HTMLElement,
+    options?: { lockHeadingId?: string },
+  ): { behavior: ScrollBehavior; nextTop: number | null } {
     let ancestor = targetEl.parentElement;
     while (ancestor && ancestor !== readerArticleEl) {
       if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
@@ -794,33 +1372,87 @@
     }
 
     const main = document.querySelector<HTMLElement>('#main-content, main');
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
+    const behavior = getReaderScrollBehavior();
+    let nextTop: number | null = null;
 
-    if (main) {
-      const mainRect = main.getBoundingClientRect();
-      const targetRect = targetEl.getBoundingClientRect();
-      const scrollMarginTop =
-        Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) || 40;
-      const nextTop = Math.max(
-        0,
-        main.scrollTop + (targetRect.top - mainRect.top) - scrollMarginTop,
-      );
-      main.scrollTo({ top: nextTop, behavior });
-    } else {
-      targetEl.scrollIntoView({ behavior, block: 'start' });
+    const targetId = targetEl.getAttribute('id') ?? '';
+    const matchingOutlineId =
+      options?.lockHeadingId ??
+      (outlineHeadings.some((heading) => heading.id === targetId)
+        ? targetId
+        : '');
+    if (matchingOutlineId) {
+      lockOutlineHeadingDuringScroll(matchingOutlineId, behavior);
     }
 
-    if (outlineHeadings.some((heading) => heading.id === normalizedId)) {
-      activeHeadingId = normalizedId;
+    if (main) {
+      nextTop = computeTargetScrollTopInMain(main, targetEl);
+      scrollMainTo(main, nextTop, behavior);
+    } else {
+      targetEl.scrollIntoView({ behavior, block: 'start' });
     }
 
     if (!targetEl.hasAttribute('tabindex')) {
       targetEl.setAttribute('tabindex', '-1');
     }
     targetEl.focus({ preventScroll: true });
+    return { behavior, nextTop };
+  }
+
+  function scrollToReaderAnchor(
+    rawId: string,
+    options?: { fromOutline?: boolean },
+  ): boolean {
+    if (typeof document === 'undefined' || !readerArticleEl) return false;
+    const targetEl = findReaderFragmentTarget(readerArticleEl, rawId);
+    if (!targetEl) return false;
+
+    const main = document.querySelector<HTMLElement>('#main-content, main');
+    if (options?.fromOutline) {
+      if (main && !returnSpot) {
+        const nextTop = computeTargetScrollTopInMain(main, targetEl);
+        if (Math.abs(nextTop - main.scrollTop) > 16) {
+          returnSpot = captureReaderReturnSpot(main);
+        }
+      }
+      const { behavior } = scrollToReaderTargetElement(targetEl, {
+        lockHeadingId: targetEl.getAttribute('id') ?? undefined,
+      });
+      if (pauseProgressReason === 'outline') {
+        scheduleResumeProgressWrites(behavior);
+      }
+      return true;
+    }
+
+    if (main) {
+      const nextTop = computeTargetScrollTopInMain(main, targetEl);
+      if (
+        returnSpot &&
+        Math.abs(nextTop - computeReturnTargetTop(main, returnSpot)) <= 120
+      ) {
+        returnSpot = null;
+        pauseProgressWrites = true;
+        const { behavior } = scrollToReaderTargetElement(targetEl);
+        scheduleResumeProgressWrites(behavior);
+        return true;
+      }
+
+      clearReturnScrollSettleTimer();
+      pauseProgressWrites = true;
+      pauseProgressReason = 'footnote';
+      if (!returnSpot) {
+        returnSpot = captureReaderReturnSpot(main);
+      }
+    } else {
+      clearReturnScrollSettleTimer();
+      pauseProgressWrites = true;
+      pauseProgressReason = 'footnote';
+      if (!returnSpot) {
+        returnSpot = { scrollTop: 0, proseOffsetTop: null };
+      }
+    }
+
+    scrollToReaderTargetElement(targetEl);
     return true;
   }
 
@@ -836,13 +1468,14 @@
       return;
     }
     event.preventDefault();
-    scrollToReaderAnchor(headingId);
+    scrollToReaderAnchor(headingId, { fromOutline: true });
   }
 
   $effect(() => {
     const content = articleContentEl;
     const rendered = renderedArticleContent;
     const summaryFallback = !activeBodyContent ? article.summary : null;
+    const title = article.title;
     const readerActive = isReaderMode;
     void rendered;
     void summaryFallback;
@@ -853,9 +1486,25 @@
       return;
     }
 
-    const headings = extractArticleHeadings(content);
+    const extracted = extractArticleHeadings(content);
+    const headings = filterReaderOutlineHeadings(content, extracted, title);
     outlineHeadings = headings;
     syncActiveHeading(null, headings);
+  });
+
+  $effect(() => {
+    const container = readerArticleEl;
+    const rendered = renderedArticleContent;
+    const summaryFallback = !activeBodyContent ? article.summary : null;
+    const aiSummary = article.ai_summary;
+    const currentUrl = article.url;
+    const currentArchiveUrl = article.archive_url;
+    void rendered;
+    void summaryFallback;
+    void aiSummary;
+
+    if (!container) return;
+    stripSameArticleNewTabAttrs(container, currentUrl, currentArchiveUrl);
   });
 
   $effect(() => {
@@ -875,14 +1524,18 @@
       }
       const target = event.target instanceof Element ? event.target : null;
       const anchor = target?.closest('a');
-      if (!anchor) return;
-      const rawHref = anchor.getAttribute('href')?.trim();
-      if (!rawHref || !rawHref.startsWith('#')) return;
+      if (!anchor || anchor.closest('[aria-label="Table of contents"]')) return;
+      const rawHref = anchor.getAttribute('href');
+      const match = resolveSameArticleFragment(
+        rawHref,
+        article.url,
+        article.archive_url,
+      );
+      if (!match) return;
 
       event.preventDefault();
-      const normalizedHref = normalizeFragmentHref(rawHref);
-      if (!normalizedHref) return;
-      scrollToReaderAnchor(normalizedHref.slice(1));
+      if (!match.fragment) return;
+      scrollToReaderAnchor(match.fragment);
     };
 
     container.addEventListener('click', onReaderClick);
@@ -1036,7 +1689,7 @@
       })
     ) {
       event.preventDefault();
-      outlineOpen = !outlineOpen;
+      void toggleOutline();
       return;
     }
 
@@ -1590,7 +2243,7 @@
 
       <div
         bind:this={readerArticleEl}
-        class="px-4 pt-4 pb-8 md:p-8 md:pb-24"
+        class="px-4 pt-4 pb-16 md:p-8 md:pb-28"
         style="--reader-font-scale: {fontScale};"
       >
         <div class="mb-6">
@@ -1730,10 +2383,11 @@
 
         {#if hasOutline}
           <nav
+            bind:this={outlineNavEl}
             aria-label="Table of contents"
             data-no-reader-swipe
             class="mb-6 border"
-            style="background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
+            style="overflow-anchor: none; background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
           >
             <button
               type="button"
@@ -1741,7 +2395,7 @@
               style="color: var(--color-surface-200);"
               aria-expanded={outlineOpen}
               aria-controls="reader-outline-list"
-              onclick={() => (outlineOpen = !outlineOpen)}
+              onclick={() => void toggleOutline()}
             >
               <span class="flex items-center gap-2">
                 <svg
@@ -2011,6 +2665,72 @@
         class="h-full bg-gradient-to-r from-primary-400 via-secondary-400 to-primary-400 transition-[width] duration-150"
         style="width: {readingProgress}%;"
       ></div>
+    </div>
+  {/if}
+
+  {#if isReaderMode && returnSpot && !lightboxOpen && !readerMoreOpen}
+    <div
+      class="pointer-events-none fixed inset-x-0 bottom-[calc(var(--fmm-reader-bar-height)+env(safe-area-inset-bottom)+0.625rem)] z-40 flex justify-center px-4 md:bottom-[4.5rem]"
+      data-no-reader-swipe
+    >
+      <div
+        class="pointer-events-auto inline-flex max-w-full items-center rounded-full border shadow-lg backdrop-blur-md"
+        style="background: color-mix(in oklch, var(--color-surface-900) 92%, transparent); border-color: color-mix(in oklch, var(--color-primary-400) 35%, transparent); color: var(--color-surface-100);"
+        role="group"
+        aria-label="Reading position"
+        in:fly={{ y: 10, duration: 180 }}
+        out:fade={{ duration: 120 }}
+      >
+        <button
+          type="button"
+          class="inline-flex min-h-9 items-center gap-1.5 rounded-l-full py-1.5 pl-3.5 pr-2.5 text-xs font-semibold transition-colors hover:text-primary-300"
+          onclick={restoreReturnSpot}
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            style="color: var(--color-primary-400);"
+          >
+            <path d="M9 14 4 9l5-5" />
+            <path
+              d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"
+            />
+          </svg>
+          <span>Back to reading</span>
+        </button>
+        <button
+          type="button"
+          class="inline-flex min-h-9 w-8 items-center justify-center rounded-r-full border-l text-surface-300 transition-colors hover:bg-white/[0.06] hover:text-surface-50"
+          style="border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent);"
+          onclick={dismissReturnSpot}
+          aria-label="Dismiss return to reading"
+          title="Dismiss"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.25"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M18 6 6 18" />
+            <path d="m6 6 12 12" />
+          </svg>
+        </button>
+      </div>
     </div>
   {/if}
 
