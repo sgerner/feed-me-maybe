@@ -12,9 +12,9 @@ export {
 export {
   enqueueOfflineMutation,
   getOfflineSyncStatus,
-  installOfflineSync,
   retryBlockedOfflineMutations,
 } from './outbox';
+export { installOfflineSync } from './sync';
 export { applyMutationToArticle, matchesOfflineVisibility } from './state';
 export type {
   OfflineArticle,

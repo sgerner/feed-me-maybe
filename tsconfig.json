@@ -3,19 +3,25 @@
   "compilerOptions": {
     "strict": true,
     "sourceMap": true,
-    "target": "es2022"
+    "target": "es2022",
+    "erasableSyntaxOnly": true
   },
   "include": [
     "src/**/*.ts",
     "src/**/*.svelte",
-    "scripts/**/*.js",
-    "scripts/**/*.mjs",
-    "scripts/**/*.ts",
     "reddit-proxy/**/*.ts",
     "vite.config.ts",
     "vitest.config.ts",
     "drizzle.config.ts",
     "eslint.config.js"
   ],
-  "exclude": ["node_modules", ".svelte-kit", "dist", "build"]
+  "exclude": [
+    "node_modules",
+    ".svelte-kit",
+    "dist",
+    "build",
+    "src/sw.ts",
+    "scripts/**",
+    "reddit-proxy/index.js"
+  ]
 }
