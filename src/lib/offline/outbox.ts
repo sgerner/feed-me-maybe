@@ -251,7 +251,10 @@ export function requeueBlockedMutations(
       ? {
           ...mutation,
           ...(mutation.state === 'conflict'
-            ? { idempotencyKey: createId('offline-idempotency') }
+            ? {
+                idempotencyKey: createId('offline-idempotency'),
+                queuedAt: now,
+              }
             : {}),
           attempts: 0,
           nextAttemptAt: now,
@@ -502,6 +505,56 @@ async function replayScopedMutations(
   };
 }
 
+function isDismissableBlockedMutation(mutation: OfflineMutation): boolean {
+  return (
+    mutation.state === 'conflict' ||
+    (mutation.state === 'blocked' && mutation.blockedStatus !== 401)
+  );
+}
+
+const SNAPSHOT_REFRESH_THROTTLE_MS = 5 * 60 * 1_000;
+const snapshotRefreshState = new Map<
+  string,
+  { lastRefreshedAt: number; inFlight?: Promise<boolean> }
+>();
+
+function refreshCachedSnapshot(
+  userScope: string,
+  options: { force?: boolean; fetchImpl?: typeof fetch } = {},
+): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return Promise.resolve(false);
+  }
+  const scope = normalizeOfflineScope(userScope);
+  const entry = snapshotRefreshState.get(scope) ?? { lastRefreshedAt: 0 };
+  snapshotRefreshState.set(scope, entry);
+  const now = Date.now();
+
+  if (
+    !options.force &&
+    (entry.inFlight ||
+      now - entry.lastRefreshedAt < SNAPSHOT_REFRESH_THROTTLE_MS)
+  ) {
+    return entry.inFlight ?? Promise.resolve(false);
+  }
+
+  const run = async (): Promise<boolean> => {
+    entry.lastRefreshedAt = Date.now();
+    return refreshOfflineArticleBodies(scope, options.fetchImpl).catch(
+      () => false,
+    );
+  };
+
+  const next = entry.inFlight ? entry.inFlight.then(run, run) : run();
+  const tracked = next.finally(() => {
+    if (entry.inFlight === tracked) {
+      entry.inFlight = undefined;
+    }
+  });
+  entry.inFlight = tracked;
+  return tracked;
+}
+
 export async function retryBlockedOfflineMutations(
   userScope: string,
   options: { fetchImpl?: typeof fetch; now?: number } = {},
@@ -514,7 +567,55 @@ export async function retryBlockedOfflineMutations(
   );
   const requeued = requeueBlockedMutations(blocked, now);
   await putRecords('outbox', requeued);
-  return replayOfflineMutations(scope, { ...options, now });
+  for (const mutation of requeued) {
+    await applyMutationToCachedArticle(
+      scope,
+      mutation.articleId,
+      mutation.type,
+    );
+  }
+  const result = await replayOfflineMutations(scope, { ...options, now });
+  if (result.synced > 0 || result.conflicts > 0) {
+    await refreshCachedSnapshot(scope, {
+      force: true,
+      fetchImpl: options.fetchImpl,
+    });
+  }
+  return result;
+}
+
+export async function dismissBlockedOfflineMutations(
+  userScope: string,
+  options: { fetchImpl?: typeof fetch } = {},
+): Promise<{ dismissed: number; remaining: number; refreshed: boolean }> {
+  const scope = normalizeOfflineScope(userScope);
+  const mutations = await getOfflineMutations(scope);
+  const dismissableIds = mutations
+    .filter(isDismissableBlockedMutation)
+    .map((mutation) => mutation.id);
+  if (dismissableIds.length > 0) {
+    await replaceRecords('outbox', [], dismissableIds);
+  }
+  const refreshed =
+    dismissableIds.length > 0
+      ? await refreshCachedSnapshot(scope, {
+          force: true,
+          fetchImpl: options.fetchImpl,
+        })
+      : false;
+  if (dismissableIds.length > 0 && typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('feed-me-maybe:outbox-dismissed', {
+        detail: { scope, dismissed: dismissableIds.length, refreshed },
+      }),
+    );
+  }
+  const remaining = await getOfflineMutations(scope);
+  return {
+    dismissed: dismissableIds.length,
+    remaining: remaining.length,
+    refreshed,
+  };
 }
 
 export async function getOfflineSyncStatus(
@@ -574,24 +675,22 @@ export async function requestOfflineBackgroundSync(
 
 export function installOfflineSync(
   userScope: string,
-  options: { onReplay?: (result: OfflineReplayResult) => void } = {},
+  options: {
+    onReplay?: (result: OfflineReplayResult) => void;
+    fetchImpl?: typeof fetch;
+  } = {},
 ): () => void {
   if (typeof window === 'undefined') return () => undefined;
 
+  const normalizedScope = normalizeOfflineScope(userScope);
   let replaying = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  let lastSnapshotRefreshAt = 0;
-  let snapshotRefresh: Promise<boolean> | undefined;
   let retryExpiredSession = true;
 
   const refreshSnapshot = (force = false) => {
-    if (navigator.onLine === false || snapshotRefresh) return;
-    const now = Date.now();
-    if (!force && now - lastSnapshotRefreshAt < 5 * 60 * 1_000) return;
-    lastSnapshotRefreshAt = now;
-    snapshotRefresh = refreshOfflineArticleBodies(userScope).catch(() => false);
-    void snapshotRefresh.finally(() => {
-      snapshotRefresh = undefined;
+    void refreshCachedSnapshot(normalizedScope, {
+      force,
+      fetchImpl: options.fetchImpl,
     });
   };
 
@@ -627,15 +726,31 @@ export function installOfflineSync(
     clearRetryTimer();
     void (async () => {
       try {
-        await snapshotRefresh;
+        await snapshotRefreshState.get(normalizedScope)?.inFlight;
         if (retryExpiredSession) {
           retryExpiredSession = false;
-          await retryUnauthorizedMutations(userScope);
+          await retryUnauthorizedMutations(normalizedScope);
         }
-        const result = await replayOfflineMutations(userScope);
+        const result = await replayOfflineMutations(normalizedScope, {
+          fetchImpl: options.fetchImpl,
+        });
         options.onReplay?.(result);
         scheduleRetry(result);
-        refreshSnapshot(forceSnapshot || result.synced > 0);
+        const statusAfterReplay =
+          result.blocked > 0
+            ? await getOfflineSyncStatus(normalizedScope)
+            : null;
+        const hasNonAuthBlocked = Boolean(
+          statusAfterReplay &&
+          result.blocked > 0 &&
+          !statusAfterReplay.needsSignIn,
+        );
+        refreshSnapshot(
+          forceSnapshot ||
+            result.synced > 0 ||
+            result.conflicts > 0 ||
+            hasNonAuthBlocked,
+        );
       } finally {
         replaying = false;
       }
@@ -654,6 +769,17 @@ export function installOfflineSync(
     }
     replay();
   };
+  const handleDismissed = (event: Event) => {
+    const detail = (
+      event as CustomEvent<{ scope?: string; refreshed?: boolean }>
+    ).detail;
+    if (
+      !detail?.refreshed &&
+      (!detail?.scope || detail.scope === normalizedScope)
+    ) {
+      refreshSnapshot(true);
+    }
+  };
   const handleWorkerMessage = (event: MessageEvent<unknown>) => {
     const message = event.data as {
       type?: string;
@@ -666,6 +792,9 @@ export function installOfflineSync(
       message.result
     ) {
       options.onReplay?.(message.result);
+      if (message.result.synced > 0 || message.result.conflicts > 0) {
+        refreshSnapshot(true);
+      }
       return;
     }
     if (
@@ -677,6 +806,7 @@ export function installOfflineSync(
   };
 
   window.addEventListener('online', handleOnline);
+  window.addEventListener('feed-me-maybe:outbox-dismissed', handleDismissed);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   navigator.serviceWorker?.addEventListener('message', handleWorkerMessage);
   replay(true);
@@ -684,6 +814,10 @@ export function installOfflineSync(
 
   return () => {
     window.removeEventListener('online', handleOnline);
+    window.removeEventListener(
+      'feed-me-maybe:outbox-dismissed',
+      handleDismissed,
+    );
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     clearRetryTimer();
     navigator.serviceWorker?.removeEventListener(
