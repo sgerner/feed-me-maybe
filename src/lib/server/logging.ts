@@ -98,11 +98,16 @@ export function pruneOperationalHistory(now: number): void {
          )`,
     ).run(cutoff);
     db.prepare(
+      `DELETE FROM webhook_deliveries
+       WHERE status IN ('delivered', 'failed')
+         AND COALESCE(completed_at, updated_at, created_at) < ?`,
+    ).run(cutoff);
+    db.prepare(
       `DELETE FROM jobs
        WHERE status IN ('completed', 'failed')
          AND completed_at < ?
          AND (
-           type IN ('feed_fetch', 'article_crawl', 'ai_process')
+           type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver')
            OR (
              type = 'jev_process'
              AND NOT (

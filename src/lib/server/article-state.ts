@@ -17,6 +17,7 @@ import {
   SearchQueryError,
 } from '#lib/server/search.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
+import { buildArticleWebhookPayload } from '#lib/server/webhook-payload.ts';
 
 export const ARTICLE_STATE_ACTIONS = [
   'read',
@@ -1039,7 +1040,6 @@ export function applyArticleState(
     input.action === 'thumbs_up' ||
     input.action === 'boost'
   ) {
-    const selectArticle = db.prepare('SELECT * FROM articles WHERE id = ?');
     for (const change of changes) {
       if (!change.changed) continue;
       if (
@@ -1048,9 +1048,9 @@ export function applyArticleState(
       ) {
         continue;
       }
-      const article = selectArticle.get(change.articleId);
-      if (article) {
-        dispatchWebhookEvent({
+      const webhookPayload = buildArticleWebhookPayload(change.articleId, db);
+      if (webhookPayload) {
+        void dispatchWebhookEvent({
           type:
             input.action === 'read'
               ? 'article.read'
@@ -1058,7 +1058,7 @@ export function applyArticleState(
                 ? 'article.saved'
                 : 'article.thumbs_up',
           timestamp: now,
-          payload: { article },
+          payload: webhookPayload,
         });
       }
     }

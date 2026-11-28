@@ -53,7 +53,10 @@
     mergeLiveArticles,
   } from '#lib/client/live-articles.ts';
   import {
+    copyArticleLink,
+    copyArticleMarkdownLink,
     executeArticleTriage,
+    sendArticleToExternalService,
     shareArticleLink,
     type TriageAction,
   } from '#lib/client/triage.ts';
@@ -862,7 +865,23 @@
       }
       return;
     }
-    if (key === 's') {
+    if (e.shiftKey && key === 's') {
+      e.preventDefault();
+      const focused = articles[focusedIndex];
+      if (focused) {
+        void sendArticleToExternalService(focused);
+      }
+      return;
+    }
+    if (e.shiftKey && key === 'c') {
+      e.preventDefault();
+      const focused = articles[focusedIndex];
+      if (focused) {
+        void copyArticleLink(focused);
+      }
+      return;
+    }
+    if (!e.shiftKey && key === 's') {
       e.preventDefault();
       if (articleIds[focusedIndex]) {
         void interact(articleIds[focusedIndex], 'save');
@@ -2074,6 +2093,16 @@
                 <details
                   class="pointer-events-auto relative"
                   data-article-overflow
+                  ontoggle={(e) => {
+                    const details = e.currentTarget as HTMLDetailsElement;
+                    const menu = details.querySelector<HTMLElement>(
+                      '[data-article-overflow-menu]',
+                    );
+                    if (!details.open || !menu) return;
+                    const rect = details.getBoundingClientRect();
+                    const openDown = rect.top < 300;
+                    menu.dataset.direction = openDown ? 'down' : 'up';
+                  }}
                 >
                   <summary
                     class="card-action-btn list-none"
@@ -2094,14 +2123,16 @@
                     </svg>
                   </summary>
                   <div
-                    class="absolute bottom-full right-0 z-40 mb-1.5 flex min-w-48 flex-col gap-1 rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl"
+                    data-article-overflow-menu
+                    data-direction="up"
+                    class="article-overflow-menu absolute right-0 z-40 flex min-w-56 flex-col gap-0.5 whitespace-nowrap rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl"
                     role="group"
                     aria-label="Article actions"
                     style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
                   >
                     <button
                       type="button"
-                      class="article-menu-item md:hidden"
+                      class="article-menu-item article-menu-item-mobile"
                       aria-label="Hide {article.title}"
                       disabled={isPending}
                       onclick={(e) => {
@@ -2127,6 +2158,95 @@
                         /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
                       >
                       Hide
+                    </button>
+                    <button
+                      type="button"
+                      class="article-menu-item"
+                      aria-label="Send {article.title} to external service"
+                      title="Send to external service (Shift+S)"
+                      onclick={(e) => {
+                        (e.currentTarget as HTMLElement)
+                          .closest('details')
+                          ?.removeAttribute('open');
+                        void sendArticleToExternalService(article);
+                      }}
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                        ><path d="M22 2 11 13" /><path
+                          d="m22 2-7 20-4-9-9-4Z"
+                        /></svg
+                      >
+                      Send to external service
+                    </button>
+                    <button
+                      type="button"
+                      class="article-menu-item"
+                      aria-label="Copy link for {article.title}"
+                      title="Copy link (Shift+C)"
+                      onclick={(e) => {
+                        (e.currentTarget as HTMLElement)
+                          .closest('details')
+                          ?.removeAttribute('open');
+                        void copyArticleLink(article);
+                      }}
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                        ><path
+                          d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"
+                        /><path
+                          d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"
+                        /></svg
+                      >
+                      Copy link
+                    </button>
+                    <button
+                      type="button"
+                      class="article-menu-item"
+                      aria-label="Copy Markdown link for {article.title}"
+                      title="Copy Markdown link"
+                      onclick={(e) => {
+                        (e.currentTarget as HTMLElement)
+                          .closest('details')
+                          ?.removeAttribute('open');
+                        void copyArticleMarkdownLink(article);
+                      }}
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                        ><rect width="20" height="14" x="2" y="5" rx="2" /><path
+                          d="M6 15V9l2.5 3L11 9v6"
+                        /><path d="m16 9 2 3 2-3" /><path d="M18 12v3" /></svg
+                      >
+                      Copy Markdown link
                     </button>
                     <button
                       type="button"
@@ -2322,6 +2442,22 @@
   .article-menu-item:disabled {
     cursor: not-allowed;
     opacity: 0.5;
+  }
+
+  .article-overflow-menu:global([data-direction='up']) {
+    bottom: 100%;
+    margin-bottom: 0.375rem;
+  }
+
+  .article-overflow-menu:global([data-direction='down']) {
+    top: 100%;
+    margin-top: 0.375rem;
+  }
+
+  @media (min-width: 768px) {
+    .article-menu-item-mobile {
+      display: none;
+    }
   }
 
   [data-article-overflow] > summary::-webkit-details-marker {

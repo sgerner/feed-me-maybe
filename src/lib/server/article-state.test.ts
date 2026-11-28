@@ -1121,4 +1121,47 @@ describe('article state foundation', () => {
       beforeCounts,
     );
   });
+
+  it('includes feed metadata when dispatching article.saved, article.read, and article.thumbs_up webhooks', async () => {
+    const { applyArticleState } = await import('./article-state');
+    const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+    vi.mocked(dispatchWebhookEvent).mockClear();
+
+    applyArticleState({
+      articleIds: ['state-a'],
+      action: 'save',
+      idempotencyKey: 'webhook-meta-save',
+    });
+    applyArticleState({
+      articleIds: ['state-a'],
+      action: 'read',
+      idempotencyKey: 'webhook-meta-read',
+    });
+    applyArticleState({
+      articleIds: ['state-a'],
+      action: 'thumbs_up',
+      idempotencyKey: 'webhook-meta-like',
+    });
+
+    const calls = vi.mocked(dispatchWebhookEvent).mock.calls.map((c) => c[0]);
+    expect(calls.map((c) => c.type)).toEqual([
+      'article.saved',
+      'article.read',
+      'article.thumbs_up',
+    ]);
+    for (const event of calls) {
+      expect(event.payload.article).toMatchObject({
+        id: 'state-a',
+        title: 'State A',
+        url: 'https://example.com/a',
+        feed_title: 'State Feed',
+        feed_url: 'https://example.com/state.xml',
+      });
+      expect(event.payload.feed).toMatchObject({
+        id: 'feed-state',
+        title: 'State Feed',
+        url: 'https://example.com/state.xml',
+      });
+    }
+  });
 });

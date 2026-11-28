@@ -31,6 +31,7 @@ import {
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
+import { buildArticleWebhookPayload } from '#lib/server/webhook-payload.ts';
 import { broadcast } from '#lib/server/realtime.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
@@ -1032,10 +1033,12 @@ export function commitFetchedFeedResult(options: {
         aiQueuedArticleIds.add(articleId);
       }
 
-      const newArticle = db
-        .prepare('SELECT * FROM articles WHERE id = ?')
-        .get(articleId) as Record<string, unknown> | undefined;
-      if (newArticle) webhookArticles.push(newArticle);
+      if (isVisible) {
+        const newArticle = db
+          .prepare('SELECT * FROM articles WHERE id = ?')
+          .get(articleId) as Record<string, unknown> | undefined;
+        if (newArticle) webhookArticles.push(newArticle);
+      }
 
       newArticleIds.push(articleId);
       if (isVisible) rankingArticleIds.add(articleId);
@@ -1099,10 +1102,16 @@ export function commitFetchedFeedResult(options: {
   const articlesNew = ingestTx();
 
   for (const article of webhookArticles) {
+    const articleId = String(article.id || '');
+    const webhookPayload = (articleId
+      ? buildArticleWebhookPayload(articleId, db)
+      : null) ?? {
+      article,
+    };
     void dispatchWebhookEvent({
       type: 'article.ingested',
       timestamp: Date.now(),
-      payload: { article },
+      payload: webhookPayload,
     }).catch((error) => {
       recordAppError({
         source: 'feed.ingester.webhook',

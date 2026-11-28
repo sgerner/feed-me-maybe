@@ -4,6 +4,7 @@ import {
   isWebhookEventList,
   updateWebhook,
   WebhookNotFoundError,
+  WebhookValidationError,
 } from '#lib/server/webhooks.ts';
 import { SafeFetchError } from '#lib/server/network.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -57,6 +58,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       { status: 400 },
     );
   }
+  if (updates.preset !== undefined && typeof updates.preset !== 'string') {
+    return Response.json(
+      { error: 'Preset must be text', field: 'preset' },
+      { status: 400 },
+    );
+  }
   if (updates.enabled !== undefined && typeof updates.enabled !== 'boolean') {
     return Response.json(
       { error: 'enabled must be a boolean', field: 'enabled' },
@@ -76,6 +83,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       ...(updates.secret === null || typeof updates.secret === 'string'
         ? { secret: updates.secret }
         : {}),
+      ...(typeof updates.preset === 'string' ? { preset: updates.preset } : {}),
+      ...(updates.headers !== undefined
+        ? { headers: updates.headers as Record<string, unknown> | null }
+        : {}),
       ...(typeof updates.enabled === 'boolean'
         ? { enabled: updates.enabled }
         : {}),
@@ -84,6 +95,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   } catch (err: any) {
     if (err instanceof WebhookNotFoundError) {
       return Response.json({ error: err.message }, { status: 404 });
+    }
+    if (err instanceof WebhookValidationError) {
+      return Response.json(
+        { error: err.message, field: err.field },
+        { status: 400 },
+      );
     }
     if (err instanceof SafeFetchError) {
       return Response.json(

@@ -19,7 +19,10 @@
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
+    copyArticleLink,
+    copyArticleMarkdownLink,
     executeArticleTriage,
+    sendArticleToExternalService,
     shareArticleLink,
     type TriageAction,
   } from '#lib/client/triage.ts';
@@ -1077,7 +1080,17 @@
       if (!isEmbeddedMode) void loadFullText();
       return;
     }
-    if (key === 'h' || key === 's' || key === 'm') {
+    if (event.shiftKey && key === 's') {
+      event.preventDefault();
+      void sendArticleToExternalService(article);
+      return;
+    }
+    if (event.shiftKey && key === 'c') {
+      event.preventDefault();
+      void copyArticleLink(article);
+      return;
+    }
+    if (!event.shiftKey && (key === 'h' || key === 's' || key === 'm')) {
       event.preventDefault();
       if (key === 'm') void toggleRead();
       else void interact(key === 'h' ? 'hide' : 'save');
@@ -2160,33 +2173,31 @@
       </button>
     {/if}
 
-    {#if isReaderMode}
-      <button
-        type="button"
-        class="reader-bar-btn"
-        onclick={() => void shareArticle()}
-        aria-label="Share article"
-        title="Share article"
+    <button
+      type="button"
+      class="reader-bar-btn"
+      onclick={() => void shareArticle()}
+      aria-label="Share article"
+      title="Share article"
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="18"
+        height="18"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+        ><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle
+          cx="18"
+          cy="19"
+          r="3"
+        /><path d="m8.6 13.5 6.8 4" /><path d="m15.4 6.5-6.8 4" /></svg
       >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-          ><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle
-            cx="18"
-            cy="19"
-            r="3"
-          /><path d="m8.6 13.5 6.8 4" /><path d="m15.4 6.5-6.8 4" /></svg
-        >
-      </button>
-    {/if}
+    </button>
 
     <details
       class="reader-bar-more"
@@ -2326,6 +2337,122 @@
             <span class="ml-1.5">{isSpeaking ? 'Stop' : 'Listen'}</span>
           </button>
         {/if}
+
+        <button
+          type="button"
+          class="action-btn min-h-11 px-3 rounded-full"
+          onclick={() => {
+            readerMoreOpen = false;
+            void sendArticleToExternalService(article);
+          }}
+          aria-label="Send article to external service"
+          title="Send to external service (Shift+S)"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            ><path d="M22 2 11 13" /><path d="m22 2-7 20-4-9-9-4Z" /></svg
+          >
+          <span class="ml-1.5">Send to external service</span>
+        </button>
+
+        <button
+          type="button"
+          class="action-btn min-h-11 px-3 rounded-full"
+          onclick={() => {
+            readerMoreOpen = false;
+            void copyArticleLink(article);
+          }}
+          aria-label="Copy article link"
+          title="Copy link (Shift+C)"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            ><path
+              d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"
+            /><path
+              d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"
+            /></svg
+          >
+          <span class="ml-1.5">Copy link</span>
+        </button>
+
+        <button
+          type="button"
+          class="action-btn min-h-11 px-3 rounded-full"
+          onclick={() => {
+            readerMoreOpen = false;
+            void copyArticleMarkdownLink(article);
+          }}
+          aria-label="Copy Markdown link"
+          title="Copy Markdown link"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            ><rect width="20" height="14" x="2" y="5" rx="2" /><path
+              d="M6 15V9l2.5 3L11 9v6"
+            /><path d="m16 9 2 3 2-3" /><path d="M18 12v3" /></svg
+          >
+          <span class="ml-1.5">Copy Markdown link</span>
+        </button>
+
+        <button
+          type="button"
+          class="action-btn min-h-11 px-3 rounded-full"
+          onclick={() => {
+            readerMoreOpen = false;
+            void shareArticle();
+          }}
+          aria-label="Share article link"
+          title="Share article"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            ><circle cx="18" cy="5" r="3" /><circle
+              cx="6"
+              cy="12"
+              r="3"
+            /><circle cx="18" cy="19" r="3" /><path d="m8.6 13.5 6.8 4" /><path
+              d="m15.4 6.5-6.8 4"
+            /></svg
+          >
+          <span class="ml-1.5">Share</span>
+        </button>
 
         <a
           href={sourceHref}

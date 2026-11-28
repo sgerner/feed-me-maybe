@@ -13,6 +13,8 @@ import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import { DELETE, PATCH, POST } from './+server';
 import { DELETE as DELETE_BY_ID, PATCH as PATCH_BY_ID } from './[id]/+server';
 import { POST as TEST_BY_ID } from './[id]/test/+server';
+import { POST as REPLAY_DELIVERY } from './[id]/deliveries/[deliveryId]/replay/+server';
+import { POST as MANUAL_SAVE_ARTICLE } from '../articles/[id]/save/+server';
 
 type Handler = typeof POST | typeof PATCH | typeof DELETE;
 
@@ -224,5 +226,135 @@ describe('webhooks API request bodies', () => {
     } as Parameters<typeof DELETE_BY_ID>[0]);
     expect(deletedById.status).toBe(200);
     expect(await webhookCount()).toBe(0);
+  });
+
+  it('validates service presets and encrypted headers, replays failed deliveries, and dispatches manual article saves', async () => {
+    const invalidPreset = await send(
+      POST,
+      'POST',
+      JSON.stringify({
+        ...validWebhook,
+        preset: 'unknown-service',
+      }),
+    );
+    expect(invalidPreset.status).toBe(400);
+    expect(await invalidPreset.json()).toMatchObject({ field: 'preset' });
+
+    const invalidHeaders = await send(
+      POST,
+      'POST',
+      JSON.stringify({
+        ...validWebhook,
+        headers: { 'Bad Header Name': 'val' },
+      }),
+    );
+    expect(invalidHeaders.status).toBe(400);
+    expect(await invalidHeaders.json()).toMatchObject({ field: 'headers' });
+
+    const capturedRequests: Array<{ headers: Headers; body: any }> = [];
+    let statusToReturn = 400;
+    const fetchMock = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      capturedRequests.push({
+        headers: new Headers(init?.headers),
+        body: JSON.parse(String(init?.body)),
+      });
+      return new Response(statusToReturn === 200 ? 'OK' : 'Bad Request', {
+        status: statusToReturn,
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      const created = await send(
+        POST,
+        'POST',
+        JSON.stringify({
+          name: 'Linkding Hook',
+          url: 'https://1.1.1.1/api/bookmarks/',
+          preset: 'linkding',
+          events: ['article.manual_save'],
+          headers: { Authorization: 'Token api-secret-123' },
+        }),
+      );
+      expect(created.status).toBe(200);
+      const { id: hookId } = await created.json();
+
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const db = getDb();
+      const now = Date.now();
+      db.prepare(
+        'INSERT OR IGNORE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run('api-feed', 'https://example.com/rss', 'API Feed', now, now);
+      db.prepare(
+        'INSERT OR IGNORE INTO articles (id, feed_id, url, title, saved, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)',
+      ).run(
+        'api-art-1',
+        'api-feed',
+        'https://example.com/story-1',
+        'API Story 1',
+        now,
+        now,
+        now,
+      );
+
+      const unauthSave = await MANUAL_SAVE_ARTICLE({
+        params: { id: 'api-art-1' },
+        locals: {},
+      } as Parameters<typeof MANUAL_SAVE_ARTICLE>[0]);
+      expect(unauthSave.status).toBe(401);
+
+      const missingSave = await MANUAL_SAVE_ARTICLE({
+        params: { id: 'missing-article' },
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof MANUAL_SAVE_ARTICLE>[0]);
+      expect(missingSave.status).toBe(404);
+
+      // Trigger manual save while remote returns 400 (failed delivery)
+      const saveRes = await MANUAL_SAVE_ARTICLE({
+        params: { id: 'api-art-1' },
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof MANUAL_SAVE_ARTICLE>[0]);
+      expect(saveRes.status).toBe(200);
+      const savePayload = await saveRes.json();
+      expect(savePayload.queued).toBe(1);
+      const deliveryId = savePayload.deliveryIds[0] as string;
+
+      // Local saved state remained 0
+      expect(
+        db
+          .prepare('SELECT saved FROM articles WHERE id = ?')
+          .pluck()
+          .get('api-art-1'),
+      ).toBe(0);
+
+      // Replay the failed delivery once remote recovers (200)
+      statusToReturn = 200;
+      const replayRes = await REPLAY_DELIVERY({
+        params: { id: hookId, deliveryId },
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof REPLAY_DELIVERY>[0]);
+      expect(replayRes.status).toBe(200);
+      const replayData = await replayRes.json();
+      expect(replayData.delivery).toMatchObject({
+        id: deliveryId,
+        status: 'delivered',
+        response_status: 200,
+      });
+      expect(capturedRequests.at(-1)?.headers.get('authorization')).toBe(
+        'Token api-secret-123',
+      );
+      expect(capturedRequests.at(-1)?.body).toMatchObject({
+        url: 'https://example.com/story-1',
+        title: 'API Story 1',
+      });
+
+      await DELETE_BY_ID({
+        params: { id: hookId },
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof DELETE_BY_ID>[0]);
+    } finally {
+      errorLog.mockRestore();
+    }
   });
 });

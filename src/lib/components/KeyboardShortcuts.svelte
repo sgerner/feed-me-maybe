@@ -42,6 +42,11 @@
       { key: 'v', description: 'Open original link in new tab' },
       { key: 'h', description: 'Hide focused article' },
       { key: 's', description: 'Save focused article' },
+      {
+        key: 'Shift + S',
+        description: 'Send focused article to external service',
+      },
+      { key: 'Shift + C', description: 'Copy focused article link' },
       { key: 'm', description: 'Toggle read / unread for focused article' },
       { key: 'l', description: 'Like or boost focused article' },
       { key: 'x', description: 'Dislike and hide focused article' },
@@ -63,6 +68,11 @@
       { key: '[', description: 'Toggle table of contents' },
       { key: 'h', description: 'Hide or restore this article' },
       { key: 's', description: 'Toggle saved for this article' },
+      {
+        key: 'Shift + S',
+        description: 'Send this article to external service',
+      },
+      { key: 'Shift + C', description: 'Copy this article link' },
       { key: 'm', description: 'Toggle read / unread for this article' },
       { key: 'l', description: 'Like this article' },
       { key: 'x', description: 'Dislike and hide this article' },

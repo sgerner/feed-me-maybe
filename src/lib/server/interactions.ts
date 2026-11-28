@@ -12,6 +12,7 @@ import {
   refreshRankingAfterReversal,
 } from '#lib/server/ranking-freshness.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
+import { buildArticleWebhookPayload } from '#lib/server/webhook-payload.ts';
 
 export type InteractionType =
   | 'read'
@@ -364,14 +365,12 @@ export function recordInteraction(
     .immediate();
 
   if (outcome.skipped || !pendingWebhook) return;
-  const article = db
-    .prepare('SELECT * FROM articles WHERE id = ?')
-    .get(articleId) as Record<string, unknown> | undefined;
-  if (article) {
-    dispatchWebhookEvent({
+  const webhookPayload = buildArticleWebhookPayload(articleId, db);
+  if (webhookPayload) {
+    void dispatchWebhookEvent({
       type: pendingWebhook,
       timestamp: now,
-      payload: { article },
+      payload: webhookPayload,
     });
   }
 }

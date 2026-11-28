@@ -19,7 +19,11 @@ vi.mock('#lib/offline/index.ts', () => ({
 }));
 
 import {
+  copyArticleLink,
+  copyArticleMarkdownLink,
   executeArticleTriage,
+  formatMarkdownArticleLink,
+  sendArticleToExternalService,
   shareArticleLink,
   toOfflineMutationType,
   toStateAction,
@@ -120,5 +124,72 @@ describe('shared client triage helper', () => {
 
     expect(writeText).toHaveBeenCalledWith('https://example.com/a');
     expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
+  });
+
+  it('copies bare article URL and escaped Markdown links', async () => {
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal('navigator', { onLine: true, clipboard: { writeText } });
+
+    expect(
+      formatMarkdownArticleLink({
+        title: 'Release [v2.0] \\ Notes\nExtra',
+        url: 'https://example.com/path_(test)?a=1 b=2',
+      }),
+    ).toBe(
+      '[Release \\[v2.0\\] \\\\ Notes Extra](https://example.com/path_%28test%29?a=1%20b=2)',
+    );
+
+    const copiedUrl = await copyArticleLink({
+      url: 'https://example.com/bare',
+    });
+    expect(copiedUrl).toBe(true);
+    expect(writeText).toHaveBeenCalledWith('https://example.com/bare');
+    expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
+
+    const copiedMd = await copyArticleMarkdownLink({
+      title: 'Hello [World]',
+      url: 'https://example.com/md(1)',
+    });
+    expect(copiedMd).toBe(true);
+    expect(writeText).toHaveBeenLastCalledWith(
+      '[Hello \\[World\\]](https://example.com/md%281%29)',
+    );
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'Markdown link copied',
+      'success',
+    );
+  });
+
+  it('sends article to external service without mutating local triage or offline state', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true, queued: 2, deliveryIds: ['d1', 'd2'] }),
+    );
+
+    const sent = await sendArticleToExternalService({
+      id: 'art/1',
+      title: 'Story',
+    });
+    expect(sent).toEqual({ ok: true, queued: 2 });
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/articles/art%2F1/save',
+      { method: 'POST' },
+    );
+    expect(mocks.applyMutationToCachedArticle).not.toHaveBeenCalled();
+    expect(mocks.enqueueOfflineMutation).not.toHaveBeenCalled();
+    expect(mocks.invalidate).not.toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Sent to 2 external services',
+      'success',
+    );
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true, queued: 0, deliveryIds: [] }),
+    );
+    const noneQueued = await sendArticleToExternalService({ id: 'art-2' });
+    expect(noneQueued).toEqual({ ok: true, queued: 0 });
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'No active external save webhooks configured — add one in Settings → Webhooks',
+      'info',
+    );
   });
 });

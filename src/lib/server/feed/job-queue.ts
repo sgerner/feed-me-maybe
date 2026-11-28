@@ -15,6 +15,7 @@ export const FEED_FETCH_JOB_TYPE = 'feed_fetch';
 export const ARTICLE_CRAWL_JOB_TYPE = 'article_crawl';
 export const AI_PROCESS_JOB_TYPE = 'ai_process';
 export const JEV_PROCESS_JOB_TYPE = 'jev_process';
+export const WEBHOOK_DELIVER_JOB_TYPE = 'webhook_deliver';
 
 export const DEFAULT_FEED_FETCH_MAX_ATTEMPTS = 4;
 const MAX_CONCURRENT_FEED_FETCHES = 3;
@@ -22,6 +23,8 @@ export const DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS = 2;
 const MAX_CONCURRENT_ARTICLE_CRAWLS = 3;
 export const DEFAULT_AI_PROCESS_MAX_ATTEMPTS = 3;
 export const DEFAULT_JEV_PROCESS_MAX_ATTEMPTS = 4;
+export const DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS = 4;
+const MAX_CONCURRENT_WEBHOOK_DELIVERIES = 4;
 export const DEFAULT_JEV_QUEUE_CAPACITY = 4;
 export const DEFAULT_JEV_BACKFILL_BATCH_SIZE = 4;
 export const DEFAULT_JEV_JOBS_PER_RUN = 4;
@@ -29,6 +32,7 @@ export const FEED_FETCH_LEASE_MS = 10 * 60 * 1000;
 export const ARTICLE_CRAWL_LEASE_MS = 2 * 60 * 1000;
 export const AI_PROCESS_LEASE_MS = 5 * 60 * 1000;
 export const JEV_PROCESS_LEASE_MS = 5 * 60 * 1000;
+export const WEBHOOK_DELIVER_LEASE_MS = 2 * 60 * 1000;
 export const DEFAULT_RETRY_BASE_MS = 30 * 1000;
 export const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
 const FAILED_JEV_BACKFILL_COOLDOWN_MS = MAX_RETRY_DELAY_MS;
@@ -58,11 +62,19 @@ export type JevProcessJobPayload = {
   feedback?: boolean;
 };
 
+export type WebhookDeliverJobPayload = {
+  deliveryId: string;
+  webhookId: string;
+  replay?: boolean;
+  feedId?: undefined;
+};
+
 export type JobPayload =
   | FeedFetchJobPayload
   | ArticleCrawlJobPayload
   | AiProcessJobPayload
-  | JevProcessJobPayload;
+  | JevProcessJobPayload
+  | WebhookDeliverJobPayload;
 
 export type JobRecord = {
   id: string;
@@ -116,6 +128,8 @@ export type RunJobsOptions = {
   maxJobs?: number;
   /** Claim this feed fetch job before any unrelated queued work. */
   jobId?: string;
+  /** Restrict claimed jobs to specific job types when set. */
+  types?: readonly string[];
 };
 
 export type RunJobsResult = {
@@ -177,7 +191,13 @@ function readActiveJobByStatus(
   status: 'queued' | 'processing',
 ): JobRecord | null {
   const payloadPath =
-    key === 'articleId' ? '$.articleId' : key === 'feedId' ? '$.feedId' : null;
+    key === 'articleId'
+      ? '$.articleId'
+      : key === 'feedId'
+        ? '$.feedId'
+        : key === 'deliveryId'
+          ? '$.deliveryId'
+          : null;
   if (!payloadPath) throw new Error(`Unsupported active job key: ${key}`);
 
   const row = getDb()
@@ -225,6 +245,7 @@ function leaseMsForJobType(type: string): number {
   if (type === ARTICLE_CRAWL_JOB_TYPE) return ARTICLE_CRAWL_LEASE_MS;
   if (type === AI_PROCESS_JOB_TYPE) return AI_PROCESS_LEASE_MS;
   if (type === JEV_PROCESS_JOB_TYPE) return JEV_PROCESS_LEASE_MS;
+  if (type === WEBHOOK_DELIVER_JOB_TYPE) return WEBHOOK_DELIVER_LEASE_MS;
   return FEED_FETCH_LEASE_MS;
 }
 
@@ -289,6 +310,19 @@ function recoverProcessingJobsInternal(
             WHERE id = ? AND status = 'processing'
           `,
           ).run(message, now, job.id);
+          if (job.type === WEBHOOK_DELIVER_JOB_TYPE) {
+            const deliveryId = getPayloadId(job, 'deliveryId');
+            if (deliveryId) {
+              db.prepare(
+                `
+                UPDATE webhook_deliveries
+                SET status = 'failed', error_message = ?, next_retry_at = NULL,
+                    completed_at = ?, updated_at = ?
+                WHERE id = ?
+              `,
+              ).run(message, now, now, deliveryId);
+            }
+          }
           jobsFailed += 1;
         } else {
           db.prepare(
@@ -298,6 +332,19 @@ function recoverProcessingJobsInternal(
             WHERE id = ? AND status = 'processing'
           `,
           ).run(message, now, job.id);
+          if (job.type === WEBHOOK_DELIVER_JOB_TYPE) {
+            const deliveryId = getPayloadId(job, 'deliveryId');
+            if (deliveryId) {
+              db.prepare(
+                `
+                UPDATE webhook_deliveries
+                SET status = 'retrying', error_message = ?, next_retry_at = ?,
+                    completed_at = NULL, updated_at = ?
+                WHERE id = ?
+              `,
+              ).run(message, now, now, deliveryId);
+            }
+          }
           jobsRequeued += 1;
         }
       }
@@ -496,9 +543,23 @@ function enqueueJob(
       type === FEED_FETCH_JOB_TYPE &&
       (payload as FeedFetchJobPayload).force === true;
     const explicitJevRefresh = type === JEV_PROCESS_JOB_TYPE;
+    const webhookReplay =
+      type === WEBHOOK_DELIVER_JOB_TYPE &&
+      (payload as WebhookDeliverJobPayload).replay === true;
 
     const existingQueued = readActiveJobByStatus(type, key, value, 'queued');
     if (existingQueued) {
+      if (webhookReplay && scheduledAt !== null) {
+        db.prepare(
+          `
+            UPDATE jobs
+            SET scheduled_at = ?, attempts = 0, error_message = '', result = '{}',
+                payload = json_set(payload, '$.replay', json('true'))
+            WHERE id = ? AND status = 'queued'
+          `,
+        ).run(scheduledAt, existingQueued.id);
+        return readJob(existingQueued.id) || existingQueued;
+      }
       // Polls should leave retry delays intact. A manual refresh may wake a
       // transient error, but must still honor an upstream Retry-After deadline.
       if (scheduledAt !== null && (forceRefresh || explicitJevRefresh)) {
@@ -562,6 +623,33 @@ export function enqueueFeedFetch(
     {
       now: options.now,
       maxAttempts: DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
+    },
+  );
+}
+
+export function enqueueWebhookDelivery(
+  deliveryId: string,
+  webhookId: string,
+  options: {
+    replay?: boolean;
+    now?: number;
+    maxAttempts?: number;
+    scheduledAt?: number | null;
+  } = {},
+): JobRecord {
+  return enqueueJob(
+    WEBHOOK_DELIVER_JOB_TYPE,
+    {
+      deliveryId,
+      webhookId,
+      ...(options.replay ? { replay: true } : {}),
+    },
+    'deliveryId',
+    deliveryId,
+    {
+      now: options.now,
+      maxAttempts: options.maxAttempts ?? DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS,
+      scheduledAt: options.scheduledAt,
     },
   );
 }
@@ -1321,6 +1409,7 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
               WHEN 'article_crawl' THEN ?
               WHEN 'ai_process' THEN ?
               WHEN 'jev_process' THEN ?
+              WHEN 'webhook_deliver' THEN ?
               ELSE ?
             END
           ) AS scheduled_at
@@ -1350,6 +1439,7 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
       ARTICLE_CRAWL_LEASE_MS,
       AI_PROCESS_LEASE_MS,
       JEV_PROCESS_LEASE_MS,
+      WEBHOOK_DELIVER_LEASE_MS,
       FEED_FETCH_LEASE_MS,
     ) as { scheduled_at: number | null } | undefined;
 
@@ -1400,6 +1490,7 @@ function claimNextJob(
     allowFeed?: boolean;
     allowCrawl?: boolean;
     allowAi?: boolean;
+    allowWebhook?: boolean;
     allowScoring?: boolean;
     jobId?: string;
   } = {},
@@ -1411,6 +1502,7 @@ function claimNextJob(
     options.allowScoring === false ? false : options.allowAi !== false;
   const allowFeed = options.allowFeed !== false;
   const allowCrawl = options.allowCrawl !== false;
+  const allowWebhook = options.allowWebhook !== false;
   const claimTx = db.transaction(() => {
     if (allowFeed) {
       db.prepare(
@@ -1453,6 +1545,7 @@ function claimNextJob(
             AND (? = 1 OR type != ?)
             AND (? = 1 OR type != ?)
             AND (? = 1 OR type != ?)
+            AND (? = 1 OR type != ?)
             AND (? IS NULL OR (id = ? AND type = 'feed_fetch'))
             AND (
               type != ?
@@ -1485,7 +1578,7 @@ function claimNextJob(
                 AND q.not_before > ?
             ))
           ORDER BY CASE
-                     WHEN type = ? THEN 0
+                     WHEN type IN (?, ?) THEN 0
                      WHEN type = ? THEN 1
                      WHEN type = ? AND json_valid(payload) = 1
                        AND json_extract(payload, '$.feedback') = 1 THEN 2
@@ -1493,7 +1586,7 @@ function claimNextJob(
                      ELSE 2
                    END ASC,
                    CASE
-                     WHEN type IN (?, ?) AND attempts = 0 THEN 0
+                     WHEN type IN (?, ?, ?) AND attempts = 0 THEN 0
                      ELSE 1
                    END ASC,
                    COALESCE(scheduled_at, created_at) ASC, created_at ASC
@@ -1514,6 +1607,8 @@ function claimNextJob(
           ? 1
           : 0,
         AI_PROCESS_JOB_TYPE,
+        allowWebhook ? 1 : 0,
+        WEBHOOK_DELIVER_JOB_TYPE,
         options.jobId ?? null,
         options.jobId ?? null,
         FEED_FETCH_JOB_TYPE,
@@ -1523,10 +1618,12 @@ function claimNextJob(
         ARTICLE_CRAWL_JOB_TYPE,
         JEV_PROCESS_JOB_TYPE,
         now,
+        WEBHOOK_DELIVER_JOB_TYPE,
         FEED_FETCH_JOB_TYPE,
         ARTICLE_CRAWL_JOB_TYPE,
         JEV_PROCESS_JOB_TYPE,
         JEV_PROCESS_JOB_TYPE,
+        WEBHOOK_DELIVER_JOB_TYPE,
         FEED_FETCH_JOB_TYPE,
         ARTICLE_CRAWL_JOB_TYPE,
       ) as RawJobRow | undefined;
@@ -1612,6 +1709,20 @@ function failOrRetryJob(
       providerRejection.permanent) ||
     (networkError instanceof SafeFetchError &&
       networkError.code !== 'dns_failure');
+  const webhookDeliveryId =
+    job.type === WEBHOOK_DELIVER_JOB_TYPE
+      ? typeof (job.payload as Record<string, unknown>).deliveryId === 'string'
+        ? ((job.payload as Record<string, unknown>).deliveryId as string)
+        : ''
+      : '';
+  const errorMeta =
+    error && typeof error === 'object'
+      ? (error as Record<string, unknown>)
+      : null;
+  const webhookStatus =
+    typeof errorMeta?.status === 'number' ? errorMeta.status : null;
+  const webhookDurationMs =
+    typeof errorMeta?.durationMs === 'number' ? errorMeta.durationMs : null;
   if (exhausted) {
     db.prepare(
       `
@@ -1620,6 +1731,25 @@ function failOrRetryJob(
         WHERE id = ? AND status = 'processing'
       `,
     ).run(message, now, job.id);
+    if (webhookDeliveryId) {
+      db.prepare(
+        `
+          UPDATE webhook_deliveries
+          SET status = 'failed', attempts = ?, response_status = ?,
+              duration_ms = COALESCE(?, duration_ms), error_message = ?,
+              next_retry_at = NULL, completed_at = ?, updated_at = ?
+          WHERE id = ?
+        `,
+      ).run(
+        job.attempts,
+        webhookStatus,
+        webhookDurationMs,
+        message,
+        now,
+        now,
+        webhookDeliveryId,
+      );
+    }
     return 'failed';
   }
 
@@ -1628,7 +1758,9 @@ function failOrRetryJob(
       ? providerRejection.retryAt
       : undefined;
   const feedRetryAt = error instanceof FeedJobError ? error.retryAt : undefined;
-  const effectiveRetryAt = retryAt ?? feedRetryAt;
+  const customRetryAt =
+    typeof errorMeta?.retryAt === 'number' ? errorMeta.retryAt : undefined;
+  const effectiveRetryAt = retryAt ?? feedRetryAt ?? customRetryAt;
   const scheduledAt = Math.max(
     now + getRetryDelayMs(job.attempts),
     effectiveRetryAt ?? 0,
@@ -1645,6 +1777,25 @@ function failOrRetryJob(
     JSON.stringify({ retryAt: effectiveRetryAt }),
     job.id,
   );
+  if (webhookDeliveryId) {
+    db.prepare(
+      `
+        UPDATE webhook_deliveries
+        SET status = 'retrying', attempts = ?, response_status = ?,
+            duration_ms = COALESCE(?, duration_ms), error_message = ?,
+            next_retry_at = ?, completed_at = NULL, updated_at = ?
+        WHERE id = ?
+      `,
+    ).run(
+      job.attempts,
+      webhookStatus,
+      webhookDurationMs,
+      message,
+      scheduledAt,
+      now,
+      webhookDeliveryId,
+    );
+  }
   return 'retried';
 }
 
@@ -1790,6 +1941,20 @@ async function executeJob(
     };
   }
 
+  if (job.type === WEBHOOK_DELIVER_JOB_TYPE) {
+    const deliveryId =
+      typeof payload.deliveryId === 'string' ? payload.deliveryId : '';
+    if (!deliveryId) {
+      throw new FeedJobError(
+        'Webhook delivery job is missing deliveryId',
+        true,
+      );
+    }
+    const { executeWebhookDeliveryJob } =
+      await import('#lib/server/webhooks.ts');
+    return await executeWebhookDeliveryJob(deliveryId, job, now);
+  }
+
   throw new Error(`Unsupported job type: ${job.type}`);
 }
 
@@ -1827,9 +1992,12 @@ type JobRunControl = {
   feedBudget: number;
   crawlBudget: number;
   scoringBudget: number;
+  webhookBudget: number;
   feedProcessed: number;
   crawlProcessed: number;
   scoringProcessed: number;
+  webhookProcessed: number;
+  allowedTypes: Set<string> | null;
   targetedFeedJobIds: Set<string>;
   wake?: () => void;
 };
@@ -1841,13 +2009,17 @@ async function runDueJobsInternal(
 ): Promise<RunJobsResult> {
   const getNow = () => options.now ?? Date.now();
   const initialNow = getNow();
+  const isTypeAllowed = (type: string) =>
+    control.allowedTypes === null || control.allowedTypes.has(type);
   const recovered = recoverAbandonedJobs(initialNow);
   const { flushRankingRefreshQueue } =
     await import('#lib/server/ranking-freshness.ts');
-  // Preference refreshes use their own durable lane and claim Jev capacity
-  // before ordinary unscored-article backfill.
-  await flushRankingRefreshQueue(initialNow, DEFAULT_JEV_QUEUE_CAPACITY);
-  enqueueJevBackfill({ now: initialNow });
+  if (isTypeAllowed(JEV_PROCESS_JOB_TYPE)) {
+    // Preference refreshes use their own durable lane and claim Jev capacity
+    // before ordinary unscored-article backfill.
+    await flushRankingRefreshQueue(initialNow, DEFAULT_JEV_QUEUE_CAPACITY);
+    enqueueJevBackfill({ now: initialNow });
+  }
   const result: RunJobsResult = {
     processed: 0,
     completed: 0,
@@ -1881,6 +2053,7 @@ async function runDueJobsInternal(
   const pending = new Set<Promise<void>>();
   let activeFeeds = 0;
   let activeCrawls = 0;
+  let activeWebhooks = 0;
   let activeAi = false;
   let activeJev = false;
   let workerFailure: { error: unknown } | undefined;
@@ -1888,22 +2061,36 @@ async function runDueJobsInternal(
     while (!workerFailure) {
       let job: JobRecord | null = null;
       const canClaimFeed = () =>
+        isTypeAllowed(FEED_FETCH_JOB_TYPE) &&
         activeFeeds < MAX_CONCURRENT_FEED_FETCHES &&
         control.feedProcessed < control.feedBudget;
       const canClaimCrawl = () =>
+        isTypeAllowed(ARTICLE_CRAWL_JOB_TYPE) &&
         activeCrawls < MAX_CONCURRENT_ARTICLE_CRAWLS &&
         control.crawlProcessed < control.crawlBudget;
+      const canClaimWebhook = () =>
+        isTypeAllowed(WEBHOOK_DELIVER_JOB_TYPE) &&
+        activeWebhooks < MAX_CONCURRENT_WEBHOOK_DELIVERIES &&
+        control.webhookProcessed < control.webhookBudget;
       const canClaimScoring = () =>
         control.scoringProcessed < control.scoringBudget;
-      const canClaimAi = () => !activeAi && canClaimScoring();
+      const canClaimAi = () =>
+        isTypeAllowed(AI_PROCESS_JOB_TYPE) && !activeAi && canClaimScoring();
       const canClaimJev = () =>
+        isTypeAllowed(JEV_PROCESS_JOB_TYPE) &&
         !activeJev &&
         canClaimScoring() &&
         isRankingProviderConfigured() &&
         jevExecutions < DEFAULT_JEV_JOBS_PER_RUN;
-      if (canClaimFeed() || canClaimCrawl() || canClaimAi() || canClaimJev()) {
+      if (
+        canClaimFeed() ||
+        canClaimCrawl() ||
+        canClaimWebhook() ||
+        canClaimAi() ||
+        canClaimJev()
+      ) {
         const now = getNow();
-        if (canClaimScoring()) {
+        if (canClaimScoring() && isTypeAllowed(JEV_PROCESS_JOB_TYPE)) {
           await flushRankingRefreshQueue(now, DEFAULT_JEV_QUEUE_CAPACITY);
           if (jevExecutions < DEFAULT_JEV_JOBS_PER_RUN) {
             enqueueJevBackfill({ now });
@@ -1911,6 +2098,7 @@ async function runDueJobsInternal(
         }
         const allowFeed = canClaimFeed();
         const allowCrawl = canClaimCrawl();
+        const allowWebhook = canClaimWebhook();
         const allowAi = canClaimAi();
         const allowJev = canClaimJev();
         let jobId: string | undefined;
@@ -1928,15 +2116,20 @@ async function runDueJobsInternal(
           job = claimNextJob(now, {
             allowFeed: true,
             allowCrawl: false,
+            allowWebhook: false,
             allowAi: false,
             allowJev: false,
             jobId,
           });
         }
-        if (!job && (allowFeed || allowCrawl || allowAi || allowJev)) {
+        if (
+          !job &&
+          (allowFeed || allowCrawl || allowWebhook || allowAi || allowJev)
+        ) {
           job = claimNextJob(now, {
             allowFeed,
             allowCrawl,
+            allowWebhook,
             allowAi,
             allowJev,
           });
@@ -1954,6 +2147,7 @@ async function runDueJobsInternal(
       result.processed += 1;
       const isFeed = job.type === FEED_FETCH_JOB_TYPE;
       const isCrawl = job.type === ARTICLE_CRAWL_JOB_TYPE;
+      const isWebhook = job.type === WEBHOOK_DELIVER_JOB_TYPE;
       const isJev = job.type === JEV_PROCESS_JOB_TYPE;
       if (isFeed) {
         control.feedProcessed += 1;
@@ -1961,6 +2155,9 @@ async function runDueJobsInternal(
       } else if (isCrawl) {
         control.crawlProcessed += 1;
         activeCrawls += 1;
+      } else if (isWebhook) {
+        control.webhookProcessed += 1;
+        activeWebhooks += 1;
       } else {
         control.scoringProcessed += 1;
         if (isJev) {
@@ -1977,6 +2174,7 @@ async function runDueJobsInternal(
         .finally(() => {
           if (isFeed) activeFeeds -= 1;
           else if (isCrawl) activeCrawls -= 1;
+          else if (isWebhook) activeWebhooks -= 1;
           else if (isJev) activeJev = false;
           else activeAi = false;
           pending.delete(work);
@@ -2018,6 +2216,17 @@ export function runDueJobs(
       runControl.scoringBudget,
       runControl.scoringProcessed + budget,
     );
+    runControl.webhookBudget = Math.max(
+      runControl.webhookBudget,
+      runControl.webhookProcessed + budget,
+    );
+    if (!options.types) {
+      runControl.allowedTypes = null;
+    } else if (runControl.allowedTypes !== null) {
+      for (const type of options.types) {
+        runControl.allowedTypes.add(type);
+      }
+    }
     if (claimableJobId) runControl.targetedFeedJobIds.add(claimableJobId);
     runControl.wake?.();
     return activeRun;
@@ -2026,9 +2235,12 @@ export function runDueJobs(
     feedBudget: budget,
     crawlBudget: budget,
     scoringBudget: budget,
+    webhookBudget: budget,
     feedProcessed: 0,
     crawlProcessed: 0,
     scoringProcessed: 0,
+    webhookProcessed: 0,
+    allowedTypes: options.types ? new Set(options.types) : null,
     targetedFeedJobIds: new Set(claimableJobId ? [claimableJobId] : []),
   };
   activeRun = runDueJobsInternal(options, runControl).finally(() => {
