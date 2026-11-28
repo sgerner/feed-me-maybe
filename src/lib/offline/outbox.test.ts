@@ -131,9 +131,23 @@ describe('offline mutation outbox', () => {
       lastError: undefined,
     });
     expect(result[0].idempotencyKey).toBe('stale-key');
+    expect(result[0].queuedAt).toBe(1);
     expect(result[1]).toEqual(pending);
-    expect(result[2]).toMatchObject({ state: 'pending', id: conflict.id });
+    expect(result[2]).toMatchObject({
+      state: 'pending',
+      id: conflict.id,
+      queuedAt: 500,
+    });
     expect(result[2].idempotencyKey).not.toBe('conflict-key');
+    const retryRequest = buildInteractionRequest(result[2]);
+    expect(retryRequest.headers).toMatchObject({
+      'X-Offline-Queued-At': '500',
+    });
+    expect(JSON.parse(String(retryRequest.body))).toMatchObject({
+      articleId: 'article-3',
+      type: 'hide',
+      queuedAt: 500,
+    });
   });
 
   it('builds a replay request with a stable idempotency identity', () => {
@@ -258,5 +272,47 @@ describe('offline mutation outbox', () => {
     expect(result.synced).toBe(1);
     expect(result.removedIds).toHaveLength(2);
     expect(result.updated).toEqual([]);
+  });
+
+  it('retains save mutations on HTTP 404 with exponential backoff without blocking subsequent mutations', async () => {
+    const result = await replayMutationBatch(
+      [
+        mutation(1, 'post-backup-article', 'save'),
+        mutation(2, 'pre-backup-article', 'save'),
+      ],
+      async (item) =>
+        item.articleId === 'post-backup-article'
+          ? { ok: false, status: 404, error: 'Article not found' }
+          : { ok: true, status: 200 },
+      { now: 1_000 },
+    );
+
+    expect(result.stopped).toBe(false);
+    expect(result.blocked).toBe(0);
+    expect(result.conflicts).toBe(0);
+    expect(result.synced).toBe(1);
+    expect(result.retainedSaves).toBe(1);
+    expect(result.removedIds).toEqual(['mutation-2-pre-backup-article-save']);
+    expect(result.updated).toEqual([
+      expect.objectContaining({
+        id: 'mutation-1-post-backup-article-save',
+        articleId: 'post-backup-article',
+        type: 'save',
+        state: 'pending',
+        attempts: 1,
+        blockedStatus: 404,
+        nextAttemptAt: 2_000,
+        lastError: undefined,
+      }),
+    ]);
+
+    // Immediate explicit replay after feed polling regenerates the article ID succeeds without waiting for backoff timer
+    const resynced = await replayMutationBatch(
+      result.updated,
+      async () => ({ ok: true, status: 200 }),
+      { now: 1_050 },
+    );
+    expect(resynced.synced).toBe(1);
+    expect(resynced.updated).toEqual([]);
   });
 });

@@ -8,7 +8,11 @@ import {
   replaceRecords,
   scopedKey,
 } from './db';
-import { applyMutationToArticle, matchesOfflineVisibility } from './state';
+import {
+  applyMutationToArticle,
+  matchesOfflineVisibility,
+  mutationDedupeKey,
+} from './state';
 import {
   DEFAULT_OFFLINE_LIMITS,
   OFFLINE_CACHE_VERSION,
@@ -142,7 +146,9 @@ function hasCachedArticleChanged(
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
     (previous.combined_score ?? null) !== (next.combined_score ?? null) ||
-    (previous.offline_rank_score ?? null) !== (next.offline_rank_score ?? null)
+    (previous.offline_rank_score ?? null) !==
+      (next.offline_rank_score ?? null) ||
+    Boolean(previous.local_only) !== Boolean(next.local_only)
   );
 }
 
@@ -223,15 +229,14 @@ function trimArticles(
   const savedArticles = records
     .filter((article) => article.saved === true)
     .sort((a, b) => b.updatedAt - a.updatedAt);
-  const protectedSaved = savedArticles.filter((article) =>
-    protectedSavedKeys.has(article.key),
-  );
+  const protectedSaved = savedArticles
+    .filter((article) => protectedSavedKeys.has(article.key))
+    .slice(0, limits.savedArticles);
   const otherSaved = savedArticles
     .filter((article) => !protectedSavedKeys.has(article.key))
     .slice(0, Math.max(0, limits.savedArticles - protectedSaved.length));
   const saved = [...protectedSaved, ...otherSaved];
-  const savedKeys = new Set(saved.map((article) => article.key));
-  const nonSaved = records.filter((article) => !savedKeys.has(article.key));
+  const nonSaved = records.filter((article) => article.saved !== true);
   const unreadVisible = nonSaved
     .filter((article) => !article.read && matchesOfflineVisibility(article))
     .sort(sortArticles);
@@ -290,6 +295,148 @@ async function commitArticleChanges(
     return !previous || hasCachedArticleChanged(previous, article);
   });
   await replaceRecords('articles', changedRecords, deleteKeys);
+  if (
+    typeof window !== 'undefined' &&
+    (changedRecords.length > 0 || deleteKeys.length > 0)
+  ) {
+    window.dispatchEvent(
+      new CustomEvent('feed-me-maybe:offline-articles-changed'),
+    );
+  }
+}
+
+function createOfflineId(prefix: string): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
+}
+
+function dispatchOutboxReplay(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('feed-me-maybe:replay-outbox'));
+  }
+}
+
+async function evaluateServerWatermark(
+  scope: string,
+  serverStateAt?: number | null,
+): Promise<boolean> {
+  const watermarkKey = `server-state-at:${scope}`;
+  const save404Key = `save-404-rollback:${scope}`;
+  const prevValue = await getMetaValue(watermarkKey);
+  const prevWatermark =
+    typeof prevValue === 'number' && Number.isFinite(prevValue)
+      ? prevValue
+      : null;
+  const save404Rollback = (await getMetaValue(save404Key)) === 1;
+  const hasIncoming =
+    typeof serverStateAt === 'number' &&
+    Number.isFinite(serverStateAt) &&
+    serverStateAt >= 0;
+  const normalizedIncoming = hasIncoming ? Math.floor(serverStateAt) : null;
+  const regressed =
+    normalizedIncoming !== null &&
+    prevWatermark !== null &&
+    normalizedIncoming < prevWatermark;
+  const isRollback = regressed || save404Rollback;
+
+  if (save404Rollback) {
+    await putMetaValue(save404Key, 0);
+  }
+  if (normalizedIncoming !== null) {
+    await putMetaValue(watermarkKey, normalizedIncoming);
+  }
+  return isRollback;
+}
+
+async function requeueRollbackSaves(
+  scope: string,
+  existing: CachedArticle[],
+  pending: OfflineMutation[],
+  pendingSaveKeys: Set<string>,
+  serverSavedIds: Set<string>,
+  maxSaved: number,
+): Promise<boolean> {
+  const candidates = existing
+    .map((article) => ({
+      article,
+      resolved: applyPendingIntent(scope, article, pending),
+    }))
+    .filter(
+      ({ article, resolved }) =>
+        resolved.saved === true &&
+        !serverSavedIds.has(article.id) &&
+        !pendingSaveKeys.has(article.key),
+    )
+    .sort((a, b) => b.article.updatedAt - a.article.updatedAt)
+    .slice(0, Math.max(0, maxSaved - pendingSaveKeys.size));
+
+  if (candidates.length === 0) return false;
+
+  const scopedPending = pending.filter((mutation) => mutation.scope === scope);
+  let nextSequence = Math.max(
+    Number((await getMetaValue(`outbox-sequence:${scope}`)) || 0),
+    0,
+    ...scopedPending.map((mutation) => mutation.sequence),
+  );
+  const timestamp = now();
+  const additions: OfflineMutation[] = [];
+
+  for (const { article } of candidates) {
+    nextSequence += 1;
+    const saveMutation: OfflineMutation = {
+      id: createOfflineId('offline-mutation'),
+      idempotencyKey: createOfflineId('offline-idempotency'),
+      scope,
+      articleId: article.id,
+      type: 'save',
+      dedupeKey: mutationDedupeKey(article.id, 'save'),
+      sequence: nextSequence,
+      queuedAt: timestamp,
+      attempts: 0,
+      nextAttemptAt: timestamp,
+      state: 'pending',
+    };
+    additions.push(saveMutation);
+    pending.push(saveMutation);
+    pendingSaveKeys.add(article.key);
+  }
+
+  await putRecords('outbox', additions);
+  await putMetaValue(`outbox-sequence:${scope}`, nextSequence);
+  return true;
+}
+
+async function wakeRegeneratedSaves(
+  scope: string,
+  pending: OfflineMutation[],
+  incomingIds: Set<string>,
+): Promise<boolean> {
+  if (incomingIds.size === 0) return false;
+  const timestamp = now();
+  const woken: OfflineMutation[] = [];
+  for (let i = 0; i < pending.length; i += 1) {
+    const mutation = pending[i];
+    if (
+      mutation.scope === scope &&
+      mutation.type === 'save' &&
+      mutation.state === 'pending' &&
+      mutation.blockedStatus === 404 &&
+      incomingIds.has(mutation.articleId)
+    ) {
+      const updated: OfflineMutation = {
+        ...mutation,
+        attempts: 0,
+        blockedStatus: undefined,
+        nextAttemptAt: timestamp,
+        lastError: undefined,
+      };
+      pending[i] = updated;
+      woken.push(updated);
+    }
+  }
+  if (woken.length === 0) return false;
+  await putRecords('outbox', woken);
+  return true;
 }
 
 export async function cacheArticles(
@@ -297,11 +444,18 @@ export async function cacheArticles(
   articles: OfflineArticle[],
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
-  return serialize(async () => {
+  let shouldReplay = false;
+  await serialize(async () => {
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
+    const incomingIds = new Set(
+      articles
+        .filter((article) => article.id && !article.local_only)
+        .map((article) => article.id),
+    );
+    shouldReplay = await wakeRegeneratedSaves(scope, pending, incomingIds);
     const merged = new Map(existing.map((article) => [article.key, article]));
     for (const article of articles) {
       if (article.id) {
@@ -312,6 +466,7 @@ export async function cacheArticles(
           {
             ...previous,
             ...article,
+            local_only: article.local_only ?? false,
             content: preserveArticleContent(article.content, previous?.content),
           },
           pending,
@@ -326,27 +481,54 @@ export async function cacheArticles(
     );
     await commitArticleChanges(existing, kept);
   });
+  if (shouldReplay) dispatchOutboxReplay();
 }
 
 export async function cacheSavedArticles(
   userScope: string,
   articles: OfflineArticle[],
   limits: OfflineStorageLimits = {},
+  options: { serverStateAt?: number | null } = {},
 ): Promise<void> {
-  return serialize(async () => {
+  let shouldReplay = false;
+  await serialize(async () => {
     const scope = await activateOfflineUserInternal(userScope);
+    const normalizedLimits = normalizeLimits(limits);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
     const incomingIds = new Set(articles.map((article) => article.id));
-    const retained = existing
-      .map((article) =>
-        makeCachedArticle(
+    const isRollback = await evaluateServerWatermark(
+      scope,
+      options.serverStateAt,
+    );
+    const requeued = isRollback
+      ? await requeueRollbackSaves(
           scope,
-          applyPendingIntent(scope, article, pending),
+          existing,
+          pending,
+          pendingSaveKeys,
+          incomingIds,
+          normalizedLimits.savedArticles,
+        )
+      : false;
+    const woken = await wakeRegeneratedSaves(scope, pending, incomingIds);
+    shouldReplay = requeued || woken;
+
+    const retained = existing
+      .map((article) => {
+        const resolved = applyPendingIntent(scope, article, pending);
+        return makeCachedArticle(
+          scope,
+          {
+            ...resolved,
+            ...(resolved.saved === true && !incomingIds.has(article.id)
+              ? { local_only: true }
+              : {}),
+          },
           article,
-        ),
-      )
+        );
+      })
       .filter(
         (article) =>
           article.saved !== true ||
@@ -362,6 +544,7 @@ export async function cacheSavedArticles(
         {
           ...previous,
           ...article,
+          local_only: false,
           content: preserveArticleContent(article.content, previous?.content),
           saved: true,
         },
@@ -372,11 +555,12 @@ export async function cacheSavedArticles(
     for (const article of incoming) merged.set(article.key, article);
     const kept = trimArticles(
       [...merged.values()],
-      normalizeLimits(limits),
+      normalizedLimits,
       pendingSaveKeys,
     );
     await commitArticleChanges(existing, kept);
   });
+  if (shouldReplay) dispatchOutboxReplay();
 }
 
 export async function getCachedArticles(
@@ -454,11 +638,32 @@ export async function cacheOfflineSnapshot(
   snapshot: OfflineLibrarySnapshot,
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
+  let shouldReplay = false;
   await serialize(async () => {
     const scope = await activateOfflineUserInternal(userScope);
+    const normalizedLimits = normalizeLimits(limits);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
+    const serverSavedIds = new Set(
+      (snapshot.savedArticles ?? [])
+        .map((article) => article.id)
+        .filter(Boolean),
+    );
+    const isRollback = await evaluateServerWatermark(
+      scope,
+      snapshot.serverStateAt,
+    );
+    const requeued = isRollback
+      ? await requeueRollbackSaves(
+          scope,
+          existing,
+          pending,
+          pendingSaveKeys,
+          serverSavedIds,
+          normalizedLimits.savedArticles,
+        )
+      : false;
     const pendingArticleKeys = new Set(
       pending
         .filter((mutation) => mutation.scope === scope)
@@ -476,6 +681,11 @@ export async function cacheOfflineSnapshot(
         saved: true,
       })),
     ];
+    const incomingIds = new Set(
+      incomingArticles.map((article) => article.id).filter(Boolean),
+    );
+    const woken = await wakeRegeneratedSaves(scope, pending, incomingIds);
+    shouldReplay = requeued || woken;
 
     for (const article of incomingArticles) {
       if (!article.id) continue;
@@ -486,6 +696,7 @@ export async function cacheOfflineSnapshot(
         {
           ...previous,
           ...article,
+          local_only: false,
           content: preserveArticleContent(article.content, previous?.content),
         },
         pending,
@@ -506,6 +717,7 @@ export async function cacheOfflineSnapshot(
           scope,
           {
             ...previous,
+            local_only: true,
             saved: pendingSaveKeys.has(previous.key),
           },
           pending,
@@ -519,11 +731,13 @@ export async function cacheOfflineSnapshot(
 
     const kept = trimArticles(
       [...reconciled.values()],
-      normalizeLimits(limits),
+      normalizedLimits,
       pendingSaveKeys,
     );
     await commitArticleChanges(existing, kept);
   });
+
+  if (shouldReplay) dispatchOutboxReplay();
 
   for (const digest of snapshot.digests ?? []) {
     await cacheDigest(userScope, digest, limits);
@@ -534,7 +748,7 @@ export async function reconcileCachedFeed(
   userScope: string,
   feedId: string,
   action:
-    | { type: 'delete' }
+    | { type: 'delete'; articleIds?: string[] }
     | { type: 'clear' }
     | {
         type: 'update';
@@ -547,6 +761,9 @@ export async function reconcileCachedFeed(
     const scope = normalizeOfflineScope(userScope);
     const existing = await getScopedArticles(scope);
     const updated: CachedArticle[] = [];
+    const deletedArticleIds = new Set(
+      action.type === 'delete' ? (action.articleIds ?? []) : [],
+    );
 
     for (const article of existing) {
       if (article.feed_id !== feedId) {
@@ -554,6 +771,7 @@ export async function reconcileCachedFeed(
         continue;
       }
       if (action.type === 'delete') {
+        deletedArticleIds.add(article.id);
         continue;
       }
       if (action.type === 'clear') {
@@ -580,6 +798,20 @@ export async function reconcileCachedFeed(
           article,
         ),
       );
+    }
+
+    if (action.type === 'delete' && deletedArticleIds.size > 0) {
+      const pending = await getAllRecords<OfflineMutation>('outbox');
+      const removedOutboxIds = pending
+        .filter(
+          (mutation) =>
+            mutation.scope === scope &&
+            deletedArticleIds.has(mutation.articleId),
+        )
+        .map((mutation) => mutation.id);
+      if (removedOutboxIds.length > 0) {
+        await replaceRecords('outbox', [], removedOutboxIds);
+      }
     }
 
     await commitArticleChanges(existing, updated);
@@ -621,6 +853,7 @@ export async function refreshOfflineArticleBodies(
   const snapshot = payload as {
     articles?: unknown;
     savedArticles?: unknown;
+    serverStateAt?: unknown;
   };
   if (
     !Array.isArray(snapshot.articles) ||
@@ -632,6 +865,11 @@ export async function refreshOfflineArticleBodies(
   await cacheOfflineSnapshot(userScope, {
     articles: snapshot.articles.filter(isOfflineArticle),
     savedArticles: snapshot.savedArticles.filter(isOfflineArticle),
+    serverStateAt:
+      typeof snapshot.serverStateAt === 'number' &&
+      Number.isFinite(snapshot.serverStateAt)
+        ? snapshot.serverStateAt
+        : undefined,
   });
   return true;
 }
@@ -643,6 +881,20 @@ export async function applyMutationToCachedArticle(
 ): Promise<void> {
   return serialize(async () => {
     const scope = normalizeOfflineScope(userScope);
+    if (type === 'unsave') {
+      const pending = await getAllRecords<OfflineMutation>('outbox');
+      const removedSaveIds = pending
+        .filter(
+          (mutation) =>
+            mutation.scope === scope &&
+            mutation.articleId === articleId &&
+            mutation.type === 'save',
+        )
+        .map((mutation) => mutation.id);
+      if (removedSaveIds.length > 0) {
+        await replaceRecords('outbox', [], removedSaveIds);
+      }
+    }
     const articles = await getScopedArticles(scope);
     const article = articles.find((item) => item.id === articleId);
     if (!article) return;

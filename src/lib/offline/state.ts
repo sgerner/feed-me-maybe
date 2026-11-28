@@ -17,22 +17,29 @@ export function matchesOfflineVisibility(
   return article.hidden !== true && article.thumbs_down !== true;
 }
 
+export type OfflineMutationGroup = 'read' | 'save' | 'hide' | 'thumbs_up';
+
+export function offlineMutationGroup(
+  type: OfflineMutationType,
+): OfflineMutationGroup {
+  if (type === 'read' || type === 'unread') return 'read';
+  if (type === 'save' || type === 'unsave') return 'save';
+  if (
+    type === 'hide' ||
+    type === 'unhide' ||
+    type === 'restore' ||
+    type === 'thumbs_down'
+  ) {
+    return 'hide';
+  }
+  return 'thumbs_up';
+}
+
 export function mutationDedupeKey(
   articleId: string,
   type: OfflineMutationType,
 ): string {
-  const group =
-    type === 'read' || type === 'unread'
-      ? 'read'
-      : type === 'save' || type === 'unsave'
-        ? 'save'
-        : type === 'hide' ||
-            type === 'unhide' ||
-            type === 'restore' ||
-            type === 'thumbs_down'
-          ? 'hide'
-          : 'thumbs_up';
-  return `${articleId}:${group}`;
+  return `${articleId}:${offlineMutationGroup(type)}`;
 }
 
 export function applyMutationToArticle(

@@ -16,6 +16,10 @@ import {
   normalizeFtsSearchQuery,
   SearchQueryError,
 } from '#lib/server/search.ts';
+import {
+  offlineMutationGroup,
+  type OfflineMutationGroup,
+} from '#lib/offline/state.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
 export const ARTICLE_STATE_ACTIONS = [
@@ -612,51 +616,252 @@ type ArticleStateMutationInput = {
   expectedStateVersion?: number;
 };
 
-function latestServerStateMutationAt(articleId: string): number {
+const HISTORY_ACTIONS_BY_GROUP: Record<
+  OfflineMutationGroup,
+  readonly ArticleStateAction[]
+> = {
+  read: ['read', 'unread'],
+  save: ['save', 'unsave'],
+  hide: ['hide', 'unhide', 'reject', 'unreject', 'restore'],
+  thumbs_up: ['thumbs_up', 'unthumbs_up', 'boost'],
+};
+
+const INTERACTION_TYPES_BY_GROUP: Record<
+  OfflineMutationGroup,
+  readonly string[]
+> = {
+  read: ['read', 'unread'],
+  save: ['save', 'unsave'],
+  hide: ['hide', 'unhide', 'restore', 'unreject', 'thumbs_down'],
+  thumbs_up: ['thumbs_up', 'unthumbs_up', 'boost'],
+};
+
+function stateMutationGroupsForAction(
+  action: HistoryAction,
+  patch: ArticleStatePatch = {},
+): OfflineMutationGroup[] {
+  if (action === 'state_change') {
+    const groups: OfflineMutationGroup[] = [];
+    if (patch.read !== undefined) groups.push('read');
+    if (patch.saved !== undefined) groups.push('save');
+    if (patch.hidden !== undefined || patch.rejected !== undefined) {
+      groups.push('hide');
+    }
+    return groups;
+  }
+  if (action === 'reject' || action === 'unreject') {
+    return [offlineMutationGroup('thumbs_down')];
+  }
+  return [offlineMutationGroup(action)];
+}
+
+function historyStateChangeTouchesGroup(
+  before: ArticleState,
+  after: ArticleState,
+  group: OfflineMutationGroup,
+): boolean {
+  switch (group) {
+    case 'read':
+      return before.read !== after.read || before.readAt !== after.readAt;
+    case 'save':
+      return before.saved !== after.saved || before.savedAt !== after.savedAt;
+    case 'hide':
+      return (
+        before.hidden !== after.hidden ||
+        before.hiddenAt !== after.hiddenAt ||
+        before.rejected !== after.rejected ||
+        before.rejectedAt !== after.rejectedAt ||
+        before.thumbsDown !== after.thumbsDown
+      );
+    case 'thumbs_up':
+      return before.thumbsUp !== after.thumbsUp;
+  }
+}
+
+function latestArticleColumnMutationAt(
+  articleId: string,
+  group: OfflineMutationGroup,
+  hasExplicitHistoryOrInteraction: boolean,
+): number {
   const db = getDb();
-  const historyRow = db
+  if (group === 'thumbs_up') return 0;
+  if (group === 'save') {
+    const row = db
+      .prepare(
+        'SELECT COALESCE(saved_at, 0) AS latest FROM articles WHERE id = ?',
+      )
+      .get(articleId) as { latest: number | null } | undefined;
+    return Number(row?.latest || 0);
+  }
+  if (group === 'read') {
+    const row = db
+      .prepare('SELECT read_at, cleared_at FROM articles WHERE id = ?')
+      .get(articleId) as
+      { read_at: number | null; cleared_at: number | null } | undefined;
+    const readAt = Number(row?.read_at || 0);
+    if (!readAt) return 0;
+    if (row?.cleared_at != null && !hasExplicitHistoryOrInteraction) return 0;
+    const opened = db
+      .prepare(
+        `SELECT 1 FROM user_interactions
+         WHERE article_id = ? AND interaction_type = 'open' AND timestamp >= ?
+         LIMIT 1`,
+      )
+      .get(articleId, readAt);
+    if (opened && !hasExplicitHistoryOrInteraction) return 0;
+    return readAt;
+  }
+
+  const row = db
     .prepare(
-      `SELECT MAX(
-                MAX(
-                  CASE WHEN idempotency_key NOT LIKE 'offline:%' THEN created_at ELSE 0 END,
-                  COALESCE(undone_at, 0)
-                )
-              ) AS latest
-       FROM article_state_history
-       WHERE article_id = ?`,
+      'SELECT hidden_at, rejected_at, cleared_at FROM articles WHERE id = ?',
     )
-    .get(articleId) as { latest: number | null } | undefined;
+    .get(articleId) as
+    | {
+        hidden_at: number | null;
+        rejected_at: number | null;
+        cleared_at: number | null;
+      }
+    | undefined;
+  const rejectedAt = Number(row?.rejected_at || 0);
+  const rawHiddenAt = Number(row?.hidden_at || 0);
+  if (!rawHiddenAt) return rejectedAt;
+  if (row?.cleared_at != null && !hasExplicitHide(articleId)) {
+    return rejectedAt;
+  }
+  if (!hasExplicitHide(articleId)) {
+    const safeMeta =
+      "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+    const autoHidden = db
+      .prepare(
+        `SELECT 1 FROM user_interactions
+         WHERE article_id = ?
+           AND interaction_type = 'hide'
+           AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
+           AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+         LIMIT 1`,
+      )
+      .get(articleId);
+    if (autoHidden) return rejectedAt;
+  }
+  return Math.max(rejectedAt, rawHiddenAt);
+}
+
+function latestServerGroupMutationAt(
+  articleId: string,
+  group: OfflineMutationGroup,
+): number {
+  const db = getDb();
+  const groupActions = HISTORY_ACTIONS_BY_GROUP[group];
+  const actionPlaceholders = groupActions.map(() => '?').join(', ');
+  const historyRows = db
+    .prepare(
+      `SELECT idempotency_key, action, before_state, after_state, created_at, undone_at
+       FROM article_state_history
+       WHERE article_id = ?
+         AND (action IN (${actionPlaceholders}) OR action = 'state_change')`,
+    )
+    .all(articleId, ...groupActions) as Array<{
+    idempotency_key: string;
+    action: HistoryAction;
+    before_state: string;
+    after_state: string;
+    created_at: number;
+    undone_at: number | null;
+  }>;
+
+  let historyLatest = 0;
+  let hasExplicitRecord = false;
+  for (const row of historyRows) {
+    if (row.action === 'state_change') {
+      const before = parseState(row.before_state);
+      const after = parseState(row.after_state);
+      if (!historyStateChangeTouchesGroup(before, after, group)) continue;
+    }
+    hasExplicitRecord = true;
+    const createdAt = row.idempotency_key.startsWith('offline:')
+      ? 0
+      : Number(row.created_at || 0);
+    const undoneAt = Number(row.undone_at || 0);
+    historyLatest = Math.max(historyLatest, createdAt, undoneAt);
+  }
+
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  const interactionTypes = INTERACTION_TYPES_BY_GROUP[group];
+  const interactionPlaceholders = interactionTypes.map(() => '?').join(', ');
   const interactionRow = db
     .prepare(
-      `SELECT MAX(
+      `SELECT COUNT(*) AS matched,
+              MAX(
                 COALESCE(
-                  json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.queued_at'),
+                  json_extract(${safeMeta}, '$.queued_at'),
                   timestamp
                 )
               ) AS latest
        FROM user_interactions
        WHERE article_id = ?
-         AND interaction_type != 'open'
-         AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0`,
+         AND interaction_type IN (${interactionPlaceholders})
+         AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+         ${group === 'hide' ? `AND COALESCE(json_extract(${safeMeta}, '$.boost'), 0) = 0` : ''}`,
     )
-    .get(articleId) as { latest: number | null } | undefined;
-  const articleRow = db
+    .get(articleId, ...interactionTypes) as
+    { matched: number; latest: number | null } | undefined;
+  if (Number(interactionRow?.matched || 0) > 0) {
+    hasExplicitRecord = true;
+  }
+  const interactionLatest = Number(interactionRow?.latest || 0);
+  const articleLatest = latestArticleColumnMutationAt(
+    articleId,
+    group,
+    hasExplicitRecord,
+  );
+
+  return Math.max(historyLatest, interactionLatest, articleLatest);
+}
+
+function latestServerStateMutationAt(
+  articleId: string,
+  action: HistoryAction,
+  patch: ArticleStatePatch = {},
+): number {
+  const groups = stateMutationGroupsForAction(action, patch);
+  let latest = 0;
+  for (const group of groups) {
+    latest = Math.max(latest, latestServerGroupMutationAt(articleId, group));
+  }
+  return latest;
+}
+
+export function getServerStateWatermark(): number {
+  const db = getDb();
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  const row = db
     .prepare(
       `SELECT MAX(
-                COALESCE(read_at, 0),
-                COALESCE(saved_at, 0),
-                COALESCE(hidden_at, 0),
-                COALESCE(rejected_at, 0)
-              ) AS latest
-       FROM articles
-       WHERE id = ?`,
+        COALESCE((
+          SELECT MAX(MAX(COALESCE(created_at, 0), COALESCE(undone_at, 0)))
+          FROM article_state_history
+        ), 0),
+        COALESCE((
+          SELECT MAX(COALESCE(timestamp, 0))
+          FROM user_interactions
+          WHERE COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+        ), 0),
+        COALESCE((
+          SELECT MAX(
+            MAX(
+              COALESCE(saved_at, 0),
+              CASE WHEN saved = 1 THEN COALESCE(updated_at, created_at, fetched_at, 0) ELSE 0 END,
+              COALESCE(rejected_at, 0),
+              CASE WHEN cleared_at IS NULL THEN COALESCE(read_at, 0) ELSE 0 END
+            )
+          )
+          FROM articles
+        ), 0)
+      ) AS watermark`,
     )
-    .get(articleId) as { latest: number | null } | undefined;
-  return Math.max(
-    Number(historyRow?.latest || 0),
-    Number(interactionRow?.latest || 0),
-    Number(articleRow?.latest || 0),
-  );
+    .get() as { watermark: number | null } | undefined;
+  return Math.max(0, Math.floor(Number(row?.watermark || 0)));
 }
 
 export function applyArticleState(
@@ -750,7 +955,8 @@ export function applyArticleState(
       if (
         input.queuedAt !== undefined &&
         Number.isFinite(input.queuedAt) &&
-        latestServerStateMutationAt(articleId) > input.queuedAt
+        latestServerStateMutationAt(articleId, input.action, input.patch) >
+          input.queuedAt
       ) {
         throw new ArticleStateError(
           'Article state changed more recently on the server',

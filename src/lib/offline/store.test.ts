@@ -49,13 +49,16 @@ const memory = vi.hoisted(() => {
 vi.mock('./db', () => memory);
 
 import {
+  applyMutationToCachedArticle,
   cacheArticles,
+  cacheOfflineSnapshot,
   cacheSavedArticles,
   getCachedArticles,
   getCachedSavedArticles,
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
 } from './store';
+import { DEFAULT_OFFLINE_LIMITS } from './types';
 import type { CachedArticle, OfflineMutation } from './types';
 
 function cachedArticle(id: string, updatedAt: number): CachedArticle {
@@ -319,5 +322,300 @@ describe('offline article cache', () => {
     expect(replaceSpy.mock.calls[1][1]).toHaveLength(0);
     expect(replaceSpy.mock.calls[1][2]).toHaveLength(0);
     replaceSpy.mockRestore();
+  });
+
+  it('protects all 4 bookmark cases and cached HTML bodies on SQLite restore rollback while honoring forward unsave', async () => {
+    const fullHtml = (label: string) =>
+      `<article><h1>${label}</h1><p>${'Full text body content. '.repeat(150)}</p></article>`;
+
+    // Seed pre-restore state at serverStateAt = 2_000:
+    // 1. pre-synced (pre-backup SQLite row, saved online before restore)
+    // 2. pre-queued (pre-backup SQLite row, saved offline in outbox before restore)
+    // 3. post-synced (post-backup SQLite row, saved online before restore)
+    // 4. post-queued (post-backup SQLite row, saved offline in outbox before restore)
+    await cacheOfflineSnapshot('reader', {
+      serverStateAt: 2_000,
+      articles: [
+        {
+          id: 'pre-queued',
+          url: 'https://example.com/pre-queued',
+          title: 'Pre Queued',
+          content: fullHtml('Pre Queued'),
+          saved: false,
+        },
+        {
+          id: 'post-queued',
+          url: 'https://example.com/post-queued',
+          title: 'Post Queued',
+          content: fullHtml('Post Queued'),
+          saved: false,
+        },
+      ],
+      savedArticles: [
+        {
+          id: 'pre-synced',
+          url: 'https://example.com/pre-synced',
+          title: 'Pre Synced',
+          content: fullHtml('Pre Synced'),
+          saved: true,
+        },
+        {
+          id: 'post-synced',
+          url: 'https://example.com/post-synced',
+          title: 'Post Synced',
+          content: fullHtml('Post Synced'),
+          saved: true,
+        },
+      ],
+    });
+
+    const outbox = memory.stores.get('outbox')!;
+    outbox.set('mut-pre-q', {
+      id: 'mut-pre-q',
+      idempotencyKey: 'idem-pre-q',
+      scope: 'reader',
+      articleId: 'pre-queued',
+      type: 'save',
+      dedupeKey: 'pre-queued:save',
+      sequence: 1,
+      queuedAt: 2_100,
+      attempts: 0,
+      nextAttemptAt: 2_100,
+      state: 'pending',
+    } satisfies OfflineMutation);
+    outbox.set('mut-post-q', {
+      id: 'mut-post-q',
+      idempotencyKey: 'idem-post-q',
+      scope: 'reader',
+      articleId: 'post-queued',
+      type: 'save',
+      dedupeKey: 'post-queued:save',
+      sequence: 2,
+      queuedAt: 2_200,
+      attempts: 0,
+      nextAttemptAt: 2_200,
+      state: 'pending',
+    } satisfies OfflineMutation);
+    await applyMutationToCachedArticle('reader', 'pre-queued', 'save');
+    await applyMutationToCachedArticle('reader', 'post-queued', 'save');
+
+    // Simulate reconnect after SQLite restore to serverStateAt = 1_000:
+    // pre-synced and pre-queued exist in restored SQLite with saved = 0 and null content;
+    // post-synced and post-queued do not exist in restored SQLite at all.
+    await cacheOfflineSnapshot('reader', {
+      serverStateAt: 1_000,
+      articles: [
+        {
+          id: 'pre-synced',
+          url: 'https://example.com/pre-synced',
+          title: 'Pre Synced',
+          content: null,
+          saved: false,
+        },
+        {
+          id: 'pre-queued',
+          url: 'https://example.com/pre-queued',
+          title: 'Pre Queued',
+          content: null,
+          saved: false,
+        },
+      ],
+      savedArticles: [],
+    });
+
+    const retainedAfterRollback = await getCachedSavedArticles('reader');
+    expect(retainedAfterRollback.map((a) => a.id).sort()).toEqual([
+      'post-queued',
+      'post-synced',
+      'pre-queued',
+      'pre-synced',
+    ]);
+    for (const article of retainedAfterRollback) {
+      expect(article.content?.length).toBeGreaterThan(3_000);
+    }
+
+    // Pre-synced and post-synced were automatically re-queued as save mutations in outbox
+    const queuedSaves = [...outbox.values()] as OfflineMutation[];
+    expect(queuedSaves.map((m) => m.articleId).sort()).toEqual([
+      'post-queued',
+      'post-synced',
+      'pre-queued',
+      'pre-synced',
+    ]);
+
+    // Simulate pre-backup saves syncing (removed from outbox, returned in savedArticles)
+    // while post-backup saves received 404 (retained in outbox with blockedStatus: 404)
+    for (const m of queuedSaves) {
+      if (m.articleId.startsWith('pre-')) {
+        outbox.delete(m.id);
+      } else {
+        outbox.set(m.id, { ...m, blockedStatus: 404, attempts: 1 });
+      }
+    }
+
+    // Forward sync at serverStateAt = 2_500 keeps all 4 bookmarks, and waking regenerated post-synced clears blockedStatus
+    await cacheOfflineSnapshot('reader', {
+      serverStateAt: 2_500,
+      articles: [
+        {
+          id: 'post-synced',
+          url: 'https://example.com/post-synced',
+          title: 'Post Synced',
+          content: '<p>Short feed summary</p>',
+          saved: false,
+        },
+      ],
+      savedArticles: [
+        {
+          id: 'pre-synced',
+          url: 'https://example.com/pre-synced',
+          title: 'Pre Synced',
+          saved: true,
+        },
+        {
+          id: 'pre-queued',
+          url: 'https://example.com/pre-queued',
+          title: 'Pre Queued',
+          saved: true,
+        },
+      ],
+    });
+
+    const afterRegeneration = await getCachedSavedArticles('reader');
+    expect(afterRegeneration.map((a) => a.id).sort()).toEqual([
+      'post-queued',
+      'post-synced',
+      'pre-queued',
+      'pre-synced',
+    ]);
+    expect(afterRegeneration.find((a) => a.id === 'post-synced')?.content).toBe(
+      fullHtml('Post Synced'),
+    );
+    const wokenPostSynced = ([...outbox.values()] as OfflineMutation[]).find(
+      (m) => m.articleId === 'post-synced',
+    );
+    expect(wokenPostSynced?.blockedStatus).toBeUndefined();
+
+    // Normal forward sync when serverStateAt advances (3_000 >= 2_500) honors server unsave on pre-synced
+    await cacheSavedArticles(
+      'reader',
+      [
+        {
+          id: 'pre-queued',
+          url: 'https://example.com/pre-queued',
+          title: 'Pre Queued',
+          saved: true,
+        },
+      ],
+      {},
+      { serverStateAt: 3_000 },
+    );
+    expect(
+      (await getCachedSavedArticles('reader')).map((a) => a.id),
+    ).not.toContain('pre-synced');
+
+    // Unsaving local-only post-queued removes its pending save from outbox
+    await applyMutationToCachedArticle('reader', 'post-queued', 'unsave');
+    expect(
+      ([...outbox.values()] as OfflineMutation[]).some(
+        (m) => m.articleId === 'post-queued',
+      ),
+    ).toBe(false);
+  });
+
+  it('enforces DEFAULT_OFFLINE_LIMITS even when more than 100 saves are protected and reconciles batch feed actions + outbox', async () => {
+    const outbox = memory.stores.get('outbox')!;
+    const manySaved = Array.from({ length: 120 }, (_, index) => ({
+      id: `saved-${index}`,
+      feed_id: index % 2 === 0 ? 'batch-feed-a' : 'batch-feed-b',
+      url: `https://example.com/saved-${index}`,
+      title: `Saved ${index}`,
+      saved: true,
+      feed_enabled: true,
+    }));
+    for (let i = 0; i < 120; i += 1) {
+      outbox.set(`m-${i}`, {
+        id: `m-${i}`,
+        idempotencyKey: `k-${i}`,
+        scope: 'reader',
+        articleId: `saved-${i}`,
+        type: 'save',
+        dedupeKey: `saved-${i}:save`,
+        sequence: i + 1,
+        queuedAt: i + 1,
+        attempts: 0,
+        nextAttemptAt: i + 1,
+        state: 'pending',
+      } satisfies OfflineMutation);
+    }
+    const manyUnread = Array.from({ length: 180 }, (_, index) => ({
+      id: `unread-${index}`,
+      feed_id: index % 2 === 0 ? 'batch-feed-a' : 'batch-feed-b',
+      url: `https://example.com/unread-${index}`,
+      title: `Unread ${index}`,
+      read: false,
+      saved: false,
+      feed_enabled: true,
+    }));
+
+    await cacheOfflineSnapshot('reader', {
+      articles: manyUnread,
+      savedArticles: manySaved,
+    });
+
+    const allCached = await getCachedArticles('reader');
+    const savedCached = await getCachedSavedArticles('reader');
+    expect(savedCached).toHaveLength(DEFAULT_OFFLINE_LIMITS.savedArticles);
+    expect(allCached.length - savedCached.length).toBe(
+      DEFAULT_OFFLINE_LIMITS.articles,
+    );
+
+    // Batch disable on batch-feed-a drops unread items for batch-feed-a while keeping its saved bookmarks paused
+    await reconcileCachedFeed('reader', 'batch-feed-a', {
+      type: 'update',
+      enabled: false,
+    });
+    const afterPause = await getCachedArticles('reader');
+    expect(
+      afterPause.some((a) => a.feed_id === 'batch-feed-a' && !a.saved),
+    ).toBe(false);
+    expect(
+      afterPause.some(
+        (a) =>
+          a.feed_id === 'batch-feed-a' &&
+          a.saved === true &&
+          a.feed_enabled === false,
+      ),
+    ).toBe(true);
+
+    // Batch enable on batch-feed-a flips feed_enabled back to true on cached bookmarks
+    await reconcileCachedFeed('reader', 'batch-feed-a', {
+      type: 'update',
+      enabled: true,
+    });
+    expect(
+      (await getCachedSavedArticles('reader'))
+        .filter((a) => a.feed_id === 'batch-feed-a')
+        .every((a) => a.feed_enabled === true),
+    ).toBe(true);
+
+    // Batch delete on batch-feed-a drops all cached articles AND queued outbox mutations for batch-feed-a
+    const feedAIds = manySaved
+      .filter((a) => a.feed_id === 'batch-feed-a')
+      .map((a) => a.id);
+    await reconcileCachedFeed('reader', 'batch-feed-a', {
+      type: 'delete',
+      articleIds: feedAIds,
+    });
+    expect(
+      (await getCachedArticles('reader')).some(
+        (a) => a.feed_id === 'batch-feed-a',
+      ),
+    ).toBe(false);
+    expect(
+      ([...outbox.values()] as OfflineMutation[]).some((m) =>
+        feedAIds.includes(m.articleId),
+      ),
+    ).toBe(false);
   });
 });

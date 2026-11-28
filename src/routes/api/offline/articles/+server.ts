@@ -1,6 +1,7 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import type { OfflineArticle } from '#lib/offline/types.ts';
+import { getServerStateWatermark } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { rankingOrderExpression } from '#lib/server/ranking.ts';
 
@@ -67,8 +68,10 @@ export const GET: RequestHandler = async ({ locals }) => {
     )
     .all(UNREAD_ARTICLE_LIMIT, MAX_BODY_CHARS) as OfflineArticle[];
 
+  const serverStateAt = getServerStateWatermark();
+
   return Response.json(
-    { articles, savedArticles },
+    { articles, savedArticles, serverStateAt },
     {
       headers: {
         'Cache-Control': 'private, no-store, max-age=0',

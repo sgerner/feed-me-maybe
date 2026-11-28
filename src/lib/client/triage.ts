@@ -102,6 +102,17 @@ export async function executeArticleTriage(options: {
     }),
   });
   if (!res.ok) {
+    if (res.status === 404 && action === 'unsave') {
+      await applyMutationToCachedArticle(scope, articleId, offlineType).catch(
+        () => undefined,
+      );
+      invalidateReaderCounts();
+      addToast(triageActionLabel(action), 'success');
+      return {
+        mode: 'online',
+        changed: true,
+      };
+    }
     throw new Error('Request failed');
   }
 

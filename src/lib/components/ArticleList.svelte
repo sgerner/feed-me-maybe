@@ -103,6 +103,9 @@
     hidden?: boolean | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
+    author?: string | null;
+    content?: string | null;
+    local_only?: boolean;
   };
 
   let {
@@ -261,23 +264,29 @@
     options: { forceTab?: boolean } = {},
   ) {
     const forceTab = Boolean(options.forceTab);
-    if (!forceTab && navigator.onLine === false && openCachedArticle) {
+    if (
+      !forceTab &&
+      (navigator.onLine === false || article.local_only) &&
+      openCachedArticle
+    ) {
       const nextReadArticle = article.read
         ? article
         : { ...article, read: true };
       await openCachedArticle(nextReadArticle);
-      try {
-        if (!article.read) {
-          await enqueueOfflineMutation(offlineScope(), {
-            articleId: article.id,
-            type: 'read',
-          });
-          articles = articles.map((item: Article) =>
-            item.id === article.id ? { ...item, read: true } : item,
-          );
+      if (!article.local_only) {
+        try {
+          if (!article.read) {
+            await enqueueOfflineMutation(offlineScope(), {
+              articleId: article.id,
+              type: 'read',
+            });
+            articles = articles.map((item: Article) =>
+              item.id === article.id ? { ...item, read: true } : item,
+            );
+          }
+        } catch {
+          addToast('Could not queue this article as read', 'error');
         }
-      } catch {
-        addToast('Could not queue this article as read', 'error');
       }
       return;
     }

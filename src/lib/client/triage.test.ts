@@ -121,4 +121,28 @@ describe('shared client triage helper', () => {
     expect(writeText).toHaveBeenCalledWith('https://example.com/a');
     expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
   });
+
+  it('cleans up cached local-only bookmark when online unsave receives HTTP 404', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Not found' }), { status: 404 }),
+    );
+
+    const result = await executeArticleTriage({
+      articleId: 'local-only-save',
+      action: 'unsave',
+      scope: 'user-1',
+    });
+
+    expect(result).toEqual({ mode: 'online', changed: true });
+    expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
+      'user-1',
+      'local-only-save',
+      'unsave',
+    );
+    expect(mocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Removed from Saved',
+      'success',
+    );
+  });
 });

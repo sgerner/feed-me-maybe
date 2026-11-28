@@ -1,6 +1,7 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import type { OfflineArticle } from '#lib/offline/types.ts';
+import { getServerStateWatermark } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 
 export const load: PageServerLoad = async ({ locals }) => {
@@ -17,5 +18,5 @@ export const load: PageServerLoad = async ({ locals }) => {
   `,
     )
     .all() as OfflineArticle[];
-  return { articles };
+  return { articles, serverStateAt: getServerStateWatermark() };
 };

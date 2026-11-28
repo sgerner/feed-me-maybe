@@ -61,6 +61,7 @@ export interface OfflineArticle {
   heuristic_score?: number | null;
   combined_score?: number | null;
   offline_rank_score?: number | null;
+  local_only?: boolean;
 }
 
 export interface CachedArticle extends OfflineArticle {
@@ -113,6 +114,7 @@ export interface OfflineLibrarySnapshot {
   articles?: OfflineArticle[];
   savedArticles?: OfflineArticle[];
   digests?: OfflineDigest[];
+  serverStateAt?: number | null;
 }
 
 export interface OfflineSyncStatus {

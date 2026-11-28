@@ -154,18 +154,43 @@ rm -f ./data/feed-me-maybe.db-wal ./data/feed-me-maybe.db-shm
 npm run dev
 ```
 
+## Post-Restore Client Reconciliation (IndexedDB)
+
+Authenticated browsers cache a bounded private library (`feed-me-maybe-offline`, capped at `150` unread articles, `100` saved articles, and `8` digests per account) alongside an offline mutation outbox. When you restore an earlier SQLite snapshot and existing browser sessions reconnect, clients reconcile local IndexedDB state automatically using the server's monotonic `serverStateAt` watermark (`GET /api/offline/articles` and `/saved`):
+
+- **Pre-backup articles saved after the backup**: When `serverStateAt` regresses below the browser's recorded watermark (or a queued `save` mutation receives HTTP `404`), the client re-queues `save` mutations for cached bookmarks missing from the restored server state. Because those pre-backup article rows still exist in SQLite, reconnecting replays `POST /api/interactions` and restores `saved = 1` on the server automatically.
+- **Post-backup articles saved after the backup**: Bookmarks and cached full-text HTML bodies for articles ingested after the backup was taken are protected in IndexedDB instead of being evicted by the older server snapshot. They remain readable on `/saved` as local bookmarks while their `save` mutations stay queued in the outbox.
+- **Automatic re-sync on feed polling**: Article IDs are derived deterministically from `feed_id` plus item GUID, link, or title (`generateArticleId`). When subsequent feed polls re-ingest post-backup items still present in upstream RSS/Atom feeds, the queued `save` mutations match the regenerated article IDs and sync `saved = 1` back to SQLite automatically.
+- **Local-only retention for aged-out RSS items**: For security, the server never accepts client-uploaded article HTML. If a post-backup bookmarked item has already aged out of its upstream feed, its title, metadata, and cached full-text body remain available locally in that browser's IndexedDB cache (within the `100`-saved-article limit) until unsaved or until browser site data/sign-out clears private offline storage.
+- **Normal forward sync**: When `serverStateAt` advances or stays equal during routine operation, server-side `unsave` updates remain authoritative and remove stale cached bookmarks as usual.
+
 ## Verifying a Backup
 
-After restoring, verify the database is intact:
+Test backup files against a disposable copy in `/tmp` before or after a restore—never run destructive checks against a live production database or rotate `APP_SECRET` during verification:
 
 ```bash
-# Check database integrity
-docker exec feed-me-maybe node --input-type=module -e "import Database from 'better-sqlite3'; const db = new Database('/app/data/feed-me-maybe.db', { readonly: true }); console.log(db.pragma('integrity_check')); db.close();"
-# Expected result: [{ integrity_check: 'ok' }]
+# Copy the backup to a disposable path first (inside the container or locally)
+docker cp ./feed-me-maybe-20250101.db feed-me-maybe:/tmp/verify-restore.db
 
-# Check table counts
-docker exec feed-me-maybe node --input-type=module -e "import Database from 'better-sqlite3'; const db = new Database('/app/data/feed-me-maybe.db', { readonly: true }); for (const table of ['feeds', 'articles', 'sessions']) console.log(table + ': ' + db.prepare('SELECT COUNT(*) AS count FROM ' + table).get().count); db.close();"
+# Check SQLite integrity, schema version, and core counts on the disposable copy
+docker exec feed-me-maybe node --input-type=module -e "
+import Database from 'better-sqlite3';
+const db = new Database('/tmp/verify-restore.db', { readonly: true });
+console.log('integrity:', db.pragma('integrity_check'));
+console.log('migrations:', db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get());
+for (const table of ['feeds', 'articles', 'sessions']) {
+  console.log(table + ':', db.prepare('SELECT COUNT(*) AS count FROM ' + table).get().count);
+}
+console.log('saved_articles:', db.prepare('SELECT COUNT(*) AS count FROM articles WHERE saved = 1').get().count);
+db.close();
+"
+# Expected integrity result: [{ integrity_check: 'ok' }]
+
+# Clean up the disposable verification copy
+docker exec feed-me-maybe rm -f /tmp/verify-restore.db
 ```
+
+After starting the restored container, you can also run the same read-only integrity check against `/app/data/feed-me-maybe.db` and open `/saved` in a reconnecting browser session to confirm pre-backup saves re-sync and any post-backup bookmarks remain accessible locally.
 
 ## Backup Best Practices
 

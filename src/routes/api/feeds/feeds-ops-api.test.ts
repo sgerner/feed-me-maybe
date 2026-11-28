@@ -377,11 +377,20 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare('SELECT enabled FROM feeds WHERE id = ?').get('b1'),
     ).toEqual({ enabled: 0 });
 
-    // Delete b2 and clean up orphaned job
+    // Delete b2 and clean up orphaned job + return deletedArticleIds
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run('art-b2-del', 'b2', 'https://b2.example/1', 'B2 Art', now, now, now);
     const delRes = await POST(
       requestEvent('POST', { feedIds: ['b2'], action: 'delete' }),
     );
     expect(delRes.status).toBe(200);
+    expect(await delRes.json()).toMatchObject({
+      success: true,
+      action: 'delete',
+      updated: 1,
+      deletedArticleIds: ['art-b2-del'],
+    });
     expect(
       db.prepare("SELECT id FROM jobs WHERE id = 'batch-job-b2'").get(),
     ).toBeUndefined();

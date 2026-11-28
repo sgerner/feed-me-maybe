@@ -149,6 +149,25 @@ export async function putMetaValue(
   await transactionComplete(transaction);
 }
 
+export function serverStateWatermarkKey(scope: string): string {
+  return `server-state-at:${normalizeOfflineScope(scope)}`;
+}
+
+export async function getServerStateWatermark(
+  scope: string,
+): Promise<number | null> {
+  const value = await getMetaValue(serverStateWatermarkKey(scope));
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+export async function putServerStateWatermark(
+  scope: string,
+  serverStateAt: number,
+): Promise<void> {
+  if (!Number.isFinite(serverStateAt) || serverStateAt < 0) return;
+  await putMetaValue(serverStateWatermarkKey(scope), Math.floor(serverStateAt));
+}
+
 export async function clearOfflineStores(): Promise<void> {
   const database = await openOfflineDatabase();
   if (!database) return;

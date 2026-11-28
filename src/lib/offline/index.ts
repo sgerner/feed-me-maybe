@@ -3,16 +3,20 @@ export {
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
+  cacheOfflineSnapshot,
   cacheSavedArticles,
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
+  getCachedSavedArticles,
   reconcileCachedFeed,
+  refreshOfflineArticleBodies,
 } from './store';
 export {
   enqueueOfflineMutation,
   getOfflineSyncStatus,
   installOfflineSync,
+  removeOfflineMutationsForArticles,
   retryBlockedOfflineMutations,
 } from './outbox';
 export { applyMutationToArticle, matchesOfflineVisibility } from './state';

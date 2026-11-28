@@ -44,6 +44,7 @@ export interface ReplayBatchResult {
   retried: number;
   blocked: number;
   conflicts: number;
+  retainedSaves: number;
   stopped: boolean;
   lastError: string | null;
 }
@@ -138,7 +139,9 @@ export async function replayMutationBatch(
   const ready = recovered
     .filter(
       (mutation) =>
-        mutation.state === 'pending' && mutation.nextAttemptAt <= currentTime,
+        mutation.state === 'pending' &&
+        (mutation.nextAttemptAt <= currentTime ||
+          mutation.blockedStatus === 404),
     )
     .slice(0, options.maxMutations ?? Number.POSITIVE_INFINITY);
 
@@ -147,6 +150,7 @@ export async function replayMutationBatch(
   let retried = 0;
   let blocked = 0;
   let conflicts = 0;
+  let retainedSaves = 0;
   let stopped = false;
   let lastError: string | null = null;
 
@@ -169,14 +173,27 @@ export async function replayMutationBatch(
       };
     }
 
-    if (
-      response.ok ||
-      (response.status >= 200 && response.status < 300) ||
-      response.status === 404
-    ) {
+    if (response.ok || (response.status >= 200 && response.status < 300)) {
       removedIds.push(mutation.id);
-      if (response.status !== 404) {
-        synced += 1;
+      synced += 1;
+      continue;
+    }
+
+    if (response.status === 404) {
+      if (mutation.type === 'save') {
+        const attempts = mutation.attempts + 1;
+        byId.set(mutation.id, {
+          ...mutation,
+          attempts,
+          state: 'pending',
+          processingAt: undefined,
+          blockedStatus: 404,
+          nextAttemptAt: currentTime + calculateRetryDelay(attempts),
+          lastError: undefined,
+        });
+        retainedSaves += 1;
+      } else {
+        removedIds.push(mutation.id);
       }
       continue;
     }
@@ -232,6 +249,7 @@ export async function replayMutationBatch(
     retried,
     blocked,
     conflicts,
+    retainedSaves,
     stopped,
     lastError,
   };
@@ -251,7 +269,10 @@ export function requeueBlockedMutations(
       ? {
           ...mutation,
           ...(mutation.state === 'conflict'
-            ? { idempotencyKey: createId('offline-idempotency') }
+            ? {
+                idempotencyKey: createId('offline-idempotency'),
+                queuedAt: now,
+              }
             : {}),
           attempts: 0,
           nextAttemptAt: now,
@@ -406,6 +427,29 @@ export async function enqueueOfflineMutation(
   });
 }
 
+export async function removeOfflineMutationsForArticles(
+  userScope: string,
+  articleIds: string[],
+): Promise<number> {
+  return serializeEnqueue(async () => {
+    const scope = normalizeOfflineScope(userScope);
+    const targetIds = new Set(
+      articleIds
+        .filter((id): id is string => typeof id === 'string')
+        .map((id) => id.trim())
+        .filter(Boolean),
+    );
+    if (targetIds.size === 0) return 0;
+    const existing = await getScopedMutations(scope);
+    const removedIds = existing
+      .filter((mutation) => targetIds.has(mutation.articleId))
+      .map((mutation) => mutation.id);
+    if (removedIds.length === 0) return 0;
+    await replaceRecords('outbox', [], removedIds);
+    return removedIds.length;
+  });
+}
+
 export async function getOfflineMutations(
   userScope: string,
 ): Promise<OfflineMutation[]> {
@@ -475,6 +519,9 @@ async function replayScopedMutations(
     result.updated.filter((mutation) => original.get(mutation.id) !== mutation),
     result.removedIds,
   );
+  if (result.retainedSaves > 0) {
+    await putMetaValue(`save-404-rollback:${scope}`, 1);
+  }
   const remaining = await getOfflineMutations(scope);
   if (result.synced > 0) {
     await putMetaValue(`outbox-last-synced:${scope}`, currentTime);
@@ -584,15 +631,19 @@ export function installOfflineSync(
   let snapshotRefresh: Promise<boolean> | undefined;
   let retryExpiredSession = true;
 
-  const refreshSnapshot = (force = false) => {
-    if (navigator.onLine === false || snapshotRefresh) return;
+  const refreshSnapshot = (force = false): Promise<boolean> => {
+    if (navigator.onLine === false) return Promise.resolve(false);
+    if (snapshotRefresh) return snapshotRefresh;
     const now = Date.now();
-    if (!force && now - lastSnapshotRefreshAt < 5 * 60 * 1_000) return;
+    if (!force && now - lastSnapshotRefreshAt < 5 * 60 * 1_000) {
+      return Promise.resolve(false);
+    }
     lastSnapshotRefreshAt = now;
     snapshotRefresh = refreshOfflineArticleBodies(userScope).catch(() => false);
     void snapshotRefresh.finally(() => {
       snapshotRefresh = undefined;
     });
+    return snapshotRefresh;
   };
 
   const clearRetryTimer = () => {
@@ -628,6 +679,9 @@ export function installOfflineSync(
     void (async () => {
       try {
         await snapshotRefresh;
+        if (forceSnapshot) {
+          await refreshSnapshot(true);
+        }
         if (retryExpiredSession) {
           retryExpiredSession = false;
           await retryUnauthorizedMutations(userScope);
@@ -635,7 +689,11 @@ export function installOfflineSync(
         const result = await replayOfflineMutations(userScope);
         options.onReplay?.(result);
         scheduleRetry(result);
-        refreshSnapshot(forceSnapshot || result.synced > 0);
+        if (result.synced > 0) {
+          void refreshSnapshot(true);
+        } else if (!forceSnapshot) {
+          void refreshSnapshot(false);
+        }
       } finally {
         replaying = false;
       }
@@ -646,6 +704,9 @@ export function installOfflineSync(
   const handleOnline = () => {
     clearRetryTimer();
     replay(true);
+  };
+  const handleReplayWake = () => {
+    replay();
   };
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
@@ -677,6 +738,8 @@ export function installOfflineSync(
   };
 
   window.addEventListener('online', handleOnline);
+  window.addEventListener('feed-me-maybe:new-articles', handleReplayWake);
+  window.addEventListener('feed-me-maybe:replay-outbox', handleReplayWake);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   navigator.serviceWorker?.addEventListener('message', handleWorkerMessage);
   replay(true);
@@ -684,6 +747,8 @@ export function installOfflineSync(
 
   return () => {
     window.removeEventListener('online', handleOnline);
+    window.removeEventListener('feed-me-maybe:new-articles', handleReplayWake);
+    window.removeEventListener('feed-me-maybe:replay-outbox', handleReplayWake);
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     clearRetryTimer();
     navigator.serviceWorker?.removeEventListener(
