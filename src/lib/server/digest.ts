@@ -1613,7 +1613,24 @@ export async function getWeeklyDigestArticles(
   const runGeneration = async (
     flightController: AbortController,
   ): Promise<WeeklyDigestResult> => {
-    const digestClient = aiState.enabled ? await getConfiguredAiClient() : null;
+    let digestClient: Awaited<ReturnType<typeof getConfiguredAiClient>> = null;
+    if (aiState.enabled) {
+      try {
+        digestClient = await getConfiguredAiClient();
+      } catch (error) {
+        if (
+          flightController.signal.aborted ||
+          (error instanceof Error && error.name === 'AbortError')
+        ) {
+          throw error;
+        }
+        console.warn(
+          '[digest] AI client initialization failed; using deterministic fallback',
+          error,
+        );
+        digestClient = null;
+      }
+    }
     const { raw, source } = await buildWeeklyDigestRaw(
       allArticles,
       now,
