@@ -7,8 +7,10 @@ import {
   isCloudflareChallenge,
   isGarbageContent,
   isJinaErrorPayload,
+  PublisherFetchError,
   validateCssSelector,
 } from './archive';
+import { buildArticleAnalysisPrompt } from './ai/prompts';
 
 vi.mock('node:dns/promises', () => ({
   default: {
@@ -223,5 +225,161 @@ describe('archive fetching safety and challenge detection', () => {
     );
     expect(ssrfBlocked).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('prunes hidden DOM subtrees, closed dialogs, navs, and buttons in extractWithCssSelector while keeping tables and short notes intact for AI prompts', () => {
+    const hiddenBoilerplate =
+      'Hidden subscriber modal boilerplate copy. '.repeat(45);
+    const html = `<!doctype html>
+      <html>
+        <head><title>Storage Engine Latency Report</title></head>
+        <body>
+          <div class="post-content">
+            <dialog>
+              <h2>Subscribe to unlock premium research</h2>
+              <p>${hiddenBoilerplate}</p>
+            </dialog>
+            <div hidden>
+              <p>${'Hidden drawer promo text. '.repeat(30)}</p>
+            </div>
+            <aside aria-hidden="true">
+              <p>${'Decorative aria-hidden banner text. '.repeat(30)}</p>
+            </aside>
+            <div style="color: #222; display: none !important">
+              <p>${'Inline display-none paywall stub. '.repeat(30)}</p>
+            </div>
+            <span style="visibility: hidden">Invisible badge label</span>
+            <nav class="article-toc">
+              <a href="#benchmarks">Jump to benchmarks</a>
+              <a href="#appendix">Jump to appendix</a>
+            </nav>
+            <div role="navigation">Home / Systems / Storage</div>
+            <div class="share-toolbar">
+              <button type="button">Copy article link</button>
+              <button>Share to Mastodon</button>
+            </div>
+            <p>Brief editor note.</p>
+            <p>Write-ahead log batching cut tail latency by coalescing fsync boundaries across concurrent NVMe queues without sacrificing durability.</p>
+            <dialog open>
+              <p>Open callout note retained for readers.</p>
+            </dialog>
+            <table>
+              <thead>
+                <tr><th>Workload</th><th>p99 Latency</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>Sequential WAL</td><td>1.8ms</td></tr>
+                <tr><td>Mixed Read/Write</td><td>4.2ms</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </body>
+      </html>`;
+
+    const extracted = extractWithCssSelector(
+      html,
+      'https://93.184.216.34/reports/wal-latency',
+      '.post-content',
+    );
+    expect(extracted).not.toBeNull();
+    const content = extracted!.content;
+
+    // Excluded hidden / chrome nodes are completely absent
+    expect(content).not.toContain('Subscribe to unlock premium research');
+    expect(content).not.toContain('Hidden subscriber modal boilerplate');
+    expect(content).not.toContain('Hidden drawer promo text');
+    expect(content).not.toContain('Decorative aria-hidden banner text');
+    expect(content).not.toContain('Inline display-none paywall stub');
+    expect(content).not.toContain('Invisible badge label');
+    expect(content).not.toContain('Jump to benchmarks');
+    expect(content).not.toContain('Home / Systems / Storage');
+    expect(content).not.toContain('Copy article link');
+    expect(content).not.toContain('Share to Mastodon');
+
+    // Visible prose, short notes, open dialogs, and structured tables remain intact
+    expect(content).toContain('Brief editor note.');
+    expect(content).toContain(
+      'Write-ahead log batching cut tail latency by coalescing fsync boundaries',
+    );
+    expect(content).toContain('Open callout note retained for readers.');
+    expect(content).toContain('<table>');
+    expect(content).toContain('<th>Workload</th>');
+    expect(content).toContain('<td>1.8ms</td>');
+    expect(content).toContain('<td>Mixed Read/Write</td>');
+
+    // Verify the 1,600-character AI analysis prompt window receives clean prose + table text
+    const prompt = buildArticleAnalysisPrompt({
+      title: 'Storage Engine Latency Report',
+      summary: 'Brief editor note.',
+      content,
+    });
+    expect(prompt).toContain('Write-ahead log batching cut tail latency');
+    expect(prompt).toContain('Sequential WAL');
+    expect(prompt).toContain('1.8ms');
+    expect(prompt).not.toContain('Subscribe to unlock');
+    expect(prompt).not.toContain('Copy article link');
+  });
+
+  it('throws temporary PublisherFetchError on HTTP 503/429 and transient failures while returning null on 404/403', async () => {
+    const retryAfterSec = 45;
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('Service Unavailable', {
+          status: 503,
+          headers: { 'content-type': 'text/html' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('Too Many Requests', {
+          status: 429,
+          headers: {
+            'content-type': 'text/html',
+            'retry-after': String(retryAfterSec),
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('Not Found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('Forbidden', {
+          status: 403,
+          headers: { 'content-type': 'text/html' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      fetchPublisherArticle('https://93.184.216.34/transient-503'),
+    ).rejects.toMatchObject({
+      name: 'PublisherFetchError',
+      status: 503,
+      temporary: true,
+    });
+
+    const before429 = Date.now();
+    let caught429: unknown;
+    try {
+      await fetchPublisherArticle('https://93.184.216.34/rate-limited');
+    } catch (error) {
+      caught429 = error;
+    }
+    expect(caught429).toBeInstanceOf(PublisherFetchError);
+    expect((caught429 as PublisherFetchError).status).toBe(429);
+    expect((caught429 as PublisherFetchError).temporary).toBe(true);
+    expect((caught429 as PublisherFetchError).retryAt).toBeGreaterThanOrEqual(
+      before429 + (retryAfterSec - 1) * 1000,
+    );
+
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/missing-404'),
+    ).toBeNull();
+    expect(
+      await fetchPublisherArticle('https://93.184.216.34/blocked-403'),
+    ).toBeNull();
   });
 });

@@ -15,6 +15,7 @@ import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
   deleteJobsForFeeds,
+  enqueueCrawlWorkForFeeds,
   enqueueFeedFetch,
   FEED_FETCH_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
@@ -85,6 +86,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let nextEnabled = Boolean(existing.enabled);
   let useProxyChanged = false;
   let fullTextDisabledNow = false;
+  let fullTextEnabledNow = false;
   let reEnabled = false;
   let pollIntervalChanged = false;
 
@@ -152,6 +154,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     fullTextDisabledNow =
       Boolean(existing.fetch_full_text) && !body.fetch_full_text;
+    fullTextEnabledNow = !existing.fetch_full_text && body.fetch_full_text;
     updates.push('fetch_full_text = ?');
     values.push(body.fetch_full_text ? 1 : 0);
   }
@@ -325,6 +328,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else if (fullTextDisabledNow) {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
+        } else if (fullTextEnabledNow && nextEnabled) {
+          enqueueCrawlWorkForFeeds([params.id], { db, now });
         }
 
         if (urlChanged) {
@@ -374,7 +379,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     return Response.json({ error: 'Failed to update feed' }, { status: 500 });
   }
 
-  if ((urlChanged || useProxyChanged || reEnabled) && nextEnabled) {
+  if (
+    (urlChanged ||
+      useProxyChanged ||
+      reEnabled ||
+      fullTextDisabledNow ||
+      fullTextEnabledNow) &&
+    nextEnabled
+  ) {
     wakePoller();
   } else if (pollIntervalChanged && nextEnabled) {
     scheduleNextPoll();

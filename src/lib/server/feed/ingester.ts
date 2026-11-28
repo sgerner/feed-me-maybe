@@ -35,9 +35,12 @@ import { broadcast } from '#lib/server/realtime.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import {
+  canRetryArticleCrawlJob,
   enqueueAiProcess,
   enqueueArticleCrawl,
   enqueueJevProcess,
+  hasUnupgradedArticleBody,
+  type ExistingCrawlJobSummary,
 } from '#lib/server/feed/job-queue.ts';
 import { normalizeFeedUrl } from '#lib/server/feed-management.ts';
 import crypto from 'node:crypto';
@@ -843,23 +846,52 @@ export function commitFetchedFeedResult(options: {
       let existingVisible =
         !existing.hidden && !existing.rejected && !existing.thumbs_down;
 
-      if (queueFullTextCrawl && existingVisible && !existing.read) {
-        const hasPriorCrawl = db
+      let hasActiveCrawl = false;
+      if (queueFullTextCrawl && existingVisible) {
+        const crawlRows = db
           .prepare(
-            `SELECT 1 FROM jobs
+            `SELECT status, result, completed_at, created_at FROM jobs
              WHERE type = 'article_crawl'
                AND CASE WHEN json_valid(payload) = 1
                         THEN json_extract(payload, '$.articleId') END = ?
-             LIMIT 1`,
+             ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC`,
           )
-          .get(existing.id);
-        if (!hasPriorCrawl) {
+          .all(existing.id) as ExistingCrawlJobSummary[];
+
+        hasActiveCrawl = crawlRows.some(
+          (row) => row.status === 'queued' || row.status === 'processing',
+        );
+
+        if (
+          !hasActiveCrawl &&
+          !existing.read &&
+          canRetryArticleCrawlJob(crawlRows, {
+            now: batchFetchedAt,
+            source: 'poll',
+          })
+        ) {
           const currentRow = readExistingContent.get(existing.id) as
             { content: string | null } | undefined;
-          const currentPlainLen = stripHtml(currentRow?.content || '').length;
-          const summaryPlainLen = stripHtml(existing.summary || '').length;
-          if (currentPlainLen <= summaryPlainLen) {
-            enqueueArticleCrawl(existing.id, { feedId });
+          const incomingLengths = [
+            stripHtml(rawBodies ? rawBodies.rawSummary : item.summary || '')
+              .length,
+            stripHtml(rawBodies ? rawBodies.rawContent : item.content || '')
+              .length,
+          ];
+          if (
+            hasUnupgradedArticleBody(
+              currentRow?.content,
+              existing.summary,
+              incomingLengths,
+            )
+          ) {
+            const queuedCrawl = enqueueArticleCrawl(existing.id, {
+              feedId,
+              now: batchFetchedAt,
+            });
+            if (queuedCrawl) {
+              hasActiveCrawl = true;
+            }
           }
         }
       }
@@ -908,10 +940,13 @@ export function commitFetchedFeedResult(options: {
         }
         updateHeuristicScore(existing.id);
         refreshCombinedScore(existing.id);
-        if (existingVisible) rankingArticleIds.add(existing.id);
+        if (existingVisible && !hasActiveCrawl) {
+          rankingArticleIds.add(existing.id);
+        }
       }
 
       const shouldQueueAi =
+        !hasActiveCrawl &&
         queueAi &&
         existingVisible &&
         rankingInputChanged &&
@@ -1020,11 +1055,15 @@ export function commitFetchedFeedResult(options: {
         !visibility?.hidden &&
         !visibility?.rejected &&
         !visibility?.thumbs_down;
+      let crawlQueued = false;
       if (isVisible && queueFullTextCrawl) {
-        enqueueArticleCrawl(articleId, { feedId });
+        crawlQueued = Boolean(
+          enqueueArticleCrawl(articleId, { feedId, now: batchFetchedAt }),
+        );
       }
       if (
         isVisible &&
+        !crawlQueued &&
         queueAi &&
         hasArticleAnalysisText(sanitizedSummary, sanitizedContent)
       ) {
@@ -1038,7 +1077,7 @@ export function commitFetchedFeedResult(options: {
       if (newArticle) webhookArticles.push(newArticle);
 
       newArticleIds.push(articleId);
-      if (isVisible) rankingArticleIds.add(articleId);
+      if (isVisible && !crawlQueued) rankingArticleIds.add(articleId);
       const inserted: ExistingArticle = {
         id: articleId,
         url: normalizedUrl,

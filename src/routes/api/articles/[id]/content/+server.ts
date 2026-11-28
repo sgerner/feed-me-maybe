@@ -37,11 +37,16 @@ export const POST: RequestHandler = async ({ locals, params }) => {
   if (!article)
     return Response.json({ error: 'Article not found' }, { status: 404 });
 
-  const result = await fetchPublisherArticle(
-    article.external_url || article.url,
-    article.use_proxy ? getConfiguredProxyBaseUrl() : undefined,
-    article.css_selector || undefined,
-  );
+  let result: Awaited<ReturnType<typeof fetchPublisherArticle>>;
+  try {
+    result = await fetchPublisherArticle(
+      article.external_url || article.url,
+      article.use_proxy ? getConfiguredProxyBaseUrl() : undefined,
+      article.css_selector || undefined,
+    );
+  } catch {
+    result = null;
+  }
   if (!result?.content) {
     return Response.json(
       { error: 'The publisher did not return readable article text.' },
@@ -102,6 +107,7 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     ).run(params.id);
     settleArticleCrawlJob(params.id, 'completed', {
       feedId: article.feed_id,
+      recordIfMissing: true,
       result: { upgraded: true, source: 'manual' },
     });
     refreshRankingAfterProfileMutation(params.id);

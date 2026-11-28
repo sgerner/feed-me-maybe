@@ -879,4 +879,218 @@ describe('feed ingester identity and duplicate handling', () => {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
     }
   });
+
+  it('queues article_crawl jobs only when ingesting 4 stubs on a fetch_full_text feed and leaves all 4 jev_process slots open', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { DEFAULT_JEV_QUEUE_CAPACITY, enqueueJevProcess } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const prevAppSecret = process.env.APP_SECRET;
+    const prevJevKey = process.env.JEV_API_KEY;
+    process.env.APP_SECRET ||= '0123456789abcdef0123456789abcdef';
+    process.env.JEV_API_KEY = 'test-systemone-key';
+
+    try {
+      const { encrypt } = await import('#lib/server/ai/crypto.ts');
+      const creds = encrypt(JSON.stringify({ apiKey: 'fixture-ai-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, enabled, api_key_encrypted, api_key_nonce, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)',
+      ).run(
+        'provider-crawl-defer',
+        'test-provider',
+        'test-model',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+      ).run('feed-4-stubs', 'https://example.com/4-stubs.xml', now, now);
+
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [1, 2, 3, 4].map((idx) => ({
+          guid: `stub-${idx}`,
+          url: `https://example.com/4-stubs/${idx}`,
+          title: `Stub Story ${idx}`,
+          summary: `Short stub teaser ${idx}.`,
+          content: `<p>Short stub teaser ${idx}.</p>`,
+          categories: [],
+        })),
+      });
+
+      const res = await ingestFeed({ feedId: 'feed-4-stubs' });
+      expect(res.success).toBe(true);
+      expect(res.articlesNew).toBe(4);
+
+      const jobCounts = db
+        .prepare(
+          'SELECT type, COUNT(*) AS count FROM jobs GROUP BY type ORDER BY type ASC',
+        )
+        .all();
+      expect(jobCounts).toEqual([{ type: 'article_crawl', count: 4 }]);
+
+      // Also verify when AI is off and ranking is active: all 4 Jev queue slots remain available
+      db.prepare('DELETE FROM provider_configs').run();
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?), (?, ?, 1, 0, ?, ?)',
+      ).run(
+        'feed-4-stubs-noai',
+        'https://example.com/4-stubs-noai.xml',
+        now,
+        now,
+        'feed-regular',
+        'https://example.com/regular.xml',
+        now,
+        now,
+      );
+
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [1, 2, 3, 4].map((idx) => ({
+          guid: `noai-stub-${idx}`,
+          url: `https://example.com/4-stubs-noai/${idx}`,
+          title: `No-AI Stub ${idx}`,
+          summary: `Stub summary ${idx}.`,
+          content: `<p>Stub summary ${idx}.</p>`,
+          categories: [],
+        })),
+      });
+      await ingestFeed({ feedId: 'feed-4-stubs-noai' });
+
+      const jevAfterCrawledIngest = db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'jev_process'")
+        .pluck()
+        .get() as number;
+      expect(jevAfterCrawledIngest).toBe(0);
+
+      // Prove all 4 Jev slots are open by queueing 4 ordinary articles into jev_process
+      for (let i = 1; i <= DEFAULT_JEV_QUEUE_CAPACITY; i++) {
+        db.prepare(
+          'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        ).run(
+          `reg-art-${i}`,
+          'feed-regular',
+          `https://example.com/regular/${i}`,
+          `Regular ${i}`,
+          now,
+          now,
+          now,
+        );
+        expect(
+          enqueueJevProcess(`reg-art-${i}`, { feedId: 'feed-regular', now }),
+        ).not.toBeNull();
+      }
+    } finally {
+      if (prevAppSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevAppSecret;
+      if (prevJevKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = prevJevKey;
+    }
+  });
+
+  it('crawls existing 694-character teasers on feed refresh and retries transient failed crawls only after cooldown expires', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { FAILED_ARTICLE_CRAWL_COOLDOWN_MS } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // Exact 694-character plain-text teaser
+    const baseSentence =
+      'Distributed consensus protocols balance quorum latency against leader failover overhead across WAN regions. ';
+    const teaser694 = baseSentence.repeat(7).slice(0, 694);
+    expect(teaser694.length).toBe(694);
+    const truncatedSummary500 = teaser694.slice(0, 500).trim();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+    ).run('feed-long-teaser', 'https://example.com/long-teaser.xml', now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, fetched_at, created_at, updated_at)
+       VALUES ('art-694', 'feed-long-teaser', 'guid-694', 'https://example.com/posts/694', '694 Char Teaser Post', ?, ?, 0, ?, ?, ?),
+              ('art-cooldown', 'feed-long-teaser', 'guid-cooldown', 'https://example.com/posts/cooldown', 'Cooldown Post', 'Short teaser.', '<p>Short teaser.</p>', 0, ?, ?, ?)`,
+    ).run(
+      truncatedSummary500,
+      `<p>${teaser694}</p>`,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+    );
+
+    // Recent transient failure (inside cooldown window) for art-cooldown
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('failed-recent', 'article_crawl', 'failed', ?, ?, 2, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-cooldown', feedId: 'feed-long-teaser' }),
+      JSON.stringify({ temporary: true, source: 'worker' }),
+      now - 60_000,
+      now - 90_000,
+    );
+
+    const feedItems = [
+      {
+        guid: 'guid-694',
+        url: 'https://example.com/posts/694',
+        title: '694 Char Teaser Post',
+        summary: truncatedSummary500,
+        content: `<p>${teaser694}</p>`,
+        categories: [],
+      },
+      {
+        guid: 'guid-cooldown',
+        url: 'https://example.com/posts/cooldown',
+        title: 'Cooldown Post',
+        summary: 'Short teaser.',
+        content: '<p>Short teaser.</p>',
+        categories: [],
+      },
+    ];
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: feedItems,
+    });
+    await ingestFeed({ feedId: 'feed-long-teaser' });
+
+    // 694-char teaser queued for crawl; recent transient failure still cooling down
+    const queuedFirst = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      )
+      .all();
+    expect(queuedFirst).toEqual([{ article_id: 'art-694' }]);
+
+    // Expire the failed-crawl cooldown and poll again -> art-cooldown is re-queued
+    db.prepare('UPDATE jobs SET completed_at = ? WHERE id = ?').run(
+      Date.now() - FAILED_ARTICLE_CRAWL_COOLDOWN_MS - 1_000,
+      'failed-recent',
+    );
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: feedItems,
+    });
+    await ingestFeed({ feedId: 'feed-long-teaser' });
+
+    const queuedAfterCooldown = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl' AND status = 'queued' ORDER BY article_id ASC",
+      )
+      .all();
+    expect(queuedAfterCooldown).toEqual([
+      { article_id: 'art-694' },
+      { article_id: 'art-cooldown' },
+    ]);
+  });
 });

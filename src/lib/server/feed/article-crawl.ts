@@ -1,11 +1,8 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
-import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { fetchPublisherArticle } from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
-import {
-  enqueueAiProcess,
-  enqueueJevProcess,
-} from '#lib/server/feed/job-queue.ts';
+import { enqueuePostCrawlEnrichment } from '#lib/server/feed/job-queue.ts';
+import { SafeFetchError } from '#lib/server/network.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
@@ -40,6 +37,8 @@ export type ArticleCrawlOutcome =
       status: 'failed';
       upgraded: false;
       error: string;
+      temporary?: boolean;
+      retryAt?: number;
     };
 
 type ArticleCrawlRow = {
@@ -102,8 +101,13 @@ export async function crawlAndSaveArticleFullText(
     return { status: 'skipped', upgraded: false, reason: 'article_not_found' };
   }
 
+  const commitNow = options.now ?? Date.now();
   if (!options.interactive) {
     if (!initial.feed_enabled || !initial.feed_fetch_full_text) {
+      enqueuePostCrawlEnrichment(articleId, {
+        feedId: initial.feed_id,
+        now: commitNow,
+      });
       return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
     }
     if (
@@ -122,6 +126,7 @@ export async function crawlAndSaveArticleFullText(
       status: 'failed',
       upgraded: false,
       error: 'Article has no publisher URL',
+      temporary: false,
     };
   }
 
@@ -129,22 +134,52 @@ export async function crawlAndSaveArticleFullText(
     ? getConfiguredProxyBaseUrl()
     : undefined;
   const cssSelector = initial.feed_css_selector?.trim() || undefined;
-  const extracted = await fetchPublisherArticle(
-    targetUrl,
-    proxyBaseUrl,
-    cssSelector,
-  );
+  let extracted: Awaited<ReturnType<typeof fetchPublisherArticle>>;
+  try {
+    extracted = await fetchPublisherArticle(
+      targetUrl,
+      proxyBaseUrl,
+      cssSelector,
+    );
+  } catch (err: unknown) {
+    const errorObj =
+      err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+    const isPermanentSafeFetch =
+      err instanceof SafeFetchError && err.code !== 'dns_failure';
+    const temporary = isPermanentSafeFetch
+      ? false
+      : errorObj && typeof errorObj.temporary === 'boolean'
+        ? errorObj.temporary
+        : true;
+    const retryAt =
+      errorObj &&
+      typeof errorObj.retryAt === 'number' &&
+      Number.isFinite(errorObj.retryAt)
+        ? errorObj.retryAt
+        : undefined;
+    const message =
+      err instanceof Error && err.message
+        ? err.message
+        : 'Failed to fetch article from publisher';
+    return {
+      status: 'failed',
+      upgraded: false,
+      error: message,
+      temporary,
+      ...(retryAt !== undefined ? { retryAt } : {}),
+    };
+  }
   if (!extracted || !extracted.content?.trim()) {
     return {
       status: 'failed',
       upgraded: false,
       error: 'Failed to extract full text from publisher',
+      temporary: false,
     };
   }
 
   const extractedPlainLength = stripHtml(extracted.content).length;
   const queueAi = isAiProcessingConfigured();
-  const commitNow = options.now ?? Date.now();
 
   const txResult = db
     .transaction(() => {
@@ -314,15 +349,16 @@ export async function crawlAndSaveArticleFullText(
     })
     .immediate();
 
-  if (txResult.outcome.upgraded && txResult.shouldQueueScoring) {
-    if (
-      queueAi &&
-      hasArticleAnalysisText(txResult.summary, txResult.outcome.content)
-    ) {
-      enqueueAiProcess(articleId, { feedId: txResult.feedId, now: commitNow });
-    } else {
-      enqueueJevProcess(articleId, { feedId: txResult.feedId, now: commitNow });
-    }
+  if (
+    txResult.outcome.status === 'upgraded' ||
+    txResult.outcome.status === 'unchanged' ||
+    (txResult.outcome.status === 'skipped' &&
+      txResult.outcome.reason === 'feed_inactive')
+  ) {
+    enqueuePostCrawlEnrichment(articleId, {
+      feedId: txResult.feedId,
+      now: commitNow,
+    });
   }
 
   return txResult.outcome;

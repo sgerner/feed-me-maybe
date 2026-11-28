@@ -8,7 +8,10 @@ import { getDb } from '#lib/server/db/index.ts';
 import { crawlAndSaveArticleFullText } from '#lib/server/feed/article-crawl.ts';
 import {
   ARTICLE_CRAWL_JOB_TYPE,
+  canRetryArticleCrawlJob,
+  hasUnupgradedArticleBody,
   settleArticleCrawlJob,
+  type ExistingCrawlJobSummary,
 } from '#lib/server/feed/job-queue.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
@@ -47,25 +50,31 @@ function shouldExtractImmediatelyInAppMode(
   const existingJobs = db
     .prepare(
       `
-        SELECT status FROM jobs
+        SELECT status, result, completed_at, created_at FROM jobs
         WHERE type = ?
           AND CASE WHEN json_valid(payload) = 1
                    THEN json_extract(payload, '$.articleId') END = ?
-        ORDER BY created_at DESC
+        ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC
       `,
     )
-    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{ status: string }>;
+    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as ExistingCrawlJobSummary[];
 
   if (existingJobs.some((job) => job.status === 'queued')) {
     return true;
   }
   if (
     existingJobs.some(
-      (job) =>
-        job.status === 'processing' ||
-        job.status === 'completed' ||
-        job.status === 'failed',
+      (job) => job.status === 'processing' || job.status === 'completed',
     )
+  ) {
+    return false;
+  }
+  if (
+    existingJobs.some((job) => job.status === 'failed') &&
+    !canRetryArticleCrawlJob(existingJobs, {
+      now: Date.now(),
+      source: 'app_open',
+    })
   ) {
     return false;
   }
@@ -74,9 +83,10 @@ function shouldExtractImmediatelyInAppMode(
     return false;
   }
 
-  const contentLength = stripHtmlText(article.content).length;
-  const summaryLength = stripHtmlText(article.summary).length;
-  return contentLength <= summaryLength;
+  return hasUnupgradedArticleBody(
+    typeof article.content === 'string' ? article.content : '',
+    typeof article.summary === 'string' ? article.summary : '',
+  );
 }
 
 export const load: PageServerLoad = async ({ params, locals, url }) => {
@@ -128,6 +138,14 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
           upgraded: outcome.upgraded,
           status: outcome.status,
           source: 'app_open',
+          ...(outcome.status === 'failed'
+            ? {
+                temporary: outcome.temporary === true,
+                ...(outcome.retryAt !== undefined
+                  ? { retryAt: outcome.retryAt }
+                  : {}),
+              }
+            : {}),
         },
         ...(outcome.status === 'failed' ? { errorMessage: outcome.error } : {}),
       },
@@ -209,6 +227,11 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
             Date.now(),
             params.id,
           );
+          settleArticleCrawlJob(params.id, 'completed', {
+            feedId: String(article.feed_id || ''),
+            recordIfMissing: true,
+            result: { upgraded: true, source: 'archive' },
+          });
         }
       } else {
         archiveFailed = true;

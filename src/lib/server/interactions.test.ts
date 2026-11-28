@@ -477,4 +477,121 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('retries transiently failed crawls and crawls 694-character teasers on reader open in app mode while respecting permanent crawl tombstones', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?, ?)',
+    ).run(
+      'feed-reader-recovery',
+      'https://example.com/recovery.xml',
+      'Reader Recovery Feed',
+      '.article-body',
+      'app',
+      now,
+      now,
+    );
+
+    const teaser694 =
+      'Zero-copy packet rings eliminate redundant kernel-to-userspace buffers under sustained burst traffic. '
+        .repeat(7)
+        .slice(0, 694);
+    expect(teaser694.length).toBe(694);
+
+    db.prepare(
+      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+       VALUES ('art-transient-failed', 'feed-reader-recovery', 'https://example.com/transient-story', 'Transient Story', 'Short teaser.', '<p>Short teaser.</p>', 0, ?, ?, ?),
+              ('art-permanent-failed', 'feed-reader-recovery', 'https://example.com/permanent-story', 'Permanent Story', 'Short teaser.', '<p>Short teaser.</p>', 0, ?, ?, ?),
+              ('art-reader-694', 'feed-reader-recovery', 'https://example.com/694-story', '694 Reader Story', ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      now,
+      now,
+      now,
+      now - 1,
+      now,
+      now,
+      teaser694.slice(0, 500).trim(),
+      `<p>${teaser694}</p>`,
+      now - 2,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-transient-fail', 'article_crawl', 'failed', ?, ?, 2, 2, ?, ?),
+              ('job-permanent-fail', 'article_crawl', 'failed', ?, ?, 1, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-transient-failed',
+        feedId: 'feed-reader-recovery',
+      }),
+      JSON.stringify({ temporary: true, source: 'worker' }),
+      now - 5_000,
+      now - 35_000,
+      JSON.stringify({
+        articleId: 'art-permanent-failed',
+        feedId: 'feed-reader-recovery',
+      }),
+      JSON.stringify({ temporary: false, source: 'worker' }),
+      now - 5_000,
+      now - 5_000,
+    );
+
+    const spy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url) => ({
+        title: 'Recovered Full Story',
+        content: `<p>${teaser694} Full publisher body recovered on reader open for ${url} with complete technical details.</p>`,
+        imageUrl: undefined,
+      }));
+
+    try {
+      // 1. Transiently failed crawl retries immediately on reader open and settles the failed job to completed
+      const recovered = (await load({
+        params: { id: 'art-transient-failed' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-transient-failed?mode=app'),
+      } as never)) as { article: { content: string } };
+      expect(recovered.article.content).toContain(
+        'Full publisher body recovered on reader open',
+      );
+      expect(
+        db
+          .prepare("SELECT status FROM jobs WHERE id = 'job-transient-fail'")
+          .get(),
+      ).toEqual({ status: 'completed' });
+
+      // 2. Permanently failed crawl does NOT re-fetch on reader open
+      spy.mockClear();
+      await load({
+        params: { id: 'art-permanent-failed' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-permanent-failed?mode=app'),
+      } as never);
+      expect(spy).not.toHaveBeenCalled();
+
+      // 3. 694-character teaser (with 500-char truncated summary and no prior crawl job) extracts full text on reader open
+      const loaded694 = (await load({
+        params: { id: 'art-reader-694' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-reader-694?mode=app'),
+      } as never)) as { article: { content: string } };
+      expect(spy).toHaveBeenCalledWith(
+        'https://example.com/694-story',
+        undefined,
+        '.article-body',
+      );
+      expect(loaded694.article.content).toContain(
+        'Full publisher body recovered on reader open',
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

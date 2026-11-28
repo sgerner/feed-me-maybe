@@ -1950,4 +1950,298 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('chains crawl -> AI enrichment -> SystemOne ranking once per article (<= 1.0 Jev calls/article) and falls back to Jev directly when AI is off', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { markArticleForRankingRefresh } =
+      await import('#lib/server/ranking-freshness.ts');
+    const {
+      DEFAULT_JEV_QUEUE_CAPACITY,
+      enqueueArticleCrawl,
+      getJob,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 95_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-staged-chain',
+      'https://staged-chain.example/rss',
+      'Staged Chain Feed',
+      '.post-body',
+      now,
+      now,
+    );
+
+    const articleIds = ['staged-1', 'staged-2', 'staged-3', 'staged-4'];
+    for (let i = 0; i < articleIds.length; i++) {
+      const id = articleIds[i];
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        'feed-staged-chain',
+        `https://staged-chain.example/items/${id}`,
+        `Story ${id}`,
+        `Teaser for ${id}.`,
+        `<p>Teaser for ${id}.</p>`,
+        now - i,
+        now,
+        now,
+      );
+      enqueueArticleCrawl(id, { feedId: 'feed-staged-chain', now });
+    }
+
+    // All 4 Jev queue slots remain open while crawl jobs are queued
+    const activeJevBefore = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'jev_process' AND status IN ('queued', 'processing')",
+      )
+      .pluck()
+      .get() as number;
+    expect(DEFAULT_JEV_QUEUE_CAPACITY - activeJevBefore).toBe(4);
+
+    const callOrder: string[] = [];
+    const jevCallsByArticle = new Map<string, number>();
+
+    const fetchPubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url) => {
+        const id = url.split('/').pop()!;
+        callOrder.push(`crawl:${id}`);
+        return {
+          title: `Story ${id}`,
+          content: `<p>Teaser for ${id}. Full publisher technical deep dive for ${id} with extensive benchmark methodology and analysis.</p>`,
+          imageUrl: undefined,
+        };
+      });
+
+    aiMocks.processArticle.mockImplementation(async (articleId?: string) => {
+      if (!articleId) return;
+      callOrder.push(`ai:${articleId}`);
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES (?, ?, ?, 'ready', ?, ?)
+         ON CONFLICT(article_id) DO UPDATE SET summary = excluded.summary, analysis_status = 'ready', processed_at = excluded.processed_at`,
+      ).run(
+        `meta-${articleId}`,
+        articleId,
+        `AI summary ${articleId}`,
+        now,
+        now,
+      );
+      markArticleForRankingRefresh(articleId, 1, now);
+    });
+
+    jevMocks.processJevArticle.mockImplementation(
+      async (articleId?: string) => {
+        if (!articleId) return;
+        callOrder.push(`jev:${articleId}`);
+        jevCallsByArticle.set(
+          articleId,
+          (jevCallsByArticle.get(articleId) ?? 0) + 1,
+        );
+        db.prepare(
+          'UPDATE articles SET jev_score = 0.85, jev_processed_at = ?, ranking_refreshed_at = ? WHERE id = ?',
+        ).run(now, now, articleId);
+        db.prepare(
+          'DELETE FROM ranking_refresh_queue WHERE article_id = ?',
+        ).run(articleId);
+      },
+    );
+
+    try {
+      await runDueJobs({ now: now + 20, maxJobs: 16 });
+
+      expect(aiMocks.processArticle).toHaveBeenCalledTimes(4);
+      expect(jevMocks.processJevArticle).toHaveBeenCalledTimes(4);
+
+      for (const id of articleIds) {
+        expect(jevCallsByArticle.get(id)).toBe(1);
+        const crawlIdx = callOrder.indexOf(`crawl:${id}`);
+        const aiIdx = callOrder.indexOf(`ai:${id}`);
+        const jevIdx = callOrder.indexOf(`jev:${id}`);
+        expect(crawlIdx).toBeGreaterThanOrEqual(0);
+        expect(aiIdx).toBeGreaterThan(crawlIdx);
+        expect(jevIdx).toBeGreaterThan(aiIdx);
+      }
+
+      // Also verify direct Jev scheduling when AI enrichment is disabled
+      db.prepare('DELETE FROM provider_configs').run();
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES ('staged-no-ai', 'feed-staged-chain', 'https://staged-chain.example/items/staged-no-ai', 'No AI Story', 'Short teaser.', '<p>Short teaser.</p>', ?, ?, ?)`,
+      ).run(now + 30, now + 30, now + 30);
+      const noAiCrawl = enqueueArticleCrawl('staged-no-ai', {
+        feedId: 'feed-staged-chain',
+        now: now + 30,
+      })!;
+
+      await runDueJobs({ now: now + 40, maxJobs: 8 });
+      expect(getJob(noAiCrawl.id)?.status).toBe('completed');
+      expect(jevCallsByArticle.get('staged-no-ai')).toBe(1);
+      expect(aiMocks.processArticle).toHaveBeenCalledTimes(4);
+    } finally {
+      fetchPubSpy.mockRestore();
+    }
+  });
+
+  it('schedules attempt 2 with backoff on HTTP 503/429 during article_crawl and triggers fallback teaser enrichment when attempt 2 fails', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { PublisherFetchError } = archiveMod;
+    const { markArticleForRankingRefresh } =
+      await import('#lib/server/ranking-freshness.ts');
+    const {
+      DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+      DEFAULT_RETRY_BASE_MS,
+      enqueueArticleCrawl,
+      getJob,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 100_000_000;
+
+    db.prepare(
+      "INSERT INTO feeds (id, url, title, enabled, fetch_full_text, error_count, last_error, last_fetch_status, created_at, updated_at) VALUES (?, ?, ?, 1, 1, 0, '', 'success', ?, ?)",
+    ).run(
+      'feed-crawl-retry',
+      'https://crawl-retry.example/rss',
+      'Retry Crawl Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-503-exhaust', 'feed-crawl-retry', 'https://crawl-retry.example/503', 'Transient 503 Post', 'Fallback teaser summary.', '<p>Fallback teaser summary.</p>', ?, ?, ?),
+              ('art-429-recover', 'feed-crawl-retry', 'https://crawl-retry.example/429', 'Rate Limited 429 Post', 'Rate limited teaser.', '<p>Rate limited teaser.</p>', ?, ?, ?)`,
+    ).run(now, now, now, now - 1, now, now);
+
+    let attempts429 = 0;
+    const retryAfter429 = now + 45_000;
+    const fetchPubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url) => {
+        if (url.endsWith('/503')) {
+          throw new PublisherFetchError('Publisher returned HTTP 503', {
+            status: 503,
+            temporary: true,
+          });
+        }
+        attempts429 += 1;
+        if (attempts429 === 1) {
+          throw new PublisherFetchError('Publisher returned HTTP 429', {
+            status: 429,
+            retryAt: retryAfter429,
+            temporary: true,
+          });
+        }
+        return {
+          title: 'Rate Limited 429 Post',
+          content:
+            '<p>Rate limited teaser. Recovered full article content on attempt 2 after honoring Retry-After backoff.</p>',
+          imageUrl: undefined,
+        };
+      });
+
+    aiMocks.processArticle.mockImplementation(async (articleId?: string) => {
+      if (!articleId) return;
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES (?, ?, 'Fallback AI summary', 'ready', ?, ?)
+         ON CONFLICT(article_id) DO UPDATE SET analysis_status = 'ready', processed_at = excluded.processed_at`,
+      ).run(`meta-${articleId}`, articleId, now, now);
+      markArticleForRankingRefresh(articleId, 1, now);
+    });
+    jevMocks.processJevArticle.mockImplementation(
+      async (articleId?: string) => {
+        if (!articleId) return;
+        db.prepare(
+          'UPDATE articles SET jev_score = 0.64, jev_processed_at = ?, ranking_refreshed_at = ? WHERE id = ?',
+        ).run(now, now, articleId);
+        db.prepare(
+          'DELETE FROM ranking_refresh_queue WHERE article_id = ?',
+        ).run(articleId);
+      },
+    );
+
+    try {
+      const job503 = enqueueArticleCrawl('art-503-exhaust', {
+        feedId: 'feed-crawl-retry',
+        now,
+      })!;
+      const job429 = enqueueArticleCrawl('art-429-recover', {
+        feedId: 'feed-crawl-retry',
+        now,
+      })!;
+      expect(job503.maxAttempts).toBe(DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS);
+
+      // Attempt 1 fails transiently -> both crawl jobs reschedule with backoff instead of failing permanently
+      const run1 = await runDueJobs({ now, maxJobs: 8 });
+      expect(run1.retried).toBe(2);
+      expect(run1.failed).toBe(0);
+
+      const afterAttempt1_503 = getJob(job503.id)!;
+      expect(afterAttempt1_503.status).toBe('queued');
+      expect(afterAttempt1_503.attempts).toBe(1);
+      expect(afterAttempt1_503.scheduledAt).toBe(now + DEFAULT_RETRY_BASE_MS);
+
+      const afterAttempt1_429 = getJob(job429.id)!;
+      expect(afterAttempt1_429.status).toBe('queued');
+      expect(afterAttempt1_429.attempts).toBe(1);
+      expect(afterAttempt1_429.scheduledAt).toBe(retryAfter429);
+
+      // Neither AI nor Jev ran prematurely while crawl retry is pending
+      expect(aiMocks.processArticle).not.toHaveBeenCalled();
+      expect(jevMocks.processJevArticle).not.toHaveBeenCalled();
+
+      // At now + 30s, art-503-exhaust runs attempt 2, fails, and triggers fallback teaser enrichment
+      await runDueJobs({ now: now + DEFAULT_RETRY_BASE_MS, maxJobs: 8 });
+      const final503 = getJob(job503.id)!;
+      expect(final503.status).toBe('failed');
+      expect(final503.attempts).toBe(2);
+      expect(final503.result).toMatchObject({
+        temporary: true,
+        source: 'worker',
+      });
+      expect(aiMocks.processArticle).toHaveBeenCalledWith('art-503-exhaust');
+      expect(jevMocks.processJevArticle).toHaveBeenCalledWith(
+        'art-503-exhaust',
+      );
+
+      // Feed teaser is preserved and feed error_count stays 0
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get('art-503-exhaust'),
+      ).toBe('<p>Fallback teaser summary.</p>');
+      expect(
+        db
+          .prepare('SELECT error_count FROM feeds WHERE id = ?')
+          .pluck()
+          .get('feed-crawl-retry'),
+      ).toBe(0);
+
+      // At retryAfter429, art-429-recover succeeds on attempt 2 and chains AI -> Jev on full text
+      await runDueJobs({ now: retryAfter429, maxJobs: 8 });
+      expect(getJob(job429.id)?.status).toBe('completed');
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get('art-429-recover'),
+      ).toContain('Recovered full article content on attempt 2');
+      expect(aiMocks.processArticle).toHaveBeenCalledWith('art-429-recover');
+      expect(jevMocks.processJevArticle).toHaveBeenCalledWith(
+        'art-429-recover',
+      );
+    } finally {
+      fetchPubSpy.mockRestore();
+    }
+  });
 });

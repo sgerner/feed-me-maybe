@@ -6,6 +6,7 @@ import {
 } from '../utils/format';
 import {
   MAX_HTML_RESPONSE_BYTES,
+  SafeFetchError,
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
@@ -52,6 +53,41 @@ function buildHeaders(): HeadersInit {
   };
 }
 
+export class PublisherFetchError extends Error {
+  readonly status?: number;
+  readonly retryAt?: number;
+  readonly temporary: boolean;
+
+  constructor(
+    message: string,
+    options: {
+      status?: number;
+      retryAt?: number;
+      temporary?: boolean;
+      cause?: unknown;
+    } = {},
+  ) {
+    super(
+      message,
+      options.cause !== undefined ? { cause: options.cause } : undefined,
+    );
+    this.name = 'PublisherFetchError';
+    this.status = options.status;
+    this.retryAt = options.retryAt;
+    this.temporary = options.temporary ?? true;
+  }
+}
+
+function parsePublisherRetryAfter(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const time = /^\d+$/.test(trimmed)
+    ? Date.now() + Number(trimmed) * 1000
+    : Date.parse(trimmed);
+  return Number.isSafeInteger(time) ? time : undefined;
+}
+
 async function fetchPage(
   url: string,
   timeoutMs = 15000,
@@ -81,6 +117,70 @@ async function fetchPage(
     return { url: finalUrl, html };
   } catch {
     return null;
+  }
+}
+
+async function fetchPublisherPage(
+  url: string,
+  timeoutMs = 12000,
+  proxyBaseUrl?: string,
+): Promise<{ url: string; html: string } | null> {
+  try {
+    const { response, finalUrl } = await fetchSafe(
+      url,
+      {
+        headers: buildHeaders(),
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+      {
+        proxyBaseUrl,
+        maxBytes: MAX_HTML_RESPONSE_BYTES,
+        allowedContentTypes: ['text/html', 'application/xhtml+xml'],
+      },
+    );
+    if (!response.ok) {
+      const status = response.status;
+      const retryAt = parsePublisherRetryAfter(
+        response.headers.get('retry-after'),
+      );
+      await response.body?.cancel();
+      if (
+        status === 408 ||
+        status === 429 ||
+        (status >= 500 && status <= 599)
+      ) {
+        throw new PublisherFetchError(`Publisher returned HTTP ${status}`, {
+          status,
+          retryAt,
+          temporary: true,
+        });
+      }
+      return null;
+    }
+    const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
+    return { url: finalUrl, html };
+  } catch (error) {
+    if (error instanceof PublisherFetchError) {
+      throw error;
+    }
+    if (error instanceof SafeFetchError) {
+      if (error.code === 'dns_failure') {
+        throw new PublisherFetchError(error.message, {
+          temporary: true,
+          cause: error,
+        });
+      }
+      return null;
+    }
+    throw new PublisherFetchError(
+      error instanceof Error && error.message
+        ? error.message
+        : 'Publisher network request failed',
+      {
+        temporary: true,
+        cause: error,
+      },
+    );
   }
 }
 
@@ -706,6 +806,61 @@ function normalizeContent(html: string, baseUrl: string): string {
   return sanitizeContent(absolutizeUrls(html, baseUrl), baseUrl);
 }
 
+const INLINE_HIDDEN_STYLE_RE =
+  /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)(?:\s*!important)?\s*(?:;|$)/i;
+
+function hasInlineHiddenStyle(element: Element): boolean {
+  const style = element.getAttribute('style');
+  return Boolean(style && INLINE_HIDDEN_STYLE_RE.test(style));
+}
+
+function isPrunedExtractionElement(element: Element): boolean {
+  if (element.hasAttribute('hidden')) return true;
+  const ariaHidden = element.getAttribute('aria-hidden');
+  if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') {
+    return true;
+  }
+  if (hasInlineHiddenStyle(element)) return true;
+
+  const tagName = (element.tagName || '').toLowerCase();
+  if (tagName === 'dialog' && !element.hasAttribute('open')) {
+    return true;
+  }
+  if (tagName === 'nav' || tagName === 'button') {
+    return true;
+  }
+  const role = element.getAttribute('role');
+  if (role && role.trim().toLowerCase() === 'navigation') {
+    return true;
+  }
+  return false;
+}
+
+function hasExcludedExtractionAncestor(element: Element): boolean {
+  let current: Element | null = element;
+  while (current) {
+    const tag = (current.tagName || '').toLowerCase();
+    if (tag === 'html' || tag === 'body') {
+      break;
+    }
+    if (isPrunedExtractionElement(current)) {
+      return true;
+    }
+    current = current.parentElement;
+  }
+  return false;
+}
+
+function pruneExtractedSubtree(parent: Element): void {
+  for (const child of Array.from(parent.children)) {
+    if (isPrunedExtractionElement(child)) {
+      child.remove();
+    } else {
+      pruneExtractedSubtree(child);
+    }
+  }
+}
+
 export function extractWithCssSelector(
   html: string,
   pageUrl: string,
@@ -720,7 +875,7 @@ export function extractWithCssSelector(
     const { document } = parseHTML(html);
     const matches = Array.from(
       document.querySelectorAll(validation.normalized),
-    );
+    ).filter((candidate) => !hasExcludedExtractionAncestor(candidate));
     if (matches.length === 0) {
       return null;
     }
@@ -736,7 +891,11 @@ export function extractWithCssSelector(
     );
 
     const combinedHtml = topLevelMatches
-      .map((element) => element.outerHTML || element.innerHTML || '')
+      .map((element) => {
+        const clone = element.cloneNode(true) as Element;
+        pruneExtractedSubtree(clone);
+        return clone.outerHTML || clone.innerHTML || '';
+      })
       .filter(Boolean)
       .join('\n');
     if (!combinedHtml.trim()) {
@@ -784,7 +943,7 @@ export async function fetchPublisherArticle(
   proxyBaseUrl?: string,
   cssSelector?: string | null,
 ) {
-  const page = await fetchPage(url, 12000, proxyBaseUrl);
+  const page = await fetchPublisherPage(url, 12000, proxyBaseUrl);
   if (!page || isCloudflareChallenge(page.html)) return null;
   const trimmedSelector = cssSelector?.trim() || '';
   const selectorParsed = trimmedSelector

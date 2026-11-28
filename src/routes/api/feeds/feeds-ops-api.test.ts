@@ -691,4 +691,160 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
   });
+
+  it('enqueues fallback ai_process or jev_process jobs when fetch_full_text is disabled and queues 694-char teasers when enabled', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+    const prevAppSecret = process.env.APP_SECRET;
+    const prevJevKey = process.env.JEV_API_KEY;
+    process.env.APP_SECRET ||= '0123456789abcdef0123456789abcdef';
+    process.env.JEV_API_KEY = 'test-systemone-key';
+
+    try {
+      const { encrypt } = await import('#lib/server/ai/crypto.ts');
+      const creds = encrypt(JSON.stringify({ apiKey: 'fixture-ai-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, enabled, api_key_encrypted, api_key_nonce, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)',
+      ).run(
+        'provider-patch-fallback',
+        'test-provider',
+        'test-model',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?), (?, ?, ?, 1, 1, ?, ?), (?, ?, ?, 1, 0, ?, ?)',
+      ).run(
+        'feed-disable-ai',
+        'https://disable-ai.example/rss',
+        'Disable With AI',
+        now,
+        now,
+        'feed-disable-jev',
+        'https://disable-jev.example/rss',
+        'Disable With Jev',
+        now,
+        now,
+        'feed-enable-694',
+        'https://enable-694.example/rss',
+        'Enable 694 Feed',
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, hidden, fetched_at, created_at, updated_at)
+         VALUES ('stub-ai-1', 'feed-disable-ai', 'https://disable-ai.example/1', 'Stub AI 1', 'Teaser 1.', '<p>Teaser 1.</p>', 0, ?, ?, ?),
+                ('stub-ai-hidden', 'feed-disable-ai', 'https://disable-ai.example/2', 'Hidden Stub', 'Hidden teaser.', '<p>Hidden teaser.</p>', 1, ?, ?, ?),
+                ('stub-jev-1', 'feed-disable-jev', 'https://disable-jev.example/1', 'Stub Jev 1', 'Jev teaser.', '<p>Jev teaser.</p>', 0, ?, ?, ?)`,
+      ).run(now, now, now, now - 1, now, now, now, now, now);
+
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+         VALUES ('q-crawl-ai', 'article_crawl', 'queued', ?, 0, 2, ?),
+                ('q-crawl-jev', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'stub-ai-1',
+          feedId: 'feed-disable-ai',
+        }),
+        now,
+        JSON.stringify({
+          articleId: 'stub-jev-1',
+          feedId: 'feed-disable-jev',
+        }),
+        now,
+      );
+
+      // 1. Disabling fetch_full_text when AI is active cancels crawl and queues fallback ai_process for visible stubs
+      const resAi = await PATCH(
+        requestEvent(
+          'PATCH',
+          { fetch_full_text: false },
+          { id: 'feed-disable-ai' },
+        ),
+      );
+      expect(resAi.status).toBe(200);
+      expect(
+        db.prepare("SELECT id FROM jobs WHERE id = 'q-crawl-ai'").get(),
+      ).toBeUndefined();
+      const aiFallbackJobs = db
+        .prepare(
+          "SELECT type, json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE json_extract(payload, '$.feedId') = 'feed-disable-ai'",
+        )
+        .all();
+      expect(aiFallbackJobs).toEqual([
+        { type: 'ai_process', article_id: 'stub-ai-1' },
+      ]);
+      expect(pollerMocks.wakePoller).toHaveBeenCalled();
+
+      // 2. Disabling fetch_full_text when AI is off queues fallback jev_process directly
+      db.prepare('DELETE FROM provider_configs').run();
+      pollerMocks.wakePoller.mockClear();
+      const resJev = await PATCH(
+        requestEvent(
+          'PATCH',
+          { fetch_full_text: false },
+          { id: 'feed-disable-jev' },
+        ),
+      );
+      expect(resJev.status).toBe(200);
+      expect(
+        db.prepare("SELECT id FROM jobs WHERE id = 'q-crawl-jev'").get(),
+      ).toBeUndefined();
+      const jevFallbackJobs = db
+        .prepare(
+          "SELECT type, json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE json_extract(payload, '$.feedId') = 'feed-disable-jev'",
+        )
+        .all();
+      expect(jevFallbackJobs).toEqual([
+        { type: 'jev_process', article_id: 'stub-jev-1' },
+      ]);
+      expect(pollerMocks.wakePoller).toHaveBeenCalled();
+
+      // 3. Enabling fetch_full_text on an existing feed crawls 694-character teasers despite 500-char summary truncation
+      const teaser694 =
+        'Kernel eBPF verifier improvements reduce complexity blowups across loops and bounded state transitions. '
+          .repeat(7)
+          .slice(0, 694);
+      expect(teaser694.length).toBe(694);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, fetched_at, created_at, updated_at)
+         VALUES ('existing-694', 'feed-enable-694', 'https://enable-694.example/post', '694 Teaser Post', ?, ?, 0, ?, ?, ?)`,
+      ).run(
+        teaser694.slice(0, 500).trim(),
+        `<p>${teaser694}</p>`,
+        now,
+        now,
+        now,
+      );
+
+      const resEnable = await PATCH(
+        requestEvent(
+          'PATCH',
+          { fetch_full_text: true },
+          { id: 'feed-enable-694' },
+        ),
+      );
+      expect(resEnable.status).toBe(200);
+      const crawlJobsFor694 = db
+        .prepare(
+          "SELECT status, json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.feedId') = 'feed-enable-694'",
+        )
+        .all();
+      expect(crawlJobsFor694).toEqual([
+        { status: 'queued', article_id: 'existing-694' },
+      ]);
+    } finally {
+      if (prevAppSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevAppSecret;
+      if (prevJevKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = prevJevKey;
+    }
+  });
 });
