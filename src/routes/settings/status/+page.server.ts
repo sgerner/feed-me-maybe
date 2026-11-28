@@ -112,8 +112,11 @@ export const load: PageServerLoad = async ({ locals }) => {
   };
   const failingFeeds = db
     .prepare(
-      `SELECT id, title, last_error, error_count
-     FROM feeds WHERE enabled = 1 AND error_count > 0
+      `SELECT id, title, last_error, error_count, last_http_status
+     FROM feeds
+     WHERE enabled = 1
+       AND COALESCE(poll_suspended_reason, '') = ''
+       AND error_count > 0
      ORDER BY error_count DESC, id LIMIT 25`,
     )
     .all() as Array<{
@@ -121,6 +124,25 @@ export const load: PageServerLoad = async ({ locals }) => {
     title: string;
     last_error: string;
     error_count: number;
+    last_http_status: number | null;
+  }>;
+  const suspendedFeeds = db
+    .prepare(
+      `SELECT id, title, url, last_error, error_count, poll_suspended_reason, last_http_status, redirected_from_url
+     FROM feeds
+     WHERE enabled = 1
+       AND COALESCE(poll_suspended_reason, '') != ''
+     ORDER BY updated_at DESC, id LIMIT 25`,
+    )
+    .all() as Array<{
+    id: string;
+    title: string;
+    url: string;
+    last_error: string;
+    error_count: number;
+    poll_suspended_reason: string;
+    last_http_status: number | null;
+    redirected_from_url: string | null;
   }>;
   const recentJobs = db
     .prepare(
@@ -153,5 +175,6 @@ export const load: PageServerLoad = async ({ locals }) => {
     recentErrors,
     jev,
     failingFeeds,
+    suspendedFeeds,
   };
 };

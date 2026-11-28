@@ -28,12 +28,21 @@ const DISCOVERY_OVERALL_TIMEOUT_MS = 30_000;
 const DISCOVERY_ATTEMPT_TIMEOUT_MS = 15_000;
 
 export type FeedHealthStatus =
-  'healthy' | 'queued' | 'stale' | 'error' | 'fetching' | 'never' | 'disabled';
+  | 'healthy'
+  | 'queued'
+  | 'stale'
+  | 'error'
+  | 'suspended'
+  | 'fetching'
+  | 'never'
+  | 'disabled';
 
 export type FeedHealth = {
   feedId: string;
   status: FeedHealthStatus;
   enabled: boolean;
+  pollSuspendedReason: string | null;
+  lastHttpStatus: number | null;
   stale: boolean;
   ageMs: number | null;
   ageMins: number | null;
@@ -74,6 +83,8 @@ type FeedHealthRow = {
   poll_interval_mins: number | null;
   fetch_count_since_change: number | null;
   error_count: number | null;
+  poll_suspended_reason: string | null;
+  last_http_status: number | null;
   last_fetch_status: string | null;
   last_fetch_at: number | null;
   last_error: string | null;
@@ -140,6 +151,8 @@ const GROUPED_FEED_HEALTH_SELECT = `
     f.poll_interval_mins,
     f.fetch_count_since_change,
     f.error_count,
+    f.poll_suspended_reason,
+    f.last_http_status,
     f.last_fetch_status,
     f.last_fetch_at,
     f.last_error,
@@ -211,8 +224,11 @@ function buildFeedHealthFromRow(
   const ageMs =
     feed.last_fetch_at == null ? null : Math.max(0, now - feed.last_fetch_at);
   const ageMins = ageMs == null ? null : Math.floor(ageMs / 60_000);
+  const pollSuspendedReason = feed.poll_suspended_reason?.trim() || null;
+  const isSuspended = Boolean(feed.enabled) && Boolean(pollSuspendedReason);
   const stale =
     Boolean(feed.enabled) &&
+    !isSuspended &&
     (feed.last_fetch_at == null ||
       ageMs == null ||
       ageMs > staleAfterMins * 60_000);
@@ -235,6 +251,7 @@ function buildFeedHealthFromRow(
   else if (activeFetchLog || activeJob?.status === 'processing')
     status = 'fetching';
   else if (activeJob?.status === 'queued') status = 'queued';
+  else if (isSuspended) status = 'suspended';
   else if (
     feed.last_fetch_status === 'error' ||
     Number(feed.error_count || 0) > 0
@@ -248,19 +265,26 @@ function buildFeedHealthFromRow(
     feedId: feed.id,
     status,
     enabled: Boolean(feed.enabled),
+    pollSuspendedReason,
+    lastHttpStatus:
+      feed.last_http_status == null ? null : Number(feed.last_http_status),
     stale,
     ageMs,
     ageMins,
     effectivePollIntervalMins,
     staleAfterMins,
-    nextDueAt: Math.min(
-      feed.last_fetch_at == null
-        ? now
-        : feed.last_fetch_at + effectivePollIntervalMins * 60_000,
-      activeJob?.status === 'queued' && activeJob.scheduledAt != null
+    nextDueAt: isSuspended
+      ? activeJob?.status === 'queued' && activeJob.scheduledAt != null
         ? activeJob.scheduledAt
-        : Number.POSITIVE_INFINITY,
-    ),
+        : null
+      : Math.min(
+          feed.last_fetch_at == null
+            ? now
+            : feed.last_fetch_at + effectivePollIntervalMins * 60_000,
+          activeJob?.status === 'queued' && activeJob.scheduledAt != null
+            ? activeJob.scheduledAt
+            : Number.POSITIVE_INFINITY,
+        ),
     errorCount: Number(feed.error_count || 0),
     recentErrorCount: Number(feed.recent_error_count || 0),
     lastFetchStatus: feed.last_fetch_status || 'never',
@@ -470,7 +494,11 @@ export function dispatchAllFeedsRefresh(options: { force: boolean }): {
   }
 
   const db = getDb();
-  const feeds = db.prepare('SELECT id FROM feeds WHERE enabled = 1').all() as {
+  const feeds = db
+    .prepare(
+      "SELECT id FROM feeds WHERE enabled = 1 AND COALESCE(poll_suspended_reason, '') = ''",
+    )
+    .all() as {
     id: string;
   }[];
   const jobs = feeds.map((feed) => enqueueFeedFetch(feed.id, { force: true }));

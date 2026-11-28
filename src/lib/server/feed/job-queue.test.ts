@@ -1950,4 +1950,66 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('skips non-forced feed_fetch jobs on suspended feeds, omits them from getNextQueuedJobAt, and probes forced refreshes live', async () => {
+    const { enqueueFeedFetch, getJob, getNextQueuedJobAt, runDueJobs } =
+      await import('./job-queue');
+    const fetcher = await import('./fetcher');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, error_count, poll_suspended_reason, last_http_status, last_fetch_status, last_error, created_at, updated_at)
+       VALUES ('jq-susp', 'https://jq-susp.example/rss', 1, 1, 'gone_410', 410, 'error', 'HTTP error 410 (Gone)', ?, ?)`,
+    ).run(now, now);
+
+    const fetchSpy = vi.spyOn(fetcher, 'fetchFeed');
+    try {
+      // Non-forced queued job on suspended feed does not wake scheduler and skips live network fetch
+      const nonForced = enqueueFeedFetch('jq-susp', { force: false, now });
+      expect(getNextQueuedJobAt()).toBeNull();
+      await runDueJobs({ now: now + 10, maxJobs: 2, jobId: nonForced.id });
+      expect(getJob(nonForced.id)?.status).toBe('completed');
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Forced queued job IS visible to getNextQueuedJobAt and probes live, clearing suspension on 200
+      fetchSpy.mockResolvedValueOnce({
+        success: true,
+        httpStatus: 200,
+        subscriptionUrl: 'https://jq-susp.example/rss',
+        title: 'Revived Blog',
+        items: [
+          {
+            guid: 'revived-1',
+            url: 'https://jq-susp.example/back',
+            title: 'We Are Back',
+            categories: [],
+          },
+        ],
+      });
+      const forced = enqueueFeedFetch('jq-susp', {
+        force: true,
+        now: now + 50,
+      });
+      expect(getNextQueuedJobAt()).toBe(now + 50);
+      await runDueJobs({ now: now + 60, maxJobs: 2 });
+      expect(getJob(forced.id)?.status).toBe('completed');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(
+        db
+          .prepare(
+            'SELECT poll_suspended_reason, error_count, last_http_status, last_fetch_status FROM feeds WHERE id = ?',
+          )
+          .get('jq-susp'),
+      ).toEqual({
+        poll_suspended_reason: null,
+        error_count: 0,
+        last_http_status: 200,
+        last_fetch_status: 'success',
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

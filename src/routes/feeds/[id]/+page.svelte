@@ -37,6 +37,9 @@
     category?: string | null;
     enabled?: boolean;
     error_count: number;
+    poll_suspended_reason?: string | null;
+    last_http_status?: number | null;
+    redirected_from_url?: string | null;
     last_error?: string | null;
     open_mode?: string | null;
     poll_interval_mins?: number | null;
@@ -397,6 +400,18 @@
             class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
             style="background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--color-warning-300); border-radius: 2px;"
             >Disabled</span
+          >
+        {:else if feed.poll_suspended_reason === 'gone_410'}
+          <span
+            class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+            style="background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--color-error-300); border-radius: 2px;"
+            >Retired (410)</span
+          >
+        {:else if feed.poll_suspended_reason}
+          <span
+            class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+            style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+            >Auto-paused</span
           >
         {/if}
         {#if feed.use_proxy}

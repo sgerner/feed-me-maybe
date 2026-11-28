@@ -752,6 +752,15 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 14,
+    name: 'feed_redirect_and_poll_suspension_lifecycle',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'poll_suspended_reason', 'TEXT');
+      ensureColumn(db, 'feeds', 'last_http_status', 'INTEGER');
+      ensureColumn(db, 'feeds', 'redirected_from_url', 'TEXT');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -805,6 +814,9 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'use_proxy', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'fetch_full_text', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'css_selector', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'poll_suspended_reason', 'TEXT');
+  ensureColumn(db, 'feeds', 'last_http_status', 'INTEGER');
+  ensureColumn(db, 'feeds', 'redirected_from_url', 'TEXT');
 
   db.prepare(
     "CREATE TABLE IF NOT EXISTS articles (id TEXT PRIMARY KEY, feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE, guid TEXT DEFAULT '', url TEXT NOT NULL, title TEXT NOT NULL DEFAULT 'Untitled', author TEXT DEFAULT '', summary TEXT DEFAULT '', content TEXT DEFAULT '', image_url TEXT DEFAULT '', categories TEXT DEFAULT '', published_at INTEGER, fetched_at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, saved INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, thumbs_up INTEGER NOT NULL DEFAULT 0, thumbs_down INTEGER NOT NULL DEFAULT 0, heuristic_score REAL DEFAULT 0, combined_score REAL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",

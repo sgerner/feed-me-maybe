@@ -30,6 +30,7 @@ export interface DiscoveredFeedLinkResult {
 export interface FetchResult {
   success: boolean;
   subscriptionUrl?: string;
+  permanentRedirect?: boolean;
   title?: string;
   description?: string;
   link?: string;
@@ -694,7 +695,7 @@ export async function fetchFeed(
       headers['If-Modified-Since'] = options.lastModified;
     }
 
-    const { response, finalUrl } = await fetchSafe(
+    const { response, finalUrl, permanentRedirect } = await fetchSafe(
       parsedUrl.href,
       {
         headers,
@@ -719,9 +720,19 @@ export async function fetchFeed(
         ],
       },
     );
+    const subscriptionUrl = permanentRedirect ? finalUrl : parsedUrl.href;
 
     if (response.status === 304) {
-      return { success: true, items: [], notModified: true, httpStatus: 304 };
+      return {
+        success: true,
+        subscriptionUrl,
+        permanentRedirect,
+        items: [],
+        notModified: true,
+        httpStatus: 304,
+        etag: response.headers.get('etag') || undefined,
+        lastModified: response.headers.get('last-modified') || undefined,
+      };
     }
 
     if (!response.ok) {
@@ -971,7 +982,9 @@ export async function fetchFeed(
 
     return {
       success: true,
-      subscriptionUrl: parsedUrl.href,
+      subscriptionUrl,
+      permanentRedirect,
+      httpStatus: response.status,
       title: result.title || undefined,
       description: result.description || undefined,
       link: safeHttpUrl(result.link, finalUrl) || undefined,

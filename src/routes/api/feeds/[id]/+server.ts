@@ -55,7 +55,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      'SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, poll_interval_mins FROM feeds WHERE id = ?',
+      'SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, poll_interval_mins, poll_suspended_reason FROM feeds WHERE id = ?',
     )
     .get(params.id) as
     | {
@@ -68,6 +68,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         fetch_full_text: number;
         css_selector: string | null;
         poll_interval_mins: number | null;
+        poll_suspended_reason: string | null;
       }
     | undefined;
   if (!existing) {
@@ -126,7 +127,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     nextEnabled = body.enabled;
-    reEnabled = body.enabled && !existing.enabled;
+    reEnabled =
+      body.enabled &&
+      (!existing.enabled || Boolean(existing.poll_suspended_reason));
     updates.push('enabled = ?');
     values.push(body.enabled ? 1 : 0);
   }
@@ -280,12 +283,19 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           "last_fetch_status = 'never'",
           'error_count = 0',
           'fetch_count_since_change = 0',
+          'poll_suspended_reason = NULL',
+          'last_http_status = NULL',
+          'redirected_from_url = NULL',
         );
         values.push(
           url,
           discovered.fetchResult.etag || null,
           discovered.fetchResult.lastModified || null,
         );
+      } else if (existing.poll_suspended_reason) {
+        // Submitting a URL that resolves back to the current canonical URL
+        // after validating live recovery also clears suspension state.
+        reEnabled = true;
       }
     }
   }
@@ -294,6 +304,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     updates.push(
       'error_count = 0',
       'last_error = NULL',
+      'poll_suspended_reason = NULL',
+      'last_http_status = NULL',
       "last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END",
     );
   }

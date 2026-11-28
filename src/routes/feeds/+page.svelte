@@ -14,6 +14,9 @@
     icon_url?: string | null;
     enabled: boolean | number;
     error_count: number;
+    poll_suspended_reason?: string | null;
+    last_http_status?: number | null;
+    redirected_from_url?: string | null;
     last_fetch_status?: string | null;
     last_fetch_at?: number | null;
     last_error?: string | null;
@@ -24,13 +27,23 @@
     saved_count?: number;
     visible_count: number;
     article_count: number;
+    last_published_at?: number | null;
   };
 
-  type StatusFilter = 'all' | 'active' | 'paused' | 'errored';
+  type StatusFilter = 'all' | 'active' | 'suspended' | 'paused' | 'errored';
+  type FeedSort = 'category' | 'errors' | 'oldest_post' | 'last_sync';
+
+  const SORT_OPTIONS: Array<{ value: FeedSort; label: string }> = [
+    { value: 'category', label: 'Category' },
+    { value: 'errors', label: 'Errors' },
+    { value: 'oldest_post', label: 'Oldest post' },
+    { value: 'last_sync', label: 'Last sync' },
+  ];
 
   let { data }: { data: { feeds: Feed[]; totalUnread?: number } } = $props();
   let query = $state('');
   let statusFilter = $state<StatusFilter>('all');
+  let sortBy = $state<FeedSort>('category');
   let selectedIds = $state<string[]>([]);
   let batchCategory = $state('');
   let batchPending = $state(false);
@@ -50,7 +63,12 @@
     }
   });
 
+  function isSuspendedFeed(feed: Feed): boolean {
+    return Boolean(feed.enabled) && Boolean(feed.poll_suspended_reason?.trim());
+  }
+
   function isErroredFeed(feed: Feed): boolean {
+    if (!feed.enabled || isSuspendedFeed(feed)) return false;
     return (
       feed.health_status === 'error' ||
       Number(feed.error_count || 0) > 0 ||
@@ -59,7 +77,9 @@
   }
 
   function matchesStatusFilter(feed: Feed, filter: StatusFilter): boolean {
-    if (filter === 'active') return Boolean(feed.enabled);
+    if (filter === 'active')
+      return Boolean(feed.enabled) && !isSuspendedFeed(feed);
+    if (filter === 'suspended') return isSuspendedFeed(feed);
     if (filter === 'paused') return !feed.enabled;
     if (filter === 'errored') return isErroredFeed(feed);
     return true;
@@ -67,7 +87,10 @@
 
   const statusCounts = $derived({
     all: data.feeds.length,
-    active: data.feeds.filter((feed) => Boolean(feed.enabled)).length,
+    active: data.feeds.filter(
+      (feed) => Boolean(feed.enabled) && !isSuspendedFeed(feed),
+    ).length,
+    suspended: data.feeds.filter((feed) => isSuspendedFeed(feed)).length,
     paused: data.feeds.filter((feed) => !feed.enabled).length,
     errored: data.feeds.filter((feed) => isErroredFeed(feed)).length,
   });
@@ -93,9 +116,47 @@
     }),
   );
 
+  function compareFeedTitle(a: Feed, b: Feed): number {
+    return feedLabel(a).localeCompare(feedLabel(b), undefined, {
+      sensitivity: 'base',
+    });
+  }
+
+  const sortedFeeds = $derived.by(() => {
+    const list = [...filteredFeeds];
+    if (sortBy === 'errors') {
+      return list.sort((a, b) => {
+        const errDiff = Number(b.error_count || 0) - Number(a.error_count || 0);
+        if (errDiff !== 0) return errDiff;
+        const attentionDiff =
+          Number(isSuspendedFeed(b) || isErroredFeed(b)) -
+          Number(isSuspendedFeed(a) || isErroredFeed(a));
+        if (attentionDiff !== 0) return attentionDiff;
+        return compareFeedTitle(a, b);
+      });
+    }
+    if (sortBy === 'oldest_post') {
+      return list.sort((a, b) => {
+        const aPub = a.last_published_at ?? Number.POSITIVE_INFINITY;
+        const bPub = b.last_published_at ?? Number.POSITIVE_INFINITY;
+        if (aPub !== bPub) return aPub - bPub;
+        return compareFeedTitle(a, b);
+      });
+    }
+    if (sortBy === 'last_sync') {
+      return list.sort((a, b) => {
+        const aSync = a.last_fetch_at ?? -1;
+        const bSync = b.last_fetch_at ?? -1;
+        if (bSync !== aSync) return bSync - aSync;
+        return compareFeedTitle(a, b);
+      });
+    }
+    return list;
+  });
+
   const groupedFeeds = $derived.by(() => {
     const groups: Record<string, Feed[]> = Object.create(null);
-    for (const feed of filteredFeeds) {
+    for (const feed of sortedFeeds) {
       const name = feed.category?.trim() || 'Unsorted';
       const group = groups[name] || (groups[name] = []);
       group.push(feed);
@@ -293,15 +354,19 @@
   }
 
   function statusLabel(feed: Feed): string {
+    if (!feed.enabled || feed.health_status === 'disabled') return 'Paused';
+    if (
+      feed.health_status === 'fetching' ||
+      feed.last_fetch_status === 'fetching'
+    ) {
+      return 'Syncing';
+    }
+    if (feed.health_status === 'queued') return 'Queued';
+    if (feed.poll_suspended_reason === 'gone_410') return 'Retired (410)';
+    if (feed.poll_suspended_reason?.trim()) return 'Auto-paused';
     switch (feed.health_status) {
-      case 'disabled':
-        return 'Paused';
       case 'error':
         return 'Needs attention';
-      case 'queued':
-        return 'Queued';
-      case 'fetching':
-        return 'Syncing';
       case 'stale':
         return 'Stale';
       case 'never':
@@ -309,10 +374,8 @@
       case 'healthy':
         return 'Healthy';
       default:
-        if (!feed.enabled) return 'Paused';
         if (feed.error_count > 0 || feed.last_fetch_status === 'error')
           return 'Needs attention';
-        if (feed.last_fetch_status === 'fetching') return 'Syncing';
         if (feed.health_stale) return 'Stale';
         if (feed.last_fetch_status === 'success') return 'Healthy';
         return 'Waiting for first sync';
@@ -320,27 +383,35 @@
   }
 
   function statusClass(feed: Feed): string {
+    if (!feed.enabled || feed.health_status === 'disabled') {
+      return 'text-surface-300 bg-surface-200/10';
+    }
+    if (
+      feed.health_status === 'fetching' ||
+      feed.last_fetch_status === 'fetching' ||
+      feed.health_status === 'queued'
+    ) {
+      return 'text-primary-300 bg-primary-500/10';
+    }
+    if (feed.poll_suspended_reason === 'gone_410') {
+      return 'text-error-300 bg-error-500/10';
+    }
+    if (feed.poll_suspended_reason?.trim()) {
+      return 'text-warning-300 bg-warning-500/10';
+    }
     switch (feed.health_status) {
-      case 'disabled':
-        return 'text-surface-300 bg-surface-200/10';
       case 'error':
         return 'text-error-300 bg-error-500/10';
       case 'healthy':
         return 'text-success-300 bg-success-500/10';
-      case 'queued':
-      case 'fetching':
-        return 'text-primary-300 bg-primary-500/10';
       case 'stale':
         return 'text-warning-300 bg-warning-500/10';
       case 'never':
         return 'text-surface-300 bg-white/10';
       default:
-        if (!feed.enabled) return 'text-surface-300 bg-surface-200/10';
         if (feed.error_count > 0 || feed.last_fetch_status === 'error') {
           return 'text-error-300 bg-error-500/10';
         }
-        if (feed.last_fetch_status === 'fetching')
-          return 'text-primary-300 bg-primary-500/10';
         if (feed.health_stale) return 'text-warning-300 bg-warning-500/10';
         if (feed.last_fetch_status === 'success')
           return 'text-success-300 bg-success-500/10';
@@ -355,6 +426,16 @@
     if (minutes < 60) return `${minutes}m ago`;
     if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;
     return `${Math.floor(minutes / 1440)}d ago`;
+  }
+
+  function relativePostTime(value?: number | null): string {
+    if (!value) return 'None';
+    const minutes = Math.max(0, Math.floor((Date.now() - value) / 60000));
+    if (minutes < 60) return `${Math.max(1, minutes)}m ago`;
+    if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;
+    const days = Math.floor(minutes / 1440);
+    if (days < 365) return `${days}d ago`;
+    return `${Math.floor(days / 365)}y ago`;
   }
 </script>
 
@@ -441,7 +522,7 @@
         role="group"
         aria-label="Filter feeds by status"
       >
-        {#each [{ key: 'all', label: 'All', count: statusCounts.all }, { key: 'active', label: 'Active', count: statusCounts.active }, { key: 'paused', label: 'Paused', count: statusCounts.paused }, { key: 'errored', label: 'Errored', count: statusCounts.errored }] as tab (tab.key)}
+        {#each [{ key: 'all', label: 'All', count: statusCounts.all }, { key: 'active', label: 'Active', count: statusCounts.active }, { key: 'suspended', label: 'Suspended', count: statusCounts.suspended }, { key: 'paused', label: 'Paused', count: statusCounts.paused }, { key: 'errored', label: 'Errored', count: statusCounts.errored }] as tab (tab.key)}
           <button
             type="button"
             class="btn px-3 py-1.5 text-xs {statusFilter === tab.key
@@ -455,15 +536,37 @@
         {/each}
       </div>
 
-      {#if filteredFeeds.length > 0}
-        <button
-          type="button"
-          class="btn preset-tonal px-3 py-1.5 text-xs"
-          onclick={toggleSelectAllFiltered}
+      <div class="flex flex-wrap items-center gap-2">
+        <div
+          class="flex flex-wrap items-center gap-1.5"
+          role="group"
+          aria-label="Sort feeds"
         >
-          {allFilteredSelected ? 'Deselect shown' : 'Select shown'}
-        </button>
-      {/if}
+          <span class="mr-1 text-xs text-surface-300">Sort:</span>
+          {#each SORT_OPTIONS as option (option.value)}
+            <button
+              type="button"
+              class="btn px-2.5 py-1.5 text-xs {sortBy === option.value
+                ? 'preset-filled-primary-500'
+                : 'preset-tonal'}"
+              aria-pressed={sortBy === option.value}
+              onclick={() => (sortBy = option.value)}
+            >
+              {option.label}
+            </button>
+          {/each}
+        </div>
+
+        {#if filteredFeeds.length > 0}
+          <button
+            type="button"
+            class="btn preset-tonal px-3 py-1.5 text-xs"
+            onclick={toggleSelectAllFiltered}
+          >
+            {allFilteredSelected ? 'Deselect shown' : 'Select shown'}
+          </button>
+        {/if}
+      </div>
     </div>
   {/if}
 
@@ -585,12 +688,159 @@
     {/if}
   {/if}
 
+  {#snippet feedCard(feed: Feed, index: number)}
+    <div
+      class="glass-card glass-card-hover group flex min-h-44 flex-col p-4"
+      in:fly={{
+        y: 8,
+        duration: 260,
+        delay: Math.min(index * 25, 160),
+      }}
+    >
+      <div class="flex items-start justify-between gap-2">
+        <div class="flex min-w-0 items-start gap-2.5">
+          <input
+            type="checkbox"
+            class="checkbox mt-2 shrink-0"
+            checked={selectedSet.has(feed.id)}
+            onchange={() => toggleSelect(feed.id)}
+            aria-label="Select {feedLabel(feed)}"
+          />
+          <a
+            href="/feeds/{feed.id}"
+            class="flex min-w-0 items-center gap-3 no-underline"
+          >
+            <span
+              class="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-md bg-white/5 ring-1 ring-white/10"
+            >
+              {#if feed.icon_url}
+                <img
+                  src={feed.icon_url}
+                  alt=""
+                  class="h-full w-full object-contain"
+                  loading="lazy"
+                  decoding="async"
+                />
+              {:else}
+                <span class="text-lg text-primary-300">✦</span>
+              {/if}
+            </span>
+            <div class="min-w-0">
+              <h3
+                class="truncate font-semibold text-surface-100 transition-colors group-hover:text-primary-300"
+              >
+                {feedLabel(feed)}
+              </h3>
+              <p class="truncate text-xs text-surface-300">
+                {new URL(feed.url).hostname}
+              </p>
+            </div>
+          </a>
+        </div>
+        <span
+          class="shrink-0 rounded-full px-2 py-1 text-[10px] font-semibold uppercase tracking-wider {statusClass(
+            feed,
+          )}">{statusLabel(feed)}</span
+        >
+      </div>
+
+      <div class="mt-3">
+        {#if editingCategoryFeedId === feed.id}
+          <form
+            class="flex items-center gap-2"
+            onsubmit={(event) => void saveCategoryEdit(feed.id, event)}
+          >
+            <input
+              type="text"
+              class="input glass-input min-w-0 flex-1 py-1 text-xs"
+              list="feed-categories"
+              bind:value={editingCategoryValue}
+              placeholder="Category (empty for Unsorted)"
+              aria-label="Category for {feedLabel(feed)}"
+              disabled={savingCategory}
+            />
+            <button
+              type="submit"
+              class="btn preset-filled-primary-500 px-2.5 py-1 text-xs"
+              disabled={savingCategory}
+            >
+              Save
+            </button>
+            <button
+              type="button"
+              class="btn preset-tonal px-2.5 py-1 text-xs"
+              onclick={cancelCategoryEdit}
+              disabled={savingCategory}
+            >
+              Cancel
+            </button>
+          </form>
+        {:else}
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="truncate text-surface-300">
+              Category: {feed.category?.trim() || 'Unsorted'} · Last post: {relativePostTime(
+                feed.last_published_at,
+              )}{#if Number(feed.saved_count || 0) > 0}
+                · {feed.saved_count} saved{/if}
+            </span>
+            <button
+              type="button"
+              class="shrink-0 text-primary-300 hover:underline"
+              onclick={() => startCategoryEdit(feed)}
+            >
+              Edit category
+            </button>
+          </div>
+        {/if}
+      </div>
+
+      <a
+        href="/feeds/{feed.id}"
+        class="mt-auto grid grid-cols-3 gap-2 border-t border-white/10 pt-4 text-center no-underline"
+      >
+        <div>
+          <p class="text-lg font-semibold text-primary-300">
+            {feed.unread_count}
+          </p>
+          <p class="text-[10px] uppercase tracking-wider text-surface-500">
+            Unread
+          </p>
+        </div>
+        <div>
+          <p class="text-lg font-semibold text-surface-200">
+            {feed.visible_count}
+          </p>
+          <p class="text-[10px] uppercase tracking-wider text-surface-500">
+            Visible
+          </p>
+        </div>
+        <div>
+          <p class="text-sm font-semibold text-surface-300">
+            {relativeTime(feed.last_fetch_at)}
+          </p>
+          <p class="text-[10px] uppercase tracking-wider text-surface-500">
+            Updated
+          </p>
+        </div>
+      </a>
+
+      {#if feed.last_error}
+        <p class="mt-3 line-clamp-2 text-xs text-error-300">
+          {#if Number(feed.error_count || 0) > 0}
+            {feed.error_count}
+            {feed.error_count === 1 ? 'error' : 'errors'} ·
+          {/if}{feed.last_error}
+        </p>
+      {/if}
+    </div>
+  {/snippet}
+
   {#if data.feeds.length === 0}
     <div class="glass-card p-10 text-center" in:fade={{ duration: 260 }}>
       <p class="text-lg font-semibold text-surface-100">No feeds yet</p>
       <p class="section-subtitle mt-2">Add a feed to start reading.</p>
     </div>
-  {:else if groupedFeeds.length === 0}
+  {:else if sortedFeeds.length === 0}
     <div class="glass-card p-10 text-center" in:fade={{ duration: 260 }}>
       <p class="text-lg font-semibold text-surface-100" role="status">
         No feeds match your current filter.
@@ -601,10 +851,11 @@
         onclick={() => {
           query = '';
           statusFilter = 'all';
+          sortBy = 'category';
         }}>Clear filters</button
       >
     </div>
-  {:else}
+  {:else if sortBy === 'category'}
     <div class="space-y-10">
       {#each groupedFeeds as [category, feeds], groupIndex (category)}
         <section
@@ -634,156 +885,16 @@
 
           <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
             {#each feeds as feed, index (feed.id)}
-              <div
-                class="glass-card glass-card-hover group flex min-h-44 flex-col p-4"
-                in:fly={{
-                  y: 8,
-                  duration: 260,
-                  delay: Math.min(index * 25, 160),
-                }}
-              >
-                <div class="flex items-start justify-between gap-2">
-                  <div class="flex min-w-0 items-start gap-2.5">
-                    <input
-                      type="checkbox"
-                      class="checkbox mt-2 shrink-0"
-                      checked={selectedSet.has(feed.id)}
-                      onchange={() => toggleSelect(feed.id)}
-                      aria-label="Select {feedLabel(feed)}"
-                    />
-                    <a
-                      href="/feeds/{feed.id}"
-                      class="flex min-w-0 items-center gap-3 no-underline"
-                    >
-                      <span
-                        class="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-md bg-white/5 ring-1 ring-white/10"
-                      >
-                        {#if feed.icon_url}
-                          <img
-                            src={feed.icon_url}
-                            alt=""
-                            class="h-full w-full object-contain"
-                            loading="lazy"
-                            decoding="async"
-                          />
-                        {:else}
-                          <span class="text-lg text-primary-300">✦</span>
-                        {/if}
-                      </span>
-                      <div class="min-w-0">
-                        <h3
-                          class="truncate font-semibold text-surface-100 transition-colors group-hover:text-primary-300"
-                        >
-                          {feedLabel(feed)}
-                        </h3>
-                        <p class="truncate text-xs text-surface-300">
-                          {new URL(feed.url).hostname}
-                        </p>
-                      </div>
-                    </a>
-                  </div>
-                  <span
-                    class="shrink-0 rounded-full px-2 py-1 text-[10px] font-semibold uppercase tracking-wider {statusClass(
-                      feed,
-                    )}">{statusLabel(feed)}</span
-                  >
-                </div>
-
-                <div class="mt-3">
-                  {#if editingCategoryFeedId === feed.id}
-                    <form
-                      class="flex items-center gap-2"
-                      onsubmit={(event) =>
-                        void saveCategoryEdit(feed.id, event)}
-                    >
-                      <input
-                        type="text"
-                        class="input glass-input min-w-0 flex-1 py-1 text-xs"
-                        list="feed-categories"
-                        bind:value={editingCategoryValue}
-                        placeholder="Category (empty for Unsorted)"
-                        aria-label="Category for {feedLabel(feed)}"
-                        disabled={savingCategory}
-                      />
-                      <button
-                        type="submit"
-                        class="btn preset-filled-primary-500 px-2.5 py-1 text-xs"
-                        disabled={savingCategory}
-                      >
-                        Save
-                      </button>
-                      <button
-                        type="button"
-                        class="btn preset-tonal px-2.5 py-1 text-xs"
-                        onclick={cancelCategoryEdit}
-                        disabled={savingCategory}
-                      >
-                        Cancel
-                      </button>
-                    </form>
-                  {:else}
-                    <div class="flex items-center justify-between text-xs">
-                      <span class="truncate text-surface-300">
-                        Category: {feed.category?.trim() ||
-                          'Unsorted'}{#if Number(feed.saved_count || 0) > 0}
-                          · {feed.saved_count} saved{/if}
-                      </span>
-                      <button
-                        type="button"
-                        class="text-primary-300 hover:underline"
-                        onclick={() => startCategoryEdit(feed)}
-                      >
-                        Edit category
-                      </button>
-                    </div>
-                  {/if}
-                </div>
-
-                <a
-                  href="/feeds/{feed.id}"
-                  class="mt-auto grid grid-cols-3 gap-2 border-t border-white/10 pt-4 text-center no-underline"
-                >
-                  <div>
-                    <p class="text-lg font-semibold text-primary-300">
-                      {feed.unread_count}
-                    </p>
-                    <p
-                      class="text-[10px] uppercase tracking-wider text-surface-500"
-                    >
-                      Unread
-                    </p>
-                  </div>
-                  <div>
-                    <p class="text-lg font-semibold text-surface-200">
-                      {feed.visible_count}
-                    </p>
-                    <p
-                      class="text-[10px] uppercase tracking-wider text-surface-500"
-                    >
-                      Visible
-                    </p>
-                  </div>
-                  <div>
-                    <p class="text-sm font-semibold text-surface-300">
-                      {relativeTime(feed.last_fetch_at)}
-                    </p>
-                    <p
-                      class="text-[10px] uppercase tracking-wider text-surface-500"
-                    >
-                      Updated
-                    </p>
-                  </div>
-                </a>
-
-                {#if feed.last_error}
-                  <p class="mt-3 line-clamp-2 text-xs text-error-300">
-                    {feed.last_error}
-                  </p>
-                {/if}
-              </div>
+              {@render feedCard(feed, index)}
             {/each}
           </div>
         </section>
+      {/each}
+    </div>
+  {:else}
+    <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+      {#each sortedFeeds as feed, index (feed.id)}
+        {@render feedCard(feed, index)}
       {/each}
     </div>
   {/if}

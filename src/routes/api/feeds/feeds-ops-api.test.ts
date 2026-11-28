@@ -691,4 +691,137 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
   });
+
+  it('clears poll_suspended_reason and last_http_status on URL edits, PATCH re-enables, and batch enable, and resets deferred retry schedule on forced refresh', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: batchPost } = await import('./batch/+server');
+    const { POST: refreshOne } = await import('./[id]/refresh/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, poll_suspended_reason, last_http_status, redirected_from_url, last_error, last_fetch_status, created_at, updated_at)
+       VALUES ('susp-url-edit', 'https://gone1.example/rss', 'Gone 1', 1, 1, 'gone_410', 410, 'https://older.example/rss', 'HTTP 410', 'error', ?, ?),
+              ('susp-reenable', 'https://err1.example/rss', 'Err 1', 1, 10, 'error_limit', 502, NULL, 'HTTP 502', 'error', ?, ?),
+              ('susp-batch', 'https://dup1.example/rss', 'Dup 1', 1, 1, 'duplicate_redirect', 200, NULL, 'Duplicate', 'error', ?, ?),
+              ('susp-probe', 'https://gone2.example/rss', 'Gone 2', 1, 1, 'gone_410', 410, NULL, 'HTTP 410', 'error', ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now);
+
+    // 1. URL edit on suspended feed clears poll_suspended_reason, last_http_status, and redirected_from_url
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://restored.example/feed.xml',
+      title: 'Restored Feed',
+      items: [
+        {
+          guid: 'r-1',
+          url: 'https://restored.example/1',
+          title: 'Restored Post',
+          categories: [],
+        },
+      ],
+    });
+    const urlPatchRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'https://restored.example/feed.xml' },
+        { id: 'susp-url-edit' },
+      ),
+    );
+    expect(urlPatchRes.status).toBe(200);
+    expect((await urlPatchRes.json()).feed).toMatchObject({
+      url: 'https://restored.example/feed.xml',
+      poll_suspended_reason: null,
+      last_http_status: null,
+      redirected_from_url: null,
+      error_count: 0,
+    });
+
+    // 2. PATCH enabled: true on enabled=1 suspended feed clears suspension and queues forced fetch
+    const reenableRes = await PATCH(
+      requestEvent('PATCH', { enabled: true }, { id: 'susp-reenable' }),
+    );
+    expect(reenableRes.status).toBe(200);
+    expect((await reenableRes.json()).feed).toMatchObject({
+      enabled: 1,
+      poll_suspended_reason: null,
+      last_http_status: null,
+      error_count: 0,
+      last_error: null,
+    });
+    const reenableJob = db
+      .prepare(
+        "SELECT payload FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'susp-reenable'",
+      )
+      .get() as { payload: string } | undefined;
+    expect(reenableJob).toBeDefined();
+    expect(JSON.parse(reenableJob!.payload).force).toBe(true);
+
+    // 3. Batch enable on enabled=1 suspended feed clears suspension and queues forced fetch
+    const batchEnableRes = await batchPost(
+      requestEvent('POST', { feedIds: ['susp-batch'], action: 'enable' }),
+    );
+    expect(batchEnableRes.status).toBe(200);
+    expect(await batchEnableRes.json()).toMatchObject({
+      success: true,
+      updated: 1,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT enabled, poll_suspended_reason, last_http_status, error_count, last_error FROM feeds WHERE id = ?',
+        )
+        .get('susp-batch'),
+    ).toEqual({
+      enabled: 1,
+      poll_suspended_reason: null,
+      last_http_status: null,
+      error_count: 0,
+      last_error: null,
+    });
+
+    // 4. POST /api/feeds/[id]/refresh queues and executes a live forced probe even if a deferred job existed
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      notModified: true,
+      httpStatus: 304,
+      subscriptionUrl: 'https://gone2.example/rss',
+      items: [],
+    });
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('deferred-susp-job', 'feed_fetch', 'queued', ?, 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'susp-probe', force: false }),
+      now + 3_600_000,
+      now,
+    );
+    const probeRes = await refreshOne(
+      requestEvent('POST', { force: true }, { id: 'susp-probe' }),
+    );
+    expect(probeRes.status).toBe(202);
+    const probeBody = await probeRes.json();
+    expect(probeBody.job.scheduledAt).toBeLessThanOrEqual(Date.now() + 1_000);
+    await vi.waitFor(() => {
+      expect(
+        db
+          .prepare('SELECT status FROM jobs WHERE id = ?')
+          .pluck()
+          .get('deferred-susp-job'),
+      ).toBe('completed');
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT poll_suspended_reason, last_http_status, error_count FROM feeds WHERE id = ?',
+        )
+        .get('susp-probe'),
+    ).toEqual({
+      poll_suspended_reason: null,
+      last_http_status: 304,
+      error_count: 0,
+    });
+  });
 });

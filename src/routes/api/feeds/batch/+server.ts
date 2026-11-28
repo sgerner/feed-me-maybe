@@ -81,7 +81,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       if (action === 'enable') {
         const disabledRows = db
           .prepare(
-            `SELECT id FROM feeds WHERE id IN (${placeholders}) AND enabled = 0`,
+            `SELECT id FROM feeds
+             WHERE id IN (${placeholders})
+               AND (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '')`,
           )
           .all(...feedIds) as Array<{ id: string }>;
         const result = db
@@ -89,9 +91,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             `
             UPDATE feeds
             SET enabled = 1,
-                error_count = CASE WHEN enabled = 0 THEN 0 ELSE error_count END,
-                last_error = CASE WHEN enabled = 0 THEN NULL ELSE last_error END,
-                last_fetch_status = CASE WHEN enabled = 0 AND last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
+                error_count = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN 0 ELSE error_count END,
+                last_error = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE last_error END,
+                poll_suspended_reason = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE poll_suspended_reason END,
+                last_http_status = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE last_http_status END,
+                last_fetch_status = CASE WHEN (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '') AND last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
                 updated_at = ?
             WHERE id IN (${placeholders})
           `,

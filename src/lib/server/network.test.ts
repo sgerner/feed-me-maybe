@@ -110,4 +110,67 @@ describe('safe server-side networking', () => {
       code: 'response_too_large',
     });
   });
+
+  it('flags permanentRedirect only when redirectCount > 0 and every hop is 301 or 308', async () => {
+    vi.spyOn(dns, 'lookup').mockImplementation(
+      async () => [{ address: '8.8.8.8', family: 4 }] as never,
+    );
+
+    const runChain = async (statuses: number[]) => {
+      const fetchMock = vi.fn();
+      statuses.forEach((status, index) => {
+        fetchMock.mockResolvedValueOnce(
+          new Response(null, {
+            status,
+            headers: {
+              location: `https://publisher.example/hop-${index + 1}`,
+            },
+          }),
+        );
+      });
+      fetchMock.mockResolvedValueOnce(new Response('ok', { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const result = await fetchSafe('https://origin.example/feed.xml');
+      await result.response.body?.cancel();
+      return result;
+    };
+
+    expect(await runChain([])).toMatchObject({
+      finalUrl: 'https://origin.example/feed.xml',
+      permanentRedirect: false,
+    });
+    expect(await runChain([301])).toMatchObject({
+      finalUrl: 'https://publisher.example/hop-1',
+      permanentRedirect: true,
+    });
+    expect(await runChain([308])).toMatchObject({
+      finalUrl: 'https://publisher.example/hop-1',
+      permanentRedirect: true,
+    });
+    expect(await runChain([301, 308])).toMatchObject({
+      finalUrl: 'https://publisher.example/hop-2',
+      permanentRedirect: true,
+    });
+    expect(await runChain([302])).toMatchObject({
+      finalUrl: 'https://publisher.example/hop-1',
+      permanentRedirect: false,
+    });
+    expect(await runChain([303])).toMatchObject({
+      permanentRedirect: false,
+    });
+    expect(await runChain([307])).toMatchObject({
+      permanentRedirect: false,
+    });
+    expect(await runChain([301, 302])).toMatchObject({
+      finalUrl: 'https://publisher.example/hop-2',
+      permanentRedirect: false,
+    });
+    expect(await runChain([308, 307])).toMatchObject({
+      permanentRedirect: false,
+    });
+    expect(await runChain([302, 301])).toMatchObject({
+      permanentRedirect: false,
+    });
+  });
 });

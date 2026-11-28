@@ -574,6 +574,7 @@ export async function fetchRedditSource(
     if (items.length === 0) {
       return {
         success: true,
+        httpStatus: response.status,
         items: [],
         title: title || source.subreddit || source.username || 'Reddit',
       };
@@ -581,6 +582,7 @@ export async function fetchRedditSource(
 
     return {
       success: true,
+      httpStatus: response.status,
       items,
       title: title || source.subreddit || source.username || 'Reddit',
     };

@@ -25,12 +25,14 @@ export const GET: RequestHandler = async ({ locals }) => {
     .prepare(
       `SELECT f.id, f.url, f.title, f.description, f.site_url, f.category,
               f.icon_url, f.enabled, f.use_proxy, f.fetch_full_text, f.css_selector,
-              f.error_count, f.last_fetch_status, f.last_fetch_at, f.last_error,
+              f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url,
+              f.last_fetch_status, f.last_fetch_at, f.last_error,
               f.source_type, f.source_metadata, f.created_at, f.updated_at,
               COUNT(CASE WHEN COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
               COUNT(CASE WHEN COALESCE(a.saved, 0) = 1 THEN 1 END) AS saved_count,
               COUNT(CASE WHEN COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS visible_count,
-              COUNT(a.id) AS article_count
+              COUNT(a.id) AS article_count,
+              MAX(a.published_at) AS last_published_at
        FROM feeds f
        LEFT JOIN articles a ON a.feed_id = f.id
        GROUP BY f.id
@@ -138,10 +140,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const proxyBaseUrl = getConfiguredProxyBaseUrl();
 
   if (!isRedditUrl(url)) {
-    const existing = db.prepare('SELECT id FROM feeds WHERE url = ?').get(url);
+    const existing = db
+      .prepare('SELECT id FROM feeds WHERE url = ?')
+      .get(url) as { id: string } | undefined;
     if (existing) {
       return Response.json(
-        { error: 'Feed URL already exists', field: 'url' },
+        { error: 'Feed URL already exists', field: 'url', feedId: existing.id },
         { status: 409 },
       );
     }
@@ -214,6 +218,27 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   } = discovered;
   if (!title) title = defaultTitle;
 
+  const existingAfterDiscovery = db
+    .prepare('SELECT id FROM feeds WHERE url = ?')
+    .get(normalizedUrl) as { id: string } | undefined;
+  if (existingAfterDiscovery) {
+    return Response.json(
+      {
+        error: 'Feed URL already exists',
+        field: 'url',
+        feedId: existingAfterDiscovery.id,
+      },
+      { status: 409 },
+    );
+  }
+
+  const redirectedFromUrl =
+    sourceType === 'rss' &&
+    !fetchResult.discoveredFeeds &&
+    normalizedUrl !== url
+      ? url
+      : null;
+
   try {
     db.transaction(() => {
       db.prepare(
@@ -221,9 +246,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           id, url, title, custom_title, description, site_url, icon_url,
           category, source_type, source_metadata, use_proxy,
           fetch_full_text, css_selector,
+          redirected_from_url, last_http_status,
           etag, last_modified_header, last_fetch_status, last_fetch_at,
           poll_interval_mins, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
       ).run(
         id,
         normalizedUrl,
@@ -238,6 +264,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         useProxy ? 1 : 0,
         fetchFullText ? 1 : 0,
         cssSelector,
+        redirectedFromUrl,
+        fetchResult.httpStatus ?? null,
         fetchResult.etag || null,
         fetchResult.lastModified || null,
         nowMs,
