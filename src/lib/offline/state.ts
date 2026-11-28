@@ -5,16 +5,27 @@ export type OfflineVisibilityFilter = 'visible' | 'hidden' | 'rejected';
 export function matchesOfflineVisibility(
   article: Pick<
     OfflineArticle,
-    'hidden' | 'thumbs_down' | 'feed_enabled' | 'cleared_at' | 'saved'
+    | 'hidden'
+    | 'thumbs_down'
+    | 'rejected'
+    | 'feed_enabled'
+    | 'cleared_at'
+    | 'saved'
   >,
   filter: OfflineVisibilityFilter = 'visible',
 ): boolean {
   if (article.cleared_at != null && article.saved !== true) return false;
   if (filter === 'hidden') return article.hidden === true;
-  if (filter === 'rejected') return article.thumbs_down === true;
+  if (filter === 'rejected') {
+    return article.rejected === true || article.thumbs_down === true;
+  }
   if (article.feed_enabled === false || article.feed_enabled === 0)
     return false;
-  return article.hidden !== true && article.thumbs_down !== true;
+  return (
+    article.hidden !== true &&
+    article.thumbs_down !== true &&
+    article.rejected !== true
+  );
 }
 
 export function mutationDedupeKey(
@@ -51,9 +62,19 @@ export function applyMutationToArticle(
     case 'hide':
       return { ...article, hidden: true };
     case 'unhide':
-      return { ...article, hidden: false, thumbs_down: false };
+      return {
+        ...article,
+        hidden: false,
+        thumbs_down: false,
+        rejected: false,
+      };
     case 'thumbs_up':
-      return { ...article, thumbs_up: true, thumbs_down: false };
+      return {
+        ...article,
+        thumbs_up: true,
+        thumbs_down: false,
+        rejected: false,
+      };
     case 'unthumbs_up':
       return { ...article, thumbs_up: false };
     case 'boost':
@@ -61,16 +82,23 @@ export function applyMutationToArticle(
         ...article,
         thumbs_up: true,
         thumbs_down: false,
+        rejected: false,
         hidden: false,
       };
     case 'thumbs_down':
       return {
         ...article,
         thumbs_down: true,
+        rejected: true,
         thumbs_up: false,
         hidden: true,
       };
     case 'restore':
-      return { ...article, thumbs_down: false, hidden: false };
+      return {
+        ...article,
+        thumbs_down: false,
+        rejected: false,
+        hidden: false,
+      };
   }
 }

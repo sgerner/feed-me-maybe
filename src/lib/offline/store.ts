@@ -126,12 +126,14 @@ function hasCachedArticleChanged(
     (previous.summary ?? null) !== (next.summary ?? null) ||
     (previous.content ?? null) !== (next.content ?? null) ||
     (previous.image_url ?? null) !== (next.image_url ?? null) ||
+    (previous.categories ?? null) !== (next.categories ?? null) ||
     (previous.published_at ?? null) !== (next.published_at ?? null) ||
     (previous.fetched_at ?? null) !== (next.fetched_at ?? null) ||
     (previous.feed_id ?? null) !== (next.feed_id ?? null) ||
     (previous.feed_title ?? null) !== (next.feed_title ?? null) ||
     (previous.feed_url ?? null) !== (next.feed_url ?? null) ||
     (previous.feed_site_url ?? null) !== (next.feed_site_url ?? null) ||
+    (previous.feed_category ?? null) !== (next.feed_category ?? null) ||
     (previous.feed_open_mode ?? null) !== (next.feed_open_mode ?? null) ||
     (previous.feed_enabled ?? null) !== (next.feed_enabled ?? null) ||
     (previous.cleared_at ?? null) !== (next.cleared_at ?? null) ||
@@ -140,6 +142,7 @@ function hasCachedArticleChanged(
     Boolean(previous.hidden) !== Boolean(next.hidden) ||
     Boolean(previous.thumbs_up) !== Boolean(next.thumbs_up) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
+    Boolean(previous.rejected) !== Boolean(next.rejected) ||
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
     (previous.combined_score ?? null) !== (next.combined_score ?? null) ||
     (previous.offline_rank_score ?? null) !== (next.offline_rank_score ?? null)
@@ -157,6 +160,7 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     hidden: Boolean(article.hidden),
     thumbs_up: Boolean(article.thumbs_up),
     thumbs_down: Boolean(article.thumbs_down),
+    rejected: Boolean(article.rejected || article.thumbs_down),
   };
 }
 

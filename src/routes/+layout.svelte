@@ -24,6 +24,7 @@
   } from '#lib/utils/keyboard-shortcuts.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
+  import { canonicalizeSearchQuery } from '#lib/search-query.ts';
   import {
     activateOfflineUser,
     applyMutationToArticle,
@@ -563,27 +564,6 @@
   const isArticleView = $derived(page.url.pathname.startsWith('/articles/'));
 
   const pinnedSearches = $derived(data.pinnedSearches || []);
-
-  function canonicalizeSearchQuery(raw: string): string {
-    const tokens = raw.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-    const remaining: string[] = [];
-    let primaryFilter: string | null = null;
-    for (const token of tokens) {
-      if (token.startsWith('"') && token.endsWith('"')) {
-        remaining.push(token);
-        continue;
-      }
-      const match = token.match(/^is:(unread|saved|read|hidden|rejected)$/i);
-      if (match && primaryFilter === null) {
-        primaryFilter = `is:${match[1].toLowerCase()}`;
-        continue;
-      }
-      remaining.push(token);
-    }
-    return [...remaining, ...(primaryFilter ? [primaryFilter] : [])]
-      .join(' ')
-      .trim();
-  }
 
   function savedSearchHref(search: {
     query: string;

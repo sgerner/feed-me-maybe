@@ -16,6 +16,13 @@ describe('offline article visibility', () => {
     expect(matchesOfflineVisibility({ hidden: false, thumbs_down: true })).toBe(
       false,
     );
+    expect(
+      matchesOfflineVisibility({
+        hidden: false,
+        thumbs_down: false,
+        rejected: true,
+      }),
+    ).toBe(false);
   });
 
   it('keeps explicit hidden and rejected views available', () => {
@@ -24,6 +31,12 @@ describe('offline article visibility', () => {
     ).toBe(true);
     expect(
       matchesOfflineVisibility({ hidden: true, thumbs_down: true }, 'rejected'),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { hidden: true, thumbs_down: false, rejected: true },
+        'rejected',
+      ),
     ).toBe(true);
   });
 
@@ -35,11 +48,16 @@ describe('offline article visibility', () => {
         title: 'Story',
         hidden: true,
         thumbs_down: true,
+        rejected: true,
       },
       'restore',
     );
 
-    expect(restored).toMatchObject({ hidden: false, thumbs_down: false });
+    expect(restored).toMatchObject({
+      hidden: false,
+      thumbs_down: false,
+      rejected: false,
+    });
     expect(mutationDedupeKey('article-1', 'restore')).toBe('article-1:hide');
     expect(mutationDedupeKey('article-1', 'restore')).toBe(
       mutationDedupeKey('article-1', 'hide'),

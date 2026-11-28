@@ -20,6 +20,7 @@
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     executeArticleTriage,
+    invalidateReaderCounts,
     shareArticleLink,
     type TriageAction,
   } from '#lib/client/triage.ts';
@@ -51,9 +52,11 @@
     summary?: string | null;
     content?: string | null;
     image_url?: string | null;
+    categories?: string | null;
     feed_title?: string | null;
     feed_url?: string | null;
     feed_site_url?: string | null;
+    feed_category?: string | null;
     feed_use_proxy?: boolean | number | null;
     feed_open_mode?: string | null;
     published_at?: number | null;
@@ -77,6 +80,7 @@
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
       archiveFailed?: boolean;
+      markedReadOnOpen?: boolean;
     };
   }>();
 
@@ -417,6 +421,13 @@
       if (hadPreviousArticle) {
         void restoreArticleScrollProgress(nextArticleId);
       }
+      if (
+        typeof window !== 'undefined' &&
+        navigator.onLine !== false &&
+        pageData.markedReadOnOpen
+      ) {
+        invalidateReaderCounts();
+      }
     }
   });
 
@@ -499,20 +510,24 @@
           feed_id: article.feed_id,
           url: article.url,
           title: article.title,
+          author: article.author,
           summary: article.summary ?? '',
           content: bestContent,
           image_url: article.image_url,
+          categories: article.categories,
           published_at: article.published_at,
           fetched_at: article.fetched_at,
           feed_title: article.feed_title,
           feed_url: article.feed_url,
           feed_site_url: article.feed_site_url,
+          feed_category: article.feed_category,
           feed_open_mode: article.feed_open_mode,
           read: state.read,
           saved: state.saved,
           hidden: state.hidden,
           thumbs_up: state.thumbsUp,
           thumbs_down: state.thumbsDown,
+          rejected: state.thumbsDown,
         },
       ]);
     } catch {

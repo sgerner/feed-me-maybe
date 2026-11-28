@@ -44,12 +44,14 @@ export interface OfflineArticle {
   summary?: string | null;
   content?: string | null;
   image_url?: string | null;
+  categories?: string | null;
   published_at?: number | null;
   fetched_at?: number | null;
   feed_id?: string | null;
   feed_title?: string | null;
   feed_url?: string | null;
   feed_site_url?: string | null;
+  feed_category?: string | null;
   feed_open_mode?: string | null;
   feed_enabled?: boolean | number | null;
   cleared_at?: number | null;
@@ -58,6 +60,7 @@ export interface OfflineArticle {
   hidden?: boolean | null;
   thumbs_up?: boolean | null;
   thumbs_down?: boolean | null;
+  rejected?: boolean | null;
   heuristic_score?: number | null;
   combined_score?: number | null;
   offline_rank_score?: number | null;

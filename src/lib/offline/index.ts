@@ -7,6 +7,7 @@ export {
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
+  getCachedSavedArticles,
   reconcileCachedFeed,
 } from './store';
 export {
