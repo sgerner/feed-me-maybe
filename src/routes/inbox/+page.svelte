@@ -1,11 +1,14 @@
 <script lang="ts">
-  import { getContext, onMount } from 'svelte';
+  import { getContext } from 'svelte';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import { syncFeeds } from '#lib/feeds.ts';
-  import { getCachedArticles } from '#lib/offline/index.ts';
+  import {
+    hasSyntheticOfflineFallback,
+    type CachedLayoutFeedSummary,
+  } from '#lib/offline/index.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
@@ -16,9 +19,12 @@
     image_url?: string | null;
     published_at?: number | null;
     fetched_at?: number | null;
+    feed_id?: string | null;
     feed_title?: string | null;
     feed_open_mode?: string | null;
+    feed_category?: string | null;
     feed_url?: string | null;
+    read?: boolean | null;
     saved?: boolean | null;
     hidden?: boolean | null;
     thumbs_up?: boolean | null;
@@ -41,6 +47,7 @@
       category: string;
       sort?: ArticleSort;
       snapshotAt: number;
+      offlineFallback?: boolean;
     };
   } = $props();
   let articles = $state<Article[]>([]);
@@ -48,27 +55,67 @@
   let snapshotCountDelta = $state(0);
   let baseUnreadCount = $state(0);
   let syncing = $state(false);
+  const isFallbackData = $derived(
+    hasSyntheticOfflineFallback(data, pageStore.data),
+  );
+  const isFallbackLayout = $derived(
+    hasSyntheticOfflineFallback(pageStore.data),
+  );
   let unreadCount = $derived(
-    Math.max(
-      0,
-      baseUnreadCount + snapshotCountDelta + liveUnreadArticleIds.length,
-    ),
+    isFallbackData
+      ? articles.filter(
+          (article) => !article.read && !article.hidden && !article.thumbs_down,
+        ).length
+      : Math.max(
+          0,
+          baseUnreadCount + snapshotCountDelta + liveUnreadArticleIds.length,
+        ),
   );
   let unreadSnapshotAt = $state(0);
   let lastLoadedArticles: Article[] | null = null;
+  let lastViewKey = '';
+  let wasFallbackData = false;
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
+  const getLayoutFeedSummary = getContext<
+    (() => CachedLayoutFeedSummary) | undefined
+  >('layoutFeedSummary');
+  const layoutSummary = $derived(getLayoutFeedSummary?.());
   const totalFeedsCount = $derived(
-    Number(pageStore.data.totalFeeds ?? (pageStore.data.feeds?.length || 0)),
+    isFallbackLayout
+      ? Number(
+          pageStore.data.totalFeeds ||
+            layoutSummary?.totalFeeds ||
+            pageStore.data.feeds?.length ||
+            layoutSummary?.feeds?.length ||
+            0,
+        )
+      : Number(
+          pageStore.data.totalFeeds ?? (pageStore.data.feeds?.length || 0),
+        ),
   );
-  const pausedFeedsCount = $derived(Number(pageStore.data.pausedFeeds ?? 0));
+  const pausedFeedsCount = $derived(
+    isFallbackLayout
+      ? Number(pageStore.data.pausedFeeds || layoutSummary?.pausedFeeds || 0)
+      : Number(pageStore.data.pausedFeeds ?? 0),
+  );
   const activeFeedsCount = $derived(
     Math.max(0, totalFeedsCount - pausedFeedsCount),
   );
   const activeCategoryFeedsCount = $derived.by(() => {
     if (!data.category) return activeFeedsCount;
-    const activeFeeds = Array.isArray(pageStore.data.feeds)
+    const pageFeeds = Array.isArray(pageStore.data.feeds)
       ? pageStore.data.feeds
       : [];
+    const activeFeeds =
+      isFallbackLayout && pageFeeds.length === 0
+        ? (layoutSummary?.feeds ?? [])
+        : pageFeeds;
+    if (isFallbackLayout && activeFeeds.length === 0) {
+      const categories = Array.isArray(pageStore.data.feedCategories)
+        ? pageStore.data.feedCategories
+        : (layoutSummary?.feedCategories ?? []);
+      return categories.includes(data.category) ? 1 : 0;
+    }
     return activeFeeds.filter(
       (feed: { category?: string | null }) =>
         (feed.category?.trim() || '') === data.category,
@@ -107,15 +154,28 @@
   const loadedArticles = $derived(data.articles);
 
   $effect(() => {
+    const viewKey = `${data.category}:${currentSort}`;
+    const viewChanged = viewKey !== lastViewKey;
+    const enteredFallback = isFallbackData && !wasFallbackData;
+    lastViewKey = viewKey;
+    wasFallbackData = isFallbackData;
     if (loadedArticles === lastLoadedArticles) return;
     lastLoadedArticles = loadedArticles;
-    if (data.snapshotAt !== unreadSnapshotAt) {
-      unreadSnapshotAt = data.snapshotAt;
+    if (!isFallbackData) {
+      if (data.snapshotAt !== unreadSnapshotAt) {
+        unreadSnapshotAt = data.snapshotAt;
+        liveUnreadArticleIds = [];
+        snapshotCountDelta = 0;
+      }
+      baseUnreadCount = data.totalArticles;
+      articles = loadedArticles;
+    } else if (viewChanged || enteredFallback) {
+      unreadSnapshotAt = 0;
       liveUnreadArticleIds = [];
       snapshotCountDelta = 0;
+      baseUnreadCount = 0;
+      articles = [];
     }
-    baseUnreadCount = data.totalArticles;
-    articles = loadedArticles;
   });
 
   function addLiveUnreadArticles(articleIds: string[]): void {
@@ -146,26 +206,6 @@
       syncing = false;
     }
   }
-
-  onMount(() => {
-    if (navigator.onLine !== false || articles.length > 0) return;
-    void getCachedArticles(String(pageStore.data.userId || 'admin'), {
-      limit: 150,
-    })
-      .then((cached) => {
-        if (articles.length === 0) {
-          const unread = cached.filter(
-            (article) =>
-              article.read !== true &&
-              article.hidden !== true &&
-              article.thumbs_down !== true,
-          );
-          articles = unread;
-          baseUnreadCount = unread.length;
-        }
-      })
-      .catch(() => undefined);
-  });
 </script>
 
 <svelte:head>

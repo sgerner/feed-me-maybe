@@ -29,6 +29,7 @@ export type FeedArticleRow = {
   feed_title: string | null;
   feed_url: string | null;
   feed_open_mode: string | null;
+  feed_category?: string | null;
 };
 
 export type FeedArticlesQueryResult = {
@@ -83,7 +84,7 @@ function buildFeedArticleSelect(): string {
     SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url, a.categories,
            a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
            a.heuristic_score, a.combined_score,
-           f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode
+           f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode, f.category as feed_category
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
   `;

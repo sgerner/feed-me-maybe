@@ -10,12 +10,12 @@ export const load: PageServerLoad = async ({ locals }) => {
     .prepare(
       `
     SELECT a.id, a.title, a.url, a.summary, a.image_url, a.published_at, a.fetched_at, a.saved, a.read, a.hidden, a.thumbs_up, a.thumbs_down,
-           f.title as feed_title, f.open_mode as feed_open_mode
+           f.title as feed_title, f.open_mode as feed_open_mode, f.category as feed_category
     FROM articles a JOIN feeds f ON f.id = a.feed_id
     WHERE a.saved = 1
     ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
   `,
     )
     .all() as OfflineArticle[];
-  return { articles };
+  return { articles, snapshotAt: Date.now() };
 };

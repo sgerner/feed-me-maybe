@@ -1,11 +1,29 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyMutationToArticle,
+  hasSyntheticOfflineFallback,
   matchesOfflineVisibility,
   mutationDedupeKey,
 } from './state';
 
 describe('offline article visibility', () => {
+  it('distinguishes synthetic fallback payloads from real server responses', () => {
+    expect(hasSyntheticOfflineFallback({ offlineFallback: true })).toBe(true);
+    expect(hasSyntheticOfflineFallback({ sessionId: 'offline' })).toBe(true);
+    expect(
+      hasSyntheticOfflineFallback(
+        { articles: [], snapshotAt: 0 },
+        { sessionId: 'real-session' },
+      ),
+    ).toBe(true);
+    expect(
+      hasSyntheticOfflineFallback(
+        { articles: [], snapshotAt: 1_700_000_000_000 },
+        { sessionId: 'real-session', totalFeeds: 3 },
+      ),
+    ).toBe(false);
+    expect(hasSyntheticOfflineFallback(null, undefined)).toBe(false);
+  });
   it('hides rejected and hidden articles from ordinary views', () => {
     expect(
       matchesOfflineVisibility({ hidden: false, thumbs_down: false }),

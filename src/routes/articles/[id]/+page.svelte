@@ -56,6 +56,7 @@
     feed_site_url?: string | null;
     feed_use_proxy?: boolean | number | null;
     feed_open_mode?: string | null;
+    feed_category?: string | null;
     published_at?: number | null;
     fetched_at?: number | null;
     feed_id?: string | null;
@@ -508,6 +509,7 @@
           feed_url: article.feed_url,
           feed_site_url: article.feed_site_url,
           feed_open_mode: article.feed_open_mode,
+          feed_category: article.feed_category,
           read: state.read,
           saved: state.saved,
           hidden: state.hidden,

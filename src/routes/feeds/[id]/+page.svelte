@@ -268,6 +268,7 @@
             enabled,
             title,
             openMode: openMode || null,
+            category: category.trim() || null,
           },
         ).catch(() => undefined);
         await refreshAll();

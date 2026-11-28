@@ -51,6 +51,7 @@ export interface OfflineArticle {
   feed_url?: string | null;
   feed_site_url?: string | null;
   feed_open_mode?: string | null;
+  feed_category?: string | null;
   feed_enabled?: boolean | number | null;
   cleared_at?: number | null;
   read?: boolean | null;
@@ -107,6 +108,43 @@ export interface OfflineStorageLimits {
   articles?: number;
   savedArticles?: number;
   digests?: number;
+}
+
+export type OfflineArticleSort = 'ranked' | 'newest' | 'oldest';
+
+export interface CacheSavedArticlesOptions extends OfflineStorageLimits {
+  snapshotAt?: number | null;
+  offlineFallback?: boolean;
+}
+
+export interface GetCachedArticlesOptions {
+  savedOnly?: boolean;
+  unreadOnly?: boolean;
+  visibleOnly?: boolean;
+  feedId?: string | null;
+  category?: string;
+  feedCategoryById?: Record<string, string | null | undefined>;
+  sort?: OfflineArticleSort;
+  limit?: number;
+}
+
+export interface CachedLayoutFeedItem {
+  id: string;
+  title: string;
+  icon_url: string | null;
+  category: string | null;
+  unread_count: number;
+}
+
+export interface CachedLayoutFeedSummary {
+  totalFeeds: number;
+  pausedFeeds: number;
+  feedCategories: string[];
+  feeds?: CachedLayoutFeedItem[];
+  globalSettings?: {
+    articleOpenMode: string;
+    hideOnOpen: boolean;
+  };
 }
 
 export interface OfflineLibrarySnapshot {

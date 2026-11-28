@@ -27,10 +27,14 @@
   import {
     activateOfflineUser,
     applyMutationToArticle,
+    cacheLayoutFeedSummary,
     clearOfflinePrivateData,
     enqueueOfflineMutation,
     getOfflineSyncStatus,
     getCachedArticles,
+    getCachedLayoutFeedSummary,
+    hasSyntheticOfflineFallback,
+    type CachedLayoutFeedSummary,
     type OfflineArticle,
     type OfflineMutationType,
     installOfflineSync,
@@ -55,10 +59,41 @@
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
   const toasts = getToasts();
+  let stopOfflineSync: (() => void) | null = null;
+  let { children, data } = $props();
+  const sessionId = $derived(data.sessionId);
+  const hasSession = $derived(Boolean(sessionId));
+  const userId = $derived(String(data.userId || 'admin'));
+  const isFallbackLayout = $derived(hasSyntheticOfflineFallback(data));
+  let cachedLayoutSummary = $state<CachedLayoutFeedSummary | null>(null);
+
+  const effectiveFeeds = $derived.by(() => {
+    if (
+      isFallbackLayout &&
+      (!Array.isArray(data.feeds) || data.feeds.length === 0)
+    ) {
+      return cachedLayoutSummary?.feeds ?? [];
+    }
+    return data.feeds || [];
+  });
+  const effectivePausedFeeds = $derived(
+    isFallbackLayout
+      ? Number(data.pausedFeeds || cachedLayoutSummary?.pausedFeeds || 0)
+      : Number(data.pausedFeeds ?? 0),
+  );
+  const effectiveTotalFeeds = $derived(
+    isFallbackLayout
+      ? Number(
+          data.totalFeeds ||
+            cachedLayoutSummary?.totalFeeds ||
+            effectiveFeeds.length,
+        )
+      : Number(data.totalFeeds ?? effectiveFeeds.length),
+  );
   const sidebarFeedGroups = $derived.by(() => {
-    type SidebarFeed = NonNullable<typeof data.feeds>[number];
+    type SidebarFeed = (typeof effectiveFeeds)[number];
     const groups: Record<string, SidebarFeed[]> = Object.create(null);
-    for (const feed of data.feeds || []) {
+    for (const feed of effectiveFeeds) {
       const group = feed.category?.trim() || '';
       const entries = groups[group] || (groups[group] = []);
       entries.push(feed);
@@ -68,15 +103,52 @@
     );
   });
   const modalCategories = $derived.by(() => {
-    if (Array.isArray(data.feedCategories)) return data.feedCategories;
+    if (
+      Array.isArray(data.feedCategories) &&
+      (!isFallbackLayout || data.feedCategories.length > 0)
+    ) {
+      return data.feedCategories;
+    }
+    if (cachedLayoutSummary?.feedCategories?.length) {
+      return cachedLayoutSummary.feedCategories;
+    }
     return sidebarFeedGroups
       .map(([category]) => category)
       .filter((category) => category.length > 0);
   });
-  let stopOfflineSync: (() => void) | null = null;
-  let { children, data } = $props();
-  const sessionId = $derived(data.sessionId);
-  const userId = $derived(String(data.userId || 'admin'));
+
+  setContext('layoutFeedSummary', (): CachedLayoutFeedSummary => ({
+    totalFeeds: effectiveTotalFeeds,
+    pausedFeeds: effectivePausedFeeds,
+    feedCategories: modalCategories,
+    feeds: effectiveFeeds,
+  }));
+
+  $effect(() => {
+    if (typeof window === 'undefined' || !hasSession) return;
+    const scope = userId;
+    if (!isFallbackLayout) {
+      const summary: CachedLayoutFeedSummary = {
+        totalFeeds: Number(data.totalFeeds ?? (data.feeds?.length || 0)),
+        pausedFeeds: Number(data.pausedFeeds ?? 0),
+        feedCategories: Array.isArray(data.feedCategories)
+          ? data.feedCategories
+          : [],
+        feeds: Array.isArray(data.feeds) ? data.feeds : [],
+        globalSettings: data.globalSettings,
+      };
+      cachedLayoutSummary = summary;
+      void cacheLayoutFeedSummary(scope, summary).catch(() => undefined);
+      return;
+    }
+    if (!cachedLayoutSummary) {
+      void getCachedLayoutFeedSummary(scope)
+        .then((summary) => {
+          if (summary) cachedLayoutSummary = summary;
+        })
+        .catch(() => undefined);
+    }
+  });
 
   let cachedReader = $state<HTMLDialogElement>();
   let cachedArticle = $state<OfflineArticle | null>(null);
@@ -255,7 +327,10 @@
     syncing = true;
     offlineState = 'syncing';
     try {
-      await syncFeeds();
+      const synced = await syncFeeds();
+      if (synced && hasSyntheticOfflineFallback(page.data, data)) {
+        void refreshAll();
+      }
     } finally {
       syncing = false;
       void refreshOfflineStatus(userId);
@@ -296,7 +371,7 @@
 
   // Trigger sync on open and visibility change
   $effect(() => {
-    if (!sessionId) return;
+    if (!hasSession) return;
 
     // Let the shell paint before starting the background refresh. This keeps
     // startup responsive and avoids waking the radio when the app is hidden.
@@ -333,6 +408,7 @@
   async function logout() {
     stopOfflineSync?.();
     stopOfflineSync = null;
+    cachedLayoutSummary = null;
     await fetch('/api/logout', { method: 'POST' }).catch(() => undefined);
     await clearOfflinePrivateData().catch(() => undefined);
     window.location.assign('/login');
@@ -342,7 +418,7 @@
   // It sleeps while offline/hidden and wakes on an explicit online event or
   // Background Sync, keeping the PWA responsive and battery-conscious.
   $effect(() => {
-    if (typeof window === 'undefined' || !sessionId) return;
+    if (typeof window === 'undefined' || !hasSession) return;
 
     const scope = userId;
     let disposed = false;
@@ -355,8 +431,14 @@
               result.remaining,
               result.blocked > 0 || result.conflicts > 0,
             );
-            if (result.synced > 0) {
+            const shouldRefreshFallback =
+              navigator.onLine !== false &&
+              result.retried === 0 &&
+              hasSyntheticOfflineFallback(page.data, data);
+            if (result.synced > 0 || shouldRefreshFallback) {
               void refreshAll();
+            }
+            if (result.synced > 0) {
               addToast(
                 `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
                 'success',
@@ -381,7 +463,7 @@
   // Keep the shell's small status indicator in sync with the existing local
   // outbox and browser connection without adding a network request.
   $effect(() => {
-    if (typeof window === 'undefined' || !sessionId) return;
+    if (typeof window === 'undefined' || !hasSession) return;
 
     const scope = userId;
     const refresh = () => void refreshOfflineStatus(scope);
@@ -493,7 +575,7 @@
   }
 
   $effect(() => {
-    if (!sessionId) {
+    if (!hasSession) {
       gChordTracker.reset();
       return;
     }
@@ -659,7 +741,7 @@
 
   // Real-time updates via SSE
   $effect(() => {
-    if (!sessionId) return;
+    if (!hasSession) return;
 
     type NetworkInformation = { saveData?: boolean };
     type NavigatorWithConnection = Navigator & {
@@ -1078,7 +1160,7 @@
                 >
               </button>
             </div>
-            {#if data.feeds && data.feeds.length > 0}
+            {#if effectiveFeeds.length > 0}
               <details
                 class="nav-feed-group"
                 open={page.url.pathname.startsWith('/feeds/') ||
@@ -1087,7 +1169,7 @@
                 <summary class="nav-feed-summary">
                   <span>Browse sources</span>
                   <span class="text-[10px] text-surface-300"
-                    >{data.feeds.length}</span
+                    >{effectiveFeeds.length}</span
                   >
                 </summary>
                 <div class="mt-1 flex flex-col gap-1">
@@ -1134,7 +1216,7 @@
                     {/if}
                   {/each}
                 </div>
-                {#snippet feedLink(feed: (typeof data.feeds)[number])}
+                {#snippet feedLink(feed: (typeof effectiveFeeds)[number])}
                   <a
                     href="/feeds/{feed.id}"
                     aria-current={page.url.pathname === `/feeds/${feed.id}`
@@ -1183,14 +1265,14 @@
                   </a>
                 {/snippet}
               </details>
-            {:else if (data.pausedFeeds ?? 0) > 0}
+            {:else if effectivePausedFeeds > 0}
               <a
                 href="/feeds"
                 data-sveltekit-preload-data
                 class="nav-item nav-item-subtle text-xs text-surface-300"
               >
                 <span>
-                  {data.pausedFeeds} paused {data.pausedFeeds === 1
+                  {effectivePausedFeeds} paused {effectivePausedFeeds === 1
                     ? 'feed'
                     : 'feeds'}
                 </span>

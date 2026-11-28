@@ -50,8 +50,11 @@ vi.mock('./db', () => memory);
 
 import {
   cacheArticles,
+  cacheLayoutFeedSummary,
   cacheSavedArticles,
+  clearOfflinePrivateData,
   getCachedArticles,
+  getCachedLayoutFeedSummary,
   getCachedSavedArticles,
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
@@ -319,5 +322,180 @@ describe('offline article cache', () => {
     expect(replaceSpy.mock.calls[1][1]).toHaveLength(0);
     expect(replaceSpy.mock.calls[1][2]).toHaveLength(0);
     replaceSpy.mockRestore();
+  });
+
+  it('guards synced saved articles against synthetic fallback payloads and reconciles on real snapshots', async () => {
+    await cacheSavedArticles(
+      'reader',
+      [
+        {
+          id: 'saved-1',
+          url: 'https://example.com/saved-1',
+          title: 'Saved One',
+          published_at: 2_000,
+          saved: true,
+          feed_category: 'Tech',
+        },
+        {
+          id: 'saved-2',
+          url: 'https://example.com/saved-2',
+          title: 'Saved Two',
+          published_at: 1_000,
+          saved: true,
+          feed_category: 'Design',
+        },
+      ],
+      { snapshotAt: 1_700_000_000_000 },
+    );
+
+    await cacheSavedArticles('reader', [], {
+      snapshotAt: 0,
+      offlineFallback: true,
+    });
+    await cacheSavedArticles('reader', [], { snapshotAt: 0 });
+    expect((await getCachedSavedArticles('reader')).map((a) => a.id)).toEqual([
+      'saved-1',
+      'saved-2',
+    ]);
+
+    await cacheSavedArticles('reader', [], { snapshotAt: 1_700_000_005_000 });
+    expect(await getCachedSavedArticles('reader')).toEqual([]);
+  });
+
+  it('filters cached shelves by category and sorts by ranked, newest, and oldest while preserving feed_category', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'tech-old-high',
+        feed_id: 'f-tech',
+        feed_category: 'Tech',
+        url: 'https://example.com/tech-1',
+        title: 'Tech Old High Rank',
+        published_at: 1_000,
+        read: false,
+        offline_rank_score: 95,
+      },
+      {
+        id: 'tech-new-low',
+        feed_id: 'f-tech',
+        feed_category: 'Tech',
+        url: 'https://example.com/tech-2',
+        title: 'Tech New Low Rank',
+        published_at: 5_000,
+        read: false,
+        offline_rank_score: 20,
+      },
+      {
+        id: 'news-mid',
+        feed_id: 'f-news',
+        feed_category: 'News',
+        url: 'https://example.com/news-1',
+        title: 'News Mid',
+        published_at: 3_000,
+        read: false,
+        offline_rank_score: 60,
+      },
+      {
+        id: 'tech-hidden',
+        feed_id: 'f-tech',
+        feed_category: 'Tech',
+        url: 'https://example.com/tech-hidden',
+        title: 'Tech Hidden',
+        published_at: 9_000,
+        read: false,
+        hidden: true,
+        offline_rank_score: 99,
+      },
+    ]);
+
+    // Partial update without feed_category preserves stored feed_category and rank score
+    await cacheArticles('reader', [
+      {
+        id: 'tech-old-high',
+        url: 'https://example.com/tech-1',
+        title: 'Tech Old High Rank',
+        read: false,
+      },
+    ]);
+
+    const techRanked = await getCachedArticles('reader', {
+      category: 'Tech',
+      visibleOnly: true,
+      unreadOnly: true,
+      sort: 'ranked',
+    });
+    expect(techRanked.map((a) => a.id)).toEqual([
+      'tech-old-high',
+      'tech-new-low',
+    ]);
+
+    const techNewest = await getCachedArticles('reader', {
+      category: 'Tech',
+      visibleOnly: true,
+      unreadOnly: true,
+      sort: 'newest',
+    });
+    expect(techNewest.map((a) => a.id)).toEqual([
+      'tech-new-low',
+      'tech-old-high',
+    ]);
+
+    const techOldest = await getCachedArticles('reader', {
+      category: 'Tech',
+      visibleOnly: true,
+      unreadOnly: true,
+      sort: 'oldest',
+    });
+    expect(techOldest.map((a) => a.id)).toEqual([
+      'tech-old-high',
+      'tech-new-low',
+    ]);
+
+    await reconcileCachedFeed('reader', 'f-tech', {
+      type: 'update',
+      enabled: true,
+      category: 'Systems',
+    });
+    const systems = await getCachedArticles('reader', {
+      category: 'Systems',
+      visibleOnly: true,
+    });
+    expect(systems.map((a) => a.id)).toEqual(['tech-old-high', 'tech-new-low']);
+  });
+
+  it('stores layout feed summaries in IndexedDB meta and wipes them on logout', async () => {
+    await cacheLayoutFeedSummary('reader', {
+      totalFeeds: 4,
+      pausedFeeds: 1,
+      feedCategories: ['Tech', 'News', 'Tech'],
+      feeds: [
+        {
+          id: 'f-1',
+          title: 'Example Feed',
+          icon_url: null,
+          category: 'Tech',
+          unread_count: 3,
+        },
+      ],
+      globalSettings: { articleOpenMode: 'app', hideOnOpen: true },
+    });
+
+    expect(await getCachedLayoutFeedSummary('reader')).toEqual({
+      totalFeeds: 4,
+      pausedFeeds: 1,
+      feedCategories: ['News', 'Tech'],
+      feeds: [
+        {
+          id: 'f-1',
+          title: 'Example Feed',
+          icon_url: null,
+          category: 'Tech',
+          unread_count: 3,
+        },
+      ],
+      globalSettings: { articleOpenMode: 'app', hideOnOpen: true },
+    });
+
+    await clearOfflinePrivateData();
+    expect(await getCachedLayoutFeedSummary('reader')).toBeNull();
   });
 });

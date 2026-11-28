@@ -14,7 +14,12 @@ import {
   OFFLINE_CACHE_VERSION,
   type CachedArticle,
   type CachedDigest,
+  type CachedLayoutFeedItem,
+  type CachedLayoutFeedSummary,
+  type CacheSavedArticlesOptions,
+  type GetCachedArticlesOptions,
   type OfflineArticle,
+  type OfflineArticleSort,
   type OfflineDigest,
   type OfflineMutation,
   type OfflineMutationType,
@@ -23,6 +28,7 @@ import {
 } from './types';
 
 const ACTIVE_SCOPE_KEY = 'active-scope';
+const LAYOUT_SUMMARY_KEY_PREFIX = 'layout-feed-summary:';
 
 let operationQueue: Promise<void> = Promise.resolve();
 
@@ -93,6 +99,21 @@ function preserveArticleContent(
   return previousContent ?? incomingContent;
 }
 
+function mergeDefinedArticleFields(
+  previous: CachedArticle | undefined,
+  incoming: OfflineArticle,
+): OfflineArticle {
+  if (!previous) return incoming;
+  const merged: OfflineArticle = { ...previous };
+  for (const [key, value] of Object.entries(incoming)) {
+    if (value !== undefined) {
+      (merged as unknown as Record<string, unknown>)[key] = value;
+    }
+  }
+  merged.content = preserveArticleContent(incoming.content, previous.content);
+  return merged;
+}
+
 function makeCachedArticle(
   scope: string,
   article: OfflineArticle,
@@ -133,6 +154,7 @@ function hasCachedArticleChanged(
     (previous.feed_url ?? null) !== (next.feed_url ?? null) ||
     (previous.feed_site_url ?? null) !== (next.feed_site_url ?? null) ||
     (previous.feed_open_mode ?? null) !== (next.feed_open_mode ?? null) ||
+    (previous.feed_category ?? null) !== (next.feed_category ?? null) ||
     (previous.feed_enabled ?? null) !== (next.feed_enabled ?? null) ||
     (previous.cleared_at ?? null) !== (next.cleared_at ?? null) ||
     Boolean(previous.read) !== Boolean(next.read) ||
@@ -196,6 +218,24 @@ function sortArticles(a: CachedArticle, b: CachedArticle): number {
   const aDate = a.published_at ?? a.fetched_at ?? a.updatedAt;
   const bDate = b.published_at ?? b.fetched_at ?? b.updatedAt;
   return bDate - aDate || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
+}
+
+function compareCachedArticlesBySort(
+  a: CachedArticle,
+  b: CachedArticle,
+  sort: OfflineArticleSort,
+): number {
+  if (sort === 'newest') {
+    const aDate = a.published_at ?? a.fetched_at ?? a.updatedAt;
+    const bDate = b.published_at ?? b.fetched_at ?? b.updatedAt;
+    return bDate - aDate || b.id.localeCompare(a.id);
+  }
+  if (sort === 'oldest') {
+    const aDate = a.published_at ?? a.fetched_at ?? a.updatedAt;
+    const bDate = b.published_at ?? b.fetched_at ?? b.updatedAt;
+    return aDate - bDate || a.id.localeCompare(b.id);
+  }
+  return sortArticles(a, b);
 }
 
 function applyPendingIntent(
@@ -309,11 +349,7 @@ export async function cacheArticles(
         const previous = merged.get(key);
         const withLocalIntent = applyPendingIntent(
           scope,
-          {
-            ...previous,
-            ...article,
-            content: preserveArticleContent(article.content, previous?.content),
-          },
+          mergeDefinedArticleFields(previous, article),
           pending,
         );
         merged.set(key, makeCachedArticle(scope, withLocalIntent, previous));
@@ -331,8 +367,19 @@ export async function cacheArticles(
 export async function cacheSavedArticles(
   userScope: string,
   articles: OfflineArticle[],
-  limits: OfflineStorageLimits = {},
+  options: CacheSavedArticlesOptions = {},
 ): Promise<void> {
+  if (options.offlineFallback === true) return;
+  if (
+    options.snapshotAt !== undefined &&
+    !(
+      typeof options.snapshotAt === 'number' &&
+      Number.isFinite(options.snapshotAt) &&
+      options.snapshotAt > 0
+    )
+  ) {
+    return;
+  }
   return serialize(async () => {
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
@@ -360,9 +407,7 @@ export async function cacheSavedArticles(
       const withLocalIntent = applyPendingIntent(
         scope,
         {
-          ...previous,
-          ...article,
-          content: preserveArticleContent(article.content, previous?.content),
+          ...mergeDefinedArticleFields(previous, article),
           saved: true,
         },
         pending,
@@ -372,7 +417,7 @@ export async function cacheSavedArticles(
     for (const article of incoming) merged.set(article.key, article);
     const kept = trimArticles(
       [...merged.values()],
-      normalizeLimits(limits),
+      normalizeLimits(options),
       pendingSaveKeys,
     );
     await commitArticleChanges(existing, kept);
@@ -381,12 +426,34 @@ export async function cacheSavedArticles(
 
 export async function getCachedArticles(
   userScope: string,
-  options: { savedOnly?: boolean; limit?: number } = {},
+  options: GetCachedArticlesOptions = {},
 ): Promise<CachedArticle[]> {
   const scope = normalizeOfflineScope(userScope);
+  const category = options.category?.trim() || '';
+  const sort = options.sort ?? 'ranked';
   const articles = (await getScopedArticles(scope))
-    .filter((article) => !options.savedOnly || article.saved === true)
-    .sort(sortArticles);
+    .filter((article) => {
+      if (options.savedOnly && article.saved !== true) return false;
+      if (
+        options.visibleOnly &&
+        !options.savedOnly &&
+        !matchesOfflineVisibility(article)
+      ) {
+        return false;
+      }
+      if (options.unreadOnly && article.read === true) return false;
+      if (options.feedId && article.feed_id !== options.feedId) return false;
+      if (category) {
+        const articleCategory =
+          article.feed_category?.trim() ||
+          (article.feed_id
+            ? options.feedCategoryById?.[article.feed_id]?.trim() || ''
+            : '');
+        if (articleCategory !== category) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => compareCachedArticlesBySort(a, b, sort));
   return options.limit === undefined
     ? articles
     : articles.slice(0, Math.max(0, options.limit));
@@ -483,11 +550,7 @@ export async function cacheOfflineSnapshot(
       const previous = reconciled.get(key) ?? existingByKey.get(key);
       const withLocalIntent = applyPendingIntent(
         scope,
-        {
-          ...previous,
-          ...article,
-          content: preserveArticleContent(article.content, previous?.content),
-        },
+        mergeDefinedArticleFields(previous, article),
         pending,
       );
       reconciled.set(
@@ -541,6 +604,7 @@ export async function reconcileCachedFeed(
         enabled: boolean;
         title?: string | null;
         openMode?: string | null;
+        category?: string | null;
       },
 ): Promise<void> {
   return serialize(async () => {
@@ -576,6 +640,9 @@ export async function reconcileCachedFeed(
             ...(action.openMode !== undefined
               ? { feed_open_mode: action.openMode }
               : {}),
+            ...(action.category !== undefined
+              ? { feed_category: action.category }
+              : {}),
           },
           article,
         ),
@@ -584,6 +651,113 @@ export async function reconcileCachedFeed(
 
     await commitArticleChanges(existing, updated);
   });
+}
+
+function layoutSummaryMetaKey(scope: string): string {
+  return `${LAYOUT_SUMMARY_KEY_PREFIX}${scope}`;
+}
+
+function normalizeLayoutFeedSummary(
+  summary: CachedLayoutFeedSummary,
+): CachedLayoutFeedSummary {
+  const totalFeeds =
+    typeof summary.totalFeeds === 'number' &&
+    Number.isFinite(summary.totalFeeds) &&
+    summary.totalFeeds >= 0
+      ? Math.floor(summary.totalFeeds)
+      : 0;
+  const pausedFeeds =
+    typeof summary.pausedFeeds === 'number' &&
+    Number.isFinite(summary.pausedFeeds) &&
+    summary.pausedFeeds >= 0
+      ? Math.min(totalFeeds, Math.floor(summary.pausedFeeds))
+      : 0;
+  const feedCategories = Array.from(
+    new Set(
+      (Array.isArray(summary.feedCategories) ? summary.feedCategories : [])
+        .map((item) => (typeof item === 'string' ? item.trim() : ''))
+        .filter((item) => item.length > 0),
+    ),
+  ).sort((left, right) =>
+    left.localeCompare(right, undefined, { sensitivity: 'base' }),
+  );
+  const feeds: CachedLayoutFeedItem[] | undefined = Array.isArray(summary.feeds)
+    ? summary.feeds
+        .filter((feed): feed is CachedLayoutFeedItem =>
+          Boolean(feed && typeof feed.id === 'string' && feed.id.length > 0),
+        )
+        .slice(0, 500)
+        .map((feed) => ({
+          id: feed.id,
+          title: typeof feed.title === 'string' ? feed.title : 'Untitled',
+          icon_url: typeof feed.icon_url === 'string' ? feed.icon_url : null,
+          category:
+            typeof feed.category === 'string' && feed.category.trim().length > 0
+              ? feed.category.trim()
+              : null,
+          unread_count:
+            typeof feed.unread_count === 'number' &&
+            Number.isFinite(feed.unread_count) &&
+            feed.unread_count >= 0
+              ? Math.floor(feed.unread_count)
+              : 0,
+        }))
+    : undefined;
+  const globalSettings =
+    summary.globalSettings && typeof summary.globalSettings === 'object'
+      ? {
+          articleOpenMode:
+            typeof summary.globalSettings.articleOpenMode === 'string' &&
+            summary.globalSettings.articleOpenMode
+              ? summary.globalSettings.articleOpenMode
+              : 'app',
+          hideOnOpen: Boolean(summary.globalSettings.hideOnOpen),
+        }
+      : undefined;
+
+  return {
+    totalFeeds,
+    pausedFeeds,
+    feedCategories,
+    ...(feeds !== undefined ? { feeds } : {}),
+    ...(globalSettings !== undefined ? { globalSettings } : {}),
+  };
+}
+
+export async function cacheLayoutFeedSummary(
+  userScope: string,
+  summary: CachedLayoutFeedSummary,
+): Promise<void> {
+  return serialize(async () => {
+    const scope = await activateOfflineUserInternal(userScope);
+    const normalized = normalizeLayoutFeedSummary(summary);
+    await putMetaValue(layoutSummaryMetaKey(scope), JSON.stringify(normalized));
+  });
+}
+
+export async function getCachedLayoutFeedSummary(
+  userScope: string,
+): Promise<CachedLayoutFeedSummary | null> {
+  const scope = normalizeOfflineScope(userScope);
+  const raw = await getMetaValue(layoutSummaryMetaKey(scope));
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<CachedLayoutFeedSummary> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    return normalizeLayoutFeedSummary({
+      totalFeeds: Number(parsed.totalFeeds ?? 0),
+      pausedFeeds: Number(parsed.pausedFeeds ?? 0),
+      feedCategories: Array.isArray(parsed.feedCategories)
+        ? parsed.feedCategories
+        : [],
+      feeds: Array.isArray(parsed.feeds) ? parsed.feeds : undefined,
+      globalSettings: parsed.globalSettings,
+    });
+  } catch {
+    return null;
+  }
 }
 
 function isOfflineArticle(value: unknown): value is OfflineArticle {

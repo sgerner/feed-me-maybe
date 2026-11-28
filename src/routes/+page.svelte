@@ -4,6 +4,7 @@
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { syncFeeds } from '#lib/feeds.ts';
+  import { hasSyntheticOfflineFallback } from '#lib/offline/index.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
@@ -11,6 +12,7 @@
     url: string;
     title: string;
     feed_open_mode?: string | null;
+    feed_category?: string | null;
   };
 
   const SORT_OPTIONS: Array<{ value: ArticleSort; label: string }> = [
@@ -27,11 +29,15 @@
       initialHasMore: boolean;
       page: number;
       snapshotAt: number;
+      offlineFallback?: boolean;
     };
   }>();
 
   let articles = $state<Article[]>([]);
   let syncing = $state(false);
+  const isFallbackData = $derived(
+    hasSyntheticOfflineFallback(pageData, pageStore.data),
+  );
   const currentSort = $derived<ArticleSort>(pageData.sort || 'ranked');
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {
@@ -45,11 +51,22 @@
   // Count refreshes can replace page data while reusing the loaded articles.
   const loadedArticles = $derived(pageData.articles);
   let lastLoadedArticles: Article[] | null = null;
+  let lastViewKey = '';
+  let wasFallbackData = false;
 
   $effect(() => {
+    const viewKey = `${pageData.category || ''}:${currentSort}`;
+    const viewChanged = viewKey !== lastViewKey;
+    const enteredFallback = isFallbackData && !wasFallbackData;
+    lastViewKey = viewKey;
+    wasFallbackData = isFallbackData;
     if (loadedArticles !== lastLoadedArticles) {
       lastLoadedArticles = loadedArticles;
-      articles = loadedArticles;
+      if (!isFallbackData) {
+        articles = loadedArticles;
+      } else if (viewChanged || enteredFallback) {
+        articles = [];
+      }
     }
   });
 

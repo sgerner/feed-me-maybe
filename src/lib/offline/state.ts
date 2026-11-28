@@ -2,6 +2,25 @@ import type { OfflineArticle, OfflineMutationType } from './types';
 
 export type OfflineVisibilityFilter = 'visible' | 'hidden' | 'rejected';
 
+export interface OfflineFallbackDataCandidate {
+  offlineFallback?: unknown;
+  sessionId?: unknown;
+  snapshotAt?: unknown;
+  [key: string]: unknown;
+}
+
+export function hasSyntheticOfflineFallback(
+  ...sources: Array<OfflineFallbackDataCandidate | null | undefined>
+): boolean {
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    if (source.offlineFallback === true) return true;
+    if (source.sessionId === 'offline') return true;
+    if (source.snapshotAt === 0) return true;
+  }
+  return false;
+}
+
 export function matchesOfflineVisibility(
   article: Pick<
     OfflineArticle,

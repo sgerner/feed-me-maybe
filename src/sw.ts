@@ -15,6 +15,8 @@ import { registerRoute } from '@vite-pwa/workbox-swkit/routing';
 import { CacheFirst } from '@vite-pwa/workbox-swkit/strategies';
 import { getMetaValue } from './lib/offline/db';
 import { replayOfflineMutations } from './lib/offline/outbox';
+import { getCachedLayoutFeedSummary } from './lib/offline/store';
+import type { CachedLayoutFeedSummary } from './lib/offline/types';
 
 declare let self: ServiceWorkerGlobalScope & typeof globalThis;
 
@@ -27,7 +29,13 @@ clientsClaim();
 precacheAndRoute(self.__WB_MANIFEST);
 cleanupOutdatedCaches();
 
-function buildOfflineSvelteKitDataResponse(url: URL): Response | null {
+export function buildOfflineSvelteKitDataResponse(
+  url: URL,
+  options: {
+    scope?: string;
+    layoutSummary?: CachedLayoutFeedSummary | null;
+  } = {},
+): Response | null {
   const routePath = url.pathname.replace(/\/__data\.json$/, '') || '/';
   if (routePath !== '/' && routePath !== '/inbox' && routePath !== '/saved') {
     return null;
@@ -37,49 +45,88 @@ function buildOfflineSvelteKitDataResponse(url: URL): Response | null {
   const sort =
     rawSort === 'newest' || rawSort === 'oldest' ? rawSort : 'ranked';
   const invalidated = url.searchParams.get('x-sveltekit-invalidated') || '';
+  const layoutSummary = options.layoutSummary;
+  const feedCategories = Array.isArray(layoutSummary?.feedCategories)
+    ? layoutSummary.feedCategories.filter(
+        (item): item is string => typeof item === 'string' && item.length > 0,
+      )
+    : [];
+  const totalFeeds =
+    typeof layoutSummary?.totalFeeds === 'number' &&
+    Number.isFinite(layoutSummary.totalFeeds) &&
+    layoutSummary.totalFeeds >= 0
+      ? Math.floor(layoutSummary.totalFeeds)
+      : 0;
+  const pausedFeeds =
+    typeof layoutSummary?.pausedFeeds === 'number' &&
+    Number.isFinite(layoutSummary.pausedFeeds) &&
+    layoutSummary.pausedFeeds >= 0
+      ? Math.min(totalFeeds, Math.floor(layoutSummary.pausedFeeds))
+      : 0;
+  const articleOpenMode =
+    layoutSummary?.globalSettings?.articleOpenMode || 'app';
+  const hideOnOpen = Boolean(layoutSummary?.globalSettings?.hideOnOpen);
+  const categoryStartIndex = 11;
+  const categoryIndices = feedCategories.map(
+    (_, index) => categoryStartIndex + index,
+  );
   const layoutNode = invalidated.startsWith('1')
     ? {
         type: 'data',
         data: [
           {
             feeds: 1,
+            totalFeeds: 2,
+            pausedFeeds: 3,
+            feedCategories: 4,
             pinnedSearches: 1,
-            sessionId: 2,
-            userId: 3,
-            globalSettings: 4,
+            sessionId: 5,
+            userId: 6,
+            globalSettings: 7,
+            offlineFallback: 10,
           },
           [],
+          totalFeeds,
+          pausedFeeds,
+          categoryIndices,
           'offline',
-          'admin',
-          { articleOpenMode: 5, hideOnOpen: 6 },
-          'app',
-          false,
+          options.scope || 'admin',
+          { articleOpenMode: 8, hideOnOpen: 9 },
+          articleOpenMode,
+          hideOnOpen,
+          true,
+          ...feedCategories,
         ],
         uses: { dependencies: ['app:reader-counts'] },
       }
     : null;
-  const pageNode = {
-    type: 'data',
-    data: [
-      {
-        category: 1,
-        sort: 2,
-        articles: 3,
-        page: 4,
-        totalPages: 4,
-        totalArticles: 5,
-        initialHasMore: 6,
-        snapshotAt: 5,
-      },
-      category,
-      sort,
-      [],
-      1,
-      0,
-      false,
-    ],
-    uses: { url: 1 },
-  };
+  const pageNode =
+    invalidated.length >= 2 && invalidated[1] === '0'
+      ? { type: 'skip' }
+      : {
+          type: 'data',
+          data: [
+            {
+              category: 1,
+              sort: 2,
+              articles: 3,
+              page: 4,
+              totalPages: 4,
+              totalArticles: 5,
+              initialHasMore: 6,
+              snapshotAt: 5,
+              offlineFallback: 7,
+            },
+            category,
+            sort,
+            [],
+            1,
+            0,
+            false,
+            true,
+          ],
+          uses: { url: 1 },
+        };
   return new Response(
     JSON.stringify({
       type: 'data',
@@ -129,7 +176,15 @@ registerRoute(
         () => undefined,
       );
       if (typeof activeScope === 'string' && activeScope) {
-        const fallback = buildOfflineSvelteKitDataResponse(url);
+        const invalidated =
+          url.searchParams.get('x-sveltekit-invalidated') || '';
+        const layoutSummary = invalidated.startsWith('1')
+          ? await getCachedLayoutFeedSummary(activeScope).catch(() => null)
+          : null;
+        const fallback = buildOfflineSvelteKitDataResponse(url, {
+          scope: activeScope,
+          layoutSummary,
+        });
         if (fallback) return fallback;
       }
       return Response.error();

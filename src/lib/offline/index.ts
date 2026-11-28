@@ -3,10 +3,12 @@ export {
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
+  cacheLayoutFeedSummary,
   cacheSavedArticles,
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
+  getCachedLayoutFeedSummary,
   reconcileCachedFeed,
 } from './store';
 export {
@@ -15,9 +17,18 @@ export {
   installOfflineSync,
   retryBlockedOfflineMutations,
 } from './outbox';
-export { applyMutationToArticle, matchesOfflineVisibility } from './state';
+export {
+  applyMutationToArticle,
+  hasSyntheticOfflineFallback,
+  matchesOfflineVisibility,
+} from './state';
 export type {
+  CachedLayoutFeedItem,
+  CachedLayoutFeedSummary,
+  CacheSavedArticlesOptions,
+  GetCachedArticlesOptions,
   OfflineArticle,
+  OfflineArticleSort,
   OfflineJsonValue,
   OfflineMutationType,
 } from './types';
