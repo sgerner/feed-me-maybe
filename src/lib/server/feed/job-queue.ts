@@ -98,6 +98,7 @@ type QueueOptions = {
   now?: number;
   maxAttempts?: number;
   scheduledAt?: number | null;
+  resetAttempts?: boolean;
 };
 
 export type RetryDelayOptions = {
@@ -397,7 +398,12 @@ function recoverProcessingJobsInternal(
             }
           | undefined;
 
-        if (logAfterStart?.status === 'success') continue;
+        if (
+          logAfterStart?.status === 'success' ||
+          logAfterStart?.status === 'canceled'
+        ) {
+          continue;
+        }
 
         const recoveredLog =
           Boolean(logAfterStart) && staleFetchLogIds.has(logAfterStart!.id);
@@ -506,6 +512,7 @@ function enqueueJob(
           `
             UPDATE jobs
             SET scheduled_at = MAX(MIN(COALESCE(scheduled_at, ?), ?), COALESCE(json_extract(result, '$.retryAt'), 0)),
+                attempts = CASE WHEN ? = 1 THEN 0 ELSE attempts END,
                 error_message = '',
                 payload = CASE
                   WHEN ? = 1 THEN json_set(payload, '$.force', json('true'))
@@ -517,6 +524,7 @@ function enqueueJob(
         ).run(
           scheduledAt,
           scheduledAt,
+          options.resetAttempts ? 1 : 0,
           forceRefresh ? 1 : 0,
           explicitJevRefresh ? 1 : 0,
           existingQueued.id,
@@ -552,7 +560,7 @@ function enqueueJob(
 
 export function enqueueFeedFetch(
   feedId: string,
-  options: { force?: boolean; now?: number } = {},
+  options: { force?: boolean; now?: number; resetAttempts?: boolean } = {},
 ): JobRecord {
   return enqueueJob(
     FEED_FETCH_JOB_TYPE,
@@ -562,6 +570,7 @@ export function enqueueFeedFetch(
     {
       now: options.now,
       maxAttempts: DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
+      resetAttempts: options.resetAttempts,
     },
   );
 }

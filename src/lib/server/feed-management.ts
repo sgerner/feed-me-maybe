@@ -208,14 +208,16 @@ function buildFeedHealthFromRow(
     MAX_POLL_INTERVAL_MINS * 2,
     effectivePollIntervalMins * 2,
   );
-  const ageMs =
-    feed.last_fetch_at == null ? null : Math.max(0, now - feed.last_fetch_at);
+  const lastSuccessAt =
+    feed.last_success_at ??
+    (feed.last_fetch_status === 'success'
+      ? (feed.last_fetch_at ?? null)
+      : null);
+  const ageMs = lastSuccessAt == null ? null : Math.max(0, now - lastSuccessAt);
   const ageMins = ageMs == null ? null : Math.floor(ageMs / 60_000);
   const stale =
     Boolean(feed.enabled) &&
-    (feed.last_fetch_at == null ||
-      ageMs == null ||
-      ageMs > staleAfterMins * 60_000);
+    (lastSuccessAt == null || ageMs == null || ageMs > staleAfterMins * 60_000);
   const activeJob: FeedHealth['activeJob'] = feed.job_id
     ? {
         id: feed.job_id,
@@ -234,14 +236,14 @@ function buildFeedHealthFromRow(
   if (!feed.enabled) status = 'disabled';
   else if (activeFetchLog || activeJob?.status === 'processing')
     status = 'fetching';
-  else if (activeJob?.status === 'queued') status = 'queued';
   else if (
     feed.last_fetch_status === 'error' ||
     Number(feed.error_count || 0) > 0
   )
     status = 'error';
-  else if (!feed.last_fetch_at) status = 'never';
-  else if (stale) status = 'stale';
+  else if (lastSuccessAt != null && stale) status = 'stale';
+  else if (activeJob?.status === 'queued') status = 'queued';
+  else if (lastSuccessAt == null) status = 'never';
   else status = 'healthy';
 
   return {
@@ -265,10 +267,47 @@ function buildFeedHealthFromRow(
     recentErrorCount: Number(feed.recent_error_count || 0),
     lastFetchStatus: feed.last_fetch_status || 'never',
     lastFetchAt: feed.last_fetch_at,
-    lastSuccessAt: feed.last_success_at ?? null,
+    lastSuccessAt,
     lastError: feed.last_error || '',
     activeJob,
   };
+}
+
+export function cancelActiveFetchLogsForFeeds(
+  feedIds: string[],
+  now = Date.now(),
+  db = getDb(),
+): number {
+  if (feedIds.length === 0) return 0;
+  const placeholders = feedIds.map(() => '?').join(', ');
+  const canceled = db
+    .prepare(
+      `
+        UPDATE feed_fetch_logs
+        SET status = 'canceled',
+            completed_at = COALESCE(completed_at, ?)
+        WHERE feed_id IN (${placeholders})
+          AND status IN ('pending', 'fetching')
+      `,
+    )
+    .run(now, ...feedIds).changes;
+  db.prepare(
+    `
+      UPDATE feeds
+      SET last_fetch_status = CASE
+            WHEN COALESCE(error_count, 0) > 0 THEN 'error'
+            WHEN EXISTS (
+              SELECT 1 FROM feed_fetch_logs l
+              WHERE l.feed_id = feeds.id AND l.status = 'success'
+            ) OR last_fetch_at IS NOT NULL THEN 'success'
+            ELSE 'never'
+          END,
+          updated_at = ?
+      WHERE id IN (${placeholders})
+        AND last_fetch_status = 'fetching'
+    `,
+  ).run(now, ...feedIds);
+  return canceled;
 }
 
 export function getFeedHealth(

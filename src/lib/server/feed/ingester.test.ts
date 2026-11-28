@@ -879,4 +879,160 @@ describe('feed ingester identity and duplicate handling', () => {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
     }
   });
+
+  it('cancels mid-fetch pauses and URL edits without logging success or stranding fetching, and preserves latest success log on prune', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getFeedHealth } = await import('#lib/server/feed-management.ts');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const threeDaysAgo = now - 72 * 60 * 60 * 1000;
+    const fortyDaysAgo = now - 40 * 24 * 60 * 60 * 1000;
+
+    // 1. Mid-fetch pause on a previously synced feed
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, last_fetch_status, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-pause-mid', 'https://example.com/pause.xml', 1, 'success', ?, ?, ?)`,
+    ).run(fortyDaysAgo, fortyDaysAgo, fortyDaysAgo);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('prior-ok-pause', 'feed-pause-mid', 'success', ?, ?, ?)`,
+    ).run(fortyDaysAgo - 100, fortyDaysAgo, fortyDaysAgo - 100);
+
+    vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+      // Pre-fetch must not overwrite last_fetch_at
+      const midRow = db
+        .prepare(
+          'SELECT last_fetch_status, last_fetch_at FROM feeds WHERE id = ?',
+        )
+        .get('feed-pause-mid') as {
+        last_fetch_status: string;
+        last_fetch_at: number;
+      };
+      expect(midRow).toEqual({
+        last_fetch_status: 'fetching',
+        last_fetch_at: fortyDaysAgo,
+      });
+      db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+        'feed-pause-mid',
+      );
+      return {
+        success: true,
+        items: [
+          {
+            guid: 'discard-pause',
+            url: 'https://example.com/discard-pause',
+            title: 'Should Be Discarded',
+            categories: [],
+          },
+        ],
+      };
+    });
+
+    const pausedRes = await ingestFeed({ feedId: 'feed-pause-mid' });
+    expect(pausedRes).toMatchObject({
+      success: true,
+      skipped: true,
+      articlesNew: 0,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, last_fetch_at FROM feeds WHERE id = ?',
+        )
+        .get('feed-pause-mid'),
+    ).toEqual({
+      last_fetch_status: 'success',
+      last_fetch_at: fortyDaysAgo,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at ASC',
+        )
+        .pluck()
+        .all('feed-pause-mid'),
+    ).toEqual(['success', 'canceled']);
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('feed-pause-mid'),
+    ).toBe(0);
+
+    // Pruning after 30+ days keeps the latest real 'success' log even when 'canceled' is newer
+    pruneOperationalHistory(now + 31 * 24 * 60 * 60 * 1000);
+    expect(
+      db
+        .prepare(
+          'SELECT id, status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at ASC',
+        )
+        .all('feed-pause-mid'),
+    ).toEqual([
+      { id: 'prior-ok-pause', status: 'success' },
+      expect.objectContaining({ status: 'canceled' }),
+    ]);
+
+    // 2. Mid-fetch URL edit on an errored feed (and failed poll on 72h-old feed)
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, error_count, last_error, last_fetch_status, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-url-mid', 'https://example.com/old.xml', 1, 0, '', 'success', ?, ?, ?)`,
+    ).run(threeDaysAgo, threeDaysAgo, threeDaysAgo);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('prior-ok-url', 'feed-url-mid', 'success', ?, ?, ?)`,
+    ).run(threeDaysAgo - 100, threeDaysAgo, threeDaysAgo - 100);
+
+    // Failed poll advances last_fetch_at for backoff while preserving 72h last_success_at & stale=true
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      error: 'Upstream timeout',
+    });
+    const failedPoll = await ingestFeed({ feedId: 'feed-url-mid' });
+    expect(failedPoll.success).toBe(false);
+    const afterFailHealth = getFeedHealth('feed-url-mid');
+    expect(afterFailHealth).toMatchObject({
+      status: 'error',
+      stale: true,
+      lastSuccessAt: threeDaysAgo,
+    });
+    expect(afterFailHealth!.lastFetchAt).toBeGreaterThanOrEqual(now);
+
+    // Next fetch starts while errored, user edits URL mid-fetch -> canceled & clears 'fetching'
+    vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+      db.prepare('UPDATE feeds SET url = ? WHERE id = ?').run(
+        'https://example.com/new.xml',
+        'feed-url-mid',
+      );
+      return {
+        success: true,
+        items: [
+          {
+            guid: 'discard-url',
+            url: 'https://example.com/discard-url',
+            title: 'Old URL Article',
+            categories: [],
+          },
+        ],
+      };
+    });
+    const editedRes = await ingestFeed({ feedId: 'feed-url-mid' });
+    expect(editedRes).toMatchObject({ success: true, articlesNew: 0 });
+    const afterEditFeed = db
+      .prepare('SELECT last_fetch_status FROM feeds WHERE id = ?')
+      .get('feed-url-mid') as { last_fetch_status: string };
+    expect(afterEditFeed.last_fetch_status).toBe('error');
+    expect(
+      db
+        .prepare(
+          'SELECT status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at DESC LIMIT 1',
+        )
+        .pluck()
+        .get('feed-url-mid'),
+    ).toBe('canceled');
+    expect(getFeedHealth('feed-url-mid')?.lastSuccessAt).toBe(threeDaysAgo);
+  });
 });
