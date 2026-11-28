@@ -444,31 +444,255 @@ export function getPreferenceFeatureKeysForArticles(
   return result;
 }
 
+export type PreferenceMemoryInputRow = {
+  id?: string;
+  type: string;
+  label: string;
+  polarity: string;
+  strength: number | null | undefined;
+  raw_mass?: number | null | undefined;
+  evidence_count: number | null | undefined;
+  last_reinforced: number | null | undefined;
+  explanation?: string | null | undefined;
+  created_at?: number | null | undefined;
+};
+
+export type ResolvedNetPreference = {
+  id: string;
+  type: string;
+  label: string;
+  polarity: 'positive' | 'negative';
+  strength: number;
+  signedStrength: number;
+  netMass: number;
+  positiveStrength: number;
+  negativeStrength: number;
+  positiveMass: number;
+  negativeMass: number;
+  evidenceCount: number;
+  positiveEvidenceCount: number;
+  negativeEvidenceCount: number;
+  opposingEvidenceCount: number;
+  positiveDecayedEvidence: number;
+  negativeDecayedEvidence: number;
+  lastReinforced: number;
+  explanation: string;
+  createdAt: number;
+};
+
+const NET_MASS_EPSILON = 1e-12;
+
 function getDecayMultiplier(lastReinforced: number, now = Date.now()): number {
   if (!lastReinforced || !Number.isFinite(lastReinforced)) return 1;
   const ageDays = Math.max(0, (now - lastReinforced) / (24 * 60 * 60 * 1000));
   return Math.pow(0.5, ageDays / DECAY_HALF_LIFE_DAYS);
 }
 
-function getUnclampedDecayedStrength(
-  strength: number,
-  lastReinforced: number,
-): number {
-  if (!lastReinforced || !Number.isFinite(lastReinforced)) {
-    return Math.max(0, strength);
-  }
-  return Math.max(0, strength * getDecayMultiplier(lastReinforced));
+function readStoredStrengthAndMass(
+  strength: number | null | undefined,
+  rawMass: number | null | undefined,
+): { storedStrength: number; storedMass: number } {
+  const rawStrength = Number(strength || 0);
+  const storedStrength = Math.max(
+    0,
+    Math.min(1, Number.isFinite(rawStrength) ? rawStrength : 0),
+  );
+  const rawMassNumber = rawMass != null ? Number(rawMass) : rawStrength;
+  const storedMass = Math.max(
+    storedStrength,
+    Number.isFinite(rawMassNumber) ? rawMassNumber : 0,
+  );
+  return { storedStrength, storedMass };
 }
 
 export function getDecayedStrength(
   strength: number,
   lastReinforced: number,
+  now = Date.now(),
 ): number {
-  if (!lastReinforced || !Number.isFinite(lastReinforced)) return strength;
+  const clampedStrength = Math.max(
+    0,
+    Math.min(1, Number.isFinite(strength) ? strength : 0),
+  );
+  if (!lastReinforced || !Number.isFinite(lastReinforced)) {
+    return clampedStrength;
+  }
   return Math.max(
     0,
-    Math.min(1, strength * getDecayMultiplier(lastReinforced)),
+    Math.min(1, clampedStrength * getDecayMultiplier(lastReinforced, now)),
   );
+}
+
+type PolarityRepresentative = {
+  id: string;
+  decayedMass: number;
+  lastReinforced: number;
+  explanation: string;
+  createdAt: number;
+};
+
+export function resolveNetPreferences(
+  rows: Iterable<PreferenceMemoryInputRow>,
+  options: {
+    now?: number;
+    normalizeKey?: (
+      row: PreferenceMemoryInputRow,
+    ) => { type: string; label: string } | null;
+  } = {},
+): ResolvedNetPreference[] {
+  const now = options.now ?? Date.now();
+  const grouped = new Map<
+    string,
+    {
+      type: string;
+      label: string;
+      positiveStrength: number;
+      negativeStrength: number;
+      positiveMass: number;
+      negativeMass: number;
+      positiveEvidenceCount: number;
+      negativeEvidenceCount: number;
+      positiveDecayedEvidence: number;
+      negativeDecayedEvidence: number;
+      positiveRep: PolarityRepresentative | null;
+      negativeRep: PolarityRepresentative | null;
+    }
+  >();
+
+  for (const row of rows) {
+    const normalized = options.normalizeKey
+      ? options.normalizeKey(row)
+      : { type: row.type, label: row.label };
+    if (!normalized || !normalized.type || !normalized.label) continue;
+    const polarity =
+      row.polarity === 'negative'
+        ? 'negative'
+        : row.polarity === 'positive'
+          ? 'positive'
+          : null;
+    if (!polarity) continue;
+
+    const evidence = Math.max(0, Number(row.evidence_count ?? 0));
+    if (evidence <= 0) continue;
+
+    const lastReinforced = Number(row.last_reinforced || 0);
+    const decayMultiplier = getDecayMultiplier(lastReinforced, now);
+    const { storedStrength, storedMass } = readStoredStrengthAndMass(
+      row.strength,
+      row.raw_mass,
+    );
+    const decayedStrength = storedStrength * decayMultiplier;
+    const decayedMass = storedMass * decayMultiplier;
+    const decayedEvidence = evidence * decayMultiplier;
+
+    const key = `${normalized.type}|${normalized.label}`;
+    const current = grouped.get(key) || {
+      type: normalized.type,
+      label: normalized.label,
+      positiveStrength: 0,
+      negativeStrength: 0,
+      positiveMass: 0,
+      negativeMass: 0,
+      positiveEvidenceCount: 0,
+      negativeEvidenceCount: 0,
+      positiveDecayedEvidence: 0,
+      negativeDecayedEvidence: 0,
+      positiveRep: null,
+      negativeRep: null,
+    };
+
+    const candidateRep: PolarityRepresentative = {
+      id: String(row.id || ''),
+      decayedMass,
+      lastReinforced,
+      explanation: String(row.explanation || ''),
+      createdAt: Number(row.created_at || 0),
+    };
+
+    if (polarity === 'positive') {
+      current.positiveStrength = Math.min(
+        1,
+        current.positiveStrength + decayedStrength,
+      );
+      current.positiveMass += decayedMass;
+      current.positiveEvidenceCount += evidence;
+      current.positiveDecayedEvidence += decayedEvidence;
+      if (
+        !current.positiveRep ||
+        candidateRep.decayedMass > current.positiveRep.decayedMass ||
+        (candidateRep.decayedMass === current.positiveRep.decayedMass &&
+          candidateRep.lastReinforced > current.positiveRep.lastReinforced)
+      ) {
+        current.positiveRep = candidateRep;
+      }
+    } else {
+      current.negativeStrength = Math.min(
+        1,
+        current.negativeStrength + decayedStrength,
+      );
+      current.negativeMass += decayedMass;
+      current.negativeEvidenceCount += evidence;
+      current.negativeDecayedEvidence += decayedEvidence;
+      if (
+        !current.negativeRep ||
+        candidateRep.decayedMass > current.negativeRep.decayedMass ||
+        (candidateRep.decayedMass === current.negativeRep.decayedMass &&
+          candidateRep.lastReinforced > current.negativeRep.lastReinforced)
+      ) {
+        current.negativeRep = candidateRep;
+      }
+    }
+
+    grouped.set(key, current);
+  }
+
+  const resolved: ResolvedNetPreference[] = [];
+  for (const item of grouped.values()) {
+    const netMass = item.positiveMass - item.negativeMass;
+    if (Math.abs(netMass) <= NET_MASS_EPSILON) continue;
+
+    const polarity: 'positive' | 'negative' =
+      netMass > 0 ? 'positive' : 'negative';
+    const winningStrength =
+      polarity === 'positive' ? item.positiveStrength : item.negativeStrength;
+    const strength = Math.min(1, Math.min(winningStrength, Math.abs(netMass)));
+    if (strength <= NET_MASS_EPSILON) continue;
+
+    const rep = polarity === 'positive' ? item.positiveRep : item.negativeRep;
+    const evidenceCount =
+      polarity === 'positive'
+        ? item.positiveEvidenceCount
+        : item.negativeEvidenceCount;
+    const opposingEvidenceCount =
+      polarity === 'positive'
+        ? item.negativeEvidenceCount
+        : item.positiveEvidenceCount;
+
+    resolved.push({
+      id: rep?.id || '',
+      type: item.type,
+      label: item.label,
+      polarity,
+      strength,
+      signedStrength: polarity === 'positive' ? strength : -strength,
+      netMass,
+      positiveStrength: item.positiveStrength,
+      negativeStrength: item.negativeStrength,
+      positiveMass: item.positiveMass,
+      negativeMass: item.negativeMass,
+      evidenceCount,
+      positiveEvidenceCount: item.positiveEvidenceCount,
+      negativeEvidenceCount: item.negativeEvidenceCount,
+      opposingEvidenceCount,
+      positiveDecayedEvidence: item.positiveDecayedEvidence,
+      negativeDecayedEvidence: item.negativeDecayedEvidence,
+      lastReinforced: rep?.lastReinforced || 0,
+      explanation: rep?.explanation || '',
+      createdAt: rep?.createdAt || 0,
+    });
+  }
+
+  return resolved;
 }
 
 function upsertPreference(
@@ -481,35 +705,58 @@ function upsertPreference(
   const now = Date.now();
   const existing = db
     .prepare(
-      'SELECT id, strength, evidence_count, last_reinforced FROM user_preference_memory WHERE type = ? AND label = ? AND polarity = ? ORDER BY strength DESC LIMIT 1',
+      'SELECT id, strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE type = ? AND label = ? AND polarity = ? ORDER BY COALESCE(raw_mass, strength) DESC, last_reinforced DESC LIMIT 1',
     )
     .get(type, label, polarity) as
     | {
         id: string;
         strength: number;
+        raw_mass: number | null;
         evidence_count: number;
         last_reinforced: number;
       }
     | undefined;
 
   if (existing) {
-    const decayed = getUnclampedDecayedStrength(
-      existing.strength || 0,
-      existing.last_reinforced,
+    const decayMultiplier = getDecayMultiplier(existing.last_reinforced, now);
+    const { storedStrength, storedMass } = readStoredStrengthAndMass(
+      existing.strength,
+      existing.raw_mass,
     );
-    const strength = Math.max(0, decayed + delta);
+    const decayedStrength = storedStrength * decayMultiplier;
+    const decayedMass = storedMass * decayMultiplier;
+    const nextStrength = Math.max(0, Math.min(1, decayedStrength + delta));
+    const nextMass = Math.max(0, decayedMass + delta);
     db.prepare(
-      'UPDATE user_preference_memory SET strength = ?, evidence_count = ?, last_reinforced = ? WHERE id = ?',
-    ).run(strength, (existing.evidence_count || 0) + 1, now, existing.id);
-    return { preferenceId: existing.id, delta: strength - decayed };
+      'UPDATE user_preference_memory SET strength = ?, raw_mass = ?, evidence_count = ?, last_reinforced = ? WHERE id = ?',
+    ).run(
+      nextStrength,
+      nextMass,
+      (existing.evidence_count || 0) + 1,
+      now,
+      existing.id,
+    );
+    return { preferenceId: existing.id, delta: nextMass - decayedMass };
   }
 
-  const strength = Math.max(0.02, delta);
+  const rawMass = Math.max(0.02, delta);
+  const strength = Math.min(1, rawMass);
   const preferenceId = crypto.randomUUID();
   db.prepare(
-    'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-  ).run(preferenceId, label, type, polarity, strength, 1, now, '', now);
-  return { preferenceId, delta: strength };
+    'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(
+    preferenceId,
+    label,
+    type,
+    polarity,
+    strength,
+    rawMass,
+    1,
+    now,
+    '',
+    now,
+  );
+  return { preferenceId, delta: rawMass };
 }
 
 export function updatePreferenceMemoryFromInteraction(
@@ -608,14 +855,14 @@ export function reversePreferenceMemoryDeltas(
   );
   const decayFactor = Math.pow(0.5, ageDays / DECAY_HALF_LIFE_DAYS);
   const find = db.prepare(
-    `SELECT id, strength, evidence_count, last_reinforced
+    `SELECT id, strength, raw_mass, evidence_count, last_reinforced
      FROM user_preference_memory
      WHERE id = ? AND type = ? AND label = ? AND polarity = ?`,
   );
   const remove = db.prepare('DELETE FROM user_preference_memory WHERE id = ?');
   const update = db.prepare(
     `UPDATE user_preference_memory
-     SET strength = ?, evidence_count = ?, last_reinforced = ? WHERE id = ?`,
+     SET strength = ?, raw_mass = ?, evidence_count = ?, last_reinforced = ? WHERE id = ?`,
   );
 
   for (const item of value) {
@@ -642,6 +889,7 @@ export function reversePreferenceMemoryDeltas(
       | {
           id: string;
           strength: number;
+          raw_mass: number | null;
           evidence_count: number;
           last_reinforced: number;
         }
@@ -650,23 +898,21 @@ export function reversePreferenceMemoryDeltas(
 
     reversedFeatureKeys.push(`${delta.type}|${delta.label}`);
     const remainingEvidence = Math.max(0, existing.evidence_count - 1);
-    const currentStrength = getUnclampedDecayedStrength(
-      existing.strength || 0,
-      existing.last_reinforced,
+    const decayMultiplier = getDecayMultiplier(existing.last_reinforced, now);
+    const { storedStrength, storedMass } = readStoredStrengthAndMass(
+      existing.strength,
+      existing.raw_mass,
     );
-    const remainingStrength = Math.max(
-      0,
-      currentStrength - delta.delta * decayFactor,
-    );
+    const currentStrength = storedStrength * decayMultiplier;
+    const currentMass = storedMass * decayMultiplier;
+    const remainingMass = Math.max(0, currentMass - delta.delta * decayFactor);
     if (remainingEvidence === 0) {
       remove.run(existing.id);
     } else {
-      update.run(
-        Math.max(0.02, remainingStrength),
-        remainingEvidence,
-        now,
-        existing.id,
-      );
+      const nextMass =
+        remainingMass > 0 ? remainingMass : Math.min(currentMass, 0.02);
+      const nextStrength = Math.max(0, Math.min(currentStrength, nextMass));
+      update.run(nextStrength, nextMass, remainingEvidence, now, existing.id);
     }
   }
   return [...new Set(reversedFeatureKeys)];
@@ -687,19 +933,12 @@ export function getPreferenceStateForArticle(
   const rows = db
     .prepare(
       `
-    SELECT type, label, polarity, strength, evidence_count, last_reinforced
+    SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced
     FROM user_preference_memory
     WHERE (type, label) IN (${placeholders})
   `,
     )
-    .all(...params) as Array<{
-    type: string;
-    label: string;
-    polarity: string;
-    strength: number;
-    evidence_count: number;
-    last_reinforced: number;
-  }>;
+    .all(...params) as PreferenceMemoryInputRow[];
 
   const featureWeightMap = new Map<string, number>();
   for (const feature of features) {
@@ -707,52 +946,19 @@ export function getPreferenceStateForArticle(
   }
 
   const now = Date.now();
-  const byFeature = new Map<
-    string,
-    {
-      posContribution: number;
-      negContribution: number;
-      posDecayedEvidence: number;
-      negDecayedEvidence: number;
-    }
-  >();
-
-  for (const row of rows) {
-    const key = `${row.type}|${row.label}`;
-    const weight = featureWeightMap.get(key) || 0;
-    if (!weight) continue;
-    const decayMultiplier = getDecayMultiplier(row.last_reinforced || 0, now);
-    const decayedStrength = Math.max(
-      0,
-      Math.min(1, Number(row.strength || 0) * decayMultiplier),
-    );
-    const decayedEvidence =
-      Math.max(0, Number(row.evidence_count || 0)) * decayMultiplier;
-    const contribution = weight * decayedStrength;
-    const current = byFeature.get(key) || {
-      posContribution: 0,
-      negContribution: 0,
-      posDecayedEvidence: 0,
-      negDecayedEvidence: 0,
-    };
-    if (row.polarity === 'negative') {
-      current.negContribution += contribution;
-      current.negDecayedEvidence += decayedEvidence;
-    } else if (row.polarity === 'positive') {
-      current.posContribution += contribution;
-      current.posDecayedEvidence += decayedEvidence;
-    }
-    byFeature.set(key, current);
-  }
+  const resolved = resolveNetPreferences(rows, { now });
 
   let signal = 0;
   let totalNegativeEvidence = 0;
-  for (const item of byFeature.values()) {
-    signal += item.posContribution - item.negContribution;
-    if (item.negContribution > item.posContribution) {
+  for (const item of resolved) {
+    const key = `${item.type}|${item.label}`;
+    const weight = featureWeightMap.get(key) || 0;
+    if (!weight) continue;
+    signal += weight * item.signedStrength;
+    if (item.signedStrength < 0) {
       const effectiveNegativeEvidence = Math.max(
         0,
-        item.negDecayedEvidence - item.posDecayedEvidence,
+        item.negativeDecayedEvidence - item.positiveDecayedEvidence,
       );
       totalNegativeEvidence = Math.max(
         totalNegativeEvidence,

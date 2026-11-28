@@ -122,19 +122,43 @@ export function applySettingsMutation(
     if (!prefId) return { success: false, message: 'Preference id missing' };
     const now = Date.now();
     db.transaction(() => {
-      db.prepare(
-        `INSERT OR REPLACE INTO user_preference_memory_archive
-         (original_id, label, type, polarity, strength, evidence_count,
-          last_reinforced, explanation, created_at, archive_reason, archived_at)
-         SELECT id, label, type, polarity, strength, evidence_count,
-                last_reinforced, explanation, created_at, 'user_deleted', ?
-         FROM user_preference_memory
-         WHERE id = ?`,
-      ).run(now, prefId);
-      const deleted = db
-        .prepare('DELETE FROM user_preference_memory WHERE id = ?')
-        .run(prefId);
-      if (deleted.changes > 0) {
+      const target = db
+        .prepare('SELECT type, label FROM user_preference_memory WHERE id = ?')
+        .get(prefId) as { type: string; label: string } | undefined;
+      if (!target) return;
+
+      let deletedChanges: number;
+      if (target.type && target.label) {
+        db.prepare(
+          `INSERT OR REPLACE INTO user_preference_memory_archive
+           (original_id, label, type, polarity, strength, evidence_count,
+            last_reinforced, explanation, created_at, archive_reason, archived_at)
+           SELECT id, label, type, polarity, strength, evidence_count,
+                  last_reinforced, explanation, created_at, 'user_deleted', ?
+           FROM user_preference_memory
+           WHERE type = ? AND label = ?`,
+        ).run(now, target.type, target.label);
+        deletedChanges = db
+          .prepare(
+            'DELETE FROM user_preference_memory WHERE type = ? AND label = ?',
+          )
+          .run(target.type, target.label).changes;
+      } else {
+        db.prepare(
+          `INSERT OR REPLACE INTO user_preference_memory_archive
+           (original_id, label, type, polarity, strength, evidence_count,
+            last_reinforced, explanation, created_at, archive_reason, archived_at)
+           SELECT id, label, type, polarity, strength, evidence_count,
+                  last_reinforced, explanation, created_at, 'user_deleted', ?
+           FROM user_preference_memory
+           WHERE id = ?`,
+        ).run(now, prefId);
+        deletedChanges = db
+          .prepare('DELETE FROM user_preference_memory WHERE id = ?')
+          .run(prefId).changes;
+      }
+
+      if (deletedChanges > 0) {
         reconcileAutoHiddenArticles();
         refreshRankingAfterGlobalProfileMutation();
       }

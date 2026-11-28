@@ -384,6 +384,84 @@ class TemporalExportTests(unittest.TestCase):
         self.assertEqual(sys_pref["evidence_count"], 3)
         self.assertAlmostEqual(sys_pref["strength"], 0.6, places=2)
 
+    def test_current_and_temporal_align_on_asymmetric_saturation_and_decay(self) -> None:
+        day_ms = 24 * 60 * 60 * 1000
+        boost_ts = self.cutoff - 90 * day_ms
+        read_ts = self.cutoff - 1_000
+
+        # 8 boosts + 3 thumbs_down right before cutoff on topic:ai -> retains positive 1.0
+        for idx in range(8):
+            aid = f"asym-pos-{idx}"
+            self._article(aid, read_ts - 5_000, f"Asym Pos {idx}")
+            self._metadata(aid, ["AI"], "ai summary", read_ts - 4_000)
+            self._interaction(aid, "boost", read_ts - 3_000 + idx)
+        for idx in range(3):
+            aid = f"asym-neg-{idx}"
+            self._article(aid, read_ts - 5_000, f"Asym Neg {idx}")
+            self._metadata(aid, ["AI"], "ai summary", read_ts - 4_000)
+            self._interaction(aid, "thumbs_down", read_ts - 2_000 + idx)
+
+        # 8 boosts 90 days before cutoff + 1 read at cutoff on topic:compilers -> 0.25 + 0.015 = 0.265
+        for idx in range(8):
+            aid = f"decay-comp-{idx}"
+            self._article(aid, boost_ts - 5_000, f"Compiler {idx}")
+            self._metadata(aid, ["compilers"], "comp summary", boost_ts - 4_000)
+            self._interaction(aid, "boost", boost_ts)
+        self._article("decay-comp-read", read_ts - 2_000, "Compiler Read")
+        self._metadata("decay-comp-read", ["compilers"], "comp summary", read_ts - 1_500)
+        self._interaction("decay-comp-read", "read", read_ts)
+
+        # Mirror into user_preference_memory with raw_mass column for current-mode parity
+        self.connection.execute("ALTER TABLE user_preference_memory ADD COLUMN raw_mass REAL")
+        self.connection.execute(
+            """INSERT INTO user_preference_memory
+               (id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced)
+               VALUES
+               ('cur-ai-pos', 'topic', 'topic:ai', 'positive', 1.0, ?, 8, ?),
+               ('cur-ai-neg', 'topic', 'topic:ai', 'negative', 1.0, ?, 3, ?),
+               ('cur-comp-pos', 'topic', 'topic:compilers', 'positive', ?, ?, 9, ?)""",
+            (
+                8 * 0.45 * 1.5,
+                read_ts,
+                3 * 0.30 * 1.5,
+                read_ts,
+                0.25 + 0.01 * 1.5,
+                (8 * 0.45 * 1.5) * 0.25 + 0.01 * 1.5,
+                read_ts,
+            ),
+        )
+        self._article("unlabeled-cur", self.cutoff - 500, "Unlabeled story")
+        self.connection.commit()
+
+        before_bytes = self.db_path.read_bytes()
+        temporal = self._export()
+        current = exporter.export_cohort(
+            Namespace(
+                input=str(self.db_path),
+                profile="current",
+                cutoff=exporter.iso_timestamp(self.cutoff),
+                as_of=exporter.iso_timestamp(self.cutoff),
+                max_per_label=40,
+                current_limit=80,
+            )
+        )
+        self.assertEqual(self.db_path.read_bytes(), before_bytes)
+
+        temp_pos = {
+            p["value"]: p
+            for p in temporal["rows"][0]["state"]["reader_profile"]["positive_preferences"]
+        }
+        cur_pos = {
+            p["value"]: p
+            for p in current["rows"][0]["state"]["reader_profile"]["positive_preferences"]
+        }
+        self.assertEqual(temp_pos["topic:ai"], {"type": "topic", "value": "topic:ai", "strength": 1.0, "evidence_count": 8})
+        self.assertEqual(cur_pos["topic:ai"], {"type": "topic", "value": "topic:ai", "strength": 1.0, "evidence_count": 8})
+        self.assertAlmostEqual(temp_pos["topic:compilers"]["strength"], 0.265, places=2)
+        self.assertAlmostEqual(cur_pos["topic:compilers"]["strength"], 0.265, places=2)
+        self.assertEqual(temp_pos["topic:compilers"]["evidence_count"], 9)
+        self.assertEqual(cur_pos["topic:compilers"]["evidence_count"], 9)
+
 
 class EvaluatorMetricTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for evaluator summary test")

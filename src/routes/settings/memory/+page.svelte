@@ -12,6 +12,7 @@
     displayType?: string;
     strength: number;
     evidence_count: number;
+    opposing_evidence_count?: number;
     last_reinforced?: number;
     explanation?: string;
   };
@@ -178,6 +179,9 @@
     const oldIndex = id
       ? preferences.findIndex((preference) => preference.id === id)
       : -1;
+    const deletedItem = id
+      ? preferences.find((preference) => preference.id === id)
+      : undefined;
     try {
       const response = await fetchWithCsrf('/api/settings', {
         method: 'POST',
@@ -186,7 +190,15 @@
       });
       if (!response.ok) throw new Error('Preference update failed');
       preferences = id
-        ? preferences.filter((preference) => preference.id !== id)
+        ? preferences.filter(
+            (preference) =>
+              preference.id !== id &&
+              !(
+                deletedItem &&
+                preference.type === deletedItem.type &&
+                preference.label === deletedItem.label
+              ),
+          )
         : [];
       confirmingDeleteId = null;
       confirmingReset = false;
@@ -461,12 +473,20 @@
           ></div>
         </div>
         <span>
-          {(p.strength * 100).toFixed(0)}% decayed strength · {p.evidence_count}
-          {p.evidence_count === 1
-            ? 'interaction'
-            : 'interactions'}{reinforcedAgo
-            ? ` · reinforced ${reinforcedAgo}`
-            : ''}
+          {#if p.opposing_evidence_count && p.opposing_evidence_count > 0}
+            {(p.strength * 100).toFixed(0)}% net strength · {p.evidence_count}
+            {p.polarity === 'positive' ? 'positive' : 'negative'} · {p.opposing_evidence_count}
+            {p.polarity === 'positive' ? 'negative' : 'positive'}{reinforcedAgo
+              ? ` · reinforced ${reinforcedAgo}`
+              : ''}
+          {:else}
+            {(p.strength * 100).toFixed(0)}% decayed strength · {p.evidence_count}
+            {p.evidence_count === 1
+              ? 'interaction'
+              : 'interactions'}{reinforcedAgo
+              ? ` · reinforced ${reinforcedAgo}`
+              : ''}
+          {/if}
         </span>
       </div>
     </div>

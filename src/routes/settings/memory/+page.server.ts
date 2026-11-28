@@ -1,18 +1,9 @@
 import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
-import { getDecayedStrength } from '#lib/server/preferences.ts';
-
-type PreferenceMemoryRow = {
-  id: string;
-  label: string;
-  type: string;
-  polarity: 'positive' | 'negative';
-  strength: number;
-  evidence_count: number;
-  last_reinforced: number;
-  explanation: string;
-  created_at: number;
-};
+import {
+  resolveNetPreferences,
+  type PreferenceMemoryInputRow,
+} from '#lib/server/preferences.ts';
 
 const SPECIAL_TOKENS: Record<string, string> = {
   c_plus_plus: 'C++',
@@ -122,17 +113,24 @@ export const load: PageServerLoad = async ({ locals }) => {
   if (!locals.sessionId) return {};
   const db = getDb();
   const rows = db
-    .prepare('SELECT * FROM user_preference_memory')
-    .all() as PreferenceMemoryRow[];
-  const preferences = rows
-    .map((row) => ({
-      ...row,
-      strength: getDecayedStrength(
-        Number(row.strength || 0),
-        Number(row.last_reinforced || 0),
-      ),
-      displayLabel: _formatPreferenceLabel(row.label, row.type),
-      displayType: _formatPreferenceType(row.type, row.polarity),
+    .prepare(
+      'SELECT id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at FROM user_preference_memory',
+    )
+    .all() as PreferenceMemoryInputRow[];
+  const preferences = resolveNetPreferences(rows)
+    .map((item) => ({
+      id: item.id,
+      label: item.label,
+      type: item.type,
+      polarity: item.polarity,
+      strength: item.strength,
+      evidence_count: item.evidenceCount,
+      opposing_evidence_count: item.opposingEvidenceCount,
+      last_reinforced: item.lastReinforced,
+      explanation: item.explanation,
+      created_at: item.createdAt,
+      displayLabel: _formatPreferenceLabel(item.label, item.type),
+      displayType: _formatPreferenceType(item.type, item.polarity),
     }))
     .sort((a, b) => b.strength - a.strength);
   return { preferences };

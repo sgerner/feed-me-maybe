@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import type { PreferenceMemoryDelta } from './preferences';
 
@@ -643,5 +643,196 @@ describe('preference learning model', () => {
     expect(
       getDecayedStrength(remaining!.strength, remaining!.last_reinforced),
     ).toBeCloseTo(0.45 * 1.1, 3);
+  });
+
+  it('decays eight boosts to 50% at 45 days and 25% at 90 days, and increments gently on a subsequent read', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      updatePreferenceMemoryFromInteraction,
+      getDecayedStrength,
+      resolveNetPreferences,
+    } = await import('./preferences');
+    const db = getDb();
+    db.prepare('DELETE FROM user_preference_memory').run();
+
+    const dayMs = 24 * 60 * 60 * 1000;
+    const baseNow = Date.now();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(baseNow);
+      db.prepare(
+        'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        'feed-ai-decay',
+        'https://example.com/ai-decay.xml',
+        'AI Feed',
+        baseNow,
+        baseNow,
+      );
+
+      for (let i = 1; i <= 9; i++) {
+        const id = `ai-decay-${i}`;
+        db.prepare(
+          'INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, heuristic_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 50, ?, ?, ?)',
+        ).run(
+          id,
+          'feed-ai-decay',
+          `https://example.com/${id}`,
+          `Neural Architecture Update ${i}`,
+          'Research note.',
+          baseNow,
+          baseNow,
+          baseNow,
+        );
+        db.prepare(
+          "INSERT OR REPLACE INTO article_ai_metadata (id, article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, likely_user_interest, signals, explanation, analysis_status, processed_at, created_at) VALUES (?, ?, 'Summary', ?, '[]', 'news', 0.8, 0.5, 0.7, 'high', '[]', '', 'ready', ?, ?)",
+        ).run(`meta-${id}`, id, JSON.stringify(['AI']), baseNow, baseNow);
+      }
+
+      for (let i = 1; i <= 8; i++) {
+        updatePreferenceMemoryFromInteraction(`ai-decay-${i}`, 'boost');
+      }
+
+      const afterBoosts = db
+        .prepare(
+          "SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE label = 'topic:ai' AND polarity = 'positive'",
+        )
+        .get() as {
+        id: string;
+        type: string;
+        label: string;
+        polarity: string;
+        strength: number;
+        raw_mass: number;
+        evidence_count: number;
+        last_reinforced: number;
+      };
+      expect(afterBoosts.strength).toBe(1);
+      expect(afterBoosts.raw_mass).toBeCloseTo(8 * 0.45 * 1.5, 5);
+
+      vi.setSystemTime(baseNow + 45 * dayMs);
+      expect(
+        getDecayedStrength(afterBoosts.strength, afterBoosts.last_reinforced),
+      ).toBeCloseTo(0.5, 5);
+
+      vi.setSystemTime(baseNow + 90 * dayMs);
+      expect(
+        getDecayedStrength(afterBoosts.strength, afterBoosts.last_reinforced),
+      ).toBeCloseTo(0.25, 5);
+      expect(resolveNetPreferences([afterBoosts])[0]?.strength).toBeCloseTo(
+        0.25,
+        5,
+      );
+
+      updatePreferenceMemoryFromInteraction('ai-decay-9', 'read');
+      const afterRead = db
+        .prepare(
+          "SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE label = 'topic:ai' AND polarity = 'positive'",
+        )
+        .get() as {
+        id: string;
+        type: string;
+        label: string;
+        polarity: string;
+        strength: number;
+        raw_mass: number;
+        evidence_count: number;
+        last_reinforced: number;
+      };
+
+      expect(afterRead.strength).toBeCloseTo(0.25 + 0.01 * 1.5, 5);
+      expect(afterRead.strength).toBeLessThan(0.3);
+      expect(
+        getDecayedStrength(afterRead.strength, afterRead.last_reinforced),
+      ).toBeCloseTo(0.265, 5);
+      expect(resolveNetPreferences([afterRead])[0]?.strength).toBeCloseTo(
+        0.265,
+        5,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retains positive AI score adjustment after eight boosts and three rejects, and preserves decayed strength on partial undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      updatePreferenceMemoryFromInteraction,
+      reversePreferenceMemoryDeltas,
+      getPreferenceStateForArticle,
+      getDecayedStrength,
+    } = await import('./preferences');
+    const db = getDb();
+    db.prepare('DELETE FROM user_preference_memory').run();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-asymmetric', 'https://example.com/asym.xml', 'Asym', now, now);
+
+    for (let i = 1; i <= 12; i++) {
+      const id = `asym-ai-${i}`;
+      db.prepare(
+        'INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, heuristic_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 50, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-asymmetric',
+        `https://example.com/${id}`,
+        `Item ${i}`,
+        'Summary',
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        "INSERT OR REPLACE INTO article_ai_metadata (id, article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, likely_user_interest, signals, explanation, analysis_status, processed_at, created_at) VALUES (?, ?, 'Summary', ?, '[]', 'news', 0.7, 0.5, 0.6, 'high', '[]', '', 'ready', ?, ?)",
+      ).run(`meta-${id}`, id, JSON.stringify(['AI']), now, now);
+    }
+
+    for (let i = 1; i <= 8; i++) {
+      updatePreferenceMemoryFromInteraction(`asym-ai-${i}`, 'boost');
+    }
+    for (let i = 9; i <= 11; i++) {
+      updatePreferenceMemoryFromInteraction(`asym-ai-${i}`, 'thumbs_down');
+    }
+
+    const prefState = getPreferenceStateForArticle('asym-ai-12');
+    expect(prefState.adjustment).toBeGreaterThan(0);
+    expect(prefState.totalNegativeEvidence).toBe(0);
+
+    // Also verify undoing two of three boosts after 45 days leaves one boost of decayed strength
+    db.prepare('DELETE FROM user_preference_memory').run();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+      const d1: PreferenceMemoryDelta[] = [];
+      const d2: PreferenceMemoryDelta[] = [];
+      const d3: PreferenceMemoryDelta[] = [];
+      updatePreferenceMemoryFromInteraction('asym-ai-1', 'boost', d1);
+      updatePreferenceMemoryFromInteraction('asym-ai-2', 'boost', d2);
+      updatePreferenceMemoryFromInteraction('asym-ai-3', 'boost', d3);
+
+      vi.setSystemTime(now + 45 * dayMs);
+      reversePreferenceMemoryDeltas(d1, now);
+      reversePreferenceMemoryDeltas(d2, now);
+
+      const remaining = db
+        .prepare(
+          "SELECT strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE label = 'topic:ai' AND polarity = 'positive'",
+        )
+        .get() as {
+        strength: number;
+        raw_mass: number;
+        evidence_count: number;
+        last_reinforced: number;
+      };
+      expect(remaining.evidence_count).toBe(1);
+      expect(
+        getDecayedStrength(remaining.strength, remaining.last_reinforced),
+      ).toBeCloseTo(0.45 * 1.5 * 0.5, 4);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

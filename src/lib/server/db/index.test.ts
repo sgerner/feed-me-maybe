@@ -102,7 +102,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -154,5 +154,68 @@ describe('Database initialization', () => {
     } finally {
       memoryDb.close();
     }
+  });
+
+  it('backfills raw_mass and caps unbounded strength to 1.0 in migration 14', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare('DELETE FROM user_preference_memory').run();
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)',
+    ).run(
+      'legacy-saturated',
+      'topic:ai',
+      'topic',
+      'positive',
+      5.4,
+      8,
+      now,
+      '',
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)',
+    ).run(
+      'legacy-subunit',
+      'topic:systems',
+      'topic',
+      'positive',
+      0.45,
+      1,
+      now,
+      '',
+      now,
+    );
+    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    db.prepare(
+      "UPDATE app_settings SET value = 'false' WHERE key = 'ranking_rebuild_pending'",
+    ).run();
+
+    initializeDatabase();
+
+    const saturated = db
+      .prepare(
+        'SELECT strength, raw_mass FROM user_preference_memory WHERE id = ?',
+      )
+      .get('legacy-saturated') as { strength: number; raw_mass: number };
+    const subunit = db
+      .prepare(
+        'SELECT strength, raw_mass FROM user_preference_memory WHERE id = ?',
+      )
+      .get('legacy-subunit') as { strength: number; raw_mass: number };
+    const rebuildPending = db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'ranking_rebuild_pending'",
+      )
+      .get() as { value: string } | undefined;
+
+    expect(saturated.strength).toBe(1);
+    expect(saturated.raw_mass).toBeCloseTo(5.4, 5);
+    expect(subunit.strength).toBeCloseTo(0.45, 5);
+    expect(subunit.raw_mass).toBeCloseTo(0.45, 5);
+    expect(rebuildPending?.value).toBe('true');
   });
 });
