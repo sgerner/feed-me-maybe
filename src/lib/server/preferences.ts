@@ -1,8 +1,26 @@
 import { getDb } from '#lib/server/db/index.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
+import {
+  buildActiveModelAutoHidePredicateSql,
+  buildLatestHideInteractionSubquery,
+  interactionActiveSql,
+  interactionMetadataFieldSql,
+  interactionSetMetadataSql,
+  parseInteractionMetadata,
+} from '#lib/server/interaction-helpers.ts';
 import crypto from 'node:crypto';
 import { parseJsonTextArray } from '#lib/server/normalization.ts';
-import { refreshCombinedScore } from '#lib/server/scoring.ts';
+import {
+  DEFAULT_HEURISTIC_SCORE,
+  refreshCombinedScore,
+} from '#lib/server/scoring.ts';
+
+export const HEURISTIC_BASE_SCORE = DEFAULT_HEURISTIC_SCORE;
+export const HEURISTIC_READ_BONUS = 2;
+export const HEURISTIC_SAVED_BONUS = 10;
+export const HEURISTIC_THUMBS_UP_BONUS = 25;
+export const HEURISTIC_THUMBS_DOWN_PENALTY = 20;
+export const HEURISTIC_EXPLICIT_HIDE_PENALTY = 10;
 
 type ArticleContext = {
   id: string;
@@ -512,6 +530,27 @@ function upsertPreference(
   return { preferenceId, delta: strength };
 }
 
+function recordFeaturePolarityDelta(
+  feature: Feature,
+  polarity: 'positive' | 'negative',
+  baseDelta: number,
+  capturedDeltas?: PreferenceMemoryDelta[],
+): void {
+  const update = upsertPreference(
+    feature.type,
+    feature.label,
+    polarity,
+    baseDelta * feature.weight,
+  );
+  capturedDeltas?.push({
+    preferenceId: update.preferenceId,
+    type: feature.type,
+    label: feature.label,
+    polarity,
+    delta: update.delta,
+  });
+}
+
 export function updatePreferenceMemoryFromInteraction(
   articleId: string,
   type: InteractionType,
@@ -559,34 +598,20 @@ export function updatePreferenceMemoryFromInteraction(
     }
     changedFeatureKeys.push(`${feature.type}|${feature.label}`);
     if (negativeDelta) {
-      const update = upsertPreference(
-        feature.type,
-        feature.label,
+      recordFeaturePolarityDelta(
+        feature,
         'negative',
-        negativeDelta * feature.weight,
+        negativeDelta,
+        capturedDeltas,
       );
-      capturedDeltas?.push({
-        preferenceId: update.preferenceId,
-        type: feature.type,
-        label: feature.label,
-        polarity: 'negative',
-        delta: update.delta,
-      });
     }
     if (positiveDelta) {
-      const update = upsertPreference(
-        feature.type,
-        feature.label,
+      recordFeaturePolarityDelta(
+        feature,
         'positive',
-        positiveDelta * feature.weight,
+        positiveDelta,
+        capturedDeltas,
       );
-      capturedDeltas?.push({
-        preferenceId: update.preferenceId,
-        type: feature.type,
-        label: feature.label,
-        polarity: 'positive',
-        delta: update.delta,
-      });
     }
   }
   return changedFeatureKeys;
@@ -670,6 +695,90 @@ export function reversePreferenceMemoryDeltas(
     }
   }
   return [...new Set(reversedFeatureKeys)];
+}
+
+export type RetractInteractionsInput =
+  | {
+      articleId: string;
+      operationId: string;
+      undoOperationId: string;
+      now: number;
+    }
+  | {
+      articleId: string;
+      interactionTypes: readonly string[];
+      unscopedOnly?: boolean;
+      excludeAuto?: boolean;
+      undoOperationId?: string;
+      now: number;
+    };
+
+/** Retract matching active interaction rows and reverse captured preference deltas. */
+export function retractActiveInteractions(
+  input: RetractInteractionsInput,
+): string[] {
+  const whereParts = ['article_id = ?'];
+  const params: string[] = [input.articleId];
+
+  if ('operationId' in input) {
+    if (!input.operationId) return [];
+    whereParts.push(`${interactionMetadataFieldSql('operation_id')} = ?`);
+    params.push(input.operationId);
+  } else {
+    const types = [...new Set(input.interactionTypes)];
+    if (!types.length) return [];
+    whereParts.push(`interaction_type IN (${types.map(() => '?').join(', ')})`);
+    params.push(...types);
+    if (input.unscopedOnly) {
+      whereParts.push(
+        `COALESCE(${interactionMetadataFieldSql('operation_id')}, '') = ''`,
+      );
+    }
+    if (input.excludeAuto) {
+      whereParts.push(
+        `COALESCE(${interactionMetadataFieldSql('auto')}, 0) = 0`,
+      );
+    }
+  }
+  whereParts.push(interactionActiveSql('metadata', 'is_null'));
+
+  const db = getDb();
+  const events = db
+    .prepare(
+      `SELECT id, timestamp, metadata FROM user_interactions
+       WHERE ${whereParts.join(' AND ')}`,
+    )
+    .all(...params) as Array<{
+    id: string;
+    timestamp: number;
+    metadata: string | null;
+  }>;
+  if (!events.length) return [];
+
+  const hasUndoOp = input.undoOperationId !== undefined;
+  const update = db.prepare(
+    `UPDATE user_interactions
+     SET metadata = ${interactionSetMetadataSql(
+       hasUndoOp ? ['undone_at', 'undo_operation_id'] : ['undone_at'],
+     )}
+     WHERE id = ?`,
+  );
+  const reversedKeys = new Set<string>();
+  for (const event of events) {
+    const metadata = parseInteractionMetadata(event.metadata);
+    for (const key of reversePreferenceMemoryDeltas(
+      metadata.preference_deltas,
+      Number(event.timestamp),
+    )) {
+      reversedKeys.add(key);
+    }
+    if (hasUndoOp) {
+      update.run(input.now, input.undoOperationId, event.id);
+    } else {
+      update.run(input.now, event.id);
+    }
+  }
+  return [...reversedKeys];
 }
 
 export function getPreferenceStateForArticle(
@@ -807,10 +916,7 @@ export function isArticleExemptFromAutoHide(articleId: string): boolean {
       `SELECT 1 FROM user_interactions
        WHERE article_id = ?
          AND interaction_type IN ('restore', 'unhide', 'unreject', 'boost', 'thumbs_up')
-         AND COALESCE(json_extract(
-           CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-           '$.undone_at'
-         ), 0) = 0
+         AND ${interactionActiveSql()}
        LIMIT 1`,
     )
     .get(articleId);
@@ -868,25 +974,7 @@ export function reconcileAutoHiddenArticles(): number {
         AND EXISTS (
           SELECT 1 FROM user_interactions ui
           WHERE ui.article_id = a.id
-            AND ui.interaction_type = 'hide'
-            AND COALESCE(
-              json_extract(
-                CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-                '$.auto'
-              ),
-              0
-            ) = 1
-            AND json_extract(
-              CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-              '$.reason'
-            ) = 'preference_model'
-            AND COALESCE(
-              json_extract(
-                CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-                '$.undone_at'
-              ),
-              0
-            ) = 0
+            AND ${buildActiveModelAutoHidePredicateSql('ui')}
         )
     `,
     )
@@ -900,31 +988,9 @@ export function reconcileAutoHiddenArticles(): number {
   );
   const markAutoHideUndone = db.prepare(
     `UPDATE user_interactions
-     SET metadata = json_set(
-       CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-       '$.undone_at',
-       ?
-     )
+     SET metadata = ${interactionSetMetadataSql(['undone_at'])}
      WHERE article_id = ?
-       AND interaction_type = 'hide'
-       AND COALESCE(
-         json_extract(
-           CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-           '$.auto'
-         ),
-         0
-       ) = 1
-       AND json_extract(
-         CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-         '$.reason'
-       ) = 'preference_model'
-       AND COALESCE(
-         json_extract(
-           CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-           '$.undone_at'
-         ),
-         0
-       ) = 0`,
+       AND ${buildActiveModelAutoHidePredicateSql()}`,
   );
 
   let unhidden = 0;
@@ -943,22 +1009,10 @@ export function hasExplicitHide(articleId: string): boolean {
   const db = getDb();
   const state = db
     .prepare(
-      `
-      SELECT interaction_type
-      FROM user_interactions
-      WHERE article_id = ?
-        AND interaction_type IN ('hide', 'unhide', 'restore', 'boost')
-        AND (interaction_type != 'hide' OR COALESCE(json_extract(
-          CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-          '$.auto'
-        ), 0) = 0)
-        AND COALESCE(json_extract(
-          CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-          '$.undone_at'
-        ), 0) = 0
-      ORDER BY timestamp DESC, rowid DESC
-      LIMIT 1
-    `,
+      buildLatestHideInteractionSubquery({
+        articleIdExpr: '?',
+        actions: ['hide', 'unhide', 'restore', 'boost'],
+      }),
     )
     .get(articleId) as { interaction_type: string } | undefined;
 
@@ -980,16 +1034,16 @@ export function calculateHeuristicScore(articleId: string): number {
       }
     | undefined;
 
-  if (!article) return 50;
+  if (!article) return HEURISTIC_BASE_SCORE;
 
   const preferenceState = getPreferenceStateForArticle(articleId);
   const score =
-    50 +
-    (article.read ? 2 : 0) +
-    (article.saved ? 10 : 0) +
-    (article.thumbs_up ? 25 : 0) -
-    (article.thumbs_down ? 20 : 0) -
-    (hasExplicitHide(articleId) ? 10 : 0) +
+    HEURISTIC_BASE_SCORE +
+    (article.read ? HEURISTIC_READ_BONUS : 0) +
+    (article.saved ? HEURISTIC_SAVED_BONUS : 0) +
+    (article.thumbs_up ? HEURISTIC_THUMBS_UP_BONUS : 0) -
+    (article.thumbs_down ? HEURISTIC_THUMBS_DOWN_PENALTY : 0) -
+    (hasExplicitHide(articleId) ? HEURISTIC_EXPLICIT_HIDE_PENALTY : 0) +
     preferenceState.adjustment;
 
   return Math.max(0, Math.min(100, score));

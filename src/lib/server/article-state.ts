@@ -1,22 +1,30 @@
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  articleWebhookEventForAction,
+  buildLatestHideInteractionSubquery,
+  dispatchArticleWebhooks,
+  interactionActiveSql,
+  interactionMetadataFieldSql,
+  parseInteractionMetadata,
+  type HideDecisionAction,
+} from '#lib/server/interaction-helpers.ts';
+import {
   refreshRankingAfterFeedback,
   refreshRankingAfterProfileMutation,
   refreshRankingAfterReversal,
 } from '#lib/server/ranking-freshness.ts';
 import {
   hasExplicitHide,
+  retractActiveInteractions,
   updateHeuristicScore,
   updatePreferenceMemoryFromInteraction,
-  reversePreferenceMemoryDeltas,
   type PreferenceMemoryDelta,
 } from '#lib/server/preferences.ts';
 import {
   normalizeFtsSearchQuery,
   SearchQueryError,
 } from '#lib/server/search.ts';
-import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
 export const ARTICLE_STATE_ACTIONS = [
   'read',
@@ -117,12 +125,6 @@ type HistoryRow = {
   undone_at: number | null;
 };
 
-type InteractionFeedbackRow = {
-  id: string;
-  timestamp: number;
-  metadata: string | null;
-};
-
 function interactionMetadata(
   operationId: string,
   idempotencyKey: string,
@@ -133,19 +135,6 @@ function interactionMetadata(
     idempotency_key: idempotencyKey,
     ...extra,
   });
-}
-
-function parseInteractionMetadata(
-  value: string | null,
-): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(value || '{}') as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
 }
 
 type ReversibleAction =
@@ -203,8 +192,8 @@ function activeOperationForAction(
   const hasActiveInteraction = db.prepare(
     `SELECT 1 FROM user_interactions
      WHERE article_id = ?
-       AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.operation_id') = ?
-       AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL
+       AND ${interactionMetadataFieldSql('operation_id')} = ?
+       AND ${interactionActiveSql('metadata', 'is_null')}
        AND interaction_type = ?
      LIMIT 1`,
   );
@@ -221,89 +210,6 @@ function activeOperationForAction(
     }
   }
   return null;
-}
-
-function markOperationInteractionsUndone(
-  articleId: string,
-  operationId: string,
-  undoOperationId: string,
-  now: number,
-): string[] {
-  const db = getDb();
-  const events = db
-    .prepare(
-      `SELECT id, timestamp, metadata FROM user_interactions
-       WHERE article_id = ?
-         AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.operation_id') = ?
-         AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL`,
-    )
-    .all(articleId, operationId) as InteractionFeedbackRow[];
-  if (!events.length) return [];
-
-  const reversedKeys = new Set<string>();
-  const update = db.prepare(
-    `UPDATE user_interactions
-     SET metadata = json_set(
-       CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-       '$.undone_at', ?, '$.undo_operation_id', ?
-     ) WHERE id = ?`,
-  );
-  for (const event of events) {
-    const metadata = parseInteractionMetadata(event.metadata);
-    for (const key of reversePreferenceMemoryDeltas(
-      metadata.preference_deltas,
-      Number(event.timestamp),
-    )) {
-      reversedKeys.add(key);
-    }
-    update.run(now, undoOperationId, event.id);
-  }
-  return [...reversedKeys];
-}
-
-function markUnscopedInteractionsUndone(
-  articleId: string,
-  actions: ReversibleAction[],
-  undoOperationId: string,
-  now: number,
-): string[] {
-  if (!actions.length) return [];
-  const interactionTypes = [
-    ...new Set(actions.map((action) => interactionTypeForAction(action))),
-  ];
-  const db = getDb();
-  const placeholders = interactionTypes.map(() => '?').join(', ');
-  const events = db
-    .prepare(
-      `SELECT id, timestamp, metadata FROM user_interactions
-       WHERE article_id = ?
-         AND interaction_type IN (${placeholders})
-         AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.operation_id'), '') = ''
-         AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
-         AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL`,
-    )
-    .all(articleId, ...interactionTypes) as InteractionFeedbackRow[];
-  if (!events.length) return [];
-
-  const reversedKeys = new Set<string>();
-  const update = db.prepare(
-    `UPDATE user_interactions
-     SET metadata = json_set(
-       CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-       '$.undone_at', ?, '$.undo_operation_id', ?
-     ) WHERE id = ?`,
-  );
-  for (const event of events) {
-    const metadata = parseInteractionMetadata(event.metadata);
-    for (const key of reversePreferenceMemoryDeltas(
-      metadata.preference_deltas,
-      Number(event.timestamp),
-    )) {
-      reversedKeys.add(key);
-    }
-    update.run(now, undoOperationId, event.id);
-  }
-  return [...reversedKeys];
 }
 
 function actionsSupersededByAction(
@@ -332,19 +238,41 @@ function actionsSupersededByAction(
   return [...new Set(actions)];
 }
 
-function undoOperationsForAction(
+function retractSupersededStateActions(
   articleId: string,
-  action: ArticleStateAction,
-  before: ArticleState,
+  actions: ReversibleAction[],
+  undoOperationId: string,
+  now: number,
+  reversedFeatures: Set<string>,
 ): string[] {
-  const actions = actionsSupersededByAction(action, before);
-  return [
+  const priorOperationIds = [
     ...new Set(
       actions
         .map((priorAction) => activeOperationForAction(articleId, priorAction))
         .filter((operationId): operationId is string => Boolean(operationId)),
     ),
   ];
+  for (const priorOperationId of priorOperationIds) {
+    for (const key of retractActiveInteractions({
+      articleId,
+      operationId: priorOperationId,
+      undoOperationId,
+      now,
+    })) {
+      reversedFeatures.add(key);
+    }
+  }
+  for (const key of retractActiveInteractions({
+    articleId,
+    interactionTypes: actions.map((action) => interactionTypeForAction(action)),
+    unscopedOnly: true,
+    excludeAuto: true,
+    undoOperationId,
+    now,
+  })) {
+    reversedFeatures.add(key);
+  }
+  return priorOperationIds;
 }
 
 function toState(row: RawArticleState): ArticleState {
@@ -402,6 +330,14 @@ function sameState(a: ArticleState, b: ArticleState): boolean {
   );
 }
 
+function clearNegativeState(state: ArticleState): void {
+  state.hidden = false;
+  state.hiddenAt = null;
+  state.thumbsDown = false;
+  state.rejected = false;
+  state.rejectedAt = null;
+}
+
 function stateAfterAction(
   before: ArticleState,
   action: HistoryAction,
@@ -431,11 +367,9 @@ function stateAfterAction(
       after.hiddenAt ??= now;
       break;
     case 'unhide':
-      after.hidden = false;
-      after.hiddenAt = null;
-      after.thumbsDown = false;
-      after.rejected = false;
-      after.rejectedAt = null;
+    case 'unreject':
+    case 'restore':
+      clearNegativeState(after);
       break;
     case 'reject':
       after.thumbsUp = false;
@@ -444,20 +378,6 @@ function stateAfterAction(
       after.rejectedAt ??= now;
       after.hidden = true;
       after.hiddenAt ??= now;
-      break;
-    case 'unreject':
-      after.thumbsDown = false;
-      after.rejected = false;
-      after.rejectedAt = null;
-      after.hidden = false;
-      after.hiddenAt = null;
-      break;
-    case 'restore':
-      after.hidden = false;
-      after.hiddenAt = null;
-      after.thumbsDown = false;
-      after.rejected = false;
-      after.rejectedAt = null;
       break;
     case 'thumbs_up':
       after.thumbsUp = true;
@@ -470,11 +390,7 @@ function stateAfterAction(
       break;
     case 'boost':
       after.thumbsUp = true;
-      after.thumbsDown = false;
-      after.rejected = false;
-      after.rejectedAt = null;
-      after.hidden = false;
-      after.hiddenAt = null;
+      clearNegativeState(after);
       break;
     case 'state_change':
       if (patch.read !== undefined) {
@@ -630,14 +546,14 @@ function latestServerStateMutationAt(articleId: string): number {
     .prepare(
       `SELECT MAX(
                 COALESCE(
-                  json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.queued_at'),
+                  ${interactionMetadataFieldSql('queued_at')},
                   timestamp
                 )
               ) AS latest
        FROM user_interactions
        WHERE article_id = ?
          AND interaction_type != 'open'
-         AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0`,
+         AND COALESCE(${interactionMetadataFieldSql('auto')}, 0) = 0`,
     )
     .get(articleId) as { latest: number | null } | undefined;
   const articleRow = db
@@ -657,6 +573,93 @@ function latestServerStateMutationAt(articleId: string): number {
     Number(interactionRow?.latest || 0),
     Number(articleRow?.latest || 0),
   );
+}
+
+function prepareArticleStateUpdater(db: ReturnType<typeof getDb>) {
+  const statement = db.prepare(`
+    UPDATE articles SET
+      read = ?, read_at = ?, saved = ?, saved_at = ?, hidden = ?, hidden_at = ?,
+      thumbs_up = ?, thumbs_down = ?, rejected = ?, rejected_at = ?,
+      cleared_at = CASE WHEN ? = 1 THEN NULL ELSE cleared_at END,
+      state_version = state_version + 1, updated_at = ?
+    WHERE id = ?
+  `);
+  return (
+    articleId: string,
+    state: ArticleState,
+    now: number,
+    resetClearedAt = !state.hidden,
+  ): void => {
+    statement.run(
+      state.read ? 1 : 0,
+      state.readAt,
+      state.saved ? 1 : 0,
+      state.savedAt,
+      state.hidden ? 1 : 0,
+      state.hiddenAt,
+      state.thumbsUp ? 1 : 0,
+      state.thumbsDown ? 1 : 0,
+      state.rejected ? 1 : 0,
+      state.rejectedAt,
+      resetClearedAt ? 1 : 0,
+      now,
+      articleId,
+    );
+  };
+}
+
+function prepareOperationInteractionInserter(
+  db: ReturnType<typeof getDb>,
+  operationId: string,
+  idempotencyKey: string,
+  now: number,
+  queuedAt?: number,
+) {
+  const statement = db.prepare(
+    'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+  );
+  return (
+    articleId: string,
+    interactionType: string,
+    extra: Record<string, unknown>,
+  ): void => {
+    statement.run(
+      crypto.randomUUID(),
+      articleId,
+      interactionType,
+      now,
+      interactionMetadata(operationId, idempotencyKey, {
+        ...(queuedAt !== undefined ? { queued_at: queuedAt } : {}),
+        ...extra,
+      }),
+    );
+  };
+}
+
+function refreshAfterStateReversal(input: {
+  changedChanges: StateChange[];
+  reversedFeatures: Set<string>;
+  visibleArticleIds?: unknown;
+  includeFeedSiblings: boolean;
+  isProfileMutation: (change: StateChange) => boolean;
+}): void {
+  if (!input.changedChanges.length) return;
+  if (input.reversedFeatures.size > 0) {
+    refreshRankingAfterReversal({
+      articleIds: input.changedChanges.map((change) => change.articleId),
+      changedFeatureKeys: [...input.reversedFeatures],
+      visibleArticleIds: input.visibleArticleIds,
+      includeFeedSiblings: input.includeFeedSiblings,
+    });
+    return;
+  }
+  for (const change of input.changedChanges) {
+    if (input.isProfileMutation(change)) {
+      refreshRankingAfterProfileMutation(change.articleId);
+    } else {
+      updateHeuristicScore(change.articleId);
+    }
+  }
 }
 
 export function applyArticleState(
@@ -725,14 +728,7 @@ export function applyArticleState(
       : now;
   const changes = db.transaction(() => {
     const output: StateChange[] = [];
-    const update = db.prepare(`
-      UPDATE articles SET
-        read = ?, read_at = ?, saved = ?, saved_at = ?, hidden = ?, hidden_at = ?,
-        thumbs_up = ?, thumbs_down = ?, rejected = ?, rejected_at = ?,
-        cleared_at = CASE WHEN ? = 1 THEN NULL ELSE cleared_at END,
-        state_version = state_version + 1, updated_at = ?
-      WHERE id = ?
-    `);
+    const updateArticleState = prepareArticleStateUpdater(db);
     const insertHistory = db.prepare(`
       INSERT INTO article_state_history
         (id, operation_id, idempotency_key, article_id, action, before_state, after_state, created_at)
@@ -775,20 +771,11 @@ export function applyArticleState(
       }
       const changed = !sameState(before, next);
       if (changed) {
-        update.run(
-          next.read ? 1 : 0,
-          next.readAt,
-          next.saved ? 1 : 0,
-          next.savedAt,
-          next.hidden ? 1 : 0,
-          next.hiddenAt,
-          next.thumbsUp ? 1 : 0,
-          next.thumbsDown ? 1 : 0,
-          next.rejected ? 1 : 0,
-          next.rejectedAt,
-          !next.hidden || input.action === 'reject' ? 1 : 0,
-          now,
+        updateArticleState(
           articleId,
+          next,
+          now,
+          !next.hidden || input.action === 'reject',
         );
       }
       // Compatibility triggers can fill missing timestamps on older rows.
@@ -831,29 +818,13 @@ export function applyArticleState(
       if (superseded.includes('reject') || superseded.includes('hide')) {
         reversedNegativeFeedback = true;
       }
-      const undoOperationIds = undoOperationsForAction(
-        change.articleId,
-        actionName,
-        change.before,
-      );
-      for (const priorOperationId of undoOperationIds) {
-        for (const key of markOperationInteractionsUndone(
-          change.articleId,
-          priorOperationId,
-          operationId,
-          now,
-        )) {
-          reversedFeatures.add(key);
-        }
-      }
-      for (const key of markUnscopedInteractionsUndone(
+      const undoOperationIds = retractSupersededStateActions(
         change.articleId,
         superseded,
         operationId,
         now,
-      )) {
-        reversedFeatures.add(key);
-      }
+        reversedFeatures,
+      );
       if (undoOperationIds.length) {
         undoneOperations.set(change.articleId, undoOperationIds);
       }
@@ -887,30 +858,25 @@ export function applyArticleState(
         });
       }
     }
+    const changedOutput = output.filter((change) => change.changed);
     if (input.action === 'read') {
-      const insertInteraction = db.prepare(
-        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      const insertOperationInteraction = prepareOperationInteractionInserter(
+        db,
+        operationId,
+        idempotencyKey,
+        now,
+        input.queuedAt,
       );
-      for (const change of output) {
-        if (!change.changed) continue;
+      for (const change of changedOutput) {
         const preferenceDeltas: PreferenceMemoryDelta[] = [];
         updatePreferenceMemoryFromInteraction(
           change.articleId,
           input.action,
           preferenceDeltas,
         );
-        insertInteraction.run(
-          crypto.randomUUID(),
-          change.articleId,
-          input.action,
-          now,
-          interactionMetadata(operationId, idempotencyKey, {
-            ...(input.queuedAt !== undefined
-              ? { queued_at: input.queuedAt }
-              : {}),
-            preference_deltas: preferenceDeltas,
-          }),
-        );
+        insertOperationInteraction(change.articleId, input.action, {
+          preference_deltas: preferenceDeltas,
+        });
         refreshRankingAfterProfileMutation(change.articleId);
       }
     } else if (
@@ -921,53 +887,31 @@ export function applyArticleState(
       input.action === 'restore' ||
       input.action === 'unthumbs_up'
     ) {
-      const insertInteraction = db.prepare(
-        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      const insertOperationInteraction = prepareOperationInteractionInserter(
+        db,
+        operationId,
+        idempotencyKey,
+        now,
+        input.queuedAt,
       );
-      const changedArticleIds: string[] = [];
-      for (const change of output) {
-        if (!change.changed) continue;
-        changedArticleIds.push(change.articleId);
-        insertInteraction.run(
-          crypto.randomUUID(),
-          change.articleId,
-          input.action,
-          now,
-          interactionMetadata(operationId, idempotencyKey, {
-            ...(input.queuedAt !== undefined
-              ? { queued_at: input.queuedAt }
-              : {}),
-            undo_of_operation_ids: undoneOperations.get(change.articleId) || [],
-          }),
-        );
+      for (const change of changedOutput) {
+        insertOperationInteraction(change.articleId, input.action, {
+          undo_of_operation_ids: undoneOperations.get(change.articleId) || [],
+        });
       }
-      if (changedArticleIds.length) {
-        if (reversedFeatures.size > 0) {
-          refreshRankingAfterReversal({
-            articleIds: changedArticleIds,
-            changedFeatureKeys: [...reversedFeatures],
-            visibleArticleIds: input.visibleArticleIds,
-            includeFeedSiblings: reversedNegativeFeedback,
-          });
-        } else if (
-          input.action === 'unhide' ||
-          input.action === 'unreject' ||
-          input.action === 'restore'
-        ) {
-          for (const id of changedArticleIds) {
-            refreshRankingAfterProfileMutation(id);
-          }
-        } else {
-          for (const id of changedArticleIds) {
-            updateHeuristicScore(id);
-          }
-        }
-      }
+      const isVisibilityRestore =
+        input.action === 'unhide' ||
+        input.action === 'unreject' ||
+        input.action === 'restore';
+      refreshAfterStateReversal({
+        changedChanges: changedOutput,
+        reversedFeatures,
+        visibleArticleIds: input.visibleArticleIds,
+        includeFeedSiblings: reversedNegativeFeedback,
+        isProfileMutation: () => isVisibilityRestore,
+      });
     } else if (input.action === 'state_change') {
-      const changedArticleIds: string[] = [];
-      for (const change of output) {
-        if (!change.changed) continue;
-        changedArticleIds.push(change.articleId);
+      for (const change of changedOutput) {
         const patchActions: ReversibleAction[] = [];
         if (change.before.hidden && !change.after.hidden)
           patchActions.push('hide');
@@ -982,86 +926,37 @@ export function applyArticleState(
         if (patchActions.includes('hide') || patchActions.includes('reject')) {
           reversedNegativeFeedback = true;
         }
-        for (const priorAction of patchActions) {
-          const priorOperationId = activeOperationForAction(
-            change.articleId,
-            priorAction,
-          );
-          if (priorOperationId) {
-            for (const key of markOperationInteractionsUndone(
-              change.articleId,
-              priorOperationId,
-              operationId,
-              now,
-            )) {
-              reversedFeatures.add(key);
-            }
-          }
-        }
-        for (const key of markUnscopedInteractionsUndone(
+        retractSupersededStateActions(
           change.articleId,
           patchActions,
           operationId,
           now,
-        )) {
-          reversedFeatures.add(key);
-        }
+          reversedFeatures,
+        );
       }
-      if (changedArticleIds.length) {
-        if (reversedFeatures.size > 0) {
-          refreshRankingAfterReversal({
-            articleIds: changedArticleIds,
-            changedFeatureKeys: [...reversedFeatures],
-            visibleArticleIds: input.visibleArticleIds,
-            includeFeedSiblings: reversedNegativeFeedback,
-          });
-        } else {
-          for (const change of output) {
-            if (!change.changed) continue;
-            if (
-              (change.before.hidden && !change.after.hidden) ||
-              (change.before.rejected && !change.after.rejected)
-            ) {
-              refreshRankingAfterProfileMutation(change.articleId);
-            } else {
-              updateHeuristicScore(change.articleId);
-            }
-          }
-        }
-      }
+      refreshAfterStateReversal({
+        changedChanges: changedOutput,
+        reversedFeatures,
+        visibleArticleIds: input.visibleArticleIds,
+        includeFeedSiblings: reversedNegativeFeedback,
+        isProfileMutation: (change) =>
+          (change.before.hidden && !change.after.hidden) ||
+          (change.before.rejected && !change.after.rejected),
+      });
     }
     return output;
   })();
 
-  if (
-    input.action === 'read' ||
-    input.action === 'save' ||
-    input.action === 'thumbs_up' ||
-    input.action === 'boost'
-  ) {
-    const selectArticle = db.prepare('SELECT * FROM articles WHERE id = ?');
-    for (const change of changes) {
-      if (!change.changed) continue;
-      if (
-        (input.action === 'thumbs_up' || input.action === 'boost') &&
-        !change.after.thumbsUp
-      ) {
-        continue;
-      }
-      const article = selectArticle.get(change.articleId);
-      if (article) {
-        dispatchWebhookEvent({
-          type:
-            input.action === 'read'
-              ? 'article.read'
-              : input.action === 'save'
-                ? 'article.saved'
-                : 'article.thumbs_up',
-          timestamp: now,
-          payload: { article },
-        });
-      }
-    }
+  const webhookType = articleWebhookEventForAction(input.action);
+  if (webhookType) {
+    const webhookArticleIds = changes
+      .filter(
+        (change) =>
+          change.changed &&
+          (webhookType !== 'article.thumbs_up' || change.after.thumbsUp),
+      )
+      .map((change) => change.articleId);
+    dispatchArticleWebhooks(webhookArticleIds, webhookType, now);
   }
   return { operationId, idempotencyKey, idempotent: false, changes };
 }
@@ -1076,7 +971,7 @@ function restoreInteractionsUndoneBy(
       `SELECT id, interaction_type, metadata
        FROM user_interactions
        WHERE article_id = ?
-         AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undo_operation_id') = ?`,
+         AND ${interactionMetadataFieldSql('undo_operation_id')} = ?`,
     )
     .all(articleId, undoOperationId) as Array<{
     id: string;
@@ -1168,14 +1063,7 @@ export function undoArticleState(
     const markUndone = db.prepare(
       'UPDATE article_state_history SET undone_at = ? WHERE id = ?',
     );
-    const restore = db.prepare(`
-      UPDATE articles SET
-        read = ?, read_at = ?, saved = ?, saved_at = ?, hidden = ?, hidden_at = ?,
-        thumbs_up = ?, thumbs_down = ?, rejected = ?, rejected_at = ?,
-        cleared_at = CASE WHEN ? = 1 THEN NULL ELSE cleared_at END,
-        state_version = state_version + 1, updated_at = ?
-      WHERE id = ?
-    `);
+    const restoreArticleState = prepareArticleStateUpdater(db);
     for (const row of rows) {
       if (row.undone_at !== null) continue;
       const before = parseState(row.before_state);
@@ -1191,31 +1079,17 @@ export function undoArticleState(
         restored.push(row.article_id);
         continue;
       }
-      restore.run(
-        before.read ? 1 : 0,
-        before.readAt,
-        before.saved ? 1 : 0,
-        before.savedAt,
-        before.hidden ? 1 : 0,
-        before.hiddenAt,
-        before.thumbsUp ? 1 : 0,
-        before.thumbsDown ? 1 : 0,
-        before.rejected ? 1 : 0,
-        before.rejectedAt,
-        before.hidden ? 0 : 1,
-        now,
-        row.article_id,
-      );
+      restoreArticleState(row.article_id, before, now);
       markUndone.run(now, row.id);
       if (row.action === 'reject' || row.action === 'hide') {
         includeFeedSiblings = true;
       }
-      for (const key of markOperationInteractionsUndone(
-        row.article_id,
-        row.operation_id,
+      for (const key of retractActiveInteractions({
+        articleId: row.article_id,
+        operationId: row.operation_id,
         undoOperationId,
         now,
-      )) {
+      })) {
         reversedFeatures.add(key);
       }
       for (const key of restoreInteractionsUndoneBy(
@@ -1421,38 +1295,34 @@ function decodeRecoveryCursor(value: string): RecoveryCursor {
 
 export type RecoveryKind = 'all' | 'hidden' | 'rejected';
 
+const RECOVERY_HIDE_ACTIONS: readonly HideDecisionAction[] = [
+  'hide',
+  'unhide',
+  'restore',
+  'unreject',
+  'boost',
+];
+
 function buildRecoveryHideReasonExpression(alias: string): string {
-  const safeMeta =
-    "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+  const latestExplicitSubquery = buildLatestHideInteractionSubquery({
+    articleIdExpr: `${alias}.id`,
+    actions: RECOVERY_HIDE_ACTIONS,
+  });
+  const latestAnyReasonSubquery = buildLatestHideInteractionSubquery({
+    articleIdExpr: `${alias}.id`,
+    actions: RECOVERY_HIDE_ACTIONS,
+    manualHideFilter: 'any',
+    selectExpr: `CASE
+          WHEN ui.interaction_type != 'hide' THEN 'manual_hide'
+          WHEN ${interactionMetadataFieldSql('reason', 'ui.metadata')} = 'preference_model' THEN 'preference_model'
+          ELSE 'hide_on_open'
+        END`,
+  });
   return `
     CASE
       WHEN ${alias}.rejected = 1 OR ${alias}.thumbs_down = 1 THEN 'rejected'
-      WHEN COALESCE((
-        SELECT ui.interaction_type
-        FROM user_interactions ui
-        WHERE ui.article_id = ${alias}.id
-          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
-          AND (
-            ui.interaction_type != 'hide'
-            OR COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
-          )
-          AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
-        ORDER BY ui.timestamp DESC, ui.rowid DESC
-        LIMIT 1
-      ), '') = 'hide' THEN 'manual_hide'
-      ELSE COALESCE((
-        SELECT CASE
-          WHEN ui.interaction_type != 'hide' THEN 'manual_hide'
-          WHEN json_extract(${safeMeta}, '$.reason') = 'preference_model' THEN 'preference_model'
-          ELSE 'hide_on_open'
-        END
-        FROM user_interactions ui
-        WHERE ui.article_id = ${alias}.id
-          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
-          AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
-        ORDER BY ui.timestamp DESC, ui.rowid DESC
-        LIMIT 1
-      ), 'manual_hide')
+      WHEN COALESCE((${latestExplicitSubquery}), '') = 'hide' THEN 'manual_hide'
+      ELSE COALESCE((${latestAnyReasonSubquery}), 'manual_hide')
     END
   `;
 }

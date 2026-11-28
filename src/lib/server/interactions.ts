@@ -1,7 +1,12 @@
 import { getDb } from '#lib/server/db/index.ts';
 import crypto from 'node:crypto';
 import {
-  reversePreferenceMemoryDeltas,
+  articleWebhookEventForAction,
+  dispatchArticleWebhooks,
+  interactionActiveSql,
+} from '#lib/server/interaction-helpers.ts';
+import {
+  retractActiveInteractions,
   updateHeuristicScore,
   updatePreferenceMemoryFromInteraction,
   type PreferenceMemoryDelta,
@@ -11,7 +16,6 @@ import {
   refreshRankingAfterProfileMutation,
   refreshRankingAfterReversal,
 } from '#lib/server/ranking-freshness.ts';
-import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
 export type InteractionType =
   | 'read'
@@ -26,63 +30,6 @@ export type InteractionType =
   | 'unsave'
   | 'open';
 
-function parseInteractionMetadata(
-  value: string | null,
-): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(value || '{}') as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-function retractActiveInteractions(
-  articleId: string,
-  interactionTypes: string[],
-  now: number,
-): string[] {
-  if (!interactionTypes.length) return [];
-  const db = getDb();
-  const placeholders = interactionTypes.map(() => '?').join(', ');
-  const rows = db
-    .prepare(
-      `SELECT id, timestamp, metadata FROM user_interactions
-       WHERE article_id = ?
-         AND interaction_type IN (${placeholders})
-         AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
-         AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL`,
-    )
-    .all(articleId, ...interactionTypes) as Array<{
-    id: string;
-    timestamp: number;
-    metadata: string | null;
-  }>;
-  if (!rows.length) return [];
-
-  const reversedKeys = new Set<string>();
-  const markUndone = db.prepare(
-    `UPDATE user_interactions
-     SET metadata = json_set(
-       CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-       '$.undone_at', ?
-     ) WHERE id = ?`,
-  );
-  for (const row of rows) {
-    const metadata = parseInteractionMetadata(row.metadata);
-    for (const key of reversePreferenceMemoryDeltas(
-      metadata.preference_deltas,
-      Number(row.timestamp),
-    )) {
-      reversedKeys.add(key);
-    }
-    markUndone.run(now, row.id);
-  }
-  return [...reversedKeys];
-}
-
 export function recordInteraction(
   articleId: string,
   type: InteractionType,
@@ -90,8 +37,7 @@ export function recordInteraction(
 ): void {
   const db = getDb();
   const now = Date.now();
-  let pendingWebhook:
-    'article.saved' | 'article.thumbs_up' | 'article.read' | null = null;
+  let shouldDispatchWebhook = false;
 
   const outcome = db
     .transaction(() => {
@@ -137,7 +83,7 @@ export function recordInteraction(
             .prepare(
               `SELECT 1 FROM user_interactions
                WHERE article_id = ? AND interaction_type = 'boost'
-                 AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL
+                 AND ${interactionActiveSql('metadata', 'is_null')}
                LIMIT 1`,
             )
             .get(articleId);
@@ -161,11 +107,12 @@ export function recordInteraction(
                     : type === 'thumbs_down'
                       ? ['thumbs_up', 'boost']
                       : [];
-      const reversedFeatures = retractActiveInteractions(
+      const reversedFeatures = retractActiveInteractions({
         articleId,
-        supersededTypes,
+        interactionTypes: supersededTypes,
+        excludeAuto: true,
         now,
-      );
+      });
 
       // An article can be loaded more than once by SSR, reloads, or client
       // navigation. Keep one implicit open signal per article so repeat visits do
@@ -198,7 +145,7 @@ export function recordInteraction(
               'UPDATE articles SET saved = 1, saved_at = COALESCE(saved_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND saved = 0',
             )
             .run(now, now, articleId);
-          if (updated.changes > 0) pendingWebhook = 'article.saved';
+          if (updated.changes > 0) shouldDispatchWebhook = true;
           break;
         }
         case 'unsave':
@@ -231,14 +178,14 @@ export function recordInteraction(
               '{"boost":true}',
             );
           }
-          pendingWebhook = 'article.thumbs_up';
+          shouldDispatchWebhook = true;
           break;
         }
         case 'thumbs_up': {
           db.prepare(
             'UPDATE articles SET thumbs_up = 1, thumbs_down = 0, rejected = 0, rejected_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
           ).run(now, articleId);
-          pendingWebhook = 'article.thumbs_up';
+          shouldDispatchWebhook = true;
           break;
         }
         case 'unthumbs_up':
@@ -257,7 +204,7 @@ export function recordInteraction(
             'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 0',
           ).run(now, now, articleId);
 
-          if (firstOpen) pendingWebhook = 'article.read';
+          if (firstOpen) shouldDispatchWebhook = true;
 
           // Handle "Hide on Open" global setting
           const hideSetting = db
@@ -290,7 +237,7 @@ export function recordInteraction(
               'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 0',
             )
             .run(now, now, articleId);
-          if (updated.changes > 0) pendingWebhook = 'article.read';
+          if (updated.changes > 0) shouldDispatchWebhook = true;
           break;
         }
         case 'unread':
@@ -363,15 +310,6 @@ export function recordInteraction(
     })
     .immediate();
 
-  if (outcome.skipped || !pendingWebhook) return;
-  const article = db
-    .prepare('SELECT * FROM articles WHERE id = ?')
-    .get(articleId) as Record<string, unknown> | undefined;
-  if (article) {
-    dispatchWebhookEvent({
-      type: pendingWebhook,
-      timestamp: now,
-      payload: { article },
-    });
-  }
+  if (outcome.skipped || !shouldDispatchWebhook) return;
+  dispatchArticleWebhooks([articleId], articleWebhookEventForAction(type), now);
 }

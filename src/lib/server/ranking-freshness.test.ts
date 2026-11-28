@@ -802,4 +802,105 @@ describe('ranking freshness after explicit feedback', () => {
       ).heuristic_score,
     ).toBe(50);
   });
+
+  it('matches single-article heuristic and combined score formulas during global profile mutation', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { calculateHeuristicScore } = await import('./preferences');
+    const { refreshCombinedScore } = await import('./scoring');
+    const { refreshRankingAfterGlobalProfileMutation } =
+      await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+    const archiveFetchedAt = now - 120 * 24 * 60 * 60 * 1000;
+
+    const insertArchived = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, read, saved, hidden, thumbs_up, thumbs_down,
+         jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'fresh-feed', ?, ?, ?, ?, ?, ?, ?, 0.9, 1, 99, ?, ?, ?)`,
+    );
+    insertArchived.run(
+      'arch-explicit-hide',
+      'https://example.com/arch-explicit-hide',
+      'Archived explicit hide',
+      1,
+      0,
+      1,
+      0,
+      0,
+      archiveFetchedAt,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('ui-arch-explicit', 'arch-explicit-hide', 'hide', now, '{}');
+
+    insertArchived.run(
+      'arch-auto-hide',
+      'https://example.com/arch-auto-hide',
+      'Archived auto hide',
+      1,
+      0,
+      1,
+      1,
+      0,
+      archiveFetchedAt,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-arch-auto',
+      'arch-auto-hide',
+      'hide',
+      now,
+      '{"auto":true,"reason":"hide_on_open"}',
+    );
+
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+        (id, article_id, summary, topics, entities, content_type,
+         ai_relevance_score, quality_score, novelty_score, likely_user_interest,
+         signals, explanation, analysis_status, processed_at, created_at)
+       VALUES ('ai-arch-explicit', 'arch-explicit-hide', 's', '[]', '[]', 'news',
+               0.8, 0.5, 0.4, 'high', '[]', '', 'ready', ?, ?)`,
+    ).run(now, now);
+
+    refreshRankingAfterGlobalProfileMutation();
+
+    const explicitRow = db
+      .prepare(
+        'SELECT jev_score, heuristic_score, combined_score FROM articles WHERE id = ?',
+      )
+      .get('arch-explicit-hide') as {
+      jev_score: number | null;
+      heuristic_score: number;
+      combined_score: number | null;
+    };
+    const autoRow = db
+      .prepare(
+        'SELECT jev_score, heuristic_score, combined_score FROM articles WHERE id = ?',
+      )
+      .get('arch-auto-hide') as {
+      jev_score: number | null;
+      heuristic_score: number;
+      combined_score: number | null;
+    };
+
+    expect(explicitRow.jev_score).toBeNull();
+    expect(explicitRow.heuristic_score).toBe(
+      calculateHeuristicScore('arch-explicit-hide'),
+    );
+    expect(explicitRow.combined_score).toBe(
+      refreshCombinedScore('arch-explicit-hide'),
+    );
+
+    expect(autoRow.jev_score).toBeNull();
+    expect(autoRow.heuristic_score).toBe(
+      calculateHeuristicScore('arch-auto-hide'),
+    );
+    expect(autoRow.combined_score).toBeNull();
+  });
 });

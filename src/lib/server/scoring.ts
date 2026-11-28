@@ -8,6 +8,12 @@ import { getDb } from '#lib/server/db/index.ts';
 export const JEV_SCORE_WEIGHT = 0.7;
 export const HEURISTIC_SCORE_WEIGHT = 0.2;
 export const ARTICLE_AI_SCORE_WEIGHT = 0.1;
+export const DEFAULT_HEURISTIC_SCORE = 50;
+export const LEGACY_HEURISTIC_SCORE_WEIGHT = 0.6;
+export const LEGACY_AI_COMPOSITE_WEIGHT = 0.4;
+export const AI_RELEVANCE_SCORE_WEIGHT = 0.7;
+export const AI_QUALITY_SCORE_WEIGHT = 0.2;
+export const AI_NOVELTY_SCORE_WEIGHT = 0.1;
 
 export type ScoreSignals = {
   heuristic: number;
@@ -47,7 +53,14 @@ export function calculateCombinedScore(signals: ScoreSignals): number | null {
   }
 
   if (!signals.hasAiAnalysis) return null;
-  return Math.round(clamp(heuristic * 0.6 + aiComposite * 100 * 0.4, 0, 100));
+  return Math.round(
+    clamp(
+      heuristic * LEGACY_HEURISTIC_SCORE_WEIGHT +
+        aiComposite * 100 * LEGACY_AI_COMPOSITE_WEIGHT,
+      0,
+      100,
+    ),
+  );
 }
 
 /** Recompute the active ranking score after either model or user-state data changes. */
@@ -80,11 +93,11 @@ export function refreshCombinedScore(articleId: string): number | null {
   if (!row) return null;
 
   const aiComposite =
-    Number(row.ai_relevance_score || 0) * 0.7 +
-    Number(row.quality_score || 0) * 0.2 +
-    Number(row.novelty_score || 0) * 0.1;
+    Number(row.ai_relevance_score || 0) * AI_RELEVANCE_SCORE_WEIGHT +
+    Number(row.quality_score || 0) * AI_QUALITY_SCORE_WEIGHT +
+    Number(row.novelty_score || 0) * AI_NOVELTY_SCORE_WEIGHT;
   const combined = calculateCombinedScore({
-    heuristic: Number(row.heuristic_score ?? 50),
+    heuristic: Number(row.heuristic_score ?? DEFAULT_HEURISTIC_SCORE),
     aiComposite,
     jevScore:
       row.jev_score == null || !Number.isFinite(Number(row.jev_score))
