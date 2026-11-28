@@ -82,16 +82,18 @@ describe('POST /api/articles/[id]/content', () => {
 
     const art = db
       .prepare(
-        'SELECT content, image_url, heuristic_score, jev_score, combined_score FROM articles WHERE id = ?',
+        'SELECT content, content_source, image_url, heuristic_score, jev_score, combined_score FROM articles WHERE id = ?',
       )
       .get('art-upgrade') as {
       content: string;
+      content_source: string;
       image_url: string;
       heuristic_score: number;
       jev_score: number | null;
       combined_score: number | null;
     };
     expect(art.content).toContain('Full extracted article body');
+    expect(art.content_source).toBe('extracted');
     expect(art.image_url).toBe('https://example.com/hero.jpg');
     expect(art.heuristic_score).toBe(50);
     expect(art.jev_score).toBeNull();

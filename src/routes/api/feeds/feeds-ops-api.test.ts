@@ -691,4 +691,185 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
   });
+
+  it('clears non-upgraded crawl tombstones and queues crawls for unread teasers on fetch_full_text, css_selector, or use_proxy edits despite 304 polls', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+    const longTeaser =
+      'Long unread teaser stored before full-text crawling was configured or while selector missed. '.repeat(
+        8,
+      );
+
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, enabled, fetch_full_text, css_selector, use_proxy, etag, created_at, updated_at
+       ) VALUES (?, ?, ?, 1, 0, '', 0, '"etag-v1"', ?, ?)`,
+    ).run(
+      'feed-backfill-edit',
+      'https://backfill-edit.example/rss',
+      'Backfill Edit Feed',
+      now,
+      now,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, content_source, read, saved, fetched_at, created_at, updated_at
+       ) VALUES (?, 'feed-backfill-edit', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertArt.run(
+      'bf-unread-teaser',
+      'https://backfill-edit.example/1',
+      'Unread Long Teaser',
+      longTeaser.slice(0, 500).trim(),
+      `<p>${longTeaser}</p>`,
+      'summary',
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'bf-already-extracted',
+      'https://backfill-edit.example/2',
+      'Already Extracted',
+      'Short summary',
+      '<p>Already extracted publisher full text.</p>',
+      'extracted',
+      0,
+      0,
+      now - 1,
+      now - 1,
+      now - 1,
+    );
+    insertArt.run(
+      'bf-saved-teaser',
+      'https://backfill-edit.example/3',
+      'Saved Teaser',
+      'Saved summary',
+      '<p>Saved article body.</p>',
+      'summary',
+      0,
+      1,
+      now - 2,
+      now - 2,
+      now - 2,
+    );
+
+    // Upstream returns 304 Not Modified on polls
+    vi.mocked(fetchFeed).mockResolvedValue({
+      success: true,
+      notModified: true,
+      items: [],
+    });
+    const notModRes = await ingestFeed({ feedId: 'feed-backfill-edit' });
+    expect(notModRes).toMatchObject({
+      success: true,
+      articlesFound: 0,
+      articlesNew: 0,
+    });
+
+    // 1) Enabling fetch_full_text queues backfill for unread teaser immediately despite 304
+    const enableRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { fetch_full_text: true },
+        { id: 'feed-backfill-edit' },
+      ),
+    );
+    expect(enableRes.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .all(),
+    ).toEqual([{ article_id: 'bf-unread-teaser' }]);
+
+    // Simulate that crawl completed with upgraded:false (selector missed) alongside an upgraded:true tombstone
+    db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at)
+       VALUES ('tomb-unchanged', 'article_crawl', 'completed', ?, ?, 1, 2, ?),
+              ('tomb-upgraded', 'article_crawl', 'completed', ?, ?, 1, 2, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'bf-unread-teaser',
+        feedId: 'feed-backfill-edit',
+      }),
+      JSON.stringify({
+        upgraded: false,
+        status: 'unchanged',
+      }),
+      now,
+      JSON.stringify({
+        articleId: 'bf-already-extracted',
+        feedId: 'feed-backfill-edit',
+      }),
+      JSON.stringify({
+        upgraded: true,
+        status: 'upgraded',
+      }),
+      now,
+    );
+
+    // 2) Editing css_selector clears tomb-unchanged (preserving tomb-upgraded) and re-queues bf-unread-teaser
+    const selectorEditRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { css_selector: '.article-body [data-label="Foo  Bar"]' },
+        { id: 'feed-backfill-edit' },
+      ),
+    );
+    expect(selectorEditRes.status).toBe(200);
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'tomb-unchanged'").get(),
+    ).toBeUndefined();
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'tomb-upgraded'").get(),
+    ).toEqual({ id: 'tomb-upgraded' });
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .all(),
+    ).toEqual([{ article_id: 'bf-unread-teaser' }]);
+
+    // Simulate crawl failing due to upstream block before enabling proxy
+    db.prepare(
+      "DELETE FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+    ).run();
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('tomb-failed', 'article_crawl', 'failed', ?, 2, 2, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'bf-unread-teaser',
+        feedId: 'feed-backfill-edit',
+      }),
+      now,
+    );
+
+    // 3) Toggling use_proxy clears tomb-failed and re-queues bf-unread-teaser
+    const proxyEditRes = await PATCH(
+      requestEvent('PATCH', { use_proxy: true }, { id: 'feed-backfill-edit' }),
+    );
+    expect(proxyEditRes.status).toBe(200);
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'tomb-failed'").get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .all(),
+    ).toEqual([{ article_id: 'bf-unread-teaser' }]);
+  });
 });

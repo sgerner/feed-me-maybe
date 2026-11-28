@@ -461,11 +461,14 @@ describe('interaction side effects', () => {
 
       expect(
         db
-          .prepare('SELECT content, image_url FROM articles WHERE id = ?')
+          .prepare(
+            'SELECT content, content_source, image_url FROM articles WHERE id = ?',
+          )
           .get('article-pending-app'),
       ).toEqual({
         content:
           '<p>Immediate app mode extracted full article body with rich details saved directly to SQLite.</p>',
+        content_source: 'extracted',
         image_url: 'https://example.com/story-cover.jpg',
       });
       expect(
@@ -473,6 +476,114 @@ describe('interaction side effects', () => {
           .prepare("SELECT status FROM jobs WHERE id = 'pending-crawl-job'")
           .get(),
       ).toEqual({ status: 'completed' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('extracts >500-char teasers immediately in app mode while skipping feed, extracted, and saved bodies', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+    const longTeaser =
+      'Long summary teaser exceeding five hundred chars. '.repeat(14);
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-app-prov',
+      'https://example.com/app-prov.xml',
+      'App Provenance Feed',
+      'app',
+      now,
+      now,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, content_source, saved, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-app-prov', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    );
+    insertArt.run(
+      'app-long-teaser',
+      'https://example.com/long-teaser',
+      'Long Teaser',
+      longTeaser.slice(0, 500).trim(),
+      `<p>${longTeaser}</p>`,
+      'summary',
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'app-feed-full',
+      'https://example.com/feed-full',
+      'Feed Full',
+      'Short summary',
+      '<p>Full body delivered directly by RSS content:encoded.</p>',
+      'feed',
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'app-saved-teaser',
+      'https://example.com/saved-teaser',
+      'Saved Teaser',
+      'Saved summary',
+      '<p>Protected saved article body that must never be overwritten.</p>',
+      'summary',
+      1,
+      now,
+      now,
+      now,
+    );
+
+    const spy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValue({
+        title: 'Long Teaser',
+        content: `<p>${longTeaser}</p><p>Additional full publisher article paragraphs fetched immediately in app mode.</p>`,
+        imageUrl: undefined,
+      });
+
+    try {
+      const loadedTeaser = (await load({
+        params: { id: 'app-long-teaser' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/app-long-teaser?mode=app'),
+      } as never)) as {
+        article: { content: string; content_source: string };
+      };
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(loadedTeaser.article.content).toContain(
+        'Additional full publisher article paragraphs',
+      );
+      expect(loadedTeaser.article.content_source).toBe('extracted');
+
+      spy.mockClear();
+      await load({
+        params: { id: 'app-feed-full' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/app-feed-full?mode=app'),
+      } as never);
+      await load({
+        params: { id: 'app-saved-teaser' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/app-saved-teaser?mode=app'),
+      } as never);
+      expect(spy).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get('app-saved-teaser'),
+      ).toBe(
+        '<p>Protected saved article body that must never be overwritten.</p>',
+      );
     } finally {
       spy.mockRestore();
     }

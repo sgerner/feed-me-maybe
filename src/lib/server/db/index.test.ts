@@ -31,6 +31,7 @@ describe('Database initialization', () => {
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'content_source' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(
@@ -102,7 +103,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -154,5 +155,80 @@ describe('Database initialization', () => {
     } finally {
       memoryDb.close();
     }
+  });
+
+  it('backfills articles.content_source in migration 14 without misclassifying >500-char teasers', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, created_at, updated_at) VALUES (?, ?, ?, ?)',
+    ).run('mig14-feed', 'https://example.com/mig14.xml', now, now);
+
+    const longTeaser = 'T'.repeat(650);
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, content_source, fetched_at, created_at, updated_at)
+       VALUES (?, 'mig14-feed', ?, ?, ?, ?, 'summary', ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'mig14-extracted',
+      'https://example.com/1',
+      'Extracted Story',
+      'Short summary',
+      '<p>Publisher extracted full text body from completed crawl job.</p>',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'mig14-feed-full',
+      'https://example.com/2',
+      'Feed Full Story',
+      'Short explicit feed summary',
+      '<p>Distinct full feed HTML body provided directly in content:encoded.</p>',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'mig14-long-teaser',
+      'https://example.com/3',
+      'Long Teaser Story',
+      longTeaser.slice(0, 500),
+      `<p>${longTeaser}</p>`,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at)
+       VALUES ('mig14-crawl-job', 'article_crawl', 'completed', ?, ?, 1, 2, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'mig14-extracted',
+        feedId: 'mig14-feed',
+      }),
+      JSON.stringify({
+        upgraded: true,
+      }),
+      now,
+    );
+
+    // Simulate re-applying migration 14 on a pre-v14 database state
+    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    initializeDatabase();
+
+    const rows = db
+      .prepare(
+        "SELECT id, content_source FROM articles WHERE feed_id = 'mig14-feed' ORDER BY id",
+      )
+      .all();
+    expect(rows).toEqual([
+      { id: 'mig14-extracted', content_source: 'extracted' },
+      { id: 'mig14-feed-full', content_source: 'feed' },
+      { id: 'mig14-long-teaser', content_source: 'summary' },
+    ]);
   });
 });

@@ -101,7 +101,11 @@ describe('API routes with JSON object bodies', () => {
       );
 
       expect(response.status).toBe(200);
-      expect(await response.json()).toEqual({ imported: 0, errors: [] });
+      expect(await response.json()).toEqual({
+        imported: 0,
+        errors: [],
+        warnings: [],
+      });
     });
   });
 

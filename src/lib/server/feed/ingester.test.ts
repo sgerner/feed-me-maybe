@@ -879,4 +879,185 @@ describe('feed ingester identity and duplicate handling', () => {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
     }
   });
+
+  it('queues crawls for >500-char teasers, enqueues zero crawls for full-HTML feed items, and skips extracted/read/cleared/saved articles on polls', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const over500Teaser = 'Long teaser paragraph content. '.repeat(22);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-provenance-crawl',
+      'https://example.com/provenance.xml',
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      title: 'Provenance Feed',
+      items: [
+        {
+          guid: 'prov-long-teaser',
+          url: 'https://example.com/posts/long-teaser',
+          title: 'Over 500 Char Teaser',
+          summary: over500Teaser.slice(0, 500).trim(),
+          content: `<p>${over500Teaser}</p>`,
+          contentSource: 'summary',
+          categories: [],
+        },
+        {
+          guid: 'prov-full-feed',
+          url: 'https://example.com/posts/full-feed',
+          title: 'Distinct Full HTML Entry',
+          summary: 'Short feed summary.',
+          content:
+            '<p>Short feed summary.</p><p>Complete multi-paragraph article shipped directly inside content:encoded.</p>',
+          contentSource: 'feed',
+          categories: [],
+        },
+      ],
+    });
+
+    const firstPoll = await ingestFeed({ feedId: 'feed-provenance-crawl' });
+    expect(firstPoll.success).toBe(true);
+    expect(firstPoll.articlesNew).toBe(2);
+
+    const rows = db
+      .prepare(
+        "SELECT id, guid, content_source FROM articles WHERE feed_id = 'feed-provenance-crawl' ORDER BY guid",
+      )
+      .all() as Array<{ id: string; guid: string; content_source: string }>;
+    expect(
+      rows.map((r) => ({ guid: r.guid, source: r.content_source })),
+    ).toEqual([
+      { guid: 'prov-full-feed', source: 'feed' },
+      { guid: 'prov-long-teaser', source: 'summary' },
+    ]);
+
+    const teaserRow = rows.find((r) => r.guid === 'prov-long-teaser')!;
+    const crawlJobs = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl'",
+      )
+      .all();
+    // Full-HTML entry enqueues zero crawl jobs; >500-char teaser enqueues one crawl job
+    expect(crawlJobs).toEqual([{ article_id: teaserRow.id }]);
+
+    // Simulate extraction completing and job history pruning after 30 days
+    db.prepare(
+      "UPDATE articles SET content = ?, content_source = 'extracted' WHERE id = ?",
+    ).run(
+      `<p>${over500Teaser}</p><p>Extracted full text from publisher website.</p>`,
+      teaserRow.id,
+    );
+    db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+
+    // Also insert unread/read/cleared/saved >500-char teaser rows with no prior crawl job
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, content_source, read, saved, cleared_at, fetched_at, created_at, updated_at)
+       VALUES ('prov-reconcile-unread', 'feed-provenance-crawl', 'prov-unread', 'https://example.com/posts/u', 'Unread Teaser', ?, ?, 'summary', 0, 0, NULL, ?, ?, ?),
+              ('prov-reconcile-read', 'feed-provenance-crawl', 'prov-read', 'https://example.com/posts/r', 'Read Teaser', ?, ?, 'summary', 1, 0, NULL, ?, ?, ?),
+              ('prov-reconcile-cleared', 'feed-provenance-crawl', 'prov-cleared', 'https://example.com/posts/c', 'Cleared Teaser', ?, ?, 'summary', 0, 0, ?, ?, ?, ?),
+              ('prov-reconcile-saved', 'feed-provenance-crawl', 'prov-saved', 'https://example.com/posts/s', 'Saved Teaser', ?, ?, 'summary', 0, 1, NULL, ?, ?, ?)`,
+    ).run(
+      over500Teaser.slice(0, 500).trim(),
+      `<p>${over500Teaser}</p>`,
+      now,
+      now,
+      now,
+      over500Teaser.slice(0, 500).trim(),
+      `<p>${over500Teaser}</p>`,
+      now,
+      now,
+      now,
+      over500Teaser.slice(0, 500).trim(),
+      `<p>${over500Teaser}</p>`,
+      now,
+      now,
+      now,
+      now,
+      over500Teaser.slice(0, 500).trim(),
+      `<p>${over500Teaser}</p>`,
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      title: 'Provenance Feed',
+      items: [
+        {
+          guid: 'prov-long-teaser',
+          url: 'https://example.com/posts/long-teaser',
+          title: 'Over 500 Char Teaser',
+          summary: over500Teaser.slice(0, 500).trim(),
+          content: `<p>${over500Teaser}</p>`,
+          contentSource: 'summary',
+          categories: [],
+        },
+        {
+          guid: 'prov-full-feed',
+          url: 'https://example.com/posts/full-feed',
+          title: 'Distinct Full HTML Entry',
+          summary: 'Short feed summary.',
+          content:
+            '<p>Short feed summary.</p><p>Complete multi-paragraph article shipped directly inside content:encoded.</p>',
+          contentSource: 'feed',
+          categories: [],
+        },
+        {
+          guid: 'prov-unread',
+          url: 'https://example.com/posts/u',
+          title: 'Unread Teaser',
+          summary: over500Teaser.slice(0, 500).trim(),
+          content: `<p>${over500Teaser}</p>`,
+          contentSource: 'summary',
+          categories: [],
+        },
+        {
+          guid: 'prov-read',
+          url: 'https://example.com/posts/r',
+          title: 'Read Teaser',
+          summary: over500Teaser.slice(0, 500).trim(),
+          content: `<p>${over500Teaser}</p>`,
+          contentSource: 'summary',
+          categories: [],
+        },
+        {
+          guid: 'prov-cleared',
+          url: 'https://example.com/posts/c',
+          title: 'Cleared Teaser',
+          summary: over500Teaser.slice(0, 500).trim(),
+          content: `<p>${over500Teaser}</p>`,
+          contentSource: 'summary',
+          categories: [],
+        },
+        {
+          guid: 'prov-saved',
+          url: 'https://example.com/posts/s',
+          title: 'Saved Teaser',
+          summary: over500Teaser.slice(0, 500).trim(),
+          content: `<p>${over500Teaser}</p>`,
+          contentSource: 'summary',
+          categories: [],
+        },
+      ],
+    });
+
+    await ingestFeed({ feedId: 'feed-provenance-crawl' });
+
+    const secondPollCrawls = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl'",
+      )
+      .all();
+    // Only the unread summary teaser is queued; extracted, feed, read, cleared, and saved are skipped
+    expect(secondPollCrawls).toEqual([{ article_id: 'prov-reconcile-unread' }]);
+  });
 });

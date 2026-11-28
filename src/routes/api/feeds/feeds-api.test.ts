@@ -394,4 +394,96 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       });
     },
   );
+
+  it('saves fetch_full_text and css_selector on POST /api/feeds and queues crawls for initial unread teasers', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const longTeaser =
+      'Initial subscription teaser exceeding five hundred characters without full article body. '.repeat(
+        8,
+      );
+
+    // Rejects invalid css_selector before fetching or inserting
+    const badRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://example.com/sub-crawl.xml',
+          fetch_full_text: true,
+          css_selector: 'article > [unclosed',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(badRes.status).toBe(400);
+    expect(await badRes.json()).toMatchObject({ field: 'css_selector' });
+    expect(fetchFeed).not.toHaveBeenCalled();
+
+    vi.mocked(fetchFeed).mockResolvedValue({
+      success: true,
+      subscriptionUrl: 'https://example.com/sub-crawl.xml',
+      title: 'Full Text Subscribed Feed',
+      format: 'rss',
+      items: [
+        {
+          guid: 'sub-teaser-1',
+          url: 'https://example.com/sub/teaser-1',
+          title: 'Initial Teaser Story',
+          summary: longTeaser.slice(0, 500).trim(),
+          content: `<p>${longTeaser}</p>`,
+          contentSource: 'summary',
+          categories: [],
+        },
+        {
+          guid: 'sub-full-1',
+          url: 'https://example.com/sub/full-1',
+          title: 'Initial Full Feed Story',
+          summary: 'Short summary',
+          content:
+            '<p>Short summary</p><p>Complete HTML body already included in feed item.</p>',
+          contentSource: 'feed',
+          categories: [],
+        },
+      ],
+    });
+
+    const createRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://example.com/sub-crawl.xml',
+          fetch_full_text: true,
+          css_selector: '  .beiträge [data-label="Foo  Bar"]  ',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      feed: {
+        id: string;
+        fetch_full_text: number;
+        css_selector: string;
+      };
+    };
+    expect(created.feed).toMatchObject({
+      fetch_full_text: 1,
+      css_selector: '.beiträge [data-label="Foo  Bar"]',
+    });
+
+    const teaserId = db
+      .prepare("SELECT id FROM articles WHERE guid = 'sub-teaser-1'")
+      .pluck()
+      .get() as string;
+    const crawlJobs = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'article_crawl'",
+      )
+      .all();
+    expect(crawlJobs).toEqual([{ article_id: teaserId }]);
+  });
 });

@@ -13,6 +13,7 @@ import {
   normalizeTextArray,
   stripHtml,
 } from '#lib/server/normalization.ts';
+import type { ArticleContentSource } from '#lib/server/db/schema.ts';
 import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
 
 type FeedParser = Parser<Record<string, unknown>, Record<string, unknown>>;
@@ -54,6 +55,7 @@ export interface FetchedItem {
   author?: string;
   summary?: string;
   content?: string;
+  contentSource?: ArticleContentSource;
   imageUrl?: string;
   externalUrl?: string;
   categories: string[];
@@ -574,11 +576,11 @@ function parseJsonFeed(source: string) {
       const summaryRaw = coerceText(item.summary);
       const contentTextRaw = coerceText(item.content_text);
       const contentHtmlRaw = coerceText(item.content_html);
-      const derivedSummary = summaryRaw
-        ? htmlText(summaryRaw)
-        : contentTextRaw
-          ? htmlText(contentTextRaw)
-          : contentHtmlRaw || '';
+      const explicitSummary = summaryRaw ? htmlText(summaryRaw) : '';
+      const explicitContent = contentHtmlRaw || htmlText(contentTextRaw);
+      const derivedSummary =
+        explicitSummary ||
+        (contentTextRaw ? htmlText(contentTextRaw) : contentHtmlRaw || '');
       return [
         {
           guid: item.id,
@@ -587,7 +589,9 @@ function parseJsonFeed(source: string) {
           title: item.title,
           author: author?.name,
           summary: derivedSummary,
-          content: contentHtmlRaw || htmlText(contentTextRaw),
+          content: explicitContent,
+          explicitSummary,
+          explicitContent,
           mediaContent: { url: item.image || item.banner_image },
           categories: item.tags,
           pubDate: date,
@@ -890,6 +894,26 @@ export async function fetchFeed(
         );
         let imageUrl = pickedMedia.url;
 
+        const explicitSummary =
+          format === 'json'
+            ? coerceText(item.explicitSummary)
+            : format === 'atom'
+              ? coerceText(item.summary)
+              : coerceText(item.summary) ||
+                coerceText(item.content) ||
+                coerceText(item.contentSnippet);
+        const explicitContent =
+          format === 'json'
+            ? coerceText(item.explicitContent)
+            : format === 'atom'
+              ? coerceText(item.content)
+              : coerceText(item['content:encoded']);
+        const contentSource: ArticleContentSource =
+          Boolean(explicitContent.trim()) &&
+          stripHtml(explicitContent).length > stripHtml(explicitSummary).length
+            ? 'feed'
+            : 'summary';
+
         const summary =
           coerceText(item.summary) ||
           coerceText(item.content) ||
@@ -948,6 +972,7 @@ export async function fetchFeed(
               coerceText(item.author) ||
               coerceText(item['dc:creator']) ||
               undefined,
+            contentSource,
             imageUrl: safeImageUrl || undefined,
             externalUrl:
               externalUrl && externalUrl !== safeUrl ? externalUrl : undefined,

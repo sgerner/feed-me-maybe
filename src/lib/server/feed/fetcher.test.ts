@@ -588,4 +588,111 @@ describe('Feed Fetcher', () => {
     expect(maxInFlight).toBeLessThanOrEqual(4);
     expect(maxInFlight).toBeGreaterThan(1);
   });
+
+  it('caps sanitized summaries at 500 chars and records contentSource provenance across RSS, Atom, and JSON Feed', async () => {
+    const longTeaser =
+      'Long RSS teaser sentence that exceeds five hundred characters while still representing only a truncated summary rather than the full publisher article. '.repeat(
+        5,
+      );
+    const fullArticleHtml =
+      `<p>${longTeaser}</p>` +
+      '<p>Distinct full body paragraph two with deep technical details only present in content:encoded or full entry content.</p>';
+
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const target = String(input);
+      if (target === 'https://example.com/rss-provenance.xml') {
+        return new Response(
+          `<?xml version="1.0" encoding="UTF-8"?>
+          <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+            <channel>
+              <title>RSS Provenance</title>
+              <item>
+                <guid>rss-long-teaser</guid>
+                <title>Long Teaser Only</title>
+                <link>https://example.com/p/teaser</link>
+                <description><![CDATA[<p>${longTeaser}</p>]]></description>
+              </item>
+              <item>
+                <guid>rss-dup-teaser</guid>
+                <title>Duplicate Encoded Teaser</title>
+                <link>https://example.com/p/dup</link>
+                <description><![CDATA[<p>${longTeaser}</p>]]></description>
+                <content:encoded><![CDATA[<p>${longTeaser}</p>]]></content:encoded>
+              </item>
+              <item>
+                <guid>rss-full</guid>
+                <title>Full Content Encoded</title>
+                <link>https://example.com/p/full</link>
+                <description><![CDATA[<p>${longTeaser}</p>]]></description>
+                <content:encoded><![CDATA[${fullArticleHtml}]]></content:encoded>
+              </item>
+            </channel>
+          </rss>`,
+          { headers: { 'content-type': 'application/rss+xml' } },
+        );
+      }
+      if (target === 'https://example.com/atom-provenance.xml') {
+        return new Response(
+          `<?xml version="1.0" encoding="UTF-8"?>
+          <feed xmlns="http://www.w3.org/2005/Atom">
+            <title>Atom Provenance</title>
+            <entry>
+              <id>atom-teaser</id>
+              <title>Atom Long Summary</title>
+              <link href="https://example.com/a/teaser" />
+              <summary type="html"><![CDATA[<p>${longTeaser}</p>]]></summary>
+            </entry>
+            <entry>
+              <id>atom-full</id>
+              <title>Atom Full Content</title>
+              <link href="https://example.com/a/full" />
+              <summary>Short summary</summary>
+              <content type="html"><![CDATA[${fullArticleHtml}]]></content>
+            </entry>
+          </feed>`,
+          { headers: { 'content-type': 'application/atom+xml' } },
+        );
+      }
+      return Response.json({
+        version: 'https://jsonfeed.org/version/1.1',
+        title: 'JSON Provenance',
+        items: [
+          {
+            id: 'jf-summary-only',
+            url: 'https://example.com/j/teaser',
+            title: 'JSON Summary Only',
+            summary: longTeaser,
+          },
+          {
+            id: 'jf-full',
+            url: 'https://example.com/j/full',
+            title: 'JSON Full Body',
+            summary: 'Short JSON summary',
+            content_html: fullArticleHtml,
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const rss = await fetchFeed('https://example.com/rss-provenance.xml');
+    expect(rss.items[0].summary?.length).toBeLessThanOrEqual(500);
+    expect(rss.items[0].content?.length).toBeGreaterThan(500);
+    expect(rss.items[0].contentSource).toBe('summary');
+    expect(rss.items[1].contentSource).toBe('summary');
+    expect(rss.items[2].summary?.length).toBeLessThanOrEqual(500);
+    expect(rss.items[2].contentSource).toBe('feed');
+
+    const atom = await fetchFeed('https://example.com/atom-provenance.xml');
+    expect(atom.items[0].summary?.length).toBeLessThanOrEqual(500);
+    expect(atom.items[0].contentSource).toBe('summary');
+    expect(atom.items[1].contentSource).toBe('feed');
+
+    const json = await fetchFeed('https://example.com/json-provenance.json');
+    expect(json.items[0].summary?.length).toBeLessThanOrEqual(500);
+    expect(json.items[0].contentSource).toBe('summary');
+    expect(json.items[1].contentSource).toBe('feed');
+  });
 });

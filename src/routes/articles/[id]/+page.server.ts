@@ -44,6 +44,16 @@ function shouldExtractImmediatelyInAppMode(
   article: Record<string, unknown>,
   articleId: string,
 ): boolean {
+  if (article.saved && stripHtmlText(article.content).length > 0) {
+    return false;
+  }
+  if (
+    article.content_source === 'feed' ||
+    article.content_source === 'extracted'
+  ) {
+    return false;
+  }
+
   const existingJobs = db
     .prepare(
       `
@@ -74,9 +84,7 @@ function shouldExtractImmediatelyInAppMode(
     return false;
   }
 
-  const contentLength = stripHtmlText(article.content).length;
-  const summaryLength = stripHtmlText(article.summary).length;
-  return contentLength <= summaryLength;
+  return (article.content_source || 'summary') === 'summary';
 }
 
 export const load: PageServerLoad = async ({ params, locals, url }) => {
@@ -134,6 +142,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     );
     if (outcome.status === 'upgraded') {
       article.content = outcome.content;
+      article.content_source = 'extracted';
       if (!article.image_url && outcome.imageUrl) {
         article.image_url = outcome.imageUrl;
       }
@@ -194,15 +203,16 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
         const previousContent = article.content;
         article.content = archived.content;
         if (
-          archivedLength > existingLength ||
-          (archivedLength === existingLength &&
-            stripHtmlText(archived.content) ===
-              stripHtmlText(previousContent) &&
-            countUserContentIds(archived.content) >
-              countUserContentIds(previousContent))
+          !(article.saved && stripHtmlText(previousContent).length > 0) &&
+          (archivedLength > existingLength ||
+            (archivedLength === existingLength &&
+              stripHtmlText(archived.content) ===
+                stripHtmlText(previousContent) &&
+              countUserContentIds(archived.content) >
+                countUserContentIds(previousContent)))
         ) {
           db.prepare(
-            "UPDATE articles SET content = ?, image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ?",
+            "UPDATE articles SET content = ?, content_source = 'extracted', image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ?",
           ).run(
             archived.content,
             archived.imageUrl ?? null,

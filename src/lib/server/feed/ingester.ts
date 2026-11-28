@@ -2,6 +2,7 @@ import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { normalizeSourceUrl } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import type { ArticleContentSource } from '#lib/server/db/schema.ts';
 import {
   fetchFeed,
   type FetchResult,
@@ -114,6 +115,26 @@ function hasArticleColumn(column: string): boolean {
     name: string;
   }>;
   return columns.some((candidate) => candidate.name === column);
+}
+
+function resolveFetchedItemContentSource(
+  item: FetchedItem,
+): ArticleContentSource {
+  if (
+    item.contentSource === 'feed' ||
+    item.contentSource === 'extracted' ||
+    item.contentSource === 'summary'
+  ) {
+    return item.contentSource;
+  }
+  const rawBodies = getRawFetchedItemBodies(item);
+  const rawContent = rawBodies ? rawBodies.rawContent : item.content || '';
+  const rawSummary = rawBodies ? rawBodies.rawSummary : item.summary || '';
+  const contentPlainLen = stripHtml(rawContent).length;
+  if (contentPlainLen === 0) return 'summary';
+  const summaryPlainLen = stripHtml(rawSummary).length;
+  if (summaryPlainLen === 0) return 'feed';
+  return contentPlainLen > summaryPlainLen ? 'feed' : 'summary';
 }
 
 function hasFeedColumn(column: string): boolean {
@@ -439,6 +460,8 @@ export function commitFetchedFeedResult(options: {
   const rankingArticleIds = new Set<string>();
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
+  const supportsContentSource = hasArticleColumn('content_source');
+  const supportsClearedAt = hasArticleColumn('cleared_at');
   const feedCrawlConfig = hasFeedColumn('fetch_full_text')
     ? (db
         .prepare('SELECT enabled, fetch_full_text FROM feeds WHERE id = ?')
@@ -480,6 +503,8 @@ export function commitFetchedFeedResult(options: {
       author: string | null;
       categories: string | null;
       external_url: string | null;
+      content_source: string | null;
+      cleared_at: number | null;
     };
 
     const existingRows = db
@@ -500,7 +525,9 @@ export function commitFetchedFeedResult(options: {
                  COALESCE(rejected, 0) AS rejected,
                  COALESCE(thumbs_down, 0) AS thumbs_down,
                  author, categories,
-                 ${supportsExternalUrl ? 'external_url' : "'' AS external_url"}
+                 ${supportsExternalUrl ? 'external_url' : "'' AS external_url"},
+                 ${supportsContentSource ? 'content_source' : "'summary' AS content_source"},
+                 ${supportsClearedAt ? 'cleared_at' : 'NULL AS cleared_at'}
           FROM articles WHERE feed_id = ?
         `,
       )
@@ -694,7 +721,11 @@ export function commitFetchedFeedResult(options: {
       const hasCandidateContent = rawBodies
         ? Boolean(rawBodies.rawContent)
         : Boolean(item.content);
-      if (hasCandidateContent && !(existing.saved && existing.has_content)) {
+      if (
+        hasCandidateContent &&
+        !(existing.saved && existing.has_content) &&
+        !(existing.content_source === 'extracted' && existing.has_content)
+      ) {
         if (!existing.has_content) {
           const newLen = item.content?.length || 0;
           shouldUpgradeContent = newLen > 0;
@@ -816,9 +847,15 @@ export function commitFetchedFeedResult(options: {
       }
 
       if (shouldUpgradeContent) {
+        const itemContentSource = resolveFetchedItemContentSource(item);
         const upgradedContent = item.content;
         articleUpdates.push('content = ?');
         params.push(upgradedContent);
+        if (supportsContentSource) {
+          articleUpdates.push('content_source = ?');
+          params.push(itemContentSource);
+          existing.content_source = itemContentSource;
+        }
         existing.has_content = upgradedContent ? 1 : 0;
         existing.content_length_lower = upgradedContent?.length || 0;
         existing.content_length_upper = upgradedContent?.length || 0;
@@ -843,7 +880,15 @@ export function commitFetchedFeedResult(options: {
       let existingVisible =
         !existing.hidden && !existing.rejected && !existing.thumbs_down;
 
-      if (queueFullTextCrawl && existingVisible && !existing.read) {
+      const canQueueAutomaticCrawl =
+        queueFullTextCrawl &&
+        existingVisible &&
+        existing.cleared_at == null &&
+        !existing.read &&
+        !(existing.saved && existing.has_content) &&
+        (existing.content_source || 'summary') === 'summary';
+
+      if (canQueueAutomaticCrawl) {
         const hasPriorCrawl = db
           .prepare(
             `SELECT 1 FROM jobs
@@ -854,13 +899,7 @@ export function commitFetchedFeedResult(options: {
           )
           .get(existing.id);
         if (!hasPriorCrawl) {
-          const currentRow = readExistingContent.get(existing.id) as
-            { content: string | null } | undefined;
-          const currentPlainLen = stripHtml(currentRow?.content || '').length;
-          const summaryPlainLen = stripHtml(existing.summary || '').length;
-          if (currentPlainLen <= summaryPlainLen) {
-            enqueueArticleCrawl(existing.id, { feedId });
-          }
+          enqueueArticleCrawl(existing.id, { feedId });
         }
       }
 
@@ -967,46 +1006,46 @@ export function commitFetchedFeedResult(options: {
 
       const sanitizedSummary = item.summary || '';
       const sanitizedContent = item.content || '';
+      const itemContentSource = resolveFetchedItemContentSource(item);
 
-      const articleColumns = supportsExternalUrl
-        ? 'id, feed_id, guid, url, title, author, summary, content, image_url, external_url, categories, published_at, fetched_at, created_at, updated_at'
-        : 'id, feed_id, guid, url, title, author, summary, content, image_url, categories, published_at, fetched_at, created_at, updated_at';
-      const articleValues = supportsExternalUrl
-        ? [
-            articleId,
-            feedId,
-            guid,
-            normalizedUrl,
-            item.title,
-            item.author || '',
-            sanitizedSummary,
-            sanitizedContent,
-            item.imageUrl || '',
-            item.externalUrl || '',
-            JSON.stringify(item.categories),
-            storedPublishedAt,
-            fetchedAt,
-            batchFetchedAt,
-            batchFetchedAt,
-          ]
-        : [
-            articleId,
-            feedId,
-            guid,
-            normalizedUrl,
-            item.title,
-            item.author || '',
-            sanitizedSummary,
-            sanitizedContent,
-            item.imageUrl || '',
-            JSON.stringify(item.categories),
-            storedPublishedAt,
-            fetchedAt,
-            batchFetchedAt,
-            batchFetchedAt,
-          ];
+      const articleColumnNames = [
+        'id',
+        'feed_id',
+        'guid',
+        'url',
+        'title',
+        'author',
+        'summary',
+        'content',
+        ...(supportsContentSource ? ['content_source'] : []),
+        'image_url',
+        ...(supportsExternalUrl ? ['external_url'] : []),
+        'categories',
+        'published_at',
+        'fetched_at',
+        'created_at',
+        'updated_at',
+      ];
+      const articleValues: unknown[] = [
+        articleId,
+        feedId,
+        guid,
+        normalizedUrl,
+        item.title,
+        item.author || '',
+        sanitizedSummary,
+        sanitizedContent,
+        ...(supportsContentSource ? [itemContentSource] : []),
+        item.imageUrl || '',
+        ...(supportsExternalUrl ? [item.externalUrl || ''] : []),
+        JSON.stringify(item.categories),
+        storedPublishedAt,
+        fetchedAt,
+        batchFetchedAt,
+        batchFetchedAt,
+      ];
       db.prepare(
-        `INSERT INTO articles (${articleColumns}) VALUES (${articleValues.map(() => '?').join(', ')})`,
+        `INSERT INTO articles (${articleColumnNames.join(', ')}) VALUES (${articleValues.map(() => '?').join(', ')})`,
       ).run(...articleValues);
       applyPreferenceModelToArticle(articleId);
       const visibility = db
@@ -1020,7 +1059,7 @@ export function commitFetchedFeedResult(options: {
         !visibility?.hidden &&
         !visibility?.rejected &&
         !visibility?.thumbs_down;
-      if (isVisible && queueFullTextCrawl) {
+      if (isVisible && queueFullTextCrawl && itemContentSource === 'summary') {
         enqueueArticleCrawl(articleId, { feedId });
       }
       if (
@@ -1060,6 +1099,8 @@ export function commitFetchedFeedResult(options: {
           ? JSON.stringify(item.categories)
           : '[]',
         external_url: item.externalUrl || null,
+        content_source: itemContentSource,
+        cleared_at: null,
       };
       existingById.set(articleId, inserted);
       addToUrlIndex(normalizedUrl, inserted);

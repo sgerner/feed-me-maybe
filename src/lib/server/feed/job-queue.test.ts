@@ -1950,4 +1950,247 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('bounds crawl backfill, skips ineligible/saved/feed/extracted articles, and enforces MAX_CONCURRENT_ARTICLE_CRAWLS = 3', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const {
+      ARTICLE_CRAWL_JOB_TYPE,
+      DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT,
+      MAX_CONCURRENT_ARTICLE_CRAWLS,
+      enqueueArticleCrawlBackfillForFeed,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { crawlAndSaveArticleFullText } = await import('./article-crawl');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 95_000_000;
+
+    expect(MAX_CONCURRENT_ARTICLE_CRAWLS).toBe(3);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-backfill-bounds',
+      'https://backfill.example/rss',
+      'Backfill Feed',
+      now,
+      now,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, content_source,
+         read, saved, hidden, rejected, thumbs_down, cleared_at,
+         fetched_at, created_at, updated_at
+       ) VALUES (?, 'feed-backfill-bounds', ?, ?, 'Teaser', '<p>Teaser</p>', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    // Insert ineligible articles that must all be skipped
+    insertArt.run(
+      'skip-read',
+      'https://backfill.example/r',
+      'Read',
+      'summary',
+      1,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'skip-hidden',
+      'https://backfill.example/h',
+      'Hidden',
+      'summary',
+      0,
+      0,
+      1,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'skip-rejected',
+      'https://backfill.example/rej',
+      'Rejected',
+      'summary',
+      0,
+      0,
+      0,
+      1,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'skip-down',
+      'https://backfill.example/d',
+      'Down',
+      'summary',
+      0,
+      0,
+      0,
+      0,
+      1,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'skip-cleared',
+      'https://backfill.example/c',
+      'Cleared',
+      'summary',
+      0,
+      0,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'skip-saved',
+      'https://backfill.example/s',
+      'Saved',
+      'summary',
+      0,
+      1,
+      0,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'skip-feed',
+      'https://backfill.example/f',
+      'FeedFull',
+      'feed',
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'skip-extracted',
+      'https://backfill.example/e',
+      'Extracted',
+      'extracted',
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+
+    // Insert 30 eligible unread teasers -> bounded to DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT (25)
+    for (let i = 1; i <= 30; i++) {
+      insertArt.run(
+        `elig-${i}`,
+        `https://backfill.example/elig/${i}`,
+        `Eligible ${i}`,
+        'summary',
+        0,
+        0,
+        0,
+        0,
+        0,
+        null,
+        now + i,
+        now + i,
+        now + i,
+      );
+    }
+
+    const queuedCount = enqueueArticleCrawlBackfillForFeed(
+      'feed-backfill-bounds',
+      { now },
+    );
+    expect(queuedCount).toBe(DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT);
+
+    const queuedIds = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = ? AND status = 'queued'",
+      )
+      .pluck()
+      .all(ARTICLE_CRAWL_JOB_TYPE) as string[];
+    expect(queuedIds).toHaveLength(DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT);
+    expect(queuedIds.every((id) => id.startsWith('elig-'))).toBe(true);
+    // Most recent 25 eligible teasers (elig-6..elig-30) were selected
+    expect(queuedIds).toContain('elig-30');
+    expect(queuedIds).not.toContain('elig-1');
+
+    // Verify crawlAndSaveArticleFullText never overwrites saved articles or crawls read articles even if called directly
+    const fetchSpy = vi.spyOn(archiveMod, 'fetchPublisherArticle');
+    try {
+      const savedRes = await crawlAndSaveArticleFullText('skip-saved');
+      expect(savedRes).toEqual({
+        status: 'skipped',
+        upgraded: false,
+        reason: 'article_saved',
+      });
+      const readRes = await crawlAndSaveArticleFullText('skip-read');
+      expect(readRes).toEqual({
+        status: 'skipped',
+        upgraded: false,
+        reason: 'article_read',
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Verify runDueJobs enforces MAX_CONCURRENT_ARTICLE_CRAWLS = 3
+      let activeCrawls = 0;
+      let peakConcurrentCrawls = 0;
+      fetchSpy.mockImplementation(async (url: string) => {
+        activeCrawls += 1;
+        peakConcurrentCrawls = Math.max(peakConcurrentCrawls, activeCrawls);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        activeCrawls -= 1;
+        return {
+          title: url,
+          content:
+            '<p>Upgraded full publisher text body exceeding teaser length with rich paragraphs.</p>',
+          imageUrl: undefined,
+        };
+      });
+
+      const runStats = await runDueJobs({ now: now + 100, maxJobs: 8 });
+      expect(runStats.completed).toBeGreaterThanOrEqual(8);
+      expect(peakConcurrentCrawls).toBeLessThanOrEqual(
+        MAX_CONCURRENT_ARTICLE_CRAWLS,
+      );
+      expect(peakConcurrentCrawls).toBe(MAX_CONCURRENT_ARTICLE_CRAWLS);
+      expect(
+        db
+          .prepare('SELECT content_source FROM articles WHERE id = ?')
+          .pluck()
+          .get('elig-30'),
+      ).toBe('extracted');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

@@ -219,12 +219,14 @@ function parseOpmlPollInterval(value: string | undefined): number | null {
 export function importOpml(xml: string): {
   imported: number;
   errors: string[];
+  warnings: string[];
 } {
   const db = getDb();
   const outlines = parseOpml(xml);
   let imported = 0;
   let importedEnabled = 0;
   const errors: string[] = [];
+  const warnings: string[] = [];
   const importTx = db.transaction(() => {
     for (const outline of outlines) {
       if (!outline.xmlUrl) continue;
@@ -241,7 +243,9 @@ export function importOpml(xml: string): {
           const existing = db
             .prepare('SELECT id FROM feeds WHERE url = ?')
             .get(storedUrl);
-          if (existing) return { added: false, enabled: 0 };
+          if (existing) {
+            return { added: false, enabled: 0, warning: undefined };
+          }
 
           const id = crypto.randomUUID();
           const now = Date.now();
@@ -260,6 +264,13 @@ export function importOpml(xml: string): {
             validatedCssSelector && validatedCssSelector.valid
               ? validatedCssSelector.normalized
               : '';
+          const selectorWarning =
+            rawCssSelector !== undefined &&
+            rawCssSelector.trim() !== '' &&
+            validatedCssSelector &&
+            !validatedCssSelector.valid
+              ? `Ignored invalid CSS selector for ${outline.text?.trim() || storedUrl} (reset to empty): ${validatedCssSelector.error}`
+              : undefined;
           const customTitle =
             parseOpmlBoolean(outline.fmmCustomTitle, false) &&
             Boolean(outline.text?.trim())
@@ -302,11 +313,12 @@ export function importOpml(xml: string): {
           if (enabled) {
             enqueueFeedFetch(id, { now });
           }
-          return { added: true, enabled };
+          return { added: true, enabled, warning: selectorWarning };
         })();
         if (added.added) {
           imported++;
           if (added.enabled) importedEnabled++;
+          if (added.warning) warnings.push(added.warning);
         }
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : 'Unknown error';
@@ -317,7 +329,7 @@ export function importOpml(xml: string): {
   importTx();
   if (importedEnabled > 0) wakePoller();
 
-  return { imported, errors };
+  return { imported, errors, warnings };
 }
 
 function safeHttpUrl(value: unknown): string | null {

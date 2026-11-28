@@ -60,6 +60,11 @@
               (message: unknown) => typeof message === 'string',
             )
           : [];
+        const importWarnings = Array.isArray(result.warnings)
+          ? result.warnings.filter(
+              (message: unknown) => typeof message === 'string',
+            )
+          : [];
 
         if (importErrors.length > 0) {
           const firstError = importErrors[0];
@@ -68,6 +73,16 @@
               ? `Imported ${importedCount} feed${importedCount === 1 ? '' : 's'}. ${importErrors.length} could not be imported: ${firstError}`
               : `No feeds were imported. ${importErrors.length} could not be imported: ${firstError}`;
           feedImportStatusKind = importedCount > 0 ? 'warning' : 'error';
+        } else if (importWarnings.length > 0) {
+          const warningSummary =
+            importWarnings.length <= 2
+              ? importWarnings.join(' ')
+              : `${importWarnings.slice(0, 2).join(' ')} (+${importWarnings.length - 2} more)`;
+          feedImportStatus =
+            importedCount > 0
+              ? `Imported ${importedCount} feed${importedCount === 1 ? '' : 's'}. ${warningSummary}`
+              : warningSummary;
+          feedImportStatusKind = 'warning';
         } else if (importedCount > 0) {
           feedImportStatus = `Imported ${importedCount} feed${importedCount === 1 ? '' : 's'}.`;
           feedImportStatusKind = 'success';

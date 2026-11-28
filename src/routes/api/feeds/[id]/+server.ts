@@ -14,7 +14,9 @@ import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
+  clearNonUpgradedArticleCrawlJobsForFeeds,
   deleteJobsForFeeds,
+  enqueueArticleCrawlBackfillForFeed,
   enqueueFeedFetch,
   FEED_FETCH_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
@@ -83,8 +85,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const values: (string | number | boolean | null)[] = [];
   let nextCustomTitle = Boolean(existing.custom_title);
   let nextEnabled = Boolean(existing.enabled);
+  let nextFetchFullText = Boolean(existing.fetch_full_text);
   let useProxyChanged = false;
+  let fullTextEnabledNow = false;
   let fullTextDisabledNow = false;
+  let cssSelectorChanged = false;
   let reEnabled = false;
   let pollIntervalChanged = false;
 
@@ -150,6 +155,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         { status: 400 },
       );
     }
+    nextFetchFullText = body.fetch_full_text;
+    fullTextEnabledNow = !existing.fetch_full_text && body.fetch_full_text;
     fullTextDisabledNow =
       Boolean(existing.fetch_full_text) && !body.fetch_full_text;
     updates.push('fetch_full_text = ?');
@@ -170,6 +177,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         { status: 400 },
       );
     }
+    cssSelectorChanged =
+      validation.normalized !== (existing.css_selector ?? '');
     updates.push('css_selector = ?');
     values.push(validation.normalized);
   }
@@ -307,6 +316,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const now = Date.now();
   const disabledNow = Boolean(existing.enabled) && !nextEnabled;
+  const crawlSettingsEdited =
+    fullTextEnabledNow || cssSelectorChanged || useProxyChanged;
+  let queuedCrawlBackfill = 0;
   updates.push('updated_at = ?');
   values.push(now);
   values.push(params.id);
@@ -325,6 +337,20 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else if (fullTextDisabledNow) {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
+        } else {
+          if (crawlSettingsEdited) {
+            clearNonUpgradedArticleCrawlJobsForFeeds([params.id], db, now);
+          }
+          if (
+            nextEnabled &&
+            nextFetchFullText &&
+            (crawlSettingsEdited || reEnabled)
+          ) {
+            queuedCrawlBackfill = enqueueArticleCrawlBackfillForFeed(
+              params.id,
+              { now },
+            );
+          }
         }
 
         if (urlChanged) {
@@ -374,7 +400,15 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     return Response.json({ error: 'Failed to update feed' }, { status: 500 });
   }
 
-  if ((urlChanged || useProxyChanged || reEnabled) && nextEnabled) {
+  if (
+    (urlChanged ||
+      useProxyChanged ||
+      reEnabled ||
+      fullTextEnabledNow ||
+      cssSelectorChanged ||
+      queuedCrawlBackfill > 0) &&
+    nextEnabled
+  ) {
     wakePoller();
   } else if (pollIntervalChanged && nextEnabled) {
     scheduleNextPoll();

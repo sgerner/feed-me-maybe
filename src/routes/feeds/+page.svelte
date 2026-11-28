@@ -267,14 +267,24 @@
           return;
         }
         const errors = result.errors?.length ?? 0;
+        const warnings = result.warnings?.length ?? 0;
         const imported = result.imported
           ? `Imported ${result.imported} feed${result.imported === 1 ? '' : 's'}.`
           : 'No new feeds were imported.';
         if (errors > 0) {
+          const detail = [result.errors[0], ...(result.warnings ?? [])]
+            .slice(0, 2)
+            .join(' ');
           addToast(
-            `${imported} ${result.errors[0]}`,
+            `${imported} ${detail}`,
             result.imported ? 'warning' : 'error',
           );
+        } else if (warnings > 0) {
+          const warningSummary =
+            warnings <= 2
+              ? result.warnings.join(' ')
+              : `${result.warnings.slice(0, 2).join(' ')} (+${warnings - 2} more)`;
+          addToast(`${imported} ${warningSummary}`, 'warning');
         } else {
           addToast(imported, result.imported ? 'success' : 'info');
         }

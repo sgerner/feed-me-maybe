@@ -85,7 +85,7 @@ export const POST: RequestHandler = async ({ locals, params }) => {
   const updated = db.transaction(() => {
     const update = db
       .prepare(
-        "UPDATE articles SET content = ?, image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ? AND content IS ?",
+        "UPDATE articles SET content = ?, content_source = 'extracted', image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ? AND content IS ?",
       )
       .run(
         result.content,

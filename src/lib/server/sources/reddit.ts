@@ -332,6 +332,7 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
     author: post.author ? `u/${post.author}` : undefined,
     summary,
     content: cleanContent,
+    contentSource: post.is_self && cleanContent ? 'feed' : 'summary',
     imageUrl: extractBestRedditImage(post),
     externalUrl:
       externalUrl && externalUrl !== permalink ? externalUrl : undefined,

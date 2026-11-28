@@ -49,6 +49,7 @@ type ArticleCrawlRow = {
   external_url: string | null;
   summary: string | null;
   content: string | null;
+  content_source: string | null;
   image_url: string | null;
   read: number | null;
   saved: number | null;
@@ -85,6 +86,7 @@ export async function crawlAndSaveArticleFullText(
     .prepare(
       `
         SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
+               a.content_source,
                a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
                a.cleared_at,
                f.enabled AS feed_enabled,
@@ -102,9 +104,16 @@ export async function crawlAndSaveArticleFullText(
     return { status: 'skipped', upgraded: false, reason: 'article_not_found' };
   }
 
+  if (initial.saved && initial.content?.trim()) {
+    return { status: 'skipped', upgraded: false, reason: 'article_saved' };
+  }
+
   if (!options.interactive) {
     if (!initial.feed_enabled || !initial.feed_fetch_full_text) {
       return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
+    }
+    if (initial.read) {
+      return { status: 'skipped', upgraded: false, reason: 'article_read' };
     }
     if (
       initial.cleared_at != null ||
@@ -113,6 +122,16 @@ export async function crawlAndSaveArticleFullText(
       initial.thumbs_down
     ) {
       return { status: 'skipped', upgraded: false, reason: 'article_hidden' };
+    }
+    if (
+      initial.content_source === 'feed' ||
+      initial.content_source === 'extracted'
+    ) {
+      return {
+        status: 'skipped',
+        upgraded: false,
+        reason: 'already_full_text',
+      };
     }
   }
 
@@ -152,6 +171,7 @@ export async function crawlAndSaveArticleFullText(
         .prepare(
           `
             SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
+                   a.content_source,
                    a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
                    a.cleared_at,
                    f.enabled AS feed_enabled,
@@ -178,6 +198,19 @@ export async function crawlAndSaveArticleFullText(
         };
       }
 
+      if (fresh.saved && fresh.content?.trim()) {
+        return {
+          outcome: {
+            status: 'skipped',
+            upgraded: false,
+            reason: 'article_saved',
+          } satisfies ArticleCrawlOutcome,
+          shouldQueueScoring: false,
+          feedId: fresh.feed_id,
+          summary: fresh.summary,
+        };
+      }
+
       if (!options.interactive) {
         if (!fresh.feed_enabled || !fresh.feed_fetch_full_text) {
           return {
@@ -185,6 +218,18 @@ export async function crawlAndSaveArticleFullText(
               status: 'skipped',
               upgraded: false,
               reason: 'feed_inactive',
+            } satisfies ArticleCrawlOutcome,
+            shouldQueueScoring: false,
+            feedId: fresh.feed_id,
+            summary: fresh.summary,
+          };
+        }
+        if (fresh.read) {
+          return {
+            outcome: {
+              status: 'skipped',
+              upgraded: false,
+              reason: 'article_read',
             } satisfies ArticleCrawlOutcome,
             shouldQueueScoring: false,
             feedId: fresh.feed_id,
@@ -202,6 +247,21 @@ export async function crawlAndSaveArticleFullText(
               status: 'skipped',
               upgraded: false,
               reason: 'article_hidden',
+            } satisfies ArticleCrawlOutcome,
+            shouldQueueScoring: false,
+            feedId: fresh.feed_id,
+            summary: fresh.summary,
+          };
+        }
+        if (
+          fresh.content_source === 'feed' ||
+          fresh.content_source === 'extracted'
+        ) {
+          return {
+            outcome: {
+              status: 'skipped',
+              upgraded: false,
+              reason: 'already_full_text',
             } satisfies ArticleCrawlOutcome,
             shouldQueueScoring: false,
             feedId: fresh.feed_id,
@@ -237,6 +297,7 @@ export async function crawlAndSaveArticleFullText(
         `
           UPDATE articles
           SET content = ?,
+              content_source = 'extracted',
               image_url = COALESCE(NULLIF(image_url, ''), ?),
               jev_score = NULL,
               jev_processed_at = NULL,

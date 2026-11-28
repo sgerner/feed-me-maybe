@@ -129,6 +129,23 @@ describe('archive fetching safety and challenge detection', () => {
       valid: true,
       normalized: 'article:has(> .lead)',
     });
+    // Preserves exact spacing inside double- and single-quoted attribute values
+    expect(
+      validateCssSelector(
+        '  article   [data-label="Foo  Bar"] ,  [data-tag=\'Alpha   Beta\']  ',
+      ),
+    ).toEqual({
+      valid: true,
+      normalized:
+        'article [data-label="Foo  Bar"] , [data-tag=\'Alpha   Beta\']',
+    });
+    // Accepts valid Unicode and custom --* CSS identifiers
+    expect(
+      validateCssSelector(' .beiträge , .übersicht > .--custom#--main-entry '),
+    ).toEqual({
+      valid: true,
+      normalized: '.beiträge , .übersicht > .--custom#--main-entry',
+    });
 
     for (const invalid of [
       'div[',
@@ -144,9 +161,38 @@ describe('archive fetching safety and challenge detection', () => {
       'div:nth-child(abc)',
       'div$foo',
       'body { color: red }',
+      'article\u0000.body',
+      'article\u0007.body',
+      'article\u0085.body',
+      '.' + 'a'.repeat(500),
+      '[data-label="unclosed]',
+      'article:is(.foo',
     ]) {
       expect(validateCssSelector(invalid).valid).toBe(false);
     }
+
+    const unicodeAndQuotedHtml = `<!doctype html>
+      <html>
+        <body>
+          <section class="übersicht">
+            <div class="beiträge --custom" data-label="Foo  Bar">
+              <p>Matched exact double-space attribute and Unicode class container.</p>
+            </div>
+          </section>
+        </body>
+      </html>`;
+    const validatedComplex = validateCssSelector(
+      '.übersicht .beiträge.--custom[data-label="Foo  Bar"]',
+    );
+    expect(validatedComplex.valid).toBe(true);
+    const extracted = extractWithCssSelector(
+      unicodeAndQuotedHtml,
+      'https://93.184.216.34/de/post',
+      validatedComplex.valid ? validatedComplex.normalized : '',
+    );
+    expect(extracted?.content).toContain(
+      'Matched exact double-space attribute and Unicode class container.',
+    );
   });
 
   it('evaluates CSS selector rules before Readability and falls back to Readability when selector misses', async () => {

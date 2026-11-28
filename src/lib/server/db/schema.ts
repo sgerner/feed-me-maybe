@@ -62,6 +62,8 @@ export const feeds = sqliteTable('feeds', {
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
 });
 
+export type ArticleContentSource = 'summary' | 'feed' | 'extracted';
+
 // ── Articles ──
 export const articles = sqliteTable(
   'articles',
@@ -76,6 +78,7 @@ export const articles = sqliteTable(
     author: text('author').default(''),
     summary: text('summary').default(''),
     content: text('content').default(''),
+    contentSource: text('content_source').notNull().default('summary'),
     imageUrl: text('image_url').default(''),
     externalUrl: text('external_url').default(''),
     categories: text('categories').default(''), // JSON array of category strings

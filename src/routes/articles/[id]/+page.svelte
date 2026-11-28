@@ -50,6 +50,7 @@
     author?: string | null;
     summary?: string | null;
     content?: string | null;
+    content_source?: string | null;
     image_url?: string | null;
     feed_title?: string | null;
     feed_url?: string | null;
@@ -201,7 +202,9 @@
       Boolean(bodyText && summaryText && bodyText !== summaryText) &&
       (Boolean(fetchedContent) ||
         fullTextConfirmed ||
-        bodyText.length > summaryText.length)
+        (article.content_source
+          ? article.content_source !== 'summary'
+          : bodyText.length > summaryText.length))
     );
   });
 

@@ -256,7 +256,11 @@ describe('parseOpml', () => {
 
     const exported = exportOpml();
     db.prepare('DELETE FROM feeds WHERE id = ?').run('fmm-attrs-feed');
-    expect(importOpml(exported)).toEqual({ imported: 1, errors: [] });
+    expect(importOpml(exported)).toEqual({
+      imported: 1,
+      errors: [],
+      warnings: [],
+    });
 
     const roundTripped = db
       .prepare(
@@ -277,7 +281,7 @@ describe('parseOpml', () => {
       importOpml(
         `<outline text="External Title" type="rss" xmlUrl="${externalUrl}"/>`,
       ),
-    ).toEqual({ imported: 1, errors: [] });
+    ).toEqual({ imported: 1, errors: [], warnings: [] });
     expect(
       db
         .prepare('SELECT title, custom_title FROM feeds WHERE url = ?')
@@ -314,7 +318,11 @@ describe('parseOpml', () => {
     );
 
     db.prepare('DELETE FROM feeds WHERE id = ?').run('fulltext-opml-feed');
-    expect(importOpml(exported)).toEqual({ imported: 1, errors: [] });
+    expect(importOpml(exported)).toEqual({
+      imported: 1,
+      errors: [],
+      warnings: [],
+    });
 
     expect(
       db
@@ -327,7 +335,7 @@ describe('parseOpml', () => {
       css_selector: 'article .post-content, [itemprop="articleBody"]',
     });
 
-    // Imports Miniflux OPML outlines with crawler="true" and scraper_rules
+    // Imports Miniflux OPML outlines with crawler="true" and scraper_rules, warning on invalid selector
     const minifluxOpml = `<?xml version="1.0" encoding="UTF-8"?>
 <opml version="2.0">
   <body>
@@ -335,7 +343,12 @@ describe('parseOpml', () => {
     <outline text="Miniflux Teaser Only" xmlUrl="https://miniflux-plain.example/rss" crawler="false" scraper_rules="div[" />
   </body>
 </opml>`;
-    expect(importOpml(minifluxOpml)).toEqual({ imported: 2, errors: [] });
+    const minifluxImport = importOpml(minifluxOpml);
+    expect(minifluxImport.imported).toBe(2);
+    expect(minifluxImport.errors).toEqual([]);
+    expect(minifluxImport.warnings).toHaveLength(1);
+    expect(minifluxImport.warnings[0]).toContain('Miniflux Teaser Only');
+    expect(minifluxImport.warnings[0]).toContain('reset to empty');
 
     expect(
       db
@@ -355,6 +368,56 @@ describe('parseOpml', () => {
         .get('https://miniflux-plain.example/rss'),
     ).toEqual({
       fetch_full_text: 0,
+      css_selector: '',
+    });
+  });
+
+  it('resets invalid fmmCssSelector and scraper_rules to empty and returns a warning for each affected feed', () => {
+    const db = getDb();
+    const opml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Broken FMM Selector" xmlUrl="https://bad-fmm-css.example/rss" fmmFetchFullText="true" fmmCssSelector="article > [unclosed" />
+    <outline text="Valid Unicode &amp; Quoted Selector" xmlUrl="https://good-unicode-css.example/rss" fmmFetchFullText="true" fmmCssSelector=".beiträge [data-label=&quot;Foo  Bar&quot;], .--custom" />
+    <outline text="Broken Scraper Rules" xmlUrl="https://bad-scraper-css.example/rss" crawler="true" scraper_rules="body { display: none }" />
+  </body>
+</opml>`;
+
+    const result = importOpml(opml);
+    expect(result.imported).toBe(3);
+    expect(result.errors).toEqual([]);
+    expect(result.warnings).toHaveLength(2);
+    expect(result.warnings[0]).toContain('Broken FMM Selector');
+    expect(result.warnings[1]).toContain('Broken Scraper Rules');
+
+    expect(
+      db
+        .prepare(
+          'SELECT fetch_full_text, css_selector FROM feeds WHERE url = ?',
+        )
+        .get('https://bad-fmm-css.example/rss'),
+    ).toEqual({
+      fetch_full_text: 1,
+      css_selector: '',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT fetch_full_text, css_selector FROM feeds WHERE url = ?',
+        )
+        .get('https://good-unicode-css.example/rss'),
+    ).toEqual({
+      fetch_full_text: 1,
+      css_selector: '.beiträge [data-label="Foo  Bar"], .--custom',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT fetch_full_text, css_selector FROM feeds WHERE url = ?',
+        )
+        .get('https://bad-scraper-css.example/rss'),
+    ).toEqual({
+      fetch_full_text: 1,
       css_selector: '',
     });
   });

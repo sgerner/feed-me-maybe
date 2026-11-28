@@ -375,6 +375,66 @@ function splitTopLevelCommas(
   return { parts };
 }
 
+function isNonAsciiCssIdentCodePoint(cp: number): boolean {
+  return (
+    cp === 0x00b7 ||
+    (cp >= 0x00c0 && cp <= 0x00d6) ||
+    (cp >= 0x00d8 && cp <= 0x00f6) ||
+    (cp >= 0x00f8 && cp <= 0x037d) ||
+    (cp >= 0x037f && cp <= 0x1fff) ||
+    (cp >= 0x200c && cp <= 0x200d) ||
+    (cp >= 0x203f && cp <= 0x2040) ||
+    (cp >= 0x2070 && cp <= 0x218f) ||
+    (cp >= 0x2c00 && cp <= 0x2fef) ||
+    (cp >= 0x3001 && cp <= 0xd7ff) ||
+    (cp >= 0xf900 && cp <= 0xfdcf) ||
+    (cp >= 0xfdf0 && cp <= 0xfffd) ||
+    cp >= 0x10000
+  );
+}
+
+function isCssIdentStartCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x41 && cp <= 0x5a) ||
+    (cp >= 0x61 && cp <= 0x7a) ||
+    cp === 0x5f ||
+    isNonAsciiCssIdentCodePoint(cp)
+  );
+}
+
+function isCssIdentBodyCodePoint(cp: number, allowColon: boolean): boolean {
+  return (
+    isCssIdentStartCodePoint(cp) ||
+    (cp >= 0x30 && cp <= 0x39) ||
+    cp === 0x2d ||
+    (allowColon && cp === 0x3a)
+  );
+}
+
+function consumeCssEscape(input: string, slashIndex: number): number | null {
+  const afterSlash = slashIndex + 1;
+  if (afterSlash >= input.length) return null;
+
+  let hexEnd = afterSlash;
+  while (
+    hexEnd < input.length &&
+    hexEnd - afterSlash < 6 &&
+    /[0-9A-Fa-f]/.test(input[hexEnd])
+  ) {
+    hexEnd++;
+  }
+  if (hexEnd > afterSlash) {
+    if (hexEnd < input.length && /[\t\n\f\r ]/.test(input[hexEnd])) {
+      hexEnd++;
+    }
+    return hexEnd;
+  }
+
+  const cp = input.codePointAt(afterSlash);
+  if (cp === undefined) return null;
+  return afterSlash + (cp > 0xffff ? 2 : 1);
+}
+
 function consumeCssIdentifier(
   input: string,
   start: number,
@@ -384,34 +444,41 @@ function consumeCssIdentifier(
 
   let i = start;
   if (input[i] === '\\') {
-    if (i + 1 >= input.length) return null;
-    i += 2;
+    const escaped = consumeCssEscape(input, i);
+    if (escaped === null) return null;
+    i = escaped;
   } else if (input[i] === '-') {
     if (i + 1 >= input.length) return null;
     const next = input[i + 1];
-    if (next === '\\') {
-      if (i + 2 >= input.length) return null;
-      i += 3;
-    } else if (/[A-Za-z_-]/.test(next)) {
+    if (next === '-') {
       i += 2;
+    } else if (next === '\\') {
+      const escaped = consumeCssEscape(input, i + 1);
+      if (escaped === null) return null;
+      i = escaped;
     } else {
-      return null;
+      const nextCp = input.codePointAt(i + 1)!;
+      if (!isCssIdentStartCodePoint(nextCp)) return null;
+      i += 1 + (nextCp > 0xffff ? 2 : 1);
     }
-  } else if (/[A-Za-z_]/.test(input[i])) {
-    i++;
   } else {
-    return null;
+    const firstCp = input.codePointAt(i)!;
+    if (!isCssIdentStartCodePoint(firstCp)) return null;
+    i += firstCp > 0xffff ? 2 : 1;
   }
 
-  const bodyCharPattern = allowColon ? /[A-Za-z0-9_:-]/ : /[A-Za-z0-9_-]/;
   while (i < input.length) {
     if (input[i] === '\\') {
-      if (i + 1 >= input.length) return null;
-      i += 2;
-    } else if (bodyCharPattern.test(input[i])) {
-      i++;
+      const escaped = consumeCssEscape(input, i);
+      if (escaped === null) return null;
+      i = escaped;
     } else {
-      break;
+      const cp = input.codePointAt(i)!;
+      if (isCssIdentBodyCodePoint(cp, allowColon)) {
+        i += cp > 0xffff ? 2 : 1;
+      } else {
+        break;
+      }
     }
   }
 
@@ -664,10 +731,61 @@ function validateSelectorList(
   return null;
 }
 
+function normalizeCssSelectorWhitespace(selector: string): string {
+  const trimmed = selector.trim();
+  if (!trimmed) return '';
+
+  let out = '';
+  let quote: '"' | "'" | null = null;
+  let pendingSpace = false;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < trimmed.length) {
+        out += ch + trimmed[i + 1];
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      out += ch;
+      continue;
+    }
+
+    if (ch === '\\' && i + 1 < trimmed.length) {
+      if (pendingSpace && out.length > 0) {
+        out += ' ';
+        pendingSpace = false;
+      }
+      out += ch + trimmed[i + 1];
+      i++;
+      continue;
+    }
+
+    if (/[\t\n\f\r ]/.test(ch)) {
+      pendingSpace = true;
+      continue;
+    }
+
+    if (pendingSpace && out.length > 0) {
+      out += ' ';
+      pendingSpace = false;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    }
+    out += ch;
+  }
+
+  return out;
+}
+
 export function validateCssSelector(
   selector: string,
 ): CssSelectorValidationResult {
-  const normalized = selector.trim().replace(/\s+/g, ' ');
+  const normalized = normalizeCssSelectorWhitespace(selector);
   if (!normalized) {
     return { valid: true, normalized: '' };
   }
@@ -678,7 +796,7 @@ export function validateCssSelector(
     };
   }
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(normalized)) {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(normalized)) {
     return {
       valid: false,
       error: 'CSS selector contains invalid control characters',
