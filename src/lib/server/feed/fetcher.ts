@@ -12,6 +12,7 @@ import {
   coerceText,
   normalizeTextArray,
   stripHtml,
+  truncateSummary,
 } from '#lib/server/normalization.ts';
 import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
 
@@ -103,10 +104,7 @@ export function attachLazySanitizedBodies(
           summaryComputed = true;
           if (bodies.rawSummary) {
             const clean = sanitizeHtml(bodies.rawSummary, bodies.summaryBase);
-            const bounded =
-              clean.length > 500
-                ? stripHtml(clean).slice(0, 500).trim()
-                : clean;
+            const bounded = clean.length > 500 ? truncateSummary(clean) : clean;
             sanitizedSummary = bounded || undefined;
           }
         }

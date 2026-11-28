@@ -426,6 +426,83 @@ describe('personal search engine', () => {
     expect(() =>
       searchArticles({ query: 'quantum', sort: 'invalid' as never }),
     ).toThrow(SearchQueryError);
+
+    // 4. Escaped generics, JSX, and comparisons remain searchable and migration 14 rebuilds stale rows
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'article-escaped-code',
+      'feed-science',
+      'https://example.com/escaped-code',
+      'Systems programming notes',
+      'Ada Lovelace',
+      'Compare Vec&lt;UniqueSummaryType&gt; &amp; slices.',
+      '<pre><code>const view = &lt;CustomJsxWidget prop={items} /&gt;;</code></pre>',
+      '["systems"]',
+      now - 450,
+      now - 450,
+      0,
+      0,
+      0,
+      0,
+      80,
+      80,
+      now,
+      now,
+    );
+
+    const summaryCodeHit = searchArticles({
+      query: 'UniqueSummaryType',
+      sort: 'relevance',
+    });
+    expect(summaryCodeHit.articles.map((a) => a.id)).toEqual([
+      'article-escaped-code',
+    ]);
+    expect(summaryCodeHit.articles[0]?.summaryHighlight).toContain(
+      'Vec&lt;<mark>UniqueSummaryType</mark>&gt;',
+    );
+
+    const jsxCodeHit = searchArticles({
+      query: 'CustomJsxWidget',
+      sort: 'relevance',
+    });
+    expect(jsxCodeHit.articles.map((a) => a.id)).toEqual([
+      'article-escaped-code',
+    ]);
+    expect(jsxCodeHit.articles[0]?.contentHighlight).toContain(
+      '&lt;<mark>CustomJsxWidget</mark>',
+    );
+
+    const codeRowid = (
+      db
+        .prepare('SELECT rowid FROM articles WHERE id = ?')
+        .get('article-escaped-code') as { rowid: number }
+    ).rowid;
+    db.prepare(
+      'UPDATE article_search SET summary = ?, content = ? WHERE rowid = ?',
+    ).run('Compare Vec & slices.', 'const view = ;', codeRowid);
+    expect(
+      searchArticles({ query: 'CustomJsxWidget', sort: 'relevance' }).articles,
+    ).toHaveLength(0);
+
+    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    initializeDatabase();
+    expect(
+      searchArticles({
+        query: 'CustomJsxWidget',
+        sort: 'relevance',
+      }).articles.map((a) => a.id),
+    ).toEqual(['article-escaped-code']);
+    expect(
+      searchArticles({
+        query: 'UniqueSummaryType',
+        sort: 'relevance',
+      }).articles.map((a) => a.id),
+    ).toEqual(['article-escaped-code']);
   });
 
   it('excludes paused feeds from default searches while allowing explicit feed or state filters', async () => {

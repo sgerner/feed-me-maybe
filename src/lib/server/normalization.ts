@@ -90,10 +90,30 @@ export function decodeHtmlEntities(value: string): string {
 }
 
 export function stripHtml(value: string): string {
-  const withoutTags = decodeHtmlEntities(value)
-    .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
+  const withoutTags = value
     .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(
+      /<script\b(?![^>]*\/\s*>)[^>]*>(?:(?!<script\b)[\s\S])*?<\/script\b[^>]*>/gi,
+      ' ',
+    )
+    .replace(
+      /<style\b(?![^>]*\/\s*>)[^>]*>(?:(?!<style\b)[\s\S])*?<\/style\b[^>]*>/gi,
+      ' ',
+    )
     .replace(/<\/?[a-z!][^>]*>/gi, ' ');
   return decodeHtmlEntities(withoutTags).replace(/\s+/g, ' ').trim();
+}
+
+export function truncateSummary(value: string, maxLength = 500): string {
+  if (maxLength <= 0) return '';
+  const escaped = stripHtml(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  if (escaped.length <= maxLength) return escaped;
+  return escaped
+    .slice(0, maxLength)
+    .replace(/&[^;]*$/, '')
+    .replace(/[\uD800-\uDBFF]$/, '')
+    .trim();
 }

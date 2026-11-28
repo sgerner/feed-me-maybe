@@ -28,7 +28,11 @@ import {
   applyPreferenceModelToArticle,
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
-import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
+import {
+  parseJsonTextArray,
+  stripHtml,
+  truncateSummary,
+} from '#lib/server/normalization.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 import { broadcast } from '#lib/server/realtime.ts';
@@ -766,12 +770,8 @@ export function commitFetchedFeedResult(options: {
             Boolean(rawBodies ? rawSummaryCandidate : item.summary) &&
             (!rawBodies ||
               (rawSummaryCandidate !== (existing.summary || '') &&
-                stripHtml(rawSummaryCandidate || '')
-                  .slice(0, 500)
-                  .trim() !==
-                  stripHtml(existing.summary || '')
-                    .slice(0, 500)
-                    .trim())));
+                truncateSummary(rawSummaryCandidate || '') !==
+                  truncateSummary(existing.summary || ''))));
 
       if (mayNeedSummary) {
         const sanitizedSummary = item.summary;

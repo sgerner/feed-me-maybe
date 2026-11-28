@@ -10,7 +10,10 @@ import {
   fetchSafe,
   readResponseText,
 } from '#lib/server/network.ts';
-import { stripHtml } from '#lib/server/normalization.ts';
+import {
+  decodeHtmlEntities,
+  truncateSummary,
+} from '#lib/server/normalization.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
 
 export type RedditKind =
@@ -242,22 +245,15 @@ export function extractBestRedditImage(post: any): string | undefined {
   return undefined;
 }
 
-function decodeHtmlEntities(str: string): string {
-  return str
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#x27;/g, "'")
-    .replace(/&#x2F;/g, '/')
-    .replace(/&#39;/g, "'")
-    .replace(/&#47;/g, '/');
-}
-
 function stripHtmlOrDecode(html: string | null | undefined): string | null {
   if (!html) return null;
-  // Reddit HTML entities are often escaped inside the JSON string.
-  return stripHtml(html) || null;
+  const trimmed = html.trim();
+  if (!trimmed) return null;
+  // Reddit HTML entities are escaped once inside selftext_html / body_html.
+  const decoded = /<[a-zA-Z!/]/.test(trimmed)
+    ? trimmed
+    : decodeHtmlEntities(trimmed).trim();
+  return decoded || null;
 }
 
 function absolutizeRedditUrl(value: unknown): string | undefined {
@@ -275,7 +271,7 @@ function absolutizeRedditUrl(value: unknown): string | undefined {
 
 function capSummary(text: string): string {
   if (text.length <= 500) return text;
-  return stripHtml(text).slice(0, 500).trim();
+  return truncateSummary(text);
 }
 
 export function parseRedditPost(post: any, kind?: string): FetchedItem {

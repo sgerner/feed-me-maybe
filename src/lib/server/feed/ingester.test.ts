@@ -879,4 +879,115 @@ describe('feed ingester identity and duplicate handling', () => {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
     }
   });
+
+  it('preserves escaped code in truncated summary reconciliation and full-text crawl length guards', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { attachLazySanitizedBodies } =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 0, ?, ?)',
+    ).run('feed-escaped-code', 'https://example.com/code.xml', now, now);
+
+    const summaryTail = 'z'.repeat(480);
+    const rawSummaryV1 = `<p>Type <code>Vec&lt;i32&gt;</code> &amp; <code>&lt;Card /&gt;</code> ${summaryTail}</p>`;
+    const rawContentFull = `<p>Type <code>Vec&lt;i32&gt;</code> &amp; <code>&lt;Card /&gt;</code> ${summaryTail}</p><pre><code>${'Result&lt;Option&lt;String&gt;, Error&gt;\n'.repeat(25)}</code></pre>`;
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        attachLazySanitizedBodies(
+          {
+            guid: 'escaped-guid-1',
+            url: 'https://example.com/posts/escaped-1',
+            title: 'Generics Deep Dive',
+            categories: [],
+          },
+          {
+            rawSummary: rawSummaryV1,
+            summaryBase: 'https://example.com/posts/escaped-1',
+            rawContent: rawContentFull,
+            contentBase: 'https://example.com/posts/escaped-1',
+          },
+        ),
+      ],
+    });
+
+    const first = await ingestFeed({ feedId: 'feed-escaped-code' });
+    expect(first.success).toBe(true);
+    expect(first.articlesNew).toBe(1);
+
+    const storedAfterFirst = db
+      .prepare('SELECT id, summary FROM articles WHERE guid = ?')
+      .get('escaped-guid-1') as { id: string; summary: string };
+    expect(storedAfterFirst.summary).toContain('Vec&lt;i32&gt;');
+    expect(storedAfterFirst.summary).toContain('&lt;Card /&gt;');
+    expect(storedAfterFirst.summary.length).toBeLessThanOrEqual(500);
+
+    // Enable full-text crawl and re-ingest unchanged item:
+    // lazy summary getter is skipped and full escaped-code body exceeds summary length so crawl is not queued.
+    db.prepare('UPDATE feeds SET fetch_full_text = 1 WHERE id = ?').run(
+      'feed-escaped-code',
+    );
+    const unchangedItem = attachLazySanitizedBodies(
+      {
+        guid: 'escaped-guid-1',
+        url: 'https://example.com/posts/escaped-1',
+        title: 'Generics Deep Dive',
+        categories: [],
+      },
+      {
+        rawSummary: rawSummaryV1,
+        summaryBase: 'https://example.com/posts/escaped-1',
+        rawContent: rawContentFull,
+        contentBase: 'https://example.com/posts/escaped-1',
+      },
+    );
+    const summaryGetterSpy = vi.spyOn(unchangedItem, 'summary', 'get');
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [unchangedItem],
+    });
+    await ingestFeed({ feedId: 'feed-escaped-code' });
+    expect(summaryGetterSpy).not.toHaveBeenCalled();
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // Edited generic type inside >500-char summary updates stored summary.
+    const rawSummaryV2 = `<p>Type <code>Vec&lt;u64&gt;</code> &amp; <code>&lt;Card /&gt;</code> ${summaryTail}</p>`;
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        attachLazySanitizedBodies(
+          {
+            guid: 'escaped-guid-1',
+            url: 'https://example.com/posts/escaped-1',
+            title: 'Generics Deep Dive',
+            categories: [],
+          },
+          {
+            rawSummary: rawSummaryV2,
+            summaryBase: 'https://example.com/posts/escaped-1',
+            rawContent: rawContentFull,
+            contentBase: 'https://example.com/posts/escaped-1',
+          },
+        ),
+      ],
+    });
+    await ingestFeed({ feedId: 'feed-escaped-code' });
+    const storedAfterEdit = db
+      .prepare('SELECT summary FROM articles WHERE guid = ?')
+      .pluck()
+      .get('escaped-guid-1') as string;
+    expect(storedAfterEdit).toContain('Vec&lt;u64&gt;');
+    expect(storedAfterEdit.length).toBeLessThanOrEqual(500);
+  });
 });
