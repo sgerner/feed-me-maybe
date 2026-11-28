@@ -37,6 +37,7 @@
   };
 
   type SearchSort = 'relevance' | 'recent';
+  type SavedSearchErrorField = 'name' | 'query' | 'sort' | 'form';
 
   type SavedSearchItem = {
     id: string;
@@ -128,6 +129,7 @@
   let saveSearchName = $state('');
   let savedSearchError = $state('');
   let savedSearchErrorId = $state<string | null>(null);
+  let savedSearchErrorField = $state<SavedSearchErrorField | null>(null);
   let editingSavedSearchId = $state<string | null>(null);
   let editingSavedSearchName = $state('');
   let searchInputEl = $state<HTMLInputElement | null>(null);
@@ -293,6 +295,37 @@
       // Use the local fallback when the server response is not JSON.
     }
     return fallback;
+  }
+
+  function clearSavedSearchError() {
+    savedSearchError = '';
+    savedSearchErrorId = null;
+    savedSearchErrorField = null;
+  }
+
+  async function savedSearchResponseError(
+    response: Response,
+    fallback: string,
+  ): Promise<{ message: string; field: SavedSearchErrorField }> {
+    try {
+      const payload = (await response.json()) as {
+        error?: unknown;
+        field?: unknown;
+      };
+      const message =
+        typeof payload.error === 'string' && payload.error.trim()
+          ? payload.error
+          : fallback;
+      const field: SavedSearchErrorField =
+        payload.field === 'name' ||
+        payload.field === 'query' ||
+        payload.field === 'sort'
+          ? payload.field
+          : 'form';
+      return { message, field };
+    } catch {
+      return { message: fallback, field: 'form' };
+    }
   }
 
   async function runSearch(updateUrl = true) {
@@ -505,9 +538,14 @@
   async function saveCurrentSearch() {
     const name = saveSearchName.trim();
     const searchQuery = buildSearchQuery();
-    if (!name || !searchQuery) return;
-    savedSearchError = '';
-    savedSearchErrorId = null;
+    if (!name) {
+      savedSearchError = 'Enter a name for this saved search.';
+      savedSearchErrorId = null;
+      savedSearchErrorField = 'name';
+      return;
+    }
+    if (!searchQuery) return;
+    clearSavedSearchError();
     try {
       const response = await fetchWithCsrf('/api/searches', {
         method: 'POST',
@@ -520,9 +558,14 @@
         }),
       });
       if (!response.ok) {
-        throw new Error(
-          await responseError(response, 'Could not save this search.'),
+        const failed = await savedSearchResponseError(
+          response,
+          'Could not save this search.',
         );
+        savedSearchError = failed.message;
+        savedSearchErrorId = null;
+        savedSearchErrorField = failed.field;
+        return;
       }
       const payload = (await response.json()) as {
         search?: Partial<SavedSearchItem>;
@@ -547,14 +590,14 @@
       }
       saveSearchName = '';
       showSaveSearch = false;
-      savedSearchError = '';
-      savedSearchErrorId = null;
+      clearSavedSearchError();
       statusAnnouncement = 'Search saved.';
       invalidateReaderCounts();
     } catch (error) {
       savedSearchError =
         error instanceof Error ? error.message : 'Could not save this search.';
       savedSearchErrorId = null;
+      savedSearchErrorField = 'form';
     }
   }
 
@@ -564,8 +607,7 @@
     editingSavedSearchQuery = search.query;
     editingSavedSearchSort = search.sort;
     editingSavedSearchPinned = search.pinned;
-    savedSearchError = '';
-    savedSearchErrorId = null;
+    clearSavedSearchError();
     void tick().then(() =>
       document.getElementById(`saved-search-name-${search.id}`)?.focus(),
     );
@@ -580,8 +622,7 @@
       pinned?: boolean;
     },
   ): Promise<SavedSearchItem | null> {
-    savedSearchError = '';
-    savedSearchErrorId = id;
+    clearSavedSearchError();
     try {
       const response = await fetchWithCsrf('/api/searches', {
         method: 'PATCH',
@@ -589,9 +630,15 @@
         body: JSON.stringify({ id, ...updates }),
       });
       if (!response.ok) {
-        throw new Error(
-          await responseError(response, 'Could not update this saved search.'),
+        const failed = await savedSearchResponseError(
+          response,
+          'Could not update this saved search.',
         );
+        savedSearchError = failed.message;
+        savedSearchErrorId = id;
+        savedSearchErrorField = failed.field;
+        statusAnnouncement = '';
+        return null;
       }
       const payload = (await response.json()) as {
         search?: Partial<SavedSearchItem>;
@@ -602,7 +649,7 @@
       savedSearches = sortSavedSearches(
         savedSearches.map((search) => (search.id === id ? updated : search)),
       );
-      savedSearchErrorId = null;
+      clearSavedSearchError();
       statusAnnouncement = 'Saved search updated.';
       invalidateReaderCounts();
       return updated;
@@ -611,6 +658,8 @@
         error instanceof Error
           ? error.message
           : 'Could not update this saved search.';
+      savedSearchErrorId = id;
+      savedSearchErrorField = 'form';
       statusAnnouncement = '';
       return null;
     }
@@ -626,11 +675,13 @@
     if (!name) {
       savedSearchError = 'Enter a name for this saved search.';
       savedSearchErrorId = previous.id;
+      savedSearchErrorField = 'name';
       return;
     }
     if (!nextQuery) {
       savedSearchError = 'Enter a search word or supported filter.';
       savedSearchErrorId = previous.id;
+      savedSearchErrorField = 'query';
       return;
     }
     const wasLoaded = isSavedSearchCurrentlyLoaded(previous);
@@ -657,8 +708,7 @@
   async function deleteSavedSearch(id: string, name: string) {
     if (!confirm(`Delete the saved search “${name}”?`)) return;
     const index = savedSearches.findIndex((search) => search.id === id);
-    savedSearchError = '';
-    savedSearchErrorId = id;
+    clearSavedSearchError();
     try {
       const response = await fetchWithCsrf('/api/searches', {
         method: 'DELETE',
@@ -666,15 +716,21 @@
         body: JSON.stringify({ id }),
       });
       if (!response.ok) {
-        throw new Error(
-          await responseError(response, 'Could not delete this saved search.'),
+        const failed = await savedSearchResponseError(
+          response,
+          'Could not delete this saved search.',
         );
+        savedSearchError = failed.message;
+        savedSearchErrorId = id;
+        savedSearchErrorField = failed.field;
+        statusAnnouncement = '';
+        return;
       }
       savedSearches = savedSearches.filter((search) => search.id !== id);
       if (editingSavedSearchId === id) {
         editingSavedSearchId = null;
       }
-      savedSearchErrorId = null;
+      clearSavedSearchError();
       statusAnnouncement = 'Saved search deleted.';
       invalidateReaderCounts();
       await tick();
@@ -692,6 +748,8 @@
         error instanceof Error
           ? error.message
           : 'Could not delete this saved search.';
+      savedSearchErrorId = id;
+      savedSearchErrorField = 'form';
       statusAnnouncement = '';
     }
   }
@@ -783,12 +841,19 @@
   });
 
   function toggleSaveSearchForm() {
+    const nextOpen = !showSaveSearch;
     showSavedSearchDetails = true;
-    showSaveSearch = !showSaveSearch;
+    showSaveSearch = nextOpen;
+    if (!nextOpen) {
+      clearSavedSearchError();
+    }
   }
 
   $effect(() => {
-    if (!showSavedSearchDetails) showSaveSearch = false;
+    if (!showSavedSearchDetails) {
+      showSaveSearch = false;
+      clearSavedSearchError();
+    }
   });
 
   function handleSearchKeydown(event: KeyboardEvent) {
@@ -960,9 +1025,17 @@
             id="saved-search-name"
             class="input glass-input h-9 w-full sm:w-48"
             bind:value={saveSearchName}
+            oninput={() => {
+              if (savedSearchError && savedSearchErrorId === null) {
+                clearSavedSearchError();
+              }
+            }}
             placeholder="Name this search"
             maxlength="120"
             required
+            aria-invalid={savedSearchError && savedSearchErrorId === null
+              ? 'true'
+              : undefined}
             aria-describedby={savedSearchError && savedSearchErrorId === null
               ? 'saved-search-error'
               : undefined}
@@ -991,8 +1064,15 @@
               data-saved-search-row={savedSearch.id}
             >
               {#if editingSavedSearchId === savedSearch.id}
+                {@const hasRowError =
+                  Boolean(savedSearchError) &&
+                  savedSearchErrorId === savedSearch.id}
                 <form
                   class="space-y-3"
+                  aria-describedby={hasRowError &&
+                  savedSearchErrorField === 'form'
+                    ? `saved-search-error-${savedSearch.id}`
+                    : undefined}
                   onsubmit={(event) =>
                     void saveEditedSavedSearch(event, savedSearch)}
                 >
@@ -1003,12 +1083,23 @@
                         id="saved-search-name-{savedSearch.id}"
                         class="input glass-input h-9 w-full"
                         bind:value={editingSavedSearchName}
+                        oninput={() => {
+                          if (
+                            savedSearchErrorId === savedSearch.id &&
+                            (savedSearchErrorField === 'name' ||
+                              savedSearchErrorField === 'form')
+                          ) {
+                            clearSavedSearchError();
+                          }
+                        }}
                         maxlength="120"
                         required
-                        aria-invalid={savedSearchErrorId === savedSearch.id
+                        aria-invalid={hasRowError &&
+                        savedSearchErrorField === 'name'
                           ? 'true'
                           : undefined}
-                        aria-describedby={savedSearchErrorId === savedSearch.id
+                        aria-describedby={hasRowError &&
+                        savedSearchErrorField === 'name'
                           ? `saved-search-error-${savedSearch.id}`
                           : undefined}
                       />
@@ -1019,12 +1110,23 @@
                         id="saved-search-query-{savedSearch.id}"
                         class="input glass-input h-9 w-full font-mono text-xs"
                         bind:value={editingSavedSearchQuery}
+                        oninput={() => {
+                          if (
+                            savedSearchErrorId === savedSearch.id &&
+                            (savedSearchErrorField === 'query' ||
+                              savedSearchErrorField === 'form')
+                          ) {
+                            clearSavedSearchError();
+                          }
+                        }}
                         maxlength="500"
                         required
-                        aria-invalid={savedSearchErrorId === savedSearch.id
+                        aria-invalid={hasRowError &&
+                        savedSearchErrorField === 'query'
                           ? 'true'
                           : undefined}
-                        aria-describedby={savedSearchErrorId === savedSearch.id
+                        aria-describedby={hasRowError &&
+                        savedSearchErrorField === 'query'
                           ? `saved-search-error-${savedSearch.id}`
                           : undefined}
                       />
@@ -1040,6 +1142,23 @@
                         id="saved-search-sort-{savedSearch.id}"
                         class="select glass-input h-9 px-2.5 text-xs"
                         bind:value={editingSavedSearchSort}
+                        onchange={() => {
+                          if (
+                            savedSearchErrorId === savedSearch.id &&
+                            (savedSearchErrorField === 'sort' ||
+                              savedSearchErrorField === 'form')
+                          ) {
+                            clearSavedSearchError();
+                          }
+                        }}
+                        aria-invalid={hasRowError &&
+                        savedSearchErrorField === 'sort'
+                          ? 'true'
+                          : undefined}
+                        aria-describedby={hasRowError &&
+                        savedSearchErrorField === 'sort'
+                          ? `saved-search-error-${savedSearch.id}`
+                          : undefined}
                       >
                         {#each SORT_OPTIONS as option (option.value)}
                           <option value={option.value}>{option.label}</option>
@@ -1069,8 +1188,7 @@
                         class="btn preset-tonal h-9 px-3 text-xs"
                         onclick={() => {
                           editingSavedSearchId = null;
-                          savedSearchError = '';
-                          savedSearchErrorId = null;
+                          clearSavedSearchError();
                           void tick().then(() =>
                             document
                               .getElementById(
@@ -1205,6 +1323,7 @@
     {#if matchedFeeds.length > 0}
       <div
         class="mb-4 flex flex-wrap items-center gap-2 text-xs text-surface-300"
+        role="group"
         aria-label="Matching feeds"
       >
         <span class="font-semibold text-surface-200">Sources:</span>
