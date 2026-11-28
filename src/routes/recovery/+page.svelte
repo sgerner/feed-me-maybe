@@ -314,7 +314,11 @@
       const mapped: RecoveryArticle[] = hiddenOrRejected.map((item) => {
         const hideReason: HideReason = item.thumbs_down
           ? 'rejected'
-          : 'manual_hide';
+          : item.hide_reason === 'hide_on_open' ||
+              item.hide_reason === 'preference_model' ||
+              item.hide_reason === 'manual_hide'
+            ? item.hide_reason
+            : 'manual_hide';
         return {
           id: item.id,
           title: item.title,

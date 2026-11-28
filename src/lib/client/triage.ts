@@ -30,6 +30,147 @@ export type ArticleStatePayload = {
   thumbsDown: boolean;
 };
 
+export type ReaderHideReason =
+  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open' | 'cleared';
+
+export type ReaderReactionState = {
+  liked: boolean;
+  disliked: boolean;
+  saved: boolean;
+  hidden: boolean;
+  explicitlyHidden: boolean;
+  hideReason: ReaderHideReason | null;
+  read: boolean;
+};
+
+export function deriveInitialReaderHideReason(article: {
+  hidden?: boolean | number | null;
+  explicitly_hidden?: boolean | number | null;
+  thumbs_down?: boolean | number | null;
+  rejected?: boolean | number | null;
+  hide_reason?: ReaderHideReason | null;
+}): ReaderHideReason | null {
+  if (article.thumbs_down || article.rejected) return 'rejected';
+  if (article.explicitly_hidden) return 'manual_hide';
+  if (!article.hidden) return null;
+  return article.hide_reason ?? 'manual_hide';
+}
+
+export function isOpenHiddenReaderState(state: {
+  hidden: boolean;
+  explicitlyHidden: boolean;
+  disliked: boolean;
+  hideReason: ReaderHideReason | null;
+}): boolean {
+  return (
+    state.hidden &&
+    !state.explicitlyHidden &&
+    !state.disliked &&
+    state.hideReason === 'hide_on_open'
+  );
+}
+
+export function canRestoreReaderArticle(state: {
+  hidden: boolean;
+  explicitlyHidden: boolean;
+  disliked: boolean;
+  hideReason: ReaderHideReason | null;
+}): boolean {
+  return (
+    (state.hidden && !isOpenHiddenReaderState(state)) ||
+    state.explicitlyHidden ||
+    state.disliked
+  );
+}
+
+export function resolveReaderInteraction(
+  prev: ReaderReactionState,
+  requested: 'thumbs_up' | 'thumbs_down' | 'save' | 'hide',
+): {
+  action: TriageAction;
+  optimistic: ReaderReactionState;
+  queueDismissal: 'dismiss' | 'restore' | 'unchanged';
+} {
+  const openHidden = isOpenHiddenReaderState(prev);
+  const restoring = requested === 'hide' && canRestoreReaderArticle(prev);
+  const restoringRejection = restoring && prev.disliked;
+  const shouldHide =
+    (!restoring && requested === 'hide') || requested === 'thumbs_down';
+  const shouldBoost =
+    requested === 'thumbs_up' &&
+    !prev.liked &&
+    !openHidden &&
+    (prev.hidden || prev.disliked);
+
+  const next: ReaderReactionState = { ...prev };
+  if (requested === 'thumbs_up') {
+    next.liked = !prev.liked;
+    if (next.liked) {
+      next.disliked = false;
+      if (shouldBoost) {
+        next.hidden = false;
+        next.explicitlyHidden = false;
+        next.hideReason = null;
+      }
+    }
+  } else if (requested === 'thumbs_down') {
+    next.disliked = true;
+    next.liked = false;
+    next.hidden = true;
+    next.hideReason = 'rejected';
+  } else if (requested === 'save') {
+    next.saved = !prev.saved;
+  } else if (restoring) {
+    next.hidden = false;
+    next.explicitlyHidden = false;
+    next.hideReason = null;
+    if (restoringRejection) next.disliked = false;
+  } else if (shouldHide) {
+    next.hidden = true;
+    if (requested === 'hide') {
+      next.explicitlyHidden = true;
+      next.hideReason = 'manual_hide';
+    }
+  }
+
+  const action: TriageAction =
+    requested === 'save' && prev.saved
+      ? 'unsave'
+      : requested === 'thumbs_up' && prev.liked
+        ? 'unthumbs_up'
+        : shouldBoost
+          ? 'boost'
+          : requested === 'hide' && restoring
+            ? restoringRejection
+              ? 'restore'
+              : 'unhide'
+            : requested;
+
+  const queueDismissal: 'dismiss' | 'restore' | 'unchanged' = shouldHide
+    ? 'dismiss'
+    : restoring || shouldBoost
+      ? 'restore'
+      : 'unchanged';
+
+  return { action, optimistic: next, queueDismissal };
+}
+
+export function resolveReaderToggleRead(prev: ReaderReactionState): {
+  action: 'read' | 'unread';
+  optimistic: ReaderReactionState;
+} {
+  const action = prev.read ? 'unread' : 'read';
+  const clearOpenHide = action === 'unread' && isOpenHiddenReaderState(prev);
+  return {
+    action,
+    optimistic: {
+      ...prev,
+      read: !prev.read,
+      ...(clearOpenHide ? { hidden: false, hideReason: null } : {}),
+    },
+  };
+}
+
 const ACTION_LABELS: Record<TriageAction, string> = {
   read: 'Marked as read',
   unread: 'Marked as unread',

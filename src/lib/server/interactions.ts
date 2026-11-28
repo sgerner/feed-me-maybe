@@ -1,6 +1,7 @@
 import { getDb } from '#lib/server/db/index.ts';
 import crypto from 'node:crypto';
 import {
+  getArticleHideReason,
   reversePreferenceMemoryDeltas,
   updateHeuristicScore,
   updatePreferenceMemoryFromInteraction,
@@ -43,8 +44,10 @@ function retractActiveInteractions(
   articleId: string,
   interactionTypes: string[],
   now: number,
-): string[] {
-  if (!interactionTypes.length) return [];
+): { reversedKeys: string[]; retractedCount: number } {
+  if (!interactionTypes.length) {
+    return { reversedKeys: [], retractedCount: 0 };
+  }
   const db = getDb();
   const placeholders = interactionTypes.map(() => '?').join(', ');
   const rows = db
@@ -60,7 +63,7 @@ function retractActiveInteractions(
     timestamp: number;
     metadata: string | null;
   }>;
-  if (!rows.length) return [];
+  if (!rows.length) return { reversedKeys: [], retractedCount: 0 };
 
   const reversedKeys = new Set<string>();
   const markUndone = db.prepare(
@@ -80,7 +83,21 @@ function retractActiveInteractions(
     }
     markUndone.run(now, row.id);
   }
-  return [...reversedKeys];
+  return { reversedKeys: [...reversedKeys], retractedCount: rows.length };
+}
+
+function markOpenAutoHideUndone(articleId: string, now: number): void {
+  const db = getDb();
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  db.prepare(
+    `UPDATE user_interactions
+     SET metadata = json_set(${safeMeta}, '$.undone_at', ?)
+     WHERE article_id = ?
+       AND interaction_type = 'hide'
+       AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
+       AND COALESCE(json_extract(${safeMeta}, '$.reason'), '') != 'preference_model'
+       AND json_extract(${safeMeta}, '$.undone_at') IS NULL`,
+  ).run(now, articleId);
 }
 
 export function recordInteraction(
@@ -149,7 +166,7 @@ export function recordInteraction(
         type === 'unsave'
           ? ['save']
           : type === 'unread'
-            ? ['read']
+            ? ['read', 'open']
             : type === 'unhide'
               ? ['hide', 'thumbs_down']
               : type === 'unthumbs_up'
@@ -161,33 +178,50 @@ export function recordInteraction(
                     : type === 'thumbs_down'
                       ? ['thumbs_up', 'boost']
                       : [];
-      const reversedFeatures = retractActiveInteractions(
-        articleId,
-        supersededTypes,
-        now,
-      );
+      const { reversedKeys: reversedFeatures, retractedCount } =
+        retractActiveInteractions(articleId, supersededTypes, now);
 
       // An article can be loaded more than once by SSR, reloads, or client
       // navigation. Keep one implicit open signal per article so repeat visits do
-      // not overwhelm explicit feedback in the preference model.
+      // not overwhelm explicit feedback in the preference model, while allowing
+      // a single re-open after an explicit unread to re-apply open learning once.
       const insertInteraction = db.prepare(
         'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
       );
       let recordedOpenId: string | null = null;
       if (type === 'open') {
-        const openId = crypto.randomUUID();
-        const inserted = db
+        const activeOpen = db
           .prepare(
-            `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
-             SELECT ?, ?, 'open', ?, '{}'
-             WHERE NOT EXISTS (
-               SELECT 1 FROM user_interactions
-               WHERE article_id = ? AND interaction_type = 'open'
-             )`,
+            `SELECT id FROM user_interactions
+             WHERE article_id = ? AND interaction_type = 'open'
+               AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL
+             LIMIT 1`,
           )
-          .run(openId, articleId, now, articleId);
-        firstOpen = inserted.changes > 0;
-        if (firstOpen) recordedOpenId = openId;
+          .get(articleId) as { id: string } | undefined;
+        if (activeOpen) {
+          firstOpen = false;
+        } else {
+          const undoneOpen = db
+            .prepare(
+              `SELECT id FROM user_interactions
+               WHERE article_id = ? AND interaction_type = 'open'
+               ORDER BY timestamp DESC, rowid DESC
+               LIMIT 1`,
+            )
+            .get(articleId) as { id: string } | undefined;
+          if (undoneOpen) {
+            db.prepare(
+              "UPDATE user_interactions SET timestamp = ?, metadata = '{}' WHERE id = ?",
+            ).run(now, undoneOpen.id);
+            firstOpen = true;
+            recordedOpenId = undoneOpen.id;
+          } else {
+            const openId = crypto.randomUUID();
+            insertInteraction.run(openId, articleId, 'open', now, '{}');
+            firstOpen = true;
+            recordedOpenId = openId;
+          }
+        }
       }
 
       // Apply side effects to article
@@ -293,11 +327,21 @@ export function recordInteraction(
           if (updated.changes > 0) pendingWebhook = 'article.read';
           break;
         }
-        case 'unread':
-          db.prepare(
-            'UPDATE articles SET read = 0, read_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 1',
-          ).run(now, articleId);
+        case 'unread': {
+          const clearOpenHide =
+            getArticleHideReason(articleId) === 'hide_on_open';
+          if (clearOpenHide) {
+            db.prepare(
+              'UPDATE articles SET read = 0, read_at = NULL, hidden = 0, hidden_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND (read = 1 OR hidden = 1)',
+            ).run(now, articleId);
+            markOpenAutoHideUndone(articleId, now);
+          } else {
+            db.prepare(
+              'UPDATE articles SET read = 0, read_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 1',
+            ).run(now, articleId);
+          }
           break;
+        }
       }
 
       if (
@@ -356,6 +400,8 @@ export function recordInteraction(
             supersededTypes.includes('thumbs_down') ||
             supersededTypes.includes('hide'),
         });
+      } else if (retractedCount > 0) {
+        refreshRankingAfterProfileMutation(articleId);
       } else {
         updateHeuristicScore(articleId);
       }

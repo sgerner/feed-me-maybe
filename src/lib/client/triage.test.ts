@@ -19,7 +19,12 @@ vi.mock('#lib/offline/index.ts', () => ({
 }));
 
 import {
+  canRestoreReaderArticle,
+  deriveInitialReaderHideReason,
   executeArticleTriage,
+  isOpenHiddenReaderState,
+  resolveReaderInteraction,
+  resolveReaderToggleRead,
   shareArticleLink,
   toOfflineMutationType,
   toStateAction,
@@ -120,5 +125,141 @@ describe('shared client triage helper', () => {
 
     expect(writeText).toHaveBeenCalledWith('https://example.com/a');
     expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
+  });
+
+  it('keeps Hide and thumbs_up for open-hidden reader stories while switching to Restore on explicit Hide', () => {
+    const initialReason = deriveInitialReaderHideReason({
+      hidden: true,
+      thumbs_down: false,
+      hide_reason: 'hide_on_open',
+    });
+    expect(initialReason).toBe('hide_on_open');
+
+    const openHiddenState = {
+      liked: false,
+      disliked: false,
+      saved: false,
+      hidden: true,
+      explicitlyHidden: false,
+      hideReason: initialReason,
+      read: true,
+    };
+
+    expect(isOpenHiddenReaderState(openHiddenState)).toBe(true);
+    expect(canRestoreReaderArticle(openHiddenState)).toBe(false);
+
+    // Pressing Like on an open-hidden story sends thumbs_up (not boost) and keeps hidden = true
+    const liked = resolveReaderInteraction(openHiddenState, 'thumbs_up');
+    expect(liked).toEqual({
+      action: 'thumbs_up',
+      optimistic: {
+        ...openHiddenState,
+        liked: true,
+        disliked: false,
+      },
+      queueDismissal: 'unchanged',
+    });
+
+    // Pressing Hide on an open-hidden story sends hide and switches to manual_hide (Restore)
+    const explicitlyHidden = resolveReaderInteraction(openHiddenState, 'hide');
+    expect(explicitlyHidden).toEqual({
+      action: 'hide',
+      optimistic: {
+        ...openHiddenState,
+        hidden: true,
+        explicitlyHidden: true,
+        hideReason: 'manual_hide',
+      },
+      queueDismissal: 'dismiss',
+    });
+    expect(canRestoreReaderArticle(explicitlyHidden.optimistic)).toBe(true);
+
+    // Marking an open-hidden story unread clears read and hidden
+    const unreadOpen = resolveReaderToggleRead(openHiddenState);
+    expect(unreadOpen).toEqual({
+      action: 'unread',
+      optimistic: {
+        ...openHiddenState,
+        read: false,
+        hidden: false,
+        hideReason: null,
+      },
+    });
+  });
+
+  it('preserves Restore, boost, and unread hide state for model, manual, rejected, and cleared hides', () => {
+    const modelHidden = {
+      liked: false,
+      disliked: false,
+      saved: false,
+      hidden: true,
+      explicitlyHidden: false,
+      hideReason: deriveInitialReaderHideReason({
+        hidden: true,
+        thumbs_down: false,
+        hide_reason: 'preference_model',
+      }),
+      read: true,
+    };
+    expect(canRestoreReaderArticle(modelHidden)).toBe(true);
+
+    const boosted = resolveReaderInteraction(modelHidden, 'thumbs_up');
+    expect(boosted.action).toBe('boost');
+    expect(boosted.optimistic).toMatchObject({
+      hidden: false,
+      liked: true,
+      hideReason: null,
+    });
+
+    const unreadModel = resolveReaderToggleRead(modelHidden);
+    expect(unreadModel.action).toBe('unread');
+    expect(unreadModel.optimistic).toMatchObject({
+      read: false,
+      hidden: true,
+      hideReason: 'preference_model',
+    });
+
+    const clearedHidden = {
+      ...modelHidden,
+      hideReason: deriveInitialReaderHideReason({
+        hidden: true,
+        thumbs_down: false,
+        hide_reason: 'cleared',
+      }),
+    };
+    expect(canRestoreReaderArticle(clearedHidden)).toBe(true);
+    expect(resolveReaderInteraction(clearedHidden, 'thumbs_up').action).toBe(
+      'boost',
+    );
+    expect(resolveReaderToggleRead(clearedHidden).optimistic).toMatchObject({
+      read: false,
+      hidden: true,
+      hideReason: 'cleared',
+    });
+
+    const manualHidden = {
+      ...modelHidden,
+      explicitlyHidden: true,
+      hideReason: 'manual_hide' as const,
+    };
+    expect(canRestoreReaderArticle(manualHidden)).toBe(true);
+    expect(resolveReaderToggleRead(manualHidden).optimistic).toMatchObject({
+      read: false,
+      hidden: true,
+      hideReason: 'manual_hide',
+    });
+
+    const rejectedHidden = {
+      ...modelHidden,
+      disliked: true,
+      hideReason: 'rejected' as const,
+    };
+    expect(canRestoreReaderArticle(rejectedHidden)).toBe(true);
+    expect(resolveReaderToggleRead(rejectedHidden).optimistic).toMatchObject({
+      read: false,
+      hidden: true,
+      disliked: true,
+      hideReason: 'rejected',
+    });
   });
 });

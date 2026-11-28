@@ -19,9 +19,13 @@
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
+    canRestoreReaderArticle,
+    deriveInitialReaderHideReason,
     executeArticleTriage,
+    resolveReaderInteraction,
+    resolveReaderToggleRead,
     shareArticleLink,
-    type TriageAction,
+    type ReaderHideReason,
   } from '#lib/client/triage.ts';
   import { cacheArticles, getCachedArticles } from '#lib/offline/index.ts';
   import { page } from '$app/state';
@@ -65,6 +69,7 @@
     thumbs_down?: boolean | null;
     saved?: boolean | null;
     hidden?: boolean | null;
+    hide_reason?: ReaderHideReason | null;
     explicitly_hidden?: boolean | number | null;
     rejected?: boolean | null;
     archive_url?: string | null;
@@ -89,6 +94,7 @@
   let saved = $state(false);
   let hidden = $state(false);
   let explicitlyHidden = $state(false);
+  let hideReason = $state<ReaderHideReason | null>(null);
   let read = $state(false);
   let pendingAction = $state<InteractionType | null>(null);
   let iframeLoading = $state(true);
@@ -391,6 +397,7 @@
     saved = !!article.saved;
     hidden = !!article.hidden;
     explicitlyHidden = Boolean(article.explicitly_hidden);
+    hideReason = deriveInitialReaderHideReason(article);
     read = !!article.read;
 
     if (activeArticleId !== nextArticleId) {
@@ -429,7 +436,14 @@
       : 2,
   );
   const reactionsLocked = $derived(explicitlyHidden || disliked);
-  const canRestore = $derived(hidden || explicitlyHidden || disliked);
+  const canRestore = $derived(
+    canRestoreReaderArticle({
+      hidden,
+      explicitlyHidden,
+      disliked,
+      hideReason,
+    }),
+  );
   const isRedditPost = $derived(
     Boolean(
       article.url?.includes('reddit.com') &&
@@ -462,6 +476,7 @@
     read: boolean;
     saved: boolean;
     hidden: boolean;
+    hideReason: ReaderHideReason | null;
     thumbsUp: boolean;
     thumbsDown: boolean;
   };
@@ -511,6 +526,7 @@
           read: state.read,
           saved: state.saved,
           hidden: state.hidden,
+          hide_reason: state.hidden ? state.hideReason : null,
           thumbs_up: state.thumbsUp,
           thumbs_down: state.thumbsDown,
         },
@@ -625,6 +641,7 @@
         read,
         saved,
         hidden,
+        hideReason,
         thumbsUp: liked,
         thumbsDown: disliked,
       },
@@ -1107,63 +1124,57 @@
         ? [targetArticleId]
         : undefined;
 
+    if (
+      type !== 'thumbs_up' &&
+      type !== 'thumbs_down' &&
+      type !== 'save' &&
+      type !== 'hide'
+    ) {
+      return;
+    }
+
     // Optimistic UI updates
     const prevLiked = liked;
     const prevDisliked = disliked;
     const prevSaved = saved;
     const prevHidden = hidden;
     const prevExplicitlyHidden = explicitlyHidden;
+    const prevHideReason = hideReason;
     const prevRead = read;
+    const prevDismissed = dismissedQueueIds.includes(targetArticleId);
     pendingAction = type;
 
-    const restoring =
-      type === 'hide' && (prevHidden || prevExplicitlyHidden || prevDisliked);
-    const restoringRejection = restoring && prevDisliked;
-    const shouldHide =
-      (!restoring && type === 'hide') || type === 'thumbs_down';
+    const {
+      action: actualType,
+      optimistic,
+      queueDismissal,
+    } = resolveReaderInteraction(
+      {
+        liked: prevLiked,
+        disliked: prevDisliked,
+        saved: prevSaved,
+        hidden: prevHidden,
+        explicitlyHidden: prevExplicitlyHidden,
+        hideReason: prevHideReason,
+        read: prevRead,
+      },
+      type,
+    );
 
-    if (type === 'thumbs_up') {
-      liked = !liked;
-      if (liked) {
-        disliked = false;
-        hidden = false;
-        explicitlyHidden = false;
-      }
-    } else if (type === 'thumbs_down') {
-      disliked = true;
-      liked = false;
-      hidden = true;
-    } else if (type === 'save') {
-      saved = !saved;
-    } else if (restoring) {
-      hidden = false;
-      explicitlyHidden = false;
-      if (restoringRejection) disliked = false;
-    } else if (shouldHide) {
-      hidden = true;
-      if (type === 'hide') explicitlyHidden = true;
-    }
+    liked = optimistic.liked;
+    disliked = optimistic.disliked;
+    saved = optimistic.saved;
+    hidden = optimistic.hidden;
+    explicitlyHidden = optimistic.explicitlyHidden;
+    hideReason = optimistic.hideReason;
 
-    if (shouldHide) {
+    if (queueDismissal === 'dismiss') {
       markQueueArticleDismissed(targetArticleId, true);
-    } else if (restoring || (type === 'thumbs_up' && !prevLiked)) {
+    } else if (queueDismissal === 'restore') {
       markQueueArticleDismissed(targetArticleId, false);
     }
 
     try {
-      const actualType: TriageAction =
-        type === 'save' && prevSaved
-          ? 'unsave'
-          : type === 'thumbs_up' && prevLiked
-            ? 'unthumbs_up'
-            : type === 'thumbs_up' && (prevHidden || prevDisliked)
-              ? 'boost'
-              : type === 'hide' && restoring
-                ? restoringRejection
-                  ? 'restore'
-                  : 'unhide'
-                : type;
-
       const result = await executeArticleTriage({
         articleId: targetArticleId,
         action: actualType,
@@ -1176,17 +1187,16 @@
             saved = prevSaved;
             hidden = prevHidden;
             explicitlyHidden = prevExplicitlyHidden;
+            hideReason = prevHideReason;
             read = prevRead;
           }
-          markQueueArticleDismissed(
-            targetArticleId,
-            prevHidden || prevDisliked,
-          );
+          markQueueArticleDismissed(targetArticleId, prevDismissed);
           void cacheReaderState(
             {
               read: prevRead,
               saved: prevSaved,
               hidden: prevHidden,
+              hideReason: prevHideReason,
               thumbsUp: prevLiked,
               thumbsDown: prevDisliked,
             },
@@ -1197,11 +1207,30 @@
 
       if (result.mode === 'online' && article.id === targetArticleId) {
         const after = result.after;
+        let nextExplicitlyHidden = explicitlyHidden;
+        let nextHideReason = hideReason;
+        if (actualType === 'hide') {
+          nextExplicitlyHidden = true;
+          nextHideReason = 'manual_hide';
+        } else if (actualType === 'thumbs_down') {
+          nextHideReason = 'rejected';
+        } else if (
+          actualType === 'restore' ||
+          actualType === 'unhide' ||
+          actualType === 'boost' ||
+          (after && !after.hidden)
+        ) {
+          nextExplicitlyHidden = false;
+          nextHideReason = null;
+        }
+        explicitlyHidden = nextExplicitlyHidden;
+        hideReason = nextHideReason;
         const state = after
           ? {
               read: after.read,
               saved: after.saved,
               hidden: after.hidden,
+              hideReason: after.hidden ? nextHideReason : null,
               thumbsUp: after.thumbsUp,
               thumbsDown: after.thumbsDown,
             }
@@ -1209,6 +1238,7 @@
               read,
               saved,
               hidden,
+              hideReason: hidden ? nextHideReason : null,
               thumbsUp: liked,
               thumbsDown: disliked,
             };
@@ -1218,14 +1248,6 @@
           hidden = state.hidden;
           liked = state.thumbsUp;
           disliked = state.thumbsDown;
-        }
-        if (actualType === 'hide') explicitlyHidden = true;
-        else if (
-          actualType === 'restore' ||
-          actualType === 'unhide' ||
-          actualType === 'boost'
-        ) {
-          explicitlyHidden = false;
         }
         void cacheReaderState(state, targetArticleId);
       }
@@ -1237,9 +1259,10 @@
         saved = prevSaved;
         hidden = prevHidden;
         explicitlyHidden = prevExplicitlyHidden;
+        hideReason = prevHideReason;
         read = prevRead;
       }
-      markQueueArticleDismissed(targetArticleId, prevHidden || prevDisliked);
+      markQueueArticleDismissed(targetArticleId, prevDismissed);
       addToast('Action failed', 'error');
     } finally {
       pendingAction = null;
@@ -1254,9 +1277,22 @@
     if (pendingAction) return;
     const targetArticleId = article.id;
     const prevRead = read;
-    const nextAction: TriageAction = prevRead ? 'unread' : 'read';
+    const prevHidden = hidden;
+    const prevExplicitlyHidden = explicitlyHidden;
+    const prevHideReason = hideReason;
+    const { action: nextAction, optimistic } = resolveReaderToggleRead({
+      liked,
+      disliked,
+      saved,
+      hidden: prevHidden,
+      explicitlyHidden: prevExplicitlyHidden,
+      hideReason: prevHideReason,
+      read: prevRead,
+    });
     pendingAction = nextAction;
-    read = !prevRead;
+    read = optimistic.read;
+    hidden = optimistic.hidden;
+    hideReason = optimistic.hideReason;
     try {
       const result = await executeArticleTriage({
         articleId: targetArticleId,
@@ -1265,12 +1301,16 @@
         onUndo: () => {
           if (article.id === targetArticleId) {
             read = prevRead;
+            hidden = prevHidden;
+            explicitlyHidden = prevExplicitlyHidden;
+            hideReason = prevHideReason;
           }
           void cacheReaderState(
             {
               read: prevRead,
               saved,
-              hidden,
+              hidden: prevHidden,
+              hideReason: prevHideReason,
               thumbsUp: liked,
               thumbsDown: disliked,
             },
@@ -1284,10 +1324,29 @@
         article.id === targetArticleId
       ) {
         read = result.after.read;
+        hidden = result.after.hidden;
+        if (!result.after.hidden) {
+          explicitlyHidden = false;
+          hideReason = null;
+        }
+        void cacheReaderState(
+          {
+            read: result.after.read,
+            saved: result.after.saved,
+            hidden: result.after.hidden,
+            hideReason: result.after.hidden ? hideReason : null,
+            thumbsUp: result.after.thumbsUp,
+            thumbsDown: result.after.thumbsDown,
+          },
+          targetArticleId,
+        );
       }
     } catch {
       if (article.id === targetArticleId) {
         read = prevRead;
+        hidden = prevHidden;
+        explicitlyHidden = prevExplicitlyHidden;
+        hideReason = prevHideReason;
       }
       addToast(
         prevRead
@@ -1346,6 +1405,7 @@
             read,
             saved,
             hidden,
+            hideReason,
             thumbsUp: liked,
             thumbsDown: disliked,
           },

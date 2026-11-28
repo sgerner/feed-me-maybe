@@ -477,4 +477,217 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('exposes hide_reason in reader load, clears hide_on_open on recordInteraction(unread), and preserves other hides', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { clearFeedArticles } = await import('./feed-management');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-provenance',
+      'https://example.com/provenance.xml',
+      'Provenance Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-provenance-cleared',
+      'https://example.com/provenance-cleared.xml',
+      'Cleared Provenance Feed',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, author, saved, hidden, hidden_at, thumbs_down, rejected, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    insertArticle.run(
+      'prov-open',
+      'feed-provenance',
+      'https://example.com/prov-open',
+      'Open Provenance',
+      'Provenance Open Author',
+      0,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'prov-saved',
+      'feed-provenance',
+      'https://example.com/prov-saved',
+      'Saved Provenance',
+      'Saved Author',
+      1,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'prov-model',
+      'feed-provenance',
+      'https://example.com/prov-model',
+      'Model Provenance',
+      'Model Author',
+      0,
+      1,
+      now,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'i-prov-model',
+      'prov-model',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    insertArticle.run(
+      'prov-cleared',
+      'feed-provenance-cleared',
+      'https://example.com/prov-cleared',
+      'Cleared Provenance',
+      'Cleared Author',
+      0,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    clearFeedArticles('feed-provenance-cleared');
+
+    // Unsaved open sets hidden = 1 and exposes hide_reason = 'hide_on_open'
+    const openLoaded = (await load({
+      params: { id: 'prov-open' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/prov-open'),
+    } as never)) as {
+      article: { read: number; hidden: number; hide_reason: string | null };
+    };
+    expect(openLoaded.article).toMatchObject({
+      read: 1,
+      hidden: 1,
+      hide_reason: 'hide_on_open',
+    });
+
+    // Saved open keeps hidden = 0 and hide_reason = null
+    const savedLoaded = (await load({
+      params: { id: 'prov-saved' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/prov-saved'),
+    } as never)) as {
+      article: { read: number; hidden: number; hide_reason: string | null };
+    };
+    expect(savedLoaded.article).toMatchObject({
+      read: 1,
+      hidden: 0,
+      hide_reason: null,
+    });
+
+    // Model-hidden and cleared loads preserve their provenance
+    const modelLoaded = (await load({
+      params: { id: 'prov-model' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/prov-model'),
+    } as never)) as {
+      article: { hidden: number; hide_reason: string | null };
+    };
+    expect(modelLoaded.article).toMatchObject({
+      hidden: 1,
+      hide_reason: 'preference_model',
+    });
+
+    const clearedLoaded = (await load({
+      params: { id: 'prov-cleared' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/prov-cleared'),
+    } as never)) as {
+      article: { hidden: number; hide_reason: string | null };
+    };
+    expect(clearedLoaded.article).toMatchObject({
+      hidden: 1,
+      hide_reason: 'cleared',
+    });
+
+    // recordInteraction('prov-open', 'unread') clears read and hidden, and retracts open delta
+    recordInteraction('prov-open', 'unread');
+    expect(
+      db
+        .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+        .get('prov-open'),
+    ).toEqual({ read: 0, hidden: 0 });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_preference_memory WHERE label = 'author:provenance_open_author'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+
+    // recordInteraction('prov-model', 'unread') and ('prov-cleared', 'unread') keep hidden = 1
+    recordInteraction('prov-model', 'unread');
+    recordInteraction('prov-cleared', 'unread');
+    expect(
+      db
+        .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+        .get('prov-model'),
+    ).toEqual({ read: 0, hidden: 1 });
+    expect(
+      db
+        .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+        .get('prov-cleared'),
+    ).toEqual({ read: 0, hidden: 1 });
+
+    // Re-opening prov-open re-applies open once without creating duplicate open or auto-hide rows
+    recordInteraction('prov-open', 'open');
+    recordInteraction('prov-open', 'open');
+    expect(
+      db
+        .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+        .get('prov-open'),
+    ).toEqual({ read: 1, hidden: 1 });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_interactions WHERE article_id = 'prov-open' AND interaction_type = 'open'",
+        )
+        .get(),
+    ).toEqual({ count: 1 });
+    expect(
+      db
+        .prepare(
+          "SELECT evidence_count FROM user_preference_memory WHERE label = 'author:provenance_open_author' AND polarity = 'positive'",
+        )
+        .get(),
+    ).toEqual({ evidence_count: 1 });
+  });
 });

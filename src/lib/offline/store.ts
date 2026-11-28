@@ -138,6 +138,7 @@ function hasCachedArticleChanged(
     Boolean(previous.read) !== Boolean(next.read) ||
     Boolean(previous.saved) !== Boolean(next.saved) ||
     Boolean(previous.hidden) !== Boolean(next.hidden) ||
+    (previous.hide_reason ?? null) !== (next.hide_reason ?? null) ||
     Boolean(previous.thumbs_up) !== Boolean(next.thumbs_up) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
@@ -147,16 +148,29 @@ function hasCachedArticleChanged(
 }
 
 function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
+  const hidden = Boolean(article.hidden);
+  const thumbsDown = Boolean(article.thumbs_down);
+  const normalizedHideReason =
+    article.hide_reason !== undefined
+      ? thumbsDown
+        ? 'rejected'
+        : hidden
+          ? article.hide_reason
+          : null
+      : undefined;
   return {
     ...article,
     ...(article.feed_enabled !== undefined && article.feed_enabled !== null
       ? { feed_enabled: Boolean(article.feed_enabled) }
       : {}),
+    ...(normalizedHideReason !== undefined
+      ? { hide_reason: normalizedHideReason }
+      : {}),
     read: Boolean(article.read),
     saved: Boolean(article.saved),
-    hidden: Boolean(article.hidden),
+    hidden,
     thumbs_up: Boolean(article.thumbs_up),
-    thumbs_down: Boolean(article.thumbs_down),
+    thumbs_down: thumbsDown,
   };
 }
 

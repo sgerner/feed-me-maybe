@@ -147,17 +147,19 @@ function getReaderProfile(): Record<string, unknown> {
     .prepare(
       `SELECT
          (SELECT COUNT(*) FROM user_interactions) AS interaction_count,
+         (SELECT COUNT(*) FROM user_interactions WHERE COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) = 0) AS active_interaction_count,
          (SELECT COALESCE(MAX(rowid), 0) FROM user_interactions) AS interaction_max_rowid,
          (SELECT COUNT(*) FROM user_preference_memory WHERE evidence_count > 0) AS pref_count,
          (SELECT COALESCE(MAX(last_reinforced), 0) FROM user_preference_memory WHERE evidence_count > 0) AS pref_last_reinforced`,
     )
     .get() as {
     interaction_count: number;
+    active_interaction_count: number;
     interaction_max_rowid: number;
     pref_count: number;
     pref_last_reinforced: number;
   };
-  const signature = `${stats.interaction_count}:${stats.interaction_max_rowid}:${stats.pref_count}:${stats.pref_last_reinforced}`;
+  const signature = `${stats.interaction_count}:${stats.active_interaction_count}:${stats.interaction_max_rowid}:${stats.pref_count}:${stats.pref_last_reinforced}`;
 
   if (
     readerProfileCache &&

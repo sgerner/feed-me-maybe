@@ -939,6 +939,86 @@ export function reconcileAutoHiddenArticles(): number {
   return unhidden;
 }
 
+export type ArticleHideReason =
+  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open' | 'cleared';
+
+export function getArticleHideReason(
+  articleId: string,
+): ArticleHideReason | null {
+  const db = getDb();
+  const article = db
+    .prepare(
+      'SELECT hidden, rejected, thumbs_down, cleared_at FROM articles WHERE id = ?',
+    )
+    .get(articleId) as
+    | {
+        hidden: number;
+        rejected: number;
+        thumbs_down: number;
+        cleared_at: number | null;
+      }
+    | undefined;
+  if (!article) return null;
+  if (article.rejected || article.thumbs_down) return 'rejected';
+  if (!article.hidden) return null;
+
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  const explicitRow = db
+    .prepare(
+      `
+      SELECT interaction_type
+      FROM user_interactions
+      WHERE article_id = ?
+        AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND (
+          interaction_type != 'hide'
+          OR COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+        )
+        AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+      ORDER BY timestamp DESC, rowid DESC
+      LIMIT 1
+    `,
+    )
+    .get(articleId) as { interaction_type: string } | undefined;
+  if (explicitRow?.interaction_type === 'hide') {
+    return 'manual_hide';
+  }
+
+  if (article.cleared_at !== null && article.cleared_at !== undefined) {
+    return 'cleared';
+  }
+
+  const latestRow = db
+    .prepare(
+      `
+      SELECT interaction_type,
+             COALESCE(json_extract(${safeMeta}, '$.auto'), 0) AS is_auto,
+             json_extract(${safeMeta}, '$.reason') AS reason
+      FROM user_interactions
+      WHERE article_id = ?
+        AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+      ORDER BY timestamp DESC, rowid DESC
+      LIMIT 1
+    `,
+    )
+    .get(articleId) as
+    | {
+        interaction_type: string;
+        is_auto: number;
+        reason: string | null;
+      }
+    | undefined;
+
+  if (!latestRow || latestRow.interaction_type !== 'hide') {
+    return 'manual_hide';
+  }
+  if (latestRow.reason === 'preference_model') {
+    return 'preference_model';
+  }
+  return latestRow.is_auto ? 'hide_on_open' : 'manual_hide';
+}
+
 export function hasExplicitHide(articleId: string): boolean {
   const db = getDb();
   const state = db

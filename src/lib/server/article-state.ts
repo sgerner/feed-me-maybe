@@ -6,6 +6,7 @@ import {
   refreshRankingAfterReversal,
 } from '#lib/server/ranking-freshness.ts';
 import {
+  getArticleHideReason,
   hasExplicitHide,
   updateHeuristicScore,
   updatePreferenceMemoryFromInteraction,
@@ -149,7 +150,7 @@ function parseInteractionMetadata(
 }
 
 type ReversibleAction =
-  'hide' | 'reject' | 'save' | 'read' | 'thumbs_up' | 'boost';
+  'hide' | 'reject' | 'save' | 'read' | 'open' | 'thumbs_up' | 'boost';
 
 function interactionTypeForAction(action: ReversibleAction): string {
   return action === 'reject' ? 'thumbs_down' : action;
@@ -171,6 +172,7 @@ function actionChangedState(
     case 'save':
       return !before.saved && after.saved;
     case 'read':
+    case 'open':
       return !before.read && after.read;
     case 'thumbs_up':
       return !before.thumbsUp && after.thumbsUp;
@@ -228,7 +230,7 @@ function markOperationInteractionsUndone(
   operationId: string,
   undoOperationId: string,
   now: number,
-): string[] {
+): { reversedKeys: string[]; retractedCount: number } {
   const db = getDb();
   const events = db
     .prepare(
@@ -238,7 +240,7 @@ function markOperationInteractionsUndone(
          AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL`,
     )
     .all(articleId, operationId) as InteractionFeedbackRow[];
-  if (!events.length) return [];
+  if (!events.length) return { reversedKeys: [], retractedCount: 0 };
 
   const reversedKeys = new Set<string>();
   const update = db.prepare(
@@ -258,7 +260,7 @@ function markOperationInteractionsUndone(
     }
     update.run(now, undoOperationId, event.id);
   }
-  return [...reversedKeys];
+  return { reversedKeys: [...reversedKeys], retractedCount: events.length };
 }
 
 function markUnscopedInteractionsUndone(
@@ -266,8 +268,8 @@ function markUnscopedInteractionsUndone(
   actions: ReversibleAction[],
   undoOperationId: string,
   now: number,
-): string[] {
-  if (!actions.length) return [];
+): { reversedKeys: string[]; retractedCount: number } {
+  if (!actions.length) return { reversedKeys: [], retractedCount: 0 };
   const interactionTypes = [
     ...new Set(actions.map((action) => interactionTypeForAction(action))),
   ];
@@ -283,7 +285,7 @@ function markUnscopedInteractionsUndone(
          AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL`,
     )
     .all(articleId, ...interactionTypes) as InteractionFeedbackRow[];
-  if (!events.length) return [];
+  if (!events.length) return { reversedKeys: [], retractedCount: 0 };
 
   const reversedKeys = new Set<string>();
   const update = db.prepare(
@@ -303,7 +305,25 @@ function markUnscopedInteractionsUndone(
     }
     update.run(now, undoOperationId, event.id);
   }
-  return [...reversedKeys];
+  return { reversedKeys: [...reversedKeys], retractedCount: events.length };
+}
+
+function markOpenAutoHideUndone(
+  articleId: string,
+  undoOperationId: string,
+  now: number,
+): void {
+  const db = getDb();
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  db.prepare(
+    `UPDATE user_interactions
+     SET metadata = json_set(${safeMeta}, '$.undone_at', ?, '$.undo_operation_id', ?)
+     WHERE article_id = ?
+       AND interaction_type = 'hide'
+       AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
+       AND COALESCE(json_extract(${safeMeta}, '$.reason'), '') != 'preference_model'
+       AND json_extract(${safeMeta}, '$.undone_at') IS NULL`,
+  ).run(now, undoOperationId, articleId);
 }
 
 function actionsSupersededByAction(
@@ -316,8 +336,8 @@ function actionsSupersededByAction(
     if (before.rejected || before.thumbsDown) actions.push('reject');
   } else if (action === 'unsave' && before.saved) {
     actions.push('save');
-  } else if (action === 'unread' && before.read) {
-    actions.push('read');
+  } else if (action === 'unread') {
+    actions.push('read', 'open');
   } else if (action === 'unthumbs_up' && before.thumbsUp) {
     actions.push('thumbs_up', 'boost');
   } else if (action === 'thumbs_up' && (before.rejected || before.thumbsDown)) {
@@ -763,6 +783,17 @@ export function applyArticleState(
         stateTimestamp,
         input.patch,
       );
+      const clearingOpenHide =
+        (input.action === 'unread' ||
+          (input.action === 'state_change' &&
+            input.patch?.read === false &&
+            input.patch?.hidden === undefined)) &&
+        before.hidden &&
+        getArticleHideReason(articleId) === 'hide_on_open';
+      if (clearingOpenHide) {
+        next.hidden = false;
+        next.hiddenAt = null;
+      }
       // A model or hide-on-open may already have set hidden=1. A user's
       // explicit Hide still needs a reversible state change so its preference
       // delta and heuristic penalty are recorded independently.
@@ -790,6 +821,9 @@ export function applyArticleState(
           now,
           articleId,
         );
+        if (clearingOpenHide) {
+          markOpenAutoHideUndone(articleId, operationId, now);
+        }
       }
       // Compatibility triggers can fill missing timestamps on older rows.
       const after = changed ? getState(articleId) : before;
@@ -818,6 +852,7 @@ export function applyArticleState(
 
     const undoneOperations = new Map<string, string[]>();
     const reversedFeatures = new Set<string>();
+    let retractedInteractions = 0;
     let reversedNegativeFeedback = false;
     for (const change of output) {
       if (
@@ -837,21 +872,25 @@ export function applyArticleState(
         change.before,
       );
       for (const priorOperationId of undoOperationIds) {
-        for (const key of markOperationInteractionsUndone(
+        const scopedOutcome = markOperationInteractionsUndone(
           change.articleId,
           priorOperationId,
           operationId,
           now,
-        )) {
+        );
+        retractedInteractions += scopedOutcome.retractedCount;
+        for (const key of scopedOutcome.reversedKeys) {
           reversedFeatures.add(key);
         }
       }
-      for (const key of markUnscopedInteractionsUndone(
+      const unscopedOutcome = markUnscopedInteractionsUndone(
         change.articleId,
         superseded,
         operationId,
         now,
-      )) {
+      );
+      retractedInteractions += unscopedOutcome.retractedCount;
+      for (const key of unscopedOutcome.reversedKeys) {
         reversedFeatures.add(key);
       }
       if (undoOperationIds.length) {
@@ -950,6 +989,7 @@ export function applyArticleState(
             includeFeedSiblings: reversedNegativeFeedback,
           });
         } else if (
+          retractedInteractions > 0 ||
           input.action === 'unhide' ||
           input.action === 'unreject' ||
           input.action === 'restore'
@@ -975,7 +1015,9 @@ export function applyArticleState(
           patchActions.push('reject');
         if (change.before.saved && !change.after.saved)
           patchActions.push('save');
-        if (change.before.read && !change.after.read) patchActions.push('read');
+        if (change.before.read && !change.after.read) {
+          patchActions.push('read', 'open');
+        }
         if (change.before.thumbsUp && !change.after.thumbsUp) {
           patchActions.push('thumbs_up', 'boost');
         }
@@ -988,22 +1030,26 @@ export function applyArticleState(
             priorAction,
           );
           if (priorOperationId) {
-            for (const key of markOperationInteractionsUndone(
+            const scopedOutcome = markOperationInteractionsUndone(
               change.articleId,
               priorOperationId,
               operationId,
               now,
-            )) {
+            );
+            retractedInteractions += scopedOutcome.retractedCount;
+            for (const key of scopedOutcome.reversedKeys) {
               reversedFeatures.add(key);
             }
           }
         }
-        for (const key of markUnscopedInteractionsUndone(
+        const unscopedOutcome = markUnscopedInteractionsUndone(
           change.articleId,
           patchActions,
           operationId,
           now,
-        )) {
+        );
+        retractedInteractions += unscopedOutcome.retractedCount;
+        for (const key of unscopedOutcome.reversedKeys) {
           reversedFeatures.add(key);
         }
       }
@@ -1019,6 +1065,7 @@ export function applyArticleState(
           for (const change of output) {
             if (!change.changed) continue;
             if (
+              retractedInteractions > 0 ||
               (change.before.hidden && !change.after.hidden) ||
               (change.before.rejected && !change.after.rejected)
             ) {
@@ -1095,12 +1142,14 @@ function restoreInteractionsUndoneBy(
     delete metadata.undo_operation_id;
     const type = row.interaction_type;
     if (
-      type === 'hide' ||
-      type === 'thumbs_down' ||
-      type === 'save' ||
-      type === 'read' ||
-      type === 'thumbs_up' ||
-      type === 'boost'
+      !metadata.auto &&
+      (type === 'hide' ||
+        type === 'thumbs_down' ||
+        type === 'save' ||
+        type === 'read' ||
+        type === 'open' ||
+        type === 'thumbs_up' ||
+        type === 'boost')
     ) {
       const deltas: PreferenceMemoryDelta[] = [];
       for (const key of updatePreferenceMemoryFromInteraction(
@@ -1215,7 +1264,7 @@ export function undoArticleState(
         row.operation_id,
         undoOperationId,
         now,
-      )) {
+      ).reversedKeys) {
         reversedFeatures.add(key);
       }
       for (const key of restoreInteractionsUndoneBy(

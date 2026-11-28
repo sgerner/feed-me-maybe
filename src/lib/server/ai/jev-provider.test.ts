@@ -673,4 +673,113 @@ describe('selected ranking provider', () => {
     // Cached profile must not re-run the two user_interactions GROUP BY scans
     expect(interactionScansAfterSecond).toBe(2);
   });
+
+  it('retracts preferred_sources credit when an opened article is marked unread and restores it on undo or reopen', async () => {
+    await insertArticle('unread-candidate-1');
+    await insertArticle('unread-candidate-2');
+    await insertArticle('unread-candidate-3');
+    await insertArticle('unread-candidate-4');
+    await insertArticle('unread-candidate-5');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { clearReaderProfileCache, scoreArticleWithJev } =
+      await import('./jev');
+    const { recordInteraction } = await import('../interactions');
+    const { applyArticleState, undoArticleState } =
+      await import('../article-state');
+    const db = getDb();
+    const now = Date.now();
+
+    clearReaderProfileCache();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'transient-open-feed',
+      'https://example.com/transient-open.xml',
+      'Transient Open Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'transient-open-story',
+      'transient-open-feed',
+      'https://example.com/transient-story',
+      'Transient Open Story',
+      now,
+      now,
+      now,
+    );
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(
+        async () =>
+          new Response(
+            JSON.stringify({ answers: { would_open: { noul: 0.8 } } }),
+            { status: 200 },
+          ),
+      );
+
+    const preferredSourcesAtCall = (callIndex: number) => {
+      const payload = JSON.parse(
+        String(fetchSpy.mock.calls[callIndex][1]?.body),
+      );
+      return (
+        (
+          payload.state.reader_profile as
+            | {
+                preferred_sources?: Array<{
+                  source: string;
+                  interactions: number;
+                }>;
+              }
+            | undefined
+        )?.preferred_sources ?? []
+      );
+    };
+
+    // 1. Opening credits Transient Open Feed in preferred_sources
+    recordInteraction('transient-open-story', 'open');
+    await scoreArticleWithJev('unread-candidate-1');
+    expect(preferredSourcesAtCall(0)).toContainEqual({
+      source: 'Transient Open Feed',
+      interactions: 1,
+    });
+
+    // 2. Marking unread via applyArticleState removes preferred_sources credit
+    const unreadOp = applyArticleState({
+      articleIds: ['transient-open-story'],
+      action: 'unread',
+    });
+    await scoreArticleWithJev('unread-candidate-2');
+    expect(preferredSourcesAtCall(1)).not.toContainEqual({
+      source: 'Transient Open Feed',
+      interactions: 1,
+    });
+
+    // 3. Undoing unread restores preferred_sources credit
+    undoArticleState({ operationId: unreadOp.operationId });
+    await scoreArticleWithJev('unread-candidate-3');
+    expect(preferredSourcesAtCall(2)).toContainEqual({
+      source: 'Transient Open Feed',
+      interactions: 1,
+    });
+
+    // 4. Marking unread via recordInteraction also removes preferred_sources credit
+    recordInteraction('transient-open-story', 'unread');
+    await scoreArticleWithJev('unread-candidate-4');
+    expect(preferredSourcesAtCall(3)).not.toContainEqual({
+      source: 'Transient Open Feed',
+      interactions: 1,
+    });
+
+    // 5. Re-opening restores preferred_sources credit
+    recordInteraction('transient-open-story', 'open');
+    await scoreArticleWithJev('unread-candidate-5');
+    expect(preferredSourcesAtCall(4)).toContainEqual({
+      source: 'Transient Open Feed',
+      interactions: 1,
+    });
+  });
 });

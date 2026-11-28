@@ -49,6 +49,7 @@ const memory = vi.hoisted(() => {
 vi.mock('./db', () => memory);
 
 import {
+  applyMutationToCachedArticle,
   cacheArticles,
   cacheSavedArticles,
   getCachedArticles,
@@ -319,5 +320,54 @@ describe('offline article cache', () => {
     expect(replaceSpy.mock.calls[1][1]).toHaveLength(0);
     expect(replaceSpy.mock.calls[1][2]).toHaveLength(0);
     replaceSpy.mockRestore();
+  });
+
+  it('persists hide_reason on cached articles and clears hide_on_open when marked unread offline', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'open-hidden-cached',
+        url: 'https://example.com/open-hidden',
+        title: 'Open Hidden Cached',
+        read: true,
+        hidden: true,
+        saved: true,
+        hide_reason: 'hide_on_open',
+      },
+      {
+        id: 'model-hidden-cached',
+        url: 'https://example.com/model-hidden',
+        title: 'Model Hidden Cached',
+        read: true,
+        hidden: true,
+        saved: true,
+        hide_reason: 'preference_model',
+      },
+    ]);
+
+    await applyMutationToCachedArticle(
+      'reader',
+      'open-hidden-cached',
+      'unread',
+    );
+    await applyMutationToCachedArticle(
+      'reader',
+      'model-hidden-cached',
+      'unread',
+    );
+
+    const cached = await getCachedArticles('reader');
+    const openItem = cached.find((item) => item.id === 'open-hidden-cached');
+    const modelItem = cached.find((item) => item.id === 'model-hidden-cached');
+
+    expect(openItem).toMatchObject({
+      read: false,
+      hidden: false,
+      hide_reason: null,
+    });
+    expect(modelItem).toMatchObject({
+      read: false,
+      hidden: true,
+      hide_reason: 'preference_model',
+    });
   });
 });

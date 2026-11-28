@@ -1121,4 +1121,209 @@ describe('article state foundation', () => {
       beforeCounts,
     );
   });
+
+  it('reverses hide_on_open and retracts open preferences on unread, preserves other hides, and restores cleanly on undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, undoArticleState } =
+      await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const { clearFeedArticles } = await import('./feed-management');
+    const { getArticleHideReason } = await import('./preferences');
+    const { load: loadInbox } = await import('../../routes/inbox/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-clear-keep',
+      'https://example.com/clear-keep.xml',
+      'Clear Keep Feed',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, hidden, hidden_at, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'open-unread-1',
+      'feed-state',
+      'https://example.com/open-unread-1',
+      'Open Unread Story',
+      'Open Unread Author',
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'model-unread-1',
+      'feed-state',
+      'https://example.com/model-unread-1',
+      'Model Hidden Story',
+      'Model Author',
+      1,
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'i-model-unread-1',
+      'model-unread-1',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    insertArticle.run(
+      'cleared-unread-1',
+      'feed-clear-keep',
+      'https://example.com/cleared-unread-1',
+      'Cleared Story',
+      'Cleared Author',
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    clearFeedArticles('feed-clear-keep');
+
+    // Open unsaved story -> read = 1, hidden = 1, hide_reason = hide_on_open, +0.02 author delta
+    recordInteraction('open-unread-1', 'open');
+    expect(getArticleHideReason('open-unread-1')).toBe('hide_on_open');
+    expect(getArticleState('open-unread-1')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT strength, evidence_count FROM user_preference_memory WHERE label = 'author:open_unread_author' AND polarity = 'positive'",
+        )
+        .get(),
+    ).toEqual({ strength: 0.02, evidence_count: 1 });
+
+    // Thumbs up on open-hidden story records +0.24 (not +0.45 boost) and keeps hidden = true
+    const likeOpenOp = applyArticleState({
+      articleIds: ['open-unread-1'],
+      action: 'thumbs_up',
+    });
+    expect(getArticleState('open-unread-1')).toMatchObject({
+      hidden: true,
+      thumbsUp: true,
+    });
+    expect(getArticleHideReason('open-unread-1')).toBe('hide_on_open');
+    const afterLikeMem = db
+      .prepare(
+        "SELECT strength, evidence_count FROM user_preference_memory WHERE label = 'author:open_unread_author' AND polarity = 'positive'",
+      )
+      .get() as { strength: number; evidence_count: number };
+    expect(afterLikeMem.strength).toBeCloseTo(0.176, 4);
+    expect(afterLikeMem.evidence_count).toBe(2);
+
+    undoArticleState({ operationId: likeOpenOp.operationId });
+
+    // Explicit hide on open-hidden story records negative delta (-0.04 * 0.65 = -0.026), switches to manual_hide, and reverts to hide_on_open on undo
+    const explicitHideOp = applyArticleState({
+      articleIds: ['open-unread-1'],
+      action: 'hide',
+    });
+    expect(getArticleHideReason('open-unread-1')).toBe('manual_hide');
+    const afterHideMem = db
+      .prepare(
+        "SELECT strength, evidence_count FROM user_preference_memory WHERE label = 'author:open_unread_author' AND polarity = 'negative'",
+      )
+      .get() as { strength: number; evidence_count: number };
+    expect(afterHideMem.strength).toBeCloseTo(0.026, 4);
+    expect(afterHideMem.evidence_count).toBe(1);
+    expect(
+      undoArticleState({ operationId: explicitHideOp.operationId }).conflicts,
+    ).toEqual([]);
+    expect(getArticleHideReason('open-unread-1')).toBe('hide_on_open');
+
+    // Marking unread after an explicit hide over hide_on_open preserves hidden = true (manual_hide)
+    recordInteraction('state-a', 'open');
+    applyArticleState({ articleIds: ['state-a'], action: 'hide' });
+    applyArticleState({ articleIds: ['state-a'], action: 'unread' });
+    expect(getArticleState('state-a')).toMatchObject({
+      read: false,
+      hidden: true,
+    });
+    expect(getArticleHideReason('state-a')).toBe('manual_hide');
+
+    // Marking open-hidden story unread via applyArticleState clears read & hidden, retracts open delta, and returns it to /inbox
+    const unreadOp = applyArticleState({
+      articleIds: ['open-unread-1'],
+      action: 'unread',
+    });
+    expect(getArticleState('open-unread-1')).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+    expect(getArticleHideReason('open-unread-1')).toBeNull();
+    expect(
+      db
+        .prepare(
+          "SELECT label FROM user_preference_memory WHERE label = 'author:open_unread_author'",
+        )
+        .all(),
+    ).toEqual([]);
+    const inboxLoaded = (await loadInbox({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/inbox'),
+    } as never)) as { articles: Array<{ id: string }> };
+    expect(inboxLoaded.articles.map((a) => a.id)).toContain('open-unread-1');
+
+    // Undoing unread restores read = true, hidden = true (hide_on_open), re-applies open delta, and creates NO negative hide delta
+    const undoUnread = undoArticleState({ operationId: unreadOp.operationId });
+    expect(undoUnread.restoredArticleIds).toEqual(['open-unread-1']);
+    expect(getArticleState('open-unread-1')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    expect(getArticleHideReason('open-unread-1')).toBe('hide_on_open');
+    expect(
+      db
+        .prepare(
+          "SELECT polarity, strength, evidence_count FROM user_preference_memory WHERE label = 'author:open_unread_author'",
+        )
+        .all(),
+    ).toEqual([{ polarity: 'positive', strength: 0.02, evidence_count: 1 }]);
+
+    // Marking model-hidden, rejected, and cleared items unread preserves their hidden state
+    applyArticleState({ articleIds: ['model-unread-1'], action: 'read' });
+    applyArticleState({ articleIds: ['model-unread-1'], action: 'unread' });
+    expect(getArticleState('model-unread-1')).toMatchObject({
+      read: false,
+      hidden: true,
+    });
+    expect(getArticleHideReason('model-unread-1')).toBe('preference_model');
+
+    applyArticleState({ articleIds: ['state-b'], action: 'read' });
+    applyArticleState({ articleIds: ['state-b'], action: 'reject' });
+    applyArticleState({ articleIds: ['state-b'], action: 'unread' });
+    expect(getArticleState('state-b')).toMatchObject({
+      read: false,
+      hidden: true,
+      rejected: true,
+    });
+    expect(getArticleHideReason('state-b')).toBe('rejected');
+
+    applyArticleState({ articleIds: ['cleared-unread-1'], action: 'unread' });
+    expect(getArticleState('cleared-unread-1')).toMatchObject({
+      read: false,
+      hidden: true,
+    });
+    expect(getArticleHideReason('cleared-unread-1')).toBe('cleared');
+  });
 });
