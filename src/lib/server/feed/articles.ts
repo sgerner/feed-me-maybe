@@ -1,7 +1,11 @@
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  ArticleCursorError,
+  decodeArticleCursor,
+  encodeArticleCursor,
   parseArticleSort,
   rankingOrderExpression,
+  type ArticleCursor,
   type ArticleSort,
 } from '#lib/server/ranking.ts';
 
@@ -37,6 +41,8 @@ export type FeedArticlesQueryResult = {
   totalPages: number;
   totalArticles: number;
   hiddenContentLimit: number | null;
+  hasMore: boolean;
+  nextCursor: string | null;
 };
 
 type FeedArticlesQueryOptions = {
@@ -48,6 +54,7 @@ type FeedArticlesQueryOptions = {
   unreadOnly?: boolean;
   sort?: ArticleSort;
   snapshotAt?: number;
+  cursor?: string | ArticleCursor;
   excludeIds?: string[];
 };
 
@@ -125,6 +132,8 @@ export function getFeedArticles(
       totalPages: 1,
       totalArticles: countResult.count,
       hiddenContentLimit: HIDDEN_FEED_CONTENT_LIMIT,
+      hasMore: false,
+      nextCursor: null,
     };
   }
 
@@ -132,20 +141,43 @@ export function getFeedArticles(
     200,
     Math.max(1, Math.floor(options.limit || DEFAULT_FEED_PAGE_LIMIT)),
   );
-  const offset = options.offset ?? (page - 1) * limit;
+  const offset = Math.max(0, Math.floor(options.offset ?? (page - 1) * limit));
   const sort = parseArticleSort(options.sort);
+  const decodedCursor =
+    typeof options.cursor === 'string'
+      ? decodeArticleCursor(options.cursor, sort)
+      : options.cursor;
+  if (decodedCursor && decodedCursor.sort !== sort) {
+    throw new ArticleCursorError('Cursor sort does not match requested sort');
+  }
+  if (
+    decodedCursor &&
+    typeof options.snapshotAt === 'number' &&
+    Number.isSafeInteger(options.snapshotAt) &&
+    options.snapshotAt !== decodedCursor.snapshotAt
+  ) {
+    throw new ArticleCursorError(
+      'Cursor snapshot does not match requested snapshotAt',
+    );
+  }
 
-  const filterWhere = ['a.hidden = 0', 'a.feed_id = ?'];
+  const explicitSnapshotAt =
+    decodedCursor?.snapshotAt ??
+    (typeof options.snapshotAt === 'number' &&
+    Number.isSafeInteger(options.snapshotAt) &&
+    options.snapshotAt >= 0
+      ? options.snapshotAt
+      : undefined);
+  const cursorSnapshotAt = explicitSnapshotAt ?? Date.now();
+
+  const filterWhere = ['a.hidden = 0', 'a.thumbs_down = 0', 'a.feed_id = ?'];
   const filterParams: Array<string | number> = [options.feedId];
   if (options.unreadOnly) {
     filterWhere.push('a.read = 0');
   }
-  if (
-    typeof options.snapshotAt === 'number' &&
-    Number.isSafeInteger(options.snapshotAt)
-  ) {
+  if (explicitSnapshotAt !== undefined) {
     filterWhere.push('a.fetched_at <= ?');
-    filterParams.push(options.snapshotAt);
+    filterParams.push(explicitSnapshotAt);
   }
 
   const countResult = db
@@ -154,31 +186,118 @@ export function getFeedArticles(
     )
     .get(...filterParams) as { count: number };
 
-  const queryWhere = [...filterWhere];
-  const queryParams = [...filterParams];
-  const excludeIds = (options.excludeIds || []).filter(Boolean).slice(0, 200);
-  if (excludeIds.length > 0) {
-    queryWhere.push(`a.id NOT IN (${excludeIds.map(() => '?').join(', ')})`);
-    queryParams.push(...excludeIds);
+  const postWhere: string[] = ['1 = 1'];
+  const postParams: Array<string | number> = [];
+
+  if (decodedCursor) {
+    if (sort === 'ranked') {
+      const cursorScore = decodedCursor.score as number;
+      postWhere.push(
+        's.id != ? AND (s.effective_score < ? OR (s.effective_score = ? AND s.effective_ts < ?) OR (s.effective_score = ? AND s.effective_ts = ? AND s.id < ?))',
+      );
+      postParams.push(
+        decodedCursor.id,
+        cursorScore,
+        cursorScore,
+        decodedCursor.timestamp,
+        cursorScore,
+        decodedCursor.timestamp,
+        decodedCursor.id,
+      );
+    } else {
+      const cmp = sort === 'oldest' ? '>' : '<';
+      postWhere.push(
+        `s.id != ? AND (s.effective_ts ${cmp} ? OR (s.effective_ts = ? AND s.id ${cmp} ?))`,
+      );
+      postParams.push(
+        decodedCursor.id,
+        decodedCursor.timestamp,
+        decodedCursor.timestamp,
+        decodedCursor.id,
+      );
+    }
+  } else {
+    const excludeIds = Array.from(
+      new Set((options.excludeIds || []).filter(Boolean)),
+    ).slice(0, 200);
+    if (excludeIds.length > 0) {
+      postWhere.push(`s.id NOT IN (${excludeIds.map(() => '?').join(', ')})`);
+      postParams.push(...excludeIds);
+    }
   }
 
+  const scoreExpr =
+    sort === 'ranked' ? rankingOrderExpression('a', cursorSnapshotAt) : '0.0';
   const orderBy =
     sort === 'newest'
-      ? 'COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC'
+      ? 'effective_ts DESC, id DESC'
       : sort === 'oldest'
-        ? 'COALESCE(a.published_at, a.fetched_at) ASC, a.id ASC'
-        : `${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC`;
+        ? 'effective_ts ASC, id ASC'
+        : 'effective_score DESC, effective_ts DESC, id DESC';
+  const outerOrderBy =
+    sort === 'newest'
+      ? 'p.effective_ts DESC, p.id DESC'
+      : sort === 'oldest'
+        ? 'p.effective_ts ASC, p.id ASC'
+        : 'p.effective_score DESC, p.effective_ts DESC, p.id DESC';
+  const effectiveOffset = decodedCursor ? 0 : offset;
 
-  const articles = db
+  const rawRows = db
     .prepare(
       `
-      ${buildFeedArticleSelect()}
-      WHERE ${queryWhere.join(' AND ')}
-      ORDER BY ${orderBy}
-      LIMIT ? OFFSET ?
+      WITH scored AS (
+        SELECT a.id,
+               COALESCE(a.published_at, a.fetched_at, 0) AS effective_ts,
+               ${scoreExpr} AS effective_score
+        FROM articles a
+        WHERE ${filterWhere.join(' AND ')}
+      ),
+      page AS (
+        SELECT s.id, s.effective_ts, s.effective_score
+        FROM scored s
+        WHERE ${postWhere.join(' AND ')}
+        ORDER BY ${orderBy}
+        LIMIT ? OFFSET ?
+      )
+      SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url, a.categories,
+             a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
+             a.heuristic_score, a.combined_score,
+             f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode,
+             p.effective_score AS _cursor_score,
+             p.effective_ts AS _cursor_ts
+      FROM page p
+      JOIN articles a ON a.id = p.id
+      JOIN feeds f ON f.id = a.feed_id
+      ORDER BY ${outerOrderBy}
     `,
     )
-    .all(...queryParams, limit, offset) as FeedArticleRow[];
+    .all(...filterParams, ...postParams, limit + 1, effectiveOffset) as Array<
+    FeedArticleRow & { _cursor_score: number; _cursor_ts: number }
+  >;
+
+  const hasMore = rawRows.length > limit;
+  const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+  const last = pageRows.at(-1);
+  const nextCursor =
+    hasMore && last
+      ? encodeArticleCursor({
+          sort,
+          snapshotAt: cursorSnapshotAt,
+          ...(sort === 'ranked'
+            ? { score: Number(last._cursor_score ?? 0) }
+            : {}),
+          timestamp: Number(last._cursor_ts ?? 0),
+          id: last.id,
+        })
+      : null;
+
+  const articles: FeedArticleRow[] = pageRows.map(
+    ({ _cursor_score, _cursor_ts, ...row }) => {
+      void _cursor_score;
+      void _cursor_ts;
+      return row;
+    },
+  );
 
   return {
     articles,
@@ -186,5 +305,7 @@ export function getFeedArticles(
     totalPages: Math.ceil(countResult.count / limit),
     totalArticles: countResult.count,
     hiddenContentLimit: null,
+    hasMore,
+    nextCursor,
   };
 }

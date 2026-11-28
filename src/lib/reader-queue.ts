@@ -5,10 +5,8 @@ const INTERNAL_ORIGIN = 'http://feed-me-maybe.local';
 
 export type ArticlesQueuePagination = {
   kind: 'articles';
-  hasMore: boolean;
-  page: number;
-  limit: number;
-  removedCount: number;
+  nextCursor: string | null;
+  limit?: number;
   initialPage?: number;
   feedId?: string | null;
   params?: Record<string, string>;
@@ -189,31 +187,25 @@ function normalizeQueuePagination(
   const record = raw as Record<string, unknown>;
 
   if (record.kind === 'articles') {
-    const page =
-      typeof record.page === 'number' && Number.isFinite(record.page)
-        ? Math.max(1, Math.floor(record.page))
-        : 1;
+    const nextCursor =
+      typeof record.nextCursor === 'string' && record.nextCursor.trim()
+        ? record.nextCursor.trim()
+        : null;
     const limit =
       typeof record.limit === 'number' && Number.isFinite(record.limit)
         ? Math.min(200, Math.max(1, Math.floor(record.limit)))
         : 25;
-    const removedCount =
-      typeof record.removedCount === 'number' &&
-      Number.isFinite(record.removedCount)
-        ? Math.max(0, Math.floor(record.removedCount))
-        : 0;
     const initialPage =
       typeof record.initialPage === 'number' &&
-      Number.isFinite(record.initialPage)
-        ? Math.max(1, Math.floor(record.initialPage))
-        : 1;
+      Number.isFinite(record.initialPage) &&
+      record.initialPage >= 1
+        ? Math.floor(record.initialPage)
+        : undefined;
     return {
       kind: 'articles',
-      hasMore: Boolean(record.hasMore),
-      page,
+      nextCursor,
       limit,
-      removedCount,
-      initialPage,
+      ...(initialPage && initialPage > 1 ? { initialPage } : {}),
       feedId:
         typeof record.feedId === 'string' && record.feedId.trim()
           ? record.feedId.trim()
@@ -354,9 +346,6 @@ export function queueCanLoadMore(
 ): boolean {
   const pagination = queue?.pagination;
   if (!pagination) return false;
-  if (pagination.kind === 'articles') {
-    return pagination.hasMore;
-  }
   return Boolean(pagination.nextCursor);
 }
 
@@ -396,52 +385,39 @@ export function getPaginationAttemptKey(
 ): string | null {
   const pagination = queue?.pagination;
   if (!queue || !pagination || !queueCanLoadMore(queue)) return null;
-  if (pagination.kind === 'articles') {
-    return `${queue.source}|articles|${pagination.page}|${queue.ids.length}`;
-  }
   return `${queue.source}|${pagination.kind}|${pagination.nextCursor ?? ''}`;
 }
 
 export function buildQueueNextPageRequest(
   queue: ReaderQueue,
-  dismissedIds: readonly string[] = [],
+  _dismissedIds: readonly string[] = [],
 ): string | null {
+  void _dismissedIds;
   const pagination = queue.pagination;
   if (!pagination || !queueCanLoadMore(queue)) return null;
 
   if (pagination.kind === 'articles') {
+    if (!pagination.nextCursor) return null;
     const params = new URLSearchParams();
-    const nextPage = pagination.page + 1;
-    const dismissed = new Set(dismissedIds);
-    const activeIds = queue.ids.filter((id) => !dismissed.has(id));
-    const excludeSlice = activeIds.slice(-200);
-    const initialOffset =
-      ((pagination.initialPage ?? 1) - 1) * pagination.limit;
-    const computedOffset =
-      activeIds.length <= 200
-        ? initialOffset + excludeSlice.length
-        : Math.max(
-            0,
-            initialOffset +
-              pagination.page * pagination.limit -
-              pagination.removedCount -
-              dismissed.size,
-          );
-
-    params.set('page', String(nextPage));
-    params.set('offset', String(computedOffset));
-    params.set('limit', String(pagination.limit));
+    params.set('limit', String(pagination.limit ?? 25));
     if (pagination.feedId) {
       params.set('feedId', pagination.feedId);
     }
     if (pagination.params) {
       for (const [key, value] of Object.entries(pagination.params)) {
+        if (
+          key === 'page' ||
+          key === 'offset' ||
+          key === 'excludeIds' ||
+          key === 'excludeId' ||
+          key === 'cursor'
+        ) {
+          continue;
+        }
         params.set(key, value);
       }
     }
-    if (excludeSlice.length > 0) {
-      params.set('excludeIds', excludeSlice.join(','));
-    }
+    params.set('cursor', pagination.nextCursor);
     return `/api/articles?${params.toString()}`;
   }
 
@@ -503,20 +479,6 @@ export function applyQueuePageResponse(
   const existingSet = new Set([...queue.ids, ...dismissedIds]);
   const appendedIds = incomingIds.filter((id) => !existingSet.has(id));
   const mergedIds = [...queue.ids, ...appendedIds];
-
-  if (pagination.kind === 'articles') {
-    const hasMore =
-      rawArticles.length >= pagination.limit && appendedIds.length > 0;
-    return {
-      ...queue,
-      ids: mergedIds,
-      pagination: {
-        ...pagination,
-        page: rawArticles.length > 0 ? pagination.page + 1 : pagination.page,
-        hasMore,
-      },
-    };
-  }
 
   const rawNextCursor =
     typeof record.nextCursor === 'string' && record.nextCursor.trim()

@@ -135,10 +135,8 @@ describe('stale-queue rejection and cross-page reader queues', () => {
       source: '/inbox',
       pagination: {
         kind: 'articles',
-        hasMore: true,
-        page: 1,
+        nextCursor: 'cursor-inbox-1',
         limit: 25,
-        removedCount: 0,
         params: { unread: '1' },
       },
     });
@@ -196,7 +194,7 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     ).not.toBeNull();
   });
 
-  it('prefetches and appends cross-page /api/articles queues past item 25 while deduplicating IDs', () => {
+  it('prefetches and appends cross-page /api/articles queues with nextCursor while deduplicating IDs', () => {
     const firstPageIds = Array.from(
       { length: 25 },
       (_, idx) => `id-${idx + 1}`,
@@ -206,11 +204,8 @@ describe('stale-queue rejection and cross-page reader queues', () => {
       source: '/inbox',
       pagination: {
         kind: 'articles',
-        hasMore: true,
-        page: 1,
+        nextCursor: 'articles-cursor-1',
         limit: 25,
-        removedCount: 0,
-        initialPage: 1,
         feedId: null,
         params: { unread: '1', snapshotAt: '1700000000000' },
       },
@@ -224,22 +219,23 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(requestUrl).toBeTruthy();
     const parsedUrl = new URL(requestUrl!, 'http://localhost');
     expect(parsedUrl.pathname).toBe('/api/articles');
-    expect(parsedUrl.searchParams.get('page')).toBe('2');
-    expect(parsedUrl.searchParams.get('offset')).toBe('24');
+    expect(parsedUrl.searchParams.get('cursor')).toBe('articles-cursor-1');
+    expect(parsedUrl.searchParams.get('limit')).toBe('25');
     expect(parsedUrl.searchParams.get('unread')).toBe('1');
     expect(parsedUrl.searchParams.get('snapshotAt')).toBe('1700000000000');
-    expect(parsedUrl.searchParams.get('excludeIds')?.split(',')).not.toContain(
-      'id-3',
-    );
+    expect(parsedUrl.searchParams.get('page')).toBeNull();
+    expect(parsedUrl.searchParams.get('offset')).toBeNull();
+    expect(parsedUrl.searchParams.get('excludeIds')).toBeNull();
 
-    // Response includes duplicate `id-25`, dismissed `id-3`, and 24 new items (25 total rows -> hasMore stays true)
+    // Response includes duplicate `id-25`, dismissed `id-3`, and 24 new items plus a fresh cursor
     const secondPageArticles = [
       { id: 'id-25' },
+      { id: 'id-3' },
       ...Array.from({ length: 24 }, (_, idx) => ({ id: `id-${idx + 26}` })),
     ];
     const updated = applyQueuePageResponse(
       queue,
-      { articles: secondPageArticles },
+      { articles: secondPageArticles, nextCursor: 'articles-cursor-2' },
       ['id-3'],
     );
     expect(updated.ids).toHaveLength(49);
@@ -248,19 +244,18 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(updated.ids[48]).toBe('id-49');
     expect(updated.pagination).toMatchObject({
       kind: 'articles',
-      page: 2,
-      hasMore: true,
+      nextCursor: 'articles-cursor-2',
     });
 
-    // Final partial page marks hasMore = false
+    // Final partial page returns nextCursor = null
     const finalQueue = applyQueuePageResponse(updated, {
       articles: [{ id: 'id-50' }, { id: 'id-51' }],
+      nextCursor: null,
     });
     expect(finalQueue.ids.slice(-2)).toEqual(['id-50', 'id-51']);
     expect(finalQueue.pagination).toMatchObject({
       kind: 'articles',
-      page: 3,
-      hasMore: false,
+      nextCursor: null,
     });
     expect(shouldPrefetchReaderQueue(finalQueue, 'id-51')).toBe(false);
   });
@@ -347,5 +342,132 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(filteredRecoveryUrl.searchParams.get('reason')).toBe('hide_on_open');
     expect(filteredRecoveryUrl.searchParams.get('feedId')).toBe('feed-1');
     expect(filteredRecoveryUrl.searchParams.get('q')).toBe('paywall');
+  });
+
+  it('steps past 225 /inbox items after articles/[id]/+page.server.ts marks opened stories read and returns items 226..250 without skips', async () => {
+    const { createTestDb, insertTestArticle, insertTestFeed } =
+      await import('#lib/server/db/test-db.ts');
+    const testDb = createTestDb('feed-me-maybe-reader-queue-250-');
+
+    try {
+      const { load: inboxLoad } = await import('../routes/inbox/+page.server');
+      const { load: articleLoad } =
+        await import('../routes/articles/[id]/+page.server');
+      const { GET } = await import('../routes/api/articles/+server');
+      const { queryGlobalArticlePage } = await import('#lib/server/ranking.ts');
+
+      const db = testDb.db;
+      const now = Date.now();
+      db.prepare(
+        'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+      ).run('hide_on_open', 'false', now);
+
+      const feedIds = Array.from({ length: 10 }, (_, idx) =>
+        insertTestFeed(db, {
+          id: `inbox-feed-${idx + 1}`,
+          title: `Inbox Feed ${idx + 1}`,
+          now,
+        }),
+      );
+
+      for (let i = 1; i <= 250; i += 1) {
+        const feedId = feedIds[(i - 1) % feedIds.length]!;
+        const ts = now - i * 1000;
+        insertTestArticle(db, {
+          id: `inbox-story-${String(i).padStart(3, '0')}`,
+          feedId,
+          title: `Inbox Story ${i}`,
+          heuristicScore: 100 - Math.floor((i - 1) / 10),
+          publishedAt: ts,
+          fetchedAt: ts,
+          read: 0,
+          now,
+        });
+      }
+
+      const inboxData = (await inboxLoad({
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/inbox'),
+      } as never)) as {
+        articles: Array<{ id: string }>;
+        nextCursor: string | null;
+        snapshotAt: number;
+      };
+
+      const expectedFullOrder = [
+        ...queryGlobalArticlePage<{ id: string }>(db, {
+          unreadOnly: true,
+          snapshotAt: inboxData.snapshotAt,
+          limit: 200,
+          offset: 0,
+        }).articles.map((a) => a.id),
+        ...queryGlobalArticlePage<{ id: string }>(db, {
+          unreadOnly: true,
+          snapshotAt: inboxData.snapshotAt,
+          limit: 200,
+          offset: 200,
+        }).articles.map((a) => a.id),
+      ];
+      expect(expectedFullOrder).toHaveLength(250);
+
+      let queue: ReaderQueue = {
+        ids: inboxData.articles.map((a) => a.id),
+        source: '/inbox',
+        pagination: {
+          kind: 'articles',
+          nextCursor: inboxData.nextCursor,
+          limit: 25,
+          feedId: null,
+          params: {
+            unread: '1',
+            snapshotAt: String(inboxData.snapshotAt),
+          },
+        },
+      };
+
+      // Step continuously through items 1..250; articles/[id]/+page.server.ts marks each opened story read
+      // while dismissedIds stays empty (matching articles/[id]/+page.svelte).
+      const dismissedIds: string[] = [];
+      for (let index = 0; index < 250; index += 1) {
+        const currentId = queue.ids[index];
+        expect(currentId).toBe(expectedFullOrder[index]);
+
+        await articleLoad({
+          params: { id: currentId! },
+          locals: { sessionId: 'sess' },
+          url: new URL(
+            `http://localhost/articles/${encodeURIComponent(currentId!)}?mode=app&from=%2Finbox`,
+          ),
+        } as never);
+
+        if (shouldPrefetchReaderQueue(queue, currentId!, dismissedIds)) {
+          const nextUrl = buildQueueNextPageRequest(queue, dismissedIds);
+          expect(nextUrl).toBeTruthy();
+          const parsedNext = new URL(nextUrl!, 'http://localhost');
+          expect(parsedNext.searchParams.get('cursor')).toBeTruthy();
+          expect(parsedNext.searchParams.get('excludeIds')).toBeNull();
+          expect(parsedNext.searchParams.get('offset')).toBeNull();
+
+          const res = await GET({
+            locals: { sessionId: 'sess' },
+            url: parsedNext,
+          } as never);
+          expect(res.status).toBe(200);
+          const payload = await res.json();
+          queue = applyQueuePageResponse(queue, payload, dismissedIds);
+        }
+      }
+
+      expect(queue.ids).toHaveLength(250);
+      expect(queue.ids.slice(225, 250)).toEqual(
+        expectedFullOrder.slice(225, 250),
+      );
+      expect(queue.pagination).toMatchObject({
+        kind: 'articles',
+        nextCursor: null,
+      });
+    } finally {
+      testDb.cleanup();
+    }
   });
 });

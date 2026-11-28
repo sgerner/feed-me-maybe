@@ -53,6 +53,10 @@
     mergeLiveArticles,
   } from '#lib/client/live-articles.ts';
   import {
+    fetchNextArticlesPage,
+    restoreArticlesThroughPage,
+  } from '#lib/client/article-list-pagination.ts';
+  import {
     executeArticleTriage,
     shareArticleLink,
     type TriageAction,
@@ -109,6 +113,7 @@
     articles = $bindable(),
     totalPages = 1,
     initialHasMore,
+    initialNextCursor = undefined,
     initialPage = 1,
     feedId = null,
     loadMoreSearchParams = {},
@@ -130,6 +135,7 @@
     articles: Article[];
     totalPages?: number;
     initialHasMore?: boolean;
+    initialNextCursor?: string | null;
     initialPage?: number;
     feedId?: string | null;
     loadMoreSearchParams?: Record<string, string>;
@@ -332,7 +338,6 @@
         if (liveOnlyArticleIds.has(article.id)) {
           onLiveArticleVisibilityChanged?.(article.id, false);
         } else {
-          removedFromPage++;
           onSnapshotCountDelta?.(-1);
         }
       }
@@ -390,7 +395,7 @@
   }
 
   let page = $state(1);
-  let removedFromPage = $state(0);
+  let nextCursor = $state<string | null>(null);
   let loadingMore = $state(false);
   let loadMoreError = $state(false);
   let hasMore = $state(false);
@@ -566,7 +571,7 @@
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([key, value]) => `${key}=${value}`)
       .join('&');
-    return `${feedId ?? ''}|${initialPage}|${sortedParams}`;
+    return `${feedId ?? ''}|${initialPage}|${initialNextCursor ?? ''}|${sortedParams}`;
   }
 
   $effect(() => {
@@ -576,9 +581,15 @@
 
     const rawSnapshotAt = Number(loadMoreSearchParams.snapshotAt);
     const snapshotAt = Number.isFinite(rawSnapshotAt) ? rawSnapshotAt : null;
-    hasMore = initialHasMore ?? totalPages > 1;
+    nextCursor =
+      typeof initialNextCursor === 'string' && initialNextCursor.trim()
+        ? initialNextCursor.trim()
+        : null;
+    hasMore =
+      initialNextCursor !== undefined
+        ? Boolean(nextCursor)
+        : Boolean(initialHasMore ?? totalPages > 1);
     page = initialPage;
-    removedFromPage = 0;
     loadMoreError = false;
     if (snapshotAt !== lastSnapshotAt) {
       liveOnlyArticleIds.clear();
@@ -744,7 +755,6 @@
                 if (liveOnlyArticleIds.has(articleId)) {
                   onLiveArticleVisibilityChanged?.(articleId, true);
                 } else {
-                  removedFromPage = Math.max(0, removedFromPage - 1);
                   onSnapshotCountDelta?.(1);
                 }
               }
@@ -756,9 +766,7 @@
         if (liveOnlyArticleIds.has(articleId)) {
           onLiveArticleVisibilityChanged?.(articleId, false);
         } else {
-          if (result.mode === 'online') {
-            removedFromPage++;
-          }
+          void result;
           onSnapshotCountDelta?.(-1);
         }
       }
@@ -919,11 +927,9 @@
     }
     return {
       kind: 'articles',
-      hasMore,
-      page,
+      nextCursor: hasMore ? nextCursor : null,
       limit: 25,
-      removedCount: removedFromPage,
-      initialPage,
+      ...(initialPage > 1 ? { initialPage } : {}),
       feedId,
       params: { ...loadMoreSearchParams },
     };
@@ -987,35 +993,6 @@
     void openArticle(article);
   }
 
-  function buildArticlesUrl(options: {
-    page?: number;
-    offset?: number;
-    limit?: number;
-    excludeIds?: string[];
-  }): URL {
-    const url = new URL('/api/articles', window.location.origin);
-    if (options.page !== undefined) {
-      url.searchParams.set('page', String(options.page));
-    }
-    if (options.offset !== undefined) {
-      url.searchParams.set('offset', String(options.offset));
-    }
-    if (options.limit !== undefined) {
-      url.searchParams.set('limit', String(options.limit));
-    }
-    if (feedId) url.searchParams.set('feedId', feedId);
-    for (const [key, value] of Object.entries(loadMoreSearchParams)) {
-      url.searchParams.set(key, String(value));
-    }
-    if (options.excludeIds && options.excludeIds.length > 0) {
-      url.searchParams.set(
-        'excludeIds',
-        options.excludeIds.slice(0, 200).join(','),
-      );
-    }
-    return url;
-  }
-
   async function appendCachedFallbackArticles(): Promise<boolean> {
     try {
       const cached = await getCachedArticles(offlineScope(), {
@@ -1045,48 +1022,42 @@
   }
 
   async function loadMore() {
-    if (loadingMore || !hasMore || Object.keys(pendingArticleIds).length > 0)
+    if (
+      loadingMore ||
+      !hasMore ||
+      !nextCursor ||
+      Object.keys(pendingArticleIds).length > 0
+    )
       return;
     loadingMore = true;
     loadMoreError = false;
+    const requestPaginationKey = buildPaginationKey();
     let advanced = false;
     try {
-      const existingIds = articles.map((article: Article) => article.id);
-      const url = buildArticlesUrl({
-        page: page + 1,
-        offset: Math.max(0, page * 25 - removedFromPage),
-        excludeIds: existingIds,
-      });
-
       const signal =
         typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
           ? AbortSignal.timeout(12_000)
           : undefined;
-      const res = await fetch(url.toString(), signal ? { signal } : undefined);
-      if (res.ok) {
-        const data = await res.json();
-        if (data.articles.length === 0) {
-          hasMore = false;
-          writeReaderQueue();
-        } else {
-          const seen = new SvelteSet(
-            articles.map((article: Article) => article.id),
-          );
-          const nextArticles = (data.articles as Article[]).filter(
-            (article) => {
-              if (seen.has(article.id)) return false;
-              seen.add(article.id);
-              return true;
-            },
-          );
-          articles = [...articles, ...nextArticles];
-          page += 1;
-          advanced = true;
-          if (data.articles.length < 25) hasMore = false;
-          writeReaderQueue();
-        }
+      const result = await fetchNextArticlesPage({
+        articles,
+        page,
+        nextCursor,
+        origin: window.location.origin,
+        feedId,
+        searchParams: loadMoreSearchParams,
+        signal,
+      });
+      if (requestPaginationKey !== buildPaginationKey()) return;
+
+      if (result.ok) {
+        articles = result.articles;
+        page = result.page;
+        nextCursor = result.nextCursor;
+        hasMore = result.hasMore;
+        advanced = result.advanced;
+        writeReaderQueue();
       } else {
-        console.error('Failed to load more articles', res.status);
+        console.error('Failed to load more articles', result.status);
         loadMoreError = true;
         await appendCachedFallbackArticles();
       }
@@ -1371,50 +1342,29 @@
 
       isRestoringScroll = true;
       try {
-        if (restoreState.page > page && hasMore) {
-          const pagesNeeded = restoreState.page - page;
-          const fetchLimit = Math.min(200, pagesNeeded * 25);
-          const url = buildArticlesUrl({
-            page: page + 1,
-            offset: Math.max(0, page * 25 - removedFromPage),
-            limit: fetchLimit,
-            excludeIds: articles.map((article: Article) => article.id),
+        if (restoreState.page > page && hasMore && nextCursor) {
+          const restored = await restoreArticlesThroughPage({
+            articles,
+            page,
+            targetPage: restoreState.page,
+            hasMore,
+            nextCursor,
+            origin: window.location.origin,
+            feedId,
+            searchParams: loadMoreSearchParams,
+            createSignal: () =>
+              typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+                ? AbortSignal.timeout(12_000)
+                : undefined,
           });
-          const signal =
-            typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-              ? AbortSignal.timeout(12_000)
-              : undefined;
-          try {
-            const res = await fetch(
-              url.toString(),
-              signal ? { signal } : undefined,
-            );
-            if (res.ok) {
-              const data = await res.json();
-              const seen = new SvelteSet(
-                articles.map((article: Article) => article.id),
-              );
-              const nextArticles = (data.articles as Article[]).filter(
-                (article) => {
-                  if (seen.has(article.id)) return false;
-                  seen.add(article.id);
-                  return true;
-                },
-              );
-              if (nextArticles.length > 0) {
-                articles = [...articles, ...nextArticles];
-                page = Math.min(
-                  restoreState.page,
-                  page + Math.max(1, Math.ceil(data.articles.length / 25)),
-                );
-              }
-              if (data.articles.length < fetchLimit) {
-                hasMore = false;
-              }
-            }
-          } catch {
+          articles = restored.articles;
+          page = restored.page;
+          nextCursor = restored.nextCursor;
+          hasMore = restored.hasMore;
+          if (restored.error) {
             loadMoreError = true;
           }
+          writeReaderQueue();
         }
         await tick();
         scrollContainerEl.scrollTop = restoreState.scrollTop;

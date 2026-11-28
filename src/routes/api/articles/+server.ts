@@ -3,9 +3,14 @@ import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import {
+  ArticleCursorError,
+  decodeArticleCursor,
   parseArticleSort,
-  queryGlobalArticleRanking,
+  parseStrictArticleSort,
+  queryGlobalArticlePage,
   queryGlobalArticleRankingByIds,
+  type ArticleCursor,
+  type ArticleSort,
 } from '#lib/server/ranking.ts';
 
 export const GET: RequestHandler = async ({ locals, url }) => {
@@ -20,7 +25,8 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   );
   const feedId = url.searchParams.get('feedId');
   const unreadOnly = url.searchParams.get('unread') === '1';
-  const sort = parseArticleSort(url.searchParams.get('sort'));
+  const rawSort = url.searchParams.get('sort');
+  const rawCursor = url.searchParams.get('cursor');
   const requestedIds = url.searchParams.getAll('id');
   const isArticleIdRequest = requestedIds.length > 0;
   const rawLimit = url.searchParams.get('limit');
@@ -49,50 +55,65 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     excludeIds.length > 0 ? Math.max(0, offset - excludeIds.length) : offset;
 
   const rawSnapshotAt = url.searchParams.get('snapshotAt');
-  const snapshotAt =
-    rawSnapshotAt && /^\d{1,13}$/.test(rawSnapshotAt)
+  const parsedSnapshotAt =
+    rawSnapshotAt !== null && /^\d{1,15}$/.test(rawSnapshotAt)
       ? Number(rawSnapshotAt)
       : undefined;
+  const snapshotAt =
+    parsedSnapshotAt !== undefined && Number.isSafeInteger(parsedSnapshotAt)
+      ? parsedSnapshotAt
+      : undefined;
 
-  if (feedId && !isArticleIdRequest) {
-    return Response.json({
-      articles: getFeedArticles({
-        feedId,
-        page,
-        limit,
-        offset: effectiveOffset,
-        unreadOnly,
-        sort,
-        snapshotAt:
-          snapshotAt !== undefined && Number.isSafeInteger(snapshotAt)
-            ? snapshotAt
-            : undefined,
-        excludeIds,
-      }).articles,
-    });
+  let sort: ArticleSort;
+  let decodedCursor: ArticleCursor | undefined;
+  if (rawCursor !== null) {
+    try {
+      sort = parseStrictArticleSort(rawSort);
+      decodedCursor = decodeArticleCursor(rawCursor, sort);
+      if (
+        rawSnapshotAt !== null &&
+        rawSnapshotAt !== '' &&
+        snapshotAt !== decodedCursor.snapshotAt
+      ) {
+        throw new ArticleCursorError(
+          'Cursor snapshot does not match requested snapshotAt',
+        );
+      }
+    } catch (err: unknown) {
+      return Response.json(
+        {
+          error:
+            err instanceof ArticleCursorError
+              ? err.message
+              : 'Invalid article cursor',
+        },
+        { status: 400 },
+      );
+    }
+  } else {
+    sort = parseArticleSort(rawSort);
   }
-
-  let whereClause = feedId
-    ? 'a.hidden = 0 AND a.thumbs_down = 0'
-    : 'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0';
-  const params: unknown[] = [];
 
   const category = url.searchParams.get('category');
-  if (category) {
-    whereClause += ' AND TRIM(f.category) = ?';
-    params.push(category);
-  }
-
-  if (unreadOnly) {
-    whereClause += ' AND a.read = 0';
-  }
-
-  if (feedId) {
-    whereClause += ' AND a.feed_id = ?';
-    params.push(feedId);
-  }
 
   if (isArticleIdRequest) {
+    let whereClause = feedId
+      ? 'a.hidden = 0 AND a.thumbs_down = 0'
+      : 'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0';
+    const params: unknown[] = [];
+
+    if (category) {
+      whereClause += ' AND TRIM(f.category) = ?';
+      params.push(category);
+    }
+    if (unreadOnly) {
+      whereClause += ' AND a.read = 0';
+    }
+    if (feedId) {
+      whereClause += ' AND a.feed_id = ?';
+      params.push(feedId);
+    }
+
     const articleIds = Array.from(
       new Set(requestedIds.filter((id) => id.length > 0 && id.length <= 128)),
     ).slice(0, 100);
@@ -105,27 +126,58 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         articleIds,
         sort,
       ),
+      nextCursor: null,
     });
   }
 
-  if (snapshotAt !== undefined && Number.isSafeInteger(snapshotAt)) {
-    whereClause += ' AND a.fetched_at <= ?';
-    params.push(snapshotAt);
+  const effectiveSnapshotAt =
+    decodedCursor?.snapshotAt ?? snapshotAt ?? Date.now();
+
+  if (feedId) {
+    try {
+      const feedResult = getFeedArticles({
+        feedId,
+        page,
+        limit,
+        offset: effectiveOffset,
+        unreadOnly,
+        sort,
+        snapshotAt: effectiveSnapshotAt,
+        cursor: decodedCursor,
+        excludeIds,
+      });
+      return Response.json({
+        articles: feedResult.articles,
+        nextCursor: feedResult.nextCursor,
+      });
+    } catch (err: unknown) {
+      if (err instanceof ArticleCursorError) {
+        return Response.json({ error: err.message }, { status: 400 });
+      }
+      throw err;
+    }
   }
 
-  if (excludeIds.length > 0) {
-    whereClause += ` AND a.id NOT IN (${excludeIds.map(() => '?').join(', ')})`;
-    params.push(...excludeIds);
+  try {
+    const pageResult = queryGlobalArticlePage(db, {
+      category: category ?? undefined,
+      unreadOnly,
+      sort,
+      snapshotAt: effectiveSnapshotAt,
+      cursor: decodedCursor,
+      limit,
+      offset: effectiveOffset,
+      excludeIds,
+    });
+
+    return Response.json({
+      articles: pageResult.articles,
+      nextCursor: pageResult.nextCursor,
+    });
+  } catch (err: unknown) {
+    if (err instanceof ArticleCursorError) {
+      return Response.json({ error: err.message }, { status: 400 });
+    }
+    throw err;
   }
-
-  const articles = queryGlobalArticleRanking(
-    db,
-    whereClause,
-    params,
-    limit,
-    effectiveOffset,
-    sort,
-  );
-
-  return Response.json({ articles });
 };

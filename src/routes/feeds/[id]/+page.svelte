@@ -54,6 +54,8 @@
       feedId: string;
       page: number;
       totalPages: number;
+      initialHasMore?: boolean;
+      nextCursor?: string | null;
       hiddenContentLimit?: number | null;
       showHiddenContent?: boolean;
       unreadOnly?: boolean;
@@ -757,6 +759,9 @@
     <ArticleList
       bind:articles
       totalPages={pageData.totalPages}
+      initialPage={pageData.page}
+      initialHasMore={pageData.initialHasMore}
+      initialNextCursor={pageData.nextCursor}
       feedId={pageData.feedId}
       liveUpdates={!pageData.showHiddenContent}
       {loadMoreSearchParams}

@@ -42,6 +42,8 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     totalPages: articlePage.totalPages,
     totalArticles: articlePage.totalArticles,
     hiddenContentLimit: articlePage.hiddenContentLimit,
+    initialHasMore: articlePage.hasMore,
+    nextCursor: articlePage.nextCursor,
     showHiddenContent,
     unreadOnly,
     sort,

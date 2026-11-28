@@ -38,6 +38,8 @@
       articles: Article[];
       totalPages: number;
       totalArticles: number;
+      initialHasMore?: boolean;
+      nextCursor?: string | null;
       category: string;
       sort?: ArticleSort;
       snapshotAt: number;
@@ -211,6 +213,8 @@
     <ArticleList
       bind:articles
       totalPages={data.totalPages}
+      initialHasMore={data.initialHasMore}
+      initialNextCursor={data.nextCursor}
       liveUpdates
       onLiveArticlesAdded={addLiveUnreadArticles}
       onLiveArticleVisibilityChanged={updateLiveUnreadVisibility}

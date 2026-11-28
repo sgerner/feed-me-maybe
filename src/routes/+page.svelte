@@ -25,6 +25,7 @@
       sort?: ArticleSort;
       articles: Article[];
       initialHasMore: boolean;
+      nextCursor?: string | null;
       page: number;
       snapshotAt: number;
     };
@@ -105,6 +106,7 @@
     <ArticleList
       bind:articles
       initialHasMore={pageData.initialHasMore}
+      initialNextCursor={pageData.nextCursor}
       initialPage={pageData.page}
       liveUpdates
       {loadMoreSearchParams}

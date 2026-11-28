@@ -388,4 +388,160 @@ describe('feed article queries', () => {
     };
     expect(excluded.articles.map((a) => a.id)).toEqual(['f1-old-unread']);
   });
+
+  it('matches /?page=2 prolific feed_rank 6..10 via Page 1 cursor, supports single-feed cursors, and returns 400 on invalid cursors', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { GET } = await import('../../../routes/api/articles/+server');
+    const { load: homeLoad } = await import('../../../routes/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('prolific-api', 'https://prolific.example/rss', 'Prolific', now, now);
+    for (let f = 1; f <= 25; f += 1) {
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        `other-${f}`,
+        `https://other-${f}.example/rss`,
+        `Other ${f}`,
+        now,
+        now,
+      );
+    }
+
+    // 10 prolific items: p-1..p-5 score 100..96 (effective 100, 96.5, 93, 89.5, 86 -> Page 1)
+    // p-6..p-10 score 95..91 -> feed_rank 6..10 -> effective 82.5, 79, 78, 77, 76 -> Page 2!
+    for (let i = 1; i <= 10; i += 1) {
+      const ts = now - i * 1000;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, heuristic_score, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'prolific-api', ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        `p-${i}`,
+        `https://prolific.example/${i}`,
+        `Prolific ${i}`,
+        101 - i,
+        ts,
+        ts,
+        now,
+        now,
+      );
+    }
+    // 20 other-1..20 score 85 (Page 1 slots 6..25) and 5 other-21..25 score 80 (Page 2 between p-6=82.5 and p-7..10=79..76)
+    for (let f = 1; f <= 25; f += 1) {
+      const score = f <= 20 ? 85 : 80;
+      const ts = now - (20 + f) * 1000;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, heuristic_score, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        `o-${f}`,
+        `other-${f}`,
+        `https://other-${f}.example/story`,
+        `Other ${f}`,
+        score,
+        ts,
+        ts,
+        now,
+        now,
+      );
+    }
+
+    const ssrPage2 = (await homeLoad({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/?page=2'),
+    } as never)) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+
+    const page1Res = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL(`http://localhost/api/articles?limit=25&snapshotAt=${now}`),
+    } as never);
+    expect(page1Res.status).toBe(200);
+    const page1 = (await page1Res.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(page1.articles).toHaveLength(25);
+    expect(page1.nextCursor).toBeTruthy();
+
+    const page2Res = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/api/articles?limit=25&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+      ),
+    } as never);
+    expect(page2Res.status).toBe(200);
+    const page2 = (await page2Res.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+
+    expect(page2.articles.map((a) => a.id)).toEqual([
+      'p-6',
+      'o-21',
+      'o-22',
+      'o-23',
+      'o-24',
+      'o-25',
+      'p-7',
+      'p-8',
+      'p-9',
+      'p-10',
+    ]);
+    expect(page2.articles.map((a) => a.id)).toEqual(
+      ssrPage2.articles.map((a) => a.id),
+    );
+    expect(page2.nextCursor).toBeNull();
+
+    // Single-feed cursor pagination across ranked, newest, and oldest
+    for (const sort of ['ranked', 'newest', 'oldest'] as const) {
+      const seenFeedIds: string[] = [];
+      let cursor: string | null = null;
+      do {
+        const params = new URLSearchParams({
+          feedId: 'prolific-api',
+          limit: '4',
+          sort,
+        });
+        if (cursor) params.set('cursor', cursor);
+        else params.set('snapshotAt', String(now));
+        const res = await GET({
+          locals: { sessionId: 'sess' },
+          url: new URL(`http://localhost/api/articles?${params.toString()}`),
+        } as never);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          articles: Array<{ id: string }>;
+          nextCursor: string | null;
+        };
+        seenFeedIds.push(...body.articles.map((a) => a.id));
+        cursor = body.nextCursor;
+      } while (cursor);
+
+      const expected = Array.from({ length: 10 }, (_, idx) => `p-${idx + 1}`);
+      expect(seenFeedIds).toEqual(
+        sort === 'oldest' ? [...expected].reverse() : expected,
+      );
+    }
+
+    // HTTP 400 on malformed, empty, sort-mismatched, and snapshot-mismatched cursors
+    for (const badQuery of [
+      'cursor=!!!malformed!!!',
+      'cursor=',
+      `sort=newest&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+      `sort=invalid&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+      `snapshotAt=${now + 1}&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+    ]) {
+      const badRes = await GET({
+        locals: { sessionId: 'sess' },
+        url: new URL(`http://localhost/api/articles?${badQuery}`),
+      } as never);
+      expect(badRes.status).toBe(400);
+    }
+  });
 });
