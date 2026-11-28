@@ -33,7 +33,9 @@
     getCachedArticles,
     type OfflineArticle,
     type OfflineMutationType,
+    type OfflineOutboxChangeDetail,
     installOfflineSync,
+    OFFLINE_OUTBOX_CHANGE_EVENT,
     retryBlockedOfflineMutations,
   } from '#lib/offline/index.ts';
 
@@ -272,6 +274,7 @@
     offlineState = 'syncing';
     try {
       const result = await retryBlockedOfflineMutations(scope);
+      syncing = false;
       applyOfflineStatus(
         result.remaining,
         result.blocked > 0 || result.conflicts > 0,
@@ -384,20 +387,38 @@
     if (typeof window === 'undefined' || !sessionId) return;
 
     const scope = userId;
+    const normalizedScope = scope.trim();
     const refresh = () => void refreshOfflineStatus(scope);
     const handleOffline = () => {
       offlineState = 'offline';
       refresh();
     };
+    const handleOutboxChange = (event: Event) => {
+      const detail = (
+        event as CustomEvent<Partial<OfflineOutboxChangeDetail> | undefined>
+      ).detail;
+      if (detail?.scope && detail.scope !== normalizedScope) return;
+      if (typeof detail?.pendingCount === 'number') {
+        syncNeedsSignIn = Boolean(detail.needsSignIn);
+        applyOfflineStatus(detail.pendingCount, Boolean(detail.blocked));
+        return;
+      }
+      refresh();
+    };
 
     window.addEventListener('online', refresh);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener(OFFLINE_OUTBOX_CHANGE_EVENT, handleOutboxChange);
     const statusInterval = window.setInterval(refresh, 15_000);
     refresh();
 
     return () => {
       window.removeEventListener('online', refresh);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener(
+        OFFLINE_OUTBOX_CHANGE_EVENT,
+        handleOutboxChange,
+      );
       window.clearInterval(statusInterval);
     };
   });
@@ -1405,7 +1426,9 @@
               ></span>
               <span>
                 {#if offlineState === 'offline'}
-                  Offline · cached
+                  Offline · {queuedActions > 0
+                    ? `${queuedActions} queued`
+                    : 'cached'}
                 {:else if offlineState === 'blocked'}
                   Sync needs attention
                 {:else if offlineState === 'queued'}
@@ -1451,19 +1474,21 @@
 
     {#if offlineState !== 'online'}
       <div
-        class="bg-surface-900 px-3 py-1 text-center text-xs text-surface-200 md:hidden"
+        class="mobile-status-strip bg-surface-900 px-3 py-1 text-center text-xs text-surface-200 md:hidden {isArticleView
+          ? 'bottom-[calc(var(--fmm-reader-bar-height)+1px+env(safe-area-inset-bottom))]'
+          : 'bottom-[calc(var(--fmm-mobile-nav-height)+env(safe-area-inset-bottom))]'}"
         role="status"
         inert={isMobileViewport && sidebarOpen}
       >
         {#if offlineState === 'blocked'}
           <span>Sync needs attention</span>
           {#if syncNeedsSignIn}
-            <a class="ml-2 underline underline-offset-2" href="/login"
+            <a class="px-1.5 py-1 underline underline-offset-2" href="/login"
               >Sign in</a
             >
           {:else}
             <button
-              class="ml-2 underline underline-offset-2"
+              class="px-1.5 py-1 underline underline-offset-2"
               type="button"
               disabled={syncing || isOffline()}
               onclick={retryOfflineActions}
@@ -1472,12 +1497,14 @@
             </button>
           {/if}
         {:else if offlineState === 'syncing'}
-          Syncing…
+          <span>Syncing…</span>
         {:else}
-          {offlineState === 'offline'
-            ? 'Offline'
-            : 'Online'}{#if queuedActions > 0}
-            · {queuedActions} queued{/if}
+          <span
+            >{offlineState === 'offline' ? 'Offline' : 'Online'}{queuedActions >
+            0
+              ? ` · ${queuedActions} queued`
+              : ''}</span
+          >
         {/if}
       </div>
     {/if}
@@ -1715,9 +1742,13 @@
     {#if !cachedArticle}
       <!-- Toast container -->
       <div
-        class="app-toasts fixed right-5 z-50 flex max-h-[50dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto md:bottom-5 {isArticleView
-          ? 'bottom-[calc(var(--fmm-reader-bar-height)+0.75rem+env(safe-area-inset-bottom))]'
-          : 'bottom-[calc(var(--fmm-mobile-nav-height)+1.25rem+env(safe-area-inset-bottom))]'}"
+        class="app-toasts fixed right-5 z-50 flex max-h-[50dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto {isArticleView
+          ? offlineState !== 'online'
+            ? 'bottom-[calc(var(--fmm-reader-bar-height)+var(--fmm-mobile-status-height)+0.75rem+env(safe-area-inset-bottom))]'
+            : 'bottom-[calc(var(--fmm-reader-bar-height)+0.75rem+env(safe-area-inset-bottom))]'
+          : offlineState !== 'online'
+            ? 'bottom-[calc(var(--fmm-mobile-nav-height)+var(--fmm-mobile-status-height)+1.25rem+env(safe-area-inset-bottom))]'
+            : 'bottom-[calc(var(--fmm-mobile-nav-height)+1.25rem+env(safe-area-inset-bottom))]'} md:bottom-5"
         aria-live="polite"
         aria-atomic="false"
       >

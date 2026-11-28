@@ -640,22 +640,15 @@ function latestServerStateMutationAt(articleId: string): number {
          AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0`,
     )
     .get(articleId) as { latest: number | null } | undefined;
-  const articleRow = db
+  const clearedRow = db
     .prepare(
-      `SELECT MAX(
-                COALESCE(read_at, 0),
-                COALESCE(saved_at, 0),
-                COALESCE(hidden_at, 0),
-                COALESCE(rejected_at, 0)
-              ) AS latest
-       FROM articles
-       WHERE id = ?`,
+      'SELECT COALESCE(cleared_at, 0) AS latest FROM articles WHERE id = ?',
     )
     .get(articleId) as { latest: number | null } | undefined;
   return Math.max(
     Number(historyRow?.latest || 0),
     Number(interactionRow?.latest || 0),
-    Number(articleRow?.latest || 0),
+    Number(clearedRow?.latest || 0),
   );
 }
 

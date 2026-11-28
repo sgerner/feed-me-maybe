@@ -237,6 +237,46 @@ export async function replayMutationBatch(
   };
 }
 
+export const OFFLINE_OUTBOX_CHANGE_EVENT = 'feed-me-maybe:outbox-change';
+
+export interface OfflineOutboxChangeDetail {
+  scope: string;
+  pendingCount: number;
+  blocked: boolean;
+  needsSignIn: boolean;
+}
+
+function emitOutboxChange(scope: string, mutations: OfflineMutation[]): void {
+  if (
+    typeof window === 'undefined' ||
+    typeof window.dispatchEvent !== 'function' ||
+    typeof CustomEvent === 'undefined'
+  ) {
+    return;
+  }
+  const pendingCount = mutations.filter(
+    (mutation) =>
+      mutation.state === 'pending' || mutation.state === 'processing',
+  ).length;
+  const blocked = mutations.some(
+    (mutation) => mutation.state === 'blocked' || mutation.state === 'conflict',
+  );
+  const needsSignIn = mutations.some(
+    (mutation) =>
+      mutation.state === 'blocked' && mutation.blockedStatus === 401,
+  );
+  window.dispatchEvent(
+    new CustomEvent<OfflineOutboxChangeDetail>(OFFLINE_OUTBOX_CHANGE_EVENT, {
+      detail: {
+        scope,
+        pendingCount,
+        blocked,
+        needsSignIn,
+      },
+    }),
+  );
+}
+
 function createId(prefix: string): string {
   const uuid = globalThis.crypto?.randomUUID?.();
   return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
@@ -246,12 +286,21 @@ export function requeueBlockedMutations(
   mutations: OfflineMutation[],
   now = Date.now(),
 ): OfflineMutation[] {
+  const conflictQueuedAt = Math.max(
+    now,
+    ...mutations
+      .filter((mutation) => mutation.state === 'conflict')
+      .map((mutation) => mutation.queuedAt + 1),
+  );
   return mutations.map((mutation) =>
     mutation.state === 'blocked' || mutation.state === 'conflict'
       ? {
           ...mutation,
           ...(mutation.state === 'conflict'
-            ? { idempotencyKey: createId('offline-idempotency') }
+            ? {
+                idempotencyKey: createId('offline-idempotency'),
+                queuedAt: conflictQueuedAt,
+              }
             : {}),
           attempts: 0,
           nextAttemptAt: now,
@@ -265,24 +314,32 @@ export function requeueBlockedMutations(
 }
 
 async function retryUnauthorizedMutations(userScope: string): Promise<void> {
-  const mutations = await getOfflineMutations(userScope);
+  const scope = normalizeOfflineScope(userScope);
+  const mutations = await getOfflineMutations(scope);
   const unauthorized = mutations.filter(
     (mutation) =>
       mutation.state === 'blocked' && mutation.blockedStatus === 401,
   );
   if (unauthorized.length === 0) return;
+  const retryTime = Date.now();
+  const nextMutations = mutations.map((mutation) =>
+    mutation.state === 'blocked' && mutation.blockedStatus === 401
+      ? {
+          ...mutation,
+          attempts: 0,
+          nextAttemptAt: retryTime,
+          state: 'pending' as const,
+          processingAt: undefined,
+          lastError: undefined,
+          blockedStatus: undefined,
+        }
+      : mutation,
+  );
   await putRecords(
     'outbox',
-    unauthorized.map((mutation) => ({
-      ...mutation,
-      attempts: 0,
-      nextAttemptAt: Date.now(),
-      state: 'pending',
-      processingAt: undefined,
-      lastError: undefined,
-      blockedStatus: undefined,
-    })),
+    nextMutations.filter((mutation, index) => mutation !== mutations[index]),
   );
+  emitOutboxChange(scope, nextMutations);
 }
 
 function normalizeVisibleArticleIds(value: string[] | undefined): string[] {
@@ -401,6 +458,7 @@ export async function enqueueOfflineMutation(
     await replaceRecords('outbox', next, removed);
     await putMetaValue(`outbox-sequence:${scope}`, nextSequence);
     await applyMutationToCachedArticle(scope, articleId, input.type);
+    emitOutboxChange(scope, next);
     void requestOfflineBackgroundSync(scope);
     return mutation;
   });
@@ -479,6 +537,7 @@ async function replayScopedMutations(
   if (result.synced > 0) {
     await putMetaValue(`outbox-last-synced:${scope}`, currentTime);
   }
+  emitOutboxChange(scope, remaining);
   const nextAttemptAt =
     remaining
       .filter((mutation) => mutation.state === 'pending')
@@ -509,11 +568,14 @@ export async function retryBlockedOfflineMutations(
   const scope = normalizeOfflineScope(userScope);
   const now = options.now ?? Date.now();
   const mutations = await getOfflineMutations(scope);
-  const blocked = mutations.filter(
-    (mutation) => mutation.state === 'blocked' || mutation.state === 'conflict',
+  const nextMutations = requeueBlockedMutations(mutations, now);
+  const requeued = nextMutations.filter(
+    (mutation, index) => mutation !== mutations[index],
   );
-  const requeued = requeueBlockedMutations(blocked, now);
   await putRecords('outbox', requeued);
+  if (requeued.length > 0) {
+    emitOutboxChange(scope, nextMutations);
+  }
   return replayOfflineMutations(scope, { ...options, now });
 }
 

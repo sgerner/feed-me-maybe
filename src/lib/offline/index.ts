@@ -13,7 +13,9 @@ export {
   enqueueOfflineMutation,
   getOfflineSyncStatus,
   installOfflineSync,
+  OFFLINE_OUTBOX_CHANGE_EVENT,
   retryBlockedOfflineMutations,
+  type OfflineOutboxChangeDetail,
 } from './outbox';
 export { applyMutationToArticle, matchesOfflineVisibility } from './state';
 export type {
