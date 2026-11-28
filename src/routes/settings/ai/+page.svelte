@@ -117,6 +117,21 @@
     !modelSuggestionsDismissed && filteredModels.length > 0,
   );
 
+  function isLoopbackBaseUrl(value: string | null | undefined): boolean {
+    if (!value) return false;
+    try {
+      const parsed = new URL(value.trim());
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return false;
+      }
+      if (parsed.username || parsed.password) return false;
+      const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+    } catch {
+      return false;
+    }
+  }
+
   function applyConfigData(data: Record<string, any>) {
     aiEnabled = data.aiEnabled !== false;
     aiConfigured = Boolean(data.aiConfigured);
@@ -137,20 +152,23 @@
       configs.find((item: { enabled?: number }) => item.enabled) ?? configs[0];
     hasSavedConfig = Boolean(cfg);
     savedConfigModelUnavailable = Boolean(cfg && cfg.model_available === false);
-    savedConfigMissingCredentials = Boolean(cfg && !cfg.has_api_key);
+    savedConfigMissingCredentials = Boolean(
+      cfg && !cfg.has_api_key && !isLoopbackBaseUrl(cfg.custom_base_url),
+    );
     savedProviderId = cfg?.provider_id ?? '';
     hasSavedCredential = Boolean(cfg?.has_api_key);
     selectedProviderId = cfg?.provider_id ?? '';
-    selectedModelId = cfg?.model_id ?? '';
     customBaseUrl = cfg?.custom_base_url ?? '';
+    const savedModelId = cfg?.model_id ?? '';
     const currentProvider = providers.find(
       (provider) => provider.id === selectedProviderId,
     );
-    customModelId =
-      customBaseUrl &&
-      !currentProvider?.models.some((model) => model.id === selectedModelId)
-        ? selectedModelId
-        : '';
+    const isCatalogModel = Boolean(
+      savedModelId &&
+      currentProvider?.models.some((model) => model.id === savedModelId),
+    );
+    selectedModelId = isCatalogModel ? savedModelId : '';
+    customModelId = !isCatalogModel && currentProvider ? savedModelId : '';
     envConfig = {};
   }
 
@@ -167,15 +185,10 @@
     selectedProvider?.models.find((m) => m.id === selectedModelId),
   );
   const effectiveModelId = $derived(
-    customBaseUrl.trim() && customModelId.trim()
-      ? customModelId.trim()
-      : selectedModelId,
+    customModelId.trim() ? customModelId.trim() : selectedModelId,
   );
   const hasUsableSelection = $derived(
-    Boolean(
-      selectedProvider &&
-      (selectedModel || (customBaseUrl.trim() && customModelId.trim())),
-    ),
+    Boolean(selectedProvider && (selectedModel || customModelId.trim())),
   );
 
   async function loadProviders() {
@@ -751,7 +764,7 @@
           </div>
           <div class="flex-1">
             <h3 class="text-xl font-bold text-white">
-              {customModelId.trim() && customBaseUrl.trim()
+              {customModelId.trim()
                 ? customModelId.trim()
                 : (selectedModel?.name ??
                   (effectiveModelId || selectedProvider.name))}
@@ -762,22 +775,23 @@
                 : ''}
             </p>
 
-            <div class="mt-3 flex flex-wrap gap-2">
-              {#if selectedModel}<span
-                  class="badge variant-soft-surface text-[10px]"
+            {#if selectedModel && !customModelId.trim()}
+              <div class="mt-3 flex flex-wrap gap-2">
+                <span class="badge variant-soft-surface text-[10px]"
                   >{selectedModel.contextWindow.toLocaleString()} tokens</span
-                >{/if}
-              {#if selectedModel?.reasoning}<span
-                  class="badge variant-soft-primary text-[10px]">Reasoning</span
-                >{/if}
-              {#if selectedModel?.toolCall}<span
-                  class="badge variant-soft-secondary text-[10px]">Tools</span
-                >{/if}
-              {#if selectedModel}<span
-                  class="badge variant-soft-tertiary text-[10px]"
+                >
+                {#if selectedModel.reasoning}<span
+                    class="badge variant-soft-primary text-[10px]"
+                    >Reasoning</span
+                  >{/if}
+                {#if selectedModel.toolCall}<span
+                    class="badge variant-soft-secondary text-[10px]">Tools</span
+                  >{/if}
+                <span class="badge variant-soft-tertiary text-[10px]"
                   >${selectedModel.inputPrice}/1M in</span
-                >{/if}
-            </div>
+                >
+              </div>
+            {/if}
           </div>
           <button
             type="button"
@@ -818,14 +832,16 @@
                 autocomplete="new-password"
                 placeholder={hasSavedCredential
                   ? 'Stored securely — leave blank to keep'
-                  : 'Enter provider API key'}
+                  : isLoopbackBaseUrl(customBaseUrl)
+                    ? 'Optional for loopback endpoints'
+                    : 'Enter provider API key'}
                 aria-describedby="ai-credential-help"
               />
             </label>
             <p id="ai-credential-help" class="text-xs opacity-60">
               Credentials are encrypted on this server. Saving with a blank
               field keeps an existing credential; a new configuration needs a
-              key.
+              key unless using a loopback URL.
             </p>
           {:else}
             <div class="grid gap-4 sm:grid-cols-1">
@@ -841,7 +857,9 @@
                     autocomplete="new-password"
                     placeholder={hasSavedCredential
                       ? 'Stored securely — leave blank to keep'
-                      : 'Enter value...'}
+                      : isLoopbackBaseUrl(customBaseUrl)
+                        ? 'Optional for loopback endpoints'
+                        : 'Enter value...'}
                   />
                 </label>
               {/each}

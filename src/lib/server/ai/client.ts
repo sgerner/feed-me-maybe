@@ -71,13 +71,14 @@ export function parseLlmJsonObject(result: string): unknown {
   throw new Error('AI provider returned invalid JSON');
 }
 
-interface AiClientConfig {
+export interface AiClientConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
   providerId?: string;
   defaultHeaders?: Record<string, string>;
   supportsTemperature?: boolean;
+  allowLoopback?: boolean;
 }
 
 function normalizeText(value: string, limit: number): string {
@@ -202,6 +203,7 @@ export function createAiClient(config: AiClientConfig) {
     providerId = '',
     defaultHeaders = {},
     supportsTemperature = true,
+    allowLoopback = false,
   } = config;
   const isDeepSeek =
     providerId.toLowerCase() === 'deepseek' ||
@@ -241,19 +243,26 @@ export function createAiClient(config: AiClientConfig) {
       ? AbortSignal.any([timeoutSignal, options.signal])
       : timeoutSignal;
 
+    const trimmedApiKey = apiKey.trim();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(trimmedApiKey ? { Authorization: `Bearer ${trimmedApiKey}` } : {}),
+      ...defaultHeaders,
+    };
+
     const { response: res } = await fetchSafe(
       endpoint,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-          ...defaultHeaders,
-        },
+        headers,
         body: JSON.stringify(requestBody),
         signal,
       },
-      { maxRedirects: 0, maxBytes: MAX_JSON_RESPONSE_BYTES },
+      {
+        maxRedirects: 0,
+        maxBytes: MAX_JSON_RESPONSE_BYTES,
+        allowLoopback,
+      },
     );
 
     if (!res.ok) {

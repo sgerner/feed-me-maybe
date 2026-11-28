@@ -2,7 +2,11 @@ import type { RequestHandler } from './$types';
 import { encrypt } from '#lib/server/ai/crypto.ts';
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
-import { assertPublicNetworkUrl, SafeFetchError } from '#lib/server/network.ts';
+import {
+  assertPublicNetworkUrl,
+  isLoopbackUrl,
+  SafeFetchError,
+} from '#lib/server/network.ts';
 import { getProvider } from '#lib/server/ai/models-dev.ts';
 import {
   enqueueAiBackfill,
@@ -12,6 +16,7 @@ import { wakePoller } from '#lib/server/poller.ts';
 import {
   decryptProviderCredentials,
   hasProviderCredentials,
+  hasUsableProviderAuth,
 } from '#lib/server/ai/credentials.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
@@ -24,12 +29,6 @@ function isValidCustomModelId(value: string): boolean {
       return code <= 0x20 || code === 0x7f;
     })
   );
-}
-
-function isLoopbackHttpHost(url: URL): boolean {
-  if (url.protocol !== 'http:') return false;
-  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
 }
 
 export const POST: RequestHandler = async ({ request, locals }) => {
@@ -71,9 +70,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       | undefined;
     if (
       !activeConfig ||
-      !hasProviderCredentials(
+      !hasUsableProviderAuth(
         activeConfig.api_key_encrypted,
         activeConfig.api_key_nonce,
+        activeConfig.custom_base_url,
       )
     ) {
       return Response.json(
@@ -215,20 +215,15 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
 
   const provider = await getProvider(providerIdValue);
-  const isCustomModel =
-    typeof customBaseUrl === 'string' && customBaseUrl.trim().length > 0;
-  if (
-    !provider ||
-    (isCustomModel
-      ? !isValidCustomModelId(modelIdValue)
-      : !provider.models.some((model) => model.id === modelIdValue))
-  ) {
+  if (!provider) {
     return Response.json(
-      {
-        error: isCustomModel
-          ? 'Enter a valid model ID for the selected provider.'
-          : 'Select a supported text chat model and provider.',
-      },
+      { error: 'Select a supported text chat model and provider.' },
+      { status: 400 },
+    );
+  }
+  if (!isValidCustomModelId(modelIdValue)) {
+    return Response.json(
+      { error: 'Enter a valid model ID for the selected provider.' },
       { status: 400 },
     );
   }
@@ -258,24 +253,24 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
 
+    const isLoopback = isLoopbackUrl(parsedCustomUrl);
     if (
       parsedCustomUrl.username ||
       parsedCustomUrl.password ||
       parsedCustomUrl.search ||
       parsedCustomUrl.hash ||
-      (parsedCustomUrl.protocol !== 'https:' &&
-        !isLoopbackHttpHost(parsedCustomUrl))
+      (parsedCustomUrl.protocol !== 'https:' && !isLoopback)
     ) {
       return Response.json(
         {
           error:
-            'Custom base URL must use HTTPS (or http://localhost / http://127.0.0.1) without query strings or fragments',
+            'Custom base URL must use HTTPS or a loopback URL (localhost, 127.0.0.1, or ::1) without credentials, query strings, or fragments',
         },
         { status: 400 },
       );
     }
 
-    if (isLoopbackHttpHost(parsedCustomUrl)) {
+    if (isLoopback) {
       validatedBaseUrl = parsedCustomUrl.href.replace(/\/+$/, '');
     } else {
       try {
@@ -322,7 +317,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     existing?.api_key_nonce,
   );
   const credentialsToStore = { ...existingCredentials, ...safeConfig };
-  if (Object.keys(credentialsToStore).length === 0) {
+  if (
+    Object.keys(credentialsToStore).length === 0 &&
+    !isLoopbackUrl(validatedBaseUrl)
+  ) {
     return Response.json(
       {
         error: 'Enter a provider credential before saving this configuration.',
@@ -544,8 +542,13 @@ export const GET: RequestHandler = async ({ locals }) => {
   return Response.json({
     configs,
     aiEnabled: setting?.value !== 'false',
-    aiConfigured: configs.some(
-      (config) => config.has_api_key && config.model_available,
+    aiConfigured: configRows.some(
+      (row, index) =>
+        hasUsableProviderAuth(
+          row.api_key_encrypted,
+          row.api_key_nonce,
+          row.custom_base_url,
+        ) && Boolean(configs[index]?.model_available),
     ),
     analysisCounts,
     aiJobCounts,

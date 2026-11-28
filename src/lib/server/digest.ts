@@ -9,7 +9,7 @@ import {
   getProviderCooldown,
   setProviderCooldown,
 } from '#lib/server/feed/job-queue.ts';
-import { hasProviderCredentials } from '#lib/server/ai/credentials.ts';
+import { hasUsableProviderAuth } from '#lib/server/ai/credentials.ts';
 import {
   WEEKLY_DIGEST_SYSTEM_PROMPT,
   buildWeeklyDigestPromptResult,
@@ -473,7 +473,11 @@ function getAiCacheState(db: ReturnType<typeof getDb>): {
   return {
     enabled:
       setting?.value !== 'false' &&
-      hasProviderCredentials(config?.api_key_encrypted, config?.api_key_nonce),
+      hasUsableProviderAuth(
+        config?.api_key_encrypted,
+        config?.api_key_nonce,
+        config?.custom_base_url,
+      ),
     signature: JSON.stringify({
       setting: setting?.value ?? '',
       provider: config?.provider_id ?? '',

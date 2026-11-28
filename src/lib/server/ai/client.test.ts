@@ -16,6 +16,7 @@ const validAnalysis = {
 
 describe('AI provider network restrictions', () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -32,6 +33,73 @@ describe('AI provider network restrictions', () => {
       { code: 'private_network' },
     );
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('allows keyed and keyless loopback HTTP/HTTPS endpoints when allowLoopback is enabled while blocking other private IPs', async () => {
+    const dns = await import('node:dns/promises');
+    vi.spyOn(dns.default, 'lookup').mockImplementation(
+      async () => [{ address: '127.0.0.1', family: 4 }] as never,
+    );
+    const fetchMock = vi.fn().mockImplementation(async () =>
+      Response.json({
+        choices: [{ message: { content: 'Local summary.' } }],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    for (const baseUrl of [
+      'http://localhost:11434/v1',
+      'https://localhost:11434/v1',
+      'http://127.0.0.1:11434/v1',
+      'https://127.0.0.1:11434/v1',
+      'http://[::1]:11434/v1',
+      'https://[::1]:11434/v1',
+    ]) {
+      const keylessClient = createAiClient({
+        baseUrl,
+        apiKey: '',
+        model: 'llama3.2',
+        allowLoopback: true,
+      });
+      await expect(
+        keylessClient.summarizeArticle('article text'),
+      ).resolves.toBe('Local summary.');
+      const lastCall = fetchMock.mock.calls.at(-1);
+      expect(lastCall?.[0]).toBe(`${baseUrl}/chat/completions`);
+      const keylessHeaders = lastCall?.[1]?.headers as Record<string, string>;
+      expect(keylessHeaders).not.toHaveProperty('Authorization');
+    }
+
+    const keyedLoopbackClient = createAiClient({
+      baseUrl: 'https://127.0.0.1:11434/v1',
+      apiKey: 'local-token',
+      model: 'llama3.2',
+      allowLoopback: true,
+    });
+    await expect(
+      keyedLoopbackClient.summarizeArticle('article text'),
+    ).resolves.toBe('Local summary.');
+    expect(fetchMock.mock.calls.at(-1)?.[1]?.headers).toMatchObject({
+      Authorization: 'Bearer local-token',
+    });
+
+    const callCountBeforeBlocked = fetchMock.mock.calls.length;
+    for (const privateBaseUrl of [
+      'http://10.0.0.8:11434/v1',
+      'https://192.168.1.20:11434/v1',
+      'http://169.254.169.254/v1',
+    ]) {
+      const blockedClient = createAiClient({
+        baseUrl: privateBaseUrl,
+        apiKey: 'local-token',
+        model: 'llama3.2',
+        allowLoopback: true,
+      });
+      await expect(
+        blockedClient.summarizeArticle('article text'),
+      ).rejects.toMatchObject({ code: 'private_network' });
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(callCountBeforeBlocked);
   });
 
   it('does not follow provider redirects with API credentials', async () => {

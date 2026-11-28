@@ -1,7 +1,8 @@
 import { getDb } from '#lib/server/db/index.ts';
+import { isLoopbackUrl } from '#lib/server/network.ts';
 import {
   decryptProviderCredentials,
-  hasProviderCredentials,
+  hasUsableProviderAuth,
 } from './credentials';
 import { createAiClient } from './client';
 import { getProvider } from './models-dev';
@@ -18,7 +19,11 @@ export function isAiProcessingConfigured(): boolean {
   const config = getProviderConfig();
   return Boolean(
     config &&
-    hasProviderCredentials(config.api_key_encrypted, config.api_key_nonce),
+    hasUsableProviderAuth(
+      config.api_key_encrypted,
+      config.api_key_nonce,
+      config.custom_base_url,
+    ),
   );
 }
 
@@ -43,21 +48,25 @@ export async function getConfiguredAiClient() {
 
   if (!config) return null;
 
+  const customBaseUrl = config.custom_base_url?.trim() || '';
+  const hasLoopbackBaseUrl = isLoopbackUrl(customBaseUrl);
   const decryptedConfig = decryptProviderCredentials(
     config.api_key_encrypted,
     config.api_key_nonce,
   );
-  if (Object.keys(decryptedConfig).length === 0) return null;
+  if (Object.keys(decryptedConfig).length === 0 && !hasLoopbackBaseUrl) {
+    return null;
+  }
 
   const providerInfo = await getProvider(config.provider_id);
-  if (!providerInfo) return null;
+  if (!providerInfo && !customBaseUrl) return null;
   const modelInfo = providerInfo?.models.find(
     (model) => model.id === config.model_id,
   );
-  const baseUrl = config.custom_base_url || providerInfo.baseUrl;
+  const baseUrl = customBaseUrl || providerInfo?.baseUrl || '';
 
   const keyVariable = [
-    ...providerInfo.requiredEnvVars.filter((name) =>
+    ...(providerInfo?.requiredEnvVars ?? []).filter((name) =>
       CREDENTIAL_KEY_PATTERN.test(name),
     ),
     ...Object.keys(decryptedConfig).filter((name) =>
@@ -68,7 +77,8 @@ export async function getConfiguredAiClient() {
     decryptedConfig.apiKey?.trim() ||
     (keyVariable ? decryptedConfig[keyVariable].trim() : '');
 
-  if (!apiKey || !baseUrl) return null;
+  const allowLoopback = isLoopbackUrl(baseUrl);
+  if ((!apiKey && !allowLoopback) || !baseUrl) return null;
 
   return createAiClient({
     baseUrl,
@@ -76,5 +86,6 @@ export async function getConfiguredAiClient() {
     model: config.model_id,
     providerId: config.provider_id,
     supportsTemperature: modelInfo?.temperature !== false,
+    allowLoopback,
   });
 }

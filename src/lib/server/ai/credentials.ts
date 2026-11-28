@@ -1,3 +1,4 @@
+import { isLoopbackUrl } from '#lib/server/network.ts';
 import { decrypt } from './crypto';
 
 export function decryptProviderCredentials(
@@ -29,4 +30,14 @@ export function hasProviderCredentials(
   nonce: string | null | undefined,
 ): boolean {
   return Object.keys(decryptProviderCredentials(encrypted, nonce)).length > 0;
+}
+
+export function hasUsableProviderAuth(
+  encrypted: string | null | undefined,
+  nonce: string | null | undefined,
+  customBaseUrl?: string | null,
+): boolean {
+  return (
+    hasProviderCredentials(encrypted, nonce) || isLoopbackUrl(customBaseUrl)
+  );
 }

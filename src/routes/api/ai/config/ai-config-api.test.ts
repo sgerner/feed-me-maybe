@@ -21,10 +21,17 @@ vi.mock('#lib/server/ai/models-dev.ts', () => ({
   ),
 }));
 
-vi.mock('#lib/server/network.ts', () => ({
-  assertPublicNetworkUrl: vi.fn(async (value: string) => new URL(value)),
-  SafeFetchError: class SafeFetchError extends Error {},
-}));
+vi.mock('#lib/server/network.ts', async () => {
+  const actual = await vi.importActual<typeof import('#lib/server/network.ts')>(
+    '#lib/server/network.ts',
+  );
+  return {
+    ...actual,
+    assertPublicNetworkUrl: vi.fn(async (value: string) =>
+      actual.validatePublicUrl(value),
+    ),
+  };
+});
 
 import { GET, POST } from './+server';
 
@@ -275,7 +282,7 @@ describe('AI configuration API', () => {
     ).toBe(1);
   });
 
-  it('accepts a custom model ID only with a validated custom endpoint', async () => {
+  it('accepts custom model IDs with or without a custom endpoint and validates loopback HTTP/HTTPS URLs', async () => {
     const response = await post({
       providerId: 'test-provider',
       modelId: 'local-llama:8b',
@@ -295,17 +302,43 @@ describe('AI configuration API', () => {
       custom_base_url: 'https://public.example/v1',
     });
 
-    const invalid = await post({
+    // Blank customBaseUrl still accepts a valid custom model ID
+    const blankUrlCustomModel = await post({
       providerId: 'test-provider',
-      modelId: 'local llama',
+      modelId: 'custom-provider-model-2026',
       config: { TEST_API_KEY: 'secret-key' },
-      customBaseUrl: 'https://public.example/v1',
+      customBaseUrl: '',
     });
-    expect(invalid.status).toBe(400);
+    expect(blankUrlCustomModel.status).toBe(200);
+    expect(
+      getDb()
+        .prepare(
+          'SELECT model_id, custom_base_url FROM provider_configs WHERE enabled = 1',
+        )
+        .get(),
+    ).toEqual({
+      model_id: 'custom-provider-model-2026',
+      custom_base_url: null,
+    });
 
-    // Rejects arbitrary http://, query strings, and fragments, while normalizing trailing slashes and allowing loopback http://
+    // Rejects invalid custom model IDs whether customBaseUrl is blank or set
+    for (const customBaseUrl of ['', 'https://public.example/v1']) {
+      const invalid = await post({
+        providerId: 'test-provider',
+        modelId: 'local llama',
+        config: { TEST_API_KEY: 'secret-key' },
+        customBaseUrl,
+      });
+      expect(invalid.status).toBe(400);
+    }
+
+    // Rejects arbitrary http://, private non-loopback https://, credentials, query strings, and fragments
     for (const badBaseUrl of [
       'http://public.example/v1',
+      'http://10.0.0.5:11434/v1',
+      'https://10.0.0.5:11434/v1',
+      'https://192.168.1.10:11434/v1',
+      'http://user:pass@localhost:11434/v1',
       'https://public.example/v1?key=1',
       'https://public.example/v1#frag',
     ]) {
@@ -333,20 +366,101 @@ describe('AI configuration API', () => {
         .get(),
     ).toEqual({ custom_base_url: 'https://public.example/v1' });
 
-    const loopback = await post({
+    for (const [inputUrl, expectedUrl] of [
+      ['http://localhost:11434/v1/', 'http://localhost:11434/v1'],
+      ['https://localhost:11434/v1/', 'https://localhost:11434/v1'],
+      ['http://127.0.0.1:11434/v1/', 'http://127.0.0.1:11434/v1'],
+      ['https://127.0.0.1:11434/v1/', 'https://127.0.0.1:11434/v1'],
+      ['http://[::1]:11434/v1/', 'http://[::1]:11434/v1'],
+      ['https://[::1]:11434/v1/', 'https://[::1]:11434/v1'],
+    ] as const) {
+      const loopback = await post({
+        providerId: 'test-provider',
+        modelId: 'local-llama:8b',
+        config: { TEST_API_KEY: 'secret-key' },
+        customBaseUrl: inputUrl,
+      });
+      expect(loopback.status).toBe(200);
+      expect(
+        getDb()
+          .prepare(
+            'SELECT custom_base_url FROM provider_configs WHERE enabled = 1',
+          )
+          .get(),
+      ).toEqual({ custom_base_url: expectedUrl });
+    }
+  });
+
+  it('supports keyless loopback saves, status reporting, and retries, and rejects clearing loopback URL without a key', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const saveKeyless = await post({
       providerId: 'test-provider',
-      modelId: 'local-llama:8b',
-      config: { TEST_API_KEY: 'secret-key' },
-      customBaseUrl: 'http://127.0.0.1:11434/v1/',
+      modelId: 'llama3.2:latest',
+      config: {},
+      customBaseUrl: 'http://localhost:11434/v1/',
     });
-    expect(loopback.status).toBe(200);
+    expect(saveKeyless.status).toBe(200);
+
+    const status = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(status.aiConfigured).toBe(true);
+    expect(status.configs).toEqual([
+      expect.objectContaining({
+        provider_id: 'test-provider',
+        model_id: 'llama3.2:latest',
+        custom_base_url: 'http://localhost:11434/v1',
+        has_api_key: false,
+        model_available: true,
+      }),
+    ]);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('loopback-feed', 'https://example.com/loopback', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+       VALUES ('loopback-art', 'loopback-feed', 'https://example.com/loopback/1', 'Story', ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('loopback-meta', 'loopback-art', 'failed', 'Connection refused', ?, ?)`,
+    ).run(now, now);
+
+    const retryResponse = await post({ retryFailed: true });
+    expect(retryResponse.status).toBe(200);
+    expect(await retryResponse.json()).toMatchObject({ queued: 1 });
+
+    // Clearing loopback customBaseUrl without adding credentials must return 400
+    const clearedWithoutKey = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: {},
+      customBaseUrl: '',
+    });
+    expect(clearedWithoutKey.status).toBe(400);
+    expect((await clearedWithoutKey.json()).error).toContain('credential');
     expect(
-      getDb()
+      db
         .prepare(
           'SELECT custom_base_url FROM provider_configs WHERE enabled = 1',
         )
         .get(),
-    ).toEqual({ custom_base_url: 'http://127.0.0.1:11434/v1' });
+    ).toEqual({ custom_base_url: 'http://localhost:11434/v1' });
+
+    // Switching to public HTTPS URL without adding credentials also returns 400
+    const publicWithoutKey = await post({
+      providerId: 'test-provider',
+      modelId: 'local-llama:8b',
+      config: {},
+      customBaseUrl: 'https://public.example/v1',
+    });
+    expect(publicWithoutKey.status).toBe(400);
   });
 
   it('allows retryFailed when the saved model was removed from models.dev catalog', async () => {

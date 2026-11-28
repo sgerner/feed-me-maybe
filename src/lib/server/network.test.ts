@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import dns from 'node:dns/promises';
 import {
+  assertPublicNetworkUrl,
   createPinnedLookup,
   fetchSafe,
+  isLoopbackUrl,
   isPrivateIpAddress,
   readResponseText,
   validatePublicUrl,
@@ -10,6 +12,7 @@ import {
 
 describe('safe server-side networking', () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -109,5 +112,115 @@ describe('safe server-side networking', () => {
     ).rejects.toMatchObject({
       code: 'response_too_large',
     });
+  });
+
+  it('matches loopback HTTP and HTTPS URLs without credentials while keeping public validation strict', async () => {
+    for (const loopbackUrl of [
+      'http://localhost:11434/v1',
+      'https://localhost:11434/v1',
+      'http://127.0.0.1:11434/v1',
+      'https://127.0.0.1:11434/v1',
+      'http://[::1]:11434/v1',
+      'https://[::1]:11434/v1',
+    ]) {
+      expect(isLoopbackUrl(loopbackUrl)).toBe(true);
+      expect(() => validatePublicUrl(loopbackUrl)).toThrow(/private network/i);
+      await expect(assertPublicNetworkUrl(loopbackUrl)).rejects.toMatchObject({
+        code: 'private_network',
+      });
+    }
+
+    for (const nonLoopback of [
+      null,
+      undefined,
+      '',
+      'not-a-url',
+      'ws://localhost:11434/v1',
+      'ftp://127.0.0.1:11434/v1',
+      'http://user:pass@localhost:11434/v1',
+      'https://token@127.0.0.1:11434/v1',
+      'http://sub.localhost:11434/v1',
+      'http://10.0.0.1:11434/v1',
+      'https://192.168.1.1:11434/v1',
+      'http://169.254.169.254/latest/meta-data',
+      'https://public.example/v1',
+    ]) {
+      expect(isLoopbackUrl(nonLoopback)).toBe(false);
+    }
+  });
+
+  it('pins 127.0.0.0/8 and ::1 when allowLoopback is enabled and blocks non-loopback private resolutions', async () => {
+    const lookup = vi.spyOn(dns, 'lookup').mockImplementation(
+      async () =>
+        [
+          { address: '127.0.1.1', family: 4 },
+          { address: '::1', family: 6 },
+        ] as never,
+    );
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(async () => new Response('loopback-ok'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const localHostRes = await fetchSafe(
+      'http://localhost:11434/v1/chat/completions',
+      { method: 'POST' },
+      { allowLoopback: true },
+    );
+    expect(lookup).toHaveBeenCalledWith('localhost', {
+      all: true,
+      order: 'verbatim',
+    });
+    expect(await localHostRes.response.text()).toBe('loopback-ok');
+
+    const ipv4Res = await fetchSafe(
+      'https://127.0.0.1:11434/v1/chat/completions',
+      { method: 'POST' },
+      { allowLoopback: true },
+    );
+    expect(await ipv4Res.response.text()).toBe('loopback-ok');
+
+    const ipv6Res = await fetchSafe(
+      'http://[::1]:11434/v1/chat/completions',
+      { method: 'POST' },
+      { allowLoopback: true },
+    );
+    expect(await ipv6Res.response.text()).toBe('loopback-ok');
+
+    // If localhost resolves to a non-loopback private/link-local address, reject with private_network
+    for (const badResolved of [
+      [{ address: '10.0.0.5', family: 4 }],
+      [{ address: '169.254.169.254', family: 4 }],
+      [
+        { address: '127.0.0.1', family: 4 },
+        { address: '192.168.1.9', family: 4 },
+      ],
+    ]) {
+      lookup.mockResolvedValueOnce(badResolved as never);
+      await expect(
+        fetchSafe('http://localhost:11434/v1', {}, { allowLoopback: true }),
+      ).rejects.toMatchObject({ code: 'private_network' });
+    }
+
+    // Public hostname resolving to 127.0.0.1 is still blocked even when allowLoopback is true
+    lookup.mockResolvedValueOnce([
+      { address: '127.0.0.1', family: 4 },
+    ] as never);
+    await expect(
+      fetchSafe('https://rebind.example/v1', {}, { allowLoopback: true }),
+    ).rejects.toMatchObject({ code: 'private_network' });
+
+    // Direct non-loopback private IPs are blocked even when allowLoopback is true
+    for (const blockedUrl of [
+      'http://10.0.0.1:11434/v1',
+      'http://172.16.0.1:11434/v1',
+      'http://192.168.1.1:11434/v1',
+      'http://169.254.169.254/v1',
+      'http://0.0.0.0:11434/v1',
+    ]) {
+      await expect(
+        fetchSafe(blockedUrl, {}, { allowLoopback: true }),
+      ).rejects.toMatchObject({ code: 'private_network' });
+    }
   });
 });
