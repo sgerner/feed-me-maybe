@@ -121,6 +121,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       thumbs_down: 'reject',
       boost: 'boost',
       restore: 'restore',
+      open: 'open',
     };
     const action = actions[type as InteractionType];
     if (!action) {

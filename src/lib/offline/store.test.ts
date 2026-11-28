@@ -53,9 +53,13 @@ import {
   cacheSavedArticles,
   getCachedArticles,
   getCachedSavedArticles,
+  getOfflineGlobalSettings,
+  persistOfflineGlobalSettings,
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
 } from './store';
+import { enqueueOfflineMutation } from './outbox';
+import { matchesOfflineVisibility } from './state';
 import type { CachedArticle, OfflineMutation } from './types';
 
 function cachedArticle(id: string, updatedAt: number): CachedArticle {
@@ -319,5 +323,98 @@ describe('offline article cache', () => {
     expect(replaceSpy.mock.calls[1][1]).toHaveLength(0);
     expect(replaceSpy.mock.calls[1][2]).toHaveLength(0);
     replaceSpy.mockRestore();
+  });
+
+  it('persists hide_on_open settings in meta and applies offline open, restore, and unread intents in sequence', async () => {
+    await persistOfflineGlobalSettings('reader', {
+      articleOpenMode: 'tab',
+      hideOnOpen: true,
+    });
+    expect(await getOfflineGlobalSettings('reader')).toEqual({
+      articleOpenMode: 'tab',
+      hideOnOpen: true,
+    });
+    expect(memory.meta.get('hide-on-open:reader')).toBe('true');
+    expect(memory.meta.get('article-open-mode:reader')).toBe('tab');
+
+    await cacheArticles('reader', [
+      {
+        id: 'unsaved-open',
+        url: 'https://example.com/unsaved-open',
+        title: 'Unsaved Open',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'saved-open',
+        url: 'https://example.com/saved-open',
+        title: 'Saved Open',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+    ]);
+
+    await enqueueOfflineMutation('reader', {
+      articleId: 'unsaved-open',
+      type: 'open',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'saved-open',
+      type: 'open',
+    });
+
+    const afterOpen = await getCachedArticles('reader');
+    const unsavedAfterOpen = afterOpen.find((a) => a.id === 'unsaved-open');
+    const savedAfterOpen = afterOpen.find((a) => a.id === 'saved-open');
+    expect(unsavedAfterOpen).toMatchObject({ read: true, hidden: true });
+    expect(matchesOfflineVisibility(unsavedAfterOpen!)).toBe(false);
+    expect(savedAfterOpen).toMatchObject({
+      read: true,
+      saved: true,
+      hidden: false,
+    });
+
+    // Later restore and unread actions override queued open in sequence order
+    await enqueueOfflineMutation('reader', {
+      articleId: 'unsaved-open',
+      type: 'restore',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'saved-open',
+      type: 'unread',
+    });
+
+    // Re-caching stale server snapshots preserves the pending sequence
+    await cacheArticles('reader', [
+      {
+        id: 'unsaved-open',
+        url: 'https://example.com/unsaved-open',
+        title: 'Unsaved Open',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'saved-open',
+        url: 'https://example.com/saved-open',
+        title: 'Saved Open',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+    ]);
+
+    const afterOverrides = await getCachedArticles('reader');
+    expect(afterOverrides.find((a) => a.id === 'unsaved-open')).toMatchObject({
+      read: true,
+      hidden: false,
+    });
+    expect(afterOverrides.find((a) => a.id === 'saved-open')).toMatchObject({
+      read: false,
+      saved: true,
+      hidden: false,
+    });
   });
 });

@@ -259,4 +259,46 @@ describe('offline mutation outbox', () => {
     expect(result.removedIds).toHaveLength(2);
     expect(result.updated).toEqual([]);
   });
+
+  it('coalesces repeated open mutations while keeping later unread and restore overrides in sequence', () => {
+    const coalesced = coalesceMutations([
+      mutation(1, 'article-1', 'open', { hideOnOpen: true }),
+      mutation(2, 'article-1', 'open', { hideOnOpen: true }),
+      mutation(3, 'article-1', 'restore'),
+      mutation(4, 'article-2', 'open', { hideOnOpen: false }),
+      mutation(5, 'article-2', 'unread'),
+    ]);
+
+    expect(coalesced.map((item) => `${item.articleId}:${item.type}`)).toEqual([
+      'article-1:open',
+      'article-1:restore',
+      'article-2:open',
+      'article-2:unread',
+    ]);
+  });
+
+  it('replays offline and failed-tab open mutations with versioned protocol headers', () => {
+    const request = buildInteractionRequest(
+      mutation(1, 'article-tab', 'open', {
+        id: 'mutation-open-1',
+        idempotencyKey: 'open-key-1',
+        queuedAt: 54321,
+        hideOnOpen: true,
+      }),
+    );
+
+    expect(request.headers).toMatchObject({
+      'X-Offline-Protocol': 'v1',
+      'X-Offline-Mutation-Id': 'mutation-open-1',
+      'X-Offline-Idempotency-Key': 'open-key-1',
+      'X-Offline-Queued-At': '54321',
+    });
+    expect(request.body).toBe(
+      JSON.stringify({
+        articleId: 'article-tab',
+        type: 'open',
+        queuedAt: 54321,
+      }),
+    );
+  });
 });

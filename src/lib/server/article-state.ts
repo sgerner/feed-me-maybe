@@ -31,6 +31,7 @@ export const ARTICLE_STATE_ACTIONS = [
   'thumbs_up',
   'unthumbs_up',
   'boost',
+  'open',
 ] as const;
 
 export type ArticleStateAction = (typeof ARTICLE_STATE_ACTIONS)[number];
@@ -407,9 +408,18 @@ function stateAfterAction(
   action: HistoryAction,
   now: number,
   patch: ArticleStatePatch = {},
+  options: { hideOnOpen?: boolean } = {},
 ): ArticleState {
   const after = { ...before };
   switch (action) {
+    case 'open':
+      after.read = true;
+      after.readAt ??= now;
+      if (options.hideOnOpen && !before.saved && !before.hidden) {
+        after.hidden = true;
+        after.hiddenAt ??= now;
+      }
+      break;
     case 'read':
       after.read = true;
       after.readAt ??= now;
@@ -723,8 +733,19 @@ export function applyArticleState(
     input.queuedAt !== undefined && Number.isFinite(input.queuedAt)
       ? Math.min(now, input.queuedAt)
       : now;
+  const firstOpenArticleIds = new Set<string>();
   const changes = db.transaction(() => {
     const output: StateChange[] = [];
+    const hideOnOpen =
+      input.action === 'open'
+        ? (
+            db
+              .prepare(
+                "SELECT value FROM app_settings WHERE key = 'hide_on_open'",
+              )
+              .get() as { value: string } | undefined
+          )?.value === 'true'
+        : false;
     const update = db.prepare(`
       UPDATE articles SET
         read = ?, read_at = ?, saved = ?, saved_at = ?, hidden = ?, hidden_at = ?,
@@ -762,6 +783,7 @@ export function applyArticleState(
         input.action,
         stateTimestamp,
         input.patch,
+        { hideOnOpen },
       );
       // A model or hide-on-open may already have set hidden=1. A user's
       // explicit Hide still needs a reversible state change so its preference
@@ -913,6 +935,63 @@ export function applyArticleState(
         );
         refreshRankingAfterProfileMutation(change.articleId);
       }
+    } else if (input.action === 'open') {
+      const insertInteraction = db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      );
+      const insertFirstOpen = db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         SELECT ?, ?, 'open', ?, '{}'
+         WHERE NOT EXISTS (
+           SELECT 1 FROM user_interactions
+           WHERE article_id = ?
+             AND interaction_type = 'open'
+             AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL
+         )`,
+      );
+      const updateInteractionMetadata = db.prepare(
+        'UPDATE user_interactions SET metadata = ? WHERE id = ?',
+      );
+      for (const change of output) {
+        if (!change.before.hidden && change.after.hidden) {
+          // Automatic hides are state management, not negative feedback.
+          insertInteraction.run(
+            crypto.randomUUID(),
+            change.articleId,
+            'hide',
+            now,
+            '{"auto":true,"reason":"hide_on_open"}',
+          );
+        }
+        const openId = crypto.randomUUID();
+        const inserted = insertFirstOpen.run(
+          openId,
+          change.articleId,
+          now,
+          change.articleId,
+        );
+        if (inserted.changes > 0) {
+          firstOpenArticleIds.add(change.articleId);
+          const preferenceDeltas: PreferenceMemoryDelta[] = [];
+          updatePreferenceMemoryFromInteraction(
+            change.articleId,
+            'open',
+            preferenceDeltas,
+          );
+          updateInteractionMetadata.run(
+            interactionMetadata(operationId, idempotencyKey, {
+              ...(input.queuedAt !== undefined
+                ? { queued_at: input.queuedAt }
+                : {}),
+              preference_deltas: preferenceDeltas,
+            }),
+            openId,
+          );
+          refreshRankingAfterProfileMutation(change.articleId);
+        } else if (change.changed) {
+          updateHeuristicScore(change.articleId);
+        }
+      }
     } else if (
       input.action === 'unread' ||
       input.action === 'unsave' ||
@@ -1034,6 +1113,7 @@ export function applyArticleState(
   })();
 
   if (
+    input.action === 'open' ||
     input.action === 'read' ||
     input.action === 'save' ||
     input.action === 'thumbs_up' ||
@@ -1041,7 +1121,11 @@ export function applyArticleState(
   ) {
     const selectArticle = db.prepare('SELECT * FROM articles WHERE id = ?');
     for (const change of changes) {
-      if (!change.changed) continue;
+      if (input.action === 'open') {
+        if (!firstOpenArticleIds.has(change.articleId)) continue;
+      } else if (!change.changed) {
+        continue;
+      }
       if (
         (input.action === 'thumbs_up' || input.action === 'boost') &&
         !change.after.thumbsUp
@@ -1052,7 +1136,7 @@ export function applyArticleState(
       if (article) {
         dispatchWebhookEvent({
           type:
-            input.action === 'read'
+            input.action === 'read' || input.action === 'open'
               ? 'article.read'
               : input.action === 'save'
                 ? 'article.saved'
@@ -1099,6 +1183,7 @@ function restoreInteractionsUndoneBy(
       type === 'thumbs_down' ||
       type === 'save' ||
       type === 'read' ||
+      type === 'open' ||
       type === 'thumbs_up' ||
       type === 'boost'
     ) {

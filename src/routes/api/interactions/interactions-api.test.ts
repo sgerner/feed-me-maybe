@@ -120,6 +120,7 @@ describe('interaction API freshness context', () => {
     ['boost', 'boost'],
     ['unread', 'unread'],
     ['restore', 'restore'],
+    ['open', 'open'],
   ] as const)(
     'forwards offline %s with queuedAt timestamp guard through article-state',
     async (type, expectedAction) => {

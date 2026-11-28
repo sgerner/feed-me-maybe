@@ -15,6 +15,7 @@ export const DEFAULT_OFFLINE_LIMITS = {
 } as const;
 
 export type OfflineMutationType =
+  | 'open'
   | 'read'
   | 'unread'
   | 'save'
@@ -26,6 +27,11 @@ export type OfflineMutationType =
   | 'thumbs_down'
   | 'boost'
   | 'restore';
+
+export interface OfflineGlobalSettings {
+  articleOpenMode: string;
+  hideOnOpen: boolean;
+}
 
 export type OfflineMutationState =
   'pending' | 'processing' | 'blocked' | 'conflict';
@@ -91,6 +97,7 @@ export interface OfflineMutation {
   scope: string;
   articleId: string;
   type: OfflineMutationType;
+  hideOnOpen?: boolean;
   visibleArticleIds?: string[];
   dedupeKey: string;
   sequence: number;

@@ -43,7 +43,7 @@
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
   import { getContext, onMount, tick } from 'svelte';
-  import { SvelteSet } from 'svelte/reactivity';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { fade } from 'svelte/transition';
   import { goto, invalidate, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
@@ -62,10 +62,13 @@
     getSingleKeyShortcutsEnabled,
     SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
   } from '#lib/utils/keyboard-shortcuts.ts';
+  import { resolveOpenCardTransition } from '#lib/client/open-article.ts';
   import {
+    applyMutationToCachedArticle,
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
+    getCachedOfflineGlobalSettings,
     matchesOfflineVisibility,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
@@ -152,8 +155,9 @@
     emptyCtaAction?: (() => void) | null;
   }>();
 
-  const openCachedArticle =
-    getContext<(article: OfflineArticle) => Promise<void>>('openCachedArticle');
+  const openCachedArticle = getContext<
+    ((article: OfflineArticle) => Promise<void>) | undefined
+  >('openCachedArticle');
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
 
   const totalFeedsCount = $derived(
@@ -223,6 +227,32 @@
     return String(pageStore.data.userId || 'admin');
   }
 
+  function effectiveArticleOpenMode(): string {
+    return (
+      pageStore.data.globalSettings?.articleOpenMode ||
+      getCachedOfflineGlobalSettings(offlineScope())?.articleOpenMode ||
+      'app'
+    );
+  }
+
+  function effectiveHideOnOpen(): boolean {
+    if (typeof pageStore.data.globalSettings?.hideOnOpen === 'boolean') {
+      return pageStore.data.globalSettings.hideOnOpen;
+    }
+    return Boolean(getCachedOfflineGlobalSettings(offlineScope())?.hideOnOpen);
+  }
+
+  function isUnreadOnlyView(): boolean {
+    return (
+      loadMoreSearchParams.unread === '1' || pageStore.url.pathname === '/inbox'
+    );
+  }
+
+  const offlineRemovedArticles = new SvelteMap<
+    string,
+    { article: Article; index: number }
+  >();
+
   function stripSummaryLinks(html: string): string {
     return html.replace(/<\/?a\b[^>]*>/gi, '');
   }
@@ -256,42 +286,97 @@
     return '';
   }
 
+  async function removeOpenedCardFromList(
+    articleId: string,
+    articleIndex: number,
+    options: { countServerRemoval: boolean },
+  ): Promise<boolean> {
+    const card = document.getElementById(`article-${articleId}`);
+    const focusedInCard = card?.contains(document.activeElement);
+    articles = articles.filter((a: Article) => a.id !== articleId);
+    if (focusedInCard) {
+      await tick();
+      const next = articles[Math.min(articleIndex, articles.length - 1)];
+      const nextLink = next
+        ? document.getElementById(`article-${next.id}`)?.querySelector('a')
+        : emptyState;
+      if (
+        document.activeElement === document.body ||
+        card?.contains(document.activeElement)
+      ) {
+        nextLink?.focus();
+      }
+    }
+    if (liveOnlyArticleIds.has(articleId)) {
+      onLiveArticleVisibilityChanged?.(articleId, false);
+      return false;
+    }
+    onSnapshotCountDelta?.(-1);
+    if (options.countServerRemoval) {
+      removedFromPage++;
+      return true;
+    }
+    return false;
+  }
+
+  async function openOfflineArticleInModal(
+    article: Article,
+    hideOnOpen: boolean,
+  ): Promise<void> {
+    const articleIndex = articles.findIndex(
+      (a: Article) => a.id === article.id,
+    );
+    const transition = resolveOpenCardTransition({
+      article,
+      hideOnOpen,
+      savedOnly,
+      feedbackMode,
+      unreadOnly: isUnreadOnlyView(),
+    });
+    await openCachedArticle?.(transition.nextArticle);
+    try {
+      await enqueueOfflineMutation(offlineScope(), {
+        articleId: article.id,
+        type: 'open',
+        hideOnOpen,
+        articleSnapshot: article,
+      });
+      if (transition.shouldRemove && articleIndex >= 0) {
+        offlineRemovedArticles.set(article.id, {
+          article,
+          index: articleIndex,
+        });
+        await removeOpenedCardFromList(article.id, articleIndex, {
+          countServerRemoval: false,
+        });
+      } else {
+        articles = articles.map((item: Article) =>
+          item.id === article.id ? transition.nextArticle : item,
+        );
+      }
+    } catch {
+      addToast('Could not queue this article as opened', 'error');
+    }
+  }
+
   async function openArticle(
     article: Article,
     options: { forceTab?: boolean } = {},
   ) {
     const forceTab = Boolean(options.forceTab);
+    const globalMode = effectiveArticleOpenMode();
+    const hideOnOpen = effectiveHideOnOpen();
+
     if (!forceTab && navigator.onLine === false && openCachedArticle) {
-      const nextReadArticle = article.read
-        ? article
-        : { ...article, read: true };
-      await openCachedArticle(nextReadArticle);
-      try {
-        if (!article.read) {
-          await enqueueOfflineMutation(offlineScope(), {
-            articleId: article.id,
-            type: 'read',
-          });
-          articles = articles.map((item: Article) =>
-            item.id === article.id ? { ...item, read: true } : item,
-          );
-        }
-      } catch {
-        addToast('Could not queue this article as read', 'error');
-      }
+      await openOfflineArticleInModal(article, hideOnOpen);
       return;
     }
 
     // Determine mode: feed override or global default
-    const globalMode = pageStore.data.globalSettings?.articleOpenMode || 'app';
-    const hideOnOpen = Boolean(pageStore.data.globalSettings?.hideOnOpen);
     const mode = forceTab ? 'tab' : article.feed_open_mode || globalMode;
-    const shouldMarkOpened = !savedOnly && (mode === 'tab' || hideOnOpen);
-    const articleIndex = shouldMarkOpened
-      ? articles.findIndex((a: Article) => a.id === article.id)
-      : -1;
-    const previousArticle =
-      shouldMarkOpened && articleIndex >= 0 ? articles[articleIndex] : null;
+    const articleIndex = articles.findIndex(
+      (a: Article) => a.id === article.id,
+    );
 
     writeScrollRestoreState();
     if (mode !== 'tab') {
@@ -312,29 +397,41 @@
         }
       }, 1200);
 
-      if (shouldMarkOpened && previousArticle) {
-        const card = document.getElementById(`article-${article.id}`);
-        const focusedInCard = card?.contains(document.activeElement);
-        articles = articles.filter((a: Article) => a.id !== article.id);
-        if (focusedInCard) {
-          await tick();
-          const next = articles[Math.min(articleIndex, articles.length - 1)];
-          const nextLink = next
-            ? document.getElementById(`article-${next.id}`)?.querySelector('a')
-            : emptyState;
-          if (
-            document.activeElement === document.body ||
-            card?.contains(document.activeElement)
-          ) {
-            nextLink?.focus();
-          }
+      const transition = resolveOpenCardTransition({
+        article,
+        hideOnOpen,
+        savedOnly,
+        feedbackMode,
+        unreadOnly: isUnreadOnlyView(),
+      });
+      let countedServerRemoval = false;
+      if (transition.shouldRemove && articleIndex >= 0) {
+        if (navigator.onLine === false) {
+          offlineRemovedArticles.set(article.id, {
+            article,
+            index: articleIndex,
+          });
         }
-        if (liveOnlyArticleIds.has(article.id)) {
-          onLiveArticleVisibilityChanged?.(article.id, false);
-        } else {
-          removedFromPage++;
-          onSnapshotCountDelta?.(-1);
-        }
+        countedServerRemoval = await removeOpenedCardFromList(
+          article.id,
+          articleIndex,
+          { countServerRemoval: navigator.onLine !== false },
+        );
+      } else if (articleIndex >= 0) {
+        articles = articles.map((a: Article) =>
+          a.id === article.id ? transition.nextArticle : a,
+        );
+      }
+
+      if (navigator.onLine === false) {
+        await enqueueOfflineMutation(offlineScope(), {
+          articleId: article.id,
+          type: 'open',
+          hideOnOpen,
+          articleSnapshot: article,
+        }).catch(() => undefined);
+        if (transition.shouldRemove) void tick().then(maybeLoadMore);
+        return;
       }
 
       try {
@@ -345,13 +442,30 @@
           keepalive: true,
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await applyMutationToCachedArticle(offlineScope(), article.id, 'open', {
+          hideOnOpen,
+          fallbackArticle: article,
+        }).catch(() => undefined);
         void invalidate('app:reader-counts');
       } catch (err) {
         console.error('Failed to record open interaction', err);
+        if (countedServerRemoval) {
+          removedFromPage = Math.max(0, removedFromPage - 1);
+        }
+        if (transition.shouldRemove && articleIndex >= 0) {
+          offlineRemovedArticles.set(article.id, {
+            article,
+            index: articleIndex,
+          });
+        }
         await enqueueOfflineMutation(offlineScope(), {
           articleId: article.id,
-          type: 'read',
+          type: 'open',
+          hideOnOpen,
+          articleSnapshot: article,
         }).catch(() => undefined);
+      } finally {
+        if (transition.shouldRemove) void tick().then(maybeLoadMore);
       }
     } else {
       isRestoringScroll = true;
@@ -373,9 +487,7 @@
       } catch (err) {
         console.error('Failed to navigate to article', err);
         if (openCachedArticle) {
-          await openCachedArticle(
-            article.read ? article : { ...article, read: true },
-          );
+          await openOfflineArticleInModal(article, hideOnOpen);
         } else {
           addToast('Could not open article offline', 'error');
         }
@@ -580,6 +692,7 @@
     page = initialPage;
     removedFromPage = 0;
     loadMoreError = false;
+    offlineRemovedArticles.clear();
     if (snapshotAt !== lastSnapshotAt) {
       liveOnlyArticleIds.clear();
       lastSnapshotAt = snapshotAt;
@@ -945,11 +1058,7 @@
   }
 
   function articleMode(article: Article): string {
-    return (
-      article.feed_open_mode ||
-      pageStore.data.globalSettings?.articleOpenMode ||
-      'app'
-    );
+    return article.feed_open_mode || effectiveArticleOpenMode();
   }
 
   function articleHref(article: Article): string {
@@ -1264,14 +1373,24 @@
     const handleOfflineArticleUpdated = (event: Event) => {
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
       if (!updated?.id) return;
-      const isInbox = pageStore.url.pathname === '/inbox';
-      if (
-        (!savedOnly && (updated.hidden || updated.thumbs_down)) ||
+      const shouldHideInView =
+        (!savedOnly &&
+          !isBoostReview &&
+          Boolean(updated.hidden || updated.thumbs_down)) ||
         (savedOnly && !updated.saved) ||
-        (isInbox && updated.read)
-      ) {
-        articles = articles.filter((item: Article) => item.id !== updated.id);
-      } else {
+        (isUnreadOnlyView() && Boolean(updated.read));
+      if (shouldHideInView) {
+        const existingIndex = articles.findIndex(
+          (item: Article) => item.id === updated.id,
+        );
+        if (existingIndex >= 0) {
+          offlineRemovedArticles.set(updated.id, {
+            article: articles[existingIndex],
+            index: existingIndex,
+          });
+          articles = articles.filter((item: Article) => item.id !== updated.id);
+        }
+      } else if (articles.some((item: Article) => item.id === updated.id)) {
         articles = articles.map((item: Article) =>
           item.id === updated.id
             ? {
@@ -1283,6 +1402,25 @@
               }
             : item,
         );
+      } else {
+        const restoredEntry = offlineRemovedArticles.get(updated.id);
+        if (restoredEntry) {
+          offlineRemovedArticles.delete(updated.id);
+          const next = [...articles];
+          next.splice(Math.min(restoredEntry.index, next.length), 0, {
+            ...restoredEntry.article,
+            read: updated.read,
+            saved: updated.saved,
+            hidden: updated.hidden,
+            thumbs_down: updated.thumbs_down,
+          });
+          articles = next;
+          if (liveOnlyArticleIds.has(updated.id)) {
+            onLiveArticleVisibilityChanged?.(updated.id, true);
+          } else {
+            onSnapshotCountDelta?.(1);
+          }
+        }
       }
     };
     window.addEventListener(

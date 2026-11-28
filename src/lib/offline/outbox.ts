@@ -13,6 +13,7 @@ import {
   OUTBOX_PROCESSING_LEASE_MS,
   OUTBOX_RETRY_BASE_MS,
   OUTBOX_RETRY_MAX_MS,
+  type OfflineArticle,
   type OfflineMutation,
   type OfflineMutationState,
   type OfflineMutationType,
@@ -22,6 +23,7 @@ import {
 import {
   activateOfflineUser,
   applyMutationToCachedArticle,
+  getOfflineGlobalSettings,
   refreshOfflineArticleBodies,
 } from './store';
 
@@ -307,6 +309,7 @@ function buildMutation(
   sequence: number,
   queuedAt: number,
   visibleArticleIds?: string[],
+  hideOnOpen?: boolean,
 ): OfflineMutation {
   return {
     id: createId('offline-mutation'),
@@ -314,6 +317,9 @@ function buildMutation(
     scope,
     articleId,
     type,
+    ...(type === 'open' && typeof hideOnOpen === 'boolean'
+      ? { hideOnOpen }
+      : {}),
     ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
     dedupeKey: mutationDedupeKey(articleId, type),
     sequence,
@@ -371,12 +377,20 @@ export async function enqueueOfflineMutation(
     type: OfflineMutationType;
     queuedAt?: number;
     visibleArticleIds?: string[];
+    hideOnOpen?: boolean;
+    articleSnapshot?: OfflineArticle;
   },
 ): Promise<OfflineMutation> {
   return serializeEnqueue(async () => {
     const scope = await activateOfflineUser(userScope);
     const articleId = input.articleId.trim();
     if (!articleId) throw new Error('An article id is required');
+
+    const effectiveHideOnOpen =
+      input.type === 'open'
+        ? (input.hideOnOpen ??
+          (await getOfflineGlobalSettings(scope)).hideOnOpen)
+        : input.hideOnOpen;
 
     const existing = await getScopedMutations(scope);
     const nextSequence =
@@ -391,6 +405,7 @@ export async function enqueueOfflineMutation(
       nextSequence,
       input.queuedAt ?? Date.now(),
       normalizeVisibleArticleIds(input.visibleArticleIds),
+      effectiveHideOnOpen,
     );
     const next = coalesceMutations([...existing, mutation]);
     const nextKeys = new Set(next.map((item) => item.id));
@@ -400,7 +415,10 @@ export async function enqueueOfflineMutation(
 
     await replaceRecords('outbox', next, removed);
     await putMetaValue(`outbox-sequence:${scope}`, nextSequence);
-    await applyMutationToCachedArticle(scope, articleId, input.type);
+    await applyMutationToCachedArticle(scope, articleId, input.type, {
+      hideOnOpen: effectiveHideOnOpen,
+      fallbackArticle: input.articleSnapshot,
+    });
     void requestOfflineBackgroundSync(scope);
     return mutation;
   });

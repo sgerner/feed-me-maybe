@@ -7,6 +7,9 @@ export {
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
+  getCachedOfflineGlobalSettings,
+  getOfflineGlobalSettings,
+  persistOfflineGlobalSettings,
   reconcileCachedFeed,
 } from './store';
 export {
@@ -15,9 +18,15 @@ export {
   installOfflineSync,
   retryBlockedOfflineMutations,
 } from './outbox';
-export { applyMutationToArticle, matchesOfflineVisibility } from './state';
+export {
+  applyMutationToArticle,
+  buildOfflineDataEnvelope,
+  matchesOfflineVisibility,
+  parseStoredHideOnOpen,
+} from './state';
 export type {
   OfflineArticle,
+  OfflineGlobalSettings,
   OfflineJsonValue,
   OfflineMutationType,
 } from './types';

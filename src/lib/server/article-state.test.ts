@@ -1121,4 +1121,182 @@ describe('article state foundation', () => {
       beforeCounts,
     );
   });
+
+  it('replays offline and failed-tab open actions idempotently with hide_on_open metadata, +0.03 positive preference delta, saved protection, and later overrides', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, listRecoveryArticles } =
+      await import('./article-state');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+    const { OFFLINE_PROTOCOL_HEADER, OFFLINE_PROTOCOL_VERSION } =
+      await import('#lib/server/auth/csrf.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'UPDATE articles SET author = ?, categories = ? WHERE id = ?',
+    ).run('Open Replay Author', '["systems"]', 'state-a');
+    db.prepare(
+      'UPDATE articles SET saved = 1, saved_at = ?, author = ? WHERE id = ?',
+    ).run(now - 5_000, 'Saved Author', 'state-b');
+
+    const queuedAt = now - 2_000;
+    const replayHeaders = {
+      'Content-Type': 'application/json',
+      'x-offline-idempotency-key': 'tab-open-state-a',
+      [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+    };
+
+    // First replay through POST /api/interactions persists read = 1 and hidden = 1
+    const firstRes = await postInteractions({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: replayHeaders,
+        body: JSON.stringify({
+          articleId: 'state-a',
+          type: 'open',
+          queuedAt,
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(firstRes.status).toBe(200);
+    expect(getArticleState('state-a')).toMatchObject({
+      read: true,
+      hidden: true,
+      saved: false,
+    });
+
+    // Duplicate replay with same idempotency key is a no-op and does not double-count deltas
+    const duplicateRes = await postInteractions({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: replayHeaders,
+        body: JSON.stringify({
+          articleId: 'state-a',
+          type: 'open',
+          queuedAt,
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(duplicateRes.status).toBe(200);
+    const duplicateJson = (await duplicateRes.json()) as {
+      idempotent: boolean;
+    };
+    expect(duplicateJson.idempotent).toBe(true);
+
+    // Records exact '{"auto":true,"reason":"hide_on_open"}' metadata and classifies as hide_on_open
+    const hideInteractions = db
+      .prepare(
+        "SELECT metadata FROM user_interactions WHERE article_id = 'state-a' AND interaction_type = 'hide'",
+      )
+      .all() as Array<{ metadata: string }>;
+    expect(hideInteractions).toEqual([
+      { metadata: '{"auto":true,"reason":"hide_on_open"}' },
+    ]);
+    expect(listRecoveryArticles({ reason: 'all' }).reasonCounts).toMatchObject({
+      actionable: 0,
+      manual_hide: 0,
+      hide_on_open: 1,
+    });
+
+    // Applies +0.03 positive open delta (0.03 * 1.1 = 0.033 for topic) on first open and zero negative hide deltas
+    const prefRows = db
+      .prepare(
+        "SELECT label, polarity, strength, evidence_count FROM user_preference_memory WHERE label = 'topic:systems'",
+      )
+      .all() as Array<{
+      label: string;
+      polarity: string;
+      strength: number;
+      evidence_count: number;
+    }>;
+    expect(prefRows).toHaveLength(1);
+    expect(prefRows[0]).toMatchObject({
+      polarity: 'positive',
+      evidence_count: 1,
+    });
+    expect(prefRows[0].strength).toBeCloseTo(0.03 * 1.1, 5);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_preference_memory WHERE polarity = 'negative'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+
+    // Saved items (saved = 1) are protected from auto-hiding even when hide_on_open = 'true'
+    applyArticleState({
+      articleIds: ['state-b'],
+      action: 'open',
+      idempotencyKey: 'offline:open-saved-b',
+      queuedAt: now - 1_500,
+    });
+    expect(getArticleState('state-b')).toMatchObject({
+      read: true,
+      saved: true,
+      hidden: false,
+    });
+
+    // Later queued restore and unread actions override earlier queued open cleanly
+    applyArticleState({
+      articleIds: ['state-a'],
+      action: 'restore',
+      idempotencyKey: 'offline:restore-after-open-a',
+      queuedAt: now - 1_000,
+    });
+    expect(getArticleState('state-a')).toMatchObject({
+      read: true,
+      hidden: false,
+    });
+
+    applyArticleState({
+      articleIds: ['state-b'],
+      action: 'unread',
+      idempotencyKey: 'offline:unread-after-open-b',
+      queuedAt: now - 900,
+    });
+    expect(getArticleState('state-b')).toMatchObject({
+      read: false,
+      saved: true,
+      hidden: false,
+    });
+
+    // With hide_on_open = 'false', open marks read = 1 and keeps hidden = 0
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'state-open-visible',
+      'feed-state',
+      'https://example.com/open-visible',
+      'Open Visible',
+      now,
+      now,
+      now,
+    );
+    applyArticleState({
+      articleIds: ['state-open-visible'],
+      action: 'open',
+      idempotencyKey: 'offline:open-unhidden',
+      queuedAt: now - 500,
+    });
+    expect(getArticleState('state-open-visible')).toMatchObject({
+      read: true,
+      hidden: false,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_interactions WHERE article_id = 'state-open-visible' AND interaction_type = 'hide'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+  });
 });

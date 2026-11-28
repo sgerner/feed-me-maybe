@@ -24,6 +24,7 @@
   } from '#lib/utils/keyboard-shortcuts.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
+  import { safeExternalArticleUrl } from '#lib/client/open-article.ts';
   import {
     activateOfflineUser,
     applyMutationToArticle,
@@ -34,6 +35,7 @@
     type OfflineArticle,
     type OfflineMutationType,
     installOfflineSync,
+    persistOfflineGlobalSettings,
     retryBlockedOfflineMutations,
   } from '#lib/offline/index.ts';
 
@@ -80,6 +82,9 @@
 
   let cachedReader = $state<HTMLDialogElement>();
   let cachedArticle = $state<OfflineArticle | null>(null);
+  const cachedArticleSourceHref = $derived(
+    safeExternalArticleUrl(cachedArticle?.url),
+  );
 
   onMount(() => {
     const media = window.matchMedia('(max-width: 767px)');
@@ -159,7 +164,11 @@
 
   setContext('openCachedArticle', async (article: OfflineArticle) => {
     if (!sessionId || !cachedReader) return;
-    cachedArticle = article;
+    const normalizedUrl = safeExternalArticleUrl(article.url) ?? '';
+    cachedArticle = {
+      ...article,
+      url: normalizedUrl,
+    };
     await tick();
     if (!cachedReader.open) {
       cachedReader.showModal();
@@ -171,7 +180,9 @@
       if (matched) {
         cachedArticle = {
           ...matched,
-          read: Boolean(article.read || matched.read),
+          url: safeExternalArticleUrl(matched.url) ?? normalizedUrl,
+          read: Boolean(cachedArticle.read || matched.read),
+          hidden: Boolean(cachedArticle.hidden || matched.hidden),
         };
       }
     }
@@ -337,6 +348,22 @@
     await clearOfflinePrivateData().catch(() => undefined);
     window.location.assign('/login');
   }
+
+  // Persist server-supplied global reader preferences for offline reloads and SW responses.
+  $effect(() => {
+    if (
+      typeof window === 'undefined' ||
+      !sessionId ||
+      sessionId === 'offline' ||
+      !data.globalSettings
+    ) {
+      return;
+    }
+    void persistOfflineGlobalSettings(userId, {
+      articleOpenMode: data.globalSettings.articleOpenMode || 'app',
+      hideOnOpen: Boolean(data.globalSettings.hideOnOpen),
+    }).catch(() => undefined);
+  });
 
   // Start the small, account-scoped outbox only after the shell is painted.
   // It sleeps while offline/hidden and wakes on an explicit online event or
@@ -1592,7 +1619,7 @@
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
             {@html renderContent(
               cachedArticle.content || cachedArticle.summary,
-              cachedArticle.url,
+              cachedArticleSourceHref || undefined,
             )}
           </div>
         {:else}
@@ -1636,6 +1663,34 @@
               ? 'Restore'
               : 'Hide'}
           </button>
+          {#if cachedArticleSourceHref}
+            <a
+              href={cachedArticleSourceHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn preset-tonal inline-flex items-center gap-1.5 no-underline"
+            >
+              <span>Open source</span>
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M15 3h6v6" />
+                <path d="M10 14 21 3" />
+                <path
+                  d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+                />
+              </svg>
+            </a>
+          {/if}
         </div>
       {/if}
       {#if cachedArticle && toasts.length > 0}
