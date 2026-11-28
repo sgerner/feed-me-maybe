@@ -51,10 +51,12 @@ vi.mock('./db', () => memory);
 import {
   cacheArticles,
   cacheSavedArticles,
+  cancelScheduledOfflineArticleBodyRefresh,
   getCachedArticles,
   getCachedSavedArticles,
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
+  scheduleOfflineArticleBodyRefresh,
 } from './store';
 import type { CachedArticle, OfflineMutation } from './types';
 
@@ -73,7 +75,10 @@ function cachedArticle(id: string, updatedAt: number): CachedArticle {
 }
 
 describe('offline article cache', () => {
-  beforeEach(() => memory.reset());
+  beforeEach(() => {
+    cancelScheduledOfflineArticleBodyRefresh();
+    memory.reset();
+  });
 
   it('normalizes SQLite flags and preserves full cached bodies during snapshot refresh', async () => {
     const existing = cachedArticle('saved-body', 10);
@@ -319,5 +324,97 @@ describe('offline article cache', () => {
     expect(replaceSpy.mock.calls[1][1]).toHaveLength(0);
     expect(replaceSpy.mock.calls[1][2]).toHaveLength(0);
     replaceSpy.mockRestore();
+  });
+
+  it('debounces rapid scheduleOfflineArticleBodyRefresh calls and upgrades cached teaser bodies', async () => {
+    vi.useFakeTimers();
+    try {
+      await cacheArticles('reader', [
+        {
+          id: 'crawled-1',
+          url: 'https://example.com/crawled-1',
+          title: 'Crawled Story',
+          summary: 'Short teaser',
+          content: '<p>Short teaser</p>',
+          read: false,
+          saved: false,
+        },
+      ]);
+
+      let resolveFirstFetch: ((res: Response) => void) | null = null;
+      let callCount = 0;
+      const fetchImpl = vi.fn(async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return await new Promise<Response>((resolve) => {
+            resolveFirstFetch = resolve;
+          });
+        }
+        return Response.json({
+          articles: [
+            {
+              id: 'crawled-1',
+              url: 'https://example.com/crawled-1',
+              title: 'Crawled Story',
+              summary: 'Short teaser',
+              content:
+                '<p>Second trailing snapshot with upgraded crawled full body.</p>',
+              read: false,
+            },
+          ],
+          savedArticles: [],
+        });
+      });
+
+      for (let i = 0; i < 5; i++) {
+        scheduleOfflineArticleBodyRefresh('reader', {
+          delayMs: 250,
+          fetchImpl,
+        });
+      }
+
+      expect(fetchImpl).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+      // Arriving while request 1 is in-flight queues one trailing refresh
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 250,
+        fetchImpl,
+      });
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 250,
+        fetchImpl,
+      });
+
+      resolveFirstFetch!(
+        Response.json({
+          articles: [
+            {
+              id: 'crawled-1',
+              url: 'https://example.com/crawled-1',
+              title: 'Crawled Story',
+              summary: 'Short teaser',
+              content: '<p>First snapshot crawled body.</p>',
+              read: false,
+            },
+          ],
+          savedArticles: [],
+        }),
+      );
+
+      await vi.advanceTimersByTimeAsync(300);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(await getCachedArticles('reader')).toMatchObject([
+        {
+          id: 'crawled-1',
+          content:
+            '<p>Second trailing snapshot with upgraded crawled full body.</p>',
+        },
+      ]);
+    } finally {
+      cancelScheduledOfflineArticleBodyRefresh();
+      vi.useRealTimers();
+    }
   });
 });

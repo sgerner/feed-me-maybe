@@ -9,9 +9,14 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
-vi.mock('#lib/server/archive.ts', () => ({
-  fetchPublisherArticle: vi.fn(),
-}));
+vi.mock('#lib/server/archive.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/archive.ts')>();
+  return {
+    ...actual,
+    fetchPublisherArticle: vi.fn(),
+  };
+});
 vi.mock('#lib/server/poller.ts', () => ({
   wakePoller: vi.fn(),
 }));
@@ -332,5 +337,100 @@ describe('POST /api/articles/[id]/content', () => {
         .prepare('SELECT content FROM articles WHERE id = ?')
         .get('art-equal-length'),
     ).toEqual({ content: '<p>Original story body.</p>' });
+  });
+
+  it('returns HTTP 200 with the longer full text instead of 409 when article_crawl upgrades concurrently and broadcasts article_updated', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { registerClient } = await import('#lib/server/realtime.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-race', 'https://example.com/race-rss', 'Race Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-race',
+      'feed-race',
+      'https://example.com/race-story',
+      'Concurrent Crawl Story',
+      'Short teaser.',
+      '<p>Short teaser.</p>',
+      now,
+      now,
+      now,
+    );
+
+    const events: Array<{ event: string; data: unknown }> = [];
+    const decoder = new TextDecoder();
+    const unsubscribe = registerClient(
+      'test-sse-race',
+      {
+        enqueue(chunk: Uint8Array) {
+          const text = decoder.decode(chunk);
+          const match = text.match(/^event: ([^\n]+)\ndata: ([^\n]+)\n\n$/);
+          if (match) {
+            events.push({ event: match[1]!, data: JSON.parse(match[2]!) });
+          }
+        },
+      } as unknown as ReadableStreamDefaultController,
+      () => undefined,
+    );
+
+    const concurrentCrawlBody =
+      '<p>Concurrent background article_crawl already saved the complete multi-paragraph publisher story with full details and conclusions.</p>';
+
+    vi.mocked(fetchPublisherArticle).mockImplementationOnce(async () => {
+      db.prepare(
+        'UPDATE articles SET content = ?, image_url = ?, updated_at = ? WHERE id = ?',
+      ).run(
+        concurrentCrawlBody,
+        'https://example.com/crawl-hero.jpg',
+        now + 50,
+        'art-race',
+      );
+      return {
+        title: 'Concurrent Crawl Story',
+        content:
+          '<p>Manual extraction returned slightly shorter publisher text.</p>',
+        imageUrl: undefined,
+      };
+    });
+
+    try {
+      const response = await POST({
+        locals: { sessionId: 'sess-1' },
+        params: { id: 'art-race' },
+      } as Parameters<typeof POST>[0]);
+
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as {
+        content: string;
+        imageUrl?: string;
+      };
+      expect(body.content).toBe(concurrentCrawlBody);
+      expect(body.imageUrl).toBe('https://example.com/crawl-hero.jpg');
+
+      const stored = db
+        .prepare('SELECT content, image_url FROM articles WHERE id = ?')
+        .get('art-race') as { content: string; image_url: string | null };
+      expect(stored.content).toBe(concurrentCrawlBody);
+      expect(stored.image_url).toBe('https://example.com/crawl-hero.jpg');
+
+      const articleEvents = events.filter(
+        (entry) => entry.event === 'article_updated',
+      );
+      expect(articleEvents).toHaveLength(1);
+      expect(articleEvents[0]?.data).toMatchObject({
+        articleId: 'art-race',
+        status: 'upgraded',
+        upgraded: true,
+      });
+    } finally {
+      unsubscribe();
+    }
   });
 });

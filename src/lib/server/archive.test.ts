@@ -1,6 +1,7 @@
 import dns from 'node:dns/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  PublisherFetchError,
   extractWithCssSelector,
   fetchArchivedArticle,
   fetchPublisherArticle,
@@ -223,5 +224,77 @@ describe('archive fetching safety and challenge detection', () => {
     );
     expect(ssrfBlocked).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('classifies transient 5xx, 429, and timeout errors as retryable PublisherFetchError and 404/410 as permanent null', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/503')) {
+        return new Response('Service Unavailable', {
+          status: 503,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      if (url.endsWith('/429')) {
+        return new Response('Too Many Requests', {
+          status: 429,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'retry-after': '15',
+          },
+        });
+      }
+      if (url.endsWith('/timeout')) {
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      if (url.endsWith('/410')) {
+        return new Response('Gone', {
+          status: 410,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response('Not Found', {
+        status: 404,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      fetchPublisherArticle('https://93.184.216.34/503'),
+    ).rejects.toMatchObject({
+      name: 'PublisherFetchError',
+      retryable: true,
+      status: 503,
+    } satisfies Partial<PublisherFetchError>);
+
+    let rateLimitedError: unknown;
+    try {
+      await fetchPublisherArticle('https://93.184.216.34/429');
+    } catch (err) {
+      rateLimitedError = err;
+    }
+    expect(rateLimitedError).toBeInstanceOf(PublisherFetchError);
+    expect((rateLimitedError as PublisherFetchError).retryable).toBe(true);
+    expect((rateLimitedError as PublisherFetchError).status).toBe(429);
+    expect((rateLimitedError as PublisherFetchError).retryAt).toBeGreaterThan(
+      Date.now() + 10_000,
+    );
+
+    await expect(
+      fetchPublisherArticle('https://93.184.216.34/timeout'),
+    ).rejects.toMatchObject({
+      name: 'PublisherFetchError',
+      retryable: true,
+    } satisfies Partial<PublisherFetchError>);
+
+    await expect(
+      fetchPublisherArticle('https://93.184.216.34/404'),
+    ).resolves.toBeNull();
+    await expect(
+      fetchPublisherArticle('https://93.184.216.34/410'),
+    ).resolves.toBeNull();
   });
 });

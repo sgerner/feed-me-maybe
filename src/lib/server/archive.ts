@@ -32,6 +32,58 @@ export type ArchivedArticle = {
   imageUrl?: string;
 };
 
+export class PublisherFetchError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+    readonly status?: number,
+    readonly retryAt?: number,
+  ) {
+    super(message);
+    this.name = 'PublisherFetchError';
+  }
+}
+
+const MAX_PUBLISHER_RETRY_DELAY_MS = 60 * 60 * 1000;
+
+function parseRetryAfterMs(headerValue: string | null): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return (
+        Date.now() + Math.min(seconds * 1000, MAX_PUBLISHER_RETRY_DELAY_MS)
+      );
+    }
+    return undefined;
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) {
+    const now = Date.now();
+    return Math.min(
+      Math.max(parsedDate, now),
+      now + MAX_PUBLISHER_RETRY_DELAY_MS,
+    );
+  }
+  return undefined;
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+type FetchPageOutcome =
+  | { ok: true; url: string; html: string }
+  | {
+      ok: false;
+      retryable: boolean;
+      reason: string;
+      status?: number;
+      retryAt?: number;
+    };
+
 function buildHeaders(): HeadersInit {
   return {
     'User-Agent': ARCHIVE_USER_AGENT,
@@ -52,12 +104,12 @@ function buildHeaders(): HeadersInit {
   };
 }
 
-async function fetchPage(
+async function fetchPageDetailed(
   url: string,
   timeoutMs = 15000,
   proxyBaseUrl?: string,
   deadline?: AbortSignal,
-): Promise<{ url: string; html: string } | null> {
+): Promise<FetchPageOutcome> {
   try {
     const { response, finalUrl } = await fetchSafe(
       url,
@@ -74,14 +126,55 @@ async function fetchPage(
       },
     );
     if (!response.ok) {
+      const retryAt = parseRetryAfterMs(response.headers.get('retry-after'));
       await response.body?.cancel();
-      return null;
+      return {
+        ok: false,
+        retryable: isRetryableHttpStatus(response.status),
+        reason: `Publisher returned HTTP ${response.status}`,
+        status: response.status,
+        retryAt,
+      };
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
-    return { url: finalUrl, html };
-  } catch {
-    return null;
+    return { ok: true, url: finalUrl, html };
+  } catch (error) {
+    if (error instanceof Error && error.name === 'SafeFetchError') {
+      const code = (error as { code?: string }).code;
+      return {
+        ok: false,
+        retryable: code === 'dns_failure',
+        reason: error.message || 'Blocked publisher network request',
+      };
+    }
+    const isTimeout =
+      error instanceof Error &&
+      (error.name === 'TimeoutError' || error.name === 'AbortError');
+    return {
+      ok: false,
+      retryable: true,
+      reason: isTimeout
+        ? 'Publisher request timed out'
+        : error instanceof Error && error.message
+          ? error.message
+          : 'Publisher network request failed',
+    };
   }
+}
+
+async function fetchPage(
+  url: string,
+  timeoutMs = 15000,
+  proxyBaseUrl?: string,
+  deadline?: AbortSignal,
+): Promise<{ url: string; html: string } | null> {
+  const outcome = await fetchPageDetailed(
+    url,
+    timeoutMs,
+    proxyBaseUrl,
+    deadline,
+  );
+  return outcome.ok ? { url: outcome.url, html: outcome.html } : null;
 }
 
 export function isCloudflareChallenge(html: string): boolean {
@@ -784,8 +877,19 @@ export async function fetchPublisherArticle(
   proxyBaseUrl?: string,
   cssSelector?: string | null,
 ) {
-  const page = await fetchPage(url, 12000, proxyBaseUrl);
-  if (!page || isCloudflareChallenge(page.html)) return null;
+  const page = await fetchPageDetailed(url, 12000, proxyBaseUrl);
+  if (!page.ok) {
+    if (page.retryable) {
+      throw new PublisherFetchError(
+        page.reason,
+        true,
+        page.status,
+        page.retryAt,
+      );
+    }
+    return null;
+  }
+  if (isCloudflareChallenge(page.html)) return null;
   const trimmedSelector = cssSelector?.trim() || '';
   const selectorParsed = trimmedSelector
     ? extractWithCssSelector(page.html, page.url, trimmedSelector)

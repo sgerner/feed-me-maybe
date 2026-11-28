@@ -1950,4 +1950,231 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('retries transient HTTP 503 on attempt 2, upgrades SQLite content, and broadcasts article_updated', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { registerClient } = await import('#lib/server/realtime.ts');
+    const { enqueueArticleCrawl, getJob, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 95_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-crawl-retry',
+      'https://retry.example/rss',
+      'Retry Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-crawl-retry',
+      'feed-crawl-retry',
+      'https://retry.example/story',
+      'Transient 503 Story',
+      'Initial teaser text.',
+      '<p>Initial teaser text.</p>',
+      now,
+      now,
+      now,
+    );
+
+    const events: Array<{ event: string; data: unknown }> = [];
+    const decoder = new TextDecoder();
+    const unsubscribe = registerClient(
+      'test-sse-retry',
+      {
+        enqueue(chunk: Uint8Array) {
+          const text = decoder.decode(chunk);
+          const match = text.match(/^event: ([^\n]+)\ndata: ([^\n]+)\n\n$/);
+          if (match) {
+            events.push({ event: match[1]!, data: JSON.parse(match[2]!) });
+          }
+        },
+      } as unknown as ReadableStreamDefaultController,
+      () => undefined,
+    );
+
+    const fetchPubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockRejectedValueOnce(
+        new archiveMod.PublisherFetchError(
+          'Publisher returned HTTP 503',
+          true,
+          503,
+        ),
+      )
+      .mockResolvedValueOnce({
+        title: 'Transient 503 Story',
+        content:
+          '<p>Recovered full article body on attempt 2 after transient publisher 503 error.</p>',
+        imageUrl: 'https://retry.example/cover.jpg',
+      });
+
+    try {
+      const crawlJob = enqueueArticleCrawl('art-crawl-retry', {
+        feedId: 'feed-crawl-retry',
+        now,
+      })!;
+
+      await runDueJobs({ now: now + 10, maxJobs: 4 });
+
+      const afterAttempt1 = getJob(crawlJob.id)!;
+      expect(afterAttempt1.status).toBe('queued');
+      expect(afterAttempt1.attempts).toBe(1);
+      expect(afterAttempt1.scheduledAt).toBeGreaterThan(now + 10);
+      expect(
+        events.filter((entry) => entry.event === 'article_updated'),
+      ).toHaveLength(0);
+
+      await runDueJobs({
+        now: (afterAttempt1.scheduledAt ?? now) + 10,
+        maxJobs: 4,
+      });
+
+      const afterAttempt2 = getJob(crawlJob.id)!;
+      expect(afterAttempt2.status).toBe('completed');
+      expect(afterAttempt2.attempts).toBe(2);
+      expect(fetchPubSpy).toHaveBeenCalledTimes(2);
+
+      const upgraded = db
+        .prepare('SELECT content, image_url FROM articles WHERE id = ?')
+        .get('art-crawl-retry') as { content: string; image_url: string };
+      expect(upgraded.content).toContain(
+        'Recovered full article body on attempt 2',
+      );
+      expect(upgraded.image_url).toBe('https://retry.example/cover.jpg');
+
+      const articleEvents = events.filter(
+        (entry) => entry.event === 'article_updated',
+      );
+      expect(articleEvents).toHaveLength(1);
+      expect(articleEvents[0]?.data).toMatchObject({
+        articleId: 'art-crawl-retry',
+        feedId: 'feed-crawl-retry',
+        status: 'upgraded',
+        upgraded: true,
+      });
+    } finally {
+      unsubscribe();
+      fetchPubSpy.mockRestore();
+    }
+  });
+
+  it('marks HTTP 404 and 410 publisher responses failed on attempt 1 without retrying', async () => {
+    const dns = (await import('node:dns/promises')).default;
+    const { registerClient } = await import('#lib/server/realtime.ts');
+    const { enqueueArticleCrawl, getJob, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 96_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-crawl-4xx',
+      'https://93.184.216.34/rss',
+      '4xx Crawl Feed',
+      now,
+      now,
+    );
+
+    for (const status of [404, 410]) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        `art-crawl-${status}`,
+        'feed-crawl-4xx',
+        `https://93.184.216.34/post-${status}`,
+        `Missing ${status}`,
+        'Teaser text.',
+        '<p>Teaser text.</p>',
+        now,
+        now,
+        now,
+      );
+    }
+
+    const dnsSpy = vi
+      .spyOn(dns, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const status = url.endsWith('410') ? 410 : 404;
+      return new Response('Gone or missing', {
+        status,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const events: Array<{ event: string; data: unknown }> = [];
+    const decoder = new TextDecoder();
+    const unsubscribe = registerClient(
+      'test-sse-4xx',
+      {
+        enqueue(chunk: Uint8Array) {
+          const text = decoder.decode(chunk);
+          const match = text.match(/^event: ([^\n]+)\ndata: ([^\n]+)\n\n$/);
+          if (match) {
+            events.push({ event: match[1]!, data: JSON.parse(match[2]!) });
+          }
+        },
+      } as unknown as ReadableStreamDefaultController,
+      () => undefined,
+    );
+
+    try {
+      const job404 = enqueueArticleCrawl('art-crawl-404', {
+        feedId: 'feed-crawl-4xx',
+        now,
+      })!;
+      const job410 = enqueueArticleCrawl('art-crawl-410', {
+        feedId: 'feed-crawl-4xx',
+        now,
+      })!;
+
+      await runDueJobs({ now: now + 10, maxJobs: 4 });
+      await runDueJobs({ now: now + 120_000, maxJobs: 4 });
+
+      expect(getJob(job404.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+      });
+      expect(getJob(job410.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      const failedEvents = events
+        .filter((entry) => entry.event === 'article_updated')
+        .map((entry) => entry.data);
+      expect(failedEvents).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            articleId: 'art-crawl-404',
+            status: 'failed',
+            upgraded: false,
+          }),
+          expect.objectContaining({
+            articleId: 'art-crawl-410',
+            status: 'failed',
+            upgraded: false,
+          }),
+        ]),
+      );
+    } finally {
+      unsubscribe();
+      dnsSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
 });

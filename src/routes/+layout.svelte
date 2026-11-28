@@ -24,9 +24,11 @@
   } from '#lib/utils/keyboard-shortcuts.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
+  import { parseArticleUpdatedPayload } from '#lib/client/reader-crawl.ts';
   import {
     activateOfflineUser,
     applyMutationToArticle,
+    cancelScheduledOfflineArticleBodyRefresh,
     clearOfflinePrivateData,
     enqueueOfflineMutation,
     getOfflineSyncStatus,
@@ -35,6 +37,7 @@
     type OfflineMutationType,
     installOfflineSync,
     retryBlockedOfflineMutations,
+    scheduleOfflineArticleBodyRefresh,
   } from '#lib/offline/index.ts';
 
   let sidebarOpen = $state(false);
@@ -748,6 +751,38 @@
         }
       });
 
+      eventSource.addEventListener('article_updated', (event) => {
+        try {
+          const detail = parseArticleUpdatedPayload(JSON.parse(event.data));
+          if (!detail) return;
+
+          if (
+            cachedReader?.open &&
+            cachedArticle?.id === detail.articleId &&
+            detail.upgraded &&
+            detail.content
+          ) {
+            cachedArticle = {
+              ...cachedArticle,
+              content: detail.content,
+              ...(detail.imageUrl && !cachedArticle.image_url
+                ? { image_url: detail.imageUrl }
+                : {}),
+            };
+          }
+
+          window.dispatchEvent(
+            new CustomEvent('feed-me-maybe:article-updated', { detail }),
+          );
+
+          if (detail.upgraded) {
+            scheduleOfflineArticleBodyRefresh(userId);
+          }
+        } catch (err) {
+          console.error('[sse] Error handling article_updated event:', err);
+        }
+      });
+
       eventSource.onerror = (err) => {
         console.error('[sse] EventSource error, reconnecting...', err);
         closeConnection();
@@ -764,7 +799,10 @@
       }
     };
     const handleOnline = () => connect();
-    const handleOffline = closeConnection;
+    const handleOffline = () => {
+      cancelScheduledOfflineArticleBodyRefresh();
+      closeConnection();
+    };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('online', handleOnline);
@@ -773,6 +811,7 @@
 
     return () => {
       disposed = true;
+      cancelScheduledOfflineArticleBodyRefresh();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);

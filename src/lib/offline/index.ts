@@ -4,10 +4,13 @@ export {
   cacheArticles,
   cacheDigest,
   cacheSavedArticles,
+  cancelScheduledOfflineArticleBodyRefresh,
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
   reconcileCachedFeed,
+  refreshOfflineArticleBodies,
+  scheduleOfflineArticleBodyRefresh,
 } from './store';
 export {
   enqueueOfflineMutation,

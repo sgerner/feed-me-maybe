@@ -691,4 +691,125 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
   });
+
+  it('clears failed crawl tombstones, queues bounded unread teaser crawls, and wakes poller when full-text settings change', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 0, ?, ?, ?)',
+    ).run(
+      'feed-backfill',
+      'https://backfill.example/rss',
+      'Backfill Feed',
+      '',
+      now,
+      now,
+    );
+
+    for (let i = 0; i < 18; i++) {
+      const ts = now + i * 1000;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+      ).run(
+        `art-unread-${i}`,
+        'feed-backfill',
+        `https://backfill.example/u-${i}`,
+        `Unread ${i}`,
+        'Short teaser',
+        '<p>Short teaser</p>',
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+    }
+
+    // Read, hidden, and already-full-text articles must NOT be queued
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-read-skip', 'feed-backfill', 'https://backfill.example/read', 'Read Item', 'Short teaser', '<p>Short teaser</p>', 1, 0, ?, ?, ?, ?),
+         ('art-hidden-skip', 'feed-backfill', 'https://backfill.example/hidden', 'Hidden Item', 'Short teaser', '<p>Short teaser</p>', 0, 1, ?, ?, ?, ?),
+         ('art-full-skip', 'feed-backfill', 'https://backfill.example/full', 'Full Item', 'Short teaser', '<p>Already full article text that is much longer than the RSS summary.</p>', 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      now + 50_000,
+      now + 50_000,
+      now + 50_000,
+      now + 50_000,
+      now + 51_000,
+      now + 51_000,
+      now + 51_000,
+      now + 51_000,
+      now + 52_000,
+      now + 52_000,
+      now + 52_000,
+      now + 52_000,
+    );
+
+    // Failed crawl tombstone on a recent unread teaser must be cleared so it can be retried
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('failed-tombstone-17', 'article_crawl', 'failed', ?, 2, 2, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-unread-17',
+        feedId: 'feed-backfill',
+      }),
+      now,
+    );
+
+    pollerMocks.wakePoller.mockClear();
+    const enableRes = await PATCH(
+      requestEvent('PATCH', { fetch_full_text: true }, { id: 'feed-backfill' }),
+    );
+    expect(enableRes.status).toBe(200);
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'failed-tombstone-17'").get(),
+    ).toBeUndefined();
+
+    const queuedIds = (
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') as article_id FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .all() as Array<{ article_id: string }>
+    ).map((row) => row.article_id);
+
+    expect(queuedIds).toHaveLength(DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT);
+    expect(queuedIds).toContain('art-unread-17');
+    expect(queuedIds).not.toContain('art-unread-0');
+    expect(queuedIds).not.toContain('art-read-skip');
+    expect(queuedIds).not.toContain('art-hidden-skip');
+    expect(queuedIds).not.toContain('art-full-skip');
+
+    // Simulate one job failing under old selector, then update css_selector
+    db.prepare(
+      "UPDATE jobs SET status = 'failed', attempts = 2 WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-unread-17'",
+    ).run();
+    pollerMocks.wakePoller.mockClear();
+
+    const selectorRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { css_selector: 'article .story-body' },
+        { id: 'feed-backfill' },
+      ),
+    );
+    expect(selectorRes.status).toBe(200);
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-unread-17'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued' });
+  });
 });

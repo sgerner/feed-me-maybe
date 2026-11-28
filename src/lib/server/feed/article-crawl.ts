@@ -1,6 +1,9 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
-import { fetchPublisherArticle } from '#lib/server/archive.ts';
+import {
+  PublisherFetchError,
+  fetchPublisherArticle,
+} from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   enqueueAiProcess,
@@ -9,10 +12,14 @@ import {
 import { stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
+  hasExplicitHide,
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
+import { broadcast } from '#lib/server/realtime.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
+
+const MAX_SSE_ARTICLE_CONTENT_CHARS = 250_000;
 
 export type ArticleCrawlOutcome =
   | {
@@ -40,6 +47,8 @@ export type ArticleCrawlOutcome =
       status: 'failed';
       upgraded: false;
       error: string;
+      retryable?: boolean;
+      retryAt?: number;
     };
 
 type ArticleCrawlRow = {
@@ -72,12 +81,24 @@ function getStoredPlainTextLength(
   );
 }
 
+function isBlockedByArticleHide(
+  articleId: string,
+  row: Pick<ArticleCrawlRow, 'hidden' | 'read'>,
+): boolean {
+  if (!row.hidden) return false;
+  // An open article auto-hidden by `hide_on_open` (`read = 1` without explicit hide)
+  // should still finish extracting full text for the active reader.
+  return !row.read || hasExplicitHide(articleId);
+}
+
 export async function crawlAndSaveArticleFullText(
   articleId: string,
   options: {
     /** Allow interactive reader extraction even if automatic feed crawling is off or article was auto-hidden on open. */
     interactive?: boolean;
     now?: number;
+    attempt?: number;
+    maxAttempts?: number;
   } = {},
 ): Promise<ArticleCrawlOutcome> {
   const db = getDb();
@@ -108,7 +129,7 @@ export async function crawlAndSaveArticleFullText(
     }
     if (
       initial.cleared_at != null ||
-      initial.hidden ||
+      isBlockedByArticleHide(articleId, initial) ||
       initial.rejected ||
       initial.thumbs_down
     ) {
@@ -118,10 +139,19 @@ export async function crawlAndSaveArticleFullText(
 
   const targetUrl = (initial.external_url || '').trim() || initial.url;
   if (!targetUrl) {
+    const error = 'Article has no publisher URL';
+    broadcast('article_updated', {
+      articleId,
+      feedId: initial.feed_id,
+      status: 'failed',
+      upgraded: false,
+      error,
+    });
     return {
       status: 'failed',
       upgraded: false,
-      error: 'Article has no publisher URL',
+      error,
+      retryable: false,
     };
   }
 
@@ -129,16 +159,51 @@ export async function crawlAndSaveArticleFullText(
     ? getConfiguredProxyBaseUrl()
     : undefined;
   const cssSelector = initial.feed_css_selector?.trim() || undefined;
-  const extracted = await fetchPublisherArticle(
-    targetUrl,
-    proxyBaseUrl,
-    cssSelector,
-  );
+  const retriesRemaining = (options.attempt ?? 1) < (options.maxAttempts ?? 1);
+
+  let extracted: Awaited<ReturnType<typeof fetchPublisherArticle>>;
+  try {
+    extracted = await fetchPublisherArticle(
+      targetUrl,
+      proxyBaseUrl,
+      cssSelector,
+    );
+  } catch (err) {
+    if (err instanceof PublisherFetchError) {
+      if (!err.retryable || !retriesRemaining) {
+        broadcast('article_updated', {
+          articleId,
+          feedId: initial.feed_id,
+          status: 'failed',
+          upgraded: false,
+          error: err.message,
+        });
+      }
+      return {
+        status: 'failed',
+        upgraded: false,
+        error: err.message,
+        retryable: err.retryable,
+        retryAt: err.retryAt,
+      };
+    }
+    throw err;
+  }
+
   if (!extracted || !extracted.content?.trim()) {
+    const error = 'Failed to extract full text from publisher';
+    broadcast('article_updated', {
+      articleId,
+      feedId: initial.feed_id,
+      status: 'failed',
+      upgraded: false,
+      error,
+    });
     return {
       status: 'failed',
       upgraded: false,
-      error: 'Failed to extract full text from publisher',
+      error,
+      retryable: false,
     };
   }
 
@@ -193,7 +258,7 @@ export async function crawlAndSaveArticleFullText(
         }
         if (
           fresh.cleared_at != null ||
-          fresh.hidden ||
+          isBlockedByArticleHide(articleId, fresh) ||
           fresh.rejected ||
           fresh.thumbs_down
         ) {
@@ -323,6 +388,28 @@ export async function crawlAndSaveArticleFullText(
     } else {
       enqueueJevProcess(articleId, { feedId: txResult.feedId, now: commitNow });
     }
+  }
+
+  if (txResult.outcome.status === 'upgraded') {
+    broadcast('article_updated', {
+      articleId,
+      feedId: txResult.feedId,
+      status: 'upgraded',
+      upgraded: true,
+      ...(txResult.outcome.content.length <= MAX_SSE_ARTICLE_CONTENT_CHARS
+        ? { content: txResult.outcome.content }
+        : {}),
+      ...(txResult.outcome.imageUrl
+        ? { imageUrl: txResult.outcome.imageUrl }
+        : {}),
+    });
+  } else if (txResult.outcome.status === 'unchanged') {
+    broadcast('article_updated', {
+      articleId,
+      feedId: txResult.feedId,
+      status: 'unchanged',
+      upgraded: false,
+    });
   }
 
   return txResult.outcome;

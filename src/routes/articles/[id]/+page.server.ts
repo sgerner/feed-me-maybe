@@ -5,10 +5,9 @@ import {
   type ArticleOpenMode,
 } from '#lib/constants/article-open-modes.ts';
 import { getDb } from '#lib/server/db/index.ts';
-import { crawlAndSaveArticleFullText } from '#lib/server/feed/article-crawl.ts';
 import {
   ARTICLE_CRAWL_JOB_TYPE,
-  settleArticleCrawlJob,
+  enqueueArticleCrawl,
 } from '#lib/server/feed/job-queue.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
@@ -39,11 +38,17 @@ function resolveEffectiveOpenMode(
   return isArticleOpenMode(globalRow?.value) ? globalRow.value : 'app';
 }
 
-function shouldExtractImmediatelyInAppMode(
+export type ReaderCrawlStatus = 'idle' | 'pending' | 'failed';
+
+function resolveAppModeCrawlStatus(
   db: ReturnType<typeof getDb>,
   article: Record<string, unknown>,
   articleId: string,
-): boolean {
+): ReaderCrawlStatus {
+  const contentLength = stripHtmlText(article.content).length;
+  const summaryLength = stripHtmlText(article.summary).length;
+  const isTeaserOnly = contentLength <= summaryLength;
+
   const existingJobs = db
     .prepare(
       `
@@ -56,27 +61,41 @@ function shouldExtractImmediatelyInAppMode(
     )
     .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{ status: string }>;
 
+  if (existingJobs.some((job) => job.status === 'processing')) {
+    return 'pending';
+  }
+
   if (existingJobs.some((job) => job.status === 'queued')) {
-    return true;
-  }
-  if (
-    existingJobs.some(
-      (job) =>
-        job.status === 'processing' ||
-        job.status === 'completed' ||
-        job.status === 'failed',
-    )
-  ) {
-    return false;
+    enqueueArticleCrawl(articleId, {
+      feedId: String(article.feed_id || ''),
+      interactive: true,
+    });
+    wakePoller();
+    return 'pending';
   }
 
-  if (!article.feed_fetch_full_text) {
-    return false;
+  if (existingJobs.some((job) => job.status === 'completed')) {
+    return 'idle';
   }
 
-  const contentLength = stripHtmlText(article.content).length;
-  const summaryLength = stripHtmlText(article.summary).length;
-  return contentLength <= summaryLength;
+  if (existingJobs.some((job) => job.status === 'failed')) {
+    return isTeaserOnly ? 'failed' : 'idle';
+  }
+
+  if (!article.feed_fetch_full_text || !isTeaserOnly) {
+    return 'idle';
+  }
+
+  const queued = enqueueArticleCrawl(articleId, {
+    feedId: String(article.feed_id || ''),
+    interactive: true,
+  });
+  if (queued) {
+    wakePoller();
+    return 'pending';
+  }
+
+  return 'idle';
 }
 
 export const load: PageServerLoad = async ({ params, locals, url }) => {
@@ -111,35 +130,10 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     url.searchParams.get('mode'),
     article.feed_open_mode,
   );
-  if (
-    effectiveMode === 'app' &&
-    shouldExtractImmediatelyInAppMode(db, article, params.id)
-  ) {
-    const outcome = await crawlAndSaveArticleFullText(params.id, {
-      interactive: true,
-    });
-    settleArticleCrawlJob(
-      params.id,
-      outcome.status === 'failed' ? 'failed' : 'completed',
-      {
-        feedId: String(article.feed_id || ''),
-        recordIfMissing: true,
-        result: {
-          upgraded: outcome.upgraded,
-          status: outcome.status,
-          source: 'app_open',
-        },
-        ...(outcome.status === 'failed' ? { errorMessage: outcome.error } : {}),
-      },
-    );
-    if (outcome.status === 'upgraded') {
-      article.content = outcome.content;
-      if (!article.image_url && outcome.imageUrl) {
-        article.image_url = outcome.imageUrl;
-      }
-    }
-    wakePoller();
-  }
+  const crawlStatus: ReaderCrawlStatus =
+    effectiveMode === 'app'
+      ? resolveAppModeCrawlStatus(db, article, params.id)
+      : 'idle';
 
   // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
   // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
@@ -224,6 +218,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     returnPath,
     proxyBaseUrl: getConfiguredProxyBaseUrl() || null,
     archiveFailed,
+    crawlStatus,
   };
 };
 
