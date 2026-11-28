@@ -77,7 +77,7 @@ export async function crawlAndSaveArticleFullText(
   options: {
     /** Allow interactive reader extraction even if automatic feed crawling is off or article was auto-hidden on open. */
     interactive?: boolean;
-    now?: number;
+    now?: number | (() => number);
   } = {},
 ): Promise<ArticleCrawlOutcome> {
   const db = getDb();
@@ -144,7 +144,10 @@ export async function crawlAndSaveArticleFullText(
 
   const extractedPlainLength = stripHtml(extracted.content).length;
   const queueAi = isAiProcessingConfigured();
-  const commitNow = options.now ?? Date.now();
+  const commitNow =
+    typeof options.now === 'function'
+      ? options.now()
+      : (options.now ?? Date.now());
 
   const txResult = db
     .transaction(() => {

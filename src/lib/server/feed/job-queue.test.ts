@@ -1950,4 +1950,182 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('returns processing lease expiry from getNextQueuedJobAt when a queued successor is blocked behind an active feed fetch', async () => {
+    const { enqueueFeedFetch, FEED_FETCH_LEASE_MS, getNextQueuedJobAt } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 95_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, poll_interval_mins, last_fetch_at, created_at, updated_at) VALUES (?, ?, 1, 60, ?, ?, ?)',
+    ).run(
+      'feed-blocked-wake',
+      'https://blockedwake.example/rss',
+      now - 120_000,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+       VALUES ('active-fetch', 'feed_fetch', 'processing', ?, 1, 4, ?, ?)`,
+    ).run(JSON.stringify({ feedId: 'feed-blocked-wake' }), now, now);
+
+    const successor = enqueueFeedFetch('feed-blocked-wake', {
+      force: true,
+      now: now + 200,
+    });
+    expect(successor.status).toBe('queued');
+
+    // At now + 5_000, successor.scheduledAt (now + 200) is in the past, but it is
+    // blocked by active-fetch, so wakeup must be active-fetch's lease expiry.
+    expect(getNextQueuedJobAt(now + 5_000)).toBe(now + FEED_FETCH_LEASE_MS);
+  });
+
+  it('advances explicit worker timestamps across slow fetches, records post-execution completions and retry delays, and runs queued follow-ups on freed slots', async () => {
+    vi.useFakeTimers();
+    const fetcher = await import('./fetcher');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { enqueueFeedFetch, getJob, getRetryDelayMs, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const syntheticStart = 100_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?), (?, ?, ?, 1, 0, ?, ?)',
+    ).run(
+      'feed-clock-advance',
+      'https://clock-advance.example/rss',
+      'Clock Advance Feed',
+      syntheticStart,
+      syntheticStart,
+      'feed-transient-fail',
+      'https://transient-fail.example/rss',
+      'Transient Fail Feed',
+      syntheticStart,
+      syntheticStart,
+    );
+
+    let clockFeedCalls = 0;
+    const fetchSpy = vi
+      .spyOn(fetcher, 'fetchFeed')
+      .mockImplementation(async (url) => {
+        if (url.includes('transient-fail.example')) {
+          await vi.advanceTimersByTimeAsync(4_000);
+          return {
+            success: false,
+            items: [],
+            error: 'Upstream 503 timeout',
+            httpStatus: 503,
+          };
+        }
+        clockFeedCalls += 1;
+        if (clockFeedCalls === 1) {
+          // Queue a forced follow-up while the 1-job-per-feed slot is busy and batch budget is capped
+          enqueueFeedFetch('feed-clock-advance', {
+            force: true,
+            now: syntheticStart + 1_000,
+          });
+          await vi.advanceTimersByTimeAsync(3_000);
+          return {
+            success: true,
+            title: 'Clock Advance Feed',
+            items: [
+              {
+                guid: 'clock-item-1',
+                title: 'Clock Item 1',
+                url: 'https://clock-advance.example/p1',
+                summary: 'Initial short teaser summary.',
+                content: '<p>Initial short teaser summary.</p>',
+                categories: [],
+              },
+            ],
+          };
+        }
+        await vi.advanceTimersByTimeAsync(1_000);
+        return {
+          success: true,
+          title: 'Clock Advance Feed',
+          items: [],
+        };
+      });
+
+    const crawlSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+        return {
+          title: 'Clock Item 1',
+          content:
+            '<p>Expanded full-text publisher body committed with post-fetch worker clock timestamp.</p>',
+          imageUrl: undefined,
+        };
+      });
+
+    try {
+      const firstFetch = enqueueFeedFetch('feed-clock-advance', {
+        now: syntheticStart,
+      });
+      const failingFetch = enqueueFeedFetch('feed-transient-fail', {
+        now: syntheticStart,
+      });
+
+      const workerResult = await runDueJobs({
+        now: syntheticStart,
+        maxJobs: 2,
+      });
+
+      // Both initial feeds + reserved follow-up feed + crawl + AI + Jev all processed
+      expect(clockFeedCalls).toBe(2);
+      expect(workerResult.retried).toBe(1);
+
+      const article = db
+        .prepare(
+          'SELECT id, created_at, updated_at FROM articles WHERE feed_id = ?',
+        )
+        .get('feed-clock-advance') as {
+        id: string;
+        created_at: number;
+        updated_at: number;
+      };
+      // Article created_at reflects the +3000ms post-fetch synthetic worker clock, not static start
+      expect(article.created_at).toBeGreaterThanOrEqual(syntheticStart + 3_000);
+      expect(article.created_at).toBeLessThan(syntheticStart + 60_000);
+      // Crawl updated_at reflects additional +2000ms crawl network fetch
+      expect(article.updated_at).toBeGreaterThanOrEqual(
+        article.created_at + 2_000,
+      );
+
+      const completedFirst = getJob(firstFetch.id)!;
+      expect(completedFirst.status).toBe('completed');
+      expect(completedFirst.completedAt!).toBeGreaterThanOrEqual(
+        article.created_at,
+      );
+
+      // Follow-up forced refresh queued mid-fetch also completed in the same run
+      const followUpRow = db
+        .prepare(
+          "SELECT status, completed_at FROM jobs WHERE type = 'feed_fetch' AND id != ? AND json_extract(payload, '$.feedId') = 'feed-clock-advance'",
+        )
+        .get(firstFetch.id) as { status: string; completed_at: number };
+      expect(followUpRow.status).toBe('completed');
+      expect(followUpRow.completed_at).toBeGreaterThanOrEqual(
+        completedFirst.completedAt!,
+      );
+
+      // Transiently failed job schedules backoff relative to post-execution failure time (+4000ms), not syntheticStart
+      const retriedJob = getJob(failingFetch.id)!;
+      expect(retriedJob.status).toBe('queued');
+      expect(retriedJob.scheduledAt!).toBeGreaterThanOrEqual(
+        syntheticStart + 4_000 + getRetryDelayMs(1),
+      );
+    } finally {
+      fetchSpy.mockRestore();
+      crawlSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });

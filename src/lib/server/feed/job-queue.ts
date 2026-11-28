@@ -491,11 +491,18 @@ function enqueueJob(
   const scheduledAt =
     options.scheduledAt === undefined ? now : options.scheduledAt;
 
+  let queuedBehindProcessing = false;
   const enqueueTx = db.transaction(() => {
     const forceRefresh =
       type === FEED_FETCH_JOB_TYPE &&
       (payload as FeedFetchJobPayload).force === true;
     const explicitJevRefresh = type === JEV_PROCESS_JOB_TYPE;
+    const existingProcessing = readActiveJobByStatus(
+      type,
+      key,
+      value,
+      'processing',
+    );
 
     const existingQueued = readActiveJobByStatus(type, key, value, 'queued');
     if (existingQueued) {
@@ -522,17 +529,17 @@ function enqueueJob(
           existingQueued.id,
         );
       }
+      if (existingProcessing && forceRefresh) {
+        queuedBehindProcessing = true;
+      }
       return readJob(existingQueued.id) || existingQueued;
     }
 
-    const existingProcessing = readActiveJobByStatus(
-      type,
-      key,
-      value,
-      'processing',
-    );
     if (existingProcessing && !forceRefresh) {
       return existingProcessing;
+    }
+    if (existingProcessing && forceRefresh) {
+      queuedBehindProcessing = true;
     }
 
     const id = crypto.randomUUID();
@@ -547,7 +554,12 @@ function enqueueJob(
     return readJob(id) as JobRecord;
   });
 
-  return enqueueTx.immediate();
+  const queuedJob = enqueueTx.immediate();
+  if (queuedBehindProcessing && runControl) {
+    advanceControlClock(runControl, options.now);
+    runControl.pendingFollowUpJobIds.add(queuedJob.id);
+  }
+  return queuedJob;
 }
 
 export function enqueueFeedFetch(
@@ -1290,6 +1302,18 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
               )
             )
             AND (
+              type != ?
+              OR NOT EXISTS (
+                SELECT 1 FROM jobs active_feed
+                WHERE active_feed.type = ?
+                  AND active_feed.status = 'processing'
+                  AND json_valid(active_feed.payload) = 1
+                  AND json_extract(active_feed.payload, '$.feedId') =
+                      CASE WHEN json_valid(jobs.payload) = 1
+                           THEN json_extract(jobs.payload, '$.feedId') END
+              )
+            )
+            AND (
               type NOT IN (?, ?)
               OR NOT EXISTS (
                 SELECT 1 FROM jobs crawl
@@ -1336,6 +1360,8 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
       JEV_PROCESS_JOB_TYPE,
       aiConfigured ? 1 : 0,
       AI_PROCESS_JOB_TYPE,
+      FEED_FETCH_JOB_TYPE,
+      FEED_FETCH_JOB_TYPE,
       FEED_FETCH_JOB_TYPE,
       AI_PROCESS_JOB_TYPE,
       JEV_PROCESS_JOB_TYPE,
@@ -1552,8 +1578,9 @@ function claimNextJob(
 function completeJob(
   job: JobRecord,
   result: Record<string, unknown>,
-  now: number,
+  now = Date.now(),
 ): void {
+  const completedAt = Math.max(now, job.startedAt ?? 0);
   getDb()
     .prepare(
       `
@@ -1563,7 +1590,7 @@ function completeJob(
         WHERE id = ? AND status = 'processing'
       `,
     )
-    .run(JSON.stringify(result), now, job.id);
+    .run(JSON.stringify(result), completedAt, job.id);
 }
 
 class FeedJobError extends Error {
@@ -1579,9 +1606,10 @@ class FeedJobError extends Error {
 function failOrRetryJob(
   job: JobRecord,
   error: unknown,
-  now: number,
+  now = Date.now(),
 ): 'retried' | 'failed' {
   const db = getDb();
+  const failedAt = Math.max(now, job.startedAt ?? 0);
   const message =
     error instanceof Error
       ? error.message
@@ -1595,8 +1623,8 @@ function failOrRetryJob(
   ) {
     setProviderCooldown(
       job.type,
-      Math.max(now + 60_000, providerRejection.retryAt ?? 0),
-      now,
+      Math.max(failedAt + 60_000, providerRejection.retryAt ?? 0),
+      failedAt,
     );
   }
   const networkError = error instanceof SafeFetchError ? error : cause;
@@ -1619,7 +1647,7 @@ function failOrRetryJob(
         SET status = 'failed', error_message = ?, completed_at = ?, started_at = NULL
         WHERE id = ? AND status = 'processing'
       `,
-    ).run(message, now, job.id);
+    ).run(message, failedAt, job.id);
     return 'failed';
   }
 
@@ -1630,7 +1658,7 @@ function failOrRetryJob(
   const feedRetryAt = error instanceof FeedJobError ? error.retryAt : undefined;
   const effectiveRetryAt = retryAt ?? feedRetryAt;
   const scheduledAt = Math.max(
-    now + getRetryDelayMs(job.attempts),
+    failedAt + getRetryDelayMs(job.attempts),
     effectiveRetryAt ?? 0,
   );
   db.prepare(
@@ -1650,9 +1678,10 @@ function failOrRetryJob(
 
 async function executeJob(
   job: JobRecord,
-  now = Date.now(),
+  now: number | (() => number) = Date.now,
 ): Promise<Record<string, unknown>> {
   const payload = job.payload as Record<string, unknown>;
+  const getJobNow = typeof now === 'function' ? now : () => now;
 
   if (job.type === FEED_FETCH_JOB_TYPE) {
     const feedId = typeof payload.feedId === 'string' ? payload.feedId : '';
@@ -1669,6 +1698,7 @@ async function executeJob(
       feedId,
       force: payload.force === true || payload.force === 1,
       countFailure: job.attempts === 1,
+      now: getJobNow,
     });
     if (!result.success && !result.skipped) {
       throw new FeedJobError(
@@ -1688,7 +1718,9 @@ async function executeJob(
     }
     const { crawlAndSaveArticleFullText } =
       await import('#lib/server/feed/article-crawl.ts');
-    const outcome = await crawlAndSaveArticleFullText(articleId, { now });
+    const outcome = await crawlAndSaveArticleFullText(articleId, {
+      now: getJobNow,
+    });
     if (outcome.status === 'failed') {
       throw new FeedJobError(
         outcome.error || 'Failed to extract full text from publisher',
@@ -1823,6 +1855,12 @@ export function isClaimableFeedFetchJob(
 }
 
 let activeRun: Promise<RunJobsResult> | null = null;
+let feedFetchSettledHandler: (() => void) | null = null;
+
+export function setFeedFetchSettledHandler(handler: (() => void) | null): void {
+  feedFetchSettledHandler = handler;
+}
+
 type JobRunControl = {
   feedBudget: number;
   crawlBudget: number;
@@ -1831,15 +1869,50 @@ type JobRunControl = {
   crawlProcessed: number;
   scoringProcessed: number;
   targetedFeedJobIds: Set<string>;
+  pendingFollowUpJobIds: Set<string>;
+  reservedFollowUpJobIds: Set<string>;
+  clockBaseNow: number | null;
+  clockStartedAt: number;
+  nowFloor: number;
   wake?: () => void;
 };
 let runControl: JobRunControl | null = null;
+
+function getControlNow(control: JobRunControl): number {
+  const wallNow = Date.now();
+  const current =
+    control.clockBaseNow === null
+      ? wallNow
+      : control.clockBaseNow + Math.max(0, wallNow - control.clockStartedAt);
+  control.nowFloor = Math.max(control.nowFloor, current);
+  return control.nowFloor;
+}
+
+function advanceControlClock(
+  control: JobRunControl,
+  explicitNow?: number,
+): number {
+  const wallNow = Date.now();
+  const current = getControlNow(control);
+  if (explicitNow === undefined) {
+    if (wallNow >= current) {
+      control.clockBaseNow = null;
+      control.clockStartedAt = wallNow;
+    }
+    control.nowFloor = Math.max(control.nowFloor, wallNow);
+  } else if (explicitNow > current) {
+    control.clockBaseNow = explicitNow;
+    control.clockStartedAt = wallNow;
+    control.nowFloor = Math.max(control.nowFloor, explicitNow);
+  }
+  return getControlNow(control);
+}
 
 async function runDueJobsInternal(
   options: RunJobsOptions,
   control: JobRunControl,
 ): Promise<RunJobsResult> {
-  const getNow = () => options.now ?? Date.now();
+  const getNow = () => getControlNow(control);
   const initialNow = getNow();
   const recovered = recoverAbandonedJobs(initialNow);
   const { flushRankingRefreshQueue } =
@@ -1859,7 +1932,7 @@ async function runDueJobsInternal(
 
   async function processJob(job: JobRecord) {
     try {
-      const output = await executeJob(job, getNow());
+      const output = await executeJob(job, getNow);
       completeJob(job, output, getNow());
       result.completed += 1;
     } catch (error) {
@@ -1875,6 +1948,40 @@ async function runDueJobsInternal(
           disposition,
         },
       });
+    } finally {
+      if (job.type === FEED_FETCH_JOB_TYPE) {
+        const feedId =
+          typeof (job.payload as FeedFetchJobPayload).feedId === 'string'
+            ? (job.payload as FeedFetchJobPayload).feedId
+            : '';
+        if (feedId) {
+          const settledNow = getNow();
+          const followUp = readActiveJobByStatus(
+            FEED_FETCH_JOB_TYPE,
+            'feedId',
+            feedId,
+            'queued',
+          );
+          if (followUp && isClaimableFeedFetchJob(followUp.id, settledNow)) {
+            const wasPending = control.pendingFollowUpJobIds.delete(
+              followUp.id,
+            );
+            const isForced =
+              (followUp.payload as FeedFetchJobPayload).force === true;
+            if (!control.reservedFollowUpJobIds.has(followUp.id)) {
+              control.reservedFollowUpJobIds.add(followUp.id);
+              if (wasPending || isForced) {
+                control.targetedFeedJobIds.add(followUp.id);
+              }
+              control.feedBudget = Math.max(
+                control.feedBudget,
+                control.feedProcessed +
+                  Math.max(1, control.targetedFeedJobIds.size),
+              );
+            }
+          }
+        }
+      }
     }
   }
 
@@ -1902,13 +2009,17 @@ async function runDueJobsInternal(
         isRankingProviderConfigured() &&
         jevExecutions < DEFAULT_JEV_JOBS_PER_RUN;
       if (canClaimFeed() || canClaimCrawl() || canClaimAi() || canClaimJev()) {
-        const now = getNow();
         if (canClaimScoring()) {
-          await flushRankingRefreshQueue(now, DEFAULT_JEV_QUEUE_CAPACITY);
+          const scoringNow = getNow();
+          await flushRankingRefreshQueue(
+            scoringNow,
+            DEFAULT_JEV_QUEUE_CAPACITY,
+          );
           if (jevExecutions < DEFAULT_JEV_JOBS_PER_RUN) {
-            enqueueJevBackfill({ now });
+            enqueueJevBackfill({ now: getNow() });
           }
         }
+        const now = getNow();
         const allowFeed = canClaimFeed();
         const allowCrawl = canClaimCrawl();
         const allowAi = canClaimAi();
@@ -1980,6 +2091,7 @@ async function runDueJobsInternal(
           else if (isJev) activeJev = false;
           else activeAi = false;
           pending.delete(work);
+          if (isFeed) feedFetchSettledHandler?.();
         });
       pending.add(work);
     }
@@ -2000,15 +2112,17 @@ export function runDueJobs(
   options: RunJobsOptions = {},
 ): Promise<RunJobsResult> {
   const budget = Math.max(1, Math.floor(options.maxJobs ?? 16));
-  const now = options.now ?? Date.now();
-  const claimableJobId =
-    options.jobId && isClaimableFeedFetchJob(options.jobId, now)
-      ? options.jobId
-      : undefined;
   if (activeRun && runControl) {
+    const effectiveNow = advanceControlClock(runControl, options.now);
+    const claimableJobId =
+      options.jobId && isClaimableFeedFetchJob(options.jobId, effectiveNow)
+        ? options.jobId
+        : undefined;
+    if (claimableJobId) runControl.targetedFeedJobIds.add(claimableJobId);
     runControl.feedBudget = Math.max(
       runControl.feedBudget,
-      runControl.feedProcessed + budget,
+      runControl.feedProcessed +
+        Math.max(budget, runControl.targetedFeedJobIds.size),
     );
     runControl.crawlBudget = Math.max(
       runControl.crawlBudget,
@@ -2018,10 +2132,16 @@ export function runDueJobs(
       runControl.scoringBudget,
       runControl.scoringProcessed + budget,
     );
-    if (claimableJobId) runControl.targetedFeedJobIds.add(claimableJobId);
     runControl.wake?.();
     return activeRun;
   }
+  const clockStartedAt = Date.now();
+  const clockBaseNow = options.now ?? null;
+  const initialNow = options.now ?? clockStartedAt;
+  const claimableJobId =
+    options.jobId && isClaimableFeedFetchJob(options.jobId, initialNow)
+      ? options.jobId
+      : undefined;
   runControl = {
     feedBudget: budget,
     crawlBudget: budget,
@@ -2030,10 +2150,16 @@ export function runDueJobs(
     crawlProcessed: 0,
     scoringProcessed: 0,
     targetedFeedJobIds: new Set(claimableJobId ? [claimableJobId] : []),
+    pendingFollowUpJobIds: new Set(),
+    reservedFollowUpJobIds: new Set(),
+    clockBaseNow,
+    clockStartedAt,
+    nowFloor: initialNow,
   };
   activeRun = runDueJobsInternal(options, runControl).finally(() => {
     activeRun = null;
     runControl = null;
+    feedFetchSettledHandler?.();
   });
   return activeRun;
 }

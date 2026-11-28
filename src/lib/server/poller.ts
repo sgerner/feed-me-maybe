@@ -6,6 +6,7 @@ import {
   reclaimInterruptedProcessingJobs,
   recoverAbandonedJobs,
   runDueJobs,
+  setFeedFetchSettledHandler,
   type JobRecord,
   type RunJobsResult,
 } from '#lib/server/feed/job-queue.ts';
@@ -39,6 +40,11 @@ export type PollCycleResult = {
 export function startPolling(): void {
   if (building || pollStarted) return;
   pollStarted = true;
+  setFeedFetchSettledHandler(() => {
+    if (pollStarted && !pollCycle) {
+      scheduleNextPoll();
+    }
+  });
   console.log('[poller] Starting background feed polling loop');
   if (!startupReclaimed) {
     startupReclaimed = true;
@@ -55,6 +61,7 @@ export function stopPolling(): void {
   pollStarted = false;
   wakeRequested = false;
   startupReclaimed = false;
+  setFeedFetchSettledHandler(null);
   if (pollTimer) {
     clearTimeout(pollTimer);
     pollTimer = null;
@@ -126,7 +133,10 @@ function getPollableFeeds() {
   }>;
 }
 
-async function runPollCycle(now: number): Promise<PollCycleResult> {
+async function runPollCycle(
+  now: number,
+  explicitWorkerNow?: number,
+): Promise<PollCycleResult> {
   wakeRequested = false;
   if (now >= nextHistoryPruneAt) {
     nextHistoryPruneAt = now + 24 * 60 * 60 * 1000;
@@ -162,7 +172,7 @@ async function runPollCycle(now: number): Promise<PollCycleResult> {
   }
 
   const worker = await runDueJobs({
-    now,
+    ...(explicitWorkerNow !== undefined ? { now: explicitWorkerNow } : {}),
     maxJobs: Math.max(DEFAULT_JOB_BATCH_SIZE, dueJobs.length),
   });
 
@@ -178,15 +188,17 @@ async function runPollCycle(now: number): Promise<PollCycleResult> {
  * Runs one poll cycle. Calls made while a cycle is in progress share the same
  * promise, so manual refreshes and the timer cannot create duplicate workers.
  */
-export function pollFeeds(now = Date.now()): Promise<PollCycleResult> {
+export function pollFeeds(now?: number): Promise<PollCycleResult> {
   if (pollCycle) return pollCycle;
 
+  const cycleStartNow = now ?? Date.now();
   // Recovery is intentionally performed before selecting due feeds. This
   // makes a newly restarted process safe even if the first poll interval has
   // not elapsed yet.
-  recoverAbandonedJobs(now);
-  pollCycle = runPollCycle(now).finally(() => {
+  recoverAbandonedJobs(cycleStartNow);
+  pollCycle = runPollCycle(cycleStartNow, now).finally(() => {
     pollCycle = null;
+    if (pollStarted) scheduleNextPoll();
   });
   return pollCycle;
 }
