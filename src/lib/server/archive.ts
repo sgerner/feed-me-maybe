@@ -241,13 +241,138 @@ function stripTags(value: string): string {
   return value.replace(/<[^>]*>/g, ' ');
 }
 
+function stripHtmlComments(html: string): string {
+  return html.includes('<!--')
+    ? html.replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+    : html;
+}
+
+function toAsciiLowerCase(value: string): string {
+  const lower = value.toLowerCase();
+  if (lower.length === value.length) {
+    return lower;
+  }
+  return value.replace(/[A-Z]+/g, (chunk) => chunk.toLowerCase());
+}
+
+function isHtmlTagWhitespace(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+
+function isHtmlOpenTagDelimiter(ch: string | undefined): boolean {
+  return ch === '>' || ch === '/' || isHtmlTagWhitespace(ch);
+}
+
+function findNextOpenTag(
+  lowerHtml: string,
+  tagName: string,
+  fromIndex: number,
+): { start: number; end: number } | null {
+  const prefix = `<${tagName}`;
+  let searchIndex = fromIndex;
+
+  while (searchIndex < lowerHtml.length) {
+    const start = lowerHtml.indexOf(prefix, searchIndex);
+    if (start === -1) return null;
+
+    const afterName = start + prefix.length;
+    if (!isHtmlOpenTagDelimiter(lowerHtml[afterName])) {
+      searchIndex = afterName;
+      continue;
+    }
+
+    const closeAngle = lowerHtml.indexOf('>', afterName);
+    if (closeAngle === -1) return null;
+
+    return { start, end: closeAngle + 1 };
+  }
+
+  return null;
+}
+
+function findNextCloseTag(
+  lowerHtml: string,
+  tagName: string,
+  fromIndex: number,
+): { start: number; end: number } | null {
+  const prefix = `</${tagName}`;
+  let searchIndex = fromIndex;
+
+  while (searchIndex < lowerHtml.length) {
+    const start = lowerHtml.indexOf(prefix, searchIndex);
+    if (start === -1) return null;
+
+    let cursor = start + prefix.length;
+    while (
+      cursor < lowerHtml.length &&
+      isHtmlTagWhitespace(lowerHtml[cursor])
+    ) {
+      cursor++;
+    }
+
+    if (cursor >= lowerHtml.length) return null;
+    if (lowerHtml[cursor] === '>') {
+      return { start, end: cursor + 1 };
+    }
+
+    searchIndex = cursor;
+  }
+
+  return null;
+}
+
+function findFirstClosedTagInnerRange(
+  lowerHtml: string,
+  tagName: string,
+): { start: number; end: number } | null {
+  const openTag = findNextOpenTag(lowerHtml, tagName, 0);
+  if (!openTag) return null;
+
+  const closeTag = findNextCloseTag(lowerHtml, tagName, openTag.end);
+  if (!closeTag) return null;
+
+  return { start: openTag.end, end: closeTag.start };
+}
+
+function extractLongestClosedTagOuterHtml(
+  html: string,
+  lowerHtml: string,
+  tagName: string,
+): string {
+  let bestStart = 0;
+  let bestEnd = 0;
+  let searchIndex = 0;
+
+  while (searchIndex < lowerHtml.length) {
+    const openTag = findNextOpenTag(lowerHtml, tagName, searchIndex);
+    if (!openTag) break;
+
+    const closeTag = findNextCloseTag(lowerHtml, tagName, openTag.end);
+    if (!closeTag) break;
+
+    if (closeTag.end - openTag.start > bestEnd - bestStart) {
+      bestStart = openTag.start;
+      bestEnd = closeTag.end;
+    }
+
+    searchIndex = closeTag.end;
+  }
+
+  return bestEnd > bestStart ? html.slice(bestStart, bestEnd) : '';
+}
+
 function extractTitleFromHtml(html: string, fallback: string): string {
-  const ogTitle = extractMetaContent(html, 'og:title');
+  const cleaned = stripHtmlComments(html);
+  const ogTitle = extractMetaContent(cleaned, 'og:title');
   if (ogTitle) return decodeHtmlEntities(ogTitle);
 
-  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  if (titleMatch?.[1])
-    return decodeHtmlEntities(stripTags(titleMatch[1])).trim();
+  const lowerCleaned = toAsciiLowerCase(cleaned);
+  const titleRange = findFirstClosedTagInnerRange(lowerCleaned, 'title');
+  if (titleRange && titleRange.end > titleRange.start) {
+    return decodeHtmlEntities(
+      stripTags(cleaned.slice(titleRange.start, titleRange.end)),
+    ).trim();
+  }
 
   return fallback;
 }
@@ -280,20 +405,25 @@ function absolutizeUrls(html: string, baseUrl: string): string {
 }
 
 function extractCandidateHtml(html: string): string {
-  const bodyMatch = html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
-  const body = bodyMatch?.[1] ?? html;
-
-  const patterns = [
-    /<article\b[^>]*>[\s\S]*?<\/article>/gi,
-    /<main\b[^>]*>[\s\S]*?<\/main>/gi,
-  ];
+  const cleaned = stripHtmlComments(html);
+  const lowerCleaned = toAsciiLowerCase(cleaned);
+  const bodyRange = findFirstClosedTagInnerRange(lowerCleaned, 'body');
+  const body = bodyRange
+    ? cleaned.slice(bodyRange.start, bodyRange.end)
+    : cleaned;
+  const lowerBody = bodyRange
+    ? lowerCleaned.slice(bodyRange.start, bodyRange.end)
+    : lowerCleaned;
 
   let best = '';
-  for (const pattern of patterns) {
-    for (const match of body.matchAll(pattern)) {
-      if (match[0].length > best.length) {
-        best = match[0];
-      }
+  for (const tagName of ['article', 'main'] as const) {
+    const candidate = extractLongestClosedTagOuterHtml(
+      body,
+      lowerBody,
+      tagName,
+    );
+    if (candidate.length > best.length) {
+      best = candidate;
     }
   }
 
