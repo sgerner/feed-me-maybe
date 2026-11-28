@@ -406,4 +406,126 @@ describe('AI configuration API', () => {
     expect(status.analysisCounts.pending).toBe(1);
     expect(status.oldestQueuedJobAt).toBeTypeOf('number');
   });
+
+  it('queues visible and saved articles stranded at pending without active jobs on retryFailed', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const db = getDb();
+    const now = Date.now();
+    const creds = encrypt(JSON.stringify({ TEST_API_KEY: 'secret-key' }));
+
+    db.prepare(
+      `INSERT INTO provider_configs
+       (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+       VALUES ('pending-cfg', 'test-provider', 'test-model', ?, ?, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('pending-feed', 'https://example.com/pending', now, now);
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES (?, 'pending-feed', ?, ?, 'Readable text', ?, ?, ?, ?, ?)`,
+    );
+    insertArt.run(
+      'pending-visible',
+      'https://example.com/pv',
+      'Visible Stranded',
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'pending-saved-hidden',
+      'https://example.com/psh',
+      'Saved Hidden Stranded',
+      1,
+      1,
+      now - 1,
+      now,
+      now,
+    );
+    insertArt.run(
+      'pending-unsaved-hidden',
+      'https://example.com/puh',
+      'Unsaved Hidden',
+      1,
+      0,
+      now - 2,
+      now,
+      now,
+    );
+    insertArt.run(
+      'pending-active-job',
+      'https://example.com/paj',
+      'Already Queued',
+      0,
+      0,
+      now - 3,
+      now,
+      now,
+    );
+    insertArt.run(
+      'pending-active-crawl',
+      'https://example.com/pac',
+      'Crawl Queued',
+      0,
+      0,
+      now - 4,
+      now,
+      now,
+    );
+
+    const insertMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, created_at)
+       VALUES (?, ?, 'pending', ?)`,
+    );
+    for (const id of [
+      'pending-visible',
+      'pending-saved-hidden',
+      'pending-unsaved-hidden',
+      'pending-active-job',
+      'pending-active-crawl',
+    ]) {
+      insertMeta.run(`meta-${id}`, id, now);
+    }
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('existing-ai', 'ai_process', 'queued', ?, 0, 3, ?),
+              ('existing-crawl', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'pending-active-job',
+        feedId: 'pending-feed',
+      }),
+      now,
+      JSON.stringify({
+        articleId: 'pending-active-crawl',
+        feedId: 'pending-feed',
+      }),
+      now,
+    );
+
+    const retryResponse = await post({ retryFailed: true });
+    expect(retryResponse.status).toBe(200);
+    expect(await retryResponse.json()).toMatchObject({ queued: 2, limit: 25 });
+
+    const queuedIds = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs
+         WHERE type = 'ai_process' AND status = 'queued'
+         ORDER BY article_id ASC`,
+      )
+      .pluck()
+      .all();
+    expect(queuedIds).toEqual([
+      'pending-active-job',
+      'pending-saved-hidden',
+      'pending-visible',
+    ]);
+  });
 });

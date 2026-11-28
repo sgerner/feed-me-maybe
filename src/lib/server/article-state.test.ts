@@ -1121,4 +1121,178 @@ describe('article state foundation', () => {
       beforeCounts,
     );
   });
+
+  it('queues ai_process on save, unhide, restore, boost, and undo only for readable articles lacking current ready metadata', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const db = getDb();
+    const now = Date.now();
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+    db.prepare(
+      `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+       VALUES ('state-ai-cfg', 'test-provider', 'test-model', ?, ?, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, hidden, saved, rejected, thumbs_down, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-state', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    // Opened & hidden under hide_on_open, with stale ready metadata (processed_at = NULL)
+    insertArt.run(
+      'st-save-hidden',
+      'https://example.com/st-save',
+      'Save Hidden',
+      'Readable summary',
+      '<p>Upgraded full text</p>',
+      1,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('m-st-save', 'st-save-hidden', 'Old summary', 'ready', NULL, ?)`,
+    ).run(now);
+
+    // Hidden readable article without metadata -> unhide
+    insertArt.run(
+      'st-unhide',
+      'https://example.com/st-unhide',
+      'Unhide Me',
+      'Readable summary',
+      '',
+      1,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+
+    // Rejected readable article -> restore
+    insertArt.run(
+      'st-restore',
+      'https://example.com/st-restore',
+      'Restore Me',
+      'Readable summary',
+      '',
+      1,
+      0,
+      1,
+      1,
+      now,
+      now,
+      now,
+    );
+
+    // Auto-hidden readable article -> boost
+    insertArt.run(
+      'st-boost',
+      'https://example.com/st-boost',
+      'Boost Me',
+      'Readable summary',
+      '',
+      1,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+
+    // Visible readable article -> hide then undo
+    insertArt.run(
+      'st-undo',
+      'https://example.com/st-undo',
+      'Undo Hide',
+      'Readable summary',
+      '',
+      0,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+
+    // Unreadable empty stub and already-current ready article -> should NOT queue
+    insertArt.run(
+      'st-empty',
+      'https://example.com/st-empty',
+      'Empty Stub',
+      '',
+      '',
+      1,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'st-current-ready',
+      'https://example.com/st-ready',
+      'Already Ready',
+      'Readable summary',
+      '',
+      1,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('m-st-ready', 'st-current-ready', 'Fresh summary', 'ready', ?, ?)`,
+    ).run(now, now);
+
+    // save keeps hidden = 1 in article-state, yet queues ai_process because saved = 1
+    applyArticleState({
+      articleIds: ['st-save-hidden', 'st-empty', 'st-current-ready'],
+      action: 'save',
+    });
+    expect(
+      db
+        .prepare('SELECT saved, hidden FROM articles WHERE id = ?')
+        .get('st-save-hidden'),
+    ).toEqual({ saved: 1, hidden: 1 });
+
+    applyArticleState({ articleIds: ['st-unhide'], action: 'unhide' });
+    applyArticleState({ articleIds: ['st-restore'], action: 'restore' });
+    applyArticleState({ articleIds: ['st-boost'], action: 'boost' });
+
+    const hideOp = applyArticleState({
+      articleIds: ['st-undo'],
+      action: 'hide',
+    });
+    undoArticleState({ operationId: hideOp.operationId });
+
+    const queuedIds = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs WHERE type = 'ai_process' AND status = 'queued'
+         ORDER BY article_id ASC`,
+      )
+      .pluck()
+      .all();
+    expect(queuedIds).toEqual([
+      'st-boost',
+      'st-restore',
+      'st-save-hidden',
+      'st-undo',
+      'st-unhide',
+    ]);
+  });
 });

@@ -1,6 +1,7 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  backfillUnreadFeedWork,
   cancelQueuedArticleWorkForFeeds,
   deleteJobsForFeeds,
   enqueueFeedFetch,
@@ -99,6 +100,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           .run(now, ...feedIds);
         for (const row of disabledRows) {
           enqueueFeedFetch(row.id, { force: true, now });
+        }
+        if (disabledRows.length > 0) {
+          backfillUnreadFeedWork(
+            disabledRows.map((row) => row.id),
+            { now },
+          );
         }
         shouldWakePoller = disabledRows.length > 0;
         return result.changes;

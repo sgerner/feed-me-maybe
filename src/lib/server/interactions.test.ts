@@ -477,4 +477,127 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('preserves ready AI summary and topics on app-mode open under hide_on_open and queues ai_process on save, unhide, and boost', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+    db.prepare(
+      `INSERT OR REPLACE INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+       VALUES ('int-ai-cfg', 'test-provider', 'test-model', ?, ?, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-preserve-ready',
+      'https://example.com/preserve.xml',
+      'Preserve Ready Feed',
+      'app',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+       VALUES ('art-ssr-ready', 'feed-preserve-ready', 'https://example.com/ssr-ready', 'SSR Ready Story', 'Teaser', '<p>Teaser</p>', 0, ?, ?, ?),
+              ('art-int-save', 'feed-preserve-ready', 'https://example.com/int-save', 'Save Hidden', 'Readable summary', '<p>Body</p>', 1, ?, ?, ?),
+              ('art-int-unhide', 'feed-preserve-ready', 'https://example.com/int-unhide', 'Unhide Hidden', 'Readable summary', '<p>Body</p>', 1, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now);
+    db.prepare(
+      "UPDATE articles SET hidden = 1 WHERE id IN ('art-int-save', 'art-int-unhide')",
+    ).run();
+    db.prepare(
+      `INSERT OR REPLACE INTO article_ai_metadata (id, article_id, summary, topics, analysis_status, processed_at, created_at)
+       VALUES ('meta-ssr-ready', 'art-ssr-ready', 'Preserved SSR summary', '["distributed","sqlite"]', 'ready', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('crawl-ssr-ready', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-ssr-ready',
+        feedId: 'feed-preserve-ready',
+      }),
+      now,
+    );
+
+    const spy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValueOnce({
+        title: 'SSR Ready Story',
+        content:
+          '<p>Full extracted publisher body during SSR open under hide_on_open.</p>',
+        imageUrl: undefined,
+      });
+
+    try {
+      const loaded = (await load({
+        params: { id: 'art-ssr-ready' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-ssr-ready?mode=app'),
+      } as never)) as {
+        article: {
+          hidden: number;
+          ai_summary: string | null;
+          topics: string | null;
+        };
+      };
+
+      // Even after extraction and hide_on_open (hidden = 1), SSR keeps ready summary & topics
+      expect(loaded.article.hidden).toBe(1);
+      expect(loaded.article.ai_summary).toBe('Preserved SSR summary');
+      expect(loaded.article.topics).toBe('["distributed","sqlite"]');
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get('art-ssr-ready'),
+      ).toEqual({ analysis_status: 'ready', processed_at: null });
+
+      // Reloading SSR again still shows the preserved ready metadata while ai_process is queued
+      const reloaded = (await load({
+        params: { id: 'art-ssr-ready' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-ssr-ready?mode=app'),
+      } as never)) as {
+        article: {
+          ai_summary: string | null;
+          topics: string | null;
+        };
+      };
+      expect(reloaded.article.ai_summary).toBe('Preserved SSR summary');
+      expect(reloaded.article.topics).toBe('["distributed","sqlite"]');
+
+      // recordInteraction save & unhide also queue ai_process
+      recordInteraction('art-int-save', 'save');
+      recordInteraction('art-int-unhide', 'unhide');
+
+      const queuedIds = db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id
+           FROM jobs WHERE type = 'ai_process' AND status = 'queued'
+           ORDER BY article_id ASC`,
+        )
+        .pluck()
+        .all();
+      expect(queuedIds).toEqual([
+        'art-int-save',
+        'art-int-unhide',
+        'art-ssr-ready',
+      ]);
+    } finally {
+      spy.mockRestore();
+      db.prepare('DELETE FROM provider_configs WHERE id = ?').run('int-ai-cfg');
+    }
+  });
 });

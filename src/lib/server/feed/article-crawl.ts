@@ -172,7 +172,8 @@ export async function crawlAndSaveArticleFullText(
             upgraded: false,
             reason: 'article_not_found',
           } satisfies ArticleCrawlOutcome,
-          shouldQueueScoring: false,
+          shouldQueueAi: false,
+          shouldQueueJev: false,
           feedId: initial.feed_id,
           summary: null as string | null,
         };
@@ -186,7 +187,8 @@ export async function crawlAndSaveArticleFullText(
               upgraded: false,
               reason: 'feed_inactive',
             } satisfies ArticleCrawlOutcome,
-            shouldQueueScoring: false,
+            shouldQueueAi: false,
+            shouldQueueJev: false,
             feedId: fresh.feed_id,
             summary: fresh.summary,
           };
@@ -203,7 +205,8 @@ export async function crawlAndSaveArticleFullText(
               upgraded: false,
               reason: 'article_hidden',
             } satisfies ArticleCrawlOutcome,
-            shouldQueueScoring: false,
+            shouldQueueAi: false,
+            shouldQueueJev: false,
             feedId: fresh.feed_id,
             summary: fresh.summary,
           };
@@ -224,7 +227,8 @@ export async function crawlAndSaveArticleFullText(
             extractedLength: extractedPlainLength,
             previousLength,
           } satisfies ArticleCrawlOutcome,
-          shouldQueueScoring: false,
+          shouldQueueAi: false,
+          shouldQueueJev: false,
           feedId: fresh.feed_id,
           summary: fresh.summary,
         };
@@ -255,30 +259,28 @@ export async function crawlAndSaveArticleFullText(
         `
           DELETE FROM jobs
           WHERE type = 'jev_process'
-            AND status IN ('completed', 'failed')
+            AND status != 'processing'
             AND json_valid(payload) = 1
             AND json_extract(payload, '$.articleId') = ?
         `,
       ).run(articleId);
 
-      if (queueAi) {
-        db.prepare(
-          `
-            UPDATE article_ai_metadata
-            SET analysis_status = 'pending',
-                analysis_error = '',
-                processed_at = NULL
-            WHERE article_id = ?
-          `,
-        ).run(articleId);
-      }
+      db.prepare(
+        `
+          UPDATE article_ai_metadata
+          SET analysis_error = '',
+              processed_at = NULL
+          WHERE article_id = ? AND analysis_status = 'ready'
+        `,
+      ).run(articleId);
 
-      let isVisible =
+      const baseEligible =
         Boolean(fresh.feed_enabled) &&
         fresh.cleared_at == null &&
-        !fresh.hidden &&
         !fresh.rejected &&
         !fresh.thumbs_down;
+
+      let isVisible = baseEligible && !fresh.hidden;
 
       if (isVisible && !fresh.read && !fresh.saved) {
         applyPreferenceModelToArticle(articleId);
@@ -295,6 +297,10 @@ export async function crawlAndSaveArticleFullText(
           !refreshed?.thumbs_down;
       }
 
+      const shouldQueueAi =
+        baseEligible &&
+        (isVisible || Boolean(fresh.saved) || Boolean(options.interactive));
+
       updateHeuristicScore(articleId);
       refreshCombinedScore(articleId);
 
@@ -307,20 +313,37 @@ export async function crawlAndSaveArticleFullText(
           extractedLength: extractedPlainLength,
           previousLength,
         } satisfies ArticleCrawlOutcome,
-        shouldQueueScoring: isVisible,
+        shouldQueueAi,
+        shouldQueueJev: isVisible,
         feedId: fresh.feed_id,
         summary: fresh.summary,
       };
     })
     .immediate();
 
-  if (txResult.outcome.upgraded && txResult.shouldQueueScoring) {
+  if (txResult.outcome.upgraded) {
     if (
       queueAi &&
+      txResult.shouldQueueAi &&
       hasArticleAnalysisText(txResult.summary, txResult.outcome.content)
     ) {
-      enqueueAiProcess(articleId, { feedId: txResult.feedId, now: commitNow });
-    } else {
+      const aiJob = enqueueAiProcess(articleId, {
+        feedId: txResult.feedId,
+        now: commitNow,
+        interactive: options.interactive,
+      });
+      if (aiJob) {
+        db.prepare(
+          `
+            UPDATE article_ai_metadata
+            SET analysis_status = 'pending',
+                analysis_error = '',
+                processed_at = NULL
+            WHERE article_id = ? AND analysis_status IN ('failed', 'skipped')
+          `,
+        ).run(articleId);
+      }
+    } else if (txResult.shouldQueueJev) {
       enqueueJevProcess(articleId, { feedId: txResult.feedId, now: commitNow });
     }
   }

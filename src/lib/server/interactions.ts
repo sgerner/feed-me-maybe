@@ -11,6 +11,8 @@ import {
   refreshRankingAfterProfileMutation,
   refreshRankingAfterReversal,
 } from '#lib/server/ranking-freshness.ts';
+import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
+import { wakePoller } from '#lib/server/poller.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
 export type InteractionType =
@@ -316,14 +318,18 @@ export function recordInteraction(
             supersededTypes.includes('thumbs_down') ||
             supersededTypes.includes('hide'),
         });
-        return { skipped: false as const };
+        const aiQueued =
+          type === 'save' || type === 'boost'
+            ? enqueueAiForEligibleArticles([articleId], { now })
+            : 0;
+        return { skipped: false as const, aiQueued };
       }
 
       if (type === 'open' && !firstOpen) {
         // A prior unread action may have changed the heuristic inputs since the
         // first open, even though this visit adds no new preference evidence.
         updateHeuristicScore(articleId);
-        return { skipped: false as const };
+        return { skipped: false as const, aiQueued: 0 };
       }
 
       const preferenceDeltas: PreferenceMemoryDelta[] = [];
@@ -359,11 +365,19 @@ export function recordInteraction(
       } else {
         updateHeuristicScore(articleId);
       }
-      return { skipped: false as const };
+      const aiQueued =
+        type === 'unhide'
+          ? enqueueAiForEligibleArticles([articleId], { now })
+          : 0;
+      return { skipped: false as const, aiQueued };
     })
     .immediate();
 
-  if (outcome.skipped || !pendingWebhook) return;
+  if (outcome.skipped) return;
+  if (outcome.aiQueued > 0) {
+    wakePoller();
+  }
+  if (!pendingWebhook) return;
   const article = db
     .prepare('SELECT * FROM articles WHERE id = ?')
     .get(articleId) as Record<string, unknown> | undefined;

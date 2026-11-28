@@ -12,6 +12,7 @@ import { validateCssSelector } from '#lib/server/archive.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
+  backfillUnreadFeedWork,
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
   deleteJobsForFeeds,
@@ -341,6 +342,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           }
         } else if ((useProxyChanged || reEnabled) && nextEnabled) {
           enqueueFeedFetch(params.id, { force: true, now });
+        }
+        if (reEnabled && nextEnabled) {
+          backfillUnreadFeedWork([params.id], { now });
         }
         return result.changes;
       })

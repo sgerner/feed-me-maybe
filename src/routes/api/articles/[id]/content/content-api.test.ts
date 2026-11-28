@@ -38,7 +38,7 @@ describe('POST /api/articles/[id]/content', () => {
     testDb.cleanup();
   });
 
-  it('upgrades content, resets ready AI metadata to pending, refreshes ranking, and queues AI', async () => {
+  it('upgrades content, keeps ready AI metadata readable while queueing re-analysis, and refreshes ranking', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
     const db = getDb();
@@ -95,17 +95,22 @@ describe('POST /api/articles/[id]/content', () => {
     expect(art.image_url).toBe('https://example.com/hero.jpg');
     expect(art.heuristic_score).toBe(50);
     expect(art.jev_score).toBeNull();
-    expect(art.combined_score).toBeNull();
+    expect(art.combined_score).toBe(55);
 
     const meta = db
       .prepare(
-        'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
       )
       .get('art-upgrade') as {
+      summary: string;
       analysis_status: string;
       processed_at: number | null;
     };
-    expect(meta).toEqual({ analysis_status: 'pending', processed_at: null });
+    expect(meta).toEqual({
+      summary: 'Old AI summary',
+      analysis_status: 'ready',
+      processed_at: null,
+    });
 
     expect(
       db
@@ -332,5 +337,93 @@ describe('POST /api/articles/[id]/content', () => {
         .prepare('SELECT content FROM articles WHERE id = ?')
         .get('art-equal-length'),
     ).toEqual({ content: '<p>Original story body.</p>' });
+  });
+
+  it('preserves ready AI metadata, deletes queued jev_process, and queues interactive ai_process for hide_on_open articles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-hidden-open',
+      'https://example.com/hidden-rss',
+      'Hidden Open Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, 1, 0, ?, ?, ?)`,
+    ).run(
+      'art-hidden-open',
+      'feed-hidden-open',
+      'https://example.com/hidden-post',
+      'Opened Story',
+      'Teaser',
+      '<p>Teaser</p>',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-hidden-open', 'art-hidden-open', 'Preserved summary', '["systems","sqlite"]', 0.85, 'ready', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('stale-jev-1', 'jev_process', 'queued', ?, 0, 4, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-hidden-open',
+        feedId: 'feed-hidden-open',
+      }),
+      now,
+    );
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Opened Story',
+      content:
+        '<p>Full extracted publisher body for an article opened under default hide_on_open.</p>',
+      imageUrl: undefined,
+    });
+
+    const response = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-hidden-open' },
+    } as Parameters<typeof POST>[0]);
+    expect(response.status).toBe(200);
+
+    expect(
+      db
+        .prepare(
+          'SELECT summary, topics, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hidden-open'),
+    ).toEqual({
+      summary: 'Preserved summary',
+      topics: '["systems","sqlite"]',
+      analysis_status: 'ready',
+      processed_at: null,
+    });
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'stale-jev-1'").get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT status, json_extract(result, '$.upgraded') AS upgraded FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .get('art-hidden-open'),
+    ).toEqual({ status: 'completed', upgraded: 1 });
+    expect(
+      db
+        .prepare(
+          "SELECT status, json_extract(payload, '$.interactive') AS interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .get('art-hidden-open'),
+    ).toEqual({ status: 'queued', interactive: 1 });
   });
 });

@@ -691,4 +691,174 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
   });
+
+  it('restores bounded article_crawl and ai_process jobs for unread items when resuming paused feeds via PATCH or batch enable', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: batchPost } = await import('./batch/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+    db.prepare(
+      `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+       VALUES ('resume-ai-cfg', 'test-provider', 'test-model', ?, ?, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('resume-single', 'https://resume1.example/rss', 1, 1, ?, ?),
+              ('resume-batch', 'https://resume2.example/rss', 1, 0, ?, ?)`,
+    ).run(now, now, now, now);
+
+    // Seed 30 unread visible articles + 1 read article on resume-single (fetch_full_text = 1)
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (let i = 0; i < 30; i += 1) {
+      insertArticle.run(
+        `rs-unread-${i}`,
+        'resume-single',
+        `https://resume1.example/${i}`,
+        `Unread ${i}`,
+        'Readable summary text',
+        '<p>Readable summary text</p>',
+        0,
+        0,
+        0,
+        now - i,
+        now,
+        now,
+      );
+    }
+    insertArticle.run(
+      'rs-already-read',
+      'resume-single',
+      'https://resume1.example/read',
+      'Already Read',
+      'Readable summary text',
+      '<p>Readable summary text</p>',
+      1,
+      0,
+      0,
+      now + 10,
+      now,
+      now,
+    );
+    // Mark rs-unread-0 as already crawled so resume queues ai_process immediately for it
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('done-crawl-0', 'article_crawl', 'completed', ?, '{"upgraded":true}', 1, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'rs-unread-0', feedId: 'resume-single' }),
+      now,
+      now,
+    );
+
+    // Seed unread visible + unread saved-hidden + read articles on resume-batch (fetch_full_text = 0)
+    insertArticle.run(
+      'rb-unread-vis',
+      'resume-batch',
+      'https://resume2.example/vis',
+      'Batch Visible',
+      'Readable summary text',
+      '<p>Readable summary text</p>',
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'rb-unread-saved-hidden',
+      'resume-batch',
+      'https://resume2.example/saved',
+      'Batch Saved Hidden',
+      'Readable summary text',
+      '<p>Readable summary text</p>',
+      0,
+      1,
+      1,
+      now - 1,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'rb-read',
+      'resume-batch',
+      'https://resume2.example/read',
+      'Batch Read',
+      'Readable summary text',
+      '<p>Readable summary text</p>',
+      1,
+      0,
+      0,
+      now - 2,
+      now,
+      now,
+    );
+
+    // Pause both feeds
+    await PATCH(
+      requestEvent('PATCH', { enabled: false }, { id: 'resume-single' }),
+    );
+    await batchPost(
+      requestEvent('POST', { feedIds: ['resume-batch'], action: 'disable' }),
+    );
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE status = 'queued'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // Re-enable resume-single via PATCH -> caps crawl backfill to 25 and queues AI for already-crawled rs-unread-0
+    const singleResume = await PATCH(
+      requestEvent('PATCH', { enabled: true }, { id: 'resume-single' }),
+    );
+    expect(singleResume.status).toBe(200);
+    const singleCrawls = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs WHERE type = 'article_crawl' AND status = 'queued'`,
+      )
+      .pluck()
+      .all() as string[];
+    expect(singleCrawls).toHaveLength(25);
+    expect(singleCrawls).not.toContain('rs-already-read');
+    expect(singleCrawls).not.toContain('rs-unread-0');
+
+    const singleAi = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs
+         WHERE type = 'ai_process' AND status = 'queued'
+           AND json_extract(payload, '$.feedId') = 'resume-single'`,
+      )
+      .pluck()
+      .all() as string[];
+    expect(singleAi).toContain('rs-unread-0');
+    expect(singleAi).not.toContain('rs-already-read');
+    expect(singleAi.length).toBeLessThanOrEqual(25);
+
+    // Re-enable resume-batch via POST /api/feeds/batch -> queues ai_process for unread visible & unread saved-hidden, skips read
+    const batchResume = await batchPost(
+      requestEvent('POST', { feedIds: ['resume-batch'], action: 'enable' }),
+    );
+    expect(batchResume.status).toBe(200);
+    const batchAi = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs
+         WHERE type = 'ai_process' AND status = 'queued'
+           AND json_extract(payload, '$.feedId') = 'resume-batch'
+         ORDER BY article_id ASC`,
+      )
+      .pluck()
+      .all();
+    expect(batchAi).toEqual(['rb-unread-saved-hidden', 'rb-unread-vis']);
+  });
 });

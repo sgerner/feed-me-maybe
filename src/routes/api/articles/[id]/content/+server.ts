@@ -2,6 +2,7 @@ import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { fetchPublisherArticle } from '#lib/server/archive.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
+import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
   enqueueAiProcess,
@@ -96,17 +97,37 @@ export const POST: RequestHandler = async ({ locals, params }) => {
       );
     if (!update.changes) return false;
     db.prepare(
+      `DELETE FROM jobs
+       WHERE type = 'jev_process' AND status != 'processing'
+         AND json_valid(payload) = 1
+         AND json_extract(payload, '$.articleId') = ?`,
+    ).run(params.id);
+    db.prepare(
       `UPDATE article_ai_metadata
-       SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-       WHERE article_id = ?`,
+       SET analysis_error = '', processed_at = NULL
+       WHERE article_id = ? AND analysis_status = 'ready'`,
     ).run(params.id);
     settleArticleCrawlJob(params.id, 'completed', {
       feedId: article.feed_id,
+      recordIfMissing: true,
       result: { upgraded: true, source: 'manual' },
     });
     refreshRankingAfterProfileMutation(params.id);
-    if (isAiProcessingConfigured()) {
-      enqueueAiProcess(params.id);
+    if (
+      isAiProcessingConfigured() &&
+      hasArticleAnalysisText(article.summary, result.content)
+    ) {
+      const aiJob = enqueueAiProcess(params.id, {
+        feedId: article.feed_id,
+        interactive: true,
+      });
+      if (aiJob) {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
+           WHERE article_id = ? AND analysis_status IN ('failed', 'skipped')`,
+        ).run(params.id);
+      }
     }
     return true;
   })();

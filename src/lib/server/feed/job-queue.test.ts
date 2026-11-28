@@ -1806,9 +1806,17 @@ describe('feed job queue', () => {
       expect(getJob(crawlJob1.id)?.status).toBe('completed');
       expect(getJob(crawlJob2.id)?.status).toBe('completed');
       expect(getJob(aiJob.id)?.status).toBe('completed');
-      expect(getJob(jevJob.id)?.status).toBe('completed');
+      // Stale pre-upgrade jev_process job was deleted on text upgrade, and a fresh jev_process ran after ai_process
+      expect(getJob(jevJob.id)).toBeNull();
+      expect(
+        db
+          .prepare(
+            "SELECT status FROM jobs WHERE type = 'jev_process' AND json_extract(payload, '$.articleId') = 'art-crawl-full'",
+          )
+          .get(),
+      ).toEqual({ status: 'completed' });
 
-      // Crawl for art-crawl-full finished strictly before AI and Jev ran for art-crawl-full
+      // Crawl for art-crawl-full finished strictly before AI, and AI finished strictly before Jev
       const crawlIdx = events.indexOf(
         'crawl:https://crawl-order.example/p1:.article-main',
       );
@@ -1816,7 +1824,7 @@ describe('feed job queue', () => {
       const jevIdx = events.indexOf('jev:art-crawl-full');
       expect(crawlIdx).toBeGreaterThanOrEqual(0);
       expect(aiIdx).toBeGreaterThan(crawlIdx);
-      expect(jevIdx).toBeGreaterThan(crawlIdx);
+      expect(jevIdx).toBeGreaterThan(aiIdx);
 
       // AI received upgraded content, and buildSafeDecisionInput stripped the duplicate teaser sentence
       expect(aiSeenContent).toContain('Uniquepublisherkeyword');
@@ -1949,5 +1957,333 @@ describe('feed job queue', () => {
     } finally {
       fetchPubSpy.mockRestore();
     }
+  });
+
+  it('runs article_crawl -> ai_process -> jev_process for empty-text linkblog entries and blocks jev claims while ai_process is active', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const fetcherMod = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const {
+      enqueueAiProcess,
+      enqueueJevProcess,
+      getNextQueuedJobAt,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-linkblog',
+      'https://linkblog.example/rss',
+      'Linkblog',
+      now,
+      now,
+    );
+
+    const fetchFeedSpy = vi
+      .spyOn(fetcherMod, 'fetchFeed')
+      .mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            guid: 'lb-1',
+            url: 'https://linkblog.example/entry-1',
+            title: 'Linkblog Entry Without Feed Body',
+            summary: '',
+            content: '',
+            categories: [],
+          },
+        ],
+      });
+
+    const events: string[] = [];
+    let jevObservedAiSummary: string | null = null;
+    const fetchPubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async () => {
+        events.push('crawl');
+        return {
+          title: 'Linkblog Entry Without Feed Body',
+          content:
+            '<p>Full extracted publisher essay on distributed consensus protocols and WAL checkpoints.</p>',
+          imageUrl: undefined,
+        };
+      });
+
+    aiMocks.processArticle.mockImplementation(async (articleId?: string) => {
+      events.push('ai:start');
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      if (articleId) {
+        db.prepare(
+          `INSERT INTO article_ai_metadata (id, article_id, summary, topics, analysis_status, processed_at, created_at)
+           VALUES ('meta-lb', ?, 'Linkblog AI summary', '["consensus"]', 'ready', ?, ?)`,
+        ).run(articleId, now + 20, now + 20);
+      }
+      events.push('ai:done');
+    });
+
+    jevMocks.processJevArticle.mockImplementation(
+      async (articleId?: string) => {
+        events.push('jev:start');
+        if (articleId) {
+          jevObservedAiSummary =
+            (db
+              .prepare(
+                "SELECT summary FROM article_ai_metadata WHERE article_id = ? AND analysis_status = 'ready'",
+              )
+              .pluck()
+              .get(articleId) as string | undefined) ?? null;
+        }
+      },
+    );
+
+    try {
+      const ingestRes = await ingestFeed({ feedId: 'feed-linkblog' });
+      expect(ingestRes.articlesNew).toBe(1);
+      const articleId = db
+        .prepare("SELECT id FROM articles WHERE feed_id = 'feed-linkblog'")
+        .pluck()
+        .get() as string;
+
+      // Ingester queued article_crawl + jev_process (since initial feed text was empty)
+      expect(
+        db
+          .prepare(
+            "SELECT type FROM jobs WHERE status = 'queued' ORDER BY type ASC",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(['article_crawl', 'jev_process']);
+
+      const runNow = Date.now() + 500;
+      await runDueJobs({ now: runNow, maxJobs: 6 });
+
+      expect(events).toEqual(['crawl', 'ai:start', 'ai:done', 'jev:start']);
+      expect(jevObservedAiSummary).toBe('Linkblog AI summary');
+      expect(jevMocks.processJevArticle).toHaveBeenCalledWith(articleId);
+
+      // Also verify direct guard: if both ai_process (on cooldown) and jev_process are queued, jev_process is neither claimed nor causes immediate wakeup
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES ('art-guard-jev', 'feed-linkblog', 'https://linkblog.example/entry-2', 'Guarded', 'Text', '<p>Text</p>', ?, ?, ?)`,
+      ).run(runNow, runNow, runNow);
+      enqueueAiProcess('art-guard-jev', {
+        feedId: 'feed-linkblog',
+        now: runNow,
+      });
+      enqueueJevProcess('art-guard-jev', {
+        feedId: 'feed-linkblog',
+        now: runNow,
+      });
+      db.prepare(
+        "INSERT INTO app_settings (key, value, updated_at) VALUES ('provider_cooldown_ai_process', ?, ?)",
+      ).run(String(runNow + 60_000), runNow);
+
+      expect(getNextQueuedJobAt(runNow + 100)).toBe(runNow + 60_000);
+      await runDueJobs({ now: runNow + 100, maxJobs: 4 });
+      expect(jevMocks.processJevArticle).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchFeedSpy.mockRestore();
+      fetchPubSpy.mockRestore();
+    }
+  });
+
+  it('allows saved bookmarks and interactive crawls under hide_on_open while enforcing all skip guards in enqueueAiProcess, enqueueAiBackfill, and executeJob', async () => {
+    const {
+      enqueueAiBackfill,
+      enqueueAiProcess,
+      runDueJobs,
+      settleArticleCrawlJob,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 98_000_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('f-open', 'https://ho.example/rss', 'Open Feed', 1, ?, ?),
+              ('f-paused', 'https://ho.example/paused', 'Paused Feed', 0, ?, ?)`,
+    ).run(now, now, now, now);
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, saved, hidden, rejected, thumbs_down, cleared_at, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Summary', '<p>Body</p>', ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertArt.run(
+      'ho-saved',
+      'f-open',
+      'https://ho.example/1',
+      'Saved',
+      1,
+      1,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'ho-interactive',
+      'f-open',
+      'https://ho.example/2',
+      'Interactive',
+      0,
+      1,
+      0,
+      0,
+      null,
+      now - 1,
+      now,
+      now,
+    );
+    insertArt.run(
+      'ho-unsaved',
+      'f-open',
+      'https://ho.example/3',
+      'Unsaved',
+      0,
+      1,
+      0,
+      0,
+      null,
+      now - 2,
+      now,
+      now,
+    );
+    insertArt.run(
+      'ho-rejected',
+      'f-open',
+      'https://ho.example/4',
+      'Rejected',
+      1,
+      1,
+      1,
+      0,
+      null,
+      now - 3,
+      now,
+      now,
+    );
+    insertArt.run(
+      'ho-disliked',
+      'f-open',
+      'https://ho.example/5',
+      'Disliked',
+      1,
+      1,
+      0,
+      1,
+      null,
+      now - 4,
+      now,
+      now,
+    );
+    insertArt.run(
+      'ho-cleared',
+      'f-open',
+      'https://ho.example/6',
+      'Cleared',
+      1,
+      0,
+      0,
+      0,
+      now,
+      now - 5,
+      now,
+      now,
+    );
+    insertArt.run(
+      'ho-paused',
+      'f-paused',
+      'https://ho.example/7',
+      'Paused',
+      1,
+      0,
+      0,
+      0,
+      null,
+      now - 6,
+      now,
+      now,
+    );
+
+    expect(enqueueAiProcess('ho-unsaved', { now })).toBeNull();
+    expect(
+      enqueueAiProcess('ho-rejected', { interactive: true, now }),
+    ).toBeNull();
+    expect(
+      enqueueAiProcess('ho-disliked', { interactive: true, now }),
+    ).toBeNull();
+    expect(
+      enqueueAiProcess('ho-cleared', { interactive: true, now }),
+    ).toBeNull();
+    expect(
+      enqueueAiProcess('ho-paused', { interactive: true, now }),
+    ).toBeNull();
+
+    expect(enqueueAiProcess('ho-saved', { now })).not.toBeNull();
+    expect(
+      enqueueAiProcess('ho-interactive', { interactive: true, now }),
+    ).not.toBeNull();
+
+    await runDueJobs({ now: now + 10, maxJobs: 4 });
+    expect(aiMocks.processArticle).toHaveBeenCalledWith('ho-saved');
+    expect(aiMocks.processArticle).toHaveBeenCalledWith('ho-interactive', {
+      interactive: true,
+    });
+    expect(aiMocks.processArticle).toHaveBeenCalledTimes(2);
+
+    // Backfill picks up stranded pending + stale ready on ho-saved, skips ho-unsaved/rejected/disliked/cleared/paused
+    db.prepare('DELETE FROM jobs').run();
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('m-saved', 'ho-saved', 'Old', 'ready', NULL, ?),
+              ('m-unsaved', 'ho-unsaved', '', 'pending', NULL, ?)`,
+    ).run(now, now);
+
+    expect(enqueueAiBackfill({ now: now + 20 })).toBe(1);
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+        )
+        .pluck()
+        .all(),
+    ).toEqual(['ho-saved']);
+
+    // Also allows non-interactive queued job when interactive crawl upgrade settled before hide_on_open hid the article
+    aiMocks.processArticle.mockClear();
+    db.prepare('DELETE FROM jobs').run();
+    insertArt.run(
+      'ho-app-crawl',
+      'f-open',
+      'https://ho.example/8',
+      'App Crawl',
+      0,
+      0,
+      0,
+      0,
+      null,
+      now - 7,
+      now,
+      now,
+    );
+    enqueueAiProcess('ho-app-crawl', { now });
+    settleArticleCrawlJob('ho-app-crawl', 'completed', {
+      feedId: 'f-open',
+      now,
+      recordIfMissing: true,
+      result: { upgraded: true, source: 'app_open' },
+    });
+    db.prepare(
+      "UPDATE articles SET hidden = 1 WHERE id = 'ho-app-crawl'",
+    ).run();
+
+    await runDueJobs({ now: now + 30, maxJobs: 4 });
+    expect(aiMocks.processArticle).toHaveBeenCalledWith('ho-app-crawl');
   });
 });

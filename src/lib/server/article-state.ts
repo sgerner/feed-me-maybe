@@ -16,6 +16,8 @@ import {
   normalizeFtsSearchQuery,
   SearchQueryError,
 } from '#lib/server/search.ts';
+import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
+import { wakePoller } from '#lib/server/poller.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
 export const ARTICLE_STATE_ACTIONS = [
@@ -723,7 +725,7 @@ export function applyArticleState(
     input.queuedAt !== undefined && Number.isFinite(input.queuedAt)
       ? Math.min(now, input.queuedAt)
       : now;
-  const changes = db.transaction(() => {
+  const txOutcome = db.transaction(() => {
     const output: StateChange[] = [];
     const update = db.prepare(`
       UPDATE articles SET
@@ -1030,8 +1032,36 @@ export function applyArticleState(
         }
       }
     }
-    return output;
+    let aiQueued = 0;
+    if (
+      input.action === 'save' ||
+      input.action === 'unhide' ||
+      input.action === 'unreject' ||
+      input.action === 'restore' ||
+      input.action === 'boost' ||
+      input.action === 'state_change'
+    ) {
+      const aiCandidateIds = output
+        .filter(
+          (change) =>
+            change.changed &&
+            (input.action !== 'state_change' ||
+              (!change.before.saved && change.after.saved) ||
+              (change.before.hidden && !change.after.hidden) ||
+              (change.before.rejected && !change.after.rejected) ||
+              (change.before.thumbsDown && !change.after.thumbsDown)),
+        )
+        .map((change) => change.articleId);
+      if (aiCandidateIds.length) {
+        aiQueued = enqueueAiForEligibleArticles(aiCandidateIds, { now });
+      }
+    }
+    return { output, aiQueued };
   })();
+  const changes = txOutcome.output;
+  if (txOutcome.aiQueued > 0) {
+    wakePoller();
+  }
 
   if (
     input.action === 'read' ||
@@ -1160,7 +1190,7 @@ export function undoArticleState(
 
   const undoOperationId = crypto.randomUUID();
   const now = Date.now();
-  const restoredArticleIds = db.transaction(() => {
+  const undoOutcome = db.transaction(() => {
     const restored: string[] = [];
     const changedRestored: string[] = [];
     const reversedFeatures = new Set<string>();
@@ -1240,8 +1270,15 @@ export function undoArticleState(
         }
       }
     }
-    return restored;
+    const aiQueued = changedRestored.length
+      ? enqueueAiForEligibleArticles(changedRestored, { now })
+      : 0;
+    return { restored, aiQueued };
   })();
+  const restoredArticleIds = undoOutcome.restored;
+  if (undoOutcome.aiQueued > 0) {
+    wakePoller();
+  }
 
   const conflicts = rows
     .filter(

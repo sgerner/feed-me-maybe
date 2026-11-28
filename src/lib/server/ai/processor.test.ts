@@ -327,4 +327,133 @@ describe('article enrichment', () => {
         .get(),
     ).toBe(0);
   });
+
+  it('enriches saved bookmarks and interactive extractions under hide_on_open while keeping ready metadata intact on failure', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-ho',
+      url: 'https://example.com/ho',
+      enabled: true,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'saved-hidden-bookmark',
+      feedId: 'feed-ho',
+      url: 'https://example.com/saved-hidden',
+      title: 'Saved Hidden Bookmark',
+      content: 'Full extracted body for saved bookmark',
+      saved: true,
+      hidden: true,
+      now,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-saved-ho', 'saved-hidden-bookmark', 'Pre-upgrade summary', '["old-topic"]', 0.5, 'ready', NULL, ?)`,
+    ).run(now);
+
+    insertTestArticle(db, {
+      id: 'interactive-hidden-open',
+      feedId: 'feed-ho',
+      url: 'https://example.com/interactive-hidden',
+      title: 'Interactive Hidden Open',
+      content: 'Full extracted body from interactive crawl',
+      saved: false,
+      hidden: true,
+      now,
+    });
+
+    insertTestArticle(db, {
+      id: 'passive-hidden-open',
+      feedId: 'feed-ho',
+      url: 'https://example.com/passive-hidden',
+      title: 'Passive Hidden Open',
+      content: 'Teaser body',
+      saved: false,
+      hidden: true,
+      now,
+    });
+
+    insertTestArticle(db, {
+      id: 'ready-fail-midflight',
+      feedId: 'feed-ho',
+      url: 'https://example.com/ready-fail',
+      title: 'Ready Fail Midflight',
+      content: 'Upgraded body text',
+      saved: true,
+      hidden: true,
+      now,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-ready-fail', 'ready-fail-midflight', 'Keep this ready summary', '["preserved"]', 0.9, 'ready', NULL, ?)`,
+    ).run(now);
+
+    const analyzeMock = vi.fn(async (input: { title: string }) => {
+      if (input.title === 'Ready Fail Midflight') {
+        throw new Error('Transient provider timeout');
+      }
+      return {
+        summary: `Updated summary for ${input.title}`,
+        topics: ['fresh-topic'],
+        relevanceScore: 0.95,
+      };
+    });
+    vi.mocked(getConfiguredAiClient).mockResolvedValue({
+      analyzeArticle: analyzeMock,
+    } as never);
+
+    await processArticle('saved-hidden-bookmark');
+    const savedMeta = db
+      .prepare(
+        'SELECT summary, topics, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('saved-hidden-bookmark') as {
+      summary: string;
+      topics: string;
+      analysis_status: string;
+      processed_at: number | null;
+    };
+    expect(savedMeta.summary).toBe('Updated summary for Saved Hidden Bookmark');
+    expect(savedMeta.topics).toBe('["fresh-topic"]');
+    expect(savedMeta.analysis_status).toBe('ready');
+    expect(savedMeta.processed_at).toBeTypeOf('number');
+
+    await processArticle('interactive-hidden-open', { interactive: true });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('interactive-hidden-open'),
+    ).toEqual({
+      summary: 'Updated summary for Interactive Hidden Open',
+      analysis_status: 'ready',
+    });
+
+    analyzeMock.mockClear();
+    await processArticle('passive-hidden-open');
+    expect(analyzeMock).not.toHaveBeenCalled();
+
+    await expect(processArticle('ready-fail-midflight')).rejects.toThrow(
+      'Transient provider timeout',
+    );
+    expect(
+      db
+        .prepare(
+          'SELECT summary, topics, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('ready-fail-midflight'),
+    ).toEqual({
+      summary: 'Keep this ready summary',
+      topics: '["preserved"]',
+      analysis_status: 'ready',
+      processed_at: null,
+    });
+  });
 });

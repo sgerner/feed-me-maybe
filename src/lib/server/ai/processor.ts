@@ -9,11 +9,13 @@ import {
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
 import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
+import { hasInteractiveCrawlUpgrade } from '#lib/server/feed/job-queue.ts';
 import { isRankingProviderConfigured } from './jev';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 type ArticleAnalysisRow = {
+  id: string;
   title: string;
   url: string;
   summary: string | null;
@@ -21,6 +23,7 @@ type ArticleAnalysisRow = {
   author: string | null;
   categories: string | null;
   published_at: number | string | Date | null;
+  saved: number | null;
   hidden: number | null;
   rejected: number | null;
   thumbs_down: number | null;
@@ -30,14 +33,22 @@ type ArticleAnalysisRow = {
 
 function shouldSkipArticleAnalysis(
   article: ArticleAnalysisRow | undefined,
+  options: { interactive?: boolean } = {},
 ): boolean {
-  return (
+  if (
     !article ||
     !article.feed_enabled ||
     article.cleared_at != null ||
-    Boolean(article.hidden) ||
     Boolean(article.rejected) ||
     Boolean(article.thumbs_down)
+  ) {
+    return true;
+  }
+  if (!article.hidden) return false;
+  return !(
+    Boolean(article.saved) ||
+    Boolean(options.interactive) ||
+    hasInteractiveCrawlUpgrade(article.id)
   );
 }
 
@@ -104,10 +115,15 @@ function markAnalysisFailed(
   const db = getDb();
   const now = Date.now();
   const existing = db
-    .prepare('SELECT id FROM article_ai_metadata WHERE article_id = ?')
-    .get(articleId) as { id: string } | undefined;
+    .prepare(
+      'SELECT id, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+    )
+    .get(articleId) as { id: string; analysis_status: string } | undefined;
 
   if (existing) {
+    if (existing.analysis_status === 'ready') {
+      return;
+    }
     db.prepare(
       'UPDATE article_ai_metadata SET analysis_status = ?, analysis_error = ?, processed_at = ? WHERE article_id = ?',
     ).run(status, message, now, articleId);
@@ -190,6 +206,7 @@ function findReusableAnalysis(
 
 export async function processArticle(
   articleId: string,
+  options: { interactive?: boolean } = {},
 ): Promise<ProcessArticleTelemetry | void> {
   const db = getDb();
 
@@ -197,8 +214,8 @@ export async function processArticle(
 
   const selectArticle = db.prepare(
     `
-    SELECT a.title, a.url, a.summary, a.content, a.author, a.categories,
-           a.published_at, a.hidden, a.rejected, a.thumbs_down,
+    SELECT a.id, a.title, a.url, a.summary, a.content, a.author, a.categories,
+           a.published_at, a.saved, a.hidden, a.rejected, a.thumbs_down,
            a.cleared_at, f.enabled AS feed_enabled
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
@@ -207,7 +224,7 @@ export async function processArticle(
   );
   const article = selectArticle.get(articleId) as
     ArticleAnalysisRow | undefined;
-  if (!article || shouldSkipArticleAnalysis(article)) {
+  if (!article || shouldSkipArticleAnalysis(article, options)) {
     return;
   }
   if (!hasArticleAnalysisText(article.summary, article.content)) {
@@ -290,7 +307,7 @@ export async function processArticle(
       if (!isAiProcessingConfigured()) return false;
       const current = selectArticle.get(articleId) as
         ArticleAnalysisRow | undefined;
-      if (!current || shouldSkipArticleAnalysis(current)) return false;
+      if (!current || shouldSkipArticleAnalysis(current, options)) return false;
       if (
         current.content !== article.content ||
         current.summary !== article.summary

@@ -876,13 +876,11 @@ export function commitFetchedFeedResult(options: {
              AND json_valid(payload) = 1
              AND json_extract(payload, '$.articleId') = ?`,
         ).run(existing.id);
-        if (queueAi) {
-          db.prepare(
-            `UPDATE article_ai_metadata
-             SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-             WHERE article_id = ?`,
-          ).run(existing.id);
-        }
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = '', processed_at = NULL
+           WHERE article_id = ? AND analysis_status = 'ready'`,
+        ).run(existing.id);
         if (
           shouldUpgradeContent &&
           existingVisible &&
@@ -913,7 +911,9 @@ export function commitFetchedFeedResult(options: {
 
       const shouldQueueAi =
         queueAi &&
-        existingVisible &&
+        (existingVisible || Boolean(existing.saved)) &&
+        !existing.rejected &&
+        !existing.thumbs_down &&
         rankingInputChanged &&
         (Boolean(existing.has_content) ||
           Boolean(existing.has_summary) ||
@@ -922,8 +922,15 @@ export function commitFetchedFeedResult(options: {
             rawBodies ? rawBodies.rawContent : item.content,
           ));
       if (shouldQueueAi) {
-        enqueueAiProcess(existing.id, { feedId });
-        aiQueuedArticleIds.add(existing.id);
+        const aiJob = enqueueAiProcess(existing.id, { feedId });
+        if (aiJob) {
+          db.prepare(
+            `UPDATE article_ai_metadata
+             SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
+             WHERE article_id = ? AND analysis_status IN ('failed', 'skipped')`,
+          ).run(existing.id);
+          aiQueuedArticleIds.add(existing.id);
+        }
       }
     };
 

@@ -879,4 +879,102 @@ describe('feed ingester identity and duplicate handling', () => {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
     }
   });
+
+  it('keeps ready AI metadata readable during feed text updates and queues ai_process for visible and saved bookmarks', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?) ON CONFLICT(key) DO UPDATE SET value = 'true'",
+    ).run(now);
+    const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+    db.prepare(
+      `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+       VALUES ('ing-ai-cfg', 'test-provider', 'test-model', ?, ?, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('feed-ready-upd', 'https://example.com/ready.xml', now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, saved, hidden, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES ('upd-vis', 'feed-ready-upd', 'g-vis', 'https://example.com/vis', 'Visible Story', 'Short', '<p>Short</p>', 0, 0, 50, 78, ?, ?, ?),
+              ('upd-saved', 'feed-ready-upd', 'g-saved', 'https://example.com/saved', 'Saved Hidden Story', 'Short', '<p>Short</p>', 1, 1, 60, 84, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
+       VALUES ('m-vis', 'upd-vis', 'Existing visible AI summary', '["tech"]', 0.9, 0.8, 0.7, 'ready', ?, ?),
+              ('m-saved', 'upd-saved', 'Existing saved AI summary', '["bookmarks"]', 0.9, 0.8, 0.7, 'ready', ?, ?)`,
+    ).run(now, now, now, now);
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'g-vis',
+          url: 'https://example.com/vis',
+          title: 'Visible Story',
+          summary: 'Expanded feed summary',
+          content: '<p>' + 'Expanded full body text. '.repeat(20) + '</p>',
+          categories: [],
+        },
+        {
+          guid: 'g-saved',
+          url: 'https://example.com/saved',
+          title: 'Saved Hidden Story (Updated)',
+          summary: 'Expanded saved summary',
+          content: '<p>Short</p>',
+          categories: [],
+        },
+      ],
+    });
+
+    await ingestFeed({ feedId: 'feed-ready-upd' });
+
+    const metas = db
+      .prepare(
+        'SELECT article_id, summary, analysis_status, processed_at FROM article_ai_metadata ORDER BY article_id ASC',
+      )
+      .all();
+    expect(metas).toEqual([
+      {
+        article_id: 'upd-saved',
+        summary: 'Existing saved AI summary',
+        analysis_status: 'ready',
+        processed_at: null,
+      },
+      {
+        article_id: 'upd-vis',
+        summary: 'Existing visible AI summary',
+        analysis_status: 'ready',
+        processed_at: null,
+      },
+    ]);
+
+    const scores = db
+      .prepare(
+        'SELECT id, combined_score FROM articles WHERE feed_id = ? ORDER BY id ASC',
+      )
+      .all('feed-ready-upd') as Array<{
+      id: string;
+      combined_score: number | null;
+    }>;
+    expect(scores.every((row) => row.combined_score !== null)).toBe(true);
+
+    const queuedAi = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs WHERE type = 'ai_process' AND status = 'queued'
+         ORDER BY article_id ASC`,
+      )
+      .pluck()
+      .all();
+    expect(queuedAi).toEqual(['upd-saved', 'upd-vis']);
+  });
 });

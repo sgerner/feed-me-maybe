@@ -110,12 +110,26 @@ export const POST: RequestHandler = async ({ request, locals }) => {
            FROM article_ai_metadata am
            JOIN articles a ON a.id = am.article_id
            JOIN feeds f ON f.id = a.feed_id
-           WHERE am.analysis_status IN ('failed', 'skipped')
+           WHERE am.analysis_status IN ('failed', 'skipped', 'pending')
              AND f.enabled = 1
              AND a.cleared_at IS NULL
-             AND COALESCE(a.hidden, 0) = 0
+             AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
              AND COALESCE(a.rejected, 0) = 0
              AND COALESCE(a.thumbs_down, 0) = 0
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs active_ai
+               WHERE active_ai.type = 'ai_process'
+                 AND active_ai.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(active_ai.payload) = 1
+                          THEN json_extract(active_ai.payload, '$.articleId') END = +a.id
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs active_crawl
+               WHERE active_crawl.type = 'article_crawl'
+                 AND active_crawl.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(active_crawl.payload) = 1
+                          THEN json_extract(active_crawl.payload, '$.articleId') END = +a.id
+             )
            UNION
            SELECT a.id AS article_id, a.feed_id,
                   COALESCE(j.completed_at, j.created_at) AS failed_at
@@ -128,9 +142,23 @@ export const POST: RequestHandler = async ({ request, locals }) => {
            WHERE j.type = 'ai_process' AND j.status = 'failed'
              AND f.enabled = 1
              AND a.cleared_at IS NULL
-             AND COALESCE(a.hidden, 0) = 0
+             AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
              AND COALESCE(a.rejected, 0) = 0
              AND COALESCE(a.thumbs_down, 0) = 0
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs active_ai
+               WHERE active_ai.type = 'ai_process'
+                 AND active_ai.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(active_ai.payload) = 1
+                          THEN json_extract(active_ai.payload, '$.articleId') END = +a.id
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs active_crawl
+               WHERE active_crawl.type = 'article_crawl'
+                 AND active_crawl.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(active_crawl.payload) = 1
+                          THEN json_extract(active_crawl.payload, '$.articleId') END = +a.id
+             )
          )
          GROUP BY article_id, feed_id
          ORDER BY MAX(failed_at) DESC
@@ -146,7 +174,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       db.prepare(
         `UPDATE article_ai_metadata
          SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-         WHERE article_id = ? AND analysis_status IN ('failed', 'skipped')`,
+         WHERE article_id = ? AND analysis_status IN ('failed', 'skipped', 'pending')`,
       ).run(article.article_id);
       queued += 1;
     }
