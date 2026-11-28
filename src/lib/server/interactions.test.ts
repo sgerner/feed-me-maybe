@@ -477,4 +477,148 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('routes state-changing read, save, and reversals through cohort invalidation while skipping repeated no-ops', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-zf-int', 'https://zf.example.com/rss', 'ZF Feed', now, now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-zf-vis', 'https://zf-vis.example.com/rss', 'ZF Vis', now, now);
+
+    db.prepare(
+      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES
+         ('zf-int-a', 'feed-zf-int', 'https://zf.example.com/1', 'Go 1.24', 0.8, 50, 71, ?, ?, ?),
+         ('zf-int-sib', 'feed-zf-int', 'https://zf.example.com/2', '日本語記事', 0.75, 50, 68, ?, ?, ?),
+         ('zf-int-vis', 'feed-zf-vis', 'https://zf-vis.example.com/1', '99%', 0.72, 50, 66, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now - 90 * 86400000, now, now);
+
+    const resetScores = () => {
+      db.prepare(
+        "UPDATE articles SET jev_score = 0.8, combined_score = 71 WHERE id IN ('zf-int-a', 'zf-int-sib', 'zf-int-vis')",
+      ).run();
+    };
+    const assertCohortCleared = () => {
+      for (const id of ['zf-int-a', 'zf-int-sib', 'zf-int-vis']) {
+        expect(
+          db
+            .prepare(
+              'SELECT jev_score, combined_score FROM articles WHERE id = ?',
+            )
+            .get(id),
+        ).toEqual({ jev_score: null, combined_score: null });
+      }
+    };
+
+    let expectedRev = getRankingFeedbackRevision();
+
+    // read -> repeated read (no-op) -> unread -> repeated unread (no-op)
+    recordInteraction('zf-int-a', 'read', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    recordInteraction('zf-int-a', 'read', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+
+    resetScores();
+    recordInteraction('zf-int-a', 'unread', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    recordInteraction('zf-int-a', 'unread', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+
+    // save -> repeated save (no-op) -> unsave -> repeated unsave (no-op)
+    resetScores();
+    recordInteraction('zf-int-a', 'save', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    recordInteraction('zf-int-a', 'save', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+
+    resetScores();
+    recordInteraction('zf-int-a', 'unsave', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    recordInteraction('zf-int-a', 'unsave', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+
+    // thumbs_up -> unthumbs_up -> repeated unthumbs_up (no-op)
+    resetScores();
+    recordInteraction('zf-int-a', 'thumbs_up', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    resetScores();
+    recordInteraction('zf-int-a', 'unthumbs_up', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    recordInteraction('zf-int-a', 'unthumbs_up', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+
+    // hide -> repeated hide (no-op) -> unhide -> repeated unhide (no-op)
+    resetScores();
+    recordInteraction('zf-int-a', 'hide', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    recordInteraction('zf-int-a', 'hide', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+
+    resetScores();
+    recordInteraction('zf-int-a', 'unhide', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    recordInteraction('zf-int-a', 'unhide', {
+      visibleArticleIds: ['zf-int-vis'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+  });
 });

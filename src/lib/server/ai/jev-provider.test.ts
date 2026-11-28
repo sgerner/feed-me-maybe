@@ -673,4 +673,71 @@ describe('selected ranking provider', () => {
     // Cached profile must not re-run the two user_interactions GROUP BY scans
     expect(interactionScansAfterSecond).toBe(2);
   });
+
+  it('invalidates cached reader profile when undone interaction count or timestamp changes', async () => {
+    await insertArticle('undo-cache-cand-1');
+    await insertArticle('undo-cache-cand-2');
+    await insertArticle('undo-cache-cand-3');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { clearReaderProfileCache, scoreArticleWithJev } =
+      await import('./jev');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+       VALUES ('undo-source-art', 'provider-feed', 'https://example.com/undo-src', 'Go 1.24', ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-undo-1', 'undo-source-art', 'save', ?, '{}')`,
+    ).run(now);
+
+    clearReaderProfileCache();
+    const sentProfiles: Array<{
+      preferred_sources?: Array<{ source: string; interactions: number }>;
+    }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        state: {
+          reader_profile?: {
+            preferred_sources?: Array<{ source: string; interactions: number }>;
+          };
+        };
+      };
+      sentProfiles.push(body.state.reader_profile ?? {});
+      return new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.7 } } }),
+        { status: 200 },
+      );
+    });
+
+    await scoreArticleWithJev('undo-cache-cand-1');
+    expect(sentProfiles[0].preferred_sources).toEqual([
+      { source: 'Provider feed', interactions: 1 },
+    ]);
+
+    // Mark interaction undone in-place without inserting rows or bumping revision
+    db.prepare(
+      "UPDATE user_interactions SET metadata = json_set(metadata, '$.undone_at', ?) WHERE id = 'ui-undo-1'",
+    ).run(now + 100);
+
+    const prepareSpy = vi.spyOn(db, 'prepare');
+    await scoreArticleWithJev('undo-cache-cand-2');
+    expect(sentProfiles[1].preferred_sources ?? []).toEqual([]);
+    const scansAfterUndo = prepareSpy.mock.calls.filter(([sql]) =>
+      String(sql).includes('COUNT(DISTINCT a.id) AS interaction_count'),
+    ).length;
+    expect(scansAfterUndo).toBe(2);
+
+    // Updating undone_at timestamp alone also invalidates cache signature
+    db.prepare(
+      "UPDATE user_interactions SET metadata = json_set(metadata, '$.undone_at', ?) WHERE id = 'ui-undo-1'",
+    ).run(now + 500);
+    await scoreArticleWithJev('undo-cache-cand-3');
+    const scansAfterTimestampUpdate = prepareSpy.mock.calls.filter(([sql]) =>
+      String(sql).includes('COUNT(DISTINCT a.id) AS interaction_count'),
+    ).length;
+    expect(scansAfterTimestampUpdate).toBe(4);
+  });
 });

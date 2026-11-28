@@ -21,7 +21,7 @@ export const RANKING_REFRESH_RATE_LIMIT_MS = 10_000;
 
 type FeedbackType = Extract<
   InteractionType,
-  'thumbs_up' | 'thumbs_down' | 'boost' | 'save' | 'hide'
+  'thumbs_up' | 'thumbs_down' | 'boost' | 'save' | 'hide' | 'read' | 'open'
 >;
 
 function parseRevision(value: string | null | undefined): number {
@@ -363,25 +363,15 @@ export function refreshRankingAfterFeedback(input: {
         );
       }
     }
-    return learnedFeatures.size
-      ? advanceRankingFeedbackRevision(now)
-      : getRankingFeedbackRevision();
+    return advanceRankingFeedbackRevision(now);
   });
   const revision = updateMemory.immediate();
-
-  if (!learnedFeatures.size) {
-    for (const articleId of articleIds) updateHeuristicScore(articleId);
-    return { revision, refreshedArticleIds: articleIds };
-  }
 
   const targetIds = refreshCohortTargets({
     articleIds,
     changedFeatureKeys: [...learnedFeatures],
     visibleArticleIds: input.visibleArticleIds,
-    includeFeedSiblings:
-      input.type === 'thumbs_down' ||
-      input.type === 'hide' ||
-      Boolean(input.includeFeedSiblings),
+    includeFeedSiblings: input.includeFeedSiblings ?? true,
     revision,
     now,
   });
@@ -406,14 +396,6 @@ export function refreshRankingAfterReversal(input: {
   }
 
   const featureKeys = [...new Set(input.changedFeatureKeys)].filter(Boolean);
-  if (!featureKeys.length && !input.includeFeedSiblings) {
-    for (const articleId of articleIds) updateHeuristicScore(articleId);
-    return {
-      revision: getRankingFeedbackRevision(),
-      refreshedArticleIds: articleIds,
-    };
-  }
-
   const revision = db
     .transaction(() => advanceRankingFeedbackRevision(now))
     .immediate();
@@ -421,7 +403,7 @@ export function refreshRankingAfterReversal(input: {
     articleIds,
     changedFeatureKeys: featureKeys,
     visibleArticleIds: input.visibleArticleIds,
-    includeFeedSiblings: Boolean(input.includeFeedSiblings),
+    includeFeedSiblings: input.includeFeedSiblings ?? true,
     revision,
     now,
   });

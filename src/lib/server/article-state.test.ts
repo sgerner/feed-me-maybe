@@ -1121,4 +1121,127 @@ describe('article state foundation', () => {
       beforeCounts,
     );
   });
+
+  it('clears sibling jev_score on positive actions, reversals, state_change patches, and undo while preserving no-op revisions', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-vis', 'https://vis.example.com/rss', 'Vis', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES
+         ('zf-pos-a', 'feed-state', 'https://example.com/zf-a', 'Go 1.24', 0.8, 50, 71, ?, ?, ?),
+         ('zf-pos-sib', 'feed-state', 'https://example.com/zf-sib', 'AI v2', 0.75, 50, 68, ?, ?, ?),
+         ('zf-pos-vis', 'feed-vis', 'https://vis.example.com/zf-v', 'OS 19', 0.72, 50, 66, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now - 90 * 86400000, now, now);
+
+    const resetScores = () => {
+      db.prepare(
+        "UPDATE articles SET jev_score = 0.8, combined_score = 71 WHERE id IN ('zf-pos-a', 'zf-pos-sib', 'zf-pos-vis')",
+      ).run();
+    };
+    const assertCohortCleared = () => {
+      for (const id of ['zf-pos-a', 'zf-pos-sib', 'zf-pos-vis']) {
+        expect(
+          db
+            .prepare(
+              'SELECT jev_score, combined_score FROM articles WHERE id = ?',
+            )
+            .get(id),
+        ).toEqual({ jev_score: null, combined_score: null });
+      }
+    };
+
+    let expectedRev = getRankingFeedbackRevision();
+
+    // Positive thumbs_up + repeated no-op thumbs_up + unthumbs_up
+    const liked = applyArticleState({
+      articleIds: ['zf-pos-a'],
+      action: 'thumbs_up',
+      visibleArticleIds: ['zf-pos-vis'],
+      idempotencyKey: 'like-zf-1',
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    // Replay same idempotencyKey and repeated identical action do not bump revision
+    applyArticleState({
+      articleIds: ['zf-pos-a'],
+      action: 'thumbs_up',
+      idempotencyKey: 'like-zf-1',
+    });
+    applyArticleState({
+      articleIds: ['zf-pos-a'],
+      action: 'thumbs_up',
+      idempotencyKey: 'like-zf-noop',
+    });
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+
+    resetScores();
+    applyArticleState({
+      articleIds: ['zf-pos-a'],
+      action: 'unthumbs_up',
+      visibleArticleIds: ['zf-pos-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+    expect(liked.operationId).toBeTruthy();
+
+    // Boost + undoArticleState clears sibling and visible cohort
+    resetScores();
+    const boosted = applyArticleState({
+      articleIds: ['zf-pos-a'],
+      action: 'boost',
+      visibleArticleIds: ['zf-pos-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    resetScores();
+    undoArticleState({
+      operationId: boosted.operationId,
+      visibleArticleIds: ['zf-pos-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    // Repeating already-undone undo does not bump revision
+    undoArticleState({ operationId: boosted.operationId });
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+
+    // Save + state_change patch ({ saved: false }) + no-op state_change patch
+    resetScores();
+    applyArticleState({
+      articleIds: ['zf-pos-a'],
+      action: 'save',
+      visibleArticleIds: ['zf-pos-vis'],
+    });
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    resetScores();
+    applyArticleState(
+      ['zf-pos-a'],
+      { saved: false },
+      { visibleArticleIds: ['zf-pos-vis'] },
+    );
+    expectedRev += 1;
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+    assertCohortCleared();
+
+    // Unchanged state_change patch is a no-op for revision
+    applyArticleState(['zf-pos-a'], { saved: false });
+    expect(getRankingFeedbackRevision()).toBe(expectedRev);
+  });
 });

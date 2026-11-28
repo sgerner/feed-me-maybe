@@ -152,7 +152,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
   }
 
-  if (REACTION_TYPES.has(type as InteractionType)) {
+  if (
+    REACTION_TYPES.has(type as InteractionType) ||
+    visibleArticleIds.length > 0
+  ) {
     recordInteraction(articleId, type as InteractionType, {
       visibleArticleIds,
     });

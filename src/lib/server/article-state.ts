@@ -2,12 +2,10 @@ import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   refreshRankingAfterFeedback,
-  refreshRankingAfterProfileMutation,
   refreshRankingAfterReversal,
 } from '#lib/server/ranking-freshness.ts';
 import {
   hasExplicitHide,
-  updateHeuristicScore,
   updatePreferenceMemoryFromInteraction,
   reversePreferenceMemoryDeltas,
   type PreferenceMemoryDelta,
@@ -818,7 +816,6 @@ export function applyArticleState(
 
     const undoneOperations = new Map<string, string[]>();
     const reversedFeatures = new Set<string>();
-    let reversedNegativeFeedback = false;
     for (const change of output) {
       if (
         !change.changed ||
@@ -828,9 +825,6 @@ export function applyArticleState(
       }
       const actionName = change.action as ArticleStateAction;
       const superseded = actionsSupersededByAction(actionName, change.before);
-      if (superseded.includes('reject') || superseded.includes('hide')) {
-        reversedNegativeFeedback = true;
-      }
       const undoOperationIds = undoOperationsForAction(
         change.articleId,
         actionName,
@@ -865,7 +859,8 @@ export function applyArticleState(
         : input.action === 'thumbs_up' ||
             input.action === 'boost' ||
             input.action === 'save' ||
-            input.action === 'hide'
+            input.action === 'hide' ||
+            input.action === 'read'
           ? input.action
           : null;
     if (feedbackType) {
@@ -883,35 +878,8 @@ export function applyArticleState(
           idempotencyKey,
           queuedAt: input.queuedAt,
           extraFeatureKeys: [...reversedFeatures],
-          includeFeedSiblings: reversedNegativeFeedback,
+          includeFeedSiblings: true,
         });
-      }
-    }
-    if (input.action === 'read') {
-      const insertInteraction = db.prepare(
-        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
-      );
-      for (const change of output) {
-        if (!change.changed) continue;
-        const preferenceDeltas: PreferenceMemoryDelta[] = [];
-        updatePreferenceMemoryFromInteraction(
-          change.articleId,
-          input.action,
-          preferenceDeltas,
-        );
-        insertInteraction.run(
-          crypto.randomUUID(),
-          change.articleId,
-          input.action,
-          now,
-          interactionMetadata(operationId, idempotencyKey, {
-            ...(input.queuedAt !== undefined
-              ? { queued_at: input.queuedAt }
-              : {}),
-            preference_deltas: preferenceDeltas,
-          }),
-        );
-        refreshRankingAfterProfileMutation(change.articleId);
       }
     } else if (
       input.action === 'unread' ||
@@ -942,26 +910,12 @@ export function applyArticleState(
         );
       }
       if (changedArticleIds.length) {
-        if (reversedFeatures.size > 0) {
-          refreshRankingAfterReversal({
-            articleIds: changedArticleIds,
-            changedFeatureKeys: [...reversedFeatures],
-            visibleArticleIds: input.visibleArticleIds,
-            includeFeedSiblings: reversedNegativeFeedback,
-          });
-        } else if (
-          input.action === 'unhide' ||
-          input.action === 'unreject' ||
-          input.action === 'restore'
-        ) {
-          for (const id of changedArticleIds) {
-            refreshRankingAfterProfileMutation(id);
-          }
-        } else {
-          for (const id of changedArticleIds) {
-            updateHeuristicScore(id);
-          }
-        }
+        refreshRankingAfterReversal({
+          articleIds: changedArticleIds,
+          changedFeatureKeys: [...reversedFeatures],
+          visibleArticleIds: input.visibleArticleIds,
+          includeFeedSiblings: true,
+        });
       }
     } else if (input.action === 'state_change') {
       const changedArticleIds: string[] = [];
@@ -979,23 +933,22 @@ export function applyArticleState(
         if (change.before.thumbsUp && !change.after.thumbsUp) {
           patchActions.push('thumbs_up', 'boost');
         }
-        if (patchActions.includes('hide') || patchActions.includes('reject')) {
-          reversedNegativeFeedback = true;
-        }
+        const priorOperationIds = new Set<string>();
         for (const priorAction of patchActions) {
           const priorOperationId = activeOperationForAction(
             change.articleId,
             priorAction,
           );
-          if (priorOperationId) {
-            for (const key of markOperationInteractionsUndone(
-              change.articleId,
-              priorOperationId,
-              operationId,
-              now,
-            )) {
-              reversedFeatures.add(key);
-            }
+          if (priorOperationId) priorOperationIds.add(priorOperationId);
+        }
+        for (const priorOperationId of priorOperationIds) {
+          for (const key of markOperationInteractionsUndone(
+            change.articleId,
+            priorOperationId,
+            operationId,
+            now,
+          )) {
+            reversedFeatures.add(key);
           }
         }
         for (const key of markUnscopedInteractionsUndone(
@@ -1008,26 +961,12 @@ export function applyArticleState(
         }
       }
       if (changedArticleIds.length) {
-        if (reversedFeatures.size > 0) {
-          refreshRankingAfterReversal({
-            articleIds: changedArticleIds,
-            changedFeatureKeys: [...reversedFeatures],
-            visibleArticleIds: input.visibleArticleIds,
-            includeFeedSiblings: reversedNegativeFeedback,
-          });
-        } else {
-          for (const change of output) {
-            if (!change.changed) continue;
-            if (
-              (change.before.hidden && !change.after.hidden) ||
-              (change.before.rejected && !change.after.rejected)
-            ) {
-              refreshRankingAfterProfileMutation(change.articleId);
-            } else {
-              updateHeuristicScore(change.articleId);
-            }
-          }
-        }
+        refreshRankingAfterReversal({
+          articleIds: changedArticleIds,
+          changedFeatureKeys: [...reversedFeatures],
+          visibleArticleIds: input.visibleArticleIds,
+          includeFeedSiblings: true,
+        });
       }
     }
     return output;
@@ -1120,10 +1059,17 @@ function restoreInteractionsUndoneBy(
 export function undoArticleState(input: {
   operationId?: string;
   idempotencyKey?: string;
+  visibleArticleIds?: unknown;
 }): UndoResult;
 export function undoArticleState(operationId: string): UndoResult;
 export function undoArticleState(
-  input: { operationId?: string; idempotencyKey?: string } | string,
+  input:
+    | {
+        operationId?: string;
+        idempotencyKey?: string;
+        visibleArticleIds?: unknown;
+      }
+    | string,
 ): UndoResult {
   const operationId =
     typeof input === 'string' ? input.trim() : input.operationId?.trim();
@@ -1164,7 +1110,6 @@ export function undoArticleState(
     const restored: string[] = [];
     const changedRestored: string[] = [];
     const reversedFeatures = new Set<string>();
-    let includeFeedSiblings = false;
     const markUndone = db.prepare(
       'UPDATE article_state_history SET undone_at = ? WHERE id = ?',
     );
@@ -1207,9 +1152,6 @@ export function undoArticleState(
         row.article_id,
       );
       markUndone.run(now, row.id);
-      if (row.action === 'reject' || row.action === 'hide') {
-        includeFeedSiblings = true;
-      }
       for (const key of markOperationInteractionsUndone(
         row.article_id,
         row.operation_id,
@@ -1228,17 +1170,13 @@ export function undoArticleState(
       changedRestored.push(row.article_id);
     }
     if (changedRestored.length) {
-      if (reversedFeatures.size > 0 || includeFeedSiblings) {
-        refreshRankingAfterReversal({
-          articleIds: changedRestored,
-          changedFeatureKeys: [...reversedFeatures],
-          includeFeedSiblings,
-        });
-      } else {
-        for (const id of changedRestored) {
-          refreshRankingAfterProfileMutation(id);
-        }
-      }
+      refreshRankingAfterReversal({
+        articleIds: changedRestored,
+        changedFeatureKeys: [...reversedFeatures],
+        visibleArticleIds:
+          typeof input === 'string' ? undefined : input.visibleArticleIds,
+        includeFeedSiblings: true,
+      });
     }
     return restored;
   })();
