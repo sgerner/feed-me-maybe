@@ -13,6 +13,9 @@ export const variables = defineEnvVars({
   APP_SECRET: optional(
     'Random secret used to encrypt provider and webhook credentials.',
   ),
+  COOKIE_SECURE: optional(
+    'Override Secure attribute on session and CSRF cookies (true or false).',
+  ),
   DATABASE_URL: optional('Path to the SQLite database file.'),
   PROXY_BASE_URL: optional(
     'Generic proxy worker used for per-feed proxying, Reddit comments, and other blocked fetches.',
