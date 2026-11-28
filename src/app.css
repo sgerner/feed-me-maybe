@@ -1160,6 +1160,19 @@ main::-webkit-scrollbar-thumb,
 .prose-glass li {
   margin-bottom: 0.5rem;
 }
+.prose-glass mark,
+.prose-glass a mark,
+.reader-article mark,
+.article-card mark {
+  background-color: #fbbf24;
+  color: #09090b;
+  padding: 0.0625em 0.22em;
+  border-radius: 2px;
+  font-weight: 600;
+  text-shadow: none;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
 
 /* ── Feed Sort & Filter Tabs ── */
 .feed-sort-tabs {

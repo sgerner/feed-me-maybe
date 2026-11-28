@@ -1,28 +1,31 @@
 import { getDb } from '#lib/server/db/index.ts';
+import {
+  extractStandaloneNegationFromFts,
+  MAX_SEARCH_LENGTH,
+  normalizeFtsSearchQuery,
+  parseDate,
+  parseSearchQuery,
+  SearchQueryError,
+  type NormalizedFtsSearchQuery,
+  type ParsedSearchQuery,
+  type SearchFilters,
+} from '#lib/search-dsl.ts';
+
+export {
+  MAX_SEARCH_LENGTH,
+  normalizeFtsSearchQuery,
+  parseDate,
+  parseSearchQuery,
+  SearchQueryError,
+  type NormalizedFtsSearchQuery,
+  type ParsedSearchQuery,
+  type SearchFilters,
+};
 
 export const DEFAULT_SEARCH_LIMIT = 25;
 export const MAX_SEARCH_LIMIT = 100;
-export const MAX_SEARCH_LENGTH = 500;
 
 export type SearchSort = 'relevance' | 'recent';
-
-export type SearchFilters = {
-  feed?: string;
-  category?: string;
-  before?: number;
-  after?: number;
-  unread?: boolean;
-  read?: boolean;
-  saved?: boolean;
-  hidden?: boolean;
-  rejected?: boolean;
-};
-
-export type ParsedSearchQuery = {
-  text: string;
-  filters: SearchFilters;
-  tokens: string[];
-};
 
 export type SearchArticle = {
   id: string;
@@ -71,207 +74,6 @@ export type SearchResponse = {
   nextCursor: string | null;
 };
 
-export class SearchQueryError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'SearchQueryError';
-  }
-}
-
-function unquote(value: string): string {
-  const trimmed = value.trim();
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed.slice(1, -1).replace(/""/g, '"');
-  }
-  return trimmed;
-}
-
-function parseDate(value: string, operator: 'before' | 'after'): number {
-  const normalized = unquote(value);
-  const isoDate = /^\d{4}-\d{2}-\d{2}$/.test(normalized)
-    ? `${normalized}T00:00:00.000Z`
-    : normalized;
-  const timestamp = Date.parse(isoDate);
-  if (!normalized || !Number.isFinite(timestamp)) {
-    throw new SearchQueryError(`${operator} must be an ISO date or YYYY-MM-DD`);
-  }
-  return timestamp;
-}
-
-function tokenize(value: string): string[] {
-  return value.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-}
-
-function normalizeFtsPhrase(raw: string): string {
-  const words = unquote(raw)
-    .replace(/[^\p{L}\p{N}_-]+/gu, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter((word) => /[\p{L}\p{N}]/u.test(word));
-  return words.length ? `"${words.join(' ').replace(/"/g, '""')}"` : '';
-}
-
-function makeFtsQuery(terms: string[]): string {
-  const positiveParts: string[] = [];
-  const negatedPhrases: string[] = [];
-  let pendingOr = false;
-
-  for (let i = 0; i < terms.length; i += 1) {
-    const token = terms[i];
-    if (token === 'NOT' && i + 1 < terms.length) {
-      const next = terms[i + 1];
-      if (next !== 'OR' && next !== 'NOT') {
-        i += 1;
-        const phrase = normalizeFtsPhrase(next);
-        if (phrase) negatedPhrases.push(phrase);
-      }
-      pendingOr = false;
-      continue;
-    }
-
-    if (token.startsWith('-') && token.length > 1) {
-      const phrase = normalizeFtsPhrase(token.slice(1));
-      if (phrase) negatedPhrases.push(phrase);
-      pendingOr = false;
-      continue;
-    }
-
-    if (token === 'OR') {
-      if (positiveParts.length > 0) {
-        pendingOr = true;
-      }
-      continue;
-    }
-
-    const phrase = normalizeFtsPhrase(token);
-    if (!phrase) continue;
-    if (pendingOr && positiveParts.length > 0) {
-      positiveParts.push('OR', phrase);
-    } else {
-      positiveParts.push(phrase);
-    }
-    pendingOr = false;
-  }
-
-  const positiveExpr = positiveParts.join(' ');
-  const negationExpr = negatedPhrases
-    .map((phrase) => `NOT ${phrase}`)
-    .join(' ');
-  if (!positiveExpr) return negationExpr;
-  if (!negationExpr) return positiveExpr;
-  const wrappedPositive = positiveParts.includes('OR')
-    ? `(${positiveExpr})`
-    : positiveExpr;
-  return `${wrappedPositive} ${negationExpr}`;
-}
-
-function extractStandaloneNegation(ftsText: string): string | null {
-  if (!ftsText.startsWith('NOT ')) return null;
-  const phrases = ftsText
-    .split(/\bNOT\s+/)
-    .map((part) => part.trim())
-    .filter(Boolean);
-  return phrases.length ? phrases.join(' OR ') : null;
-}
-
-export type NormalizedFtsSearchQuery = {
-  ftsQuery: string;
-  standaloneNegation: string | null;
-  emptyMatch: boolean;
-};
-
-export function normalizeFtsSearchQuery(
-  rawQuery: string,
-): NormalizedFtsSearchQuery | null {
-  const query = rawQuery.trim();
-  if (!query) return null;
-  if (query.length > MAX_SEARCH_LENGTH) {
-    throw new SearchQueryError(
-      `Search queries are limited to ${MAX_SEARCH_LENGTH} characters`,
-    );
-  }
-  const ftsQuery = makeFtsQuery(tokenize(query));
-  if (!ftsQuery) {
-    return { ftsQuery: '', standaloneNegation: null, emptyMatch: true };
-  }
-  return {
-    ftsQuery,
-    standaloneNegation: extractStandaloneNegation(ftsQuery),
-    emptyMatch: false,
-  };
-}
-
-export function parseSearchQuery(rawQuery: string): ParsedSearchQuery {
-  const query = rawQuery.trim();
-  if (query.length > MAX_SEARCH_LENGTH) {
-    throw new SearchQueryError(
-      `Search queries are limited to ${MAX_SEARCH_LENGTH} characters`,
-    );
-  }
-
-  const filters: SearchFilters = {};
-  const textTerms: string[] = [];
-  const tokens = tokenize(query);
-
-  for (const token of tokens) {
-    const operator = token.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
-    if (!operator) {
-      textTerms.push(token);
-      continue;
-    }
-
-    const name = operator[1].toLowerCase();
-    const value = unquote(operator[2]);
-    if (!value) throw new SearchQueryError(`${name} requires a value`);
-
-    switch (name) {
-      case 'feed':
-      case 'from':
-        filters.feed = value;
-        break;
-      case 'category':
-        filters.category = value;
-        break;
-      case 'before':
-        filters.before = parseDate(value, 'before');
-        break;
-      case 'after':
-        filters.after = parseDate(value, 'after');
-        break;
-      case 'is': {
-        const states = value
-          .toLowerCase()
-          .split(',')
-          .map((item) => item.trim())
-          .filter(Boolean);
-        for (const state of states) {
-          if (state === 'unread') filters.unread = true;
-          else if (state === 'read') filters.read = true;
-          else if (state === 'saved') filters.saved = true;
-          else if (state === 'hidden') filters.hidden = true;
-          else if (state === 'rejected') filters.rejected = true;
-          else throw new SearchQueryError(`Unsupported is:${state} filter`);
-        }
-        break;
-      }
-      default:
-        // Unknown field syntax is searched as ordinary text rather than
-        // interpolated into SQL or FTS syntax.
-        textTerms.push(token);
-    }
-  }
-
-  const text = makeFtsQuery(textTerms);
-  const hasFilters = Object.values(filters).some(
-    (value) => value !== undefined,
-  );
-  if (query && !text && !hasFilters) {
-    throw new SearchQueryError('Enter a search word or supported filter.');
-  }
-
-  return { text, filters, tokens };
-}
-
 type SearchCursor = {
   sort: SearchSort;
   rank?: number;
@@ -307,6 +109,52 @@ function dateExpression(): string {
   return 'COALESCE(a.published_at, a.fetched_at)';
 }
 
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+function feedPredicateSql(): string {
+  return "(LOWER(TRIM(f.id)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.title, ''))) = LOWER(TRIM(?)) OR LOWER(TRIM(f.url)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.site_url, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(f.title, '')) LIKE ? ESCAPE '\\')";
+}
+
+function pushFeedPredicateParams(
+  params: Array<string | number>,
+  feedValue: string,
+): void {
+  const trimmedLower = feedValue.trim().toLowerCase();
+  params.push(
+    feedValue,
+    feedValue,
+    feedValue,
+    feedValue,
+    `%${escapeLikePattern(trimmedLower)}%`,
+  );
+}
+
+function categoryPredicateSql(): string {
+  return "(LOWER(TRIM(COALESCE(f.category, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(a.categories, '')) LIKE ? ESCAPE '\\')";
+}
+
+function pushCategoryPredicateParams(
+  params: Array<string | number>,
+  categoryValue: string,
+): void {
+  const trimmedLower = categoryValue.trim().toLowerCase();
+  params.push(categoryValue, `%${escapeLikePattern(trimmedLower)}%`);
+}
+
+function articleUrlHostSql(): string {
+  const afterScheme =
+    "CASE WHEN INSTR(LOWER(a.url), '://') > 0 THEN SUBSTR(LOWER(a.url), INSTR(LOWER(a.url), '://') + 3) ELSE LOWER(a.url) END";
+  const beforeSlash = `CASE WHEN INSTR(${afterScheme}, '/') > 0 THEN SUBSTR(${afterScheme}, 1, INSTR(${afterScheme}, '/') - 1) ELSE ${afterScheme} END`;
+  const beforeQuery = `CASE WHEN INSTR(${beforeSlash}, '?') > 0 THEN SUBSTR(${beforeSlash}, 1, INSTR(${beforeSlash}, '?') - 1) ELSE ${beforeSlash} END`;
+  const beforeHash = `CASE WHEN INSTR(${beforeQuery}, '#') > 0 THEN SUBSTR(${beforeQuery}, 1, INSTR(${beforeQuery}, '#') - 1) ELSE ${beforeQuery} END`;
+  const withoutUser = `CASE WHEN INSTR(${beforeHash}, '@') > 0 THEN SUBSTR(${beforeHash}, INSTR(${beforeHash}, '@') + 1) ELSE ${beforeHash} END`;
+  return `CASE WHEN INSTR(${withoutUser}, ':') > 0 THEN SUBSTR(${withoutUser}, 1, INSTR(${withoutUser}, ':') - 1) ELSE ${withoutUser} END`;
+}
+
+const ARTICLE_URL_HOST_SQL = articleUrlHostSql();
+
 type QueryParts = {
   from: string;
   where: string;
@@ -321,9 +169,12 @@ function buildQueryParts(
   const { filters } = parsed;
   const params: Array<string | number> = [];
   const where: string[] = ['1 = 1'];
-  const standaloneNegation = parsed.text
-    ? extractStandaloneNegation(parsed.text)
-    : null;
+  const standaloneNegation =
+    parsed.standaloneNegation !== undefined
+      ? parsed.standaloneNegation
+      : parsed.text
+        ? extractStandaloneNegationFromFts(parsed.text)
+        : null;
   const hasPositiveFts = Boolean(parsed.text && !standaloneNegation);
   const from = hasPositiveFts
     ? 'FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search ON article_search.rowid = a.rowid'
@@ -338,24 +189,79 @@ function buildQueryParts(
     );
     params.push(standaloneNegation);
   }
-  if (filters.feed) {
-    where.push(
-      "(LOWER(TRIM(f.id)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.title, ''))) = LOWER(TRIM(?)) OR LOWER(TRIM(f.url)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.site_url, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(f.title, '')) LIKE '%' || LOWER(TRIM(?)) || '%')",
-    );
-    params.push(
-      filters.feed,
-      filters.feed,
-      filters.feed,
-      filters.feed,
-      filters.feed,
-    );
+
+  const positiveFeeds =
+    filters.feeds && filters.feeds.length > 0
+      ? filters.feeds
+      : filters.feed
+        ? [filters.feed]
+        : [];
+  if (positiveFeeds.length > 0) {
+    const clauses = positiveFeeds.map(() => feedPredicateSql());
+    where.push(clauses.length === 1 ? clauses[0] : `(${clauses.join(' OR ')})`);
+    for (const feedVal of positiveFeeds) {
+      pushFeedPredicateParams(params, feedVal);
+    }
   }
-  if (filters.category) {
-    where.push(
-      "(LOWER(TRIM(COALESCE(f.category, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(a.categories, '')) LIKE '%' || LOWER(TRIM(?)) || '%')",
-    );
-    params.push(filters.category, filters.category);
+  if (filters.excludeFeeds && filters.excludeFeeds.length > 0) {
+    for (const feedVal of filters.excludeFeeds) {
+      where.push(`NOT ${feedPredicateSql()}`);
+      pushFeedPredicateParams(params, feedVal);
+    }
   }
+
+  const positiveCategories =
+    filters.categories && filters.categories.length > 0
+      ? filters.categories
+      : filters.category
+        ? [filters.category]
+        : [];
+  if (positiveCategories.length > 0) {
+    const clauses = positiveCategories.map(() => categoryPredicateSql());
+    where.push(clauses.length === 1 ? clauses[0] : `(${clauses.join(' OR ')})`);
+    for (const catVal of positiveCategories) {
+      pushCategoryPredicateParams(params, catVal);
+    }
+  }
+  if (filters.excludeCategories && filters.excludeCategories.length > 0) {
+    for (const catVal of filters.excludeCategories) {
+      where.push(`NOT ${categoryPredicateSql()}`);
+      pushCategoryPredicateParams(params, catVal);
+    }
+  }
+
+  if (filters.url && filters.url.length > 0) {
+    for (const urlVal of filters.url) {
+      where.push("LOWER(a.url) LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(urlVal.trim().toLowerCase())}%`);
+    }
+  }
+  if (filters.excludeUrl && filters.excludeUrl.length > 0) {
+    for (const urlVal of filters.excludeUrl) {
+      where.push("LOWER(a.url) NOT LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(urlVal.trim().toLowerCase())}%`);
+    }
+  }
+
+  if (filters.domain && filters.domain.length > 0) {
+    for (const domVal of filters.domain) {
+      const normalizedDom = domVal.trim().toLowerCase();
+      where.push(
+        `((${ARTICLE_URL_HOST_SQL}) = ? OR (${ARTICLE_URL_HOST_SQL}) LIKE ? ESCAPE '\\')`,
+      );
+      params.push(normalizedDom, `%.${escapeLikePattern(normalizedDom)}`);
+    }
+  }
+  if (filters.excludeDomain && filters.excludeDomain.length > 0) {
+    for (const domVal of filters.excludeDomain) {
+      const normalizedDom = domVal.trim().toLowerCase();
+      where.push(
+        `NOT ((${ARTICLE_URL_HOST_SQL}) = ? OR (${ARTICLE_URL_HOST_SQL}) LIKE ? ESCAPE '\\')`,
+      );
+      params.push(normalizedDom, `%.${escapeLikePattern(normalizedDom)}`);
+    }
+  }
+
   if (filters.before !== undefined) {
     where.push(`${dateExpression()} < ?`);
     params.push(filters.before);
@@ -374,7 +280,12 @@ function buildQueryParts(
   }
   if (filters.read) where.push('a.read = 1');
   if (filters.saved) where.push('a.saved = 1');
-  if (!filters.feed && !filters.saved && !filters.hidden && !filters.rejected) {
+  if (
+    positiveFeeds.length === 0 &&
+    !filters.saved &&
+    !filters.hidden &&
+    !filters.rejected
+  ) {
     where.push('f.enabled = 1');
   }
   // Hidden articles are discoverable through an explicit state filter, and
@@ -502,8 +413,12 @@ export function countSearchMatches(rawQuery: string): SearchMatchCounts {
   const parsed = parseSearchQuery(rawQuery);
   const parts = buildQueryParts(parsed);
   const unreadConditions: string[] = ['a.read = 0'];
+  const hasExplicitFeed = Boolean(
+    (parsed.filters.feeds && parsed.filters.feeds.length > 0) ||
+    parsed.filters.feed,
+  );
 
-  if (!parsed.filters.feed) {
+  if (!hasExplicitFeed) {
     unreadConditions.push('f.enabled = 1');
   }
   if (!parsed.filters.hidden && !parsed.filters.rejected) {
@@ -689,15 +604,11 @@ export function findSearchNeighbors(
     const parsed = parseSearchQuery(rawQuery);
     const parts = buildQueryParts(parsed, articleId);
     const rawSort = options.sort;
-    const sort: SearchSort =
-      rawSort === 'recent' || rawSort === 'relevance'
+    const sort: SearchSort = !parts.hasPositiveFts
+      ? 'recent'
+      : rawSort === 'recent' || rawSort === 'relevance'
         ? rawSort
-        : parts.hasPositiveFts
-          ? 'relevance'
-          : 'recent';
-    if (sort === 'relevance' && !parsed.text) {
-      return { previous: null, next: null };
-    }
+        : 'relevance';
 
     const expression = dateExpression();
     const db = getDb();

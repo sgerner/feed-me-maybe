@@ -16,6 +16,10 @@
     type ReaderHeading,
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
+  import {
+    applyDomSearchHighlights,
+    getReaderHighlightTermsFromOrigin,
+  } from '#lib/utils/search-highlights.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
@@ -95,6 +99,8 @@
   let lightboxOpen = $state(false);
   let lightboxIndex = $state(0);
   let articleContentEl = $state<HTMLDivElement | null>(null);
+  let readerTitleEl = $state<HTMLHeadingElement | null>(null);
+  let readerAuthorEl = $state<HTMLSpanElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
   let lightboxBackdropEl = $state<HTMLDivElement | null>(null);
   let lightboxPreviouslyFocused: HTMLElement | null = null;
@@ -183,6 +189,9 @@
   const preservedFrom = $derived(
     validatedFrom ??
       (readerIndex >= 0 ? validateStreamOrigin(readerQueue?.source) : null),
+  );
+  const readerHighlightTerms = $derived(
+    getReaderHighlightTermsFromOrigin(preservedFrom),
   );
   const articleContent = $derived(fetchedContent ?? article.content);
 
@@ -856,6 +865,40 @@
     const headings = extractArticleHeadings(content);
     outlineHeadings = headings;
     syncActiveHeading(null, headings);
+  });
+
+  $effect(() => {
+    const terms = readerHighlightTerms;
+    const readerActive = isReaderMode;
+    const titleEl = readerTitleEl;
+    const authorEl = readerAuthorEl;
+    const contentEl = articleContentEl;
+    const rendered = renderedArticleContent;
+    const summaryFallback = !activeBodyContent ? article.summary : null;
+    const hasBodyOrSummary = Boolean(activeBodyContent || summaryFallback);
+    void rendered;
+    void summaryFallback;
+
+    if (!readerActive || terms.length === 0) {
+      return;
+    }
+
+    const cleanups: Array<() => void> = [];
+    if (titleEl) {
+      cleanups.push(applyDomSearchHighlights(titleEl, terms));
+    }
+    if (authorEl) {
+      cleanups.push(applyDomSearchHighlights(authorEl, terms));
+    }
+    if (contentEl && hasBodyOrSummary) {
+      cleanups.push(applyDomSearchHighlights(contentEl, terms));
+    }
+
+    return () => {
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
+    };
   });
 
   $effect(() => {
@@ -1620,7 +1663,9 @@
                     r="4"
                   /></svg
                 >
-                {article.author}
+                {#key `${article.id}:${article.author}`}
+                  <span bind:this={readerAuthorEl}>{article.author}</span>
+                {/key}
               </span>
             {/if}
             <span class="flex items-center gap-1">
@@ -1681,14 +1726,17 @@
               </a>
             {/if}
           </div>
-          <h1
-            class="mt-3 font-bold leading-tight"
-            style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
-              1.5 * fontScale
-            ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
-          >
-            {article.title}
-          </h1>
+          {#key `${article.id}:${article.title}`}
+            <h1
+              bind:this={readerTitleEl}
+              class="mt-3 font-bold leading-tight"
+              style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
+                1.5 * fontScale
+              ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
+            >
+              {article.title}
+            </h1>
+          {/key}
         </div>
 
         {#if article.ai_summary}

@@ -333,4 +333,78 @@ describe('saved searches service, counts, and migration', () => {
       { id: 'legacy-text', sort: 'relevance' },
     ]);
   });
+
+  it('evaluates field, domain, source, and rolling relative date queries dynamically on schema v13 without migration', () => {
+    const db = getDb();
+    const now = Date.now();
+
+    const maxMigration = db
+      .prepare('SELECT MAX(version) AS version FROM schema_migrations')
+      .get() as { version: number };
+    expect(maxMigration.version).toBe(13);
+
+    insertTestFeed(db, {
+      id: 'feed-noise',
+      url: 'https://noise.example.org/rss',
+      title: 'Noise Wire',
+      category: 'gossip',
+      enabled: 1,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'art-old-quantum',
+      feedId: 'feed-science',
+      url: 'https://archive.example.com/old-quantum',
+      title: 'Quantum archive from last month',
+      author: 'Old Chronicler',
+      summary: 'Archival quantum summary.',
+      content: 'Archival quantum content.',
+      publishedAt: now - 14 * 86_400_000,
+      fetchedAt: now - 14 * 86_400_000,
+      read: 0,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'art-noise-quantum',
+      feedId: 'feed-noise',
+      url: 'https://spam.noise.example.org/quantum',
+      title: 'Quantum hype',
+      author: 'Spam Bot',
+      summary: 'Quantum summary.',
+      content: 'Quantum content.',
+      publishedAt: now - 500,
+      fetchedAt: now - 500,
+      read: 0,
+      now,
+    });
+
+    const rollingSaved = createSavedSearch({
+      name: 'Recent Clean Quantum',
+      query:
+        'title:quantum -feed:"Noise Wire" -domain:archive.example.com date:P1W/',
+      pinned: true,
+    });
+    // Matches art-unread (unread), art-read (read), art-rejected (rejected, hidden=0) within last 7 days
+    expect(rollingSaved.query).toBe(
+      'title:quantum -feed:"Noise Wire" -domain:archive.example.com date:P1W/',
+    );
+    expect(rollingSaved.unreadCount).toBe(1);
+    expect(rollingSaved.totalCount).toBe(3);
+
+    // Move art-old-quantum into the rolling 7-day window without changing domain -> still excluded by -domain:
+    db.prepare('UPDATE articles SET published_at = ? WHERE id = ?').run(
+      now - 3_600_000,
+      'art-old-quantum',
+    );
+    expect(listPinnedSavedSearches()[0]?.unreadCount).toBe(1);
+
+    // Update URL to main science domain -> dynamically enters rolling saved search unread badge
+    db.prepare('UPDATE articles SET url = ? WHERE id = ?').run(
+      'https://example.com/fresh-quantum',
+      'art-old-quantum',
+    );
+    const refreshed = listPinnedSavedSearches()[0];
+    expect(refreshed?.unreadCount).toBe(2);
+    expect(refreshed?.totalCount).toBe(4);
+  });
 });
