@@ -320,6 +320,34 @@ function pickMediaImage(
   return { url: '' };
 }
 
+function extractXmlLink(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const candidate = extractXmlLink(entry);
+      if (candidate) return candidate;
+    }
+    return '';
+  }
+  if (!value || typeof value !== 'object') return '';
+  const record = value as {
+    _?: unknown;
+    href?: unknown;
+    $?: Record<string, unknown>;
+  };
+  if (typeof record._ === 'string' && record._.trim()) {
+    return record._.trim();
+  }
+  if (typeof record.href === 'string' && record.href.trim()) {
+    return record.href.trim();
+  }
+  if (record.$ && typeof record.$ === 'object') {
+    const href = record.$.href;
+    if (typeof href === 'string' && href.trim()) return href.trim();
+  }
+  return '';
+}
+
 function safeHttpUrl(value: unknown, baseUrl: string): string {
   if (typeof value !== 'string' || !value.trim()) return '';
   try {
@@ -380,6 +408,15 @@ function parseAtom(xml: string, baseUrl: string) {
     throw new Error('Truncated Atom feed: missing closing </feed> tag');
   }
 
+  const getAttr = (element: Element, name: string): string | undefined => {
+    const target = name.toLowerCase();
+    for (const attribute of Array.from(element.attributes)) {
+      if (attribute.name.toLowerCase() === target) {
+        return attribute.value;
+      }
+    }
+    return undefined;
+  };
   const isMediaElement = (element: Element) =>
     element.prefix === 'media' ||
     element.tagName.toLowerCase().startsWith('media:') ||
@@ -409,7 +446,7 @@ function parseAtom(xml: string, baseUrl: string) {
       chain.unshift(ancestor);
     }
     for (const ancestor of chain) {
-      const declared = ancestor.getAttribute('xml:base');
+      const declared = getAttr(ancestor, 'xml:base');
       if (declared) {
         const next = safeHttpUrl(declared, resolved);
         if (next) {
@@ -422,18 +459,76 @@ function parseAtom(xml: string, baseUrl: string) {
   };
   const escapeTextForHtml = (value: string) =>
     value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const escapeAttrForHtml = (value: string) =>
+    escapeTextForHtml(value).replace(/"/g, '&quot;');
+  const htmlVoidTags = new Set([
+    'area',
+    'base',
+    'br',
+    'col',
+    'embed',
+    'hr',
+    'img',
+    'input',
+    'link',
+    'meta',
+    'param',
+    'source',
+    'track',
+    'wbr',
+  ]);
+  const normalizeAtomType = (element: Element): string =>
+    (getAttr(element, 'type') || '').split(';')[0].trim().toLowerCase();
+  const unwrapAtomXhtmlContainer = (element: Element): Element => {
+    if (element.children.length !== 1) return element;
+    const onlyChild = element.children[0];
+    if (onlyChild.localName.split(':').at(-1)?.toLowerCase() !== 'div') {
+      return element;
+    }
+    const hasSiblingText = Array.from(element.childNodes).some(
+      (child) =>
+        child !== onlyChild &&
+        (child.nodeType === 3 || child.nodeType === 4) &&
+        Boolean(child.textContent?.trim()),
+    );
+    return hasSiblingText ? element : onlyChild;
+  };
+  const serializeXhtmlChildren = (container: Element): string =>
+    Array.from(container.childNodes)
+      .map((child): string => {
+        if (child.nodeType === 3 || child.nodeType === 4) {
+          return escapeTextForHtml(child.textContent || '');
+        }
+        if (child.nodeType !== 1) return '';
+        const childEl = child as Element;
+        const rawTag = childEl.localName || childEl.tagName;
+        const tag = rawTag.split(':').at(-1)!.toLowerCase();
+        const attrs: string[] = [];
+        for (const attr of Array.from(childEl.attributes)) {
+          const lowerName = attr.name.toLowerCase();
+          if (lowerName === 'xmlns' || lowerName.startsWith('xmlns:')) continue;
+          attrs.push(`${attr.name}="${escapeAttrForHtml(attr.value)}"`);
+        }
+        const attrSuffix = attrs.length > 0 ? ` ${attrs.join(' ')}` : '';
+        if (htmlVoidTags.has(tag)) {
+          return `<${tag}${attrSuffix} />`;
+        }
+        return `<${tag}${attrSuffix}>${serializeXhtmlChildren(childEl)}</${tag}>`;
+      })
+      .join('');
   const text = (node: Element, name: string) =>
     children(node, name)[0]?.textContent?.trim();
   const atomPlainText = (node: Element, name: string) => {
     const element = children(node, name)[0];
     if (!element) return undefined;
-    const type = element.getAttribute('type')?.toLowerCase();
-    if (type === 'xhtml') {
-      return stripHtml(element.innerHTML) || undefined;
+    const type = normalizeAtomType(element);
+    if (type === 'xhtml' || type === 'application/xhtml+xml') {
+      const container = unwrapAtomXhtmlContainer(element);
+      return stripHtml(serializeXhtmlChildren(container).trim()) || undefined;
     }
     const content = element.textContent?.trim() || '';
     if (!content) return undefined;
-    if (type === 'html') {
+    if (type === 'html' || type === 'text/html') {
       return stripHtml(content) || undefined;
     }
     return content;
@@ -444,23 +539,37 @@ function parseAtom(xml: string, baseUrl: string) {
   ): { value?: string; base?: string } => {
     const element = children(node, name)[0];
     if (!element) return {};
-    const declaredBase = resolveDeclaredXmlBase(element, baseUrl);
-    const type = element.getAttribute('type')?.toLowerCase();
-    if (type === 'xhtml') {
-      return { value: element.innerHTML, base: declaredBase };
+    const type = normalizeAtomType(element);
+    if (type === 'xhtml' || type === 'application/xhtml+xml') {
+      const container = unwrapAtomXhtmlContainer(element);
+      const declaredBase = resolveDeclaredXmlBase(container, baseUrl);
+      return {
+        value: serializeXhtmlChildren(container).trim(),
+        base: declaredBase,
+      };
     }
+    const declaredBase = resolveDeclaredXmlBase(element, baseUrl);
     const content = element.textContent?.trim() || '';
     return {
-      value: type === 'html' ? content : escapeTextForHtml(content),
+      value:
+        type === 'html' || type === 'text/html'
+          ? content
+          : escapeTextForHtml(content),
       base: declaredBase,
     };
   };
   const link = (node: Element) => {
     for (const element of children(node, 'link')) {
-      const relation = element.getAttribute('rel');
-      if (relation && relation !== 'alternate') continue;
+      const relation = getAttr(element, 'rel')?.trim();
+      if (
+        relation &&
+        relation !== 'alternate' &&
+        relation !== 'http://www.iana.org/assignments/relation/alternate'
+      ) {
+        continue;
+      }
       const resolvedBase = resolveDeclaredXmlBase(element, baseUrl) || baseUrl;
-      const href = safeHttpUrl(element.getAttribute('href'), resolvedBase);
+      const href = safeHttpUrl(getAttr(element, 'href'), resolvedBase);
       if (href) return href;
     }
     return '';
@@ -491,16 +600,16 @@ function parseAtom(xml: string, baseUrl: string) {
       const mediaContent = mediaScope.flatMap((scope) =>
         mediaChildren(scope, 'content').map((el) => ({
           $: {
-            url: el.getAttribute('url') || '',
-            medium: el.getAttribute('medium') || '',
-            type: el.getAttribute('type') || '',
+            url: getAttr(el, 'url') || '',
+            medium: getAttr(el, 'medium') || '',
+            type: getAttr(el, 'type') || '',
           },
           baseUrl: resolveDeclaredXmlBase(el, baseUrl),
         })),
       );
       const mediaThumbnail = mediaScope.flatMap((scope) =>
         mediaChildren(scope, 'thumbnail').map((el) => ({
-          $: { url: el.getAttribute('url') || '' },
+          $: { url: getAttr(el, 'url') || '' },
           baseUrl: resolveDeclaredXmlBase(el, baseUrl),
         })),
       );
@@ -531,7 +640,7 @@ function parseAtom(xml: string, baseUrl: string) {
         mediaContent,
         mediaThumbnail,
         categories: children(entry, 'category').map((category) =>
-          category.getAttribute('term'),
+          getAttr(category, 'term'),
         ),
         pubDate: [text(entry, 'published'), text(entry, 'updated')].find(
           (value) => value && Number.isFinite(Date.parse(value)),
@@ -858,10 +967,10 @@ export async function fetchFeed(
       );
     let format: FeedFormat = 'rss';
     let result: {
-      title?: string;
-      description?: string;
-      link?: string;
-      image?: { url?: string };
+      title?: unknown;
+      description?: unknown;
+      link?: unknown;
+      image?: { url?: unknown };
       items?: Array<Record<string, unknown>>;
     };
     if (xml.trimStart().startsWith('{')) {
@@ -917,7 +1026,7 @@ export async function fetchFeed(
         const identifier = coerceText(item.guid) || coerceText(item.id);
         const enclosure = item.enclosure as { url?: unknown } | undefined;
         const safeUrl =
-          safeHttpUrl(item.link, finalUrl) ||
+          safeHttpUrl(extractXmlLink(item.link), finalUrl) ||
           safeHttpUrl(item['rdf:about'], finalUrl) ||
           safeHttpUrl(enclosure?.url, finalUrl) ||
           (/^https?:\/\//i.test(identifier)
@@ -969,13 +1078,19 @@ export async function fetchFeed(
       })
       .filter((item): item is FetchedItem => Boolean(item));
 
+    const coercedTitle = coerceText(result.title) || undefined;
+    const coercedDescription = coerceText(result.description) || undefined;
+    const channelLink = extractXmlLink(result.link);
+    const channelImageUrl =
+      extractXmlLink(result.image?.url) || coerceText(result.image?.url);
+
     return {
       success: true,
       subscriptionUrl: parsedUrl.href,
-      title: result.title || undefined,
-      description: result.description || undefined,
-      link: safeHttpUrl(result.link, finalUrl) || undefined,
-      imageUrl: safeHttpUrl(result.image?.url, finalUrl) || undefined,
+      title: coercedTitle,
+      description: coercedDescription,
+      link: safeHttpUrl(channelLink, finalUrl) || undefined,
+      imageUrl: safeHttpUrl(channelImageUrl, finalUrl) || undefined,
       format,
       items,
       etag: newEtag,

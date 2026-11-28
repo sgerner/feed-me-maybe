@@ -6,19 +6,51 @@
  * objects directly creates the literal feature "[object Object]", which can
  * poison preference learning.
  */
+const DIRECT_TEXT_KEYS = ['#text', 'term', 'name', 'label', 'value'] as const;
+const ATTRIBUTE_LABEL_KEYS = ['term', 'name', 'label', 'value'] as const;
+
 export function coerceText(value: unknown): string {
   if (typeof value === 'string') return value.trim();
   if (typeof value === 'number' || typeof value === 'boolean') {
     return String(value).trim();
   }
+  if (Array.isArray(value)) {
+    return value
+      .map((entry) => coerceText(entry))
+      .filter(Boolean)
+      .join(' ');
+  }
   if (!value || typeof value !== 'object') return '';
 
   const record = value as Record<string, unknown>;
-  for (const key of ['_', '#text', 'term', 'name', 'label', 'value']) {
-    const candidate = record[key];
-    if (typeof candidate === 'string') {
-      const text = candidate.trim();
+  for (const key of DIRECT_TEXT_KEYS) {
+    if (key in record) {
+      const text = coerceText(record[key]);
       if (text) return text;
+    }
+  }
+
+  const xmlParts: string[] = [];
+  if ('_' in record) {
+    const directText = coerceText(record._);
+    if (directText) xmlParts.push(directText);
+  }
+  for (const [key, candidate] of Object.entries(record)) {
+    if (key === '$' || key === '_' || !Array.isArray(candidate)) continue;
+    const childText = coerceText(candidate);
+    if (childText) xmlParts.push(childText);
+  }
+  if (xmlParts.length > 0) {
+    return xmlParts.join(' ');
+  }
+
+  if (record.$ && typeof record.$ === 'object' && !Array.isArray(record.$)) {
+    const attrs = record.$ as Record<string, unknown>;
+    for (const key of ATTRIBUTE_LABEL_KEYS) {
+      if (key in attrs) {
+        const text = coerceText(attrs[key]);
+        if (text) return text;
+      }
     }
   }
 

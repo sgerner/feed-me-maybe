@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeTextArray, parseJsonTextArray } from './normalization';
+import {
+  coerceText,
+  normalizeTextArray,
+  parseJsonTextArray,
+} from './normalization';
 
 describe('provider value normalization', () => {
   it('extracts labels from RSS object-shaped values without leaking object strings', () => {
@@ -19,6 +23,36 @@ describe('provider value normalization', () => {
         '[{"name":"AI"},{"label":"Research"},{"value":"AI"},{"x":"ignored"}]',
       ),
     ).toEqual(['AI', 'Research']);
+  });
+
+  it('recurses through arrays, $ label maps, and xml2js child arrays while ignoring unknown scalars and non-label $ attributes', () => {
+    expect(
+      coerceText([
+        '  Lead  ',
+        ['Middle', { _: 'Tail' }],
+        { $: { 'xml:lang': 'en' } },
+      ]),
+    ).toBe('Lead Middle Tail');
+
+    expect(
+      normalizeTextArray([
+        { $: { term: 'AtomTerm', scheme: 'https://example.com' } },
+        { $: { name: 'NamedTag' } },
+        { $: { label: 'LabeledTag' } },
+        { $: { value: 'ValuedTag' } },
+      ]),
+    ).toEqual(['AtomTerm', 'NamedTag', 'LabeledTag', 'ValuedTag']);
+
+    expect(
+      coerceText({
+        $: { 'xml:lang': 'en' },
+        div: [{ p: [{ _: 'Nested ', strong: ['markup'] }, 'second line'] }],
+      }),
+    ).toBe('Nested markup second line');
+
+    expect(coerceText({ $: { 'xml:lang': 'en' } })).toBe('');
+    expect(coerceText({ $: { isPermaLink: 'false' } })).toBe('');
+    expect(coerceText({ x: 'ignored', count: 42 })).toBe('');
   });
 
   it('decodes entity-encoded scripts and tags before stripping markup', async () => {
