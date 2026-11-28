@@ -165,7 +165,12 @@ docker exec feed-me-maybe node --input-type=module -e "import Database from 'bet
 
 # Check table counts
 docker exec feed-me-maybe node --input-type=module -e "import Database from 'better-sqlite3'; const db = new Database('/app/data/feed-me-maybe.db', { readonly: true }); for (const table of ['feeds', 'articles', 'sessions']) console.log(table + ': ' + db.prepare('SELECT COUNT(*) AS count FROM ' + table).get().count); db.close();"
+
+# Check cached briefing windows and history in app_settings
+docker exec feed-me-maybe node --input-type=module -e "import Database from 'better-sqlite3'; const db = new Database('/app/data/feed-me-maybe.db', { readonly: true }); const rows = db.prepare(\"SELECT key, json_valid(value) AS valid_json, updated_at FROM app_settings WHERE key = 'calm_daily_briefing_history' OR key = 'weekly_digest_cache' OR key LIKE 'weekly_digest_cache:%' ORDER BY key\").all(); console.log(rows); db.close();"
 ```
+
+After restarting the container, sign in from a browser and allow background sync (`GET /api/offline/articles`) to run—or open `/digest` directly—to confirm that IndexedDB `articles`, `savedArticles`, and per-window `digests` repopulate from the restored SQLite caches without triggering new AI requests.
 
 ## Backup Best Practices
 

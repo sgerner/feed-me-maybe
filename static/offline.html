@@ -576,9 +576,19 @@
         }
 
         function renderDigest(digests) {
-          const digest = digests.sort(
+          const sorted = digests.sort(
             (left, right) => right.updatedAt - left.updatedAt,
-          )[0]?.payload;
+          );
+          const rawDays = new URLSearchParams(location.search).get('days');
+          const requestedDays =
+            rawDays && /^\d+$/.test(rawDays) ? Number(rawDays) : 7;
+          const matched =
+            sorted.find(
+              (entry) =>
+                entry.id === 'briefing-' + requestedDays ||
+                (entry.payload && entry.payload.windowDays === requestedDays),
+            ) || sorted[0];
+          const digest = matched?.payload;
           if (!digest) {
             status.textContent =
               'Open the digest while connected to keep a copy on this device.';

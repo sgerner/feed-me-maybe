@@ -1,6 +1,7 @@
 <script lang="ts">
   import { getContext, onMount } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
+  import { afterNavigate, goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { syncFeeds } from '#lib/feeds.ts';
   import {
@@ -22,9 +23,35 @@
   import {
     EMPTY_DIGEST,
     type DigestArticle,
+    type DigestHistoryEntry,
     type WeeklyDigestResult as WeeklyDigest,
     type WeeklyDigestStory as DigestStory,
+    type WeeklyDigestTheme as DigestTheme,
   } from '#lib/digest-types.ts';
+
+  const DEFAULT_WINDOW_DAYS = 7;
+  const MIN_WINDOW_DAYS = 1;
+  const MAX_WINDOW_DAYS = 30;
+  const PRESET_WINDOW_DAYS = [1, 3, 7, 14, 30];
+
+  function parseWindowDays(url: {
+    searchParams: { get(name: string): string | null };
+  }): number {
+    const raw =
+      url.searchParams.get('days') ?? url.searchParams.get('windowDays');
+    if (!raw) return DEFAULT_WINDOW_DAYS;
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return DEFAULT_WINDOW_DAYS;
+    const parsed = Number(trimmed);
+    if (
+      !Number.isInteger(parsed) ||
+      parsed < MIN_WINDOW_DAYS ||
+      parsed > MAX_WINDOW_DAYS
+    ) {
+      return DEFAULT_WINDOW_DAYS;
+    }
+    return parsed;
+  }
 
   type RankedStory = DigestStory & {
     section: string;
@@ -37,12 +64,16 @@
   let refreshing = $state(false);
   let errorMessage = $state('');
   let statusAnnouncement = $state('');
-  let selectedDays = $state(7);
+  let selectedDays = $state(parseWindowDays(pageStore.url));
   let showAll = $state(false);
   let allQuery = $state('');
   let activeClusterFilter = $state<{
     title: string;
     articleIds: string[];
+  } | null>(null);
+  let activeSourceFilter = $state<{
+    feedId?: string;
+    title: string;
   } | null>(null);
   let requestId = 0;
   let abortController: AbortController | null = null;
@@ -55,10 +86,39 @@
     return String(pageStore.data.userId || 'admin');
   }
 
-  const digestSource = $derived(
-    validateStreamOrigin(`${pageStore.url.pathname}${pageStore.url.search}`) ??
-      '/digest',
-  );
+  const digestSource = $derived.by(() => {
+    const params = new SvelteURLSearchParams(pageStore.url.search);
+    params.delete('windowDays');
+    params.delete('refresh');
+    if (selectedDays === DEFAULT_WINDOW_DAYS) {
+      params.delete('days');
+    } else {
+      params.set('days', String(selectedDays));
+    }
+    const query = params.toString();
+    return (
+      validateStreamOrigin(
+        `${pageStore.url.pathname}${query ? `?${query}` : ''}`,
+      ) ?? '/digest'
+    );
+  });
+
+  function syncWindowUrl(days: number): void {
+    if (typeof window === 'undefined') return;
+    const next = new URL(window.location.href);
+    next.searchParams.delete('windowDays');
+    next.searchParams.delete('refresh');
+    if (days === DEFAULT_WINDOW_DAYS) {
+      next.searchParams.delete('days');
+    } else {
+      next.searchParams.set('days', String(days));
+    }
+    const target = `${next.pathname}${next.search}`;
+    const current = `${window.location.pathname}${window.location.search}`;
+    if (target !== current) {
+      void goto(target, { replace: true, reset: false });
+    }
+  }
 
   function digestArticleHref(articleId: string): string {
     return buildReaderArticleHref(articleId, {
@@ -88,6 +148,9 @@
       id: string;
       url: string;
       title: string;
+      author?: string | null;
+      summary?: string | null;
+      feed_id?: string | null;
       feed_title?: string | null;
       published_at?: number | null;
       fetched_at?: number | null;
@@ -115,17 +178,28 @@
       const cached = await getCachedArticles(offlineScope()).catch(() => []);
       const found = cached.find((item) => item.id === article.id);
       await openCachedArticle(
-        found ?? {
-          id: article.id,
-          url: article.url,
-          title: article.title,
-          feed_title: article.feed_title ?? null,
-          published_at: article.published_at ?? null,
-          fetched_at: article.fetched_at ?? null,
-          read: isTrue(article.read),
-          saved: isTrue(article.saved),
-          hidden: isTrue(article.hidden),
-        },
+        found
+          ? {
+              ...found,
+              author: found.author || article.author || null,
+              summary: found.summary || article.summary || null,
+              feed_id: found.feed_id || article.feed_id || null,
+              feed_title: found.feed_title || article.feed_title || null,
+            }
+          : {
+              id: article.id,
+              url: article.url,
+              title: article.title,
+              author: article.author ?? null,
+              summary: article.summary ?? null,
+              feed_id: article.feed_id ?? null,
+              feed_title: article.feed_title ?? null,
+              published_at: article.published_at ?? null,
+              fetched_at: article.fetched_at ?? null,
+              read: isTrue(article.read),
+              saved: isTrue(article.saved),
+              hidden: isTrue(article.hidden),
+            },
       );
     }
   }
@@ -178,7 +252,10 @@
   );
 
   const isAllListVisible = $derived(
-    showAll || allQuery.trim().length > 0 || activeClusterFilter !== null,
+    showAll ||
+      allQuery.trim().length > 0 ||
+      activeClusterFilter !== null ||
+      activeSourceFilter !== null,
   );
 
   const filteredAllArticles = $derived.by(() => {
@@ -186,11 +263,24 @@
     const clusterIds = activeClusterFilter
       ? new Set(activeClusterFilter.articleIds)
       : null;
+    const sourceFilter = activeSourceFilter;
 
     return digest.allArticles.filter((article) => {
       if (clusterIds && !clusterIds.has(article.id)) return false;
+      if (sourceFilter) {
+        if (sourceFilter.feedId) {
+          if (article.feed_id !== sourceFilter.feedId) return false;
+        } else {
+          const articleFeedLabel = (
+            article.feed_title?.trim() || 'Unknown Feed'
+          ).toLowerCase();
+          if (articleFeedLabel !== sourceFilter.title.trim().toLowerCase()) {
+            return false;
+          }
+        }
+      }
       if (!query) return true;
-      return `${article.title} ${article.feed_title || ''}`
+      return `${article.title} ${article.feed_title || 'Unknown feed'}`
         .toLowerCase()
         .includes(query);
     });
@@ -228,16 +318,89 @@
         : 'Unable to load the calm daily briefing.';
   }
 
+  function normalizeThemes(themes: DigestTheme[] | undefined): DigestTheme[] {
+    if (!Array.isArray(themes)) return [];
+    const byKey: Record<string, DigestTheme> = Object.create(null);
+    const orderedKeys: string[] = [];
+    for (const theme of themes) {
+      if (!theme?.name) continue;
+      const key = theme.name.replace(/\s+/g, ' ').trim().toLowerCase();
+      if (!key) continue;
+      const articles = Array.isArray(theme.articles) ? theme.articles : [];
+      const existing = byKey[key];
+      if (existing) {
+        if (!existing.summary && theme.summary) {
+          existing.summary = theme.summary;
+        }
+        const seenIds: Record<string, true> = Object.create(null);
+        for (const item of existing.articles) {
+          if (item?.id) seenIds[item.id] = true;
+        }
+        for (const item of articles) {
+          if (!item?.id || seenIds[item.id]) continue;
+          seenIds[item.id] = true;
+          existing.articles.push(item);
+        }
+      } else {
+        const deduped: DigestArticle[] = [];
+        const seenIds: Record<string, true> = Object.create(null);
+        for (const item of articles) {
+          if (!item?.id || seenIds[item.id]) continue;
+          seenIds[item.id] = true;
+          deduped.push(item);
+        }
+        byKey[key] = {
+          name: theme.name,
+          summary: theme.summary || '',
+          articles: deduped,
+        };
+        orderedKeys.push(key);
+      }
+    }
+    return orderedKeys.map((key) => byKey[key]);
+  }
+
+  function normalizeHistory(
+    history: DigestHistoryEntry[] | undefined,
+  ): DigestHistoryEntry[] {
+    if (!Array.isArray(history)) return [];
+    const seen: Record<string, true> = Object.create(null);
+    const result: DigestHistoryEntry[] = [];
+    for (const entry of history) {
+      if (!entry || !entry.generatedAt) continue;
+      const rawSig =
+        typeof entry.signature === 'string' ? entry.signature.trim() : '';
+      const signature =
+        rawSig ||
+        `legacy-${entry.generatedAt}-${entry.windowDays}-${entry.totalArticles}-${entry.headline}`;
+      if (seen[signature]) continue;
+      seen[signature] = true;
+      result.push({
+        ...entry,
+        signature,
+      });
+    }
+    return result;
+  }
+
   function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
+    const themes = normalizeThemes(data.themes);
+    const history = normalizeHistory(data.history);
+    const activeFeeds = Array.isArray(data.activeFeeds) ? data.activeFeeds : [];
     if (data.briefing) {
       return {
         ...data,
+        themes,
+        history,
+        activeFeeds,
         aiEnabled: Boolean(data.aiEnabled),
         aiGenerated: Boolean(data.aiGenerated),
       };
     }
     return {
       ...data,
+      themes,
+      activeFeeds,
       aiEnabled: Boolean(data.aiEnabled),
       aiGenerated: Boolean(data.aiGenerated),
       briefing: {
@@ -250,13 +413,14 @@
       },
       inclusionCounts: data.inclusionCounts || EMPTY_DIGEST.inclusionCounts,
       allArticles: data.allArticles || [],
-      history: data.history || [],
+      history,
       clusters: data.clusters || [],
       deduplicatedArticles: data.deduplicatedArticles || data.totalArticles,
     };
   }
 
   function filterByCluster(story: DigestStory) {
+    activeSourceFilter = null;
     activeClusterFilter = {
       title: story.article.title,
       articleIds:
@@ -270,9 +434,12 @@
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
-  function filterBySource(feedTitle: string) {
+  function filterBySource(feedTitle: string, feedId?: string | null) {
     activeClusterFilter = null;
-    allQuery = feedTitle;
+    activeSourceFilter = {
+      ...(feedId ? { feedId } : {}),
+      title: feedTitle,
+    };
     showAll = true;
     document
       .getElementById('all-included')
@@ -281,6 +448,7 @@
 
   function clearIncludedFilters() {
     activeClusterFilter = null;
+    activeSourceFilter = null;
     allQuery = '';
   }
 
@@ -315,9 +483,11 @@
         );
       const data = briefingFromLegacy((await res.json()) as WeeklyDigest);
       if (currentRequest !== requestId) return;
+      const windowDays = data.windowDays || selectedDays;
       usingCachedFallback = false;
       digest = data;
-      selectedDays = data.windowDays || selectedDays;
+      selectedDays = windowDays;
+      syncWindowUrl(windowDays);
       hasLoaded = true;
       if (data.aiEnabled && !data.aiGenerated) {
         statusAnnouncement = `AI synthesis unavailable; showing heuristic fallback briefing for ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
@@ -333,7 +503,7 @@
         statusAnnouncement = `AI briefing ready. ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
       }
       void cacheDigest(offlineScope(), {
-        id: `briefing-${data.windowDays || selectedDays}-${data.generatedAt}`,
+        id: `briefing-${windowDays}`,
         generatedAt: data.generatedAt,
         payload: JSON.parse(JSON.stringify(data)) as OfflineJsonValue,
       }).catch(() => undefined);
@@ -341,20 +511,36 @@
       if (abortController?.signal.aborted) return;
       if (currentRequest !== requestId) return;
       const cached = await getCachedDigests(offlineScope(), 8).catch(() => []);
+      const matchingWindow = cached.filter((item) => {
+        const payload = item.payload as Partial<WeeklyDigest>;
+        return (
+          item.id === `briefing-${selectedDays}` ||
+          payload.windowDays === selectedDays
+        );
+      });
       const cachedBriefing =
-        cached.find((item) => {
-          const payload = item.payload as Partial<WeeklyDigest>;
-          return payload.windowDays === selectedDays;
-        }) ?? cached[0];
+        matchingWindow.find(
+          (item) =>
+            (item.payload as Partial<WeeklyDigest>).aiGenerated === true,
+        ) ??
+        matchingWindow[0] ??
+        cached[0];
       if (cachedBriefing) {
         digest = briefingFromLegacy(
           cachedBriefing.payload as unknown as WeeklyDigest,
         );
         selectedDays = digest.windowDays || selectedDays;
+        syncWindowUrl(selectedDays);
         usingCachedFallback = true;
         hasLoaded = true;
         errorMessage = '';
         statusAnnouncement = `Loaded cached briefing. ${digest.totalArticles} eligible stories.`;
+        if (options.force) {
+          addToast(
+            'Unable to refresh briefing — showing cached briefing.',
+            'warning',
+          );
+        }
         return;
       }
       errorMessage = formatError(err);
@@ -368,16 +554,32 @@
     }
   }
 
+  afterNavigate(({ type }) => {
+    if (type === 'goto') return;
+    const urlDays = parseWindowDays(pageStore.url);
+    if (urlDays !== selectedDays) {
+      selectedDays = urlDays;
+      void loadDigest();
+    }
+  });
+
   onMount(() => {
-    void loadDigest();
+    const initialRefresh = ['1', 'true'].includes(
+      (pageStore.url.searchParams.get('refresh') || '').trim().toLowerCase(),
+    );
+    syncWindowUrl(selectedDays);
+    void loadDigest({ force: initialRefresh });
     return () => abortController?.abort();
   });
   function handleRefresh() {
     void loadDigest({ force: true });
   }
   function handleWindowChange(event: Event) {
-    selectedDays =
-      Number((event.currentTarget as HTMLSelectElement).value) || 7;
+    const nextDays =
+      Number((event.currentTarget as HTMLSelectElement).value) ||
+      DEFAULT_WINDOW_DAYS;
+    selectedDays = nextDays;
+    syncWindowUrl(nextDays);
     void loadDigest();
   }
 </script>
@@ -454,9 +656,12 @@
         ><select
           id="briefing-window"
           class="input min-w-32"
-          value={selectedDays}
+          value={String(selectedDays)}
           onchange={handleWindowChange}
-          ><option value="1">Past day</option><option value="3"
+          >{#if !PRESET_WINDOW_DAYS.includes(selectedDays)}<option
+              value={String(selectedDays)}
+              >Past {selectedDays} {selectedDays === 1 ? 'day' : 'days'}</option
+            >{/if}<option value="1">Past day</option><option value="3"
             >Past 3 days</option
           ><option value="7">Past 7 days</option><option value="14"
             >Past 14 days</option
@@ -669,7 +874,7 @@
             >
           </div>
           {#if rankedStories.length > 0}<div class="space-y-3">
-              {#each rankedStories as story, index (story.article.id)}<article
+              {#each rankedStories as story, index (`${index}:${story.article.id}`)}<article
                   class="group rounded-2xl border border-surface-200/10 bg-surface-900/25 p-4 transition duration-300 hover:-translate-y-0.5 hover:border-primary-300/35 hover:bg-surface-900/45 md:p-5"
                 >
                   <div class="flex gap-4">
@@ -693,6 +898,7 @@
                           onclick={() =>
                             filterBySource(
                               story.article.feed_title || 'Unknown feed',
+                              story.article.feed_id,
                             )}
                           >{story.article.feed_title || 'Unknown feed'}</button
                         ><span>·</span><span
@@ -785,7 +991,8 @@
               >
             </summary>
             <div class="mt-4 space-y-4">
-              {#each digest.themes as theme (theme.name)}<div>
+              {#each digest.themes as theme, themeIndex (`${themeIndex}:${theme.name.toLowerCase()}`)}<div
+                >
                   <div class="text-sm font-semibold text-surface-100">
                     {theme.name}
                   </div>
@@ -796,7 +1003,7 @@
                     {@html renderDigestMarkdown(theme.summary)}
                   </div>
                   <div class="mt-2 space-y-1.5">
-                    {#each theme.articles.slice(0, 3) as article (article.id)}<a
+                    {#each theme.articles.slice(0, 3) as article, articleIndex (`${articleIndex}:${article.id}`)}<a
                         href={digestArticleHref(article.id)}
                         onauxclick={(e) => {
                           if (e.button === 1) {
@@ -833,12 +1040,12 @@
               >
             </summary>
             <div class="mt-4 max-h-72 space-y-1.5 overflow-y-auto pr-1">
-              {#each digest.activeFeeds as feed (feed.title)}
+              {#each digest.activeFeeds as feed, feedIndex (feed.feedId ? `feed:${feedIndex}:${feed.feedId}` : `feed-title:${feedIndex}:${feed.title}`)}
                 <button
                   type="button"
                   class="flex min-h-7 w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-sm transition hover:bg-surface-200/10"
                   aria-label="Filter included stories by source {feed.title} ({feed.count} stories)"
-                  onclick={() => filterBySource(feed.title)}
+                  onclick={() => filterBySource(feed.title, feed.feedId)}
                 >
                   <span class="truncate text-surface-200">{feed.title}</span
                   ><span
@@ -861,7 +1068,7 @@
                 >
               </summary>
               <div class="mt-4 space-y-3">
-                {#each digest.history.slice(0, 5) as item (item.signature)}<div
+                {#each digest.history.slice(0, 5) as item, historyIndex (`${historyIndex}:${item.signature || item.generatedAt}`)}<div
                     class="flex items-start justify-between gap-3 text-xs"
                   >
                     <div>
@@ -935,7 +1142,7 @@
             >
           </div>
         </div>
-        {#if activeClusterFilter || allQuery.trim()}
+        {#if activeClusterFilter || activeSourceFilter || allQuery.trim()}
           <div
             class="mt-4 flex flex-wrap items-center gap-2 text-xs text-surface-300"
           >
@@ -945,6 +1152,13 @@
               >
                 Cluster: {activeClusterFilter.title} ({activeClusterFilter
                   .articleIds.length})
+              </span>
+            {/if}
+            {#if activeSourceFilter}
+              <span
+                class="rounded-full bg-surface-200/10 px-3 py-1 text-surface-200"
+              >
+                Source: {activeSourceFilter.title}
               </span>
             {/if}
             {#if allQuery.trim()}
@@ -964,7 +1178,7 @@
           </div>
         {/if}
         {#if isAllListVisible}<div class="mt-5 grid gap-2 md:grid-cols-2">
-            {#each filteredAllArticles as article (article.id)}<article
+            {#each filteredAllArticles as article, articleIndex (`${articleIndex}:${article.id}`)}<article
                 class="flex items-start gap-3 rounded-xl border border-surface-200/10 bg-surface-900/20 p-3"
               >
                 <div class="min-w-0 flex-1">

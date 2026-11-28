@@ -171,6 +171,10 @@
       if (matched) {
         cachedArticle = {
           ...matched,
+          author: matched.author || article.author || null,
+          summary: matched.summary || article.summary || null,
+          feed_id: matched.feed_id || article.feed_id || null,
+          feed_title: matched.feed_title || article.feed_title || null,
           read: Boolean(article.read || matched.read),
         };
       }
@@ -1584,16 +1588,25 @@
         >
       </form>
       {#if cachedArticle}
-        <h1 id="offline-article-title" class="mb-4 text-2xl font-semibold">
+        {@const offlineBody =
+          cachedArticle.content?.trim() || cachedArticle.summary?.trim() || ''}
+        {@const offlineByline = [cachedArticle.feed_title, cachedArticle.author]
+          .map((part) => part?.trim())
+          .filter(Boolean)
+          .join(' · ')}
+        <h1
+          id="offline-article-title"
+          class="{offlineByline ? 'mb-2' : 'mb-4'} text-2xl font-semibold"
+        >
           {cachedArticle.title}
         </h1>
-        {#if cachedArticle.content || cachedArticle.summary}
+        {#if offlineByline}
+          <p class="mb-4 text-sm text-surface-300">{offlineByline}</p>
+        {/if}
+        {#if offlineBody}
           <div class="prose-glass overflow-x-auto">
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            {@html renderContent(
-              cachedArticle.content || cachedArticle.summary,
-              cachedArticle.url,
-            )}
+            {@html renderContent(offlineBody, cachedArticle.url)}
           </div>
         {:else}
           <p>This article’s text is unavailable offline.</p>

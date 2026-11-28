@@ -20,6 +20,7 @@ import {
   type OfflineMutationType,
   type OfflineLibrarySnapshot,
   type OfflineStorageLimits,
+  type OfflineJsonValue,
 } from './types';
 
 const ACTIVE_SCOPE_KEY = 'active-scope';
@@ -399,14 +400,85 @@ export async function getCachedSavedArticles(
   return getCachedArticles(userScope, { savedOnly: true, limit });
 }
 
-function makeCachedDigest(scope: string, digest: OfflineDigest): CachedDigest {
+function getDigestWindowDays(digest: OfflineDigest): number | null {
+  if (
+    digest.payload &&
+    typeof digest.payload === 'object' &&
+    !Array.isArray(digest.payload)
+  ) {
+    const rawDays = (digest.payload as Record<string, unknown>).windowDays;
+    if (
+      typeof rawDays === 'number' &&
+      Number.isInteger(rawDays) &&
+      rawDays >= 1 &&
+      rawDays <= 30
+    ) {
+      return rawDays;
+    }
+  }
+  const match = /^briefing-(\d+)(?:-\d+)?$/.exec(digest.id);
+  if (match) {
+    const parsed = Number(match[1]);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 30) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+function canonicalDigestId(digest: OfflineDigest): string {
+  const windowDays = getDigestWindowDays(digest);
+  return windowDays !== null ? `briefing-${windowDays}` : digest.id;
+}
+
+function isAiDigestPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return false;
+  }
+  const record = payload as Record<string, unknown>;
+  if (record.aiGenerated === true || record.source === 'ai') return true;
+  if (record.aiGenerated === false || record.source === 'fallback') {
+    return false;
+  }
+  const briefing =
+    record.briefing &&
+    typeof record.briefing === 'object' &&
+    !Array.isArray(record.briefing)
+      ? (record.briefing as Record<string, unknown>)
+      : null;
+  const headline =
+    typeof briefing?.headline === 'string' && briefing.headline.trim()
+      ? briefing.headline.trim()
+      : typeof record.headline === 'string'
+        ? record.headline.trim()
+        : '';
+  return (
+    Boolean(headline) &&
+    headline !== 'A calm look at your reading' &&
+    headline !== 'Calm Daily Briefing'
+  );
+}
+
+function isFallbackDigestPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return false;
+  }
+  const record = payload as Record<string, unknown>;
+  return record.aiGenerated === false || record.source === 'fallback';
+}
+
+function makeCachedDigest(
+  scope: string,
+  digest: OfflineDigest,
+  previous?: CachedDigest,
+): CachedDigest {
   const timestamp = now();
   return {
     ...digest,
     cacheVersion: OFFLINE_CACHE_VERSION,
     scope,
     key: scopedKey(scope, digest.id),
-    cachedAt: timestamp,
+    cachedAt: previous?.cachedAt ?? timestamp,
     updatedAt: timestamp,
   };
 }
@@ -422,8 +494,57 @@ export async function cacheDigest(
       (item) =>
         item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
     );
-    const merged = new Map(existing.map((item) => [item.key, item]));
-    merged.set(scopedKey(scope, digest.id), makeCachedDigest(scope, digest));
+    const windowDays = getDigestWindowDays(digest);
+    const normalizedId = canonicalDigestId(digest);
+    const targetKey = scopedKey(scope, normalizedId);
+
+    const merged = new Map<string, CachedDigest>();
+    let bestExistingForWindow: CachedDigest | undefined;
+
+    for (const item of existing) {
+      const matchesTarget =
+        item.key === targetKey ||
+        (windowDays !== null && getDigestWindowDays(item) === windowDays);
+      if (!matchesTarget) {
+        merged.set(item.key, item);
+        continue;
+      }
+      if (!bestExistingForWindow) {
+        bestExistingForWindow = item;
+      } else {
+        const currentIsAi = isAiDigestPayload(bestExistingForWindow.payload);
+        const candidateIsAi = isAiDigestPayload(item.payload);
+        if (
+          (!currentIsAi && candidateIsAi) ||
+          (currentIsAi === candidateIsAi &&
+            item.updatedAt > bestExistingForWindow.updatedAt)
+        ) {
+          bestExistingForWindow = item;
+        }
+      }
+    }
+
+    if (
+      bestExistingForWindow &&
+      isAiDigestPayload(bestExistingForWindow.payload) &&
+      isFallbackDigestPayload(digest.payload)
+    ) {
+      merged.set(targetKey, {
+        ...bestExistingForWindow,
+        id: normalizedId,
+        key: targetKey,
+      });
+    } else {
+      merged.set(
+        targetKey,
+        makeCachedDigest(
+          scope,
+          { ...digest, id: normalizedId },
+          bestExistingForWindow,
+        ),
+      );
+    }
+
     const kept = [...merged.values()]
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, normalizeLimits(limits).digests);
@@ -530,18 +651,456 @@ export async function cacheOfflineSnapshot(
   }
 }
 
+type FeedReconcileAction =
+  | { type: 'delete' }
+  | { type: 'clear' }
+  | {
+      type: 'update';
+      enabled: boolean;
+      title?: string | null;
+      openMode?: string | null;
+    };
+
+function isFlagTrue(value: unknown): boolean {
+  return value === true || value === 1;
+}
+
+function reconcileDigestPayloadForFeed(
+  payload: OfflineJsonValue,
+  feedId: string,
+  action: FeedReconcileAction,
+): { changed: boolean; empty: boolean; payload: OfflineJsonValue } {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { changed: false, empty: false, payload };
+  }
+
+  const record = payload as Record<string, unknown>;
+  let changed = false;
+  const removedIds = new Set<string>();
+
+  const reconcileArticleRecord = (
+    rawArticle: unknown,
+  ): { keep: boolean; article: Record<string, unknown> | null } => {
+    if (
+      !rawArticle ||
+      typeof rawArticle !== 'object' ||
+      Array.isArray(rawArticle)
+    ) {
+      return { keep: true, article: null };
+    }
+    const art = rawArticle as Record<string, unknown>;
+    if (art.feed_id !== feedId) {
+      return { keep: true, article: art };
+    }
+    const artId = typeof art.id === 'string' ? art.id : '';
+    if (action.type === 'delete') {
+      changed = true;
+      if (artId) removedIds.add(artId);
+      return { keep: false, article: null };
+    }
+    if (action.type === 'clear') {
+      if (isFlagTrue(art.saved)) {
+        return { keep: true, article: art };
+      }
+      changed = true;
+      if (artId) removedIds.add(artId);
+      return { keep: false, article: null };
+    }
+    if (!action.enabled) {
+      changed = true;
+      if (artId) removedIds.add(artId);
+      return { keep: false, article: null };
+    }
+
+    const nextTitle =
+      action.title !== undefined ? action.title : art.feed_title;
+    const nextOpenMode =
+      action.openMode !== undefined ? action.openMode : art.feed_open_mode;
+    if (nextTitle !== art.feed_title || nextOpenMode !== art.feed_open_mode) {
+      changed = true;
+      return {
+        keep: true,
+        article: {
+          ...art,
+          ...(action.title !== undefined ? { feed_title: action.title } : {}),
+          ...(action.openMode !== undefined
+            ? { feed_open_mode: action.openMode }
+            : {}),
+        },
+      };
+    }
+    return { keep: true, article: art };
+  };
+
+  const reconcileArticleArray = (value: unknown): unknown => {
+    if (!Array.isArray(value)) return value;
+    const next: unknown[] = [];
+    for (const item of value) {
+      const res = reconcileArticleRecord(item);
+      if (!res.keep) continue;
+      next.push(res.article ?? item);
+    }
+    return next;
+  };
+
+  const reconcileStoryArray = (value: unknown): unknown => {
+    if (!Array.isArray(value)) return value;
+    const next: Array<Record<string, unknown>> = [];
+    for (const rawStory of value) {
+      if (
+        !rawStory ||
+        typeof rawStory !== 'object' ||
+        Array.isArray(rawStory)
+      ) {
+        continue;
+      }
+      const story = rawStory as Record<string, unknown>;
+      const res = reconcileArticleRecord(story.article);
+      if (!res.keep) continue;
+      next.push(
+        res.article && res.article !== story.article
+          ? { ...story, article: res.article }
+          : story,
+      );
+    }
+    return next;
+  };
+
+  const hadAllArticles =
+    Array.isArray(record.allArticles) && record.allArticles.length > 0;
+  const nextAllArticles = reconcileArticleArray(record.allArticles);
+  let nextTopStories = reconcileStoryArray(record.topStories);
+  let nextMissedStories = reconcileStoryArray(record.missedStories);
+
+  let nextBriefing = record.briefing;
+  if (
+    record.briefing &&
+    typeof record.briefing === 'object' &&
+    !Array.isArray(record.briefing)
+  ) {
+    const briefingObj = record.briefing as Record<string, unknown>;
+    nextBriefing = {
+      ...briefingObj,
+      topSignal: reconcileStoryArray(briefingObj.topSignal),
+      worthYourTime: reconcileStoryArray(briefingObj.worthYourTime),
+      whatChanged: reconcileStoryArray(briefingObj.whatChanged),
+    };
+  }
+
+  let nextThemes = record.themes;
+  if (Array.isArray(record.themes)) {
+    const updatedThemes: unknown[] = [];
+    for (const rawTheme of record.themes) {
+      if (
+        !rawTheme ||
+        typeof rawTheme !== 'object' ||
+        Array.isArray(rawTheme)
+      ) {
+        updatedThemes.push(rawTheme);
+        continue;
+      }
+      const theme = rawTheme as Record<string, unknown>;
+      if (!Array.isArray(theme.articles)) {
+        updatedThemes.push(theme);
+        continue;
+      }
+      const hadArticles = theme.articles.length > 0;
+      const articles = reconcileArticleArray(theme.articles) as unknown[];
+      if (hadArticles && articles.length === 0) {
+        changed = true;
+        continue;
+      }
+      updatedThemes.push({ ...theme, articles });
+    }
+    nextThemes = updatedThemes;
+  }
+
+  let nextClusters = record.clusters;
+  const clusterByArticleId = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(record.clusters)) {
+    const remainingFeedByArticleId = new Map<string, string>();
+    if (Array.isArray(nextAllArticles)) {
+      for (const item of nextAllArticles) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const art = item as Record<string, unknown>;
+          if (typeof art.id === 'string' && typeof art.feed_id === 'string') {
+            remainingFeedByArticleId.set(art.id, art.feed_id);
+          }
+        }
+      }
+    }
+    const updatedClusters: Array<Record<string, unknown>> = [];
+    for (const rawCluster of record.clusters) {
+      if (
+        !rawCluster ||
+        typeof rawCluster !== 'object' ||
+        Array.isArray(rawCluster)
+      ) {
+        continue;
+      }
+      const cluster = rawCluster as Record<string, unknown>;
+      const rawIds = Array.isArray(cluster.articleIds)
+        ? cluster.articleIds.filter(
+            (id): id is string => typeof id === 'string',
+          )
+        : [];
+      const articleIds = rawIds.filter((id) => !removedIds.has(id));
+      if (rawIds.length !== articleIds.length) changed = true;
+      if (articleIds.length === 0) {
+        changed = true;
+        continue;
+      }
+      const rawFeedIds = Array.isArray(cluster.feedIds)
+        ? cluster.feedIds.filter((id): id is string => typeof id === 'string')
+        : [];
+      const feedIds =
+        remainingFeedByArticleId.size > 0
+          ? Array.from(
+              new Set(
+                articleIds
+                  .map((id) => remainingFeedByArticleId.get(id))
+                  .filter((id): id is string => Boolean(id)),
+              ),
+            )
+          : action.type === 'delete' ||
+              (action.type === 'update' && !action.enabled)
+            ? rawFeedIds.filter((id) => id !== feedId)
+            : rawFeedIds;
+      const representativeId =
+        typeof cluster.representativeId === 'string' &&
+        articleIds.includes(cluster.representativeId)
+          ? cluster.representativeId
+          : articleIds[0];
+      const nextCluster = {
+        ...cluster,
+        representativeId,
+        articleIds,
+        feedIds:
+          feedIds.length > 0
+            ? feedIds
+            : rawFeedIds.filter((id) => id !== feedId),
+      };
+      updatedClusters.push(nextCluster);
+      for (const id of articleIds) clusterByArticleId.set(id, nextCluster);
+    }
+    nextClusters = updatedClusters;
+  }
+
+  if (removedIds.size > 0) {
+    const pruneRelatedOnStories = (stories: unknown): unknown => {
+      if (!Array.isArray(stories)) return stories;
+      return stories.map((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          return entry;
+        }
+        const story = entry as Record<string, unknown>;
+        const art =
+          story.article && typeof story.article === 'object'
+            ? (story.article as Record<string, unknown>)
+            : null;
+        const artId = typeof art?.id === 'string' ? art.id : '';
+        const related = Array.isArray(story.relatedArticleIds)
+          ? story.relatedArticleIds.filter(
+              (id): id is string =>
+                typeof id === 'string' && !removedIds.has(id),
+            )
+          : [];
+        const cluster = artId ? clusterByArticleId.get(artId) : undefined;
+        const clusterFeedCount = Array.isArray(cluster?.feedIds)
+          ? cluster.feedIds.length
+          : undefined;
+        return {
+          ...story,
+          ...(Array.isArray(story.relatedArticleIds)
+            ? {
+                relatedArticleIds:
+                  related.length > 0 ? related : artId ? [artId] : [],
+              }
+            : {}),
+          ...(clusterFeedCount !== undefined
+            ? { sourceCount: Math.max(1, clusterFeedCount) }
+            : {}),
+        };
+      });
+    };
+
+    nextTopStories = pruneRelatedOnStories(nextTopStories);
+    nextMissedStories = pruneRelatedOnStories(nextMissedStories);
+    if (
+      nextBriefing &&
+      typeof nextBriefing === 'object' &&
+      !Array.isArray(nextBriefing)
+    ) {
+      const briefingObj = nextBriefing as Record<string, unknown>;
+      nextBriefing = {
+        ...briefingObj,
+        topSignal: pruneRelatedOnStories(briefingObj.topSignal),
+        worthYourTime: pruneRelatedOnStories(briefingObj.worthYourTime),
+        whatChanged: pruneRelatedOnStories(briefingObj.whatChanged),
+      };
+    }
+  }
+
+  let nextActiveFeeds = record.activeFeeds;
+  if (hadAllArticles && Array.isArray(nextAllArticles)) {
+    const counts = new Map<
+      string,
+      { feedId: string; title: string; count: number }
+    >();
+    for (const rawArt of nextAllArticles) {
+      if (!rawArt || typeof rawArt !== 'object' || Array.isArray(rawArt)) {
+        continue;
+      }
+      const art = rawArt as Record<string, unknown>;
+      const fId = typeof art.feed_id === 'string' ? art.feed_id : '';
+      if (!fId) continue;
+      const rawTitle =
+        typeof art.feed_title === 'string' ? art.feed_title.trim() : '';
+      const current = counts.get(fId) || {
+        feedId: fId,
+        title: rawTitle || 'Unknown Feed',
+        count: 0,
+      };
+      current.count += 1;
+      counts.set(fId, current);
+    }
+    nextActiveFeeds = [...counts.values()].sort(
+      (a, b) =>
+        b.count - a.count ||
+        a.title.localeCompare(b.title) ||
+        a.feedId.localeCompare(b.feedId),
+    );
+  } else if (Array.isArray(record.activeFeeds)) {
+    const updatedFeeds: unknown[] = [];
+    for (const rawFeed of record.activeFeeds) {
+      if (!rawFeed || typeof rawFeed !== 'object' || Array.isArray(rawFeed)) {
+        updatedFeeds.push(rawFeed);
+        continue;
+      }
+      const feedEntry = rawFeed as Record<string, unknown>;
+      if (feedEntry.feedId !== feedId) {
+        updatedFeeds.push(feedEntry);
+        continue;
+      }
+      if (
+        action.type === 'delete' ||
+        action.type === 'clear' ||
+        (action.type === 'update' && !action.enabled)
+      ) {
+        changed = true;
+        continue;
+      }
+      if (action.type === 'update' && action.title !== undefined) {
+        const nextTitle = action.title?.trim() || 'Unknown Feed';
+        if (nextTitle !== feedEntry.title) {
+          changed = true;
+          updatedFeeds.push({ ...feedEntry, title: nextTitle });
+          continue;
+        }
+      }
+      updatedFeeds.push(feedEntry);
+    }
+    nextActiveFeeds = updatedFeeds;
+  }
+
+  if (!changed) {
+    return { changed: false, empty: false, payload };
+  }
+
+  const nextRecord: Record<string, unknown> = {
+    ...record,
+    ...(Array.isArray(record.allArticles)
+      ? { allArticles: nextAllArticles }
+      : {}),
+    ...(Array.isArray(record.topStories) ? { topStories: nextTopStories } : {}),
+    ...(Array.isArray(record.missedStories)
+      ? { missedStories: nextMissedStories }
+      : {}),
+    ...(nextBriefing !== undefined ? { briefing: nextBriefing } : {}),
+    ...(Array.isArray(record.themes) ? { themes: nextThemes } : {}),
+    ...(Array.isArray(record.clusters) ? { clusters: nextClusters } : {}),
+    ...(Array.isArray(record.activeFeeds)
+      ? { activeFeeds: nextActiveFeeds }
+      : {}),
+  };
+
+  if (Array.isArray(nextAllArticles)) {
+    const artRecords = nextAllArticles.filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item && typeof item === 'object' && !Array.isArray(item)),
+    );
+    const totalArticles = artRecords.length;
+    const totalFeeds = new Set(
+      artRecords
+        .map((item) => item.feed_id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    ).size;
+    const unreadArticles = artRecords.filter(
+      (item) => !isFlagTrue(item.read),
+    ).length;
+    const savedArticles = artRecords.filter((item) =>
+      isFlagTrue(item.saved),
+    ).length;
+    const readCount = totalArticles - unreadArticles;
+    const visibleUnread = artRecords.filter(
+      (item) => !isFlagTrue(item.read) && !isFlagTrue(item.hidden),
+    ).length;
+    const hiddenRead = artRecords.filter(
+      (item) => isFlagTrue(item.read) && isFlagTrue(item.hidden),
+    ).length;
+    const deduplicatedArticles = Array.isArray(nextClusters)
+      ? nextClusters.length
+      : Math.min(Number(record.deduplicatedArticles) || 0, totalArticles);
+    const pageLimit = Math.max(1, Number(record.limit) || 60);
+
+    nextRecord.totalArticles = totalArticles;
+    nextRecord.totalFeeds = totalFeeds;
+    nextRecord.unreadArticles = unreadArticles;
+    nextRecord.savedArticles = savedArticles;
+    nextRecord.deduplicatedArticles = deduplicatedArticles;
+    nextRecord.totalPages = Math.max(1, Math.ceil(totalArticles / pageLimit));
+
+    if (
+      record.inclusionCounts &&
+      typeof record.inclusionCounts === 'object' &&
+      !Array.isArray(record.inclusionCounts)
+    ) {
+      const prevInclusion = record.inclusionCounts as Record<string, unknown>;
+      const excludedArticles = Math.max(
+        0,
+        Number(prevInclusion.excludedArticles) || 0,
+      );
+      nextRecord.inclusionCounts = {
+        ...prevInclusion,
+        windowArticles: totalArticles + excludedArticles,
+        eligibleArticles: totalArticles,
+        visibleUnread,
+        hiddenRead,
+        read: readCount,
+        unread: unreadArticles,
+        saved: savedArticles,
+        deduplicatedArticles,
+        duplicateArticles: Math.max(0, totalArticles - deduplicatedArticles),
+      };
+    }
+  }
+
+  const empty =
+    hadAllArticles &&
+    Array.isArray(nextAllArticles) &&
+    nextAllArticles.length === 0;
+
+  return {
+    changed: true,
+    empty,
+    payload: nextRecord as OfflineJsonValue,
+  };
+}
+
 export async function reconcileCachedFeed(
   userScope: string,
   feedId: string,
-  action:
-    | { type: 'delete' }
-    | { type: 'clear' }
-    | {
-        type: 'update';
-        enabled: boolean;
-        title?: string | null;
-        openMode?: string | null;
-      },
+  action: FeedReconcileAction,
 ): Promise<void> {
   return serialize(async () => {
     const scope = normalizeOfflineScope(userScope);
@@ -583,7 +1142,46 @@ export async function reconcileCachedFeed(
     }
 
     await commitArticleChanges(existing, updated);
+
+    const existingDigests = (
+      await getAllRecords<CachedDigest>('digests')
+    ).filter(
+      (item) =>
+        item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
+    );
+    const updatedDigests: CachedDigest[] = [];
+    const deletedDigestKeys: string[] = [];
+    for (const digest of existingDigests) {
+      const reconciled = reconcileDigestPayloadForFeed(
+        digest.payload,
+        feedId,
+        action,
+      );
+      if (!reconciled.changed) continue;
+      if (reconciled.empty) {
+        deletedDigestKeys.push(digest.key);
+        continue;
+      }
+      updatedDigests.push({
+        ...digest,
+        payload: reconciled.payload,
+        updatedAt: now(),
+      });
+    }
+    if (updatedDigests.length > 0 || deletedDigestKeys.length > 0) {
+      await replaceRecords('digests', updatedDigests, deletedDigestKeys);
+    }
   });
+}
+
+function isOfflineDigest(value: unknown): value is OfflineDigest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const digest = value as Partial<OfflineDigest>;
+  return (
+    typeof digest.id === 'string' &&
+    digest.id.trim().length > 0 &&
+    digest.payload !== undefined
+  );
 }
 
 function isOfflineArticle(value: unknown): value is OfflineArticle {
@@ -621,6 +1219,7 @@ export async function refreshOfflineArticleBodies(
   const snapshot = payload as {
     articles?: unknown;
     savedArticles?: unknown;
+    digests?: unknown;
   };
   if (
     !Array.isArray(snapshot.articles) ||
@@ -632,6 +1231,9 @@ export async function refreshOfflineArticleBodies(
   await cacheOfflineSnapshot(userScope, {
     articles: snapshot.articles.filter(isOfflineArticle),
     savedArticles: snapshot.savedArticles.filter(isOfflineArticle),
+    ...(Array.isArray(snapshot.digests)
+      ? { digests: snapshot.digests.filter(isOfflineDigest) }
+      : {}),
   });
   return true;
 }

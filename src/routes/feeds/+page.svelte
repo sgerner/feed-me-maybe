@@ -3,7 +3,9 @@
   import { SvelteSet } from 'svelte/reactivity';
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
+  import { page as pageStore } from '$app/state';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import { reconcileCachedFeed } from '#lib/offline/index.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
 
   type Feed = {
@@ -171,8 +173,9 @@
 
     batchPending = true;
     try {
+      const targetIds = [...selectedIds];
       const payload: Record<string, unknown> = {
-        feedIds: selectedIds,
+        feedIds: targetIds,
         action,
       };
       if (action === 'set_category') {
@@ -187,7 +190,19 @@
       if (!res.ok) {
         throw new Error(result?.error || 'Batch update failed');
       }
-      const count = Number(result?.updated ?? selectedIds.length);
+      if (action === 'delete' || action === 'disable' || action === 'enable') {
+        const scope = String(pageStore.data.userId || 'admin');
+        const reconcileAction =
+          action === 'delete'
+            ? ({ type: 'delete' } as const)
+            : ({ type: 'update', enabled: action === 'enable' } as const);
+        for (const feedId of targetIds) {
+          await reconcileCachedFeed(scope, feedId, reconcileAction).catch(
+            () => undefined,
+          );
+        }
+      }
+      const count = Number(result?.updated ?? targetIds.length);
       const label =
         action === 'enable'
           ? `Enabled ${count} ${count === 1 ? 'feed' : 'feeds'}`
