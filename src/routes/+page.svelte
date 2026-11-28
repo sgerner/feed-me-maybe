@@ -4,6 +4,7 @@
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { syncFeeds } from '#lib/feeds.ts';
+  import { buildCategoryStreamHref } from '#lib/utils/sidebar-state.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
@@ -61,7 +62,23 @@
       next.searchParams.set('sort', nextSort);
     }
     next.searchParams.delete('page');
-    void goto(`${next.pathname}${next.search}`, { reset: false });
+    void goto(`${next.pathname}${next.search}`, {
+      replaceState: true,
+      reset: false,
+    });
+  }
+
+  function setCategoryUnreadMode(unreadOnly: boolean) {
+    if (!pageData.category || !unreadOnly) return;
+    const target = buildCategoryStreamHref(
+      pageData.category,
+      true,
+      currentSort,
+    );
+    void goto(target, {
+      replaceState: true,
+      reset: false,
+    });
   }
 
   async function handleSync() {
@@ -82,12 +99,35 @@
 {#if !pageData.category}<h1 class="sr-only">All Articles</h1>{/if}
 
 <PullToRefresh onSync={handleSync} {syncing} mobileOnly>
+  {#if pageData.category}
+    <div class="mb-3 md:mb-4">
+      <p class="eyebrow text-primary-300">Category</p>
+      <h1 class="section-title">{pageData.category}</h1>
+    </div>
+  {/if}
   <div
     class="-mx-3 -mt-2 mb-0 flex flex-wrap items-center justify-between gap-2 border-b px-3 md:mx-0 md:mt-0 md:mb-5 md:px-0"
     style="border-color: color-mix(in oklch, var(--color-surface-100) 8%, transparent);"
   >
     {#if pageData.category}
-      <h1 class="section-title py-1.5">{pageData.category}</h1>
+      <div
+        class="feed-sort-tabs"
+        role="group"
+        aria-label="Filter category articles"
+      >
+        <button
+          type="button"
+          class="feed-sort-tab feed-sort-tab-active"
+          aria-pressed={true}
+          onclick={() => setCategoryUnreadMode(false)}>All</button
+        >
+        <button
+          type="button"
+          class="feed-sort-tab"
+          aria-pressed={false}
+          onclick={() => setCategoryUnreadMode(true)}>Unread</button
+        >
+      </div>
     {/if}
     <div class="feed-sort-tabs" role="group" aria-label="Sort articles">
       {#each SORT_OPTIONS as option (option.value)}

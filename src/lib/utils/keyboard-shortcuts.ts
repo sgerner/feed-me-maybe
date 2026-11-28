@@ -75,6 +75,32 @@ export function hasShortcutModifiers(
   );
 }
 
+export function isQuickJumpShortcut(
+  event: Pick<
+    ShortcutKeyEvent,
+    | 'key'
+    | 'shiftKey'
+    | 'altKey'
+    | 'ctrlKey'
+    | 'metaKey'
+    | 'isComposing'
+    | 'repeat'
+    | 'defaultPrevented'
+  >,
+): boolean {
+  if (event.defaultPrevented || event.repeat || event.isComposing) {
+    return false;
+  }
+  if (event.altKey || event.shiftKey) {
+    return false;
+  }
+  const hasPrimaryModifier = Boolean(event.metaKey || event.ctrlKey);
+  if (!hasPrimaryModifier) {
+    return false;
+  }
+  return event.key.toLowerCase() === 'k';
+}
+
 function asElementLike(value: unknown): ElementLike | null {
   return value && typeof value === 'object' ? (value as ElementLike) : null;
 }

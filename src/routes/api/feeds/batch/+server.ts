@@ -8,14 +8,23 @@ import {
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
-type BatchAction = 'enable' | 'disable' | 'set_category' | 'delete';
+type BatchAction =
+  | 'enable'
+  | 'disable'
+  | 'set_category'
+  | 'delete'
+  | 'rename_category'
+  | 'clear_category';
 const VALID_ACTIONS = new Set<BatchAction>([
   'enable',
   'disable',
   'set_category',
   'delete',
+  'rename_category',
+  'clear_category',
 ]);
 const MAX_BATCH_SIZE = 500;
+const MAX_CATEGORY_LENGTH = 120;
 
 export const POST: RequestHandler = async ({ request, locals }) => {
   if (!locals.sessionId) {
@@ -25,6 +34,79 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const body = await readJsonObject(request);
   if (!body) {
     return Response.json({ error: 'Invalid request body' }, { status: 400 });
+  }
+
+  if (
+    typeof body.action !== 'string' ||
+    !VALID_ACTIONS.has(body.action as BatchAction)
+  ) {
+    return Response.json({ error: 'Invalid batch action' }, { status: 400 });
+  }
+  const action = body.action as BatchAction;
+
+  const db = getDb();
+  const now = Date.now();
+
+  if (action === 'rename_category' || action === 'clear_category') {
+    const rawSource =
+      typeof body.fromCategory === 'string' ? body.fromCategory : body.category;
+    if (typeof rawSource !== 'string' || !rawSource.trim()) {
+      return Response.json(
+        { error: 'category must be a non-empty string' },
+        { status: 400 },
+      );
+    }
+    const sourceCategory = rawSource.trim();
+
+    let targetCategory = '';
+    if (action === 'rename_category') {
+      const rawTarget =
+        typeof body.nextCategory === 'string'
+          ? body.nextCategory
+          : typeof body.toCategory === 'string'
+            ? body.toCategory
+            : typeof body.newCategory === 'string'
+              ? body.newCategory
+              : typeof body.fromCategory === 'string' &&
+                  typeof body.category === 'string'
+                ? body.category
+                : null;
+      if (typeof rawTarget !== 'string' || !rawTarget.trim()) {
+        return Response.json(
+          { error: 'nextCategory must be a non-empty string' },
+          { status: 400 },
+        );
+      }
+      targetCategory = rawTarget.trim();
+      if (targetCategory.length > MAX_CATEGORY_LENGTH) {
+        return Response.json(
+          {
+            error: `Category name must be ${MAX_CATEGORY_LENGTH} characters or fewer`,
+          },
+          { status: 400 },
+        );
+      }
+    }
+
+    const updated = db
+      .transaction(
+        () =>
+          db
+            .prepare(
+              `UPDATE feeds
+             SET category = ?, updated_at = ?
+             WHERE category IS NOT NULL AND TRIM(category) = ?`,
+            )
+            .run(targetCategory, now, sourceCategory).changes,
+      )
+      .immediate();
+
+    return Response.json({
+      success: true,
+      action,
+      updated,
+      category: targetCategory,
+    });
   }
 
   if (
@@ -47,14 +129,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
 
-  if (
-    typeof body.action !== 'string' ||
-    !VALID_ACTIONS.has(body.action as BatchAction)
-  ) {
-    return Response.json({ error: 'Invalid batch action' }, { status: 400 });
-  }
-  const action = body.action as BatchAction;
-
   let nextCategory = '';
   if (action === 'set_category') {
     if (
@@ -71,8 +145,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       typeof body.category === 'string' ? body.category.trim() : '';
   }
 
-  const db = getDb();
-  const now = Date.now();
   const placeholders = feedIds.map(() => '?').join(', ');
 
   let shouldWakePoller = false;

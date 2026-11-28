@@ -6,6 +6,10 @@
   import ArticleList from '#lib/components/ArticleList.svelte';
   import { syncFeeds } from '#lib/feeds.ts';
   import { getCachedArticles } from '#lib/offline/index.ts';
+  import {
+    buildCategorySearchUnreadHref,
+    buildCategoryStreamHref,
+  } from '#lib/utils/sidebar-state.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
@@ -92,6 +96,10 @@
     return params;
   });
 
+  const searchUnreadHref = $derived(
+    buildCategorySearchUnreadHref(data.category || ''),
+  );
+
   function setSort(nextSort: ArticleSort) {
     const next = new URL(pageStore.url.href);
     if (nextSort === 'ranked') {
@@ -100,7 +108,19 @@
       next.searchParams.set('sort', nextSort);
     }
     next.searchParams.delete('page');
-    void goto(`${next.pathname}${next.search}`, { reset: false });
+    void goto(`${next.pathname}${next.search}`, {
+      replaceState: true,
+      reset: false,
+    });
+  }
+
+  function setCategoryUnreadMode(unreadOnly: boolean) {
+    if (!data.category || unreadOnly) return;
+    const target = buildCategoryStreamHref(data.category, false, currentSort);
+    void goto(target, {
+      replaceState: true,
+      reset: false,
+    });
   }
 
   // Count refreshes can replace page data while reusing the loaded articles.
@@ -190,6 +210,26 @@
       class="-mx-3 flex flex-wrap items-center justify-between gap-2 border-b px-3 md:mx-0 md:border-0 md:px-0"
       style="border-color: color-mix(in oklch, var(--color-surface-100) 8%, transparent);"
     >
+      {#if data.category}
+        <div
+          class="feed-sort-tabs"
+          role="group"
+          aria-label="Filter category stories"
+        >
+          <button
+            type="button"
+            class="feed-sort-tab"
+            aria-pressed={false}
+            onclick={() => setCategoryUnreadMode(false)}>All</button
+          >
+          <button
+            type="button"
+            class="feed-sort-tab feed-sort-tab-active"
+            aria-pressed={true}
+            onclick={() => setCategoryUnreadMode(true)}>Unread</button
+          >
+        </div>
+      {/if}
       <div class="feed-sort-tabs" role="group" aria-label="Sort unread stories">
         {#each SORT_OPTIONS as option (option.value)}
           <button
@@ -201,7 +241,7 @@
           >
         {/each}
       </div>
-      <a href="/search?q=is%3Aunread" class="btn preset-tonal no-underline"
+      <a href={searchUnreadHref} class="btn preset-tonal no-underline"
         >Search unread</a
       >
     </div>

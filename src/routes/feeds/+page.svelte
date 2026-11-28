@@ -5,6 +5,10 @@
   import { refreshAll } from '$app/navigation';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import {
+    removeSidebarCategory,
+    renameSidebarCategory,
+  } from '#lib/utils/sidebar-state.ts';
 
   type Feed = {
     id: string;
@@ -39,6 +43,9 @@
   let editingCategoryFeedId = $state<string | null>(null);
   let editingCategoryValue = $state('');
   let savingCategory = $state(false);
+  let renamingGroupCategory = $state<string | null>(null);
+  let renamingGroupValue = $state('');
+  let groupActionPending = $state<string | null>(null);
 
   const openAddFeed = getContext<() => void>('openAddFeed');
 
@@ -103,6 +110,15 @@
     return Object.entries(groups);
   });
 
+  const totalCategoryCounts = $derived.by(() => {
+    const counts: Record<string, number> = Object.create(null);
+    for (const feed of data.feeds) {
+      const name = feed.category?.trim() || 'Unsorted';
+      counts[name] = (counts[name] || 0) + 1;
+    }
+    return counts;
+  });
+
   const totalUnread = $derived(
     data.feeds.reduce(
       (sum, feed) =>
@@ -149,6 +165,114 @@
       const merged = new SvelteSet(selectedIds);
       for (const feed of filteredFeeds) merged.add(feed.id);
       selectedIds = [...merged];
+    }
+  }
+
+  function areAllGroupFeedsSelected(feeds: Feed[]): boolean {
+    return feeds.length > 0 && feeds.every((feed) => selectedSet.has(feed.id));
+  }
+
+  function toggleSelectCategoryFeeds(feeds: Feed[]) {
+    confirmingBatchDelete = false;
+    if (areAllGroupFeedsSelected(feeds)) {
+      const groupSet = new Set(feeds.map((feed) => feed.id));
+      selectedIds = selectedIds.filter((id) => !groupSet.has(id));
+    } else {
+      const merged = new SvelteSet(selectedIds);
+      for (const feed of feeds) merged.add(feed.id);
+      selectedIds = [...merged];
+    }
+  }
+
+  function startGroupRename(category: string) {
+    renamingGroupCategory = category;
+    renamingGroupValue = category;
+  }
+
+  function cancelGroupRename() {
+    renamingGroupCategory = null;
+    renamingGroupValue = '';
+  }
+
+  async function saveGroupRename(category: string, event: Event) {
+    event.preventDefault();
+    if (groupActionPending) return;
+    const nextCategory = renamingGroupValue.trim();
+    if (!nextCategory) {
+      addToast('Enter a category name, or use Ungroup to clear it.', 'error');
+      return;
+    }
+    if (nextCategory === category) {
+      cancelGroupRename();
+      return;
+    }
+
+    groupActionPending = category;
+    try {
+      const res = await fetchWithCsrf('/api/feeds/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'rename_category',
+          category,
+          nextCategory,
+        }),
+      });
+      const result = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(result?.error || 'Failed to rename category');
+      }
+      const count = Number(result?.updated ?? 0);
+      renameSidebarCategory(category, nextCategory);
+      addToast(
+        `Renamed ${category} to ${nextCategory} (${count} ${count === 1 ? 'feed' : 'feeds'})`,
+        'success',
+      );
+      cancelGroupRename();
+      await refreshAll();
+    } catch (error) {
+      addToast(
+        error instanceof Error ? error.message : 'Failed to rename category',
+        'error',
+      );
+    } finally {
+      groupActionPending = null;
+    }
+  }
+
+  async function ungroupCategory(category: string) {
+    if (groupActionPending) return;
+    groupActionPending = category;
+    try {
+      const res = await fetchWithCsrf('/api/feeds/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'clear_category',
+          category,
+        }),
+      });
+      const result = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(result?.error || 'Failed to ungroup category');
+      }
+      const count = Number(result?.updated ?? 0);
+      removeSidebarCategory(category);
+      if (renamingGroupCategory === category) {
+        cancelGroupRename();
+      }
+      addToast(
+        `Ungrouped ${count} ${count === 1 ? 'feed' : 'feeds'} from ${category}`,
+        'success',
+      );
+      await refreshAll();
+    } catch (error) {
+      addToast(
+        error instanceof Error ? error.message : 'Failed to ungroup category',
+        'error',
+      );
+    } finally {
+      groupActionPending = null;
     }
   }
 
@@ -607,29 +731,113 @@
   {:else}
     <div class="space-y-10">
       {#each groupedFeeds as [category, feeds], groupIndex (category)}
+        {@const isNamedCategory = feeds.some((feed) =>
+          Boolean(feed.category?.trim()),
+        )}
+        {@const allInGroupSelected = areAllGroupFeedsSelected(feeds)}
+        {@const totalInCategory = totalCategoryCounts[category] ?? feeds.length}
         <section
+          data-feed-category-section={category}
           in:fly={{
             y: 10,
             duration: 320,
             delay: Math.min(groupIndex * 45, 240),
           }}
         >
-          <div class="mb-3 flex items-center justify-between">
-            <div>
+          <div
+            class="mb-3 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between"
+          >
+            <div class="min-w-0 flex-1">
               <p class="eyebrow text-surface-300">Category</p>
-              <h2 class="text-xl font-semibold text-surface-100">
-                {#if feeds.some((feed) => Boolean(feed.category?.trim()))}
-                  <a href="/?category={encodeURIComponent(category)}"
-                    >{category}</a
+              {#if isNamedCategory && renamingGroupCategory === category}
+                <form
+                  class="mt-1 flex flex-wrap items-center gap-2"
+                  onsubmit={(event) => void saveGroupRename(category, event)}
+                >
+                  <input
+                    type="text"
+                    class="input glass-input w-56 max-w-full py-1.5 text-sm"
+                    list="feed-categories"
+                    bind:value={renamingGroupValue}
+                    placeholder="Category name"
+                    aria-label="Category name for {category}"
+                    disabled={groupActionPending === category}
+                    onkeydown={(event) => {
+                      if (event.key === 'Escape') {
+                        event.preventDefault();
+                        cancelGroupRename();
+                      }
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
+                    disabled={groupActionPending === category}
                   >
-                {:else}
-                  {category}
-                {/if}
-              </h2>
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    class="btn preset-tonal px-3 py-1.5 text-xs"
+                    onclick={cancelGroupRename}
+                    disabled={groupActionPending === category}
+                  >
+                    Cancel
+                  </button>
+                </form>
+              {:else}
+                <h2 class="text-xl font-semibold text-surface-100">
+                  {#if isNamedCategory}
+                    <a href="/?category={encodeURIComponent(category)}"
+                      >{category}</a
+                    >
+                  {:else}
+                    {category}
+                  {/if}
+                </h2>
+              {/if}
             </div>
-            <span class="text-xs uppercase tracking-[0.18em] text-surface-300"
-              >{feeds.length} feeds</span
-            >
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                class="mr-1 text-xs uppercase tracking-[0.18em] text-surface-300"
+              >
+                {#if totalInCategory > feeds.length}
+                  {feeds.length} of {totalInCategory} feeds
+                {:else}
+                  {feeds.length} {feeds.length === 1 ? 'feed' : 'feeds'}
+                {/if}
+              </span>
+              <button
+                type="button"
+                class="btn preset-tonal px-2.5 py-1 text-xs"
+                onclick={() => toggleSelectCategoryFeeds(feeds)}
+                aria-label="{allInGroupSelected
+                  ? 'Deselect all'
+                  : 'Select all'} in {category}"
+              >
+                {allInGroupSelected ? 'Deselect all' : 'Select all'}
+              </button>
+              {#if isNamedCategory && renamingGroupCategory !== category}
+                <button
+                  type="button"
+                  class="btn preset-tonal px-2.5 py-1 text-xs"
+                  onclick={() => startGroupRename(category)}
+                  disabled={groupActionPending === category}
+                  aria-label="Rename {category}"
+                >
+                  Rename
+                </button>
+                <button
+                  type="button"
+                  class="btn preset-tonal px-2.5 py-1 text-xs"
+                  onclick={() => void ungroupCategory(category)}
+                  disabled={groupActionPending === category}
+                  aria-label="Ungroup {category}"
+                >
+                  Ungroup
+                </button>
+              {/if}
+            </div>
           </div>
 
           <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">

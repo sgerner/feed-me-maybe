@@ -7,6 +7,7 @@ import {
   hasShortcutModifiers,
   isEditableTarget,
   isModalTargetOrOpen,
+  isQuickJumpShortcut,
   setSingleKeyShortcutsEnabled,
   SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
   type DocumentLike,
@@ -246,7 +247,68 @@ describe('keyboard-shortcuts utilities', () => {
       d: '/digest',
       f: '/feeds',
       s: '/settings',
+      c: 'quick-jump',
     };
+
+    it('matches Cmd+K and Ctrl+K quick-jump shortcuts from any target while rejecting Alt/Shift/repeat', () => {
+      expect(
+        isQuickJumpShortcut(
+          createKeyEvent('k', {
+            metaKey: true,
+            target: { tagName: 'INPUT' },
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        isQuickJumpShortcut(
+          createKeyEvent('K', {
+            ctrlKey: true,
+            target: { tagName: 'TEXTAREA' },
+          }),
+        ),
+      ).toBe(true);
+      expect(isQuickJumpShortcut(createKeyEvent('k'))).toBe(false);
+      expect(
+        isQuickJumpShortcut(
+          createKeyEvent('k', { ctrlKey: true, shiftKey: true }),
+        ),
+      ).toBe(false);
+      expect(
+        isQuickJumpShortcut(
+          createKeyEvent('k', { metaKey: true, altKey: true }),
+        ),
+      ).toBe(false);
+      expect(
+        isQuickJumpShortcut(
+          createKeyEvent('k', { ctrlKey: true, repeat: true }),
+        ),
+      ).toBe(false);
+    });
+
+    it('matches g c quick-jump chord outside editable targets and blocks inside open modals', () => {
+      const tracker = createGChordTracker(routes);
+
+      expect(tracker.handleKeydown(createKeyEvent('g'))).toBeNull();
+      const second = createKeyEvent('c');
+      expect(tracker.handleKeydown(second)).toBe('quick-jump');
+      expect(second.preventDefault).toHaveBeenCalledOnce();
+
+      const docWithQuickJumpOpen: DocumentLike = {
+        activeElement: { tagName: 'INPUT' },
+        querySelector: (selector: string) =>
+          selector.includes('[aria-modal="true"]') ? { tagName: 'DIV' } : null,
+      };
+      const blockedTracker = createGChordTracker(routes, {
+        doc: docWithQuickJumpOpen,
+      });
+      expect(blockedTracker.handleKeydown(createKeyEvent('g'))).toBeNull();
+      expect(blockedTracker.isPending()).toBe(false);
+      expect(
+        canTriggerSingleKeyShortcut(createKeyEvent('\\'), {
+          doc: docWithQuickJumpOpen,
+        }),
+      ).toBe(false);
+    });
 
     it('matches valid g chords within 1000ms and calls preventDefault on completion', () => {
       const tracker = createGChordTracker(routes);

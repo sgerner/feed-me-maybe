@@ -7,6 +7,7 @@ export const load: LayoutServerLoad = async ({ locals, depends }) => {
     return {
       feeds: [],
       pinnedSearches: [],
+      savedSearches: [],
       totalFeeds: 0,
       pausedFeeds: 0,
       feedCategories: [],
@@ -36,6 +37,33 @@ export const load: LayoutServerLoad = async ({ locals, depends }) => {
     unread_count: number;
   }>;
   const pinnedSearches = listPinnedSavedSearches();
+  const pinnedUnreadById = new Map(
+    pinnedSearches.map((item) => [item.id, item.unreadCount]),
+  );
+  const savedSearchRows = db
+    .prepare(
+      `
+      SELECT id, name, query, sort, pinned
+      FROM saved_searches
+      ORDER BY pinned DESC, lower(name) ASC, updated_at DESC
+    `,
+    )
+    .all() as Array<{
+    id: string;
+    name: string;
+    query: string;
+    sort: string | null;
+    pinned: number;
+  }>;
+  const savedSearches = savedSearchRows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    query: row.query,
+    sort: (row.sort === 'recent' ? 'recent' : 'relevance') as
+      'relevance' | 'recent',
+    pinned: Boolean(row.pinned),
+    unreadCount: pinnedUnreadById.get(row.id),
+  }));
 
   const feedSummary = db
     .prepare(
@@ -73,6 +101,7 @@ export const load: LayoutServerLoad = async ({ locals, depends }) => {
     pausedFeeds: Number(feedSummary?.paused_feeds || 0),
     feedCategories: categoryRows.map((row) => row.category),
     pinnedSearches,
+    savedSearches,
     sessionId: locals.sessionId,
     // This app currently has one local account. Keep the offline scope stable
     // across session expiry so cached private data remains correctly owned.

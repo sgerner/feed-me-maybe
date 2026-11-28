@@ -390,6 +390,118 @@ describe('feed settings, refresh, and batch APIs', () => {
     ).toBeUndefined();
   });
 
+  it('atomically renames and ungroups categories across active and paused feeds with zero stranded categories', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST } = await import('./batch/+server');
+    const { load: layoutLoad } = await import('../../+layout.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, category, created_at, updated_at)
+       VALUES ('tech-active', 'https://active.example/rss', 'Active Tech', 1, 'Tech', ?, ?),
+              ('tech-paused', 'https://paused.example/rss', 'Paused Tech', 0, ' Tech ', ?, ?),
+              ('ai-active', 'https://ai.example/rss', 'AI Weekly', 1, 'AI', ?, ?)`,
+    ).run(now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+       VALUES ('art-tech-paused', 'tech-paused', 'https://paused.example/1', 'Paused Story', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    // Rejects missing/blank source or target category names
+    expect(
+      (
+        await POST(
+          requestEvent('POST', {
+            action: 'rename_category',
+            category: '',
+            nextCategory: 'Engineering',
+          }),
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await POST(
+          requestEvent('POST', {
+            action: 'rename_category',
+            category: 'Tech',
+            nextCategory: '   ',
+          }),
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await POST(
+          requestEvent('POST', {
+            action: 'clear_category',
+            category: '   ',
+          }),
+        )
+      ).status,
+    ).toBe(400);
+
+    // Rename Tech -> Engineering updates both active and paused feeds atomically
+    const renameRes = await POST(
+      requestEvent('POST', {
+        action: 'rename_category',
+        category: 'Tech',
+        nextCategory: 'Engineering',
+      }),
+    );
+    expect(renameRes.status).toBe(200);
+    expect(await renameRes.json()).toEqual({
+      success: true,
+      action: 'rename_category',
+      updated: 2,
+      category: 'Engineering',
+    });
+
+    const renamedRows = db
+      .prepare('SELECT id, category FROM feeds ORDER BY id ASC')
+      .all();
+    expect(renamedRows).toEqual([
+      { id: 'ai-active', category: 'AI' },
+      { id: 'tech-active', category: 'Engineering' },
+      { id: 'tech-paused', category: 'Engineering' },
+    ]);
+
+    // Verify FTS5 article_search trigger updated category for paused feed's article
+    const ftsRow = db
+      .prepare('SELECT category FROM article_search WHERE article_id = ?')
+      .get('art-tech-paused') as { category: string };
+    expect(ftsRow.category).toBe('Engineering');
+
+    // Verify +layout.server.ts feedCategories has cleared Tech completely
+    const layoutAfterRename = (await layoutLoad({
+      locals: { sessionId: 'session-1' },
+      depends: () => undefined,
+    } as never)) as { feedCategories: string[] };
+    expect(layoutAfterRename.feedCategories).toEqual(['AI', 'Engineering']);
+
+    // Clear Engineering category -> moves both active and paused feeds to Unsorted ('')
+    const clearRes = await POST(
+      requestEvent('POST', {
+        action: 'clear_category',
+        category: 'Engineering',
+      }),
+    );
+    expect(clearRes.status).toBe(200);
+    expect(await clearRes.json()).toEqual({
+      success: true,
+      action: 'clear_category',
+      updated: 2,
+      category: '',
+    });
+
+    const layoutAfterClear = (await layoutLoad({
+      locals: { sessionId: 'session-1' },
+      depends: () => undefined,
+    } as never)) as { feedCategories: string[] };
+    expect(layoutAfterClear.feedCategories).toEqual(['AI']);
+  });
+
   it('queues a refresh successor on POST /api/feeds/[id]/refresh and wakes poller on force=false', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { POST: refreshOne } = await import('./[id]/refresh/+server');
