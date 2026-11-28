@@ -1,4 +1,10 @@
 import type Database from 'better-sqlite3';
+import {
+  parseArticleSort,
+  type ArticleSort,
+} from '#lib/constants/article-sort.ts';
+
+export { parseArticleSort, type ArticleSort };
 
 /**
  * Ranking expressions shared by the reading list, inbox, feed view, and API.
@@ -31,14 +37,104 @@ export function rankingScoreExpression(alias = 'a'): string {
   return `(${effective} + ${recentBoost} - ${agePenalty})`;
 }
 
-export type ArticleSort = 'ranked' | 'newest' | 'oldest';
+export function chronologicalOrderByClause(
+  sort: 'newest' | 'oldest',
+  alias = 'a',
+): string {
+  const dir = sort === 'oldest' ? 'ASC' : 'DESC';
+  const prefix = alias ? `${alias}.` : '';
+  return `COALESCE(${prefix}published_at, ${prefix}fetched_at) ${dir}, ${prefix}id ${dir}`;
+}
 
-export function parseArticleSort(
-  value: string | null | undefined,
-): ArticleSort {
-  if (value === 'newest' || value === 'latest') return 'newest';
-  if (value === 'oldest') return 'oldest';
-  return 'ranked';
+export function diversifiedScoreExpression(alias?: string): string {
+  const prefix = alias ? `${alias}.` : '';
+  return `(${prefix}rank_score - MIN((${prefix}feed_rank - 1) * 2.5, 15))`;
+}
+
+export function diversifiedOrderByClause(alias?: string): string {
+  return `${diversifiedScoreExpression(alias)} DESC, ${chronologicalOrderByClause('newest', alias ?? '')}`;
+}
+
+export function buildFeedDiversityCte(
+  whereClause: string,
+  options: {
+    cteName?: string;
+    partitionBy?: string;
+  } = {},
+): string {
+  const cteName = options.cteName ?? 'ranked_article_ids';
+  const partitionBy = options.partitionBy ?? 'a.feed_id, a.read';
+  const score = rankingScoreExpression('a');
+  return `${cteName} AS (
+      SELECT a.id, a.feed_id, a.published_at, a.fetched_at,
+             ${score} AS rank_score,
+             ROW_NUMBER() OVER (
+               PARTITION BY ${partitionBy}
+               ORDER BY ${score} DESC,
+                        ${chronologicalOrderByClause('newest', 'a')}
+             ) AS feed_rank
+      FROM articles a
+      JOIN feeds f ON f.id = a.feed_id
+      WHERE ${whereClause}
+    )`;
+}
+
+export type GlobalStreamFilterOptions = {
+  category?: string | null;
+  unreadOnly?: boolean;
+  includeArticleId?: string;
+  feedId?: string | null;
+  snapshotAt?: number;
+  excludeIds?: string[];
+};
+
+export function buildGlobalStreamFilter(
+  options: GlobalStreamFilterOptions = {},
+): { whereClause: string; params: Array<string | number> } {
+  const parts: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (!options.feedId) {
+    parts.push('f.enabled = 1');
+  }
+  parts.push('a.hidden = 0', 'a.thumbs_down = 0');
+
+  if (options.category) {
+    parts.push('TRIM(f.category) = ?');
+    params.push(options.category);
+  }
+
+  if (options.unreadOnly) {
+    if (options.includeArticleId) {
+      parts.push('(a.read = 0 OR a.id = ?)');
+      params.push(options.includeArticleId);
+    } else {
+      parts.push('a.read = 0');
+    }
+  }
+
+  if (options.feedId) {
+    parts.push('a.feed_id = ?');
+    params.push(options.feedId);
+  }
+
+  if (
+    options.snapshotAt !== undefined &&
+    Number.isSafeInteger(options.snapshotAt)
+  ) {
+    parts.push('a.fetched_at <= ?');
+    params.push(options.snapshotAt);
+  }
+
+  if (options.excludeIds && options.excludeIds.length > 0) {
+    parts.push(`a.id NOT IN (${options.excludeIds.map(() => '?').join(', ')})`);
+    params.push(...options.excludeIds);
+  }
+
+  return {
+    whereClause: parts.join(' AND '),
+    params,
+  };
 }
 
 const ARTICLE_COLUMNS = `
@@ -59,56 +155,36 @@ function buildGlobalArticleRankingQuery(
   sort: ArticleSort = 'ranked',
 ): string {
   if (sort === 'newest' || sort === 'oldest') {
-    const dir = sort === 'oldest' ? 'ASC' : 'DESC';
     return `
       WITH page AS (
         SELECT a.id, a.published_at, a.fetched_at
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE ${whereClause}
-        ORDER BY COALESCE(a.published_at, a.fetched_at) ${dir},
-                 a.id ${dir}
+        ORDER BY ${chronologicalOrderByClause(sort, 'a')}
         LIMIT ? OFFSET ?
       )
       SELECT ${ARTICLE_COLUMNS}
       FROM page p
       JOIN articles a ON a.id = p.id
       JOIN feeds f ON f.id = a.feed_id
-      ORDER BY COALESCE(p.published_at, p.fetched_at) ${dir},
-               p.id ${dir}
+      ORDER BY ${chronologicalOrderByClause(sort, 'p')}
     `;
   }
 
-  const score = rankingScoreExpression('a');
   return `
-    WITH ranked_article_ids AS (
-      SELECT a.id, a.feed_id, a.published_at, a.fetched_at,
-             ${score} AS rank_score,
-             ROW_NUMBER() OVER (
-               PARTITION BY a.feed_id, a.read
-               ORDER BY ${score} DESC,
-                        COALESCE(a.published_at, a.fetched_at) DESC,
-                        a.id DESC
-             ) AS feed_rank
-      FROM articles a
-      JOIN feeds f ON f.id = a.feed_id
-      WHERE ${whereClause}
-    ),
+    WITH ${buildFeedDiversityCte(whereClause)},
     page AS (
       SELECT id, feed_id, published_at, fetched_at, rank_score, feed_rank
       FROM ranked_article_ids
-      ORDER BY rank_score - MIN((feed_rank - 1) * 2.5, 15) DESC,
-               COALESCE(published_at, fetched_at) DESC,
-               id DESC
+      ORDER BY ${diversifiedOrderByClause()}
       LIMIT ? OFFSET ?
     )
     SELECT ${ARTICLE_COLUMNS}
     FROM page p
     JOIN articles a ON a.id = p.id
     JOIN feeds f ON f.id = a.feed_id
-    ORDER BY p.rank_score - MIN((p.feed_rank - 1) * 2.5, 15) DESC,
-             COALESCE(p.published_at, p.fetched_at) DESC,
-             p.id DESC
+    ORDER BY ${diversifiedOrderByClause('p')}
   `;
 }
 
@@ -145,41 +221,24 @@ export function queryGlobalArticleRankingByIds(
 
   const idPlaceholders = articleIds.map(() => '?').join(', ');
   if (sort === 'newest' || sort === 'oldest') {
-    const dir = sort === 'oldest' ? 'ASC' : 'DESC';
     const query = `
       SELECT ${ARTICLE_COLUMNS}
       FROM articles a
       JOIN feeds f ON f.id = a.feed_id
       WHERE (${whereClause}) AND a.id IN (${idPlaceholders})
-      ORDER BY COALESCE(a.published_at, a.fetched_at) ${dir},
-               a.id ${dir}
+      ORDER BY ${chronologicalOrderByClause(sort, 'a')}
     `;
     return db.prepare(query).all(...whereParams, ...articleIds);
   }
 
-  const score = rankingScoreExpression('a');
   const query = `
-    WITH ranked_article_ids AS (
-      SELECT a.id, a.feed_id, a.published_at, a.fetched_at,
-             ${score} AS rank_score,
-             ROW_NUMBER() OVER (
-               PARTITION BY a.feed_id, a.read
-               ORDER BY ${score} DESC,
-                        COALESCE(a.published_at, a.fetched_at) DESC,
-                        a.id DESC
-             ) AS feed_rank
-      FROM articles a
-      JOIN feeds f ON f.id = a.feed_id
-      WHERE ${whereClause}
-    )
+    WITH ${buildFeedDiversityCte(whereClause)}
     SELECT ${ARTICLE_COLUMNS}
     FROM ranked_article_ids p
     JOIN articles a ON a.id = p.id
     JOIN feeds f ON f.id = a.feed_id
     WHERE p.id IN (${idPlaceholders})
-    ORDER BY p.rank_score - MIN((p.feed_rank - 1) * 2.5, 15) DESC,
-             COALESCE(p.published_at, p.fetched_at) DESC,
-             p.id DESC
+    ORDER BY ${diversifiedOrderByClause('p')}
   `;
 
   return db.prepare(query).all(...whereParams, ...articleIds);

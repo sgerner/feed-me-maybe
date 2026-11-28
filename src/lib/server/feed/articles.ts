@@ -1,5 +1,6 @@
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  chronologicalOrderByClause,
   parseArticleSort,
   rankingOrderExpression,
   type ArticleSort,
@@ -78,15 +79,38 @@ export function buildAutoHiddenWhereClause(alias: string): string {
   `;
 }
 
+const FEED_ARTICLE_COLUMNS = `
+  a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url, a.categories,
+  a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
+  a.heuristic_score, a.combined_score,
+  f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode
+`;
+
 function buildFeedArticleSelect(): string {
   return `
-    SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url, a.categories,
-           a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
-           a.heuristic_score, a.combined_score,
-           f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode
+    SELECT ${FEED_ARTICLE_COLUMNS}
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
   `;
+}
+
+export function buildAutoHiddenFeedQuery(selectColumns: string): string {
+  return `
+    SELECT ${selectColumns}
+    FROM articles a
+    JOIN feeds f ON f.id = a.feed_id
+    WHERE a.feed_id = ?
+      AND ${buildAutoHiddenWhereClause('a')}
+    ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.fetched_at DESC
+    LIMIT ?
+  `;
+}
+
+export function buildFeedOrderByClause(sort: ArticleSort, alias = 'a'): string {
+  if (sort === 'newest' || sort === 'oldest') {
+    return chronologicalOrderByClause(sort, alias);
+  }
+  return `${rankingOrderExpression(alias)} DESC, ${chronologicalOrderByClause('newest', alias)}`;
 }
 
 export function getFeedArticles(
@@ -108,15 +132,7 @@ export function getFeedArticles(
       .get(options.feedId) as { count: number };
 
     const articles = db
-      .prepare(
-        `
-        ${buildFeedArticleSelect()}
-        WHERE a.feed_id = ?
-          AND ${buildAutoHiddenWhereClause('a')}
-        ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.fetched_at DESC
-        LIMIT ?
-      `,
-      )
+      .prepare(buildAutoHiddenFeedQuery(FEED_ARTICLE_COLUMNS))
       .all(options.feedId, HIDDEN_FEED_CONTENT_LIMIT) as FeedArticleRow[];
 
     return {
@@ -162,12 +178,7 @@ export function getFeedArticles(
     queryParams.push(...excludeIds);
   }
 
-  const orderBy =
-    sort === 'newest'
-      ? 'COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC'
-      : sort === 'oldest'
-        ? 'COALESCE(a.published_at, a.fetched_at) ASC, a.id ASC'
-        : `${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC`;
+  const orderBy = buildFeedOrderByClause(sort, 'a');
 
   const articles = db
     .prepare(

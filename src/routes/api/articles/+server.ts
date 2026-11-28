@@ -3,6 +3,7 @@ import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import {
+  buildGlobalStreamFilter,
   parseArticleSort,
   queryGlobalArticleRanking,
   queryGlobalArticleRankingByIds,
@@ -72,30 +73,17 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     });
   }
 
-  let whereClause = feedId
-    ? 'a.hidden = 0 AND a.thumbs_down = 0'
-    : 'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0';
-  const params: unknown[] = [];
-
   const category = url.searchParams.get('category');
-  if (category) {
-    whereClause += ' AND TRIM(f.category) = ?';
-    params.push(category);
-  }
-
-  if (unreadOnly) {
-    whereClause += ' AND a.read = 0';
-  }
-
-  if (feedId) {
-    whereClause += ' AND a.feed_id = ?';
-    params.push(feedId);
-  }
 
   if (isArticleIdRequest) {
     const articleIds = Array.from(
       new Set(requestedIds.filter((id) => id.length > 0 && id.length <= 128)),
     ).slice(0, 100);
+    const { whereClause, params } = buildGlobalStreamFilter({
+      category,
+      unreadOnly,
+      feedId,
+    });
 
     return Response.json({
       articles: queryGlobalArticleRankingByIds(
@@ -108,15 +96,13 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     });
   }
 
-  if (snapshotAt !== undefined && Number.isSafeInteger(snapshotAt)) {
-    whereClause += ' AND a.fetched_at <= ?';
-    params.push(snapshotAt);
-  }
-
-  if (excludeIds.length > 0) {
-    whereClause += ` AND a.id NOT IN (${excludeIds.map(() => '?').join(', ')})`;
-    params.push(...excludeIds);
-  }
+  const { whereClause, params } = buildGlobalStreamFilter({
+    category,
+    unreadOnly,
+    feedId,
+    snapshotAt,
+    excludeIds,
+  });
 
   const articles = queryGlobalArticleRanking(
     db,

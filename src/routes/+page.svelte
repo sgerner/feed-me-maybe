@@ -1,23 +1,16 @@
 <script lang="ts">
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
-  import { goto } from '$app/navigation';
-  import { page as pageStore } from '$app/state';
+  import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
+  import type { ArticleSort } from '#lib/constants/article-sort.ts';
   import { syncFeeds } from '#lib/feeds.ts';
 
-  type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
     id: string;
     url: string;
     title: string;
     feed_open_mode?: string | null;
   };
-
-  const SORT_OPTIONS: Array<{ value: ArticleSort; label: string }> = [
-    { value: 'ranked', label: 'Ranked' },
-    { value: 'newest', label: 'Newest' },
-    { value: 'oldest', label: 'Oldest' },
-  ];
 
   let { data: pageData } = $props<{
     data: {
@@ -53,17 +46,6 @@
     }
   });
 
-  function setSort(nextSort: ArticleSort) {
-    const next = new URL(pageStore.url.href);
-    if (nextSort === 'ranked') {
-      next.searchParams.delete('sort');
-    } else {
-      next.searchParams.set('sort', nextSort);
-    }
-    next.searchParams.delete('page');
-    void goto(`${next.pathname}${next.search}`, { reset: false });
-  }
-
   async function handleSync() {
     if (syncing) return;
     syncing = true;
@@ -89,17 +71,7 @@
     {#if pageData.category}
       <h1 class="section-title py-1.5">{pageData.category}</h1>
     {/if}
-    <div class="feed-sort-tabs" role="group" aria-label="Sort articles">
-      {#each SORT_OPTIONS as option (option.value)}
-        <button
-          type="button"
-          class="feed-sort-tab"
-          class:feed-sort-tab-active={currentSort === option.value}
-          aria-pressed={currentSort === option.value}
-          onclick={() => setSort(option.value)}>{option.label}</button
-        >
-      {/each}
-    </div>
+    <ArticleSortPills sort={currentSort} ariaLabel="Sort articles" />
   </div>
   {#key `${pageData.category || ''}:${currentSort}`}
     <ArticleList

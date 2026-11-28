@@ -506,4 +506,96 @@ describe('stream-aware reader server neighbors', () => {
       expect(result.returnPath).toBe('/');
     }
   });
+
+  it('aligns neighbor lookups with auto-hidden feed lists and FTS/filter search ordering', async () => {
+    const { resolveStreamNeighbors } = await import('./reader-neighbors');
+    const { getFeedArticles } = await import('#lib/server/feed/articles.ts');
+    const { searchArticles } = await import('#lib/server/search.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const feedId = insertTestFeed(db, {
+      id: 'feed-parity',
+      title: 'Parity Feed',
+      now,
+    });
+
+    for (const [index, id, body] of [
+      [
+        0,
+        'hid-1',
+        'rust compiler borrow checker borrow checker borrow checker',
+      ],
+      [1, 'hid-2', 'rust runtime notes'],
+      [2, 'hid-3', 'rust compiler borrow checker'],
+    ] as const) {
+      insertTestArticle(db, {
+        id,
+        feedId,
+        title: `Story ${id}`,
+        content: body,
+        hidden: 1,
+        publishedAt: now - index * 5_000,
+        fetchedAt: now - index * 5_000,
+        now,
+      });
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        `int-${id}`,
+        id,
+        'hide',
+        now - index * 5_000,
+        '{"auto":true,"reason":"preference_model"}',
+      );
+    }
+
+    const hiddenList = getFeedArticles({
+      feedId,
+      showHiddenContent: true,
+    }).articles.map((row) => row.id);
+    expect(hiddenList).toEqual(['hid-1', 'hid-2', 'hid-3']);
+
+    const hiddenMid = resolveStreamNeighbors(
+      db,
+      { id: 'hid-2', feed_id: feedId },
+      `/feeds/${feedId}?showHidden=1`,
+    );
+    expect(hiddenMid.neighbors).toEqual({
+      previous: 'hid-1',
+      next: 'hid-3',
+    });
+
+    const relevanceIds = searchArticles({
+      query: 'borrow is:hidden',
+      sort: 'relevance',
+    }).articles.map((row) => row.id);
+    expect(relevanceIds).toEqual(['hid-1', 'hid-3']);
+
+    const searchRelFirst = resolveStreamNeighbors(
+      db,
+      { id: relevanceIds[0], feed_id: feedId },
+      '/search?q=borrow%20is%3Ahidden&sort=relevance',
+    );
+    expect(searchRelFirst.neighbors).toEqual({
+      previous: null,
+      next: relevanceIds[1],
+    });
+
+    const filterOnlyIds = searchArticles({
+      query: 'is:hidden',
+      sort: 'recent',
+    }).articles.map((row) => row.id);
+    expect(filterOnlyIds).toEqual(['hid-1', 'hid-2', 'hid-3']);
+
+    const searchFilterMid = resolveStreamNeighbors(
+      db,
+      { id: 'hid-2', feed_id: feedId },
+      '/search?q=is%3Ahidden',
+    );
+    expect(searchFilterMid.neighbors).toEqual({
+      previous: 'hid-1',
+      next: 'hid-3',
+    });
+  });
 });

@@ -2,6 +2,7 @@ import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  buildGlobalStreamFilter,
   parseArticleSort,
   queryGlobalArticleRanking,
 } from '#lib/server/ranking.ts';
@@ -14,8 +15,6 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   const db = getDb();
   const category = url.searchParams.get('category')?.trim() || '';
   const sort = parseArticleSort(url.searchParams.get('sort'));
-  const conditions = category ? ' AND TRIM(f.category) = ?' : '';
-  const parameters = category ? [category] : [];
 
   const page = Math.max(
     1,
@@ -24,15 +23,15 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   const limit = 25;
   const offset = (page - 1) * limit;
   const snapshotAt = Date.now();
-  const whereClause =
-    'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0' +
-    conditions +
-    ' AND a.fetched_at <= ?';
+  const { whereClause, params } = buildGlobalStreamFilter({
+    category,
+    snapshotAt,
+  });
 
   const initialRows = queryGlobalArticleRanking(
     db,
     whereClause,
-    [...parameters, snapshotAt],
+    params,
     limit + 1,
     offset,
     sort,

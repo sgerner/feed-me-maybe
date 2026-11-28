@@ -1,13 +1,13 @@
 <script lang="ts">
   import { getContext, onMount } from 'svelte';
-  import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
+  import type { ArticleSort } from '#lib/constants/article-sort.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import { getCachedArticles } from '#lib/offline/index.ts';
 
-  type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
     id: string;
     url: string;
@@ -24,12 +24,6 @@
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
   };
-
-  const SORT_OPTIONS: Array<{ value: ArticleSort; label: string }> = [
-    { value: 'ranked', label: 'Ranked' },
-    { value: 'newest', label: 'Newest' },
-    { value: 'oldest', label: 'Oldest' },
-  ];
 
   let {
     data,
@@ -91,17 +85,6 @@
     if (currentSort !== 'ranked') params.sort = currentSort;
     return params;
   });
-
-  function setSort(nextSort: ArticleSort) {
-    const next = new URL(pageStore.url.href);
-    if (nextSort === 'ranked') {
-      next.searchParams.delete('sort');
-    } else {
-      next.searchParams.set('sort', nextSort);
-    }
-    next.searchParams.delete('page');
-    void goto(`${next.pathname}${next.search}`, { reset: false });
-  }
 
   // Count refreshes can replace page data while reusing the loaded articles.
   const loadedArticles = $derived(data.articles);
@@ -190,17 +173,7 @@
       class="-mx-3 flex flex-wrap items-center justify-between gap-2 border-b px-3 md:mx-0 md:border-0 md:px-0"
       style="border-color: color-mix(in oklch, var(--color-surface-100) 8%, transparent);"
     >
-      <div class="feed-sort-tabs" role="group" aria-label="Sort unread stories">
-        {#each SORT_OPTIONS as option (option.value)}
-          <button
-            type="button"
-            class="feed-sort-tab"
-            class:feed-sort-tab-active={currentSort === option.value}
-            aria-pressed={currentSort === option.value}
-            onclick={() => setSort(option.value)}>{option.label}</button
-          >
-        {/each}
-      </div>
+      <ArticleSortPills sort={currentSort} ariaLabel="Sort unread stories" />
       <a href="/search?q=is%3Aunread" class="btn preset-tonal no-underline"
         >Search unread</a
       >

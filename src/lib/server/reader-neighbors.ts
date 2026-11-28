@@ -2,21 +2,25 @@ import type Database from 'better-sqlite3';
 import { validateStreamOrigin } from '#lib/reader-queue.ts';
 import { getCachedDigestNeighbors } from '#lib/server/digest.ts';
 import {
-  buildAutoHiddenWhereClause,
+  buildAutoHiddenFeedQuery,
+  buildFeedOrderByClause,
   HIDDEN_FEED_CONTENT_LIMIT,
 } from '#lib/server/feed/articles.ts';
 import {
+  queryWindowNeighbors,
+  type ArticleNeighbors,
+} from '#lib/server/neighbor-window.ts';
+import {
+  buildFeedDiversityCte,
+  buildGlobalStreamFilter,
+  chronologicalOrderByClause,
+  diversifiedOrderByClause,
   parseArticleSort,
-  rankingOrderExpression,
-  rankingScoreExpression,
   type ArticleSort,
 } from '#lib/server/ranking.ts';
 import { findSearchNeighbors } from '#lib/server/search.ts';
 
-export type ArticleNeighbors = {
-  previous: string | null;
-  next: string | null;
-};
+export type { ArticleNeighbors };
 
 type ArticleNeighborSeed = {
   id: string;
@@ -65,93 +69,35 @@ function queryGlobalStreamNeighbors(
     unreadOnly: boolean;
   },
 ): ArticleNeighbors {
-  const whereParts = ['f.enabled = 1', 'a.hidden = 0', 'a.thumbs_down = 0'];
-  const whereParams: Array<string | number> = [];
-
-  if (options.unreadOnly) {
-    whereParts.push('(a.read = 0 OR a.id = ?)');
-    whereParams.push(articleId);
-  }
-  if (options.category) {
-    whereParts.push('TRIM(f.category) = ?');
-    whereParams.push(options.category);
-  }
-
-  const whereClause = whereParts.join(' AND ');
+  const { whereClause, params: whereParams } = buildGlobalStreamFilter({
+    category: options.category,
+    unreadOnly: options.unreadOnly,
+    includeArticleId: articleId,
+  });
 
   if (options.sort === 'newest' || options.sort === 'oldest') {
-    const dir = options.sort === 'oldest' ? 'ASC' : 'DESC';
-    const row = db
-      .prepare(
-        `
-        WITH ordered AS (
-          SELECT a.id,
-                 LAG(a.id) OVER (
-                   ORDER BY COALESCE(a.published_at, a.fetched_at) ${dir}, a.id ${dir}
-                 ) AS previous_id,
-                 LEAD(a.id) OVER (
-                   ORDER BY COALESCE(a.published_at, a.fetched_at) ${dir}, a.id ${dir}
-                 ) AS next_id
-          FROM articles a
-          JOIN feeds f ON f.id = a.feed_id
-          WHERE ${whereClause}
-        )
-        SELECT previous_id, next_id FROM ordered WHERE id = ?
-      `,
-      )
-      .get(...whereParams, articleId) as
-      { previous_id: string | null; next_id: string | null } | undefined;
-    return {
-      previous: row?.previous_id ?? null,
-      next: row?.next_id ?? null,
-    };
+    return queryWindowNeighbors(db, {
+      fromClause: 'articles a JOIN feeds f ON f.id = a.feed_id',
+      whereClause,
+      idColumn: 'a.id',
+      orderBy: chronologicalOrderByClause(options.sort, 'a'),
+      params: whereParams,
+      articleId,
+    });
   }
 
-  const score = rankingScoreExpression('a');
-  const partitionReadExpr = options.unreadOnly
-    ? 'CASE WHEN a.id = ? THEN 0 ELSE a.read END'
-    : 'a.read';
+  const partitionBy = options.unreadOnly
+    ? 'a.feed_id, CASE WHEN a.id = ? THEN 0 ELSE a.read END'
+    : 'a.feed_id, a.read';
   const partitionParams = options.unreadOnly ? [articleId] : [];
-  const row = db
-    .prepare(
-      `
-      WITH ranked_article_ids AS (
-        SELECT a.id, a.feed_id, a.published_at, a.fetched_at,
-               ${score} AS rank_score,
-               ROW_NUMBER() OVER (
-                 PARTITION BY a.feed_id, ${partitionReadExpr}
-                 ORDER BY ${score} DESC,
-                          COALESCE(a.published_at, a.fetched_at) DESC,
-                          a.id DESC
-               ) AS feed_rank
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE ${whereClause}
-      ),
-      ordered AS (
-        SELECT id,
-               LAG(id) OVER (
-                 ORDER BY rank_score - MIN((feed_rank - 1) * 2.5, 15) DESC,
-                          COALESCE(published_at, fetched_at) DESC,
-                          id DESC
-               ) AS previous_id,
-               LEAD(id) OVER (
-                 ORDER BY rank_score - MIN((feed_rank - 1) * 2.5, 15) DESC,
-                          COALESCE(published_at, fetched_at) DESC,
-                          id DESC
-               ) AS next_id
-        FROM ranked_article_ids
-      )
-      SELECT previous_id, next_id FROM ordered WHERE id = ?
-    `,
-    )
-    .get(...partitionParams, ...whereParams, articleId) as
-    { previous_id: string | null; next_id: string | null } | undefined;
 
-  return {
-    previous: row?.previous_id ?? null,
-    next: row?.next_id ?? null,
-  };
+  return queryWindowNeighbors(db, {
+    withCtes: [buildFeedDiversityCte(whereClause, { partitionBy })],
+    fromClause: 'ranked_article_ids',
+    orderBy: diversifiedOrderByClause(),
+    params: [...partitionParams, ...whereParams],
+    articleId,
+  });
 }
 
 function queryFeedStreamNeighbors(
@@ -165,34 +111,12 @@ function queryFeedStreamNeighbors(
   },
 ): ArticleNeighbors {
   if (options.showHiddenContent) {
-    const row = db
-      .prepare(
-        `
-        WITH limited AS (
-          SELECT a.id
-          FROM articles a
-          JOIN feeds f ON f.id = a.feed_id
-          WHERE a.feed_id = ?
-            AND ${buildAutoHiddenWhereClause('a')}
-          ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.fetched_at DESC
-          LIMIT ?
-        ),
-        ordered AS (
-          SELECT id,
-                 LAG(id) OVER () AS previous_id,
-                 LEAD(id) OVER () AS next_id
-          FROM limited
-        )
-        SELECT previous_id, next_id FROM ordered WHERE id = ?
-      `,
-      )
-      .get(feedId, HIDDEN_FEED_CONTENT_LIMIT, articleId) as
-      { previous_id: string | null; next_id: string | null } | undefined;
-
-    return {
-      previous: row?.previous_id ?? null,
-      next: row?.next_id ?? null,
-    };
+    return queryWindowNeighbors(db, {
+      withCtes: [`limited AS (${buildAutoHiddenFeedQuery('a.id')})`],
+      fromClause: 'limited',
+      params: [feedId, HIDDEN_FEED_CONTENT_LIMIT],
+      articleId,
+    });
   }
 
   const whereParts = ['a.hidden = 0', 'a.feed_id = ?'];
@@ -202,65 +126,27 @@ function queryFeedStreamNeighbors(
     whereParams.push(articleId);
   }
 
-  const orderBy =
-    options.sort === 'newest'
-      ? 'COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC'
-      : options.sort === 'oldest'
-        ? 'COALESCE(a.published_at, a.fetched_at) ASC, a.id ASC'
-        : `${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC`;
-
-  const row = db
-    .prepare(
-      `
-      WITH ordered AS (
-        SELECT a.id,
-               LAG(a.id) OVER (ORDER BY ${orderBy}) AS previous_id,
-               LEAD(a.id) OVER (ORDER BY ${orderBy}) AS next_id
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE ${whereParts.join(' AND ')}
-      )
-      SELECT previous_id, next_id FROM ordered WHERE id = ?
-    `,
-    )
-    .get(...whereParams, articleId) as
-    { previous_id: string | null; next_id: string | null } | undefined;
-
-  return {
-    previous: row?.previous_id ?? null,
-    next: row?.next_id ?? null,
-  };
+  return queryWindowNeighbors(db, {
+    fromClause: 'articles a JOIN feeds f ON f.id = a.feed_id',
+    whereClause: whereParts.join(' AND '),
+    idColumn: 'a.id',
+    orderBy: buildFeedOrderByClause(options.sort, 'a'),
+    params: whereParams,
+    articleId,
+  });
 }
 
 function querySavedNeighbors(
   db: Database.Database,
   articleId: string,
 ): ArticleNeighbors {
-  const row = db
-    .prepare(
-      `
-      WITH ordered AS (
-        SELECT a.id,
-               LAG(a.id) OVER (
-                 ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
-               ) AS previous_id,
-               LEAD(a.id) OVER (
-                 ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
-               ) AS next_id
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE a.saved = 1
-      )
-      SELECT previous_id, next_id FROM ordered WHERE id = ?
-    `,
-    )
-    .get(articleId) as
-    { previous_id: string | null; next_id: string | null } | undefined;
-
-  return {
-    previous: row?.previous_id ?? null,
-    next: row?.next_id ?? null,
-  };
+  return queryWindowNeighbors(db, {
+    fromClause: 'articles a JOIN feeds f ON f.id = a.feed_id',
+    whereClause: 'a.saved = 1',
+    idColumn: 'a.id',
+    orderBy: 'COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC',
+    articleId,
+  });
 }
 
 function queryRecoveryNeighbors(
@@ -281,31 +167,15 @@ function queryRecoveryNeighbors(
     whereParams.push(options.feedId);
   }
 
-  const row = db
-    .prepare(
-      `
-      WITH ordered AS (
-        SELECT a.id,
-               LAG(a.id) OVER (
-                 ORDER BY COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) DESC, a.id DESC
-               ) AS previous_id,
-               LEAD(a.id) OVER (
-                 ORDER BY COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) DESC, a.id DESC
-               ) AS next_id
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE ${whereParts.join(' AND ')}
-      )
-      SELECT previous_id, next_id FROM ordered WHERE id = ?
-    `,
-    )
-    .get(...whereParams, articleId) as
-    { previous_id: string | null; next_id: string | null } | undefined;
-
-  return {
-    previous: row?.previous_id ?? null,
-    next: row?.next_id ?? null,
-  };
+  return queryWindowNeighbors(db, {
+    fromClause: 'articles a JOIN feeds f ON f.id = a.feed_id',
+    whereClause: whereParts.join(' AND '),
+    idColumn: 'a.id',
+    orderBy:
+      'COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) DESC, a.id DESC',
+    params: whereParams,
+    articleId,
+  });
 }
 
 export function resolveStreamNeighbors(
