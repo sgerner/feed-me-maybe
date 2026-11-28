@@ -635,7 +635,7 @@
           <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
             {#each feeds as feed, index (feed.id)}
               <div
-                class="glass-card glass-card-hover group flex min-h-44 flex-col p-4"
+                class="glass-card glass-card-hover group flex min-h-44 min-w-0 flex-col p-4"
                 in:fly={{
                   y: 8,
                   duration: 260,
@@ -689,7 +689,7 @@
                   >
                 </div>
 
-                <div class="mt-3">
+                <div class="my-3">
                   {#if editingCategoryFeedId === feed.id}
                     <form
                       class="flex items-center gap-2"
@@ -707,14 +707,14 @@
                       />
                       <button
                         type="submit"
-                        class="btn preset-filled-primary-500 px-2.5 py-1 text-xs"
+                        class="btn preset-filled-primary-500 min-h-6 min-w-6 px-2.5 py-1 text-xs"
                         disabled={savingCategory}
                       >
                         Save
                       </button>
                       <button
                         type="button"
-                        class="btn preset-tonal px-2.5 py-1 text-xs"
+                        class="btn preset-tonal min-h-6 min-w-6 px-2.5 py-1 text-xs"
                         onclick={cancelCategoryEdit}
                         disabled={savingCategory}
                       >
@@ -722,15 +722,17 @@
                       </button>
                     </form>
                   {:else}
-                    <div class="flex items-center justify-between text-xs">
-                      <span class="truncate text-surface-300">
+                    <div
+                      class="flex items-center justify-between gap-2 text-xs"
+                    >
+                      <span class="min-w-0 truncate text-surface-300">
                         Category: {feed.category?.trim() ||
                           'Unsorted'}{#if Number(feed.saved_count || 0) > 0}
                           · {feed.saved_count} saved{/if}
                       </span>
                       <button
                         type="button"
-                        class="text-primary-300 hover:underline"
+                        class="btn preset-tonal inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center px-2.5 py-1 text-xs"
                         onclick={() => startCategoryEdit(feed)}
                       >
                         Edit category
