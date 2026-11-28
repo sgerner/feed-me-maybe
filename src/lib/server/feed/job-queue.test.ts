@@ -1950,4 +1950,128 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('caps provider cooldowns, job retries, and stale multi-year schedules at MAX_RETRY_DELAY_MS', async () => {
+    const {
+      AI_PROCESS_JOB_TYPE,
+      JEV_PROCESS_JOB_TYPE,
+      MAX_RETRY_DELAY_MS,
+      enqueueAiProcess,
+      enqueueFeedFetch,
+      getJob,
+      getNextQueuedJobAt,
+      getProviderCooldown,
+      runDueJobs,
+      setProviderCooldown,
+    } = await import('./job-queue');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const ingester = await import('./ingester');
+    const db = getDb();
+    const now = 1_795_375_669_000;
+    const year2083 = 3_590_751_278_000;
+
+    // 1. setProviderCooldown clamps new and existing oversized app_settings rows
+    setProviderCooldown(AI_PROCESS_JOB_TYPE, year2083, now);
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('provider_cooldown_jev_process', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(String(year2083), now);
+    setProviderCooldown(JEV_PROCESS_JOB_TYPE, now + 60_000, now);
+    expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+
+    // 2. getProviderCooldown self-heals stale multi-year rows on read so they expire after 1 hour
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('provider_cooldown_ai_process', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(String(year2083), now);
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+    expect(
+      getProviderCooldown(
+        AI_PROCESS_JOB_TYPE,
+        db,
+        now + MAX_RETRY_DELAY_MS + 1,
+      ),
+    ).toBeLessThanOrEqual(now + MAX_RETRY_DELAY_MS);
+
+    // Reset cooldowns to test runDueJobs / failOrRetryJob 1-hour cap
+    db.prepare(
+      "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'",
+    ).run();
+
+    // 3. runDueJobs caps AI provider rejection retryAt, scheduled_at, and jobs.result.retryAt at 1 hour
+    aiMocks.processArticle
+      .mockRejectedValueOnce(
+        new ProviderHttpError('Rate limited until 2083', 429, year2083),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    const aiJob = enqueueAiProcess('capped-ai-article', { now })!;
+    expect(await runDueJobs({ now, maxJobs: 2 })).toMatchObject({
+      processed: 1,
+      retried: 1,
+    });
+    expect(getJob(aiJob.id)).toMatchObject({
+      status: 'queued',
+      scheduledAt: now + MAX_RETRY_DELAY_MS,
+      result: { retryAt: now + MAX_RETRY_DELAY_MS },
+    });
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+    expect(getNextQueuedJobAt(now)).toBe(now + MAX_RETRY_DELAY_MS);
+
+    // Resumes right after the 1-hour cap expires
+    expect(
+      await runDueJobs({ now: now + MAX_RETRY_DELAY_MS + 1, maxJobs: 2 }),
+    ).toMatchObject({
+      processed: 1,
+      completed: 1,
+    });
+    expect(getJob(aiJob.id)?.status).toBe('completed');
+
+    // 4. Stale multi-year jobs.result.retryAt and scheduled_at self-heal on enqueueJob force refresh
+    const ingestSpy = vi.spyOn(ingester, 'ingestFeed').mockResolvedValueOnce({
+      success: false,
+      articlesFound: 0,
+      articlesNew: 0,
+      error: 'Upstream 429',
+      retryAt: year2083,
+    });
+    try {
+      const feedJob = enqueueFeedFetch('feed-capped', { now });
+      await runDueJobs({ now, maxJobs: 1 });
+      expect(getJob(feedJob.id)).toMatchObject({
+        scheduledAt: now + MAX_RETRY_DELAY_MS,
+        result: { retryAt: now + MAX_RETRY_DELAY_MS },
+      });
+
+      // Inject a pre-existing stale multi-year row directly into SQLite
+      db.prepare(
+        'UPDATE jobs SET scheduled_at = ?, result = ? WHERE id = ?',
+      ).run(year2083, JSON.stringify({ retryAt: year2083 }), feedJob.id);
+
+      const healed = enqueueFeedFetch('feed-capped', {
+        force: true,
+        now: now + 5_000,
+      });
+      expect(healed.scheduledAt).toBe(now + 5_000 + MAX_RETRY_DELAY_MS);
+      expect(healed.result).toEqual({
+        retryAt: now + 5_000 + MAX_RETRY_DELAY_MS,
+      });
+    } finally {
+      ingestSpy.mockRestore();
+    }
+  });
 });

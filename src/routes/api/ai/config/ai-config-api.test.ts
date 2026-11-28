@@ -405,5 +405,26 @@ describe('AI configuration API', () => {
     expect(status.aiJobCounts.queued).toBe(1);
     expect(status.analysisCounts.pending).toBe(1);
     expect(status.oldestQueuedJobAt).toBeTypeOf('number');
+
+    const { MAX_RETRY_DELAY_MS } =
+      await import('#lib/server/feed/job-queue.ts');
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('provider_cooldown_ai_process', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run('3590751278000', now);
+
+    const beforeGet = Date.now();
+    const boundedStatus = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(boundedStatus.aiCooldownUntil).toBeGreaterThanOrEqual(
+      beforeGet + MAX_RETRY_DELAY_MS,
+    );
+    expect(boundedStatus.aiCooldownUntil).toBeLessThanOrEqual(
+      Date.now() + MAX_RETRY_DELAY_MS,
+    );
   });
 });

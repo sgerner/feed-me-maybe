@@ -1148,7 +1148,7 @@ async function buildWeeklyDigestRaw(
   if (
     digestClient &&
     corpus.length > 0 &&
-    getProviderCooldown(AI_PROCESS_JOB_TYPE) <= now
+    getProviderCooldown(AI_PROCESS_JOB_TYPE, undefined, now) <= now
   ) {
     try {
       const { prompt, includedArticleIds } = buildWeeklyDigestPromptResult(
@@ -1189,8 +1189,8 @@ async function buildWeeklyDigestRaw(
       ) {
         setProviderCooldown(
           AI_PROCESS_JOB_TYPE,
-          Math.max(Date.now() + 60_000, error.retryAt ?? 0),
-          Date.now(),
+          Math.max(now + 60_000, error.retryAt ?? 0),
+          now,
         );
       }
       console.warn(

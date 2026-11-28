@@ -234,6 +234,36 @@ function getPayloadId(row: RawJobRow, key: string): string | null {
   return typeof value === 'string' && value ? value : null;
 }
 
+function clampQueuedJobSchedules(
+  db: ReturnType<typeof getDb>,
+  now: number,
+): void {
+  const maxRetryAt = now + MAX_RETRY_DELAY_MS;
+  db.prepare(
+    `
+      UPDATE jobs
+      SET scheduled_at = CASE
+            WHEN scheduled_at > ? THEN ?
+            ELSE scheduled_at
+          END,
+          result = CASE
+            WHEN json_valid(result) = 1
+              AND CAST(json_extract(result, '$.retryAt') AS INTEGER) > ?
+            THEN json_set(result, '$.retryAt', ?)
+            ELSE result
+          END
+      WHERE status = 'queued'
+        AND (
+          scheduled_at > ?
+          OR (
+            json_valid(result) = 1
+            AND CAST(json_extract(result, '$.retryAt') AS INTEGER) > ?
+          )
+        )
+    `,
+  ).run(maxRetryAt, maxRetryAt, maxRetryAt, maxRetryAt, maxRetryAt, maxRetryAt);
+}
+
 function recoverProcessingJobsInternal(
   now: number,
   options: { ignoreLease: boolean },
@@ -242,6 +272,7 @@ function recoverProcessingJobsInternal(
   const db = getDb();
   const recovered = db
     .transaction(() => {
+      clampQueuedJobSchedules(db, now);
       const candidates = db
         .prepare(
           `
@@ -488,8 +519,13 @@ function enqueueJob(
   const db = getDb();
   const now = options.now ?? Date.now();
   const maxAttempts = options.maxAttempts ?? 3;
+  const maxScheduledAt = now + MAX_RETRY_DELAY_MS;
   const scheduledAt =
-    options.scheduledAt === undefined ? now : options.scheduledAt;
+    options.scheduledAt === undefined
+      ? now
+      : options.scheduledAt === null
+        ? null
+        : Math.min(options.scheduledAt, maxScheduledAt);
 
   const enqueueTx = db.transaction(() => {
     const forceRefresh =
@@ -505,7 +541,25 @@ function enqueueJob(
         db.prepare(
           `
             UPDATE jobs
-            SET scheduled_at = MAX(MIN(COALESCE(scheduled_at, ?), ?), COALESCE(json_extract(result, '$.retryAt'), 0)),
+            SET scheduled_at = MIN(
+                  MAX(
+                    MIN(COALESCE(scheduled_at, ?), ?),
+                    COALESCE(
+                      CASE
+                        WHEN json_valid(result) = 1
+                        THEN CAST(json_extract(result, '$.retryAt') AS INTEGER)
+                      END,
+                      0
+                    )
+                  ),
+                  ?
+                ),
+                result = CASE
+                  WHEN json_valid(result) = 1
+                    AND CAST(json_extract(result, '$.retryAt') AS INTEGER) > ?
+                  THEN json_set(result, '$.retryAt', ?)
+                  ELSE result
+                END,
                 error_message = '',
                 payload = CASE
                   WHEN ? = 1 THEN json_set(payload, '$.force', json('true'))
@@ -517,8 +571,39 @@ function enqueueJob(
         ).run(
           scheduledAt,
           scheduledAt,
+          maxScheduledAt,
+          maxScheduledAt,
+          maxScheduledAt,
           forceRefresh ? 1 : 0,
           explicitJevRefresh ? 1 : 0,
+          existingQueued.id,
+        );
+      } else if (
+        (existingQueued.scheduledAt !== null &&
+          existingQueued.scheduledAt > maxScheduledAt) ||
+        (typeof existingQueued.result.retryAt === 'number' &&
+          existingQueued.result.retryAt > maxScheduledAt)
+      ) {
+        db.prepare(
+          `
+            UPDATE jobs
+            SET scheduled_at = CASE
+                  WHEN scheduled_at > ? THEN ?
+                  ELSE scheduled_at
+                END,
+                result = CASE
+                  WHEN json_valid(result) = 1
+                    AND CAST(json_extract(result, '$.retryAt') AS INTEGER) > ?
+                  THEN json_set(result, '$.retryAt', ?)
+                  ELSE result
+                END
+            WHERE id = ? AND status = 'queued'
+          `,
+        ).run(
+          maxScheduledAt,
+          maxScheduledAt,
+          maxScheduledAt,
+          maxScheduledAt,
           existingQueued.id,
         );
       }
@@ -1224,13 +1309,31 @@ export function cancelQueuedWorkForClearedArticles(
   return jobResult.changes + refreshResult.changes;
 }
 
-export function getProviderCooldown(type: string, db = getDb()): number {
+export function getProviderCooldown(
+  type: string,
+  dbOrNow?: ReturnType<typeof getDb> | number,
+  maybeNow?: number,
+): number {
+  const db =
+    typeof dbOrNow === 'number' || dbOrNow === undefined ? getDb() : dbOrNow;
+  const now = typeof dbOrNow === 'number' ? dbOrNow : (maybeNow ?? Date.now());
+  const key = `provider_cooldown_${type}`;
   const row = db
     .prepare(
       'SELECT CAST(value AS INTEGER) AS due FROM app_settings WHERE key = ?',
     )
-    .get(`provider_cooldown_${type}`) as { due: number } | undefined;
-  return row?.due ?? 0;
+    .get(key) as { due: number } | undefined;
+  const due = Number(row?.due ?? 0);
+  if (!Number.isFinite(due) || due <= 0) return 0;
+  const maxDue = now + MAX_RETRY_DELAY_MS;
+  if (due > maxDue) {
+    const updateStmt = db.prepare(
+      'UPDATE app_settings SET value = ?, updated_at = ? WHERE key = ?',
+    ) as { run?: (...args: unknown[]) => unknown } | undefined;
+    updateStmt?.run?.(String(maxDue), now, key);
+    return maxDue;
+  }
+  return due;
 }
 
 export function setProviderCooldown(
@@ -1238,21 +1341,25 @@ export function setProviderCooldown(
   retryAt: number,
   now = Date.now(),
 ): void {
+  if (!Number.isFinite(retryAt) || retryAt <= 0) return;
+  const maxRetryAt = now + MAX_RETRY_DELAY_MS;
+  const boundedRetryAt = Math.min(Math.round(retryAt), maxRetryAt);
   getDb()
     .prepare(
       `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET
-       value = MAX(CAST(app_settings.value AS INTEGER), CAST(excluded.value AS INTEGER)),
+       value = CAST(MIN(MAX(CAST(app_settings.value AS INTEGER), CAST(excluded.value AS INTEGER)), ?) AS TEXT),
        updated_at = excluded.updated_at`,
     )
-    .run(`provider_cooldown_${type}`, String(retryAt), now);
+    .run(`provider_cooldown_${type}`, String(boundedRetryAt), now, maxRetryAt);
 }
 
 export function getNextQueuedJobAt(now = Date.now()): number | null {
   const db = getDb();
+  clampQueuedJobSchedules(db, now);
   const rankingProviderConfigured = isRankingProviderConfigured();
   const aiConfigured = isAiProcessingConfigured();
-  const jevCooldown = getProviderCooldown(JEV_PROCESS_JOB_TYPE, db);
+  const jevCooldown = getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now);
   const row = db
     .prepare(
       `
@@ -1330,7 +1437,7 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
       `,
     )
     .get(
-      getProviderCooldown(AI_PROCESS_JOB_TYPE, db),
+      getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now),
       jevCooldown,
       rankingProviderConfigured ? 1 : 0,
       JEV_PROCESS_JOB_TYPE,
@@ -1502,14 +1609,16 @@ function claimNextJob(
       )
       .get(
         now,
-        allowJev && getProviderCooldown(JEV_PROCESS_JOB_TYPE) <= now ? 1 : 0,
+        allowJev && getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now) <= now
+          ? 1
+          : 0,
         JEV_PROCESS_JOB_TYPE,
         allowFeed ? 1 : 0,
         FEED_FETCH_JOB_TYPE,
         allowCrawl ? 1 : 0,
         ARTICLE_CRAWL_JOB_TYPE,
         allowAi &&
-          getProviderCooldown(AI_PROCESS_JOB_TYPE) <= now &&
+          getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) <= now &&
           isAiProcessingConfigured()
           ? 1
           : 0,
@@ -1588,6 +1697,7 @@ function failOrRetryJob(
       : String(error || 'Unknown job error');
   const cause = error instanceof Error ? error.cause : undefined;
   const providerRejection = error instanceof ProviderHttpError ? error : cause;
+  const maxRetryAt = now + MAX_RETRY_DELAY_MS;
   if (
     (job.type === AI_PROCESS_JOB_TYPE || job.type === JEV_PROCESS_JOB_TYPE) &&
     providerRejection instanceof ProviderHttpError &&
@@ -1595,7 +1705,10 @@ function failOrRetryJob(
   ) {
     setProviderCooldown(
       job.type,
-      Math.max(now + 60_000, providerRejection.retryAt ?? 0),
+      Math.min(
+        Math.max(now + 60_000, providerRejection.retryAt ?? 0),
+        maxRetryAt,
+      ),
       now,
     );
   }
@@ -1628,10 +1741,14 @@ function failOrRetryJob(
       ? providerRejection.retryAt
       : undefined;
   const feedRetryAt = error instanceof FeedJobError ? error.retryAt : undefined;
-  const effectiveRetryAt = retryAt ?? feedRetryAt;
-  const scheduledAt = Math.max(
-    now + getRetryDelayMs(job.attempts),
-    effectiveRetryAt ?? 0,
+  const rawRetryAt = retryAt ?? feedRetryAt;
+  const effectiveRetryAt =
+    rawRetryAt !== undefined && Number.isFinite(rawRetryAt) && rawRetryAt > 0
+      ? Math.min(Math.round(rawRetryAt), maxRetryAt)
+      : undefined;
+  const scheduledAt = Math.min(
+    Math.max(now + getRetryDelayMs(job.attempts), effectiveRetryAt ?? 0),
+    maxRetryAt,
   );
   db.prepare(
     `

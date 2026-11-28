@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAiClient } from './client';
+import {
+  DEFAULT_MAX_RETRY_DELAY_MS,
+  retryAtFromHeader,
+} from './provider-error';
 
 const validAnalysis = {
   summary: 'A concise article summary.',
@@ -76,6 +80,96 @@ describe('AI provider network restrictions', () => {
       .catch((error) => error);
     expect(error.retryAt).toBeGreaterThanOrEqual(before + 90_000);
     expect(error.retryAt).toBeLessThanOrEqual(Date.now() + 90_000);
+  });
+
+  it('normalizes decimal, padded, duplicate, HTTP-date, and epoch-second Retry-After headers with a 1-hour cap', async () => {
+    const now = Date.parse('2026-11-22T19:27:49.000Z'); // 1795375669000
+
+    expect(retryAtFromHeader('120.5', now)).toBe(now + 120_500);
+    expect(retryAtFromHeader('  90  ', now)).toBe(now + 90_000);
+    expect(retryAtFromHeader('0', now)).toBe(now);
+    expect(retryAtFromHeader('0.0', now)).toBe(now);
+    expect(retryAtFromHeader('60, 120.5', now)).toBe(now + 120_500);
+    expect(retryAtFromHeader('120, 60', now)).toBe(now + 120_000);
+
+    // IMF-fixdate HTTP-dates (including commas and duplicate headers)
+    expect(retryAtFromHeader('Sun, 22 Nov 2026 19:28:49 GMT', now)).toBe(
+      now + 60_000,
+    );
+    expect(
+      retryAtFromHeader(
+        'Sun, 22 Nov 2026 19:28:49 GMT, Sun, 22 Nov 2026 19:30:00 GMT',
+        now,
+      ),
+    ).toBe(Date.parse('2026-11-22T19:30:00.000Z'));
+
+    // 10-digit Unix epoch seconds (e.g. X-RateLimit-Reset style values)
+    expect(retryAtFromHeader('1795375729', now)).toBe(now + 60_000);
+    expect(retryAtFromHeader('1795375729.5', now)).toBe(now + 60_500);
+
+    // Clamps delays, HTTP-dates, and epoch seconds exceeding maxDelayMs (1 hour)
+    expect(retryAtFromHeader('86400', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(retryAtFromHeader('Mon, 23 Nov 2026 19:27:49 GMT', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(retryAtFromHeader('2500000000', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+
+    // Rejects negative, past, or malformed Retry-After headers
+    expect(retryAtFromHeader(null, now)).toBeUndefined();
+    expect(retryAtFromHeader('   ', now)).toBeUndefined();
+    expect(retryAtFromHeader('-5', now)).toBeUndefined();
+    expect(retryAtFromHeader('+10', now)).toBeUndefined();
+    expect(retryAtFromHeader('120.5.1', now)).toBeUndefined();
+    expect(retryAtFromHeader('invalid', now)).toBeUndefined();
+    expect(retryAtFromHeader('HTTP 2099', now)).toBeUndefined();
+    expect(
+      retryAtFromHeader('Sun, 22 Nov 2026 19:26:49 GMT', now),
+    ).toBeUndefined();
+    expect(retryAtFromHeader('1795375600', now)).toBeUndefined();
+
+    // End-to-end through createAiClient: decimal and oversized epoch-second headers
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('Rate limited', {
+          status: 429,
+          headers: { 'retry-after': '120.5' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('Rate limited', {
+          status: 429,
+          headers: { 'retry-after': '2500000000' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'test',
+    });
+
+    const beforeDecimal = Date.now();
+    const decimalErr = await client
+      .summarizeArticle('article text')
+      .catch((err) => err);
+    expect(decimalErr.retryAt).toBeGreaterThanOrEqual(beforeDecimal + 120_500);
+    expect(decimalErr.retryAt).toBeLessThanOrEqual(Date.now() + 120_500);
+
+    const beforeEpoch = Date.now();
+    const epochErr = await client
+      .summarizeArticle('article text')
+      .catch((err) => err);
+    expect(epochErr.retryAt).toBeGreaterThanOrEqual(
+      beforeEpoch + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(epochErr.retryAt).toBeLessThanOrEqual(
+      Date.now() + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
   });
 
   it('repairs trailing commas without changing quoted content', async () => {
