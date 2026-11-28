@@ -2007,7 +2007,7 @@ describe('feed job queue', () => {
     const slowCrawlIds: string[] = [];
     for (let i = 1; i <= 30; i += 1) {
       const id = `slow-a-art-${i}`;
-      const ts = now - 100 + i;
+      const ts = now - 200 + i;
       insertArticle.run(
         id,
         'feed-slow-a',
@@ -2034,7 +2034,7 @@ describe('feed job queue', () => {
     }> = [];
     for (let i = 1; i <= 2; i += 1) {
       const id = `healthy-b-art-${i}`;
-      const ts = now + i;
+      const ts = now - 50 + i;
       insertArticle.run(
         id,
         'feed-healthy-b',
@@ -2231,7 +2231,7 @@ describe('feed job queue', () => {
     for (const [idx, feedId] of (
       ['feed-rr-b', 'feed-rr-c', 'feed-rr-d'] as const
     ).entries()) {
-      const ts = now + idx + 1;
+      const ts = now - 100 + idx + 1;
       const artId = `${feedId}-1`;
       insertArticle.run(
         artId,
@@ -2282,23 +2282,24 @@ describe('feed job queue', () => {
     }
 
     // Per-batch per-feed cap when contended: fast Feed A (2ms) cannot exhaust maxJobs=4 while slower Feed B (35ms) has 2 crawls
+    const capNow = Date.now();
     db.prepare(
       'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?), (?, ?, ?, 1, 1, ?, ?)',
     ).run(
       'feed-fast-cap',
       'https://fast-cap.example/rss',
       'Fast',
-      now,
-      now,
+      capNow,
+      capNow,
       'feed-slow-cap',
       'https://slow-cap.example/rss',
       'Slow',
-      now,
-      now,
+      capNow,
+      capNow,
     );
     const fastCrawlIds: string[] = [];
     for (let i = 1; i <= 6; i += 1) {
-      const ts = now + 100 + i;
+      const ts = capNow - 200 + i;
       insertArticle.run(
         `fast-cap-${i}`,
         'feed-fast-cap',
@@ -2317,7 +2318,7 @@ describe('feed job queue', () => {
     }
     const slowCapJobs: string[] = [];
     for (let i = 1; i <= 2; i += 1) {
-      const ts = now + 200 + i;
+      const ts = capNow - 100 + i;
       insertArticle.run(
         `slow-cap-${i}`,
         'feed-slow-cap',
