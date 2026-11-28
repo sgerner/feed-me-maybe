@@ -61,6 +61,7 @@ export interface FetchedItem {
 }
 
 const RAW_FETCHED_BODIES = Symbol.for('feed-me-maybe.raw-fetched-bodies');
+const MAX_AUTHOR_LENGTH = 512;
 
 export type RawFetchedBodies = {
   rawSummary: string;
@@ -523,7 +524,10 @@ function parseAtom(xml: string, baseUrl: string) {
         title: atomPlainText(entry, 'title'),
         link: link(entry),
         baseUrl: entryDeclaredBase,
-        author: authors.map((author) => text(author, 'name')).find(Boolean),
+        author: authors
+          .map((author) => text(author, 'name'))
+          .find(Boolean)
+          ?.slice(0, MAX_AUTHOR_LENGTH),
         summary: summaryValue,
         summaryBase,
         content: content.value,
@@ -567,6 +571,8 @@ function parseJsonFeed(source: string) {
       const author = (
         Array.isArray(item.authors) ? item.authors[0] : item.author
       ) as { name?: unknown } | undefined;
+      const authorName =
+        coerceText(author?.name).slice(0, MAX_AUTHOR_LENGTH) || undefined;
       const date = [item.date_published, item.date_modified].find(
         (value) =>
           typeof value === 'string' && Number.isFinite(Date.parse(value)),
@@ -585,7 +591,7 @@ function parseJsonFeed(source: string) {
           link: item.url || item.external_url,
           externalUrl: item.external_url,
           title: item.title,
-          author: author?.name,
+          author: authorName,
           summary: derivedSummary,
           content: contentHtmlRaw || htmlText(contentTextRaw),
           mediaContent: { url: item.image || item.banner_image },
@@ -944,10 +950,11 @@ export async function fetchFeed(
             url: safeUrl,
             title: coerceText(item.title) || 'Untitled',
             author:
-              coerceText(item.creator) ||
-              coerceText(item.author) ||
-              coerceText(item['dc:creator']) ||
-              undefined,
+              (
+                coerceText(item.creator) ||
+                coerceText(item.author) ||
+                coerceText(item['dc:creator'])
+              ).slice(0, MAX_AUTHOR_LENGTH) || undefined,
             imageUrl: safeImageUrl || undefined,
             externalUrl:
               externalUrl && externalUrl !== safeUrl ? externalUrl : undefined,
