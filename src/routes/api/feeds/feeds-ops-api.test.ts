@@ -691,4 +691,222 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
   });
+
+  it('retires Retry-After-locked queued feed_fetch jobs on use_proxy or batch enable so fresh fetches run immediately', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: batchPost } = await import('./batch/+server');
+    const db = getDb();
+    const now = Date.now();
+    const lockedUntil = now + 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      "INSERT INTO feeds (id, url, enabled, use_proxy, error_count, last_error, last_fetch_status, created_at, updated_at) VALUES (?, ?, 1, 0, 1, 'HTTP error 429', 'error', ?, ?), (?, ?, 0, 0, 1, 'HTTP error 429', 'error', ?, ?)",
+    ).run(
+      'feed-proxy-unlock',
+      'https://proxy-unlock.example/rss',
+      now,
+      now,
+      'feed-batch-unlock',
+      'https://batch-unlock.example/rss',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('locked-proxy-job', 'feed_fetch', 'queued', ?, ?, 'HTTP error 429', 1, 4, ?, ?),
+              ('locked-batch-job', 'feed_fetch', 'queued', ?, ?, 'HTTP error 429', 2, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-proxy-unlock' }),
+      JSON.stringify({ retryAt: lockedUntil }),
+      lockedUntil,
+      now,
+      JSON.stringify({ feedId: 'feed-batch-unlock' }),
+      JSON.stringify({ retryAt: lockedUntil }),
+      lockedUntil,
+      now,
+    );
+
+    const patchRes = await PATCH(
+      requestEvent('PATCH', { use_proxy: true }, { id: 'feed-proxy-unlock' }),
+    );
+    expect(patchRes.status).toBe(200);
+
+    const oldProxyJob = db
+      .prepare('SELECT status, scheduled_at FROM jobs WHERE id = ?')
+      .get('locked-proxy-job') as {
+      status: string;
+      scheduled_at: number | null;
+    };
+    expect(oldProxyJob).toEqual({ status: 'completed', scheduled_at: null });
+
+    const newProxyJob = db
+      .prepare(
+        "SELECT id, attempts, scheduled_at FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'feed-proxy-unlock'",
+      )
+      .get() as { id: string; attempts: number; scheduled_at: number };
+    expect(newProxyJob.id).not.toBe('locked-proxy-job');
+    expect(newProxyJob.attempts).toBe(0);
+    expect(newProxyJob.scheduled_at).toBeLessThanOrEqual(Date.now());
+
+    const batchRes = await batchPost(
+      requestEvent('POST', {
+        feedIds: ['feed-batch-unlock'],
+        action: 'enable',
+      }),
+    );
+    expect(batchRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT status FROM jobs WHERE id = ?')
+        .pluck()
+        .get('locked-batch-job'),
+    ).toBe('completed');
+    const newBatchJob = db
+      .prepare(
+        "SELECT id, attempts, scheduled_at FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'feed-batch-unlock'",
+      )
+      .get() as { id: string; attempts: number; scheduled_at: number };
+    expect(newBatchJob.id).not.toBe('locked-batch-job');
+    expect(newBatchJob.attempts).toBe(0);
+    expect(newBatchJob.scheduled_at).toBeLessThanOrEqual(Date.now());
+  });
+
+  it('blocks paused manual refresh, skips article commits and clears conditional headers on paused URL edits, and blocks paused live article ID fetches while keeping archive pagination', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: refreshOne } = await import('./[id]/refresh/+server');
+    const { GET: getArticles } = await import('../articles/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, etag, last_modified_header, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)',
+    ).run(
+      'feed-paused-lifecycle',
+      'https://paused-old.example/rss',
+      'Old Paused Feed',
+      '"old-etag"',
+      'Mon, 01 Jan 2026 00:00:00 GMT',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'archived-art-1',
+      'feed-paused-lifecycle',
+      'https://paused-old.example/1',
+      'Historical Archived Post',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('paused-queued-fetch', 'feed_fetch', 'queued', ?, 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-paused-lifecycle' }),
+      now + 30_000,
+      now,
+    );
+
+    // Pause feed -> deletes queued feed_fetch row
+    const pauseRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { enabled: false },
+        { id: 'feed-paused-lifecycle' },
+      ),
+    );
+    expect(pauseRes.status).toBe(200);
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'paused-queued-fetch'").get(),
+    ).toBeUndefined();
+
+    // Refreshing paused feed returns 409, queues 0 jobs, calls fetchFeed 0 times
+    const refreshRes = await refreshOne(
+      requestEvent('POST', { force: true }, { id: 'feed-paused-lifecycle' }),
+    );
+    expect(refreshRes.status).toBe(409);
+    expect(await refreshRes.json()).toMatchObject({
+      queued: false,
+      skipped: true,
+      reason: 'feed_disabled',
+      job: null,
+    });
+    expect(fetcherMocks.fetchFeed).not.toHaveBeenCalled();
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND json_extract(payload, '$.feedId') = 'feed-paused-lifecycle'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // Editing URL on paused feed updates metadata, clears etag/last_modified_header, and inserts 0 new articles
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://paused-new.example/feed.xml',
+      title: 'Updated Paused Title',
+      description: 'Updated Paused Desc',
+      link: 'https://paused-new.example',
+      etag: '"new-etag"',
+      lastModified: 'Tue, 02 Jan 2026 00:00:00 GMT',
+      items: [
+        {
+          guid: 'live-leak-1',
+          url: 'https://paused-new.example/leak',
+          title: 'Should Not Insert While Paused',
+          categories: [],
+        },
+      ],
+    });
+
+    const editPausedUrl = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'https://paused-new.example/feed.xml' },
+        { id: 'feed-paused-lifecycle' },
+      ),
+    );
+    expect(editPausedUrl.status).toBe(200);
+    const editedFeed = (await editPausedUrl.json()).feed;
+    expect(editedFeed).toMatchObject({
+      url: 'https://paused-new.example/feed.xml',
+      title: 'Updated Paused Title',
+      description: 'Updated Paused Desc',
+      enabled: 0,
+      etag: null,
+      last_modified_header: null,
+    });
+    expect(
+      db
+        .prepare('SELECT id FROM articles WHERE feed_id = ?')
+        .pluck()
+        .all('feed-paused-lifecycle'),
+    ).toEqual(['archived-art-1']);
+
+    // Live SSE ID lookup (isArticleIdRequest) requires f.enabled = 1 -> returns []
+    const liveIdRes = await getArticles({
+      locals: { sessionId: 'session-1' },
+      url: new URL(
+        'http://localhost/api/articles?feedId=feed-paused-lifecycle&id=archived-art-1',
+      ),
+    } as never);
+    expect((await liveIdRes.json()).articles).toEqual([]);
+
+    // Historical archive pagination (without id) still returns archived articles for paused feed
+    const archiveRes = await getArticles({
+      locals: { sessionId: 'session-1' },
+      url: new URL(
+        'http://localhost/api/articles?feedId=feed-paused-lifecycle',
+      ),
+    } as never);
+    expect((await archiveRes.json()).articles).toMatchObject([
+      { id: 'archived-art-1', title: 'Historical Archived Post' },
+    ]);
+  });
 });

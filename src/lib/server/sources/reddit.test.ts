@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { fetchFeed } from '#lib/server/feed/fetcher.ts';
+import { fetchFeed, MAX_RETRY_AFTER_MS } from '#lib/server/feed/fetcher.ts';
 import {
   isRedditUrl,
   normalizeRedditUrl,
@@ -592,5 +592,41 @@ describe('fetchRedditSource', () => {
 
     expect(result.success).toBe(false);
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('caps Reddit Retry-After at 24 hours and ignores past Retry-After dates', async () => {
+    vi.mocked(fetchFeed).mockResolvedValue({
+      success: false,
+      items: [],
+      error: 'HTTP error 429',
+    });
+
+    const before = Date.now();
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 429,
+      headers: new Headers({ 'retry-after': String(30 * 86_400) }),
+      text: async () => '',
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    const source = normalizeRedditUrl('https://reddit.com/r/test');
+    const capped = await fetchRedditSource(source);
+    const after = Date.now();
+    expect(capped.httpStatus).toBe(429);
+    expect(capped.retryAt).toBeGreaterThanOrEqual(before + MAX_RETRY_AFTER_MS);
+    expect(capped.retryAt).toBeLessThanOrEqual(after + MAX_RETRY_AFTER_MS);
+
+    mockFetch.mockResolvedValue({
+      ok: false,
+      status: 503,
+      headers: new Headers({
+        'retry-after': new Date(before - 60_000).toUTCString(),
+      }),
+      text: async () => '',
+    });
+    const past = await fetchRedditSource(source);
+    expect(past.httpStatus).toBe(503);
+    expect(past.retryAt).toBeUndefined();
   });
 });

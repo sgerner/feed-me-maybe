@@ -113,7 +113,7 @@ export const load: PageServerLoad = async ({ locals }) => {
   const failingFeeds = db
     .prepare(
       `SELECT id, title, last_error, error_count
-     FROM feeds WHERE enabled = 1 AND error_count > 0
+     FROM feeds WHERE enabled = 1 AND (error_count > 0 OR last_fetch_status = 'error')
      ORDER BY error_count DESC, id LIMIT 25`,
     )
     .all() as Array<{

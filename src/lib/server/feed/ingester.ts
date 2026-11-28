@@ -330,7 +330,15 @@ export async function ingestFeed(
         'UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ?',
       ).run('error', fetchResult.error || 'Unknown error', Date.now(), logId);
       db.prepare(
-        "UPDATE feeds SET last_fetch_status = 'error', last_error = ?, error_count = COALESCE(error_count, 0) + ?, updated_at = ? WHERE id = ?",
+        `UPDATE feeds
+         SET last_fetch_status = 'error',
+             last_error = ?,
+             error_count = CASE
+               WHEN COALESCE(error_count, 0) = 0 THEN 1
+               ELSE COALESCE(error_count, 0) + ?
+             END,
+             updated_at = ?
+         WHERE id = ?`,
       ).run(
         fetchResult.error || 'Unknown error',
         options.countFailure === false ? 0 : 1,
@@ -375,7 +383,15 @@ export async function ingestFeed(
       'UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ?',
     ).run('error', errorMessage, Date.now(), logId);
     db.prepare(
-      "UPDATE feeds SET last_fetch_status = 'error', last_error = ?, error_count = COALESCE(error_count, 0) + ?, updated_at = ? WHERE id = ?",
+      `UPDATE feeds
+       SET last_fetch_status = 'error',
+           last_error = ?,
+           error_count = CASE
+             WHEN COALESCE(error_count, 0) = 0 THEN 1
+             ELSE COALESCE(error_count, 0) + ?
+           END,
+           updated_at = ?
+       WHERE id = ?`,
     ).run(
       errorMessage,
       options.countFailure === false ? 0 : 1,
@@ -437,21 +453,51 @@ export function commitFetchedFeedResult(options: {
   const webhookArticles: Record<string, unknown>[] = [];
   const aiQueuedArticleIds = new Set<string>();
   const rankingArticleIds = new Set<string>();
-  const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
-  const feedCrawlConfig = hasFeedColumn('fetch_full_text')
-    ? (db
-        .prepare('SELECT enabled, fetch_full_text FROM feeds WHERE id = ?')
-        .get(feedId) as
-        { enabled: number | null; fetch_full_text: number | null } | undefined)
-    : undefined;
+  const feedCrawlConfig = (
+    hasFeedColumn('fetch_full_text')
+      ? db
+          .prepare('SELECT enabled, fetch_full_text FROM feeds WHERE id = ?')
+          .get(feedId)
+      : db.prepare('SELECT enabled FROM feeds WHERE id = ?').get(feedId)
+  ) as { enabled: number | null; fetch_full_text?: number | null } | undefined;
+  if (!feedCrawlConfig || !feedCrawlConfig.enabled) {
+    if (options.logId) {
+      db.prepare(
+        'UPDATE feed_fetch_logs SET status = ?, articles_found = 0, articles_new = 0, completed_at = ? WHERE id = ?',
+      ).run('success', Date.now(), options.logId);
+    }
+    return {
+      success: true,
+      articlesFound: 0,
+      articlesNew: 0,
+      skipped: true,
+      status: 'completed',
+    };
+  }
+  const queueAi =
+    fetchResult.items.length > 0 &&
+    Boolean(feedCrawlConfig.enabled) &&
+    isAiProcessingConfigured();
   const queueFullTextCrawl = Boolean(
     fetchResult.items.length > 0 &&
-    feedCrawlConfig?.enabled &&
-    feedCrawlConfig?.fetch_full_text,
+    feedCrawlConfig.enabled &&
+    feedCrawlConfig.fetch_full_text,
   );
 
   const ingestTx = db.transaction(() => {
+    const activeFeed = db
+      .prepare('SELECT enabled FROM feeds WHERE id = ?')
+      .get(feedId) as { enabled: number | null } | undefined;
+    if (!activeFeed || !activeFeed.enabled) {
+      if (options.logId) {
+        db.prepare(
+          'UPDATE feed_fetch_logs SET status = ?, articles_found = 0, articles_new = 0, completed_at = ? WHERE id = ?',
+        ).run('success', Date.now(), options.logId);
+      }
+      return null;
+    }
+
     const logId = options.logId ?? crypto.randomUUID();
     if (!options.logId) {
       db.prepare(
@@ -1097,39 +1143,53 @@ export function commitFetchedFeedResult(options: {
   });
 
   const articlesNew = ingestTx();
-
-  for (const article of webhookArticles) {
-    void dispatchWebhookEvent({
-      type: 'article.ingested',
-      timestamp: Date.now(),
-      payload: { article },
-    }).catch((error) => {
-      recordAppError({
-        source: 'feed.ingester.webhook',
-        error,
-        details: { feedId, articleId: article.id },
-      });
-    });
+  if (articlesNew === null) {
+    return {
+      success: true,
+      articlesFound: 0,
+      articlesNew: 0,
+      skipped: true,
+      status: 'completed',
+    };
   }
 
-  if (articlesNew > 0) {
-    broadcast('new_articles', {
-      feedId,
-      count: articlesNew,
-      articles: newArticleIds,
-    });
-  }
-
-  for (const articleId of rankingArticleIds) {
-    if (aiQueuedArticleIds.has(articleId)) continue;
-    try {
-      enqueueJevProcess(articleId, { feedId });
-    } catch (err) {
-      recordAppError({
-        source: 'feed.ingester.jev.enqueue',
-        error: err,
-        details: { articleId, feedId },
+  const postCommitFeed = db
+    .prepare('SELECT enabled FROM feeds WHERE id = ?')
+    .get(feedId) as { enabled: number | null } | undefined;
+  if (postCommitFeed?.enabled) {
+    for (const article of webhookArticles) {
+      void dispatchWebhookEvent({
+        type: 'article.ingested',
+        timestamp: Date.now(),
+        payload: { article },
+      }).catch((error) => {
+        recordAppError({
+          source: 'feed.ingester.webhook',
+          error,
+          details: { feedId, articleId: article.id },
+        });
       });
+    }
+
+    if (articlesNew > 0) {
+      broadcast('new_articles', {
+        feedId,
+        count: articlesNew,
+        articles: newArticleIds,
+      });
+    }
+
+    for (const articleId of rankingArticleIds) {
+      if (aiQueuedArticleIds.has(articleId)) continue;
+      try {
+        enqueueJevProcess(articleId, { feedId });
+      } catch (err) {
+        recordAppError({
+          source: 'feed.ingester.jev.enqueue',
+          error: err,
+          details: { articleId, feedId },
+        });
+      }
     }
   }
 

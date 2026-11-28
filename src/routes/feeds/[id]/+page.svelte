@@ -37,6 +37,7 @@
     category?: string | null;
     enabled?: boolean;
     error_count: number;
+    last_fetch_status?: string | null;
     last_error?: string | null;
     open_mode?: string | null;
     poll_interval_mins?: number | null;
@@ -187,7 +188,7 @@
   });
 
   async function handleSync() {
-    if (syncing) return;
+    if (syncing || !feed.enabled) return;
     syncing = true;
     try {
       const result = await syncFeed(pageData.feedId);
@@ -197,6 +198,8 @@
         } else {
           await refreshAll();
         }
+      } else if (result === 'failed') {
+        await refreshAll();
       }
     } finally {
       syncing = false;
@@ -356,7 +359,7 @@
   <title>{feed.title || 'Feed'} · Feed Me Maybe</title>
 </svelte:head>
 
-<PullToRefresh onSync={handleSync} {syncing}>
+<PullToRefresh onSync={handleSync} {syncing} disabled={!feed.enabled}>
   <div
     class="mb-8 flex flex-col gap-4 md:flex-row md:items-start md:justify-between"
   >
@@ -422,9 +425,10 @@
           </span>
         {/if}
       </div>
-      {#if feed.error_count > 0}
+      {#if feed.error_count > 0 || feed.last_fetch_status === 'error'}
+        {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
         <p class="mt-3 break-words text-sm text-error-300">
-          {feed.error_count} failed {feed.error_count === 1
+          {displayErrorCount} failed {displayErrorCount === 1
             ? 'attempt'
             : 'attempts'}
           {#if feed.last_error}<span class="block">{feed.last_error}</span>{/if}
@@ -437,8 +441,9 @@
         type="button"
         class="btn preset-filled-surface-200-800 h-10 px-3"
         onclick={handleSync}
-        disabled={syncing}
+        disabled={syncing || !feed.enabled}
         aria-busy={syncing}
+        title={!feed.enabled ? 'Enable feed to refresh' : undefined}
       >
         {syncing ? 'Refreshing…' : 'Refresh feed'}
       </button>
@@ -753,12 +758,12 @@
     </div>
   {/if}
 
-  {#key `${pageData.feedId}:${currentUnreadOnly}:${currentSort}:${Boolean(pageData.showHiddenContent)}`}
+  {#key `${pageData.feedId}:${currentUnreadOnly}:${currentSort}:${Boolean(pageData.showHiddenContent)}:${Boolean(feed.enabled)}`}
     <ArticleList
       bind:articles
       totalPages={pageData.totalPages}
       feedId={pageData.feedId}
-      liveUpdates={!pageData.showHiddenContent}
+      liveUpdates={!pageData.showHiddenContent && Boolean(feed.enabled)}
       {loadMoreSearchParams}
       showInfiniteScroll={!pageData.showHiddenContent}
       feedbackMode={pageData.showHiddenContent ? 'boost' : 'standard'}

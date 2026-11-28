@@ -4,6 +4,7 @@ import {
   cancelQueuedArticleWorkForFeeds,
   deleteJobsForFeeds,
   enqueueFeedFetch,
+  FEED_FETCH_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -97,6 +98,25 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           `,
           )
           .run(now, ...feedIds);
+        if (disabledRows.length > 0) {
+          const disabledPlaceholders = disabledRows.map(() => '?').join(', ');
+          db.prepare(
+            `UPDATE jobs
+             SET status = 'completed',
+                 result = CASE
+                   WHEN json_valid(result) = 1 THEN json_set(result, '$.skipped', json('true'), '$.reason', 'superseded')
+                   ELSE '{"skipped":true,"reason":"superseded"}'
+                 END,
+                 error_message = '',
+                 completed_at = ?,
+                 started_at = NULL,
+                 scheduled_at = NULL
+             WHERE type = ?
+               AND status = 'queued'
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.feedId') IN (${disabledPlaceholders})`,
+          ).run(now, FEED_FETCH_JOB_TYPE, ...disabledRows.map((row) => row.id));
+        }
         for (const row of disabledRows) {
           enqueueFeedFetch(row.id, { force: true, now });
         }

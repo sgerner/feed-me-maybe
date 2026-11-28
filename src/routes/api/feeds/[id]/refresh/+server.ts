@@ -53,6 +53,20 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
   if (!feed) {
     return Response.json({ error: 'Feed not found' }, { status: 404 });
   }
+  if (!feed.enabled) {
+    return Response.json(
+      {
+        error: 'Feed is paused. Enable it before refreshing.',
+        queued: false,
+        skipped: true,
+        reason: 'feed_disabled',
+        job: null,
+        fetch: getLatestFeedFetchLog(feed.id),
+        health: getFeedHealth(feed.id),
+      },
+      { status: 409 },
+    );
+  }
 
   const force = await parseRefreshForceFlag(request);
   return Response.json(

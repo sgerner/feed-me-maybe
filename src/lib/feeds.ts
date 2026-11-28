@@ -63,15 +63,68 @@ export async function syncFeed(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ force: !silent }),
     });
-    if (!res.ok) throw new Error('Feed sync request failed');
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => null)) as {
+        error?: string;
+        skipped?: boolean;
+        reason?: string;
+      } | null;
+      if (
+        res.status === 409 ||
+        errBody?.skipped === true ||
+        errBody?.reason === 'feed_disabled'
+      ) {
+        if (!silent) {
+          addToast(
+            errBody?.error || 'Feed is paused. Enable it before refreshing.',
+            'info',
+          );
+        }
+        return false;
+      }
+      throw new Error(errBody?.error || 'Feed sync request failed');
+    }
     if (silent) return 'pending';
-    const queued = (await res.json()) as {
-      job?: {
-        id?: string;
+
+    type SyncJobSnapshot = {
+      id?: string;
+      status?: string;
+      attempts?: number;
+      errorMessage?: string;
+      scheduledAt?: number | null;
+      result?: {
+        retryAt?: number | null;
+        skipped?: boolean;
+        reason?: string;
         status?: string;
-        scheduledAt?: number | null;
-      };
+        error?: string;
+      } | null;
     };
+
+    const queued = (await res.json()) as {
+      skipped?: boolean;
+      reason?: string;
+      error?: string;
+      job?: SyncJobSnapshot | null;
+      fetch?: { errorMessage?: string } | null;
+      health?: { status?: string; enabled?: boolean } | null;
+    };
+
+    if (
+      queued.skipped === true ||
+      queued.reason === 'feed_disabled' ||
+      queued.health?.enabled === false ||
+      queued.health?.status === 'disabled'
+    ) {
+      if (!silent) {
+        addToast(
+          queued.error || 'Feed is paused. Enable it before refreshing.',
+          'info',
+        );
+      }
+      return false;
+    }
+
     const jobId = queued.job?.id;
     if (!jobId) throw new Error('Feed sync response did not include a job');
 
@@ -80,18 +133,72 @@ export async function syncFeed(
       Number.isFinite(scheduledAt) &&
       scheduledAt > Date.now() + 1_500;
 
-    if (
-      queued.job?.status === 'queued' &&
-      isDeferredSchedule(queued.job?.scheduledAt)
-    ) {
-      if (!silent) {
-        addToast('Feed sync is deferred by upstream rate limit', 'info');
+    const hasActiveRetryAtLock = (job?: SyncJobSnapshot | null) =>
+      typeof job?.result?.retryAt === 'number' &&
+      Number.isFinite(job.result.retryAt) &&
+      job.result.retryAt > Date.now() + 1_500;
+
+    const handleCompletedJob = (
+      job?: SyncJobSnapshot | null,
+    ): 'completed' | 'pending' | false => {
+      if (job?.result?.skipped === true) {
+        if (job.result.status === 'already_running') {
+          if (!silent) addToast('Feed sync is already in progress', 'info');
+          return 'pending';
+        }
+        if (!silent) {
+          addToast(
+            typeof job.result.error === 'string' && job.result.error
+              ? job.result.error
+              : 'Feed is paused. Enable it before refreshing.',
+            'info',
+          );
+        }
+        return false;
       }
-      return 'pending';
+      if (!silent) addToast('Feed sync finished', 'success');
+      return 'completed';
+    };
+
+    const initialAttempts = Number(queued.job?.attempts ?? 0);
+
+    if (queued.job?.status === 'failed') {
+      if (!silent) {
+        addToast(
+          queued.job.errorMessage ||
+            queued.fetch?.errorMessage ||
+            'Feed sync failed',
+          'error',
+        );
+      }
+      return 'failed';
+    }
+
+    if (queued.job?.status === 'completed') {
+      return handleCompletedJob(queued.job);
+    }
+
+    if (queued.job?.status === 'queued') {
+      if (queued.job.errorMessage && !hasActiveRetryAtLock(queued.job)) {
+        if (!silent) {
+          addToast(queued.job.errorMessage, 'error');
+        }
+        return 'failed';
+      }
+      if (
+        hasActiveRetryAtLock(queued.job) ||
+        isDeferredSchedule(queued.job.scheduledAt)
+      ) {
+        if (!silent) {
+          addToast('Feed sync is deferred by upstream rate limit', 'info');
+        }
+        return 'pending';
+      }
     }
 
     const deadline = Date.now() + 30_000;
     let status = queued.job?.status;
+    let latestJob: SyncJobSnapshot | null | undefined = queued.job;
     while (
       status !== 'completed' &&
       status !== 'failed' &&
@@ -109,30 +216,52 @@ export async function syncFeed(
                 : undefined,
           },
         );
+        if (poll.status === 404) {
+          if (!silent) addToast('Feed sync was cancelled', 'info');
+          return false;
+        }
         if (!poll.ok) break;
         const detail = (await poll.json()) as {
-          job?: { status?: string; scheduledAt?: number | null } | null;
+          job?: SyncJobSnapshot | null;
           fetch?: { errorMessage?: string } | null;
         };
+        latestJob = detail.job;
         status = detail.job?.status;
         if (status === 'failed') {
           if (!silent) {
-            addToast(detail.fetch?.errorMessage || 'Feed sync failed', 'error');
+            addToast(
+              detail.job?.errorMessage ||
+                detail.fetch?.errorMessage ||
+                'Feed sync failed',
+              'error',
+            );
           }
           return 'failed';
         }
-        if (
-          status === 'queued' &&
-          isDeferredSchedule(detail.job?.scheduledAt)
-        ) {
-          if (!silent) {
-            addToast(
-              detail.fetch?.errorMessage ||
-                'Feed sync is deferred by upstream rate limit',
-              'info',
-            );
+        if (status === 'queued') {
+          const attemptedAndRetried =
+            Number(detail.job?.attempts ?? 0) > initialAttempts ||
+            Boolean(detail.job?.errorMessage);
+          if (attemptedAndRetried) {
+            if (!silent) {
+              addToast(
+                detail.job?.errorMessage ||
+                  detail.fetch?.errorMessage ||
+                  'Feed sync failed',
+                'error',
+              );
+            }
+            return 'failed';
           }
-          return 'pending';
+          if (
+            hasActiveRetryAtLock(detail.job) ||
+            isDeferredSchedule(detail.job?.scheduledAt)
+          ) {
+            if (!silent) {
+              addToast('Feed sync is deferred by upstream rate limit', 'info');
+            }
+            return 'pending';
+          }
         }
       } catch {
         // Keep polling after a transient connection failure until the bounded wait ends.
@@ -140,8 +269,7 @@ export async function syncFeed(
     }
 
     if (status === 'completed') {
-      if (!silent) addToast('Feed sync finished', 'success');
-      return 'completed';
+      return handleCompletedJob(latestJob);
     }
     if (!silent) addToast('Feed sync is still queued or running', 'info');
     return 'pending';

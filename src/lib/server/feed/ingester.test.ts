@@ -879,4 +879,96 @@ describe('feed ingester identity and duplicate handling', () => {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
     }
   });
+
+  it('counts failure when feeds.error_count is 0 even with countFailure=false and skips disabled feeds in commitFetchedFeedResult', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { commitFetchedFeedResult, ingestFeed } = await import('./ingester');
+    const { broadcast } = await import('#lib/server/realtime.ts');
+    const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    vi.mocked(broadcast).mockClear();
+    vi.mocked(dispatchWebhookEvent).mockClear();
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, error_count, created_at, updated_at) VALUES (?, ?, 1, 0, ?, ?)',
+    ).run('feed-floor', 'https://example.com/floor.xml', now, now);
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      error: 'HTTP error 503',
+      httpStatus: 503,
+    });
+    await ingestFeed({ feedId: 'feed-floor', countFailure: false });
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get('feed-floor'),
+    ).toEqual({ error_count: 1, last_fetch_status: 'error' });
+
+    // Once error_count >= 1, countFailure=false keeps error_count unchanged
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      error: 'HTTP error 503',
+      httpStatus: 503,
+    });
+    await ingestFeed({ feedId: 'feed-floor', countFailure: false });
+    expect(
+      db
+        .prepare('SELECT error_count FROM feeds WHERE id = ?')
+        .pluck()
+        .get('feed-floor'),
+    ).toBe(1);
+
+    // Disabled feed guard inside commitFetchedFeedResult inserts and broadcasts zero articles
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)',
+    ).run(
+      'feed-paused-commit',
+      'https://example.com/paused-commit.xml',
+      now,
+      now,
+    );
+
+    const commitRes = commitFetchedFeedResult({
+      feedId: 'feed-paused-commit',
+      fetchResult: {
+        success: true,
+        etag: '"paused-etag"',
+        lastModified: 'Wed, 21 Oct 2026 07:28:00 GMT',
+        items: [
+          {
+            guid: 'paused-item-1',
+            url: 'https://example.com/paused-1',
+            title: 'Should Not Commit',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(commitRes).toMatchObject({
+      success: true,
+      skipped: true,
+      articlesNew: 0,
+      articlesFound: 0,
+    });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('feed-paused-commit'),
+    ).toBe(0);
+    expect(
+      db
+        .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
+        .get('feed-paused-commit'),
+    ).toEqual({ etag: null, last_modified_header: null });
+    expect(broadcast).not.toHaveBeenCalled();
+    expect(dispatchWebhookEvent).not.toHaveBeenCalled();
+  });
 });

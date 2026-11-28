@@ -1518,11 +1518,13 @@ describe('feed job queue', () => {
     });
     expect(getJob('startup-feed')).toMatchObject({
       status: 'queued',
+      attempts: 0,
       scheduledAt: now,
       startedAt: null,
     });
     expect(getJob('startup-ai')).toMatchObject({
       status: 'queued',
+      attempts: 0,
       scheduledAt: now,
       startedAt: null,
     });
@@ -1948,6 +1950,117 @@ describe('feed job queue', () => {
       expect(getJob(crawlJob.id)).toBeNull();
     } finally {
       fetchPubSpy.mockRestore();
+    }
+  });
+
+  it('sets error_count = 1 and applies 30m backoff when exhausting retries after startup reclaim or recovery reset, and deletes queued feed_fetch rows on pause', async () => {
+    const {
+      cancelQueuedArticleWorkForFeeds,
+      FEED_FETCH_JOB_TYPE,
+      getJob,
+      reclaimInterruptedProcessingJobs,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getFeedHealth } = await import('#lib/server/feed-management.ts');
+    const fetcher = await import('./fetcher');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    let now = 95_000_000;
+
+    db.prepare(
+      "INSERT INTO feeds (id, url, title, enabled, poll_interval_mins, error_count, last_fetch_status, created_at, updated_at) VALUES (?, ?, ?, 1, 15, 0, 'fetching', ?, ?)",
+    ).run(
+      'feed-reclaim-exhaust',
+      'https://reclaim-exhaust.example/rss',
+      'Reclaim Exhaust Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+       VALUES ('reclaim-exhaust-job', ?, 'processing', ?, 1, 4, ?, ?)`,
+    ).run(
+      FEED_FETCH_JOB_TYPE,
+      JSON.stringify({ feedId: 'feed-reclaim-exhaust' }),
+      now - 500,
+      now - 500,
+    );
+
+    const fetchSpy = vi.spyOn(fetcher, 'fetchFeed').mockResolvedValue({
+      success: false,
+      items: [],
+      error: 'HTTP error 502',
+      httpStatus: 502,
+    });
+
+    try {
+      reclaimInterruptedProcessingJobs(now);
+      expect(getJob('reclaim-exhaust-job')?.attempts).toBe(0);
+
+      for (let attempt = 1; attempt <= 4; attempt += 1) {
+        now += 60 * 60_000;
+        await runDueJobs({ now, maxJobs: 1 });
+      }
+
+      expect(fetchSpy).toHaveBeenCalledTimes(4);
+      expect(getJob('reclaim-exhaust-job')).toMatchObject({
+        status: 'failed',
+        attempts: 4,
+      });
+
+      const health = getFeedHealth('feed-reclaim-exhaust', now);
+      expect(health).toMatchObject({
+        status: 'error',
+        errorCount: 1,
+        effectivePollIntervalMins: 30,
+        lastError: 'HTTP error 502',
+      });
+
+      // Reused retry job starting at attempts = 2 while error_count = 0 still counts 1 failure across remaining attempts
+      db.prepare(
+        "UPDATE feeds SET error_count = 0, last_error = NULL, last_fetch_status = 'never' WHERE id = ?",
+      ).run('feed-reclaim-exhaust');
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('reused-retry-job', ?, 'queued', ?, 1, 4, ?, ?)`,
+      ).run(
+        FEED_FETCH_JOB_TYPE,
+        JSON.stringify({ feedId: 'feed-reclaim-exhaust' }),
+        now,
+        now,
+      );
+
+      for (let step = 0; step < 3; step += 1) {
+        now += 60 * 60_000;
+        await runDueJobs({ now, maxJobs: 1 });
+      }
+
+      expect(getJob('reused-retry-job')).toMatchObject({
+        status: 'failed',
+        attempts: 4,
+      });
+      expect(getFeedHealth('feed-reclaim-exhaust', now)).toMatchObject({
+        status: 'error',
+        errorCount: 1,
+        effectivePollIntervalMins: 30,
+      });
+
+      // Pausing deletes queued feed_fetch rows via cancelQueuedArticleWorkForFeeds
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('queued-fetch-pause', ?, 'queued', ?, 1, 4, ?, ?)`,
+      ).run(
+        FEED_FETCH_JOB_TYPE,
+        JSON.stringify({ feedId: 'feed-reclaim-exhaust' }),
+        now + 30_000,
+        now,
+      );
+      expect(
+        cancelQueuedArticleWorkForFeeds(['feed-reclaim-exhaust'], db),
+      ).toBe(1);
+      expect(getJob('queued-fetch-pause')).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 });

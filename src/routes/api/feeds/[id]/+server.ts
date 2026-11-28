@@ -283,8 +283,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         );
         values.push(
           url,
-          discovered.fetchResult.etag || null,
-          discovered.fetchResult.lastModified || null,
+          nextEnabled ? discovered.fetchResult.etag || null : null,
+          nextEnabled ? discovered.fetchResult.lastModified || null : null,
         );
       }
     }
@@ -327,12 +327,27 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
         }
 
-        if (urlChanged) {
-          // Retry delays belong to the previous subscription URL.
+        if (urlChanged || useProxyChanged || reEnabled) {
+          // Retry delays belong to the previous URL, proxy transport, or disabled cycle.
           db.prepare(
-            `UPDATE jobs SET status = 'completed', completed_at = ?
-            WHERE type = ? AND status = 'queued' AND json_extract(payload, '$.feedId') = ?`,
+            `UPDATE jobs
+             SET status = 'completed',
+                 result = CASE
+                   WHEN json_valid(result) = 1 THEN json_set(result, '$.skipped', json('true'), '$.reason', 'superseded')
+                   ELSE '{"skipped":true,"reason":"superseded"}'
+                 END,
+                 error_message = '',
+                 completed_at = ?,
+                 started_at = NULL,
+                 scheduled_at = NULL
+             WHERE type = ?
+               AND status = 'queued'
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.feedId') = ?`,
           ).run(now, FEED_FETCH_JOB_TYPE, params.id);
+        }
+
+        if (urlChanged) {
           if (
             nextEnabled &&
             (!validatedUrlResult || validatedUrlResult.items.length === 0)
@@ -352,6 +367,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
 
     if (
+      nextEnabled &&
       urlChanged &&
       validatedUrlResult &&
       validatedUrlResult.items.length > 0

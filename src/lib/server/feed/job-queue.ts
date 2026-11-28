@@ -294,10 +294,14 @@ function recoverProcessingJobsInternal(
           db.prepare(
             `
             UPDATE jobs
-            SET status = 'queued', error_message = ?, scheduled_at = ?, started_at = NULL
+            SET status = 'queued',
+                attempts = CASE WHEN ? = 1 THEN MAX(0, COALESCE(attempts, 0) - 1) ELSE attempts END,
+                error_message = ?,
+                scheduled_at = ?,
+                started_at = NULL
             WHERE id = ? AND status = 'processing'
           `,
-          ).run(message, now, job.id);
+          ).run(ignoreLease ? 1 : 0, message, now, job.id);
           jobsRequeued += 1;
         }
       }
@@ -1157,7 +1161,7 @@ export function cancelQueuedArticleWorkForFeeds(
       `
         DELETE FROM jobs
         WHERE status = 'queued'
-          AND type IN (?, ?, ?)
+          AND type IN (?, ?, ?, ?)
           AND json_valid(payload) = 1
           AND (
             json_extract(payload, '$.feedId') IN (${placeholders})
@@ -1168,6 +1172,7 @@ export function cancelQueuedArticleWorkForFeeds(
       `,
     )
     .run(
+      FEED_FETCH_JOB_TYPE,
       ARTICLE_CRAWL_JOB_TYPE,
       AI_PROCESS_JOB_TYPE,
       JEV_PROCESS_JOB_TYPE,
@@ -1359,7 +1364,7 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
   const polledFeeds = db
     .prepare(
       `
-        SELECT f.last_fetch_at, f.poll_interval_mins, f.fetch_count_since_change, f.error_count
+        SELECT f.last_fetch_at, f.poll_interval_mins, f.fetch_count_since_change, f.error_count, f.last_fetch_status
         FROM feeds f
         WHERE f.enabled = 1
           AND f.last_fetch_at IS NOT NULL
@@ -1377,6 +1382,7 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
     poll_interval_mins: number | null;
     fetch_count_since_change: number | null;
     error_count: number | null;
+    last_fetch_status: string | null;
   }>;
 
   for (const feed of polledFeeds) {
@@ -1385,6 +1391,7 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
       feed.fetch_count_since_change,
       globalIntervalMins,
       feed.error_count ?? 0,
+      feed.last_fetch_status,
     );
     const dueAt = Number(feed.last_fetch_at) + intervalMins * 60_000;
     earliest = earliest === null ? dueAt : Math.min(earliest, dueAt);
@@ -1659,8 +1666,9 @@ async function executeJob(
     if (!feedId)
       throw new FeedJobError('Feed fetch job is missing feedId', true);
     const feed = getDb()
-      .prepare('SELECT enabled FROM feeds WHERE id = ?')
-      .get(feedId) as { enabled: number } | undefined;
+      .prepare('SELECT enabled, error_count FROM feeds WHERE id = ?')
+      .get(feedId) as
+      { enabled: number; error_count: number | null } | undefined;
     if (feed && !feed.enabled) {
       return { feedId, skipped: true, reason: 'feed_disabled' };
     }
@@ -1668,7 +1676,7 @@ async function executeJob(
     const result = await ingestFeed({
       feedId,
       force: payload.force === true || payload.force === 1,
-      countFailure: job.attempts === 1,
+      countFailure: job.attempts === 1 || Number(feed?.error_count ?? 0) === 0,
     });
     if (!result.success && !result.skipped) {
       throw new FeedJobError(

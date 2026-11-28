@@ -199,4 +199,60 @@ describe('settings status page load', () => {
       oldestQueuedJobAt: 42_000,
     });
   });
+
+  it('includes enabled feeds with last_fetch_status = error in failingFeeds', async () => {
+    const capturedQueries: string[] = [];
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => {
+        capturedQueries.push(sql);
+        return {
+          get: vi.fn(() => {
+            if (sql.includes('FROM feeds')) return { c: 1 };
+            if (sql.includes('COUNT(jev_score)')) {
+              return { total: 0, scored: 0, missing: 0 };
+            }
+            if (sql.includes('FROM articles')) return { c: 0 };
+            if (sql.includes("status = 'queued'")) return { c: 0 };
+            return undefined;
+          }),
+          all: vi.fn(() => {
+            if (sql.includes("last_fetch_status = 'error'")) {
+              return [
+                {
+                  id: 'feed-err-status',
+                  title: 'Status Error Feed',
+                  last_error: 'HTTP error 502',
+                  error_count: 0,
+                },
+              ];
+            }
+            return [];
+          }),
+        };
+      }),
+    });
+    mockIsJevConfigured.mockReturnValue(false);
+    mockIsRankingProviderConfigured.mockReturnValue(false);
+    mockIsSubqConfigured.mockReturnValue(false);
+    mockGetRankingProvider.mockReturnValue('jev');
+
+    const result = await load(eventWithSession('user-session'));
+    expect(
+      capturedQueries.some(
+        (sql) =>
+          sql.includes('FROM feeds') &&
+          sql.includes("last_fetch_status = 'error'"),
+      ),
+    ).toBe(true);
+    expect(result).toMatchObject({
+      failingFeeds: [
+        {
+          id: 'feed-err-status',
+          title: 'Status Error Feed',
+          last_error: 'HTTP error 502',
+          error_count: 0,
+        },
+      ],
+    });
+  });
 });
