@@ -25,15 +25,20 @@
 
   import { syncFeeds } from '#lib/feeds.ts';
   import {
+    buildSignInHref,
+    isSignedInShellActive,
+    performLogout,
+  } from '#lib/client/auth.ts';
+  import {
     activateOfflineUser,
     applyMutationToArticle,
-    clearOfflinePrivateData,
     enqueueOfflineMutation,
     getOfflineSyncStatus,
     getCachedArticles,
     type OfflineArticle,
     type OfflineMutationType,
     installOfflineSync,
+    OFFLINE_OUTBOX_CHANGED_EVENT,
     retryBlockedOfflineMutations,
   } from '#lib/offline/index.ts';
 
@@ -74,9 +79,31 @@
       .filter((category) => category.length > 0);
   });
   let stopOfflineSync: (() => void) | null = null;
+  let loggingOut = $state(false);
   let { children, data } = $props();
   const sessionId = $derived(data.sessionId);
+  const isLoginRoute = $derived(
+    page.url.pathname === '/login' || page.url.pathname.startsWith('/login/'),
+  );
+  const showAppShell = $derived(
+    isSignedInShellActive(sessionId, page.url.pathname),
+  );
+  const signInHref = $derived(
+    buildSignInHref(page.url.pathname, page.url.search),
+  );
   const userId = $derived(String(data.userId || 'admin'));
+
+  let invalidatedLoginSessionId: string | null = null;
+  $effect(() => {
+    if (!isLoginRoute) {
+      invalidatedLoginSessionId = null;
+      return;
+    }
+    if (sessionId && invalidatedLoginSessionId !== sessionId) {
+      invalidatedLoginSessionId = sessionId;
+      void invalidate('app:reader-counts');
+    }
+  });
 
   let cachedReader = $state<HTMLDialogElement>();
   let cachedArticle = $state<OfflineArticle | null>(null);
@@ -158,7 +185,7 @@
   });
 
   setContext('openCachedArticle', async (article: OfflineArticle) => {
-    if (!sessionId || !cachedReader) return;
+    if (!showAppShell || !cachedReader) return;
     cachedArticle = article;
     await tick();
     if (!cachedReader.open) {
@@ -166,7 +193,11 @@
     }
     const scope = userId;
     const cached = await getCachedArticles(scope).catch(() => []);
-    if (cachedReader?.open && cachedArticle?.id === article.id && sessionId) {
+    if (
+      cachedReader?.open &&
+      cachedArticle?.id === article.id &&
+      showAppShell
+    ) {
       const matched = cached.find((entry) => entry.id === article.id);
       if (matched) {
         cachedArticle = {
@@ -296,7 +327,7 @@
 
   // Trigger sync on open and visibility change
   $effect(() => {
-    if (!sessionId) return;
+    if (!showAppShell || syncNeedsSignIn) return;
 
     // Let the shell paint before starting the background refresh. This keeps
     // startup responsive and avoids waking the radio when the app is hidden.
@@ -330,44 +361,66 @@
     await refreshAll();
   }
 
+  function startLayoutOfflineSync(scope: string): () => void {
+    return installOfflineSync(scope, {
+      onReplay: (result) => {
+        applyOfflineStatus(
+          result.remaining,
+          result.blocked > 0 || result.conflicts > 0,
+        );
+        if (result.synced > 0) {
+          void refreshAll();
+          addToast(
+            `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
+            'success',
+          );
+        }
+        if (result.blocked > 0 || result.conflicts > 0) {
+          void refreshOfflineStatus(scope);
+          addToast('An offline action needs your attention', 'error');
+        }
+      },
+    });
+  }
+
   async function logout() {
-    stopOfflineSync?.();
-    stopOfflineSync = null;
-    await fetch('/api/logout', { method: 'POST' }).catch(() => undefined);
-    await clearOfflinePrivateData().catch(() => undefined);
-    window.location.assign('/login');
+    if (loggingOut) return;
+    loggingOut = true;
+    try {
+      const scope = userId;
+      const loggedOut = await performLogout({
+        scope,
+        onBeforeLogoutRequest: () => {
+          stopOfflineSync?.();
+          stopOfflineSync = null;
+        },
+        onAborted: () => {
+          if (showAppShell && !stopOfflineSync) {
+            stopOfflineSync = startLayoutOfflineSync(scope);
+          }
+          void refreshOfflineStatus(scope);
+        },
+      });
+      if (loggedOut) {
+        window.location.assign('/login');
+      }
+    } finally {
+      loggingOut = false;
+    }
   }
 
   // Start the small, account-scoped outbox only after the shell is painted.
   // It sleeps while offline/hidden and wakes on an explicit online event or
   // Background Sync, keeping the PWA responsive and battery-conscious.
   $effect(() => {
-    if (typeof window === 'undefined' || !sessionId) return;
+    if (typeof window === 'undefined' || !showAppShell) return;
 
     const scope = userId;
     let disposed = false;
     void activateOfflineUser(scope)
       .then(() => {
         if (disposed) return;
-        stopOfflineSync = installOfflineSync(scope, {
-          onReplay: (result) => {
-            applyOfflineStatus(
-              result.remaining,
-              result.blocked > 0 || result.conflicts > 0,
-            );
-            if (result.synced > 0) {
-              void refreshAll();
-              addToast(
-                `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
-                'success',
-              );
-            }
-            if (result.blocked > 0 || result.conflicts > 0) {
-              void refreshOfflineStatus(scope);
-              addToast('An offline action needs your attention', 'error');
-            }
-          },
-        });
+        stopOfflineSync = startLayoutOfflineSync(scope);
       })
       .catch((error) => console.debug('Offline sync unavailable', error));
 
@@ -381,7 +434,7 @@
   // Keep the shell's small status indicator in sync with the existing local
   // outbox and browser connection without adding a network request.
   $effect(() => {
-    if (typeof window === 'undefined' || !sessionId) return;
+    if (typeof window === 'undefined' || !showAppShell) return;
 
     const scope = userId;
     const refresh = () => void refreshOfflineStatus(scope);
@@ -392,12 +445,14 @@
 
     window.addEventListener('online', refresh);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener(OFFLINE_OUTBOX_CHANGED_EVENT, refresh);
     const statusInterval = window.setInterval(refresh, 15_000);
     refresh();
 
     return () => {
       window.removeEventListener('online', refresh);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener(OFFLINE_OUTBOX_CHANGED_EVENT, refresh);
       window.clearInterval(statusInterval);
     };
   });
@@ -493,7 +548,7 @@
   }
 
   $effect(() => {
-    if (!sessionId) {
+    if (!showAppShell) {
       gChordTracker.reset();
       return;
     }
@@ -659,7 +714,7 @@
 
   // Real-time updates via SSE
   $effect(() => {
-    if (!sessionId) return;
+    if (!showAppShell || syncNeedsSignIn) return;
 
     type NetworkInformation = { saveData?: boolean };
     type NavigatorWithConnection = Navigator & {
@@ -901,7 +956,7 @@
 <div class="grain-overlay" aria-hidden="true"></div>
 <div class="vignette" aria-hidden="true"></div>
 
-{#if sessionId}
+{#if showAppShell}
   <div class="relative z-10 flex h-dvh flex-col">
     <div class="flex flex-1 overflow-hidden">
       <!-- Sidebar overlay (mobile) -->
@@ -1371,6 +1426,7 @@
               <button
                 class="nav-item bg-transparent text-left"
                 onclick={logout}
+                disabled={loggingOut}
                 type="button"
               >
                 <span class="flex h-5 w-5 items-center justify-center">
@@ -1419,7 +1475,7 @@
               {#if offlineState === 'blocked' && syncNeedsSignIn}
                 <a
                   class="ml-2 text-xs underline underline-offset-2"
-                  href="/login">Sign in</a
+                  href={signInHref}>Sign in</a
                 >
               {:else if offlineState === 'blocked'}
                 <button
@@ -1451,14 +1507,16 @@
 
     {#if offlineState !== 'online'}
       <div
-        class="bg-surface-900 px-3 py-1 text-center text-xs text-surface-200 md:hidden"
+        class="fixed inset-x-0 z-30 border-t border-white/10 bg-surface-900/95 px-3 py-1.5 text-center text-xs text-surface-200 backdrop-blur-sm md:hidden {isArticleView
+          ? 'bottom-[calc(var(--fmm-reader-bar-height)+env(safe-area-inset-bottom))]'
+          : 'bottom-[calc(var(--fmm-mobile-nav-height)+env(safe-area-inset-bottom))]'}"
         role="status"
         inert={isMobileViewport && sidebarOpen}
       >
         {#if offlineState === 'blocked'}
           <span>Sync needs attention</span>
           {#if syncNeedsSignIn}
-            <a class="ml-2 underline underline-offset-2" href="/login"
+            <a class="ml-2 underline underline-offset-2" href={signInHref}
               >Sign in</a
             >
           {:else}
@@ -1716,8 +1774,12 @@
       <!-- Toast container -->
       <div
         class="app-toasts fixed right-5 z-50 flex max-h-[50dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto md:bottom-5 {isArticleView
-          ? 'bottom-[calc(var(--fmm-reader-bar-height)+0.75rem+env(safe-area-inset-bottom))]'
-          : 'bottom-[calc(var(--fmm-mobile-nav-height)+1.25rem+env(safe-area-inset-bottom))]'}"
+          ? offlineState !== 'online'
+            ? 'bottom-[calc(var(--fmm-reader-bar-height)+2.75rem+env(safe-area-inset-bottom))]'
+            : 'bottom-[calc(var(--fmm-reader-bar-height)+0.75rem+env(safe-area-inset-bottom))]'
+          : offlineState !== 'online'
+            ? 'bottom-[calc(var(--fmm-mobile-nav-height)+2.75rem+env(safe-area-inset-bottom))]'
+            : 'bottom-[calc(var(--fmm-mobile-nav-height)+1.25rem+env(safe-area-inset-bottom))]'}"
         aria-live="polite"
         aria-atomic="false"
       >

@@ -18,15 +18,19 @@ describe('+layout.server load feed counts', () => {
   });
 
   it('returns zero total and paused counts when no feeds exist or signed out', async () => {
+    const signedOutDepends: string[] = [];
     const signedOut = (await load({
       locals: {},
-      depends: () => undefined,
+      depends: (dep: string) => signedOutDepends.push(dep),
     } as unknown as Parameters<typeof load>[0])) as {
       feeds: unknown[];
       totalFeeds: number;
       pausedFeeds: number;
       feedCategories: string[];
+      sessionId?: string;
     };
+    expect(signedOutDepends).toContain('app:reader-counts');
+    expect(signedOut.sessionId).toBeUndefined();
     expect(signedOut).toMatchObject({
       feeds: [],
       totalFeeds: 0,
@@ -93,5 +97,53 @@ describe('+layout.server load feed counts', () => {
     expect(result.totalFeeds).toBe(2);
     expect(result.pausedFeeds).toBe(1);
     expect(result.feedCategories).toEqual(['Releases', 'Tech']);
+  });
+
+  it('preserves and sanitizes returnTo on /login load and post-login redirect', async () => {
+    const previousPassword = process.env.APP_PASSWORD;
+    process.env.APP_PASSWORD = 'test-login-password';
+    try {
+      const { load: loginLoad, actions: loginActions } =
+        await import('./login/+page.server');
+
+      const loaded = (await loginLoad({
+        cookies: { get: () => undefined },
+        url: new URL(
+          'http://localhost/login?returnTo=%2Fsaved%3Fsort%3Dnewest',
+        ),
+      } as unknown as Parameters<typeof loginLoad>[0])) as { returnTo: string };
+      expect(loaded.returnTo).toBe('/saved?sort=newest');
+
+      const loopLoaded = (await loginLoad({
+        cookies: { get: () => undefined },
+        url: new URL('http://localhost/login?returnTo=%2Flogin'),
+      } as unknown as Parameters<typeof loginLoad>[0])) as { returnTo: string };
+      expect(loopLoaded.returnTo).toBe('/');
+
+      const form = new FormData();
+      form.set('password', 'test-login-password');
+      form.set('returnTo', '/saved?sort=newest');
+
+      await expect(
+        loginActions.default({
+          request: new Request('http://localhost/login', {
+            method: 'POST',
+            body: form,
+          }),
+          cookies: { set: () => undefined },
+          getClientAddress: () => '127.0.0.1',
+          url: new URL('http://localhost/login'),
+        } as unknown as Parameters<typeof loginActions.default>[0]),
+      ).rejects.toMatchObject({
+        status: 303,
+        location: '/saved?sort=newest',
+      });
+    } finally {
+      if (previousPassword === undefined) {
+        delete process.env.APP_PASSWORD;
+      } else {
+        process.env.APP_PASSWORD = previousPassword;
+      }
+    }
   });
 });

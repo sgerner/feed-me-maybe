@@ -33,18 +33,37 @@ export function csrfHeaders(headers?: HeadersInit): Headers {
 
 const DEFAULT_CSRF_FETCH_TIMEOUT_MS = 15_000;
 
-export function fetchWithCsrf(
+export async function fetchWithCsrf(
   input: RequestInfo | URL,
   init: RequestInit = {},
 ): Promise<Response> {
-  const signal =
-    init.signal ??
-    (typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-      ? AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS)
-      : undefined);
-  return fetch(input, {
-    ...init,
-    headers: csrfHeaders(init.headers),
-    ...(signal ? { signal } : {}),
-  });
+  const initialToken = getCsrfToken();
+  const retryInput =
+    typeof Request !== 'undefined' && input instanceof Request && !init.body
+      ? input.clone()
+      : input;
+  const createAttemptInit = (): RequestInit => {
+    const signal =
+      init.signal ??
+      (typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+        ? AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS)
+        : undefined);
+    return {
+      ...init,
+      headers: csrfHeaders(init.headers),
+      ...(signal ? { signal } : {}),
+    };
+  };
+
+  const response = await fetch(input, createAttemptInit());
+  if (response.status !== 403 || init.signal?.aborted) {
+    return response;
+  }
+
+  const refreshedToken = getCsrfToken();
+  if (!refreshedToken || refreshedToken === initialToken) {
+    return response;
+  }
+
+  return fetch(retryInput, createAttemptInit());
 }

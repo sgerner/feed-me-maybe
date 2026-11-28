@@ -121,4 +121,38 @@ describe('shared client triage helper', () => {
     expect(writeText).toHaveBeenCalledWith('https://example.com/a');
     expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
   });
+
+  it('queues online 401 mutations in outbox with blockedStatus 401 and notifies layout status', async () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('window', { dispatchEvent });
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
+    );
+
+    const snapshot = {
+      id: 'a-401',
+      url: 'https://example.com/a-401',
+      title: 'Expired session save',
+      saved: true,
+    };
+    const result = await executeArticleTriage({
+      articleId: 'a-401',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: snapshot,
+    });
+
+    expect(result).toEqual({ mode: 'offline' });
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [snapshot]);
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-401',
+      type: 'save',
+      blockedStatus: 401,
+    });
+    expect(dispatchEvent).toHaveBeenCalledOnce();
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      expect.stringContaining('Sign in'),
+      'warning',
+    );
+  });
 });

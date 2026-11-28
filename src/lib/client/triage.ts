@@ -101,6 +101,32 @@ export async function executeArticleTriage(options: {
       ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
     }),
   });
+  if (res.status === 401) {
+    if (
+      cacheSnapshot &&
+      (action === 'save' || action === 'thumbs_up' || action === 'boost')
+    ) {
+      void cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
+    }
+    await enqueueOfflineMutation(scope, {
+      articleId,
+      type: offlineType,
+      blockedStatus: 401,
+      ...(sendVisibility ? { visibleArticleIds } : {}),
+    });
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.dispatchEvent === 'function'
+    ) {
+      window.dispatchEvent(
+        new CustomEvent('feed-me-maybe:outbox-changed', {
+          detail: { scope },
+        }),
+      );
+    }
+    addToast('Session expired — action saved. Sign in to sync.', 'warning');
+    return { mode: 'offline' };
+  }
   if (!res.ok) {
     throw new Error('Request failed');
   }

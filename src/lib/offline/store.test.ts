@@ -51,6 +51,7 @@ vi.mock('./db', () => memory);
 import {
   cacheArticles,
   cacheSavedArticles,
+  clearOfflinePrivateData,
   getCachedArticles,
   getCachedSavedArticles,
   reconcileCachedFeed,
@@ -319,5 +320,76 @@ describe('offline article cache', () => {
     expect(replaceSpy.mock.calls[1][1]).toHaveLength(0);
     expect(replaceSpy.mock.calls[1][2]).toHaveLength(0);
     replaceSpy.mockRestore();
+  });
+
+  it('clears IndexedDB private stores and reader Web Storage keys while keeping theme and font preferences', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'private-1',
+        url: 'https://example.com/private',
+        title: 'Private article',
+        saved: true,
+      },
+    ]);
+
+    const localMap = new Map<string, string>([
+      ['feed-me-maybe:reading-progress', '{"private-1":{"ratio":0.5}}'],
+      ['theme', 'mint'],
+      ['feed-me-maybe:reader-scale', '1.15'],
+    ]);
+    const sessionMap = new Map<string, string>([
+      ['feed-me-maybe:reader-queue', '{"ids":["private-1"],"source":"/"}'],
+      ['feed-me-maybe:article-list-scroll:/', '{"scrollTop":420,"page":2}'],
+      [
+        'feed-me-maybe:article-list-scroll:/saved?sort=newest',
+        '{"scrollTop":120,"page":1}',
+      ],
+      ['unrelated-session-key', 'keep'],
+    ]);
+
+    const makeStorage = (backing: Map<string, string>): Storage =>
+      ({
+        get length() {
+          return backing.size;
+        },
+        key(index: number) {
+          return [...backing.keys()][index] ?? null;
+        },
+        getItem(key: string) {
+          return backing.get(key) ?? null;
+        },
+        setItem(key: string, value: string) {
+          backing.set(key, value);
+        },
+        removeItem(key: string) {
+          backing.delete(key);
+        },
+        clear() {
+          backing.clear();
+        },
+      }) as Storage;
+
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('window', { dispatchEvent });
+    vi.stubGlobal('localStorage', makeStorage(localMap));
+    vi.stubGlobal('sessionStorage', makeStorage(sessionMap));
+
+    try {
+      await clearOfflinePrivateData();
+
+      expect(await getCachedArticles('reader')).toEqual([]);
+      expect(localMap.has('feed-me-maybe:reading-progress')).toBe(false);
+      expect(localMap.get('theme')).toBe('mint');
+      expect(localMap.get('feed-me-maybe:reader-scale')).toBe('1.15');
+      expect(sessionMap.has('feed-me-maybe:reader-queue')).toBe(false);
+      expect(sessionMap.has('feed-me-maybe:article-list-scroll:/')).toBe(false);
+      expect(
+        sessionMap.has('feed-me-maybe:article-list-scroll:/saved?sort=newest'),
+      ).toBe(false);
+      expect(sessionMap.get('unrelated-session-key')).toBe('keep');
+      expect(dispatchEvent).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

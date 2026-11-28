@@ -57,11 +57,11 @@ export const actions: Actions = {
     });
 
     const formReturnTo = data.get('returnTo');
-    const returnTo = safeReturnTo(
-      typeof formReturnTo === 'string'
+    const rawReturnTo =
+      typeof formReturnTo === 'string' && formReturnTo.trim().length > 0
         ? formReturnTo
-        : url.searchParams.get('returnTo'),
-    );
+        : url.searchParams.get('returnTo');
+    const returnTo = safeReturnTo(rawReturnTo);
     throw redirect(303, returnTo);
   },
 };

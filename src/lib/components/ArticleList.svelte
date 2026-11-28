@@ -492,6 +492,7 @@
   let focusedIndex = $state(0);
   let emptyState = $state<HTMLDivElement>();
   let singleKeyShortcutsEnabled = true;
+  let suppressScrollStorageWrites = false;
   let isBoostReview = $derived(feedbackMode === 'boost');
 
   type ScrollRestoreState = {
@@ -524,7 +525,13 @@
   }
 
   function writeScrollRestoreState(): void {
-    if (!scrollContainerEl || isRestoringScroll) return;
+    if (
+      !scrollContainerEl ||
+      isRestoringScroll ||
+      suppressScrollStorageWrites
+    ) {
+      return;
+    }
     try {
       const state: ScrollRestoreState = {
         scrollTop: scrollContainerEl.scrollTop,
@@ -1331,6 +1338,19 @@
 
     window.addEventListener('pageshow', onPageShow);
 
+    const onPrivateDataCleared = () => {
+      suppressScrollStorageWrites = true;
+      if (scrollWriteTimeout) {
+        clearTimeout(scrollWriteTimeout);
+        scrollWriteTimeout = null;
+      }
+    };
+
+    window.addEventListener(
+      'feed-me-maybe:private-data-cleared',
+      onPrivateDataCleared,
+    );
+
     const onPageHide = () => {
       flushScrollRestoreWrite();
     };
@@ -1456,6 +1476,10 @@
       if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
       window.removeEventListener('pageshow', onPageShow);
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener(
+        'feed-me-maybe:private-data-cleared',
+        onPrivateDataCleared,
+      );
       if (scrollWriteTimeout) {
         clearTimeout(scrollWriteTimeout);
         scrollWriteTimeout = null;

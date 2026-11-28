@@ -88,29 +88,63 @@ function isPwaAssetPath(pathname: string): boolean {
 }
 
 export const handle: Handle = async ({ event, resolve }) => {
-  const csrfToken = event.cookies.get(CSRF_COOKIE_NAME) || createCsrfToken();
-  if (!event.cookies.get(CSRF_COOKIE_NAME)) {
-    event.cookies.set(CSRF_COOKIE_NAME, csrfToken, {
+  const isSecure =
+    event.url.protocol === 'https:' || process.env.NODE_ENV === 'production';
+  const stagedSetCookies: string[] = [];
+
+  const existingCsrfCookie = event.cookies.get(CSRF_COOKIE_NAME);
+  const csrfToken = existingCsrfCookie || createCsrfToken();
+  if (!existingCsrfCookie) {
+    const csrfCookieOptions = {
       path: '/',
       httpOnly: false,
-      sameSite: 'strict',
-      secure:
-        event.url.protocol === 'https:' ||
-        process.env.NODE_ENV === 'production',
+      sameSite: 'strict' as const,
+      secure: isSecure,
       maxAge: CSRF_MAX_AGE_SECONDS,
-    });
+    };
+    event.cookies.set(CSRF_COOKIE_NAME, csrfToken, csrfCookieOptions);
+    stagedSetCookies.push(
+      event.cookies.serialize(CSRF_COOKIE_NAME, csrfToken, csrfCookieOptions),
+    );
   }
 
   // Session validation
-  const sessionId = event.cookies.get(getSessionCookieName());
+  const sessionCookieName = getSessionCookieName();
+  const sessionId = event.cookies.get(sessionCookieName);
   if (sessionId) {
     const session = validateSession(sessionId);
     if (session) {
       event.locals.sessionId = session.id;
     } else {
-      event.cookies.delete(getSessionCookieName(), { path: '/' });
+      const clearSessionOptions = {
+        path: '/',
+        httpOnly: true,
+        sameSite: 'lax' as const,
+        secure: isSecure,
+      };
+      event.cookies.delete(sessionCookieName, clearSessionOptions);
+      stagedSetCookies.push(
+        event.cookies.serialize(sessionCookieName, '', {
+          ...clearSessionOptions,
+          maxAge: 0,
+        }),
+      );
     }
   }
+
+  const buildAuthErrorResponse = (
+    body: Record<string, string>,
+    status: 401 | 403,
+  ): Response => {
+    const headers = new Headers({
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    });
+    for (const cookieHeader of stagedSetCookies) {
+      headers.append('Set-Cookie', cookieHeader);
+    }
+    return new Response(JSON.stringify(body), { status, headers });
+  };
 
   // Mutations must originate from this app or carry the double-submit
   // token. Login is intentionally exempt because it creates the session.
@@ -120,13 +154,7 @@ export const handle: Handle = async ({ event, resolve }) => {
     event.url.pathname !== '/api/login'
   ) {
     if (!isValidMutationCsrf(event.request, event.url.origin, csrfToken)) {
-      return new Response(JSON.stringify({ error: 'CSRF validation failed' }), {
-        status: 403,
-        headers: {
-          'Content-Type': 'application/json',
-          'Cache-Control': 'no-store',
-        },
-      });
+      return buildAuthErrorResponse({ error: 'CSRF validation failed' }, 403);
     }
   }
 
@@ -138,10 +166,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 
   if (!event.locals.sessionId && !isPublicPath) {
     if (isApiRoute) {
-      return new Response(JSON.stringify({ error: 'Unauthorized' }), {
-        status: 401,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return buildAuthErrorResponse({ error: 'Unauthorized' }, 401);
     }
     const returnTo = safeReturnTo(`${event.url.pathname}${event.url.search}`);
     const loginUrl = new URL('/login', event.url);

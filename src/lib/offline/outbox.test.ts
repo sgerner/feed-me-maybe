@@ -4,6 +4,7 @@ import {
   calculateRetryDelay,
   coalesceMutations,
   requeueBlockedMutations,
+  requeueUnauthorizedMutations,
   replayMutationBatch,
 } from './outbox';
 import { mutationDedupeKey } from './state';
@@ -258,5 +259,52 @@ describe('offline mutation outbox', () => {
     expect(result.synced).toBe(1);
     expect(result.removedIds).toHaveLength(2);
     expect(result.updated).toEqual([]);
+  });
+
+  it('pauses newer pending mutations when an earlier mutation is auth-blocked and preserves sequence/idempotencyKey on resume', async () => {
+    const authBlocked = mutation(1, 'article-1', 'save', {
+      state: 'blocked',
+      blockedStatus: 401,
+      lastError: 'Unauthorized',
+      idempotencyKey: 'keep-this-key',
+    });
+    const newerPending = mutation(2, 'article-1', 'read', {
+      idempotencyKey: 'newer-key',
+    });
+
+    const sent: string[] = [];
+    const paused = await replayMutationBatch(
+      [authBlocked, newerPending],
+      async (item) => {
+        sent.push(item.id);
+        return { ok: true, status: 200 };
+      },
+      { now: 50 },
+    );
+
+    expect(sent).toEqual([]);
+    expect(paused.stopped).toBe(true);
+    expect(paused.blocked).toBe(1);
+
+    const requeued = requeueUnauthorizedMutations(paused.updated, 60);
+    expect(requeued[0]).toMatchObject({
+      id: authBlocked.id,
+      sequence: 1,
+      idempotencyKey: 'keep-this-key',
+      state: 'pending',
+      blockedStatus: undefined,
+    });
+
+    const replayed = await replayMutationBatch(
+      requeued,
+      async (item) => {
+        sent.push(`${item.sequence}:${item.type}:${item.idempotencyKey}`);
+        return { ok: true, status: 200 };
+      },
+      { now: 60 },
+    );
+
+    expect(replayed.synced).toBe(2);
+    expect(sent).toEqual(['1:save:keep-this-key', '2:read:newer-key']);
   });
 });

@@ -1,5 +1,10 @@
 <script lang="ts">
   import { page } from '$app/state';
+  import { buildSignInHref } from '#lib/client/auth.ts';
+
+  const signInHref = $derived(
+    buildSignInHref(page.url.pathname, page.url.search),
+  );
 </script>
 
 <svelte:head>
@@ -15,7 +20,7 @@
   </h1>
   <a
     class="btn preset-filled-primary-500 mt-6"
-    href={page.status === 401 ? '/login' : '/'}
+    href={page.status === 401 ? signInHref : '/'}
   >
     {page.status === 401 ? 'Sign in' : 'Back to reader'}
   </a>

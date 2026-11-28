@@ -3,6 +3,7 @@ import { listPinnedSavedSearches } from '#lib/server/saved-searches.ts';
 import type { LayoutServerLoad } from './$types';
 
 export const load: LayoutServerLoad = async ({ locals, depends }) => {
+  depends('app:reader-counts');
   if (!locals.sessionId) {
     return {
       feeds: [],
@@ -10,11 +11,11 @@ export const load: LayoutServerLoad = async ({ locals, depends }) => {
       totalFeeds: 0,
       pausedFeeds: 0,
       feedCategories: [],
+      sessionId: undefined,
       userId: 'admin',
     };
   }
 
-  depends('app:reader-counts');
   const db = getDb();
   const feeds = db
     .prepare(

@@ -214,6 +214,7 @@
 
   const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
   const MAX_READING_PROGRESS_ENTRIES = 200;
+  let suppressReadingProgressWrites = false;
 
   type SavedReadingProgress = {
     ratio: number;
@@ -239,7 +240,9 @@
     scrollTop: number,
     maxScroll: number,
   ): void {
-    if (!targetArticleId || restoringScroll) return;
+    if (!targetArticleId || restoringScroll || suppressReadingProgressWrites) {
+      return;
+    }
     try {
       const map = readProgressMap();
       if (scrollTop <= 0 && !map[targetArticleId]) return;
@@ -553,9 +556,20 @@
       syncActiveHeading(main);
     };
 
+    const onPrivateDataCleared = () => {
+      suppressReadingProgressWrites = true;
+    };
+    window.addEventListener(
+      'feed-me-maybe:private-data-cleared',
+      onPrivateDataCleared,
+    );
     main?.addEventListener('scroll', updateProgress, { passive: true });
 
     return () => {
+      window.removeEventListener(
+        'feed-me-maybe:private-data-cleared',
+        onPrivateDataCleared,
+      );
       main?.removeEventListener('scroll', updateProgress);
       loadFullTextController?.abort();
       loadFullTextController = null;

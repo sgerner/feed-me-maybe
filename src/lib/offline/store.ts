@@ -656,9 +656,51 @@ export async function applyMutationToCachedArticle(
   });
 }
 
+export const OFFLINE_PRIVATE_DATA_CLEARED_EVENT =
+  'feed-me-maybe:private-data-cleared';
+const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
+const READER_QUEUE_STORAGE_KEY = 'feed-me-maybe:reader-queue';
+const ARTICLE_LIST_SCROLL_KEY_PREFIX = 'feed-me-maybe:article-list-scroll:';
+
+export function clearReaderWebStorage(): void {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.dispatchEvent === 'function'
+  ) {
+    window.dispatchEvent(new CustomEvent(OFFLINE_PRIVATE_DATA_CLEARED_EVENT));
+  }
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(READING_PROGRESS_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts.
+  }
+
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(READER_QUEUE_STORAGE_KEY);
+      const keysToRemove: string[] = [];
+      for (let index = 0; index < sessionStorage.length; index += 1) {
+        const key = sessionStorage.key(index);
+        if (key?.startsWith(ARTICLE_LIST_SCROLL_KEY_PREFIX)) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        sessionStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts.
+  }
+}
+
 export async function clearOfflinePrivateData(): Promise<void> {
   return serialize(async () => {
     await clearOfflineStores();
+    clearReaderWebStorage();
 
     if (
       typeof navigator !== 'undefined' &&
