@@ -97,8 +97,8 @@ function makeCachedArticle(
   scope: string,
   article: OfflineArticle,
   previous?: CachedArticle,
+  timestamp: number = now(),
 ): CachedArticle {
-  const timestamp = now();
   const normalized = normalizeArticleFlags(article);
   const candidate: CachedArticle = {
     ...normalized,
@@ -305,6 +305,7 @@ export async function cacheArticles(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -323,7 +324,10 @@ export async function cacheArticles(
           },
           pending,
         );
-        merged.set(key, makeCachedArticle(scope, withLocalIntent, previous));
+        merged.set(
+          key,
+          makeCachedArticle(scope, withLocalIntent, previous, timestamp),
+        );
       }
     }
     const kept = trimArticles(
@@ -341,6 +345,7 @@ export async function cacheSavedArticles(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -352,6 +357,7 @@ export async function cacheSavedArticles(
           scope,
           applyPendingIntent(scope, article, pending),
           article,
+          timestamp,
         ),
       )
       .filter(
@@ -374,7 +380,7 @@ export async function cacheSavedArticles(
         },
         pending,
       );
-      return makeCachedArticle(scope, withLocalIntent, previous);
+      return makeCachedArticle(scope, withLocalIntent, previous, timestamp);
     });
     for (const article of incoming) merged.set(article.key, article);
     const kept = trimArticles(
@@ -462,6 +468,7 @@ export async function cacheOfflineSnapshot(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   await serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -509,7 +516,12 @@ export async function cacheOfflineSnapshot(
       );
       reconciled.set(
         key,
-        makeCachedArticle(scope, withLocalIntent, existingByKey.get(key)),
+        makeCachedArticle(
+          scope,
+          withLocalIntent,
+          existingByKey.get(key),
+          timestamp,
+        ),
       );
     }
 
@@ -529,7 +541,7 @@ export async function cacheOfflineSnapshot(
         );
         reconciled.set(
           previous.key,
-          makeCachedArticle(scope, withLocalIntent, previous),
+          makeCachedArticle(scope, withLocalIntent, previous, timestamp),
         );
       }
     }
@@ -561,6 +573,7 @@ export async function reconcileCachedFeed(
       },
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = normalizeOfflineScope(userScope);
     const existing = await getScopedArticles(scope);
     const updated: CachedArticle[] = [];
@@ -595,6 +608,7 @@ export async function reconcileCachedFeed(
               : {}),
           },
           article,
+          timestamp,
         ),
       );
     }

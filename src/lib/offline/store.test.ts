@@ -454,20 +454,28 @@ describe('offline article cache', () => {
     memory.stores.get('articles')!.set(ghostCached.key, ghostCached);
     memory.stores.get('articles')!.set(staleOptimistic.key, staleOptimistic);
 
-    await cacheOfflineSnapshot('reader', {
-      articles: [
-        {
-          id: 'art-conflict',
-          url: 'https://example.com/art-conflict',
-          title: 'Snapshot Authoritative',
-          read: false,
-          hidden: false,
-          thumbs_up: false,
-          thumbs_down: false,
-        },
-      ],
-      savedArticles: [],
-    });
+    let tickingClock = 10_000;
+    const nowSpy = vi
+      .spyOn(Date, 'now')
+      .mockImplementation(() => ++tickingClock);
+    try {
+      await cacheOfflineSnapshot('reader', {
+        articles: [
+          {
+            id: 'art-conflict',
+            url: 'https://example.com/art-conflict',
+            title: 'Snapshot Authoritative',
+            read: false,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+          },
+        ],
+        savedArticles: [],
+      });
+    } finally {
+      nowSpy.mockRestore();
+    }
 
     const afterSnapshot = await getCachedArticles('reader');
     expect(afterSnapshot).toMatchObject([
@@ -486,6 +494,7 @@ describe('offline article cache', () => {
         hidden: false,
       },
     ]);
+    expect(afterSnapshot[0]?.updatedAt).toBe(afterSnapshot[1]?.updatedAt);
     expect(afterSnapshot.map((item) => item.id)).not.toContain('art-ghost');
     expect(await getCachedSavedArticles('reader')).toEqual([]);
   });

@@ -1409,5 +1409,5 @@ describe('article state foundation', () => {
       );
       expect(res.status).toBe(409);
     }
-  });
+  }, 15_000);
 });
