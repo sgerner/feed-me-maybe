@@ -292,7 +292,7 @@ describe('stream-aware reader server neighbors', () => {
       next: 'a-tech-1',
     });
 
-    // 5. `/search?q=sqlite&sort=recent` matches FTS results ordered by recent
+    // 5. `/search` matches both `sort=recent` and `sort=relevance` (text and filter-only)
     const searchLoad = (await load({
       params: { id: 'a-news-1' },
       locals: { sessionId: 'sess' },
@@ -307,6 +307,66 @@ describe('stream-aware reader server neighbors', () => {
     expect(searchLoad.neighbors).toEqual({
       previous: 'a-tech-2',
       next: 'a-tech-1',
+    });
+
+    const { searchArticles } = await import('#lib/server/search.ts');
+    db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+      95,
+      'a-tech-1',
+    );
+    db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+      75,
+      'a-news-1',
+    );
+    db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+      30,
+      'a-tech-2',
+    );
+    expect(
+      searchArticles({ query: 'sqlite', sort: 'relevance' }).articles.map(
+        (article) => article.id,
+      ),
+    ).toEqual(['a-tech-1', 'a-news-1', 'a-tech-2']);
+
+    const searchRelevanceLoad = (await load({
+      params: { id: 'a-news-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/a-news-1?from=%2Fsearch%3Fq%3Dsqlite%26sort%3Drelevance',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(searchRelevanceLoad.returnPath).toBe(
+      '/search?q=sqlite&sort=relevance',
+    );
+    expect(searchRelevanceLoad.neighbors).toEqual({
+      previous: 'a-tech-1',
+      next: 'a-tech-2',
+    });
+
+    expect(
+      searchArticles({ query: 'is:saved', sort: 'relevance' }).articles.map(
+        (article) => article.id,
+      ),
+    ).toEqual(['a-tech-1', 'a-news-1', 'a-tech-2']);
+    const filterRelevanceLoad = (await load({
+      params: { id: 'a-news-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/a-news-1?from=%2Fsearch%3Fq%3Dis%253Asaved%26sort%3Drelevance',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(filterRelevanceLoad.returnPath).toBe(
+      '/search?q=is%3Asaved&sort=relevance',
+    );
+    expect(filterRelevanceLoad.neighbors).toEqual({
+      previous: 'a-tech-1',
+      next: 'a-tech-2',
     });
 
     // 6. `/recovery` orders hidden/rejected items by `COALESCE(hidden_at, rejected_at, fetched_at) DESC`

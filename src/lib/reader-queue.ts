@@ -292,6 +292,52 @@ export function serializeReaderQueue(queue: ReaderQueue): string | null {
   });
 }
 
+function normalizeStreamOriginForComparison(origin: string): string {
+  try {
+    const url = new URL(origin, INTERNAL_ORIGIN);
+    if (url.pathname !== '/search') {
+      return `${url.pathname}${url.search}${url.hash}`;
+    }
+    const rawQuery = (
+      url.searchParams.get('q') ??
+      url.searchParams.get('query') ??
+      ''
+    ).trim();
+    const rawSort = url.searchParams.get('sort');
+    const effectiveSort =
+      rawSort === null || rawSort === ''
+        ? rawQuery
+          ? 'relevance'
+          : 'recent'
+        : rawSort;
+    const params = new URLSearchParams();
+    if (rawQuery) {
+      params.set('q', rawQuery);
+    }
+    params.set('sort', effectiveSort);
+    for (const [key, value] of url.searchParams.entries()) {
+      if (key === 'q' || key === 'query' || key === 'sort') continue;
+      params.append(key, value);
+    }
+    return `/search?${params.toString()}${url.hash}`;
+  } catch {
+    return origin;
+  }
+}
+
+export function streamOriginsMatch(
+  left: string | null | undefined,
+  right: string | null | undefined,
+): boolean {
+  const validLeft = validateStreamOrigin(left);
+  const validRight = validateStreamOrigin(right);
+  if (!validLeft || !validRight) return false;
+  return (
+    normalizeStreamOriginForComparison(validLeft) ===
+    normalizeStreamOriginForComparison(validRight)
+  );
+}
+
 /**
  * Parses and validates `feed-me-maybe:reader-queue` from `sessionStorage`.
  * Rejects malformed queues, queues that do not contain `articleId`, and stale
@@ -329,7 +375,7 @@ export function parseStoredReaderQueue(
 
   if (context.rawFrom !== null && context.rawFrom !== undefined) {
     const validFrom = validateStreamOrigin(context.rawFrom);
-    if (!validFrom || validFrom !== source) {
+    if (!validFrom || !streamOriginsMatch(validFrom, source)) {
       return null;
     }
   } else {
@@ -337,7 +383,7 @@ export function parseStoredReaderQueue(
       context.referrer,
       context.currentOrigin,
     );
-    if (!referrerOrigin || referrerOrigin !== source) {
+    if (!referrerOrigin || !streamOriginsMatch(referrerOrigin, source)) {
       return null;
     }
   }
@@ -452,8 +498,8 @@ export function buildQueueNextPageRequest(
       params.set('q', pagination.query);
     }
     params.set('cursor', pagination.nextCursor);
-    if (pagination.sort === 'recent') {
-      params.set('sort', 'recent');
+    if (pagination.sort === 'recent' || pagination.sort === 'relevance') {
+      params.set('sort', pagination.sort);
     }
     return `/api/search?${params.toString()}`;
   }

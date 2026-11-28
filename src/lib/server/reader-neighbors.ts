@@ -391,6 +391,7 @@ export function resolveStreamNeighbors(
           fromUrl.searchParams.get('query') ||
           '',
         sort: fromUrl.searchParams.get('sort'),
+        db,
       }),
     };
   }

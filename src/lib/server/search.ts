@@ -1,4 +1,9 @@
+import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
+import {
+  effectiveScoreExpression,
+  rankingScoreExpression,
+} from '#lib/server/ranking.ts';
 
 export const DEFAULT_SEARCH_LIMIT = 25;
 export const MAX_SEARCH_LIMIT = 100;
@@ -277,6 +282,7 @@ type SearchCursor = {
   rank?: number;
   timestamp: number;
   id: string;
+  snapshotAt?: number;
 };
 
 function encodeCursor(cursor: SearchCursor): string {
@@ -293,7 +299,10 @@ function decodeCursor(value: string, sort: SearchSort): SearchCursor {
       typeof cursor.id !== 'string' ||
       !cursor.id ||
       !Number.isFinite(cursor.timestamp) ||
-      (sort === 'relevance' && !Number.isFinite(cursor.rank))
+      (sort === 'relevance' &&
+        (!Number.isFinite(cursor.rank) ||
+          !Number.isFinite(cursor.snapshotAt))) ||
+      (cursor.snapshotAt !== undefined && !Number.isFinite(cursor.snapshotAt))
     ) {
       throw new Error('invalid');
     }
@@ -305,6 +314,25 @@ function decodeCursor(value: string, sort: SearchSort): SearchCursor {
 
 function dateExpression(): string {
   return 'COALESCE(a.published_at, a.fetched_at)';
+}
+
+// Column 0 is UNINDEXED article_id; columns 1..6 are title, author, summary,
+// content, feed_title, and category.
+const WEIGHTED_BM25_EXPRESSION =
+  'bm25(article_search, 0.0, 8.0, 2.0, 3.0, 1.5, 0.35, 0.25)';
+
+function hybridRelevanceExpression(alias = 'a'): string {
+  const rawLexical = `MAX(0.0, -(${WEIGHTED_BM25_EXPRESSION}))`;
+  const normalizedLexical = `((${rawLexical}) / ((${rawLexical}) + 1.5))`;
+  const boundedEffective = `MIN(100.0, MAX(0.0, ${effectiveScoreExpression(alias)}))`;
+  return `(60.0 * ${normalizedLexical} + 0.4 * ${boundedEffective})`;
+}
+
+function hasSearchCriteria(parsed: ParsedSearchQuery): boolean {
+  return (
+    Boolean(parsed.text) ||
+    Object.values(parsed.filters).some((value) => value !== undefined)
+  );
 }
 
 type QueryParts = {
@@ -491,8 +519,7 @@ export function resolveSearchSort(
   ) {
     throw new SearchQueryError('sort must be recent or relevance');
   }
-  const parts = buildQueryParts(parsed);
-  if (!parts.hasPositiveFts) {
+  if (!hasSearchCriteria(parsed)) {
     return 'recent';
   }
   return requestedSort ?? 'relevance';
@@ -503,10 +530,14 @@ export function countSearchMatches(rawQuery: string): SearchMatchCounts {
   const parts = buildQueryParts(parsed);
   const unreadConditions: string[] = ['a.read = 0'];
 
-  if (!parsed.filters.feed) {
+  if (!parsed.filters.feed && !parsed.filters.saved) {
     unreadConditions.push('f.enabled = 1');
   }
-  if (!parsed.filters.hidden && !parsed.filters.rejected) {
+  if (
+    !parsed.filters.hidden &&
+    !parsed.filters.rejected &&
+    !parsed.filters.saved
+  ) {
     unreadConditions.push('a.hidden = 0');
   }
   if (!parsed.filters.rejected) {
@@ -542,46 +573,35 @@ export function searchArticles(
   const rawQuery = options.query || '';
   const parsed = parseSearchQuery(rawQuery);
   const parts = buildQueryParts(parsed);
-  if (
-    options.sort !== undefined &&
-    options.sort !== 'recent' &&
-    options.sort !== 'relevance'
-  ) {
-    throw new SearchQueryError('sort must be recent or relevance');
-  }
-  const sort: SearchSort = parts.hasPositiveFts
-    ? options.sort || 'relevance'
-    : 'recent';
+  const sort = resolveSearchSort(parsed, options.sort);
   const limit = limitValue(options.limit);
   const expression = dateExpression();
-  const cursorParts: string[] = [];
-  const cursorParams: Array<string | number> = [];
+  const decodedCursor = options.cursor
+    ? decodeCursor(options.cursor, sort)
+    : null;
+  const snapshotAt = decodedCursor?.snapshotAt ?? Date.now();
 
-  if (options.cursor) {
-    const cursor = decodeCursor(options.cursor, sort);
-    if (sort === 'recent' || !parts.hasPositiveFts) {
-      cursorParts.push(
-        `(${expression} < ? OR (${expression} = ? AND a.id < ?))`,
-      );
-      cursorParams.push(cursor.timestamp, cursor.timestamp, cursor.id);
-    } else {
-      cursorParts.push(
-        `(bm25(article_search) > ? OR (bm25(article_search) = ? AND ${expression} < ?) OR (bm25(article_search) = ? AND ${expression} = ? AND a.id < ?))`,
-      );
-      cursorParams.push(
-        cursor.rank as number,
-        cursor.rank as number,
-        cursor.timestamp,
-        cursor.rank as number,
-        cursor.timestamp,
-        cursor.id,
-      );
-    }
-  }
-
-  const cursorWhere = cursorParts.length
-    ? ` AND ${cursorParts.join(' AND ')}`
+  const recentCursorWhere = decodedCursor
+    ? ` AND (${expression} < ? OR (${expression} = ? AND a.id < ?))`
     : '';
+  const recentCursorParams = decodedCursor
+    ? [decodedCursor.timestamp, decodedCursor.timestamp, decodedCursor.id]
+    : [];
+
+  const relevanceCursorWhere = decodedCursor
+    ? 'WHERE (relevance < ? OR (relevance = ? AND effective_date < ?) OR (relevance = ? AND effective_date = ? AND id < ?))'
+    : '';
+  const relevanceCursorParams = decodedCursor
+    ? [
+        decodedCursor.rank as number,
+        decodedCursor.rank as number,
+        decodedCursor.timestamp,
+        decodedCursor.rank as number,
+        decodedCursor.timestamp,
+        decodedCursor.id,
+      ]
+    : [];
+
   const db = getDb();
   const totalRow = options.cursor
     ? null
@@ -591,17 +611,25 @@ export function searchArticles(
 
   // Defer highlight() and snippet() evaluation until after LIMIT so FTS5 only
   // formats the paginated page rather than every matched row entering ORDER BY.
-  const rows = parts.hasPositiveFts
-    ? (db
+  let rows: Record<string, unknown>[];
+  if (parts.hasPositiveFts) {
+    if (sort === 'relevance') {
+      const scoreExpr = hybridRelevanceExpression('a');
+      rows = db
         .prepare(
-          `WITH matched AS (
+          `WITH scored AS MATERIALIZED (
              SELECT a.rowid AS article_rowid,
                     a.id,
-                    bm25(article_search) AS relevance,
+                    ${scoreExpr} AS relevance,
                     ${expression} AS effective_date
              ${parts.from}
-             WHERE ${parts.where}${cursorWhere}
-             ORDER BY ${sort === 'relevance' ? 'relevance ASC, ' : ''}effective_date DESC, a.id DESC
+             WHERE ${parts.where}
+           ),
+           matched AS (
+             SELECT article_rowid, id, relevance, effective_date
+             FROM scored
+             ${relevanceCursorWhere}
+             ORDER BY relevance DESC, effective_date DESC, id DESC
              LIMIT ?
            )
            SELECT ${BASE_ARTICLE_COLUMNS},
@@ -617,42 +645,114 @@ export function searchArticles(
            JOIN feeds f ON f.id = a.feed_id
            JOIN article_search ON article_search.rowid = m.article_rowid
            WHERE article_search MATCH ?
-           ORDER BY ${sort === 'relevance' ? 'm.relevance ASC, ' : ''}m.effective_date DESC, a.id DESC`,
+           ORDER BY m.relevance DESC, m.effective_date DESC, a.id DESC`,
         )
         .all(
           ...parts.params,
-          ...cursorParams,
+          ...relevanceCursorParams,
           limit + 1,
           parsed.text,
-        ) as Record<string, unknown>[])
-    : (db
+        ) as Record<string, unknown>[];
+    } else {
+      rows = db
         .prepare(
           `WITH matched AS (
              SELECT a.rowid AS article_rowid,
                     a.id,
                     ${expression} AS effective_date
              ${parts.from}
-             WHERE ${parts.where}${cursorWhere}
+             WHERE ${parts.where}${recentCursorWhere}
              ORDER BY effective_date DESC, a.id DESC
              LIMIT ?
            )
            SELECT ${BASE_ARTICLE_COLUMNS},
-                  NULL AS title_highlight,
-                  NULL AS author_highlight,
-                  NULL AS summary_highlight,
-                  NULL AS content_highlight,
-                  NULL AS feed_title_highlight,
-                  NULL AS category_highlight,
-                  ${sort === 'relevance' ? '0.0' : 'NULL'} AS relevance
+                  highlight(article_search, 1, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS title_highlight,
+                  highlight(article_search, 2, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS author_highlight,
+                  snippet(article_search, 3, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS summary_highlight,
+                  snippet(article_search, 4, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS content_highlight,
+                  highlight(article_search, 5, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS feed_title_highlight,
+                  highlight(article_search, 6, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS category_highlight,
+                  NULL AS relevance
            FROM matched m
            JOIN articles a ON a.rowid = m.article_rowid
            JOIN feeds f ON f.id = a.feed_id
+           JOIN article_search ON article_search.rowid = m.article_rowid
+           WHERE article_search MATCH ?
            ORDER BY m.effective_date DESC, a.id DESC`,
         )
-        .all(...parts.params, ...cursorParams, limit + 1) as Record<
-        string,
-        unknown
-      >[]);
+        .all(
+          ...parts.params,
+          ...recentCursorParams,
+          limit + 1,
+          parsed.text,
+        ) as Record<string, unknown>[];
+    }
+  } else if (sort === 'relevance') {
+    const scoreExpr = rankingScoreExpression('a', snapshotAt);
+    rows = db
+      .prepare(
+        `WITH scored AS MATERIALIZED (
+           SELECT a.rowid AS article_rowid,
+                  a.id,
+                  ${scoreExpr} AS relevance,
+                  ${expression} AS effective_date
+           ${parts.from}
+           WHERE ${parts.where}
+         ),
+         matched AS (
+           SELECT article_rowid, id, relevance, effective_date
+           FROM scored
+           ${relevanceCursorWhere}
+           ORDER BY relevance DESC, effective_date DESC, id DESC
+           LIMIT ?
+         )
+         SELECT ${BASE_ARTICLE_COLUMNS},
+                NULL AS title_highlight,
+                NULL AS author_highlight,
+                NULL AS summary_highlight,
+                NULL AS content_highlight,
+                NULL AS feed_title_highlight,
+                NULL AS category_highlight,
+                m.relevance AS relevance
+         FROM matched m
+         JOIN articles a ON a.rowid = m.article_rowid
+         JOIN feeds f ON f.id = a.feed_id
+         ORDER BY m.relevance DESC, m.effective_date DESC, a.id DESC`,
+      )
+      .all(...parts.params, ...relevanceCursorParams, limit + 1) as Record<
+      string,
+      unknown
+    >[];
+  } else {
+    rows = db
+      .prepare(
+        `WITH matched AS (
+           SELECT a.rowid AS article_rowid,
+                  a.id,
+                  ${expression} AS effective_date
+           ${parts.from}
+           WHERE ${parts.where}${recentCursorWhere}
+           ORDER BY effective_date DESC, a.id DESC
+           LIMIT ?
+         )
+         SELECT ${BASE_ARTICLE_COLUMNS},
+                NULL AS title_highlight,
+                NULL AS author_highlight,
+                NULL AS summary_highlight,
+                NULL AS content_highlight,
+                NULL AS feed_title_highlight,
+                NULL AS category_highlight,
+                NULL AS relevance
+         FROM matched m
+         JOIN articles a ON a.rowid = m.article_rowid
+         JOIN feeds f ON f.id = a.feed_id
+         ORDER BY m.effective_date DESC, a.id DESC`,
+      )
+      .all(...parts.params, ...recentCursorParams, limit + 1) as Record<
+      string,
+      unknown
+    >[];
+  }
 
   const hasMore = rows.length > limit;
   const resultRows = hasMore ? rows.slice(0, limit) : rows;
@@ -666,6 +766,7 @@ export function searchArticles(
           rank: sort === 'relevance' ? Number(last.relevance ?? 0) : undefined,
           timestamp: Number(last.published_at ?? last.fetched_at ?? 0),
           id: String(last.id),
+          snapshotAt: sort === 'relevance' ? snapshotAt : undefined,
         })
       : null;
 
@@ -682,43 +783,49 @@ export function searchArticles(
 
 export function findSearchNeighbors(
   articleId: string,
-  options: { query?: string; sort?: string | null } = {},
+  options: {
+    query?: string;
+    sort?: string | null;
+    db?: Database.Database;
+  } = {},
 ): { previous: string | null; next: string | null } {
   try {
     const rawQuery = options.query || '';
     const parsed = parseSearchQuery(rawQuery);
     const parts = buildQueryParts(parsed, articleId);
     const rawSort = options.sort;
-    const sort: SearchSort =
-      rawSort === 'recent' || rawSort === 'relevance'
-        ? rawSort
-        : parts.hasPositiveFts
-          ? 'relevance'
-          : 'recent';
-    if (sort === 'relevance' && !parsed.text) {
-      return { previous: null, next: null };
-    }
+    const sort = resolveSearchSort(
+      parsed,
+      rawSort === 'recent' || rawSort === 'relevance' ? rawSort : undefined,
+    );
 
     const expression = dateExpression();
-    const db = getDb();
-    const row = parts.hasPositiveFts
+    const db = options.db ?? getDb();
+    const scoreExpr =
+      sort === 'relevance'
+        ? parts.hasPositiveFts
+          ? hybridRelevanceExpression('a')
+          : rankingScoreExpression('a', Date.now())
+        : null;
+    const orderClause =
+      sort === 'relevance'
+        ? 'relevance DESC, effective_date DESC, id DESC'
+        : 'effective_date DESC, id DESC';
+
+    const row = scoreExpr
       ? (db
           .prepare(
-            `WITH matched AS (
+            `WITH matched AS MATERIALIZED (
                SELECT a.id,
-                      bm25(article_search) AS relevance,
+                      ${scoreExpr} AS relevance,
                       ${expression} AS effective_date
                ${parts.from}
                WHERE ${parts.where}
              ),
              ordered AS (
                SELECT id,
-                      LAG(id) OVER (
-                        ORDER BY ${sort === 'relevance' ? 'relevance ASC, ' : ''}effective_date DESC, id DESC
-                      ) AS previous_id,
-                      LEAD(id) OVER (
-                        ORDER BY ${sort === 'relevance' ? 'relevance ASC, ' : ''}effective_date DESC, id DESC
-                      ) AS next_id
+                      LAG(id) OVER (ORDER BY ${orderClause}) AS previous_id,
+                      LEAD(id) OVER (ORDER BY ${orderClause}) AS next_id
                FROM matched
              )
              SELECT previous_id, next_id FROM ordered WHERE id = ?`,
@@ -735,8 +842,8 @@ export function findSearchNeighbors(
              ),
              ordered AS (
                SELECT id,
-                      LAG(id) OVER (ORDER BY effective_date DESC, id DESC) AS previous_id,
-                      LEAD(id) OVER (ORDER BY effective_date DESC, id DESC) AS next_id
+                      LAG(id) OVER (ORDER BY ${orderClause}) AS previous_id,
+                      LEAD(id) OVER (ORDER BY ${orderClause}) AS next_id
                FROM matched
              )
              SELECT previous_id, next_id FROM ordered WHERE id = ?`,

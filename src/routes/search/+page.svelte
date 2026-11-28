@@ -211,12 +211,19 @@
     return Object.values(seen);
   });
 
-  const activeSearchOrigin = $derived.by(() => {
+  function buildSearchOriginUrl(
+    searchQuery: string,
+    searchSort: SearchSort,
+  ): string {
     const params = new SvelteURLSearchParams();
-    if (activeSearchQuery) params.set('q', activeSearchQuery);
-    if (activeSearchSort === 'recent') params.set('sort', 'recent');
-    return `/search${params.toString() ? `?${params}` : ''}`;
-  });
+    if (searchQuery) params.set('q', searchQuery);
+    params.set('sort', searchSort);
+    return `/search?${params.toString()}`;
+  }
+
+  const activeSearchOrigin = $derived.by(() =>
+    buildSearchOriginUrl(activeSearchQuery, activeSearchSort),
+  );
 
   const searchQueuePagination = $derived<ReaderQueuePagination | null>(
     searched
@@ -259,6 +266,17 @@
       textQuery: remaining.join(' ').trim(),
       primaryFilter: primaryFilter ?? 'all',
     };
+  }
+
+  function stripUnquotedStateOperators(rawQuery: string): string {
+    return tokenizeSearchInput(rawQuery)
+      .filter(
+        (token) =>
+          (token.startsWith('"') && token.endsWith('"')) ||
+          !/^is:/i.test(token),
+      )
+      .join(' ')
+      .trim();
   }
 
   function operatorForFilter(value: string): string {
@@ -350,10 +368,13 @@
       statusAnnouncement = `${total} ${total === 1 ? 'match' : 'matches'} found.`;
 
       if (updateUrl) {
-        const target = `/search${params.toString() ? `?${params}` : ''}`;
+        const target = buildSearchOriginUrl(
+          activeSearchQuery,
+          activeSearchSort,
+        );
         const current = `${pageStore.url.pathname}${pageStore.url.search}`;
         if (target !== current) {
-          lastAppliedUrlSearch = params.toString() ? `?${params}` : '';
+          lastAppliedUrlSearch = target.slice('/search'.length);
           await goto(target, { reset: false });
         }
       }
@@ -389,7 +410,7 @@
           toListArticle(article as unknown as Record<string, unknown>),
         );
         activeSearchQuery = searchQuery;
-        sort = term ? requestedSort : 'recent';
+        sort = searchQuery ? requestedSort : 'recent';
         activeSearchSort = sort;
         total = articles.length;
         nextCursor = null;
@@ -423,11 +444,10 @@
     loadMoreController = controller;
     loadingMore = true;
     try {
-      const params = new SvelteURLSearchParams({
-        q: buildSearchQuery(),
-        cursor,
-        sort,
-      });
+      const params = new SvelteURLSearchParams();
+      if (activeSearchQuery) params.set('q', activeSearchQuery);
+      params.set('cursor', cursor);
+      params.set('sort', activeSearchSort);
       const signal =
         typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
           ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
@@ -441,6 +461,7 @@
       const payload = (await response.json()) as SearchResponse;
       if (sequence !== searchSequence) return;
       if (payload.sort === 'recent' || payload.sort === 'relevance') {
+        activeSearchSort = payload.sort;
         sort = payload.sort;
       }
       articles = [
@@ -475,8 +496,8 @@
   ): boolean {
     if (!searched) return false;
     return (
-      sort === candidate.sort &&
-      canonicalizeQuery(buildSearchQuery()) ===
+      activeSearchSort === candidate.sort &&
+      canonicalizeQuery(activeSearchQuery) ===
         canonicalizeQuery(candidate.query)
     );
   }
@@ -707,6 +728,7 @@
   }
 
   function applyFilter(value: (typeof FILTERS)[number]['value']) {
+    query = stripUnquotedStateOperators(query);
     activeFilter = value;
     showFilters = true;
     void runSearch();
@@ -745,8 +767,10 @@
       loadingMore = false;
       query = '';
       activeFilter = 'all';
+      activeSearchQuery = '';
       preferredSort = urlSort;
       sort = urlSort;
+      activeSearchSort = urlSort;
       articles = [];
       total = 0;
       nextCursor = null;

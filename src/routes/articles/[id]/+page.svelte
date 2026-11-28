@@ -38,6 +38,7 @@
     resolveReaderReturnPath,
     serializeReaderQueue,
     shouldPrefetchReaderQueue,
+    streamOriginsMatch,
     validateStreamOrigin,
     type ReaderQueue,
   } from '#lib/reader-queue.ts';
@@ -577,7 +578,7 @@
     if (
       currentQueue &&
       expectedSource &&
-      currentQueue.source === expectedSource &&
+      streamOriginsMatch(currentQueue.source, expectedSource) &&
       (currentQueue.ids.includes(currentId) || prefetchInFlight !== null)
     ) {
       return;

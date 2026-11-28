@@ -141,7 +141,7 @@ describe('saved searches service, counts, and migration', () => {
     testDb.cleanup();
   });
 
-  it('persists sort modes and coerces filter-only or negation-only queries to recent', () => {
+  it('persists sort modes and preserves relevance on non-empty filter-only and negation-only queries', () => {
     const newestText = createSavedSearch({
       name: 'Quantum Newest',
       query: 'quantum',
@@ -163,7 +163,15 @@ describe('saved searches service, counts, and migration', () => {
       sort: 'relevance',
       pinned: true,
     });
-    expect(filterOnly.sort).toBe('recent');
+    expect(filterOnly.sort).toBe('relevance');
+
+    const savedRelevance = createSavedSearch({
+      name: 'Saved Ranked',
+      query: 'is:saved',
+      sort: 'relevance',
+      pinned: true,
+    });
+    expect(savedRelevance.sort).toBe('relevance');
 
     const negationOnly = createSavedSearch({
       name: 'No Clickbait',
@@ -171,13 +179,19 @@ describe('saved searches service, counts, and migration', () => {
       sort: 'relevance',
       pinned: false,
     });
-    expect(negationOnly.sort).toBe('recent');
+    expect(negationOnly.sort).toBe('relevance');
 
-    // Updating a relevance search to a filter-only query without passing sort coerces to recent
+    // Updating a relevance search to a filter-only query without passing sort preserves relevance
     const updatedToFilter = updateSavedSearch(defaultRelevance.id, {
       query: 'is:unread category:science',
     });
-    expect(updatedToFilter.sort).toBe('recent');
+    expect(updatedToFilter.sort).toBe('relevance');
+
+    // Explicit sort=recent on filter-only search is also preserved
+    const updatedToRecent = updateSavedSearch(defaultRelevance.id, {
+      sort: 'recent',
+    });
+    expect(updatedToRecent.sort).toBe('recent');
 
     // Validation errors on invalid sort or syntax
     expect(() =>
@@ -206,15 +220,23 @@ describe('saved searches service, counts, and migration', () => {
     expect(standard.unreadCount).toBe(1);
     expect(standard.totalCount).toBe(3);
 
-    // is:saved includes hidden/paused/rejected bookmarks in totalCount (4 saved items),
-    // but unread badge still excludes paused, hidden, and rejected items (only art-unread counts).
+    // is:saved includes unread non-rejected bookmarks across active, hidden, and paused feeds,
+    // while still excluding rejected items (art-unread + art-hidden + art-paused = 3 unread out of 4 saved).
     const savedBookmarks = createSavedSearch({
       name: 'Saved Quantum',
       query: 'quantum is:saved',
       pinned: true,
     });
     expect(savedBookmarks.totalCount).toBe(4);
-    expect(savedBookmarks.unreadCount).toBe(1);
+    expect(savedBookmarks.unreadCount).toBe(3);
+
+    const filterSaved = createSavedSearch({
+      name: 'All Saved',
+      query: 'is:saved',
+      pinned: true,
+    });
+    expect(filterSaved.totalCount).toBe(4);
+    expect(filterSaved.unreadCount).toBe(3);
 
     // Explicitly targeting a paused feed includes its unread non-hidden non-rejected items.
     const explicitPausedFeed = createSavedSearch({
@@ -303,11 +325,12 @@ describe('saved searches service, counts, and migration', () => {
     const db = getDb();
     const now = Date.now();
 
-    // Simulate legacy rows prior to migration 12 with invalid/mismatched sort values
+    // Simulate legacy rows prior to migration 12 with filter-only, invalid, and empty sort values
     db.prepare(
       `INSERT INTO saved_searches (id, name, query, description, sort, pinned, created_at, updated_at)
        VALUES (?, ?, ?, '', 'relevance', 1, ?, ?),
-              (?, ?, ?, '', 'invalid_mode', 1, ?, ?)`,
+              (?, ?, ?, '', 'invalid_mode', 1, ?, ?),
+              (?, ?, ?, '', 'relevance', 0, ?, ?)`,
     ).run(
       'legacy-filter',
       'Legacy Filter',
@@ -317,6 +340,11 @@ describe('saved searches service, counts, and migration', () => {
       'legacy-text',
       'Legacy Text',
       'quantum',
+      now,
+      now,
+      'legacy-empty',
+      'Legacy Empty',
+      '   ',
       now,
       now,
     );
@@ -329,7 +357,8 @@ describe('saved searches service, counts, and migration', () => {
       .prepare('SELECT id, sort FROM saved_searches ORDER BY id ASC')
       .all() as Array<{ id: string; sort: string }>;
     expect(migrated).toEqual([
-      { id: 'legacy-filter', sort: 'recent' },
+      { id: 'legacy-empty', sort: 'recent' },
+      { id: 'legacy-filter', sort: 'relevance' },
       { id: 'legacy-text', sort: 'relevance' },
     ]);
   });

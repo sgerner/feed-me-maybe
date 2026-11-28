@@ -73,7 +73,7 @@ describe('/api/searches endpoints', () => {
     testDb.cleanup();
   });
 
-  it('creates saved searches with sort persistence, filter-only coercion, and live counts', async () => {
+  it('creates saved searches with sort persistence on text and filter-only queries and live counts', async () => {
     const unauthorized = await send(GET, 'GET', undefined, null);
     expect(unauthorized.status).toBe(401);
 
@@ -105,7 +105,7 @@ describe('/api/searches endpoints', () => {
     expect(filterSearch).toMatchObject({
       name: 'Unread Tech',
       query: 'category:tech is:unread',
-      sort: 'recent',
+      sort: 'relevance',
       unreadCount: 1,
       totalCount: 1,
     });
@@ -193,6 +193,19 @@ describe('/api/searches endpoints', () => {
       query: 'rust -spam',
       sort: 'recent',
       pinned: false,
+    });
+
+    // Updating to a filter-only query with sort=relevance preserves sort=relevance
+    const patchedFilterRes = await send(PATCH, 'PATCH', {
+      id: search.id,
+      query: 'is:unread',
+      sort: 'relevance',
+    });
+    expect(patchedFilterRes.status).toBe(200);
+    expect((await patchedFilterRes.json()).search).toMatchObject({
+      id: search.id,
+      query: 'is:unread',
+      sort: 'relevance',
     });
 
     const deleted = await send(DELETE, 'DELETE', { id: search.id });
