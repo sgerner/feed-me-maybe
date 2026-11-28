@@ -100,8 +100,9 @@ npm run check    # Sync SvelteKit and type-check app, scripts, worker, and confi
 npm run check:python   # Run mypy checks for Python scripts
 npm test               # Run Vitest and Python unit tests
 npm run lint           # Prettier and ESLint
-npm run lint:python    # Run Ruff checks for Python scripts
-npm run format         # Prettier format
+npm run lint:python    # Run Ruff format and lint checks for Python scripts
+npm run format         # Auto-format code with Prettier and Ruff
+npm run format:python  # Auto-format Python scripts with Ruff
 
 # Docker
 docker build -t feed-me-maybe .

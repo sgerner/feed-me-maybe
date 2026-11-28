@@ -4,7 +4,17 @@ import globals from 'globals';
 import svelte from 'eslint-plugin-svelte';
 
 export default [
-  { ignores: ['build/', '.svelte-kit/', 'dist/', '.opencode/'] },
+  {
+    ignores: [
+      'build/',
+      '.svelte-kit/',
+      'dist/',
+      '.opencode/',
+      '.venv/',
+      'data/',
+      'drizzle/',
+    ],
+  },
   js.configs.recommended,
   ...tsPlugin.configs.recommended,
   ...svelte.configs.recommended,

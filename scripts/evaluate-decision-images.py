@@ -5,7 +5,8 @@ Example (Python 3.10+):
   SUBQ_API_KEY_FILE=/path/to/key.txt python3 scripts/evaluate-decision-images.py \
     image-cohort.json image-results.jsonl --questions decision-questions.json --limit 12
   SUBQ_API_KEY_FILE=/path/to/key.txt python3 scripts/evaluate-decision-images.py \
-    candidate-cohort.json signal-results.jsonl --questions signal-questions.json --text-only --limit 80
+    candidate-cohort.json signal-results.jsonl --questions signal-questions.json \
+    --text-only --limit 80
 
 The default cohort mode uses rows with ``id``, ``state``, and ``imageUrl``.
 With ``--text-only``, rows need a profile-free ``state.candidate`` object and
@@ -125,9 +126,7 @@ def load_cohort(path: Path) -> tuple[dict[str, Any], str]:
     return data, sha256_bytes(raw_bytes)
 
 
-def load_questions(
-    path: Path, question_names: tuple[str, ...]
-) -> tuple[dict[str, Any], str]:
+def load_questions(path: Path, question_names: tuple[str, ...]) -> tuple[dict[str, Any], str]:
     raw_bytes = path.read_bytes()
     try:
         parsed = json.loads(raw_bytes)
@@ -149,7 +148,9 @@ def load_questions(
             or not isinstance(question.get("instructions"), str)
             or not isinstance(question.get("criteria"), dict)
         ):
-            raise ValueError(f"Question {name!r} must be a noul question with instructions and criteria")
+            raise ValueError(
+                f"Question {name!r} must be a noul question with instructions and criteria"
+            )
         questions[name] = question
     return questions, sha256_bytes(raw_bytes)
 
@@ -189,7 +190,9 @@ def resolve_public_addresses(host: str, port: int) -> list[tuple[int, int, int, 
         try:
             infos = socket.getaddrinfo(normalized, port, type=socket.SOCK_STREAM)
         except OSError as error:
-            raise ImageInputError(f"image hostname lookup failed ({type(error).__name__})") from error
+            raise ImageInputError(
+                f"image hostname lookup failed ({type(error).__name__})"
+            ) from error
     except OSError as error:
         raise ImageInputError(f"image hostname lookup failed ({type(error).__name__})") from error
 
@@ -271,7 +274,11 @@ def fetch_image(url: Any) -> tuple[bytes, str, str]:
         connection.request(
             "GET",
             path,
-            headers={"Host": host_header, "Accept": "image/png,image/jpeg,image/webp", "Accept-Encoding": "identity"},
+            headers={
+                "Host": host_header,
+                "Accept": "image/png,image/jpeg,image/webp",
+                "Accept-Encoding": "identity",
+            },
         )
         response = connection.getresponse()
         if 300 <= response.status < 400:
@@ -470,15 +477,18 @@ def append_pair_if_ready(
     existing_pairs: set[str],
 ) -> None:
     key = pair_key(cohort_hash, experiment_hash, row_id)
-    if key in existing_pairs or text_key not in successful_calls or image_key not in successful_calls:
+    if (
+        key in existing_pairs
+        or text_key not in successful_calls
+        or image_key not in successful_calls
+    ):
         return
     text_record = successful_calls[text_key]
     image_record = successful_calls[image_key]
     text_scores = text_record.get("scores", {})
     image_scores = image_record.get("scores", {})
     delta = {
-        name: float(image_scores[name]) - float(text_scores[name])
-        for name in IMAGE_QUESTION_NAMES
+        name: float(image_scores[name]) - float(text_scores[name]) for name in IMAGE_QUESTION_NAMES
     }
     append_jsonl(
         output,
@@ -507,9 +517,23 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="Frozen cohort JSON with row states")
     parser.add_argument("output", type=Path, help="Append-only JSONL results path")
-    parser.add_argument("--questions", required=True, type=Path, help="JSON export of the relevant decision questions")
-    parser.add_argument("--text-only", action="store_true", help="Run profile-free candidate states without fetching images")
-    parser.add_argument("--limit", type=int, default=12, help="Maximum rows: 1..12 with images, or 1..80 with --text-only")
+    parser.add_argument(
+        "--questions",
+        required=True,
+        type=Path,
+        help="JSON export of the relevant decision questions",
+    )
+    parser.add_argument(
+        "--text-only",
+        action="store_true",
+        help="Run profile-free candidate states without fetching images",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=12,
+        help="Maximum rows: 1..12 with images, or 1..80 with --text-only",
+    )
     args = parser.parse_args()
     maximum = 80 if args.text_only else MAX_ROWS
     if not 1 <= args.limit <= maximum:
@@ -653,9 +677,7 @@ def run() -> int:
                 )
                 continue
 
-            call_key = row_call_key(
-                cohort_hash, experiment_hash, row_id, "profile_free_text_only"
-            )
+            call_key = row_call_key(cohort_hash, experiment_hash, row_id, "profile_free_text_only")
             if call_key in completed:
                 continue
             result = api_call(
@@ -691,7 +713,9 @@ def run() -> int:
                 + (f" error={result['error']}" if result["error"] else "")
             )
             if result["httpStatus"] in (401, 402, 403):
-                fatal_error = f"SubQ returned HTTP {result['httpStatus']}; stopped before further calls"
+                fatal_error = (
+                    f"SubQ returned HTTP {result['httpStatus']}; stopped before further calls"
+                )
                 break
             continue
 
@@ -773,7 +797,9 @@ def run() -> int:
                 + (f" error={result['error']}" if result["error"] else "")
             )
             if result["httpStatus"] in (401, 402, 403):
-                fatal_error = f"SubQ returned HTTP {result['httpStatus']}; stopped before further calls"
+                fatal_error = (
+                    f"SubQ returned HTTP {result['httpStatus']}; stopped before further calls"
+                )
                 break
         if fatal_error:
             break
@@ -794,7 +820,8 @@ def run() -> int:
         return 1
     if failures:
         print(
-            f"evaluate-decision-images: {failures} API call(s) failed and were recorded; rerun to resume",
+            f"evaluate-decision-images: {failures} API call(s) failed and were recorded; "
+            "rerun to resume",
             file=sys.stderr,
         )
         return 1
