@@ -102,7 +102,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -111,7 +111,23 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_recovery_uncleared_order');
+      expect(articleIndexes).toContain(
+        'idx_articles_feed_recovery_uncleared_order',
+      );
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const interactionIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'user_interactions'",
+        )
+        .pluck()
+        .all();
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_active',
+      );
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_manual',
+      );
       initializeDatabase();
       expect(
         db

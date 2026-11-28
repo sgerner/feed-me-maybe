@@ -765,6 +765,31 @@ describe('article state foundation', () => {
         ?.hideReason,
     ).toBe('preference_model');
 
+    // Same-millisecond explicit hide over auto-hide breaks ties by rowid DESC and reverts cleanly when undone
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'i-pref-same-ms-hide',
+      'pref-false-positive',
+      'hide',
+      now - 100_000,
+      '{}',
+    );
+    expect(
+      listRecoveryArticles({ reason: 'actionable' }).articles.find(
+        (a) => a.id === 'pref-false-positive',
+      )?.hideReason,
+    ).toBe('manual_hide');
+    db.prepare('UPDATE user_interactions SET metadata = ? WHERE id = ?').run(
+      JSON.stringify({ undone_at: now }),
+      'i-pref-same-ms-hide',
+    );
+    expect(
+      listRecoveryArticles({ reason: 'actionable' }).articles.find(
+        (a) => a.id === 'pref-false-positive',
+      )?.hideReason,
+    ).toBe('preference_model');
+
     // Open-hidden filter paginates all 55 hide_on_open articles cleanly
     const openPage1 = listRecoveryArticles({
       reason: 'hide_on_open',
@@ -776,6 +801,7 @@ describe('article state foundation', () => {
     ).toBe(true);
     expect(openPage1.nextCursor).toBeTruthy();
 
+    // Direct callers omitting includeCounts still receive reasonCounts and feeds
     const openPage2 = listRecoveryArticles({
       reason: 'hide_on_open',
       limit: 50,
@@ -783,6 +809,30 @@ describe('article state foundation', () => {
     });
     expect(openPage2.articles).toHaveLength(5);
     expect(openPage2.nextCursor).toBeNull();
+    expect(openPage2.reasonCounts.hide_on_open).toBe(55);
+    expect(openPage2.feeds.map((f) => f.id)).toEqual(['feed-state']);
+
+    // Cursor requests with includeCounts=0 omit reasonCounts and feeds while returning identical page items
+    const openPage2NoCountsRes = await getStateRecovery({
+      url: new URL(
+        `http://localhost/api/article-state/recovery?reason=hide_on_open&limit=50&includeCounts=0&cursor=${encodeURIComponent(openPage1.nextCursor!)}`,
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(openPage2NoCountsRes.status).toBe(200);
+    const openPage2NoCounts = (await openPage2NoCountsRes.json()) as Record<
+      string,
+      unknown
+    > & {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(openPage2NoCounts.articles.map((a) => a.id)).toEqual(
+      openPage2.articles.map((a) => a.id),
+    );
+    expect(openPage2NoCounts.nextCursor).toBeNull();
+    expect('reasonCounts' in openPage2NoCounts).toBe(false);
+    expect('feeds' in openPage2NoCounts).toBe(false);
   });
 
   it('filters recovery by paused feeds and normalized FTS5 search queries with cursor pagination', async () => {
@@ -947,11 +997,14 @@ describe('article state foundation', () => {
 
     const searchPage2Res = await getStateRecovery({
       url: new URL(
-        `http://localhost/api/article-state/recovery?reason=all&q=neutrino&limit=5&cursor=${encodeURIComponent(searchPage1.nextCursor!)}`,
+        `http://localhost/api/article-state/recovery?reason=all&q=neutrino&limit=5&includeCounts=0&cursor=${encodeURIComponent(searchPage1.nextCursor!)}`,
       ),
       locals: { sessionId: 'sess' },
     } as never);
-    const searchPage2 = (await searchPage2Res.json()) as {
+    const searchPage2 = (await searchPage2Res.json()) as Record<
+      string,
+      unknown
+    > & {
       articles: Array<{ id: string }>;
       nextCursor: string | null;
     };
@@ -960,8 +1013,10 @@ describe('article state foundation', () => {
       'rec-open',
     ]);
     expect(searchPage2.nextCursor).toBeNull();
+    expect('reasonCounts' in searchPage2).toBe(false);
+    expect('feeds' in searchPage2).toBe(false);
 
-    // Search matches author, summary, feed_title, and category
+    // Search matches author, summary, feed_title, and category (with and without includeCounts=0)
     for (const [query, expectedIds] of [
       ['Chandrasekhar', ['rec-author-content']],
       ['magnetosphere', ['rec-author-content']],
@@ -981,6 +1036,21 @@ describe('article state foundation', () => {
       expect(res.status).toBe(200);
       const data = (await res.json()) as { articles: Array<{ id: string }> };
       expect(data.articles.map((a) => a.id)).toEqual(expectedIds);
+
+      const noCountsRes = await getStateRecovery({
+        url: new URL(
+          `http://localhost/api/article-state/recovery?feedId=feed-paused&includeCounts=0&q=${encodeURIComponent(query)}`,
+        ),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(noCountsRes.status).toBe(200);
+      const noCountsData = (await noCountsRes.json()) as Record<
+        string,
+        unknown
+      > & { articles: Array<{ id: string }> };
+      expect(noCountsData.articles.map((a) => a.id)).toEqual(expectedIds);
+      expect('reasonCounts' in noCountsData).toBe(false);
+      expect('feeds' in noCountsData).toBe(false);
     }
 
     // Invalid reason returns 400

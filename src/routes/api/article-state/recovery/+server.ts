@@ -55,15 +55,25 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       );
     }
 
+    const rawIncludeCounts = url.searchParams
+      .get('includeCounts')
+      ?.trim()
+      .toLowerCase();
+    const includeCounts =
+      rawIncludeCounts !== '0' && rawIncludeCounts !== 'false';
+    const queryOptions = {
+      limit,
+      cursor: url.searchParams.get('cursor') || undefined,
+      feedId: url.searchParams.get('feedId') || undefined,
+      q: url.searchParams.get('q') ?? undefined,
+      reason,
+      kind,
+    };
+
     return Response.json(
-      listRecoveryArticles({
-        limit,
-        cursor: url.searchParams.get('cursor') || undefined,
-        feedId: url.searchParams.get('feedId') || undefined,
-        q: url.searchParams.get('q') ?? undefined,
-        reason,
-        kind,
-      }),
+      includeCounts
+        ? listRecoveryArticles(queryOptions)
+        : listRecoveryArticles({ ...queryOptions, includeCounts: false }),
     );
   } catch (error: unknown) {
     return Response.json(
