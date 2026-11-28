@@ -96,10 +96,10 @@ Self-hosted AI-powered RSS reader. SvelteKit + Svelte 5 + SQLite + Docker.
 ```bash
 npm run dev      # Development server
 npm run build    # Production build
-npm run check    # Sync SvelteKit and type-check app, scripts, worker, and configs
+npm run check    # Sync SvelteKit and type-check app, scripts, worker, and configs (fails on warnings)
 npm run check:python   # Run mypy checks for Python scripts
 npm test               # Run Vitest and Python unit tests
-npm run lint           # Prettier and ESLint
+npm run lint           # Prettier and ESLint (fails on warnings)
 npm run lint:python    # Run Ruff checks for Python scripts
 npm run format         # Prettier format
 
@@ -119,7 +119,6 @@ docker-compose up -d
 
 ## Known Issues
 
-- svelte-check reports ~19 type warnings (non-blocking, build succeeds)
 - Interaction API FK constraint error if passed invalid article IDs
 - No rate limiting on login endpoint
 - AI settings page saves config metadata but doesn't persist API key to provider_configs table

@@ -283,10 +283,10 @@ feed-me-maybe/
 | `npm run dev`          | Start development server with hot reload                   |
 | `npm run build`        | Build for production                                       |
 | `npm run preview`      | Preview the production build locally                       |
-| `npm run check`        | Run TypeScript type checking                               |
+| `npm run check`        | Run TypeScript type checking (fails on warnings)           |
 | `npm run check:python` | Run mypy checks for Python scripts                         |
 | `npm run check:watch`  | TypeScript type checking in watch mode                     |
-| `npm run lint`         | Run Prettier and ESLint                                    |
+| `npm run lint`         | Run Prettier and ESLint (fails on warnings)                |
 | `npm run lint:python`  | Run Ruff checks for Python scripts                         |
 | `npm run format`       | Auto-format code with Prettier                             |
 | `npm run test`         | Run Vitest and Python unit tests                           |

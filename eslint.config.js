@@ -21,6 +21,9 @@ export default [
     },
   },
   {
+    linterOptions: {
+      reportUnusedDisableDirectives: 'error',
+    },
     languageOptions: {
       globals: {
         ...globals.browser,
@@ -38,6 +41,8 @@ export default [
         },
       ],
       '@typescript-eslint/no-explicit-any': 'off',
+      'svelte/no-at-debug-tags': 'error',
+      'svelte/no-inspect': 'error',
     },
   },
 ];
