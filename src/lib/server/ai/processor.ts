@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import { getConfiguredAiClient, isAiProcessingConfigured } from './runtime';
+import {
+  isArticleEligibleForAiEnrichment,
+  settlePendingAiMetadataAsSkipped,
+} from './eligibility';
 import type { ArticleScore } from './types';
 import { hasArticleAnalysisText } from './prompts';
 import { parseJsonTextArray } from '#lib/server/normalization.ts';
@@ -29,16 +33,11 @@ type ArticleAnalysisRow = {
 };
 
 function shouldSkipArticleAnalysis(
+  articleId: string,
   article: ArticleAnalysisRow | undefined,
 ): boolean {
-  return (
-    !article ||
-    !article.feed_enabled ||
-    article.cleared_at != null ||
-    Boolean(article.hidden) ||
-    Boolean(article.rejected) ||
-    Boolean(article.thumbs_down)
-  );
+  if (!article) return true;
+  return !isArticleEligibleForAiEnrichment(articleId);
 }
 
 type CachedAiMetadataRow = {
@@ -207,7 +206,8 @@ export async function processArticle(
   );
   const article = selectArticle.get(articleId) as
     ArticleAnalysisRow | undefined;
-  if (!article || shouldSkipArticleAnalysis(article)) {
+  if (!article || shouldSkipArticleAnalysis(articleId, article)) {
+    if (article) settlePendingAiMetadataAsSkipped(articleId);
     return;
   }
   if (!hasArticleAnalysisText(article.summary, article.content)) {
@@ -290,7 +290,10 @@ export async function processArticle(
       if (!isAiProcessingConfigured()) return false;
       const current = selectArticle.get(articleId) as
         ArticleAnalysisRow | undefined;
-      if (!current || shouldSkipArticleAnalysis(current)) return false;
+      if (!current || shouldSkipArticleAnalysis(articleId, current)) {
+        if (current) settlePendingAiMetadataAsSkipped(articleId, now);
+        return false;
+      }
       if (
         current.content !== article.content ||
         current.summary !== article.summary

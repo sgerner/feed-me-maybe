@@ -1,14 +1,9 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { fetchPublisherArticle } from '#lib/server/archive.ts';
-import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
-import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
-import {
-  enqueueAiProcess,
-  settleArticleCrawlJob,
-} from '#lib/server/feed/job-queue.ts';
-import { refreshRankingAfterProfileMutation } from '#lib/server/ranking-freshness.ts';
+import { applyArticleContentUpgrade } from '#lib/server/feed/article-crawl.ts';
 import { wakePoller } from '#lib/server/poller.ts';
+import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 
 export const POST: RequestHandler = async ({ locals, params }) => {
   if (!locals.sessionId)
@@ -49,29 +44,24 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
-  const plainText = (content: string | null | undefined) =>
-    (content || '')
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-  const textLength = (content: string | null | undefined) =>
-    plainText(content).length;
-  const existingLength = Math.max(
-    textLength(article.content),
-    textLength(article.summary),
-  );
-  const nextLength = textLength(result.content);
-  const countUserContentIds = (html: string | null | undefined) =>
-    (html?.match(/\bid="user-content-/gi) ?? []).length;
-  const restoresMissingIds =
-    nextLength === existingLength &&
-    plainText(result.content) === plainText(article.content) &&
-    countUserContentIds(result.content) > countUserContentIds(article.content);
-  if (
-    existingLength > 0 &&
-    nextLength <= existingLength &&
-    !restoresMissingIds
-  ) {
+  const outcome = applyArticleContentUpgrade(params.id, {
+    content: result.content,
+    imageUrl: result.imageUrl,
+    source: 'manual',
+    expectedCurrentContent: article.content,
+    allowFootnoteIdRepair: true,
+  });
+
+  if (outcome.status === 'skipped') {
+    return Response.json({ error: 'Article not found' }, { status: 404 });
+  }
+  if (outcome.status === 'conflict') {
+    return Response.json(
+      { error: 'The article changed while fetching text. Try again.' },
+      { status: 409 },
+    );
+  }
+  if (outcome.status === 'unchanged') {
     return Response.json(
       {
         error:
@@ -82,40 +72,6 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
-  const updated = db.transaction(() => {
-    const update = db
-      .prepare(
-        "UPDATE articles SET content = ?, image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ? AND content IS ?",
-      )
-      .run(
-        result.content,
-        result.imageUrl ?? null,
-        Date.now(),
-        params.id,
-        article.content,
-      );
-    if (!update.changes) return false;
-    db.prepare(
-      `UPDATE article_ai_metadata
-       SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-       WHERE article_id = ?`,
-    ).run(params.id);
-    settleArticleCrawlJob(params.id, 'completed', {
-      feedId: article.feed_id,
-      result: { upgraded: true, source: 'manual' },
-    });
-    refreshRankingAfterProfileMutation(params.id);
-    if (isAiProcessingConfigured()) {
-      enqueueAiProcess(params.id);
-    }
-    return true;
-  })();
-  if (!updated) {
-    return Response.json(
-      { error: 'The article changed while fetching text. Try again.' },
-      { status: 409 },
-    );
-  }
   wakePoller();
-  return Response.json({ content: result.content });
+  return Response.json({ content: outcome.content });
 };

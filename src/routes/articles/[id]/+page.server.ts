@@ -5,24 +5,25 @@ import {
   type ArticleOpenMode,
 } from '#lib/constants/article-open-modes.ts';
 import { getDb } from '#lib/server/db/index.ts';
-import { crawlAndSaveArticleFullText } from '#lib/server/feed/article-crawl.ts';
+import {
+  applyArticleContentUpgrade,
+  crawlAndSaveArticleFullText,
+} from '#lib/server/feed/article-crawl.ts';
 import {
   ARTICLE_CRAWL_JOB_TYPE,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
+import { stripHtml } from '#lib/server/normalization.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
+import { sanitizeHtml } from '#lib/utils/format.ts';
 
 function stripHtmlText(value: unknown): string {
-  if (typeof value !== 'string') return '';
-  return value
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return typeof value === 'string' ? stripHtml(value) : '';
 }
 
 function resolveEffectiveOpenMode(
@@ -117,6 +118,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   ) {
     const outcome = await crawlAndSaveArticleFullText(params.id, {
       interactive: true,
+      source: 'app_open',
     });
     settleArticleCrawlJob(
       params.id,
@@ -134,6 +136,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     );
     if (outcome.status === 'upgraded') {
       article.content = outcome.content;
+      article.ai_summary = null;
       if (!article.image_url && outcome.imageUrl) {
         article.image_url = outcome.imageUrl;
       }
@@ -170,45 +173,54 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
 
   let archiveFailed = false;
   if (url.searchParams.get('mode') === 'archive') {
+    const targetUrl = String(article.external_url || article.url || '');
     const archived = await fetchArchivedArticle(
-      String(article.external_url || article.url || ''),
+      targetUrl,
       String(article.title || 'Archived Article'),
       article.feed_use_proxy ? getConfiguredProxyBaseUrl() : undefined,
     );
 
     if (archived && archived.content && !isGarbageContent(archived.content)) {
+      const sanitizedArchivedContent = sanitizeHtml(
+        archived.content,
+        targetUrl,
+      );
       const existingLength = Math.max(
         stripHtmlText(article.content).length,
         stripHtmlText(article.summary).length,
       );
-      const archivedLength = stripHtmlText(archived.content).length;
+      const archivedLength = stripHtmlText(sanitizedArchivedContent).length;
       article.archive_url = archived.archiveUrl;
       article.image_url = archived.imageUrl || article.image_url;
 
       if (archivedLength >= existingLength || !existingLength) {
-        const countUserContentIds = (html: unknown) =>
-          typeof html === 'string'
-            ? (html.match(/\bid="user-content-/gi) ?? []).length
-            : 0;
         article.title = archived.title || article.title;
-        const previousContent = article.content;
-        article.content = archived.content;
-        if (
-          archivedLength > existingLength ||
-          (archivedLength === existingLength &&
-            stripHtmlText(archived.content) ===
-              stripHtmlText(previousContent) &&
-            countUserContentIds(archived.content) >
-              countUserContentIds(previousContent))
-        ) {
-          db.prepare(
-            "UPDATE articles SET content = ?, image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ?",
-          ).run(
-            archived.content,
-            archived.imageUrl ?? null,
-            Date.now(),
-            params.id,
-          );
+        const upgradeOutcome = applyArticleContentUpgrade(params.id, {
+          content: sanitizedArchivedContent,
+          imageUrl: archived.imageUrl,
+          source: 'archive',
+          allowFootnoteIdRepair: true,
+        });
+        if (upgradeOutcome.status === 'upgraded') {
+          article.content = upgradeOutcome.content;
+          if (upgradeOutcome.bodyReplaced) {
+            article.ai_summary = null;
+          }
+          if (!article.image_url && upgradeOutcome.imageUrl) {
+            article.image_url = upgradeOutcome.imageUrl;
+          }
+          wakePoller();
+        } else {
+          article.content = sanitizedArchivedContent;
+          settleArticleCrawlJob(params.id, 'completed', {
+            feedId: String(article.feed_id || ''),
+            recordIfMissing: true,
+            result: {
+              upgraded: false,
+              status: 'unchanged',
+              source: 'archive',
+            },
+          });
         }
       } else {
         archiveFailed = true;

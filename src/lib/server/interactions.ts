@@ -11,6 +11,10 @@ import {
   refreshRankingAfterProfileMutation,
   refreshRankingAfterReversal,
 } from '#lib/server/ranking-freshness.ts';
+import {
+  recoverIncompleteAiEnrichmentForArticles,
+  settlePendingAiMetadataIfIneligible,
+} from '#lib/server/ai/eligibility.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
 export type InteractionType =
@@ -362,6 +366,19 @@ export function recordInteraction(
       return { skipped: false as const };
     })
     .immediate();
+
+  if (!outcome.skipped) {
+    if (
+      type === 'unhide' ||
+      type === 'boost' ||
+      type === 'save' ||
+      type === 'thumbs_up'
+    ) {
+      recoverIncompleteAiEnrichmentForArticles([articleId], now);
+    } else if (type === 'hide' || type === 'thumbs_down') {
+      settlePendingAiMetadataIfIneligible(articleId, now);
+    }
+  }
 
   if (outcome.skipped || !pendingWebhook) return;
   const article = db

@@ -435,7 +435,10 @@ export async function flushRankingRefreshQueue(
 ): Promise<number> {
   const db = getDb();
   const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
+  const { isAiProcessingConfigured } =
+    await import('#lib/server/ai/runtime.ts');
   const rankingProviderConfigured = isRankingProviderConfigured();
+  const aiProcessingConfigured = isAiProcessingConfigured();
   // Normally the foreign key removes these with their articles. Clean up
   // leftovers from databases where foreign-key enforcement was disabled so
   // they cannot keep the poller waking on work that can never be processed.
@@ -463,12 +466,24 @@ export async function flushRankingRefreshQueue(
                         THEN json_extract(crawl.payload, '$.articleId') END = q.article_id
            )
          )
+         AND (
+           f.enabled = 0
+           OR ? = 0
+           OR NOT EXISTS (
+             SELECT 1 FROM jobs ai
+             WHERE ai.type = 'ai_process'
+               AND ai.status IN ('queued', 'processing')
+               AND CASE WHEN json_valid(ai.payload) = 1
+                        THEN json_extract(ai.payload, '$.articleId') END = q.article_id
+           )
+         )
        ORDER BY q.created_at ASC, q.article_id ASC
        LIMIT ?`,
     )
     .all(
       rankingProviderConfigured ? 1 : 0,
       now,
+      aiProcessingConfigured ? 1 : 0,
       Math.max(1, Math.floor(limit)),
     ) as Array<{
     article_id: string;

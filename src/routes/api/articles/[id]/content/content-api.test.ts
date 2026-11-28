@@ -333,4 +333,118 @@ describe('POST /api/articles/[id]/content', () => {
         .get('art-equal-length'),
     ).toEqual({ content: '<p>Original story body.</p>' });
   });
+
+  it('preserves existing ready AI metadata when AI processing is unconfigured or disabled', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { isAiProcessingConfigured } =
+      await import('#lib/server/ai/runtime.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    vi.mocked(isAiProcessingConfigured).mockReturnValueOnce(false);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-no-ai', 'https://example.com/rss', 'No AI Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-no-ai', 'feed-no-ai', 'https://example.com/no-ai', 'Story', 'Stub', '<p>Stub</p>', ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-no-ai', 'art-no-ai', 'Completed summary', '["tech"]', 0.85, 'ready', ?, ?)`,
+    ).run(now - 500, now - 500);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Story',
+      content:
+        '<p>Much longer publisher full article text loaded when AI is unconfigured.</p>',
+      imageUrl: undefined,
+    });
+
+    const response = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-no-ai' },
+    } as Parameters<typeof POST>[0]);
+
+    expect(response.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT summary, topics, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-no-ai'),
+    ).toEqual({
+      summary: 'Completed summary',
+      topics: '["tech"]',
+      analysis_status: 'ready',
+      processed_at: now - 500,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .get('art-no-ai'),
+    ).toEqual({ count: 0 });
+  });
+
+  it('queues AI enrichment for auto-hidden read articles without queuing ranking refresh for hidden items', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-ah', 'https://example.com/rss', 'Auto-Hide Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, fetched_at, created_at, updated_at)
+       VALUES ('art-ah', 'feed-ah', 'https://example.com/ah', 'Auto-Hidden Story', 'Stub', '<p>Stub</p>', 1, 1, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-ah', 'art-ah', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run(now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-ah', 'art-ah', 'Old stub summary', 'ready', ?, ?)`,
+    ).run(now, now);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Auto-Hidden Story',
+      content:
+        '<p>Full publisher article fetched manually after auto-hide hid the article on open.</p>',
+      imageUrl: undefined,
+    });
+
+    const response = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-ah' },
+    } as Parameters<typeof POST>[0]);
+
+    expect(response.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-ah'),
+    ).toEqual({ analysis_status: 'pending' });
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .get('art-ah'),
+    ).toEqual({ status: 'queued' });
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) AS count FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('art-ah'),
+    ).toEqual({ count: 0 });
+  });
 });

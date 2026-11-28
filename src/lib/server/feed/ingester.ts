@@ -1,4 +1,5 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
+import { isArticleEligibleForAiEnrichment } from '#lib/server/ai/eligibility.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { normalizeSourceUrl } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
@@ -876,13 +877,6 @@ export function commitFetchedFeedResult(options: {
              AND json_valid(payload) = 1
              AND json_extract(payload, '$.articleId') = ?`,
         ).run(existing.id);
-        if (queueAi) {
-          db.prepare(
-            `UPDATE article_ai_metadata
-             SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-             WHERE article_id = ?`,
-          ).run(existing.id);
-        }
         if (
           shouldUpgradeContent &&
           existingVisible &&
@@ -906,21 +900,32 @@ export function commitFetchedFeedResult(options: {
           existing.rejected = refreshedVisibility?.rejected ? 1 : 0;
           existing.thumbs_down = refreshedVisibility?.thumbs_down ? 1 : 0;
         }
-        updateHeuristicScore(existing.id);
-        refreshCombinedScore(existing.id);
-        if (existingVisible) rankingArticleIds.add(existing.id);
       }
 
       const shouldQueueAi =
         queueAi &&
-        existingVisible &&
         rankingInputChanged &&
+        isArticleEligibleForAiEnrichment(existing.id) &&
         (Boolean(existing.has_content) ||
           Boolean(existing.has_summary) ||
           hasArticleAnalysisText(
             rawBodies ? rawBodies.rawSummary : item.summary,
             rawBodies ? rawBodies.rawContent : item.content,
           ));
+
+      if (rankingInputChanged) {
+        if (shouldQueueAi) {
+          db.prepare(
+            `UPDATE article_ai_metadata
+             SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
+             WHERE article_id = ?`,
+          ).run(existing.id);
+        }
+        updateHeuristicScore(existing.id);
+        refreshCombinedScore(existing.id);
+        if (existingVisible) rankingArticleIds.add(existing.id);
+      }
+
       if (shouldQueueAi) {
         enqueueAiProcess(existing.id, { feedId });
         aiQueuedArticleIds.add(existing.id);

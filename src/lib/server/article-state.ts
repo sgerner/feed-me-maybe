@@ -16,6 +16,10 @@ import {
   normalizeFtsSearchQuery,
   SearchQueryError,
 } from '#lib/server/search.ts';
+import {
+  recoverIncompleteAiEnrichmentForArticles,
+  settlePendingAiMetadataIfIneligible,
+} from '#lib/server/ai/eligibility.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
 export const ARTICLE_STATE_ACTIONS = [
@@ -1063,6 +1067,44 @@ export function applyArticleState(
       }
     }
   }
+  const changedIds = changes
+    .filter((change) => change.changed)
+    .map((change) => change.articleId);
+  if (changedIds.length > 0) {
+    if (
+      input.action === 'restore' ||
+      input.action === 'unhide' ||
+      input.action === 'unreject' ||
+      input.action === 'boost' ||
+      input.action === 'save' ||
+      input.action === 'thumbs_up'
+    ) {
+      recoverIncompleteAiEnrichmentForArticles(changedIds, now);
+    } else if (input.action === 'hide' || input.action === 'reject') {
+      for (const id of changedIds) {
+        settlePendingAiMetadataIfIneligible(id, now);
+      }
+    } else if (input.action === 'state_change') {
+      const recoveredPatchIds = changes
+        .filter(
+          (change) =>
+            change.changed &&
+            ((change.before.hidden && !change.after.hidden) ||
+              (change.before.rejected && !change.after.rejected) ||
+              (!change.before.saved && change.after.saved)),
+        )
+        .map((change) => change.articleId);
+      if (recoveredPatchIds.length > 0) {
+        recoverIncompleteAiEnrichmentForArticles(recoveredPatchIds, now);
+      }
+      for (const change of changes) {
+        if (change.changed && (change.after.hidden || change.after.rejected)) {
+          settlePendingAiMetadataIfIneligible(change.articleId, now);
+        }
+      }
+    }
+  }
+
   return { operationId, idempotencyKey, idempotent: false, changes };
 }
 
@@ -1249,6 +1291,13 @@ export function undoArticleState(
         row.undone_at === null && !restoredArticleIds.includes(row.article_id),
     )
     .map((row) => row.article_id);
+
+  if (restoredArticleIds.length > 0) {
+    recoverIncompleteAiEnrichmentForArticles(restoredArticleIds, now);
+    for (const id of restoredArticleIds) {
+      settlePendingAiMetadataIfIneligible(id, now);
+    }
+  }
 
   return {
     operationId: rows[0].operation_id,

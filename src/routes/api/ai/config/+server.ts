@@ -13,6 +13,7 @@ import {
   decryptProviderCredentials,
   hasProviderCredentials,
 } from '#lib/server/ai/credentials.ts';
+import { AI_ELIGIBLE_VISIBILITY_SQL } from '#lib/server/ai/eligibility.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
 function isValidCustomModelId(value: string): boolean {
@@ -110,12 +111,22 @@ export const POST: RequestHandler = async ({ request, locals }) => {
            FROM article_ai_metadata am
            JOIN articles a ON a.id = am.article_id
            JOIN feeds f ON f.id = a.feed_id
-           WHERE am.analysis_status IN ('failed', 'skipped')
-             AND f.enabled = 1
-             AND a.cleared_at IS NULL
-             AND COALESCE(a.hidden, 0) = 0
-             AND COALESCE(a.rejected, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0
+           WHERE am.analysis_status IN ('pending', 'failed', 'skipped')
+             AND ${AI_ELIGIBLE_VISIBILITY_SQL}
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs ai
+               WHERE ai.type = 'ai_process'
+                 AND ai.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(ai.payload) = 1
+                          THEN json_extract(ai.payload, '$.articleId') END = +a.id
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs crawl
+               WHERE crawl.type = 'article_crawl'
+                 AND crawl.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(crawl.payload) = 1
+                          THEN json_extract(crawl.payload, '$.articleId') END = +a.id
+             )
            UNION
            SELECT a.id AS article_id, a.feed_id,
                   COALESCE(j.completed_at, j.created_at) AS failed_at
@@ -125,12 +136,17 @@ export const POST: RequestHandler = async ({ request, locals }) => {
              THEN json_extract(j.payload, '$.articleId')
            END
            JOIN feeds f ON f.id = a.feed_id
+           LEFT JOIN article_ai_metadata am ON am.article_id = a.id
            WHERE j.type = 'ai_process' AND j.status = 'failed'
-             AND f.enabled = 1
-             AND a.cleared_at IS NULL
-             AND COALESCE(a.hidden, 0) = 0
-             AND COALESCE(a.rejected, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0
+             AND (am.analysis_status IS NULL OR am.analysis_status IN ('pending', 'failed', 'skipped'))
+             AND ${AI_ELIGIBLE_VISIBILITY_SQL}
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs ai
+               WHERE ai.type = 'ai_process'
+                 AND ai.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(ai.payload) = 1
+                          THEN json_extract(ai.payload, '$.articleId') END = +a.id
+             )
          )
          GROUP BY article_id, feed_id
          ORDER BY MAX(failed_at) DESC
@@ -146,7 +162,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       db.prepare(
         `UPDATE article_ai_metadata
          SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-         WHERE article_id = ? AND analysis_status IN ('failed', 'skipped')`,
+         WHERE article_id = ? AND analysis_status IN ('pending', 'failed', 'skipped')`,
       ).run(article.article_id);
       queued += 1;
     }

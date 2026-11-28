@@ -208,6 +208,13 @@
   const activeBodyContent = $derived(
     showSummaryInstead && article.summary ? null : articleContent,
   );
+  const bodyUpgradedClientSide = $derived(
+    fetchedContent !== null &&
+      stripPlainText(fetchedContent) !== stripPlainText(article.content),
+  );
+  const visibleAiSummary = $derived(
+    bodyUpgradedClientSide ? null : article.ai_summary,
+  );
 
   let fontScale = $state(1);
   let isSpeaking = $state(false);
@@ -1691,7 +1698,7 @@
           </h1>
         </div>
 
-        {#if article.ai_summary}
+        {#if visibleAiSummary}
           <div
             class="mb-6 border p-5"
             style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 15%, transparent); border-radius: 2px;"
@@ -1723,7 +1730,7 @@
               ).toFixed(3)}rem;"
             >
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html formatContent(article.ai_summary, article.url)}
+              {@html formatContent(visibleAiSummary, article.url)}
             </div>
           </div>
         {/if}
