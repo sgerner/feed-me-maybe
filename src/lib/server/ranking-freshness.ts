@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  applyPreferenceModelToArticle,
   getPreferenceFeatureKeysForArticles,
+  reconcileAutoHiddenArticlesWithDetails,
   updateHeuristicScore,
   updatePreferenceMemoryFromInteraction,
   type PreferenceMemoryDelta,
@@ -127,7 +129,6 @@ function getFeedbackTargets(
       `SELECT a.id, a.feed_id FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        WHERE f.enabled = 1
-         AND a.jev_score IS NOT NULL
          AND COALESCE(a.hidden, 0) = 0
          AND COALESCE(a.rejected, 0) = 0
          AND COALESCE(a.thumbs_down, 0) = 0
@@ -156,23 +157,30 @@ function getFeedbackTargets(
           ).map((row) => row.feed_id),
         )
       : new Set<string>();
-  const affectedIds = affectedRows
-    .filter(
-      (row) =>
-        feedIds.has(row.feed_id) ||
-        [...(articleFeatures.get(row.id) || [])].some((key) =>
-          featureKeys.has(key),
-        ),
-    )
-    .slice(0, RECENT_AFFECTED_LIMIT)
-    .map((row) => row.id);
+  const featureMatchedIds: string[] = [];
+  const feedOnlyIds: string[] = [];
+  for (const row of affectedRows) {
+    if (
+      [...(articleFeatures.get(row.id) || [])].some((key) =>
+        featureKeys.has(key),
+      )
+    ) {
+      featureMatchedIds.push(row.id);
+    } else if (feedIds.has(row.feed_id)) {
+      feedOnlyIds.push(row.id);
+    }
+  }
+  const affectedIds = [...featureMatchedIds, ...feedOnlyIds].slice(
+    0,
+    RECENT_AFFECTED_LIMIT,
+  );
 
   const interactedSet = new Set(interactedIds);
   const relatedIds = [
     ...visibleIds,
     ...processingIds,
-    ...unscoredRows.map((row) => row.id),
     ...affectedIds,
+    ...unscoredRows.map((row) => row.id),
   ];
   const additionalIds = [...new Set(relatedIds)]
     .filter((id) => !interactedSet.has(id))
@@ -236,23 +244,40 @@ function refreshTargetImmediately(articleId: string, revision: number): void {
 }
 
 /** Keep Jev's reader-profile snapshot guard honest for other profile inputs. */
-export function refreshRankingAfterProfileMutation(articleId: string): void {
+export function refreshRankingAfterProfileMutation(
+  articleId: string,
+  changedFeatureKeys?: string[],
+): void {
   const existingIds = getExistingIds([articleId]);
   if (!existingIds.length) return;
   const enabledIds = getExistingIds([articleId], true);
   const now = Date.now();
   const db = getDb();
+  let shouldWakePoller = enabledIds.length > 0;
   const transaction = db.transaction(() => {
     const revision = advanceRankingFeedbackRevision(now);
+    const reconciled = changedFeatureKeys?.length
+      ? reconcileAutoHiddenArticlesWithDetails({
+          featureKeys: changedFeatureKeys,
+          allowUnhide: true,
+        })
+      : { unhiddenArticleIds: [] };
     if (enabledIds.length > 0) {
       markArticleForRankingRefresh(enabledIds[0], revision, now);
       refreshTargetImmediately(enabledIds[0], revision);
     } else {
       updateHeuristicScore(existingIds[0]);
     }
+    const enabledUnhidden = getExistingIds(reconciled.unhiddenArticleIds, true);
+    for (const unhiddenId of enabledUnhidden) {
+      if (unhiddenId === enabledIds[0]) continue;
+      markArticleForRankingRefresh(unhiddenId, revision, now);
+      refreshTargetImmediately(unhiddenId, revision);
+      shouldWakePoller = true;
+    }
   });
   transaction.immediate();
-  if (enabledIds.length > 0) wakePoller();
+  if (shouldWakePoller) wakePoller();
 }
 
 function refreshCohortTargets(input: {
@@ -260,10 +285,13 @@ function refreshCohortTargets(input: {
   changedFeatureKeys: string[];
   visibleArticleIds?: unknown;
   includeFeedSiblings: boolean;
+  allowAutoHideReconcileUnhide?: boolean;
+  preserveHiddenArticleIds?: string[];
   revision: number;
   now: number;
 }): string[] {
   const db = getDb();
+  const interactedSet = new Set(getExistingIds(input.articleIds));
   const targetIds = getFeedbackTargets(
     input.articleIds,
     normalizeIds(input.visibleArticleIds, VISIBLE_ARTICLE_LIMIT),
@@ -271,8 +299,17 @@ function refreshCohortTargets(input: {
     input.includeFeedSiblings,
     input.now,
   );
-  const enabledTargetIds = getExistingIds(targetIds, true);
+  let hasQueuedWork = false;
   const refreshTargets = db.transaction(() => {
+    const reconciled = reconcileAutoHiddenArticlesWithDetails({
+      featureKeys: input.changedFeatureKeys,
+      excludeArticleIds: input.preserveHiddenArticleIds,
+      allowUnhide: input.allowAutoHideReconcileUnhide,
+    });
+    const combinedTargets = [
+      ...new Set([...targetIds, ...reconciled.unhiddenArticleIds]),
+    ];
+    const enabledTargetIds = getExistingIds(combinedTargets, true);
     if (enabledTargetIds.length) {
       db.prepare(
         `INSERT INTO ranking_refresh_queue
@@ -294,17 +331,28 @@ function refreshCohortTargets(input: {
          WHERE id IN (SELECT value FROM json_each(?))`,
       ).run(JSON.stringify(enabledTargetIds));
     }
-    for (const articleId of targetIds) updateHeuristicScore(articleId);
-    if (enabledTargetIds.length) {
-      db.prepare(
-        `UPDATE ranking_refresh_queue SET heuristic_revision = ?
-         WHERE requested_revision = ? AND article_id IN (SELECT value FROM json_each(?))`,
-      ).run(input.revision, input.revision, JSON.stringify(enabledTargetIds));
+    const unhiddenSet = new Set(reconciled.unhiddenArticleIds);
+    for (const articleId of combinedTargets) {
+      if (interactedSet.has(articleId) || unhiddenSet.has(articleId)) {
+        updateHeuristicScore(articleId);
+      } else {
+        applyPreferenceModelToArticle(articleId);
+      }
     }
+    if (enabledTargetIds.length) {
+      const updated = db
+        .prepare(
+          `UPDATE ranking_refresh_queue SET heuristic_revision = ?
+           WHERE requested_revision = ? AND article_id IN (SELECT value FROM json_each(?))`,
+        )
+        .run(input.revision, input.revision, JSON.stringify(enabledTargetIds));
+      hasQueuedWork = updated.changes > 0;
+    }
+    return combinedTargets;
   });
-  refreshTargets.immediate();
-  if (enabledTargetIds.length) wakePoller();
-  return targetIds;
+  const refreshedIds = refreshTargets.immediate();
+  if (hasQueuedWork) wakePoller();
+  return refreshedIds;
 }
 
 /**
@@ -382,6 +430,10 @@ export function refreshRankingAfterFeedback(input: {
       input.type === 'thumbs_down' ||
       input.type === 'hide' ||
       Boolean(input.includeFeedSiblings),
+    allowAutoHideReconcileUnhide:
+      input.type === 'thumbs_up' ||
+      input.type === 'boost' ||
+      input.type === 'save',
     revision,
     now,
   });
@@ -395,6 +447,8 @@ export function refreshRankingAfterReversal(input: {
   changedFeatureKeys: string[];
   visibleArticleIds?: unknown;
   includeFeedSiblings?: boolean;
+  preserveHiddenArticleIds?: string[];
+  allowAutoHideReconcileUnhide?: boolean;
 }): { revision: number; refreshedArticleIds: string[] } {
   const db = getDb();
   const now = Date.now();
@@ -422,6 +476,8 @@ export function refreshRankingAfterReversal(input: {
     changedFeatureKeys: featureKeys,
     visibleArticleIds: input.visibleArticleIds,
     includeFeedSiblings: Boolean(input.includeFeedSiblings),
+    preserveHiddenArticleIds: input.preserveHiddenArticleIds,
+    allowAutoHideReconcileUnhide: input.allowAutoHideReconcileUnhide,
     revision,
     now,
   });
@@ -568,7 +624,9 @@ export async function flushRankingRefreshQueue(
 }
 
 /** Invalidate every cached score after the reader-wide preference profile changes. */
-export function refreshRankingAfterGlobalProfileMutation(): {
+export function refreshRankingAfterGlobalProfileMutation(options?: {
+  unhiddenArticleIds?: string[];
+}): {
   revision: number;
   articleCount: number;
 } {
@@ -595,7 +653,7 @@ export function refreshRankingAfterGlobalProfileMutation(): {
                ui.interaction_type
              FROM user_interactions ui
              WHERE ui.article_id = a.id
-               AND ui.interaction_type IN ('hide', 'unhide', 'restore')
+               AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
                AND (ui.interaction_type != 'hide' OR json_extract(
                  CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
                  '$.auto'
@@ -631,6 +689,14 @@ export function refreshRankingAfterGlobalProfileMutation(): {
         "DELETE FROM jobs WHERE type = 'jev_process' AND status != 'processing'",
       ).run();
 
+      const reconciled = reconcileAutoHiddenArticlesWithDetails();
+      const extraUnhiddenIds = [
+        ...new Set([
+          ...(options?.unhiddenArticleIds || []),
+          ...reconciled.unhiddenArticleIds,
+        ]),
+      ];
+
       const articles = db
         .prepare(
           `SELECT a.id FROM articles a
@@ -654,17 +720,41 @@ export function refreshRankingAfterGlobalProfileMutation(): {
         }
       }
 
+      let queuedCount = 0;
+      const isStillVisible = db.prepare(
+        'SELECT 1 FROM articles WHERE id = ? AND hidden = 0',
+      );
       for (const { id } of articles) {
-        updateHeuristicScore(id);
+        applyPreferenceModelToArticle(id);
+        if (!isStillVisible.get(id)) continue;
         markArticleForRankingRefresh(id, revision, now);
         db.prepare(
           `UPDATE ranking_refresh_queue
            SET heuristic_revision = ?
            WHERE article_id = ? AND requested_revision = ?`,
         ).run(revision, id, revision);
+        queuedCount += 1;
       }
 
-      return { revision, articleCount: articles.length };
+      const isQueueableUnhidden = db.prepare(
+        `SELECT 1 FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE a.id = ? AND f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0 AND a.rejected = 0`,
+      );
+      for (const id of extraUnhiddenIds) {
+        if (recentSet.has(id)) continue;
+        updateHeuristicScore(id);
+        if (!isQueueableUnhidden.get(id)) continue;
+        markArticleForRankingRefresh(id, revision, now);
+        db.prepare(
+          `UPDATE ranking_refresh_queue
+           SET heuristic_revision = ?
+           WHERE article_id = ? AND requested_revision = ?`,
+        ).run(revision, id, revision);
+        queuedCount += 1;
+      }
+
+      return { revision, articleCount: queuedCount };
     })
     .immediate();
   if (result.articleCount > 0) wakePoller();

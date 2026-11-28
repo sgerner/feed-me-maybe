@@ -279,8 +279,14 @@ function markUnscopedInteractionsUndone(
        WHERE article_id = ?
          AND interaction_type IN (${placeholders})
          AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.operation_id'), '') = ''
-         AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
-         AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL`,
+         AND (
+           COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
+           OR (
+             interaction_type = 'hide'
+             AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.reason') = 'preference_model'
+           )
+         )
+         AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) = 0`,
     )
     .all(articleId, ...interactionTypes) as InteractionFeedbackRow[];
   if (!events.length) return [];
@@ -894,7 +900,7 @@ export function applyArticleState(
       for (const change of output) {
         if (!change.changed) continue;
         const preferenceDeltas: PreferenceMemoryDelta[] = [];
-        updatePreferenceMemoryFromInteraction(
+        const learnedKeys = updatePreferenceMemoryFromInteraction(
           change.articleId,
           input.action,
           preferenceDeltas,
@@ -911,7 +917,7 @@ export function applyArticleState(
             preference_deltas: preferenceDeltas,
           }),
         );
-        refreshRankingAfterProfileMutation(change.articleId);
+        refreshRankingAfterProfileMutation(change.articleId, learnedKeys);
       }
     } else if (
       input.action === 'unread' ||
@@ -948,6 +954,7 @@ export function applyArticleState(
             changedFeatureKeys: [...reversedFeatures],
             visibleArticleIds: input.visibleArticleIds,
             includeFeedSiblings: reversedNegativeFeedback,
+            allowAutoHideReconcileUnhide: reversedNegativeFeedback,
           });
         } else if (
           input.action === 'unhide' ||
@@ -1014,6 +1021,7 @@ export function applyArticleState(
             changedFeatureKeys: [...reversedFeatures],
             visibleArticleIds: input.visibleArticleIds,
             includeFeedSiblings: reversedNegativeFeedback,
+            allowAutoHideReconcileUnhide: reversedNegativeFeedback,
           });
         } else {
           for (const change of output) {
@@ -1094,13 +1102,15 @@ function restoreInteractionsUndoneBy(
     delete metadata.undone_at;
     delete metadata.undo_operation_id;
     const type = row.interaction_type;
+    const isAuto = metadata.auto === true || metadata.auto === 1;
     if (
-      type === 'hide' ||
-      type === 'thumbs_down' ||
-      type === 'save' ||
-      type === 'read' ||
-      type === 'thumbs_up' ||
-      type === 'boost'
+      !isAuto &&
+      (type === 'hide' ||
+        type === 'thumbs_down' ||
+        type === 'save' ||
+        type === 'read' ||
+        type === 'thumbs_up' ||
+        type === 'boost')
     ) {
       const deltas: PreferenceMemoryDelta[] = [];
       for (const key of updatePreferenceMemoryFromInteraction(
@@ -1163,8 +1173,10 @@ export function undoArticleState(
   const restoredArticleIds = db.transaction(() => {
     const restored: string[] = [];
     const changedRestored: string[] = [];
+    const preserveHiddenArticleIds: string[] = [];
     const reversedFeatures = new Set<string>();
     let includeFeedSiblings = false;
+    let canUnhideSiblings = false;
     const markUndone = db.prepare(
       'UPDATE article_state_history SET undone_at = ? WHERE id = ?',
     );
@@ -1207,8 +1219,33 @@ export function undoArticleState(
         row.article_id,
       );
       markUndone.run(now, row.id);
+      if (before.hidden) {
+        preserveHiddenArticleIds.push(row.article_id);
+      }
       if (row.action === 'reject' || row.action === 'hide') {
         includeFeedSiblings = true;
+        canUnhideSiblings = true;
+      } else if (
+        row.action === 'unsave' ||
+        row.action === 'unthumbs_up' ||
+        row.action === 'unread'
+      ) {
+        canUnhideSiblings = true;
+      } else if (row.action === 'state_change') {
+        if (
+          (after.hidden && !before.hidden) ||
+          (after.rejected && !before.rejected)
+        ) {
+          includeFeedSiblings = true;
+          canUnhideSiblings = true;
+        }
+        if (
+          (!after.saved && before.saved) ||
+          (!after.thumbsUp && before.thumbsUp) ||
+          (!after.read && before.read)
+        ) {
+          canUnhideSiblings = true;
+        }
       }
       for (const key of markOperationInteractionsUndone(
         row.article_id,
@@ -1233,6 +1270,8 @@ export function undoArticleState(
           articleIds: changedRestored,
           changedFeatureKeys: [...reversedFeatures],
           includeFeedSiblings,
+          preserveHiddenArticleIds,
+          allowAutoHideReconcileUnhide: canUnhideSiblings,
         });
       } else {
         for (const id of changedRestored) {

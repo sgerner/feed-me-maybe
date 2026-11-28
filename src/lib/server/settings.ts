@@ -6,7 +6,7 @@ import {
 } from '#lib/server/ranking-provider.ts';
 import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
-import { reconcileAutoHiddenArticles } from '#lib/server/preferences.ts';
+import { reconcileAutoHiddenArticlesWithDetails } from '#lib/server/preferences.ts';
 import {
   getRankingFeedbackRevision,
   refreshRankingAfterGlobalProfileMutation,
@@ -110,9 +110,11 @@ export function applySettingsMutation(
          FROM user_preference_memory`,
       ).run(now);
       db.prepare('DELETE FROM user_preference_memory').run();
-      reconcileAutoHiddenArticles();
+      const reconciled = reconcileAutoHiddenArticlesWithDetails();
       db.prepare('DELETE FROM user_interactions').run();
-      refreshRankingAfterGlobalProfileMutation();
+      refreshRankingAfterGlobalProfileMutation({
+        unhiddenArticleIds: reconciled.unhiddenArticleIds,
+      });
     }).immediate();
     return { success: true, message: 'Training data reset' };
   }
@@ -135,7 +137,6 @@ export function applySettingsMutation(
         .prepare('DELETE FROM user_preference_memory WHERE id = ?')
         .run(prefId);
       if (deleted.changes > 0) {
-        reconcileAutoHiddenArticles();
         refreshRankingAfterGlobalProfileMutation();
       }
     }).immediate();

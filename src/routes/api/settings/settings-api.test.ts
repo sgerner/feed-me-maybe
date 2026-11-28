@@ -507,4 +507,261 @@ describe('settings API mutations', () => {
       archive_reason: 'user_deleted',
     });
   });
+
+  it('auto-hides newly qualifying unread siblings when deleting counterbalancing positive preferences and keeps hide_on_open and cleared items off /', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { clearFeedArticles } =
+      await import('#lib/server/feed-management.ts');
+    const { load: loadMainStream } = await import('../../+page.server');
+    const db = getDb();
+    db.prepare('DELETE FROM user_preference_memory').run();
+    db.prepare('DELETE FROM user_interactions').run();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-counterbalance',
+      'https://example.com/cb.xml',
+      'Counterbalance Feed',
+      'main-cb-cat',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-to-clear',
+      'https://example.com/clear-cb.xml',
+      'Clearable Feed',
+      'main-cb-cat',
+      now,
+      now,
+    );
+
+    const seedItem = (
+      id: string,
+      feedId: string,
+      opts: { read?: number; saved?: number; hidden?: number } = {},
+    ) => {
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+           (id, feed_id, url, title, summary, categories, read, saved, hidden, heuristic_score, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'Obituary notice.', '["Obituaries"]', ?, ?, ?, 50, ?, ?, ?)`,
+      ).run(
+        id,
+        feedId,
+        `https://example.com/${id}`,
+        `Obituary: Story ${id}`,
+        opts.read ?? 0,
+        opts.saved ?? 0,
+        opts.hidden ?? 0,
+        now - 100,
+        now,
+        now,
+      );
+    };
+
+    seedItem('cb-unread-sibling', 'feed-counterbalance');
+    seedItem('cb-read-sibling', 'feed-counterbalance', { read: 1 });
+    seedItem('cb-saved-sibling', 'feed-counterbalance', { saved: 1 });
+
+    // Seed an auto-hidden item that reader restores and opens (hide_on_open = true)
+    seedItem('cb-restored-opened', 'feed-counterbalance', { hidden: 1 });
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'pm-cb-open',
+      'cb-restored-opened',
+      'hide',
+      now - 500,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    applyArticleState({
+      articleIds: ['cb-restored-opened'],
+      action: 'restore',
+    });
+    recordInteraction('cb-restored-opened', 'open');
+
+    // Seed an auto-hidden item that reader restores and later clears via clearFeedArticles
+    seedItem('cb-restored-cleared', 'feed-to-clear', { hidden: 1 });
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'pm-cb-clear',
+      'cb-restored-cleared',
+      'hide',
+      now - 500,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    applyArticleState({
+      articleIds: ['cb-restored-cleared'],
+      action: 'restore',
+    });
+    clearFeedArticles('feed-to-clear');
+
+    // Also seed legacy unretracted preference_model rows alongside hide_on_open and cleared_at
+    seedItem('cb-legacy-open', 'feed-counterbalance', { read: 1, hidden: 1 });
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'legacy-pm-open',
+      'cb-legacy-open',
+      'hide',
+      now - 400,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'legacy-hoo-open',
+      'cb-legacy-open',
+      'hide',
+      now - 300,
+      '{"auto":true,"reason":"hide_on_open"}',
+    );
+
+    seedItem('cb-legacy-cleared', 'feed-to-clear', { read: 1, hidden: 1 });
+    db.prepare('UPDATE articles SET cleared_at = ? WHERE id = ?').run(
+      now - 200,
+      'cb-legacy-cleared',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'legacy-pm-clear',
+      'cb-legacy-cleared',
+      'hide',
+      now - 400,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+
+    // Strong negative obituary evidence counterbalanced by a positive obituary preference
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'cb-neg-topic',
+      'topic:obituaries',
+      'topic',
+      'negative',
+      1.0,
+      4,
+      now,
+      '',
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'cb-neg-filter',
+      'negative_filter:obituary',
+      'negative_filter',
+      'negative',
+      1.0,
+      4,
+      now,
+      '',
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'cb-pos-filter',
+      'negative_filter:obituary',
+      'negative_filter',
+      'positive',
+      1.0,
+      4,
+      now,
+      '',
+      now,
+    );
+
+    // Deleting the counterbalancing positive preference hides cb-unread-sibling while skipping read/saved and keeping open/cleared items off /
+    applySettingsMutation('delete_pref_cb-pos-filter', 'true');
+
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('cb-unread-sibling'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('cb-unread-sibling'),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('cb-read-sibling'),
+    ).toEqual({ hidden: 0 });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('cb-saved-sibling'),
+    ).toEqual({ hidden: 0 });
+
+    const streamAfterDeletePos = (await loadMainStream({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/?category=main-cb-cat'),
+    } as never)) as { articles: Array<{ id: string }> };
+    expect(streamAfterDeletePos.articles.map((a) => a.id).sort()).toEqual([
+      'cb-read-sibling',
+      'cb-saved-sibling',
+    ]);
+
+    // Deleting negative preferences unhides cb-unread-sibling while still keeping hide_on_open and cleared items off /
+    applySettingsMutation('delete_pref_cb-neg-topic', 'true');
+    applySettingsMutation('delete_pref_cb-neg-filter', 'true');
+
+    const streamAfterDeleteNeg = (await loadMainStream({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/?category=main-cb-cat'),
+    } as never)) as { articles: Array<{ id: string }> };
+    expect(streamAfterDeleteNeg.articles.map((a) => a.id).sort()).toEqual([
+      'cb-read-sibling',
+      'cb-saved-sibling',
+      'cb-unread-sibling',
+    ]);
+
+    // Re-seed legacy unretracted preference_model row on open/cleared items and verify reset_training also keeps them off /
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'reset-pm-open',
+      'cb-legacy-open',
+      'hide',
+      now - 350,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'reset-pm-clear',
+      'cb-legacy-cleared',
+      'hide',
+      now - 350,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+
+    applySettingsMutation('reset_training', 'true');
+
+    const streamAfterReset = (await loadMainStream({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/?category=main-cb-cat'),
+    } as never)) as { articles: Array<{ id: string }> };
+    expect(streamAfterReset.articles.map((a) => a.id).sort()).toEqual([
+      'cb-read-sibling',
+      'cb-saved-sibling',
+      'cb-unread-sibling',
+    ]);
+  });
 });

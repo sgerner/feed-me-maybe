@@ -52,8 +52,14 @@ function retractActiveInteractions(
       `SELECT id, timestamp, metadata FROM user_interactions
        WHERE article_id = ?
          AND interaction_type IN (${placeholders})
-         AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
-         AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL`,
+         AND (
+           COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
+           OR (
+             interaction_type = 'hide'
+             AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.reason') = 'preference_model'
+           )
+         )
+         AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) = 0`,
     )
     .all(articleId, ...interactionTypes) as Array<{
     id: string;
@@ -327,7 +333,11 @@ export function recordInteraction(
       }
 
       const preferenceDeltas: PreferenceMemoryDelta[] = [];
-      updatePreferenceMemoryFromInteraction(articleId, type, preferenceDeltas);
+      const learnedKeys = updatePreferenceMemoryFromInteraction(
+        articleId,
+        type,
+        preferenceDeltas,
+      );
       if (type === 'open' && recordedOpenId) {
         db.prepare(
           'UPDATE user_interactions SET metadata = ? WHERE id = ?',
@@ -346,16 +356,20 @@ export function recordInteraction(
       }
 
       if (type === 'open' || type === 'read') {
-        refreshRankingAfterProfileMutation(articleId);
+        refreshRankingAfterProfileMutation(articleId, learnedKeys);
       } else if (reversedFeatures.length > 0) {
+        const reversedNegative =
+          supersededTypes.includes('thumbs_down') ||
+          supersededTypes.includes('hide');
         refreshRankingAfterReversal({
           articleIds: [articleId],
           changedFeatureKeys: reversedFeatures,
           visibleArticleIds: options.visibleArticleIds,
-          includeFeedSiblings:
-            supersededTypes.includes('thumbs_down') ||
-            supersededTypes.includes('hide'),
+          includeFeedSiblings: reversedNegative,
+          allowAutoHideReconcileUnhide: reversedNegative,
         });
+      } else if (type === 'unhide') {
+        refreshRankingAfterProfileMutation(articleId);
       } else {
         updateHeuristicScore(articleId);
       }

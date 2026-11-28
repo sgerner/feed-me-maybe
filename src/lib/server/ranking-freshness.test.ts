@@ -802,4 +802,140 @@ describe('ranking freshness after explicit feedback', () => {
       ).heuristic_score,
     ).toBe(50);
   });
+
+  it('auto-hides unread scored and unscored siblings on repeated rejections, removes them from refresh queue, skips read/saved, and reconciles on positive votes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('other-feed', 'https://example.com/other.xml', 'Other', now, now);
+
+    const insertObit = (
+      id: string,
+      opts: {
+        feedId?: string;
+        score?: number | null;
+        read?: number;
+        saved?: number;
+        fetchedOffsetMs?: number;
+      } = {},
+    ) => {
+      const ts = now - (opts.fetchedOffsetMs ?? 0);
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, categories, read, saved, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'In memoriam obituary tribute.', '["Obituaries"]', ?, ?, ?, 50, NULL, ?, ?, ?)`,
+      ).run(
+        id,
+        opts.feedId ?? 'fresh-feed',
+        `https://example.com/${id}`,
+        `Obituary: Tribute ${id}`,
+        opts.read ?? 0,
+        opts.saved ?? 0,
+        opts.score === undefined ? 0.75 : opts.score,
+        ts,
+        now,
+        now,
+      );
+    };
+
+    insertObit('rej-1', { fetchedOffsetMs: 50_000 });
+    insertObit('rej-2', { fetchedOffsetMs: 49_000 });
+    insertObit('rej-3', { fetchedOffsetMs: 48_000 });
+    insertObit('sib-scored', { fetchedOffsetMs: 40_000, score: 0.8 });
+    insertObit('sib-unscored-cross-feed', {
+      feedId: 'other-feed',
+      fetchedOffsetMs: 45_000,
+      score: null,
+    });
+    insertObit('sib-read', { fetchedOffsetMs: 39_000, read: 1, score: null });
+    insertObit('sib-saved', { fetchedOffsetMs: 38_000, saved: 1, score: 0.8 });
+    insertObit('sib-pos-vote', { fetchedOffsetMs: 37_000, score: 0.8 });
+
+    // Seed 25 newer unrelated unscored articles so sib-unscored-cross-feed falls outside RECENT_UNSCORED_LIMIT (20)
+    for (let i = 0; i < 25; i += 1) {
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, categories, jev_score, heuristic_score, fetched_at, created_at, updated_at)
+         VALUES (?, 'fresh-feed', ?, ?, 'Weather update.', '["Weather"]', NULL, 50, ?, ?, ?)`,
+      ).run(
+        `unrelated-unscored-${i}`,
+        `https://example.com/unrelated-${i}`,
+        `Sunny forecast ${i}`,
+        now - i * 100,
+        now,
+        now,
+      );
+    }
+
+    applyArticleState({ articleIds: ['rej-1'], action: 'reject' });
+    applyArticleState({ articleIds: ['rej-2'], action: 'reject' });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('sib-unscored-cross-feed'),
+    ).toEqual({ hidden: 0 });
+
+    // Third rejection crosses threshold (-18 adjustment and >= 2.5 negative evidence)
+    applyArticleState({ articleIds: ['rej-3'], action: 'reject' });
+
+    expect(
+      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('sib-scored'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('sib-unscored-cross-feed'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('sib-read'),
+    ).toEqual({ hidden: 0 });
+    expect(
+      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('sib-saved'),
+    ).toEqual({ hidden: 0 });
+
+    // Newly auto-hidden siblings are removed from ranking_refresh_queue
+    const queuedAfterReject = new Set(
+      (
+        db
+          .prepare('SELECT article_id FROM ranking_refresh_queue')
+          .all() as Array<{ article_id: string }>
+      ).map((r) => r.article_id),
+    );
+    expect(queuedAfterReject.has('sib-scored')).toBe(false);
+    expect(queuedAfterReject.has('sib-unscored-cross-feed')).toBe(false);
+
+    // Counterbalancing positive boosts unhide recovering siblings, update heuristic_score, and re-queue them
+    recordInteraction('sib-pos-vote', 'boost');
+    insertObit('sib-pos-vote-2', { fetchedOffsetMs: 36_000, score: 0.8 });
+    recordInteraction('sib-pos-vote-2', 'boost');
+
+    const recoveredScored = db
+      .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+      .get('sib-scored') as { hidden: number; heuristic_score: number };
+    const recoveredUnscored = db
+      .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+      .get('sib-unscored-cross-feed') as {
+      hidden: number;
+      heuristic_score: number;
+    };
+    expect(recoveredScored.hidden).toBe(0);
+    expect(recoveredUnscored.hidden).toBe(0);
+    expect(recoveredScored.heuristic_score).toBeGreaterThan(32);
+    expect(recoveredUnscored.heuristic_score).toBeGreaterThan(32);
+
+    const queuedAfterBoost = new Set(
+      (
+        db
+          .prepare('SELECT article_id FROM ranking_refresh_queue')
+          .all() as Array<{ article_id: string }>
+      ).map((r) => r.article_id),
+    );
+    expect(queuedAfterBoost.has('sib-scored')).toBe(true);
+    expect(queuedAfterBoost.has('sib-unscored-cross-feed')).toBe(true);
+  });
 });

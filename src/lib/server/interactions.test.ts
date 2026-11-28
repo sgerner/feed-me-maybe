@@ -477,4 +477,81 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('retracts preference_model auto-hide rows on unhide and boost so later hide_on_open reads stay hidden', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { reconcileAutoHiddenArticles } = await import('./preferences');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-retract-int',
+      'https://example.com/retract-int.xml',
+      'Retract Int',
+      now,
+      now,
+    );
+
+    for (const [id, type] of [
+      ['int-unhide-open', 'unhide'],
+      ['int-boost-open', 'boost'],
+    ] as const) {
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+           (id, feed_id, url, title, hidden, hidden_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-retract-int', ?, ?, 1, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        `Story ${id}`,
+        now - 2000,
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        `pm-${id}`,
+        id,
+        'hide',
+        now - 2000,
+        '{"auto":true,"reason":"preference_model"}',
+      );
+
+      recordInteraction(id, type);
+      const pmMeta = JSON.parse(
+        (
+          db
+            .prepare('SELECT metadata FROM user_interactions WHERE id = ?')
+            .get(`pm-${id}`) as { metadata: string }
+        ).metadata,
+      ) as Record<string, unknown>;
+      expect(pmMeta.undone_at).toEqual(expect.any(Number));
+
+      // Reader opens article (triggering hide_on_open) -> reconciliation must NOT resurface it
+      recordInteraction(id, 'open');
+      expect(
+        db.prepare('SELECT read, hidden FROM articles WHERE id = ?').get(id),
+      ).toEqual({ read: 1, hidden: 1 });
+    }
+
+    expect(reconcileAutoHiddenArticles()).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT id, hidden FROM articles WHERE id IN ('int-unhide-open', 'int-boost-open') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      { id: 'int-boost-open', hidden: 1 },
+      { id: 'int-unhide-open', hidden: 1 },
+    ]);
+  });
 });

@@ -780,24 +780,28 @@ export function isArticleExemptFromAutoHide(articleId: string): boolean {
   const db = getDb();
   const article = db
     .prepare(
-      'SELECT saved, hidden, rejected, thumbs_up, thumbs_down FROM articles WHERE id = ?',
+      'SELECT read, saved, hidden, rejected, thumbs_up, thumbs_down, cleared_at FROM articles WHERE id = ?',
     )
     .get(articleId) as
     | {
+        read: number;
         saved: number;
         hidden: number;
         rejected: number;
         thumbs_up: number;
         thumbs_down: number;
+        cleared_at: number | null;
       }
     | undefined;
   if (
     !article ||
+    article.read ||
     article.saved ||
     article.hidden ||
     article.rejected ||
     article.thumbs_up ||
-    article.thumbs_down
+    article.thumbs_down ||
+    article.cleared_at != null
   ) {
     return true;
   }
@@ -851,16 +855,55 @@ export function applyPreferenceModelToArticle(articleId: string): void {
         now,
         '{"auto":true,"reason":"preference_model"}',
       );
+      db.prepare('DELETE FROM ranking_refresh_queue WHERE article_id = ?').run(
+        articleId,
+      );
     }
   }
 }
 
-export function reconcileAutoHiddenArticles(): number {
+export type ReconcileAutoHiddenResult = {
+  unhiddenArticleIds: string[];
+  remainingAutoHiddenIds: string[];
+};
+
+function hasActiveOpenHide(articleId: string): boolean {
+  const db = getDb();
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  const state = db
+    .prepare(
+      `
+      SELECT interaction_type
+      FROM user_interactions
+      WHERE article_id = ?
+        AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND (
+          interaction_type != 'hide'
+          OR (
+            COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
+            AND COALESCE(json_extract(${safeMeta}, '$.reason'), '') != 'preference_model'
+          )
+        )
+        AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+      ORDER BY timestamp DESC, rowid DESC
+      LIMIT 1
+    `,
+    )
+    .get(articleId) as { interaction_type: string } | undefined;
+
+  return state?.interaction_type === 'hide';
+}
+
+export function reconcileAutoHiddenArticlesWithDetails(options?: {
+  featureKeys?: Iterable<string>;
+  excludeArticleIds?: Iterable<string>;
+  allowUnhide?: boolean;
+}): ReconcileAutoHiddenResult {
   const db = getDb();
   const candidates = db
     .prepare(
       `
-      SELECT a.id
+      SELECT a.id, a.cleared_at
       FROM articles a
       WHERE a.hidden = 1
         AND COALESCE(a.rejected, 0) = 0
@@ -890,15 +933,28 @@ export function reconcileAutoHiddenArticles(): number {
         )
     `,
     )
-    .all() as Array<{ id: string }>;
+    .all() as Array<{ id: string; cleared_at: number | null }>;
 
-  if (!candidates.length) return 0;
+  if (!candidates.length) {
+    return { unhiddenArticleIds: [], remainingAutoHiddenIds: [] };
+  }
+
+  const excludeSet = new Set(options?.excludeArticleIds || []);
+  const filterFeatures =
+    options?.featureKeys !== undefined ? new Set(options.featureKeys) : null;
+  if (filterFeatures && filterFeatures.size === 0) {
+    return { unhiddenArticleIds: [], remainingAutoHiddenIds: [] };
+  }
+  const candidateFeatures = filterFeatures
+    ? getPreferenceFeatureKeysForArticles(candidates.map((row) => row.id))
+    : null;
+  const allowUnhide = options?.allowUnhide !== false;
 
   const now = Date.now();
   const unhideArticle = db.prepare(
     'UPDATE articles SET hidden = 0, hidden_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
   );
-  const markAutoHideUndone = db.prepare(
+  const retractModelHide = db.prepare(
     `UPDATE user_interactions
      SET metadata = json_set(
        CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
@@ -927,16 +983,46 @@ export function reconcileAutoHiddenArticles(): number {
        ) = 0`,
   );
 
-  let unhidden = 0;
-  for (const { id } of candidates) {
-    if (hasExplicitHide(id)) continue;
+  const unhiddenArticleIds: string[] = [];
+  const remainingAutoHiddenIds: string[] = [];
+  for (const { id, cleared_at } of candidates) {
+    if (excludeSet.has(id)) continue;
+    if (
+      filterFeatures &&
+      candidateFeatures &&
+      ![...(candidateFeatures.get(id) || [])].some((key) =>
+        filterFeatures.has(key),
+      )
+    ) {
+      continue;
+    }
+
     const prefState = getPreferenceStateForArticle(id);
-    if (shouldAutoHideFromPreferenceState(prefState)) continue;
+    const shouldStayModelHidden = shouldAutoHideFromPreferenceState(prefState);
+    if (cleared_at != null || hasExplicitHide(id) || hasActiveOpenHide(id)) {
+      if (allowUnhide && !shouldStayModelHidden) {
+        retractModelHide.run(now, id);
+      }
+      updateHeuristicScore(id);
+      continue;
+    }
+
+    if (!allowUnhide || shouldStayModelHidden) {
+      updateHeuristicScore(id);
+      remainingAutoHiddenIds.push(id);
+      continue;
+    }
+
     unhideArticle.run(now, id);
-    markAutoHideUndone.run(now, id);
-    unhidden += 1;
+    retractModelHide.run(now, id);
+    updateHeuristicScore(id);
+    unhiddenArticleIds.push(id);
   }
-  return unhidden;
+  return { unhiddenArticleIds, remainingAutoHiddenIds };
+}
+
+export function reconcileAutoHiddenArticles(): number {
+  return reconcileAutoHiddenArticlesWithDetails().unhiddenArticleIds.length;
 }
 
 export function hasExplicitHide(articleId: string): boolean {
@@ -947,7 +1033,7 @@ export function hasExplicitHide(articleId: string): boolean {
       SELECT interaction_type
       FROM user_interactions
       WHERE article_id = ?
-        AND interaction_type IN ('hide', 'unhide', 'restore', 'boost')
+        AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
         AND (interaction_type != 'hide' OR COALESCE(json_extract(
           CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
           '$.auto'
