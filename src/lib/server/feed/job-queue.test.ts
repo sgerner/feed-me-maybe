@@ -1950,4 +1950,346 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('sets provider_cooldown_ai_process on HTTP 200 { error: { code: 429 } } and blocks due ai_process claims until expiry', async () => {
+    const {
+      enqueueAiProcess,
+      getJob,
+      getProviderCooldown,
+      runDueJobs,
+      AI_PROCESS_JOB_TYPE,
+    } = await import('./job-queue');
+    const actualProcessor = await vi.importActual<
+      typeof import('#lib/server/ai/processor.ts')
+    >('#lib/server/ai/processor.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+    aiMocks.processArticle.mockImplementation((async (articleId?: string) => {
+      await actualProcessor.processArticle(articleId ?? '');
+    }) as () => Promise<void>);
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'or-secret-key-429' }));
+    db.prepare('DELETE FROM provider_configs').run();
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'or-cfg',
+      'openrouter',
+      'qwen/qwen3-32b',
+      'https://1.1.1.1/v1',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-or', 'https://example.com/or.xml', 'OR Feed', now, now);
+    for (const id of ['or-art-1', 'or-art-2']) {
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-or',
+        `https://example.com/${id}`,
+        `Story ${id}`,
+        'Full readable article content for AI enrichment.',
+        now,
+        now,
+        now,
+      );
+    }
+
+    let completionCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('models.dev')) {
+          return Response.json({
+            openrouter: {
+              name: 'OpenRouter',
+              npm: '@openrouter/ai-sdk-provider',
+              api: 'https://openrouter.ai/api/v1',
+              env: ['OPENROUTER_API_KEY'],
+              models: {
+                'qwen/qwen3-32b': {
+                  name: 'Qwen3 32B',
+                  reasoning: true,
+                  limit: { context: 32768 },
+                  modalities: { input: ['text'], output: ['text'] },
+                },
+              },
+            },
+          });
+        }
+        completionCalls += 1;
+        if (completionCalls === 1) {
+          return Response.json({ error: { code: 429 } });
+        }
+        return Response.json({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content:
+                  '<think>Analyze {draft}</think>\n```json\n{"summary":"Clean enriched summary.","topics":["ai"],"entities":[],"contentType":"news","relevanceScore":0.8,"noveltyScore":0.6,"qualityScore":0.85,"likelyUserInterest":"high","signals":["specific_details"],"explanation":"Useful context."}\n```',
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    try {
+      const first = enqueueAiProcess('or-art-1', { feedId: 'feed-or', now })!;
+      const second = enqueueAiProcess('or-art-2', { feedId: 'feed-or', now })!;
+
+      await runDueJobs({ now, maxJobs: 4 });
+
+      expect(completionCalls).toBe(1);
+      const cooldown = getProviderCooldown(AI_PROCESS_JOB_TYPE, db);
+      expect(cooldown).toBeGreaterThanOrEqual(now + 60_000);
+      expect(getJob(first.id)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+      });
+      expect(getJob(second.id)).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+      });
+
+      const duringCooldown = await runDueJobs({
+        now: now + 30_000,
+        maxJobs: 4,
+      });
+      expect(duringCooldown.processed).toBe(0);
+      expect(completionCalls).toBe(1);
+
+      const afterCooldown = await runDueJobs({
+        now: cooldown + 1_000,
+        maxJobs: 4,
+      });
+      expect(afterCooldown.completed).toBe(2);
+      expect(getJob(first.id)?.status).toBe('completed');
+      expect(getJob(second.id)?.status).toBe('completed');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('fails HTTP 200 401/402/403, message.refusal, content_filter, and unclosed <think> truncations on attempt 1 while keeping non-cooldown lane open for refusals', async () => {
+    const {
+      enqueueAiProcess,
+      getJob,
+      getProviderCooldown,
+      runDueJobs,
+      AI_PROCESS_JOB_TYPE,
+    } = await import('./job-queue');
+    const actualProcessor = await vi.importActual<
+      typeof import('#lib/server/ai/processor.ts')
+    >('#lib/server/ai/processor.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+    aiMocks.processArticle.mockImplementation((async (articleId?: string) => {
+      await actualProcessor.processArticle(articleId ?? '');
+    }) as () => Promise<void>);
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'perm-secret-key' }));
+    db.prepare('DELETE FROM provider_configs').run();
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'perm-cfg',
+      'openrouter',
+      'qwen/qwen3-32b',
+      'https://1.1.1.1/v1',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-perm', 'https://example.com/perm.xml', 'Perm Feed', now, now);
+
+    const seedArticle = (id: string) => {
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-perm',
+        `https://example.com/${id}`,
+        `Story ${id}`,
+        `Distinct readable article content for ${id} to avoid URL/body cache reuse across test cases when running AI enrichment.`,
+        now,
+        now,
+        now,
+      );
+    };
+
+    const responses: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('models.dev')) {
+          return Response.json({
+            openrouter: {
+              name: 'OpenRouter',
+              npm: '@openrouter/ai-sdk-provider',
+              api: 'https://openrouter.ai/api/v1',
+              env: ['OPENROUTER_API_KEY'],
+              models: {
+                'qwen/qwen3-32b': {
+                  name: 'Qwen3 32B',
+                  reasoning: true,
+                  limit: { context: 32768 },
+                  modalities: { input: ['text'], output: ['text'] },
+                },
+              },
+            },
+          });
+        }
+        return Response.json(responses.shift() ?? {});
+      }),
+    );
+
+    try {
+      // Single-article safety refusals, content_filter, and unclosed <think> length truncations
+      // fail in 1 attempt WITHOUT setting global provider_cooldown_ai_process so subsequent articles succeed.
+      for (const id of [
+        'art-refusal',
+        'art-filter',
+        'art-think-len',
+        'art-healthy',
+      ]) {
+        seedArticle(id);
+      }
+      responses.push(
+        {
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: null,
+                refusal: 'Safety refusal mentioning perm-secret-key',
+              },
+            },
+          ],
+        },
+        {
+          choices: [
+            {
+              finish_reason: 'content_filter',
+              message: { content: 'partial' },
+            },
+          ],
+        },
+        {
+          choices: [
+            {
+              finish_reason: 'length',
+              message: { content: '<think>Unclosed reasoning trace' },
+            },
+          ],
+        },
+        {
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: 'Healthy article enriched right after refusals.',
+                  topics: ['tech'],
+                  entities: [],
+                  contentType: 'news',
+                  relevanceScore: 0.75,
+                  noveltyScore: 0.5,
+                  qualityScore: 0.8,
+                  likelyUserInterest: 'medium',
+                  signals: ['specific_details'],
+                  explanation: 'Succeeded without global cooldown.',
+                }),
+              },
+            },
+          ],
+        },
+      );
+
+      const jRefusal = enqueueAiProcess('art-refusal', {
+        feedId: 'feed-perm',
+        now,
+      })!;
+      const jFilter = enqueueAiProcess('art-filter', {
+        feedId: 'feed-perm',
+        now: now + 1,
+      })!;
+      const jThinkLen = enqueueAiProcess('art-think-len', {
+        feedId: 'feed-perm',
+        now: now + 2,
+      })!;
+      const jHealthy = enqueueAiProcess('art-healthy', {
+        feedId: 'feed-perm',
+        now: now + 3,
+      })!;
+
+      await runDueJobs({ now: now + 10, maxJobs: 6 });
+
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db)).toBe(0);
+      expect(getJob(jRefusal.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+      });
+      expect(getJob(jRefusal.id)?.errorMessage).not.toContain(
+        'perm-secret-key',
+      );
+      expect(getJob(jRefusal.id)?.errorMessage).toContain('[REDACTED]');
+      expect(getJob(jFilter.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+      });
+      expect(getJob(jThinkLen.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+      });
+      expect(getJob(jHealthy.id)).toMatchObject({
+        status: 'completed',
+        attempts: 1,
+      });
+
+      // HTTP 200 401, 402, 403 inline errors fail on attempt 1 instead of retrying 3 times.
+      for (const status of [401, 402, 403] as const) {
+        db.prepare(
+          "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        ).run();
+        const artId = `art-http200-${status}`;
+        seedArticle(artId);
+        responses.push({
+          error: {
+            code: status,
+            message: `Inline ${status} error with perm-secret-key`,
+          },
+        });
+        const job = enqueueAiProcess(artId, { feedId: 'feed-perm', now })!;
+        await runDueJobs({ now: now + 20, maxJobs: 3 });
+        expect(getJob(job.id)).toMatchObject({
+          status: 'failed',
+          attempts: 1,
+        });
+        expect(getJob(job.id)?.errorMessage).not.toContain('perm-secret-key');
+        expect(getJob(job.id)?.errorMessage).toContain('[REDACTED]');
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
