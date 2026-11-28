@@ -316,13 +316,12 @@
 
     let httpErrorMessage: string | null = null;
     try {
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
-          : controller.signal;
       const response = await fetch(`/api/search?${params.toString()}`, {
         headers: { Accept: 'application/json' },
-        signal,
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(12_000),
+        ]),
       });
       if (!response.ok) {
         httpErrorMessage = await responseError(
@@ -428,11 +427,12 @@
         cursor,
         sort,
       });
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
-          : controller.signal;
-      const response = await fetch(`/api/search?${params}`, { signal });
+      const response = await fetch(`/api/search?${params}`, {
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(12_000),
+        ]),
+      });
       if (!response.ok) {
         throw new Error(
           await responseError(response, 'Could not load more results.'),

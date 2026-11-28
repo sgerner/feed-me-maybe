@@ -1058,11 +1058,9 @@
         excludeIds: existingIds,
       });
 
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-          ? AbortSignal.timeout(12_000)
-          : undefined;
-      const res = await fetch(url.toString(), signal ? { signal } : undefined);
+      const res = await fetch(url.toString(), {
+        signal: AbortSignal.timeout(12_000),
+      });
       if (res.ok) {
         const data = await res.json();
         if (data.articles.length === 0) {
@@ -1151,11 +1149,12 @@
       }
       for (const id of ids) url.searchParams.append('id', id);
 
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
-          : controller.signal;
-      const response = await fetch(url.toString(), { signal });
+      const response = await fetch(url.toString(), {
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(12_000),
+        ]),
+      });
       if (liveUpdatesDisposed || requestPaginationKey !== buildPaginationKey())
         return;
       if (!response.ok)
@@ -1380,15 +1379,10 @@
             limit: fetchLimit,
             excludeIds: articles.map((article: Article) => article.id),
           });
-          const signal =
-            typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-              ? AbortSignal.timeout(12_000)
-              : undefined;
           try {
-            const res = await fetch(
-              url.toString(),
-              signal ? { signal } : undefined,
-            );
+            const res = await fetch(url.toString(), {
+              signal: AbortSignal.timeout(12_000),
+            });
             if (res.ok) {
               const data = await res.json();
               const seen = new SvelteSet(
