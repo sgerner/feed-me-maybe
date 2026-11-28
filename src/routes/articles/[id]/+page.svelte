@@ -26,6 +26,7 @@
   import { cacheArticles, getCachedArticles } from '#lib/offline/index.ts';
   import { page } from '$app/state';
   import RedditComments from '#lib/components/RedditComments.svelte';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
     applyQueuePageResponse,
     buildQueueNextPageRequest,
@@ -84,12 +85,16 @@
   const mode = $derived(page.url.searchParams.get('mode') || 'app');
 
   // Reactive interaction state
-  let liked = $state(false);
-  let disliked = $state(false);
-  let saved = $state(false);
-  let hidden = $state(false);
-  let explicitlyHidden = $state(false);
-  let read = $state(false);
+  let liked = $state(untrack(() => Boolean(article.thumbs_up)));
+  let disliked = $state(
+    untrack(() => Boolean(article.thumbs_down || article.rejected)),
+  );
+  let saved = $state(untrack(() => Boolean(article.saved)));
+  let hidden = $state(untrack(() => Boolean(article.hidden)));
+  let explicitlyHidden = $state(
+    untrack(() => Boolean(article.explicitly_hidden)),
+  );
+  let read = $state(untrack(() => Boolean(article.read)));
   let pendingAction = $state<InteractionType | null>(null);
   let iframeLoading = $state(true);
   let lightboxOpen = $state(false);
@@ -2091,54 +2096,76 @@
 
     <div class="reader-bar-divider" aria-hidden="true"></div>
 
-    <button
-      type="button"
+    <ToggleButton
       class="reader-bar-btn"
-      class:reader-bar-btn-saved={saved}
+      pressedClass="reader-bar-btn-saved"
       disabled={Boolean(pendingAction)}
       onclick={() => interact('save')}
-      aria-label={saved ? 'Unsave article' : 'Save article'}
-      aria-pressed={saved}
+      pressed={saved}
+      label="Save article"
+      iconOnly
       title={saved ? 'Saved (s)' : 'Save article (s)'}
     >
-      <svg
-        xmlns="http://www.w3.org/2000/svg"
-        width="18"
-        height="18"
-        viewBox="0 0 24 24"
-        fill={saved ? 'currentColor' : 'none'}
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
-        ><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg
-      >
-    </button>
+      {#snippet icon()}
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill={saved ? 'currentColor' : 'none'}
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+          ><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg
+        >
+      {/snippet}
+    </ToggleButton>
 
-    <button
-      type="button"
+    <ToggleButton
       class="reader-bar-btn"
-      class:reader-bar-btn-active={!read}
+      pressedClass="reader-bar-btn-read"
       disabled={Boolean(pendingAction)}
       onclick={() => void toggleRead()}
-      aria-label={read ? 'Mark as unread' : 'Mark as read'}
-      aria-pressed={!read}
+      pressed={read}
+      label="Read article"
+      iconOnly
       title={read ? 'Mark as unread (m)' : 'Mark as read (m)'}
     >
-      <svg
-        xmlns="http://www.w3.org/2000/svg"
-        width="18"
-        height="18"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg
-      >
-    </button>
+      {#snippet icon()}
+        {#if read}
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="9" />
+            <path d="m8.5 12.5 2.5 2.5 4.5-5" />
+          </svg>
+        {:else}
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg
+          >
+        {/if}
+      {/snippet}
+    </ToggleButton>
 
     {#if isReaderMode && isSpeaking}
       <button
@@ -2226,32 +2253,33 @@
           class="flex items-center gap-1 border-r pr-1.5 mr-0.5"
           style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
         >
-          <button
-            type="button"
-            class="action-btn min-h-11 flex-1 rounded-full px-3 {liked
-              ? '!text-primary-400 !bg-primary-500/10 !border-primary-500/30'
-              : ''}"
+          <ToggleButton
+            class="action-btn min-h-11 flex-1 rounded-full px-3"
+            pressedClass="!text-primary-400 !bg-primary-500/10 !border-primary-500/30"
             disabled={Boolean(pendingAction) || reactionsLocked}
             onclick={() => interact('thumbs_up')}
-            aria-label={liked ? 'Remove like' : 'Like article'}
-            aria-pressed={liked}
+            pressed={liked}
+            label="Like"
+            accessibleLabel="Like article"
+            labelClass="ml-1.5"
             title={liked ? 'Remove like' : 'Like'}
           >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill={liked ? 'currentColor' : 'none'}
-              stroke="currentColor"
-              stroke-width="2"
-              aria-hidden="true"
-              ><path d="M7 10v12" /><path
-                d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
-              /></svg
-            >
-            <span class="ml-1.5">{liked ? 'Liked' : 'Like'}</span>
-          </button>
+            {#snippet icon()}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill={liked ? 'currentColor' : 'none'}
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+                ><path d="M7 10v12" /><path
+                  d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
+                /></svg
+              >
+            {/snippet}
+          </ToggleButton>
           <button
             type="button"
             class="action-btn min-h-11 flex-1 rounded-full px-3 {disliked
@@ -2260,7 +2288,6 @@
             disabled={Boolean(pendingAction) || reactionsLocked}
             onclick={() => interact('thumbs_down')}
             aria-label="Dislike and hide article"
-            aria-pressed={disliked}
             title="Dislike and hide"
           >
             <svg
@@ -2276,7 +2303,7 @@
                 d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
               /></svg
             >
-            <span class="ml-1.5">{disliked ? 'Disliked' : 'Dislike'}</span>
+            <span class="ml-1.5">Dislike</span>
           </button>
         </div>
 
@@ -2287,44 +2314,80 @@
               class="action-btn min-h-11 flex-1 rounded-full px-3"
               onclick={() => adjustFontScale(-0.05)}
               aria-label="Decrease text size"
-              title="Decrease text size">A−</button
+              title="Decrease text size"
             >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M3.5 18 8 6l4.5 12" />
+                <path d="M5.2 14h5.6" />
+                <path d="M15 12h6" />
+              </svg>
+            </button>
             <button
               type="button"
               class="action-btn min-h-11 flex-1 rounded-full px-3"
               onclick={() => adjustFontScale(0.05)}
               aria-label="Increase text size"
-              title="Increase text size">A+</button
+              title="Increase text size"
             >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M3.5 18 8 6l4.5 12" />
+                <path d="M5.2 14h5.6" />
+                <path d="M18 9v6" />
+                <path d="M15 12h6" />
+              </svg>
+            </button>
           </div>
 
-          <button
-            type="button"
+          <ToggleButton
             class="action-btn min-h-11 px-3 rounded-full"
+            pressedClass="!text-primary-400 !bg-primary-500/10 !border-primary-500/30"
             onclick={speakArticle}
-            aria-pressed={isSpeaking}
-            aria-label={isSpeaking
-              ? 'Stop reading aloud'
-              : 'Read article aloud'}
-            title={isSpeaking ? 'Stop reading aloud' : 'Read article aloud'}
+            pressed={isSpeaking}
+            label="Listen"
+            accessibleLabel="Listen to article"
+            labelClass="ml-1.5"
+            title={isSpeaking ? 'Stop reading aloud' : 'Listen to article'}
           >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-              ><path d="M11 5 6 9H2v6h4l5 4z" /><path
-                d="M19.07 4.93a10 10 0 0 1 0 14.14"
-              /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg
-            >
-            <span class="ml-1.5">{isSpeaking ? 'Stop' : 'Listen'}</span>
-          </button>
+            {#snippet icon()}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill={isSpeaking ? 'currentColor' : 'none'}
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+                ><path d="M11 5 6 9H2v6h4l5 4z" /><path
+                  d="M19.07 4.93a10 10 0 0 1 0 14.14"
+                /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg
+              >
+            {/snippet}
+          </ToggleButton>
         {/if}
 
         <a
@@ -2333,8 +2396,8 @@
           rel="noopener noreferrer"
           class="action-btn min-h-11 px-3 rounded-full no-underline hover:!text-primary-300"
           aria-label={mode === 'archive'
-            ? 'Open archived source'
-            : 'Open original source'}
+            ? 'Source (archived)'
+            : 'Source (original)'}
           title={mode === 'archive'
             ? 'Open Archived Source'
             : 'Open Original Source'}
@@ -2368,7 +2431,6 @@
           disabled={Boolean(pendingAction)}
           onclick={() => interact('hide')}
           aria-label={canRestore ? 'Restore article' : 'Hide article'}
-          aria-pressed={explicitlyHidden}
           title={canRestore ? 'Restore Article' : 'Hide Article'}
         >
           {#if canRestore}

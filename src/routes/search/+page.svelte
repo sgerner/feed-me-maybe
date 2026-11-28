@@ -4,6 +4,7 @@
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { canTriggerSingleKeyShortcut } from '#lib/utils/keyboard-shortcuts.ts';
   import { invalidateReaderCounts } from '#lib/client/triage.ts';
@@ -1117,16 +1118,22 @@
                     >
                   </div>
                   <div class="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      class="btn preset-tonal h-8 px-3 text-xs"
-                      aria-label={`Pin saved search ${savedSearch.name}`}
-                      aria-pressed={savedSearch.pinned}
+                    <ToggleButton
+                      class="btn h-8 px-3 text-xs"
+                      pressedClass="border border-primary-400/40 bg-primary-500/15 text-primary-200"
+                      unpressedClass="preset-tonal"
+                      pressed={savedSearch.pinned}
+                      label="Pin"
+                      accessibleLabel={`Pin saved search ${savedSearch.name}`}
+                      contextKey={savedSearch.name}
+                      title={savedSearch.pinned
+                        ? 'Unpin saved search'
+                        : 'Pin saved search'}
                       onclick={() =>
                         void updateSavedSearch(savedSearch.id, {
                           pinned: !savedSearch.pinned,
-                        })}>{savedSearch.pinned ? 'Pinned' : 'Pin'}</button
-                    >
+                        })}
+                    />
                     <button
                       id="saved-search-edit-{savedSearch.id}"
                       type="button"

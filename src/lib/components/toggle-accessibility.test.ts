@@ -1,0 +1,364 @@
+import { parseHTML } from 'linkedom';
+import { render } from 'svelte/server';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
+
+const mockPage = vi.hoisted(() => ({
+  url: new URL('http://localhost/'),
+  data: {
+    userId: 'admin',
+    sessionId: 'test-session',
+    totalFeeds: 1,
+    pausedFeeds: 0,
+    feeds: [],
+    globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
+  } as Record<string, unknown>,
+}));
+
+vi.mock('$app/state', () => ({
+  page: mockPage,
+}));
+
+vi.mock('$app/navigation', () => ({
+  goto: vi.fn(),
+  invalidate: vi.fn(),
+  refreshAll: vi.fn(),
+}));
+
+import ArticleList from '#lib/components/ArticleList.svelte';
+import ReaderPage from '../../routes/articles/[id]/+page.svelte';
+import FeedDetailPage from '../../routes/feeds/[id]/+page.svelte';
+import SearchPage from '../../routes/search/+page.svelte';
+
+function renderDom(component: any, props: Record<string, unknown>) {
+  const { body } = render(component, { props });
+  const { document } = parseHTML(
+    `<!doctype html><html><body>${body}</body></html>`,
+  );
+  return document;
+}
+
+function assertAllVisibleLabelsMatchAccessibleNames(root: Document) {
+  for (const el of root.querySelectorAll('button, a, summary')) {
+    const ariaLabel = el.getAttribute('aria-label');
+    if (!ariaLabel) continue;
+    const clone = el.cloneNode(true) as HTMLElement;
+    for (const hidden of clone.querySelectorAll('[aria-hidden="true"]')) {
+      hidden.remove();
+    }
+    const visibleText = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (!visibleText) continue;
+    expect(
+      hasExactVisibleLabelPrefix(ariaLabel, visibleText),
+      `Expected aria-label "${ariaLabel}" to start with exact visible text "${visibleText}"`,
+    ).toBe(true);
+  }
+}
+
+describe('ArticleList and Reader accessible toggle controls', () => {
+  beforeEach(() => {
+    mockPage.url = new URL('http://localhost/');
+    mockPage.data = {
+      userId: 'admin',
+      sessionId: 'test-session',
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      feeds: [],
+      globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
+    };
+  });
+
+  it('exposes constant Save and Like toggle labels on standard and boost-review cards and omits aria-pressed on one-way actions', () => {
+    const sampleArticles = [
+      {
+        id: 'art-unsaved',
+        url: 'https://example.com/1',
+        title: 'Quantum Kernel Notes',
+        feed_title: 'Systems Daily',
+        saved: false,
+        read: false,
+        thumbs_up: false,
+        thumbs_down: false,
+      },
+      {
+        id: 'art-saved',
+        url: 'https://example.com/2',
+        title: 'Compiler Passes',
+        feed_title: 'Systems Daily',
+        saved: true,
+        read: true,
+        thumbs_up: true,
+        thumbs_down: true,
+      },
+    ];
+
+    const standardDoc = renderDom(ArticleList, {
+      articles: sampleArticles,
+      feedbackMode: 'standard',
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(standardDoc);
+
+    const unsavedBtn = standardDoc.querySelector(
+      'button[aria-label="Save Quantum Kernel Notes"]',
+    );
+    const savedBtn = standardDoc.querySelector(
+      'button[aria-label="Save Compiler Passes"]',
+    );
+    expect(unsavedBtn?.getAttribute('aria-pressed')).toBe('false');
+    expect(unsavedBtn?.textContent?.trim()).toBe('Save');
+    expect(savedBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(savedBtn?.textContent?.trim()).toBe('Save');
+    expect(standardDoc.querySelector('[aria-label^="Unsave"]')).toBeNull();
+
+    const unlikedBtn = standardDoc.querySelector(
+      'button[aria-label="Like Quantum Kernel Notes"]',
+    );
+    const likedBtn = standardDoc.querySelector(
+      'button[aria-label="Like Compiler Passes"]',
+    );
+    expect(unlikedBtn?.getAttribute('aria-pressed')).toBe('false');
+    expect(likedBtn?.getAttribute('aria-pressed')).toBe('true');
+
+    const dislikeBtn = standardDoc.querySelector(
+      'button[aria-label="Dislike and hide Compiler Passes"]',
+    );
+    expect(dislikeBtn).not.toBeNull();
+    expect(dislikeBtn?.hasAttribute('aria-pressed')).toBe(false);
+
+    // Boost-review cards
+    const boostDoc = renderDom(ArticleList, {
+      articles: sampleArticles,
+      feedbackMode: 'boost',
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(boostDoc);
+
+    const boostUnsaved = boostDoc.querySelector(
+      'button[aria-label="Save Quantum Kernel Notes"]',
+    );
+    const boostSaved = boostDoc.querySelector(
+      'button[aria-label="Save Compiler Passes"]',
+    );
+    expect(boostUnsaved?.getAttribute('aria-pressed')).toBe('false');
+    expect(boostUnsaved?.textContent?.trim()).toBe('Save');
+    expect(boostSaved?.getAttribute('aria-pressed')).toBe('true');
+    expect(boostSaved?.textContent?.trim()).toBe('Save');
+
+    const keepAndBoost = boostDoc.querySelector(
+      'button[aria-label="Keep & boost Compiler Passes"]',
+    );
+    expect(keepAndBoost).not.toBeNull();
+    expect(keepAndBoost?.hasAttribute('aria-pressed')).toBe(false);
+  });
+
+  it('exposes accurate constant labels and aria-pressed states in the reader toolbar and overflow menu', () => {
+    mockPage.url = new URL('http://localhost/articles/a1');
+
+    const unreadUnsavedDoc = renderDom(ReaderPage, {
+      data: {
+        article: {
+          id: 'a1',
+          url: 'https://example.com/a1',
+          title: 'Reader Accessibility',
+          content: '<p>Body text</p>',
+          saved: false,
+          read: false,
+          thumbs_up: false,
+          thumbs_down: false,
+          hidden: false,
+          explicitly_hidden: false,
+        },
+      },
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(unreadUnsavedDoc);
+
+    expect(
+      unreadUnsavedDoc
+        .querySelector('button[aria-label="Save article"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('false');
+    const unreadToggle = unreadUnsavedDoc.querySelector(
+      'button[aria-label="Read article"]',
+    );
+    expect(unreadToggle?.getAttribute('aria-pressed')).toBe('false');
+    expect(unreadToggle?.className).not.toContain('reader-bar-btn-read');
+
+    const unlikedToggle = unreadUnsavedDoc.querySelector(
+      'button[aria-label="Like article"]',
+    );
+    expect(unlikedToggle?.getAttribute('aria-pressed')).toBe('false');
+    expect(unlikedToggle?.textContent?.trim()).toBe('Like');
+
+    const listenToggle = unreadUnsavedDoc.querySelector(
+      'button[aria-label="Listen to article"]',
+    );
+    expect(listenToggle?.getAttribute('aria-pressed')).toBe('false');
+    expect(listenToggle?.textContent?.trim()).toBe('Listen');
+
+    const hidePlainBtn = unreadUnsavedDoc.querySelector(
+      'button[aria-label="Hide article"]',
+    );
+    expect(hidePlainBtn).not.toBeNull();
+    expect(hidePlainBtn?.hasAttribute('aria-pressed')).toBe(false);
+
+    const dislikePlainBtn = unreadUnsavedDoc.querySelector(
+      'button[aria-label="Dislike and hide article"]',
+    );
+    expect(dislikePlainBtn).not.toBeNull();
+    expect(dislikePlainBtn?.hasAttribute('aria-pressed')).toBe(false);
+
+    // Saved + Read + Liked state
+    const activeDoc = renderDom(ReaderPage, {
+      data: {
+        article: {
+          id: 'a2',
+          url: 'https://example.com/a2',
+          title: 'Saved Read Liked Story',
+          content: '<p>Body text</p>',
+          saved: true,
+          read: true,
+          thumbs_up: true,
+          thumbs_down: false,
+          hidden: false,
+          explicitly_hidden: false,
+        },
+      },
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(activeDoc);
+
+    expect(
+      activeDoc
+        .querySelector('button[aria-label="Save article"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('true');
+    const readToggle = activeDoc.querySelector(
+      'button[aria-label="Read article"]',
+    );
+    expect(readToggle?.getAttribute('aria-pressed')).toBe('true');
+    expect(readToggle?.className).toContain('reader-bar-btn-read');
+
+    const likedToggle = activeDoc.querySelector(
+      'button[aria-label="Like article"]',
+    );
+    expect(likedToggle?.getAttribute('aria-pressed')).toBe('true');
+    expect(likedToggle?.textContent?.trim()).toBe('Like');
+    expect(activeDoc.querySelector('[aria-label="Unsave article"]')).toBeNull();
+    expect(activeDoc.querySelector('[aria-label="Remove like"]')).toBeNull();
+  });
+
+  it('omits aria-pressed on Restore article across manual hides, auto-hides, and dislikes', () => {
+    mockPage.url = new URL('http://localhost/articles/hidden-1');
+
+    const cases = [
+      {
+        label: 'manual hide',
+        hidden: true,
+        explicitly_hidden: true,
+        thumbs_down: false,
+        rejected: false,
+      },
+      {
+        label: 'auto-hide',
+        hidden: true,
+        explicitly_hidden: false,
+        thumbs_down: false,
+        rejected: false,
+      },
+      {
+        label: 'dislike',
+        hidden: true,
+        explicitly_hidden: false,
+        thumbs_down: true,
+        rejected: true,
+      },
+    ];
+
+    for (const scenario of cases) {
+      const doc = renderDom(ReaderPage, {
+        data: {
+          article: {
+            id: `art-${scenario.label}`,
+            url: 'https://example.com/hidden',
+            title: `Hidden via ${scenario.label}`,
+            content: '<p>Hidden body</p>',
+            saved: false,
+            read: true,
+            thumbs_up: false,
+            ...scenario,
+          },
+        },
+      });
+      assertAllVisibleLabelsMatchAccessibleNames(doc);
+
+      const restoreBtn = doc.querySelector(
+        'button[aria-label="Restore article"]',
+      );
+      expect(
+        restoreBtn,
+        `Missing Restore button for ${scenario.label}`,
+      ).not.toBeNull();
+      expect(restoreBtn?.hasAttribute('aria-pressed')).toBe(false);
+      expect(restoreBtn?.textContent?.trim()).toBe('Restore');
+
+      const dislikeBtn = doc.querySelector(
+        'button[aria-label="Dislike and hide article"]',
+      );
+      expect(dislikeBtn?.hasAttribute('aria-pressed')).toBe(false);
+    }
+  });
+
+  it('reuses ToggleButton with constant visible labels on search pins and feed show-hidden controls', () => {
+    mockPage.url = new URL('http://localhost/search');
+    mockPage.data = {
+      ...mockPage.data,
+      pinnedSearches: [
+        {
+          id: 'ss-1',
+          name: 'TypeScript',
+          query: 'typescript',
+          sort: 'recent',
+          pinned: true,
+          unreadCount: 2,
+          totalCount: 5,
+        },
+      ],
+    };
+
+    const searchDoc = renderDom(SearchPage, {});
+    assertAllVisibleLabelsMatchAccessibleNames(searchDoc);
+
+    const pinToggle = searchDoc.querySelector(
+      'button[aria-label="Pin saved search TypeScript"]',
+    );
+    expect(pinToggle).not.toBeNull();
+    expect(pinToggle?.getAttribute('aria-pressed')).toBe('true');
+    expect(pinToggle?.textContent?.trim()).toBe('Pin');
+
+    mockPage.url = new URL('http://localhost/feeds/f1?showHidden=1');
+    const feedDoc = renderDom(FeedDetailPage, {
+      data: {
+        feed: {
+          id: 'f1',
+          title: 'Systems Feed',
+          url: 'https://example.com/rss',
+          enabled: true,
+          error_count: 0,
+        },
+        articles: [],
+        totalPages: 1,
+        currentPage: 1,
+        unreadOnly: false,
+        sort: 'recent',
+        showHiddenContent: true,
+        proxyConfigured: false,
+      },
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(feedDoc);
+
+    const showHiddenToggle = feedDoc.querySelector(
+      'button[aria-label="Show hidden articles"]',
+    );
+    expect(showHiddenToggle).not.toBeNull();
+    expect(showHiddenToggle?.getAttribute('aria-pressed')).toBe('true');
+    expect(showHiddenToggle?.textContent?.trim()).toBe('Show hidden');
+  });
+});
