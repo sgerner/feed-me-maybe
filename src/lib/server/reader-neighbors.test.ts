@@ -506,4 +506,400 @@ describe('stream-aware reader server neighbors', () => {
       expect(result.returnPath).toBe('/');
     }
   });
+
+  it('returns per-article effectiveMode from server load when mode is omitted across mixed feeds and /recovery', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const iframeFeed = insertTestFeed(db, {
+      id: 'feed-iframe',
+      title: 'Iframe Source',
+      openMode: 'iframe',
+      now,
+    });
+    const appFeed = insertTestFeed(db, {
+      id: 'feed-app',
+      title: 'App Source',
+      openMode: 'app',
+      now,
+    });
+    const tabFeed = insertTestFeed(db, {
+      id: 'feed-tab',
+      title: 'Tab Source',
+      openMode: 'tab',
+      now,
+    });
+
+    insertTestArticle(db, {
+      id: 'rec-iframe',
+      feedId: iframeFeed,
+      title: 'Hidden Embedded Story',
+      hidden: 1,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'next-app',
+      feedId: appFeed,
+      title: 'Standard Reader Story',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'next-tab',
+      feedId: tabFeed,
+      title: 'Tab Feed Story Viewed In Reader',
+      now,
+    });
+
+    // Opening from /recovery without ?mode= resolves feed's configured `iframe` mode
+    const recoveryIframe = (await load({
+      params: { id: 'rec-iframe' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/rec-iframe?from=%2Frecovery'),
+    } as never)) as { effectiveMode: string };
+    expect(recoveryIframe.effectiveMode).toBe('iframe');
+
+    // Stepping onto an `app` feed without ?mode= resolves `app` even if global setting is `proxy`
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('article_open_mode', 'proxy', now);
+
+    const appNeighbor = (await load({
+      params: { id: 'next-app' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/next-app?from=%2Finbox'),
+    } as never)) as { effectiveMode: string };
+    expect(appNeighbor.effectiveMode).toBe('app');
+
+    // Stepping onto a `tab` feed inside `/articles/[id]` falls back cleanly to in-app `app` mode
+    const tabNeighbor = (await load({
+      params: { id: 'next-tab' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/next-tab?from=%2Finbox'),
+    } as never)) as { effectiveMode: string };
+    expect(tabNeighbor.effectiveMode).toBe('app');
+  });
+
+  it('retains non-null previous and next exit neighbors when reloading after hide_on_open, unsave, hide, or restore', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const feedId = insertTestFeed(db, {
+      id: 'reload-feed',
+      title: 'Reload Feed',
+      now,
+    });
+
+    // 1. Reloading in `/inbox` and `/` and `/feeds/[id]` after `hide_on_open` or `hide`
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+
+    for (const [idx, id] of ['h-1', 'h-2', 'h-3'].entries()) {
+      insertTestArticle(db, {
+        id,
+        feedId,
+        title: `Stream Story ${idx + 1}`,
+        heuristicScore: 50,
+        publishedAt: now - (idx + 1) * 10_000,
+        fetchedAt: now - (idx + 1) * 10_000,
+        read: 0,
+        now,
+      });
+    }
+
+    // First open triggers `hide_on_open` (`h-2` becomes read=1, hidden=1)
+    await load({
+      params: { id: 'h-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/h-2?from=%2Finbox'),
+    } as never);
+
+    const reloadInboxAfterHideOnOpen = (await load({
+      params: { id: 'h-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/h-2?from=%2Finbox'),
+    } as never)) as {
+      article: { hidden: number };
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(reloadInboxAfterHideOnOpen.article.hidden).toBe(1);
+    expect(reloadInboxAfterHideOnOpen.neighbors).toEqual({
+      previous: 'h-1',
+      next: 'h-3',
+    });
+
+    // Explicit `hide` on `h-2` and reload on `/` and `/feeds/reload-feed` (default ranked sort)
+    applyArticleState({ articleIds: ['h-2'], action: 'hide' });
+    const reloadHomeAfterHide = (await load({
+      params: { id: 'h-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/h-2?from=%2F'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(reloadHomeAfterHide.neighbors).toEqual({
+      previous: 'h-1',
+      next: 'h-3',
+    });
+
+    const reloadFeedAfterHide = (await load({
+      params: { id: 'h-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/h-2?from=%2Ffeeds%2Freload-feed'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(reloadFeedAfterHide.neighbors).toEqual({
+      previous: 'h-1',
+      next: 'h-3',
+    });
+
+    // 2. Reloading in `/saved` after `unsave`
+    for (const [idx, id] of ['sv-1', 'sv-2', 'sv-3'].entries()) {
+      insertTestArticle(db, {
+        id,
+        feedId,
+        title: `Saved Story ${idx + 1}`,
+        saved: 1,
+        fetchedAt: now - (idx + 1) * 20_000,
+        now,
+      });
+      db.prepare('UPDATE articles SET saved_at = ? WHERE id = ?').run(
+        now - (idx + 1) * 5_000,
+        id,
+      );
+    }
+    applyArticleState({ articleIds: ['sv-2'], action: 'unsave' });
+
+    const reloadSavedAfterUnsave = (await load({
+      params: { id: 'sv-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/sv-2?from=%2Fsaved'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(reloadSavedAfterUnsave.neighbors).toEqual({
+      previous: 'sv-1',
+      next: 'sv-3',
+    });
+
+    // 3. Reloading in `/recovery` after `restore`
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'false', now);
+
+    for (const [idx, id] of ['rv-1', 'rv-2', 'rv-3'].entries()) {
+      insertTestArticle(db, {
+        id,
+        feedId,
+        title: `Recovery Story ${idx + 1}`,
+        hidden: 1,
+        fetchedAt: now - 100_000,
+        now,
+      });
+      db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+        now - (idx + 1) * 5_000,
+        id,
+      );
+    }
+    applyArticleState({ articleIds: ['rv-2'], action: 'restore' });
+
+    const reloadRecoveryAfterRestore = (await load({
+      params: { id: 'rv-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/rv-2?from=%2Frecovery'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(reloadRecoveryAfterRestore.neighbors).toEqual({
+      previous: 'rv-1',
+      next: 'rv-3',
+    });
+  });
+
+  it('filters /recovery server neighbors by actionable default, reason, and FTS5 q parameters, and resolves 14-day /digest neighbors', async () => {
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const feedId = insertTestFeed(db, {
+      id: 'rec-filter-feed',
+      title: 'Recovery Filter Feed',
+      now,
+    });
+
+    insertTestArticle(db, {
+      id: 'rf-manual-top',
+      feedId,
+      title: 'Compiler Optimization Notes',
+      content: 'Manual hide compiler story',
+      hidden: 1,
+      fetchedAt: now - 40_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'rf-hoo-mid',
+      feedId,
+      title: 'Compiler Hide On Open Story',
+      content: 'Auto hidden on open compiler story',
+      hidden: 1,
+      fetchedAt: now - 35_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'rf-pref-mid',
+      feedId,
+      title: 'Compiler Preference Auto Hide',
+      content: 'Preference model compiler story',
+      hidden: 1,
+      fetchedAt: now - 30_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'rf-other-topic',
+      feedId,
+      title: 'Gardening Tips Weekly',
+      content: 'Soil and plants without tech keywords',
+      hidden: 1,
+      fetchedAt: now - 25_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'rf-manual-bot',
+      feedId,
+      title: 'Compiler Backend Architecture',
+      content: 'Second manual compiler story',
+      hidden: 1,
+      fetchedAt: now - 20_000,
+      now,
+    });
+
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 1_000,
+      'rf-manual-top',
+    );
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 2_000,
+      'rf-hoo-mid',
+    );
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 3_000,
+      'rf-pref-mid',
+    );
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 4_000,
+      'rf-other-topic',
+    );
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 5_000,
+      'rf-manual-bot',
+    );
+
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES
+         ('ui-hoo', 'rf-hoo-mid', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}'),
+         ('ui-pref', 'rf-pref-mid', 'hide', ?, '{"auto":true,"reason":"preference_model"}'),
+         ('ui-man-1', 'rf-manual-top', 'hide', ?, '{}'),
+         ('ui-man-2', 'rf-manual-bot', 'hide', ?, '{}')`,
+    ).run(now - 2_000, now - 3_000, now - 1_000, now - 5_000);
+
+    // Default `/recovery` (`actionable`) excludes `rf-hoo-mid` (`hide_on_open`)
+    const actionableLoad = (await load({
+      params: { id: 'rf-manual-top' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/rf-manual-top?from=%2Frecovery'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(actionableLoad.neighbors).toEqual({
+      previous: null,
+      next: 'rf-pref-mid',
+    });
+
+    // `/recovery?reason=all` includes `rf-hoo-mid`
+    const allReasonLoad = (await load({
+      params: { id: 'rf-manual-top' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/rf-manual-top?from=%2Frecovery%3Freason%3Dall',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(allReasonLoad.neighbors).toEqual({
+      previous: null,
+      next: 'rf-hoo-mid',
+    });
+
+    // `/recovery?reason=manual_hide&q=compiler` skips `rf-pref-mid` AND `rf-other-topic`
+    const filteredManualSearchLoad = (await load({
+      params: { id: 'rf-manual-top' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/rf-manual-top?from=%2Frecovery%3Freason%3Dmanual_hide%26q%3Dcompiler',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(filteredManualSearchLoad.neighbors).toEqual({
+      previous: null,
+      next: 'rf-manual-bot',
+    });
+
+    // 14-day `/digest?days=14` resolves cached 14-day neighbors without AI calls
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'false', now);
+    const dayMs = 24 * 60 * 60 * 1000;
+    insertTestArticle(db, {
+      id: 'd14-recent',
+      feedId,
+      title: 'Recent Digest Item',
+      heuristicScore: 95,
+      publishedAt: now - 2 * dayMs,
+      fetchedAt: now - 2 * dayMs,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'd14-older',
+      feedId,
+      title: 'Ten Days Ago Digest Item',
+      heuristicScore: 85,
+      publishedAt: now - 10 * dayMs,
+      fetchedAt: now - 10 * dayMs,
+      now,
+    });
+    await getWeeklyDigestArticles({ now, windowDays: 7 });
+    await getWeeklyDigestArticles({ now, windowDays: 14 });
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('ai_enabled', 'true', now);
+    aiSpy.mockClear();
+
+    const digest14Load = (await load({
+      params: { id: 'd14-recent' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/d14-recent?from=%2Fdigest%3Fdays%3D14',
+      ),
+    } as never)) as {
+      returnPath: string;
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(digest14Load.returnPath).toBe('/digest?days=14');
+    expect(digest14Load.neighbors).toEqual({
+      previous: null,
+      next: 'd14-older',
+    });
+
+    aiSpy.mockRestore();
+  });
 });

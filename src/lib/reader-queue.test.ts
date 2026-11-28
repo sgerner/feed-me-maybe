@@ -3,6 +3,9 @@ import {
   applyQueuePageResponse,
   buildQueueNextPageRequest,
   buildReaderArticleHref,
+  extendReaderQueue,
+  getPaginationAttemptKey,
+  isArticleDismissedFromStream,
   parseStoredReaderQueue,
   resolveReaderReturnPath,
   serializeReaderQueue,
@@ -347,5 +350,153 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(filteredRecoveryUrl.searchParams.get('reason')).toBe('hide_on_open');
     expect(filteredRecoveryUrl.searchParams.get('feedId')).toBe('feed-1');
     expect(filteredRecoveryUrl.searchParams.get('q')).toBe('paywall');
+  });
+
+  it('differentiates getPaginationAttemptKey per article step and extends readerQueue across fallback neighbors', () => {
+    const firstPageIds = Array.from(
+      { length: 25 },
+      (_, idx) => `id-${idx + 1}`,
+    );
+    const queue: ReaderQueue = {
+      ids: firstPageIds,
+      source: '/inbox',
+      pagination: {
+        kind: 'articles',
+        hasMore: true,
+        page: 1,
+        limit: 25,
+        removedCount: 0,
+        initialPage: 1,
+        feedId: null,
+        params: { unread: '1' },
+      },
+    };
+
+    const keyAt22 = getPaginationAttemptKey(queue, 'id-22');
+    const keyAt23 = getPaginationAttemptKey(queue, 'id-23');
+    expect(keyAt22).toBeTruthy();
+    expect(keyAt23).toBeTruthy();
+    expect(keyAt23).not.toBe(keyAt22);
+
+    const raw = serializeReaderQueue(queue);
+    // Stepping past item 25 onto fallback neighbor `id-26` in `/inbox` (even when `neighbors.previous` is null because id-1..25 are now read)
+    const extendedFromStorage = parseStoredReaderQueue(raw, {
+      articleId: 'id-26',
+      rawFrom: '/inbox',
+      neighbors: { previous: null, next: 'id-27' },
+    });
+    expect(extendedFromStorage).not.toBeNull();
+    expect(extendedFromStorage?.ids).toHaveLength(26);
+    expect(extendedFromStorage?.ids.slice(-2)).toEqual(['id-25', 'id-26']);
+    expect(shouldPrefetchReaderQueue(extendedFromStorage, 'id-26')).toBe(true);
+
+    const nextPageUrl = new URL(
+      buildQueueNextPageRequest(extendedFromStorage!)!,
+      'http://localhost',
+    );
+    expect(nextPageUrl.searchParams.get('offset')).toBe('26');
+    expect(nextPageUrl.searchParams.get('excludeIds')?.split(',')).toContain(
+      'id-26',
+    );
+
+    // Bare URL without explicit `from` still rejects unknown IDs even if referrer matches
+    expect(
+      parseStoredReaderQueue(raw, {
+        articleId: 'id-26',
+        rawFrom: null,
+        referrer: 'http://localhost/inbox',
+        currentOrigin: 'http://localhost',
+      }),
+    ).toBeNull();
+
+    // Prepending fallback neighbor when stepping backward from initialPage > 1
+    const page2Queue: ReaderQueue = {
+      ids: ['id-26', 'id-27'],
+      source: '/?page=2',
+      pagination: {
+        kind: 'articles',
+        hasMore: false,
+        page: 2,
+        limit: 25,
+        removedCount: 0,
+        initialPage: 2,
+      },
+    };
+    const prepended = extendReaderQueue(page2Queue, 'id-25', {
+      neighbors: { previous: 'id-24', next: 'id-26' },
+    });
+    expect(prepended.ids).toEqual(['id-25', 'id-26', 'id-27']);
+  });
+
+  it('computes stream-aware dismissal and undo restoration for /saved, /recovery, and normal streams', () => {
+    // /saved drops unsaved bookmarks and restores on undo
+    expect(
+      isArticleDismissedFromStream('/saved', {
+        saved: false,
+        hidden: false,
+        explicitlyHidden: false,
+        disliked: false,
+      }),
+    ).toBe(true);
+    expect(
+      isArticleDismissedFromStream('/saved', {
+        saved: true,
+        hidden: true,
+        explicitlyHidden: true,
+        disliked: false,
+      }),
+    ).toBe(false);
+
+    // /recovery drops restored items and restores them on undo
+    expect(
+      isArticleDismissedFromStream('/recovery', {
+        saved: false,
+        hidden: false,
+        explicitlyHidden: false,
+        disliked: false,
+      }),
+    ).toBe(true);
+    expect(
+      isArticleDismissedFromStream('/recovery', {
+        saved: false,
+        hidden: true,
+        explicitlyHidden: false,
+        disliked: false,
+      }),
+    ).toBe(false);
+    expect(
+      isArticleDismissedFromStream('/recovery?reason=rejected', {
+        saved: false,
+        hidden: true,
+        explicitlyHidden: true,
+        disliked: false,
+      }),
+    ).toBe(true);
+    expect(
+      isArticleDismissedFromStream('/recovery?reason=rejected', {
+        saved: false,
+        hidden: true,
+        explicitlyHidden: false,
+        disliked: true,
+      }),
+    ).toBe(false);
+
+    // Normal streams ignore passive hide_on_open (`hidden: true, explicitlyHidden: false`) while dismissing explicit hides/dislikes
+    expect(
+      isArticleDismissedFromStream('/inbox', {
+        saved: true,
+        hidden: true,
+        explicitlyHidden: false,
+        disliked: false,
+      }),
+    ).toBe(false);
+    expect(
+      isArticleDismissedFromStream('/inbox', {
+        saved: false,
+        hidden: true,
+        explicitlyHidden: true,
+        disliked: false,
+      }),
+    ).toBe(true);
   });
 });

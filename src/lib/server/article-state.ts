@@ -1421,7 +1421,7 @@ function decodeRecoveryCursor(value: string): RecoveryCursor {
 
 export type RecoveryKind = 'all' | 'hidden' | 'rejected';
 
-function buildRecoveryHideReasonExpression(alias: string): string {
+export function buildRecoveryHideReasonExpression(alias: string): string {
   const safeMeta =
     "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
   return `
@@ -1457,6 +1457,151 @@ function buildRecoveryHideReasonExpression(alias: string): string {
   `;
 }
 
+export type RecoverySearchSqlParts = {
+  emptyMatch: boolean;
+  searchJoin: string;
+  searchWhereParts: string[];
+  searchParams: Array<string | number>;
+};
+
+export function resolveEffectiveRecoveryReason(options: {
+  reason?: string | null;
+  kind?: string | null;
+}): {
+  effectiveReason: RecoveryReasonFilter | null;
+  effectiveKind: RecoveryKind | undefined;
+} {
+  const rawReason = options.reason?.trim().toLowerCase();
+  const validReason =
+    rawReason &&
+    RECOVERY_REASON_FILTERS.includes(rawReason as RecoveryReasonFilter)
+      ? (rawReason as RecoveryReasonFilter)
+      : undefined;
+  const rawKind = options.kind?.trim().toLowerCase();
+  const validKind =
+    rawKind === 'all' || rawKind === 'hidden' || rawKind === 'rejected'
+      ? (rawKind as RecoveryKind)
+      : undefined;
+  const effectiveReason: RecoveryReasonFilter | null =
+    validReason ?? (validKind ? null : 'actionable');
+  return { effectiveReason, effectiveKind: validKind };
+}
+
+export function buildRecoverySearchSqlParts(
+  rawQuery: string | undefined,
+  options: { strict?: boolean } = {},
+): RecoverySearchSqlParts {
+  let normalizedSearch: ReturnType<typeof normalizeFtsSearchQuery> = null;
+  if (rawQuery !== undefined) {
+    try {
+      normalizedSearch = normalizeFtsSearchQuery(rawQuery);
+    } catch (error: unknown) {
+      if (!options.strict) {
+        return {
+          emptyMatch: true,
+          searchJoin: '',
+          searchWhereParts: [],
+          searchParams: [],
+        };
+      }
+      if (error instanceof SearchQueryError) {
+        throw new ArticleStateError(error.message, 400);
+      }
+      throw error;
+    }
+  }
+
+  if (normalizedSearch?.emptyMatch) {
+    return {
+      emptyMatch: true,
+      searchJoin: '',
+      searchWhereParts: [],
+      searchParams: [],
+    };
+  }
+
+  const hasPositiveFts = Boolean(
+    normalizedSearch &&
+    normalizedSearch.ftsQuery &&
+    !normalizedSearch.standaloneNegation,
+  );
+  const searchJoin = hasPositiveFts
+    ? 'JOIN article_search ON article_search.rowid = a.rowid'
+    : '';
+  const searchWhereParts: string[] = [];
+  const searchParams: Array<string | number> = [];
+
+  if (hasPositiveFts && normalizedSearch) {
+    searchWhereParts.push('article_search MATCH ?');
+    searchParams.push(normalizedSearch.ftsQuery);
+  } else if (normalizedSearch?.standaloneNegation) {
+    searchWhereParts.push(
+      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
+    );
+    searchParams.push(normalizedSearch.standaloneNegation);
+  }
+
+  return {
+    emptyMatch: false,
+    searchJoin,
+    searchWhereParts,
+    searchParams,
+  };
+}
+
+export function buildRecoveryFilterSqlClause(options: {
+  effectiveReason: RecoveryReasonFilter | null;
+  effectiveKind?: RecoveryKind;
+  anchorArticleId?: string;
+}): { clause: string | null; params: Array<string | number> } {
+  const { effectiveReason, effectiveKind, anchorArticleId } = options;
+  if (effectiveReason === 'actionable') {
+    return anchorArticleId
+      ? {
+          clause: "(hide_reason != 'hide_on_open' OR id = ?)",
+          params: [anchorArticleId],
+        }
+      : {
+          clause: "hide_reason != 'hide_on_open'",
+          params: [],
+        };
+  }
+  if (effectiveReason && effectiveReason !== 'all') {
+    return anchorArticleId
+      ? {
+          clause: '(hide_reason = ? OR id = ?)',
+          params: [effectiveReason, anchorArticleId],
+        }
+      : {
+          clause: 'hide_reason = ?',
+          params: [effectiveReason],
+        };
+  }
+  if (!effectiveReason && effectiveKind === 'hidden') {
+    return anchorArticleId
+      ? {
+          clause: '(hidden = 1 OR id = ?)',
+          params: [anchorArticleId],
+        }
+      : {
+          clause: 'hidden = 1',
+          params: [],
+        };
+  }
+  if (!effectiveReason && effectiveKind === 'rejected') {
+    return anchorArticleId
+      ? {
+          clause: '(rejected = 1 OR thumbs_down = 1 OR id = ?)',
+          params: [anchorArticleId],
+        }
+      : {
+          clause: '(rejected = 1 OR thumbs_down = 1)',
+          params: [],
+        };
+  }
+  return { clause: null, params: [] };
+}
+
 export function listRecoveryArticles(
   options: {
     limit?: number;
@@ -1483,20 +1628,11 @@ export function listRecoveryArticles(
     throw new ArticleStateError('kind must be all, hidden, or rejected');
   }
 
-  let normalizedSearch: ReturnType<typeof normalizeFtsSearchQuery> = null;
-  if (options.q !== undefined) {
-    try {
-      normalizedSearch = normalizeFtsSearchQuery(options.q);
-    } catch (error: unknown) {
-      if (error instanceof SearchQueryError) {
-        throw new ArticleStateError(error.message, 400);
-      }
-      throw error;
-    }
-  }
-
-  const effectiveReason: RecoveryReasonFilter | null =
-    options.reason ?? (options.kind ? null : 'actionable');
+  const searchSql = buildRecoverySearchSqlParts(options.q, { strict: true });
+  const { effectiveReason } = resolveEffectiveRecoveryReason({
+    reason: options.reason,
+    kind: options.kind,
+  });
 
   const feedId = options.feedId?.trim() || undefined;
   const cursor = options.cursor
@@ -1551,7 +1687,7 @@ export function listRecoveryArticles(
     count: Number(row.item_count || 0),
   }));
 
-  if (normalizedSearch?.emptyMatch) {
+  if (searchSql.emptyMatch) {
     return {
       articles: [],
       nextCursor: null,
@@ -1567,14 +1703,6 @@ export function listRecoveryArticles(
     };
   }
 
-  const hasPositiveFts = Boolean(
-    normalizedSearch &&
-    normalizedSearch.ftsQuery &&
-    !normalizedSearch.standaloneNegation,
-  );
-  const searchJoin = hasPositiveFts
-    ? 'JOIN article_search ON article_search.rowid = a.rowid'
-    : '';
   const baseWhereParts = [
     'a.cleared_at IS NULL',
     '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)',
@@ -1585,15 +1713,8 @@ export function listRecoveryArticles(
     baseWhereParts.push('a.feed_id = ?');
     baseParams.push(feedId);
   }
-  if (hasPositiveFts && normalizedSearch) {
-    baseWhereParts.push('article_search MATCH ?');
-    baseParams.push(normalizedSearch.ftsQuery);
-  } else if (normalizedSearch?.standaloneNegation) {
-    baseWhereParts.push(
-      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
-    );
-    baseParams.push(normalizedSearch.standaloneNegation);
-  }
+  baseWhereParts.push(...searchSql.searchWhereParts);
+  baseParams.push(...searchSql.searchParams);
 
   const classifiedCte = `
     WITH classified AS (
@@ -1604,7 +1725,7 @@ export function listRecoveryArticles(
              ${buildRecoveryHideReasonExpression('a')} AS hide_reason
       FROM articles a
       JOIN feeds f ON f.id = a.feed_id
-      ${searchJoin}
+      ${searchSql.searchJoin}
       WHERE ${baseWhereParts.join(' AND ')}
     )
   `;
@@ -1644,15 +1765,13 @@ export function listRecoveryArticles(
   const filterWhereParts: string[] = [];
   const filterParams: Array<string | number> = [];
 
-  if (effectiveReason === 'actionable') {
-    filterWhereParts.push("hide_reason != 'hide_on_open'");
-  } else if (effectiveReason && effectiveReason !== 'all') {
-    filterWhereParts.push('hide_reason = ?');
-    filterParams.push(effectiveReason);
-  } else if (!effectiveReason && options.kind === 'hidden') {
-    filterWhereParts.push('hidden = 1');
-  } else if (!effectiveReason && options.kind === 'rejected') {
-    filterWhereParts.push('(rejected = 1 OR thumbs_down = 1)');
+  const reasonFilterClause = buildRecoveryFilterSqlClause({
+    effectiveReason,
+    effectiveKind: options.kind,
+  });
+  if (reasonFilterClause.clause) {
+    filterWhereParts.push(reasonFilterClause.clause);
+    filterParams.push(...reasonFilterClause.params);
   }
 
   if (cursor) {

@@ -1,13 +1,19 @@
 import type Database from 'better-sqlite3';
 import { validateStreamOrigin } from '#lib/reader-queue.ts';
+import {
+  buildRecoveryFilterSqlClause,
+  buildRecoveryHideReasonExpression,
+  buildRecoverySearchSqlParts,
+  resolveEffectiveRecoveryReason,
+} from '#lib/server/article-state.ts';
 import { getCachedDigestNeighbors } from '#lib/server/digest.ts';
 import {
   buildAutoHiddenWhereClause,
   HIDDEN_FEED_CONTENT_LIMIT,
 } from '#lib/server/feed/articles.ts';
+import { getPreferenceStateForArticle } from '#lib/server/preferences.ts';
 import {
   parseArticleSort,
-  rankingOrderExpression,
   rankingScoreExpression,
   type ArticleSort,
 } from '#lib/server/ranking.ts';
@@ -56,6 +62,138 @@ function singleFeedNeighbors(
   };
 }
 
+function resolveExcludedAnchorRankOverrides(
+  db: Database.Database,
+  articleId: string,
+  options: { unreadOnly: boolean; excludeThumbsDown: boolean },
+): {
+  anchorHeuristicOverride: number | null;
+  anchorPartitionRead: number | null;
+} {
+  const anchor = db
+    .prepare(
+      `SELECT id, read, saved, hidden, thumbs_up, thumbs_down, combined_score
+       FROM articles WHERE id = ?`,
+    )
+    .get(articleId) as
+    | {
+        id: string;
+        read: number;
+        saved: number;
+        hidden: number;
+        thumbs_up: number;
+        thumbs_down: number;
+        combined_score: number | null;
+      }
+    | undefined;
+
+  if (!anchor) {
+    return { anchorHeuristicOverride: null, anchorPartitionRead: null };
+  }
+
+  const isExcluded =
+    anchor.hidden === 1 ||
+    (options.excludeThumbsDown && anchor.thumbs_down === 1) ||
+    (options.unreadOnly && anchor.read === 1);
+  if (!isExcluded) {
+    return { anchorHeuristicOverride: null, anchorPartitionRead: null };
+  }
+
+  const explicitReadBefore =
+    anchor.read === 1 && !options.unreadOnly
+      ? Boolean(
+          db
+            .prepare(
+              `SELECT 1 FROM article_state_history
+               WHERE article_id = ? AND action = 'read' AND undone_at IS NULL
+               LIMIT 1`,
+            )
+            .get(articleId),
+        )
+      : false;
+  const anchorPartitionRead = explicitReadBefore ? 1 : 0;
+
+  if (anchor.combined_score != null && Number(anchor.combined_score) !== 0) {
+    return { anchorHeuristicOverride: null, anchorPartitionRead };
+  }
+
+  const openRow = db
+    .prepare(
+      `SELECT timestamp, metadata FROM user_interactions
+       WHERE article_id = ? AND interaction_type = 'open'
+       ORDER BY timestamp DESC, rowid DESC
+       LIMIT 1`,
+    )
+    .get(articleId) as
+    { timestamp: number; metadata: string | null } | undefined;
+
+  let ignoreDeltas: unknown = undefined;
+  if (openRow) {
+    const cohortRefreshAfterOpen = db
+      .prepare(
+        `SELECT 1 FROM user_interactions
+         WHERE interaction_type IN ('thumbs_up', 'thumbs_down', 'boost', 'save', 'hide')
+           AND COALESCE(
+             json_extract(
+               CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+               '$.auto'
+             ),
+             0
+           ) = 0
+           AND timestamp >= ?
+         LIMIT 1`,
+      )
+      .get(openRow.timestamp);
+    if (!cohortRefreshAfterOpen) {
+      try {
+        const parsed = JSON.parse(openRow.metadata || '{}') as {
+          preference_deltas?: unknown;
+        };
+        ignoreDeltas = parsed.preference_deltas;
+      } catch {
+        // Ignore malformed metadata.
+      }
+    }
+  }
+
+  const prefState = getPreferenceStateForArticle(articleId, { ignoreDeltas });
+  const thumbsDownPenalty =
+    !options.excludeThumbsDown && anchor.thumbs_down ? 20 : 0;
+  const anchorHeuristicOverride = Math.max(
+    0,
+    Math.min(
+      100,
+      50 +
+        (anchorPartitionRead ? 2 : 0) +
+        (anchor.saved ? 10 : 0) +
+        (anchor.thumbs_up ? 25 : 0) -
+        thumbsDownPenalty +
+        prefState.adjustment,
+    ),
+  );
+
+  return { anchorHeuristicOverride, anchorPartitionRead };
+}
+
+function buildAnchorScoreSql(
+  alias: string,
+  articleId: string,
+  anchorHeuristicOverride: number | null,
+): { expr: string; params: Array<string | number> } {
+  const baseScore = rankingScoreExpression(alias);
+  if (anchorHeuristicOverride === null) {
+    return { expr: baseScore, params: [] };
+  }
+  return {
+    expr: `(${baseScore} + CASE
+      WHEN ${alias}.id = ? AND NULLIF(${alias}.combined_score, 0) IS NULL
+        THEN (? - COALESCE(${alias}.heuristic_score, 0))
+      ELSE 0
+    END)`,
+    params: [articleId, anchorHeuristicOverride],
+  };
+}
+
 function queryGlobalStreamNeighbors(
   db: Database.Database,
   articleId: string,
@@ -65,11 +203,16 @@ function queryGlobalStreamNeighbors(
     unreadOnly: boolean;
   },
 ): ArticleNeighbors {
-  const whereParts = ['f.enabled = 1', 'a.hidden = 0', 'a.thumbs_down = 0'];
+  const whereParts = ['f.enabled = 1'];
   const whereParams: Array<string | number> = [];
 
   if (options.unreadOnly) {
-    whereParts.push('(a.read = 0 OR a.id = ?)');
+    whereParts.push(
+      '((a.hidden = 0 AND a.thumbs_down = 0 AND a.read = 0) OR a.id = ?)',
+    );
+    whereParams.push(articleId);
+  } else {
+    whereParts.push('((a.hidden = 0 AND a.thumbs_down = 0) OR a.id = ?)');
     whereParams.push(articleId);
   }
   if (options.category) {
@@ -107,26 +250,38 @@ function queryGlobalStreamNeighbors(
     };
   }
 
-  const score = rankingScoreExpression('a');
-  const partitionReadExpr = options.unreadOnly
-    ? 'CASE WHEN a.id = ? THEN 0 ELSE a.read END'
-    : 'a.read';
-  const partitionParams = options.unreadOnly ? [articleId] : [];
+  const { anchorHeuristicOverride, anchorPartitionRead } =
+    resolveExcludedAnchorRankOverrides(db, articleId, {
+      unreadOnly: options.unreadOnly,
+      excludeThumbsDown: true,
+    });
+  const scoreSql = buildAnchorScoreSql('a', articleId, anchorHeuristicOverride);
+  const partitionReadExpr =
+    anchorPartitionRead !== null
+      ? 'CASE WHEN a.id = ? THEN ? ELSE a.read END'
+      : 'a.read';
+  const partitionParams =
+    anchorPartitionRead !== null ? [articleId, anchorPartitionRead] : [];
   const row = db
     .prepare(
       `
-      WITH ranked_article_ids AS (
+      WITH scored_articles AS (
         SELECT a.id, a.feed_id, a.published_at, a.fetched_at,
-               ${score} AS rank_score,
-               ROW_NUMBER() OVER (
-                 PARTITION BY a.feed_id, ${partitionReadExpr}
-                 ORDER BY ${score} DESC,
-                          COALESCE(a.published_at, a.fetched_at) DESC,
-                          a.id DESC
-               ) AS feed_rank
+               ${partitionReadExpr} AS partition_read,
+               ${scoreSql.expr} AS rank_score
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE ${whereClause}
+      ),
+      ranked_article_ids AS (
+        SELECT id, feed_id, published_at, fetched_at, rank_score,
+               ROW_NUMBER() OVER (
+                 PARTITION BY feed_id, partition_read
+                 ORDER BY rank_score DESC,
+                          COALESCE(published_at, fetched_at) DESC,
+                          id DESC
+               ) AS feed_rank
+        FROM scored_articles
       ),
       ordered AS (
         SELECT id,
@@ -145,7 +300,7 @@ function queryGlobalStreamNeighbors(
       SELECT previous_id, next_id FROM ordered WHERE id = ?
     `,
     )
-    .get(...partitionParams, ...whereParams, articleId) as
+    .get(...partitionParams, ...scoreSql.params, ...whereParams, articleId) as
     { previous_id: string | null; next_id: string | null } | undefined;
 
   return {
@@ -173,7 +328,7 @@ function queryFeedStreamNeighbors(
           FROM articles a
           JOIN feeds f ON f.id = a.feed_id
           WHERE a.feed_id = ?
-            AND ${buildAutoHiddenWhereClause('a')}
+            AND (${buildAutoHiddenWhereClause('a')} OR a.id = ?)
           ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.fetched_at DESC
           LIMIT ?
         ),
@@ -186,7 +341,7 @@ function queryFeedStreamNeighbors(
         SELECT previous_id, next_id FROM ordered WHERE id = ?
       `,
       )
-      .get(feedId, HIDDEN_FEED_CONTENT_LIMIT, articleId) as
+      .get(feedId, articleId, HIDDEN_FEED_CONTENT_LIMIT, articleId) as
       { previous_id: string | null; next_id: string | null } | undefined;
 
     return {
@@ -195,35 +350,75 @@ function queryFeedStreamNeighbors(
     };
   }
 
-  const whereParts = ['a.hidden = 0', 'a.feed_id = ?'];
+  const whereParts = ['a.feed_id = ?'];
   const whereParams: Array<string | number> = [feedId];
   if (options.unreadOnly) {
-    whereParts.push('(a.read = 0 OR a.id = ?)');
+    whereParts.push('((a.hidden = 0 AND a.read = 0) OR a.id = ?)');
+    whereParams.push(articleId);
+  } else {
+    whereParts.push('(a.hidden = 0 OR a.id = ?)');
     whereParams.push(articleId);
   }
 
-  const orderBy =
-    options.sort === 'newest'
-      ? 'COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC'
-      : options.sort === 'oldest'
-        ? 'COALESCE(a.published_at, a.fetched_at) ASC, a.id ASC'
-        : `${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC`;
+  if (options.sort === 'newest' || options.sort === 'oldest') {
+    const dir = options.sort === 'oldest' ? 'ASC' : 'DESC';
+    const orderBy = `COALESCE(a.published_at, a.fetched_at) ${dir}, a.id ${dir}`;
+    const row = db
+      .prepare(
+        `
+        WITH ordered AS (
+          SELECT a.id,
+                 LAG(a.id) OVER (ORDER BY ${orderBy}) AS previous_id,
+                 LEAD(a.id) OVER (ORDER BY ${orderBy}) AS next_id
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          WHERE ${whereParts.join(' AND ')}
+        )
+        SELECT previous_id, next_id FROM ordered WHERE id = ?
+      `,
+      )
+      .get(...whereParams, articleId) as
+      { previous_id: string | null; next_id: string | null } | undefined;
 
+    return {
+      previous: row?.previous_id ?? null,
+      next: row?.next_id ?? null,
+    };
+  }
+
+  const { anchorHeuristicOverride } = resolveExcludedAnchorRankOverrides(
+    db,
+    articleId,
+    {
+      unreadOnly: options.unreadOnly,
+      excludeThumbsDown: false,
+    },
+  );
+  const scoreSql = buildAnchorScoreSql('a', articleId, anchorHeuristicOverride);
   const row = db
     .prepare(
       `
-      WITH ordered AS (
-        SELECT a.id,
-               LAG(a.id) OVER (ORDER BY ${orderBy}) AS previous_id,
-               LEAD(a.id) OVER (ORDER BY ${orderBy}) AS next_id
+      WITH scored AS (
+        SELECT a.id, a.published_at, a.fetched_at,
+               ${scoreSql.expr} AS rank_score
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE ${whereParts.join(' AND ')}
+      ),
+      ordered AS (
+        SELECT id,
+               LAG(id) OVER (
+                 ORDER BY rank_score DESC, COALESCE(published_at, fetched_at) DESC, id DESC
+               ) AS previous_id,
+               LEAD(id) OVER (
+                 ORDER BY rank_score DESC, COALESCE(published_at, fetched_at) DESC, id DESC
+               ) AS next_id
+        FROM scored
       )
       SELECT previous_id, next_id FROM ordered WHERE id = ?
     `,
     )
-    .get(...whereParams, articleId) as
+    .get(...scoreSql.params, ...whereParams, articleId) as
     { previous_id: string | null; next_id: string | null } | undefined;
 
   return {
@@ -239,22 +434,50 @@ function querySavedNeighbors(
   const row = db
     .prepare(
       `
-      WITH ordered AS (
+      WITH matched AS (
         SELECT a.id,
-               LAG(a.id) OVER (
-                 ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
-               ) AS previous_id,
-               LEAD(a.id) OVER (
-                 ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
-               ) AS next_id
+               COALESCE(
+                 a.saved_at,
+                 CASE WHEN a.id = ? THEN COALESCE(
+                   (
+                     SELECT CAST(json_extract(h.before_state, '$.savedAt') AS INTEGER)
+                     FROM article_state_history h
+                     WHERE h.article_id = a.id
+                       AND h.undone_at IS NULL
+                       AND json_valid(h.before_state) = 1
+                       AND json_extract(h.before_state, '$.savedAt') IS NOT NULL
+                     ORDER BY h.created_at DESC, h.rowid DESC
+                     LIMIT 1
+                   ),
+                   (
+                     SELECT ui.timestamp
+                     FROM user_interactions ui
+                     WHERE ui.article_id = a.id AND ui.interaction_type = 'save'
+                     ORDER BY ui.timestamp DESC, ui.rowid DESC
+                     LIMIT 1
+                   )
+                 ) END,
+                 a.updated_at,
+                 a.fetched_at
+               ) AS saved_sort_at
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
-        WHERE a.saved = 1
+        WHERE a.saved = 1 OR a.id = ?
+      ),
+      ordered AS (
+        SELECT id,
+               LAG(id) OVER (
+                 ORDER BY saved_sort_at DESC, id DESC
+               ) AS previous_id,
+               LEAD(id) OVER (
+                 ORDER BY saved_sort_at DESC, id DESC
+               ) AS next_id
+        FROM matched
       )
       SELECT previous_id, next_id FROM ordered WHERE id = ?
     `,
     )
-    .get(articleId) as
+    .get(articleId, articleId, articleId) as
     { previous_id: string | null; next_id: string | null } | undefined;
 
   return {
@@ -266,40 +489,104 @@ function querySavedNeighbors(
 function queryRecoveryNeighbors(
   db: Database.Database,
   articleId: string,
-  options: { kind: string; feedId?: string | null },
+  options: {
+    reason?: string | null;
+    kind?: string | null;
+    feedId?: string | null;
+    q?: string;
+  },
 ): ArticleNeighbors {
-  const kindClause =
-    options.kind === 'hidden'
-      ? 'a.hidden = 1'
-      : options.kind === 'rejected'
-        ? '(a.rejected = 1 OR a.thumbs_down = 1)'
-        : '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
-  const whereParts = ['a.cleared_at IS NULL', kindClause];
-  const whereParams: Array<string | number> = [];
-  if (options.feedId) {
-    whereParts.push('a.feed_id = ?');
-    whereParams.push(options.feedId);
+  const searchSql = buildRecoverySearchSqlParts(options.q, { strict: false });
+  if (searchSql.emptyMatch) {
+    return { previous: null, next: null };
   }
+
+  const { effectiveReason, effectiveKind } = resolveEffectiveRecoveryReason({
+    reason: options.reason,
+    kind: options.kind,
+  });
+
+  const baseWhereParts = [
+    'a.cleared_at IS NULL',
+    '((a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1) OR a.id = ?)',
+  ];
+  const baseParams: Array<string | number> = [articleId];
+
+  const trimmedFeedId = options.feedId?.trim();
+  if (trimmedFeedId) {
+    baseWhereParts.push('a.feed_id = ?');
+    baseParams.push(trimmedFeedId);
+  }
+  baseWhereParts.push(...searchSql.searchWhereParts);
+  baseParams.push(...searchSql.searchParams);
+
+  const reasonFilter = buildRecoveryFilterSqlClause({
+    effectiveReason,
+    effectiveKind,
+    anchorArticleId: articleId,
+  });
+  const filterWhere = reasonFilter.clause ? `WHERE ${reasonFilter.clause}` : '';
 
   const row = db
     .prepare(
       `
-      WITH ordered AS (
+      WITH classified AS (
         SELECT a.id,
-               LAG(a.id) OVER (
-                 ORDER BY COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) DESC, a.id DESC
-               ) AS previous_id,
-               LEAD(a.id) OVER (
-                 ORDER BY COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) DESC, a.id DESC
-               ) AS next_id
+               a.hidden,
+               a.rejected,
+               a.thumbs_down,
+               COALESCE(
+                 a.hidden_at,
+                 a.rejected_at,
+                 CASE WHEN a.id = ? THEN COALESCE(
+                   (
+                     SELECT COALESCE(
+                       CAST(json_extract(h.before_state, '$.hiddenAt') AS INTEGER),
+                       CAST(json_extract(h.before_state, '$.rejectedAt') AS INTEGER)
+                     )
+                     FROM article_state_history h
+                     WHERE h.article_id = a.id
+                       AND h.undone_at IS NULL
+                       AND json_valid(h.before_state) = 1
+                       AND (
+                         json_extract(h.before_state, '$.hiddenAt') IS NOT NULL
+                         OR json_extract(h.before_state, '$.rejectedAt') IS NOT NULL
+                       )
+                     ORDER BY h.created_at DESC, h.rowid DESC
+                     LIMIT 1
+                   ),
+                   (
+                     SELECT ui.timestamp
+                     FROM user_interactions ui
+                     WHERE ui.article_id = a.id
+                       AND ui.interaction_type IN ('hide', 'thumbs_down')
+                     ORDER BY ui.timestamp DESC, ui.rowid DESC
+                     LIMIT 1
+                   )
+                 ) END,
+                 a.fetched_at
+               ) AS state_changed_at,
+               ${buildRecoveryHideReasonExpression('a')} AS hide_reason
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
-        WHERE ${whereParts.join(' AND ')}
+        ${searchSql.searchJoin}
+        WHERE ${baseWhereParts.join(' AND ')}
+      ),
+      ordered AS (
+        SELECT id,
+               LAG(id) OVER (
+                 ORDER BY state_changed_at DESC, id DESC
+               ) AS previous_id,
+               LEAD(id) OVER (
+                 ORDER BY state_changed_at DESC, id DESC
+               ) AS next_id
+        FROM classified
+        ${filterWhere}
       )
       SELECT previous_id, next_id FROM ordered WHERE id = ?
     `,
     )
-    .get(...whereParams, articleId) as
+    .get(articleId, ...baseParams, ...reasonFilter.params, articleId) as
     { previous_id: string | null; next_id: string | null } | undefined;
 
   return {
@@ -372,12 +659,13 @@ export function resolveStreamNeighbors(
   }
 
   if (pathname === '/recovery') {
-    const rawKind = (fromUrl.searchParams.get('kind') || 'all').toLowerCase();
     return {
       returnPath: validFrom,
       neighbors: queryRecoveryNeighbors(db, article.id, {
-        kind: rawKind,
+        reason: fromUrl.searchParams.get('reason'),
+        kind: fromUrl.searchParams.get('kind'),
         feedId: fromUrl.searchParams.get('feedId'),
+        q: fromUrl.searchParams.get('q') ?? undefined,
       }),
     };
   }

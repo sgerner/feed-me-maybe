@@ -292,10 +292,137 @@ export function serializeReaderQueue(queue: ReaderQueue): string | null {
   });
 }
 
+export function extendReaderQueue(
+  queue: ReaderQueue,
+  articleId: string,
+  options: {
+    direction?: 'next' | 'previous' | null;
+    neighbors?: {
+      previous?: string | null;
+      next?: string | null;
+    } | null;
+  } = {},
+): ReaderQueue {
+  const normalized = deduplicateArticleIds([articleId])[0];
+  if (!normalized || queue.ids.includes(normalized)) {
+    return queue;
+  }
+
+  const prevNeighbor = options.neighbors?.previous ?? null;
+  const nextNeighbor = options.neighbors?.next ?? null;
+
+  let nextIds: string[];
+  if (prevNeighbor) {
+    const prevIdx = queue.ids.indexOf(prevNeighbor);
+    if (prevIdx >= 0) {
+      nextIds = [
+        ...queue.ids.slice(0, prevIdx + 1),
+        normalized,
+        ...queue.ids.slice(prevIdx + 1),
+      ];
+      return { ...queue, ids: nextIds };
+    }
+  }
+
+  if (nextNeighbor) {
+    const nextIdx = queue.ids.indexOf(nextNeighbor);
+    if (nextIdx >= 0) {
+      nextIds = [
+        ...queue.ids.slice(0, nextIdx),
+        normalized,
+        ...queue.ids.slice(nextIdx),
+      ];
+      return { ...queue, ids: nextIds };
+    }
+  }
+
+  if (options.direction === 'previous') {
+    nextIds = [normalized, ...queue.ids];
+  } else {
+    nextIds = [...queue.ids, normalized];
+  }
+
+  return {
+    ...queue,
+    ids: nextIds,
+  };
+}
+
+export function isArticleDismissedFromStream(
+  streamOrigin: string | null | undefined,
+  state: {
+    saved: boolean;
+    hidden: boolean;
+    explicitlyHidden?: boolean;
+    disliked: boolean;
+  },
+): boolean {
+  const validOrigin = validateStreamOrigin(streamOrigin);
+  const anyHiddenOrDisliked = Boolean(
+    state.hidden || state.explicitlyHidden || state.disliked,
+  );
+  const normalStreamDismissed =
+    state.explicitlyHidden !== undefined
+      ? Boolean(state.explicitlyHidden || state.disliked)
+      : anyHiddenOrDisliked;
+  if (!validOrigin) {
+    return normalStreamDismissed;
+  }
+
+  const parsed = new URL(validOrigin, INTERNAL_ORIGIN);
+  const { pathname, searchParams } = parsed;
+
+  if (pathname === '/saved') {
+    return !state.saved;
+  }
+
+  if (pathname === '/recovery') {
+    const reason = searchParams.get('reason')?.trim().toLowerCase();
+    const kind = searchParams.get('kind')?.trim().toLowerCase();
+    if (reason === 'rejected' || (!reason && kind === 'rejected')) {
+      return !state.disliked;
+    }
+    if (!reason && kind === 'hidden') {
+      return !(state.hidden || state.explicitlyHidden);
+    }
+    return !anyHiddenOrDisliked;
+  }
+
+  if (
+    /^\/feeds\/[^/]+$/.test(pathname) &&
+    searchParams.get('showHidden') === '1'
+  ) {
+    return !(state.hidden || state.explicitlyHidden);
+  }
+
+  if (pathname === '/search') {
+    const rawQuery = searchParams.get('q') || searchParams.get('query') || '';
+    const tokens = rawQuery.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+    const operators = new Set(
+      tokens
+        .filter((token) => !token.startsWith('"'))
+        .map((token) => token.toLowerCase()),
+    );
+    if (operators.has('is:saved')) {
+      return !state.saved;
+    }
+    if (operators.has('is:rejected')) {
+      return !state.disliked;
+    }
+    if (operators.has('is:hidden')) {
+      return !(state.hidden || state.explicitlyHidden);
+    }
+    return normalStreamDismissed;
+  }
+
+  return normalStreamDismissed;
+}
+
 /**
  * Parses and validates `feed-me-maybe:reader-queue` from `sessionStorage`.
- * Rejects malformed queues, queues that do not contain `articleId`, and stale
- * queues whose `source` does not match the active `from` stream origin.
+ * Rejects malformed queues and stale queues whose `source` does not match the
+ * active `from` stream origin. Extends the queue when stepping onto a
+ * same-stream fallback neighbor so `Previous` history and pagination survive.
  */
 export function parseStoredReaderQueue(
   raw: string | null | undefined,
@@ -304,6 +431,10 @@ export function parseStoredReaderQueue(
     rawFrom: string | null | undefined;
     referrer?: string | null;
     currentOrigin?: string | null;
+    neighbors?: {
+      previous?: string | null;
+      next?: string | null;
+    } | null;
   },
 ): ReaderQueue | null {
   if (!raw || !context.articleId) return null;
@@ -322,16 +453,17 @@ export function parseStoredReaderQueue(
   const record = parsed as Record<string, unknown>;
   if (!Array.isArray(record.ids)) return null;
   const ids = deduplicateArticleIds(record.ids);
-  if (!ids.includes(context.articleId)) return null;
 
   const source = validateStreamOrigin(record.source);
   if (!source) return null;
 
+  let matchedExplicitFrom = false;
   if (context.rawFrom !== null && context.rawFrom !== undefined) {
     const validFrom = validateStreamOrigin(context.rawFrom);
     if (!validFrom || validFrom !== source) {
       return null;
     }
+    matchedExplicitFrom = true;
   } else {
     const referrerOrigin = extractSameOriginReferrer(
       context.referrer,
@@ -342,10 +474,40 @@ export function parseStoredReaderQueue(
     }
   }
 
+  const pagination = normalizeQueuePagination(record.pagination);
+
+  if (!ids.includes(context.articleId)) {
+    const hasPriorPages =
+      pagination?.kind === 'articles' && (pagination.initialPage ?? 1) > 1;
+    const connectedViaNeighbors = Boolean(
+      (context.neighbors?.previous &&
+        ids.includes(context.neighbors.previous)) ||
+      (context.neighbors?.next && ids.includes(context.neighbors.next)),
+    );
+    const canExtendFallback =
+      matchedExplicitFrom &&
+      ids.length > 0 &&
+      (connectedViaNeighbors ||
+        queueCanLoadMore({ ids, source, pagination }) ||
+        hasPriorPages);
+    if (!canExtendFallback) {
+      return null;
+    }
+    return extendReaderQueue(
+      {
+        ids,
+        source,
+        pagination,
+      },
+      context.articleId,
+      { neighbors: context.neighbors },
+    );
+  }
+
   return {
     ids,
     source,
-    pagination: normalizeQueuePagination(record.pagination),
+    pagination,
   };
 }
 
@@ -393,13 +555,15 @@ export function shouldPrefetchReaderQueue(
 
 export function getPaginationAttemptKey(
   queue: ReaderQueue | null | undefined,
+  currentArticleId?: string | null,
 ): string | null {
   const pagination = queue?.pagination;
   if (!queue || !pagination || !queueCanLoadMore(queue)) return null;
+  const articlePart = currentArticleId ? `|${currentArticleId}` : '';
   if (pagination.kind === 'articles') {
-    return `${queue.source}|articles|${pagination.page}|${queue.ids.length}`;
+    return `${queue.source}|articles|${pagination.page}|${queue.ids.length}${articlePart}`;
   }
-  return `${queue.source}|${pagination.kind}|${pagination.nextCursor ?? ''}`;
+  return `${queue.source}|${pagination.kind}|${pagination.nextCursor ?? ''}${articlePart}`;
 }
 
 export function buildQueueNextPageRequest(

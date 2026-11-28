@@ -674,6 +674,7 @@ export function reversePreferenceMemoryDeltas(
 
 export function getPreferenceStateForArticle(
   articleId: string,
+  options: { ignoreDeltas?: unknown } = {},
 ): PreferenceState {
   const ctx = getArticleContext(articleId);
   if (!ctx) return { adjustment: 0, totalNegativeEvidence: 0 };
@@ -682,17 +683,38 @@ export function getPreferenceStateForArticle(
   const features = extractFeatures(ctx);
   if (!features.length) return { adjustment: 0, totalNegativeEvidence: 0 };
 
+  const ignoredById = new Map<string, { delta: number; count: number }>();
+  if (Array.isArray(options.ignoreDeltas)) {
+    for (const item of options.ignoreDeltas) {
+      if (!item || typeof item !== 'object') continue;
+      const d = item as Partial<PreferenceMemoryDelta>;
+      if (
+        typeof d.preferenceId === 'string' &&
+        typeof d.delta === 'number' &&
+        Number.isFinite(d.delta) &&
+        d.delta > 0
+      ) {
+        const prev = ignoredById.get(d.preferenceId) ?? { delta: 0, count: 0 };
+        ignoredById.set(d.preferenceId, {
+          delta: prev.delta + d.delta,
+          count: prev.count + 1,
+        });
+      }
+    }
+  }
+
   const placeholders = features.map(() => '(?, ?)').join(', ');
   const params = features.flatMap((feature) => [feature.type, feature.label]);
   const rows = db
     .prepare(
       `
-    SELECT type, label, polarity, strength, evidence_count, last_reinforced
+    SELECT id, type, label, polarity, strength, evidence_count, last_reinforced
     FROM user_preference_memory
     WHERE (type, label) IN (${placeholders})
   `,
     )
     .all(...params) as Array<{
+    id: string;
     type: string;
     label: string;
     polarity: string;
@@ -721,13 +743,22 @@ export function getPreferenceStateForArticle(
     const key = `${row.type}|${row.label}`;
     const weight = featureWeightMap.get(key) || 0;
     if (!weight) continue;
+    const ignored = ignoredById.get(row.id);
+    const effectiveEvidence = Math.max(
+      0,
+      Number(row.evidence_count || 0) - (ignored?.count || 0),
+    );
+    if (effectiveEvidence === 0 && ignored) continue;
+    const effectiveStrength = Math.max(
+      0,
+      Number(row.strength || 0) - (ignored?.delta || 0),
+    );
     const decayMultiplier = getDecayMultiplier(row.last_reinforced || 0, now);
     const decayedStrength = Math.max(
       0,
-      Math.min(1, Number(row.strength || 0) * decayMultiplier),
+      Math.min(1, effectiveStrength * decayMultiplier),
     );
-    const decayedEvidence =
-      Math.max(0, Number(row.evidence_count || 0)) * decayMultiplier;
+    const decayedEvidence = effectiveEvidence * decayMultiplier;
     const contribution = weight * decayedStrength;
     const current = byFeature.get(key) || {
       posContribution: 0,

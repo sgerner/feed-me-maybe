@@ -1791,11 +1791,12 @@ export function getCachedDigestNeighbors(
       .all(windowStart, windowEnd) as DigestArticleRow[];
     const allArticles = windowArticles.filter(
       (article) =>
-        !article.cleared_at &&
-        !article.thumbs_down &&
-        !article.rejected &&
-        (!article.hidden ||
-          (Boolean(article.read) && !hasExplicitHide(article.id))),
+        article.id === articleId ||
+        (!article.cleared_at &&
+          !article.thumbs_down &&
+          !article.rejected &&
+          (!article.hidden ||
+            (Boolean(article.read) && !hasExplicitHide(article.id)))),
     );
     const { representatives, clusters } =
       deduplicateDigestArticles(allArticles);

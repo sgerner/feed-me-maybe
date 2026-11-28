@@ -1,6 +1,7 @@
 <script lang="ts">
   import { getContext, onMount } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
+  import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { syncFeeds } from '#lib/feeds.ts';
   import {
@@ -31,13 +32,34 @@
     accent: string;
   };
 
+  const DEFAULT_WINDOW_DAYS = 7;
+  const MIN_WINDOW_DAYS = 1;
+  const MAX_WINDOW_DAYS = 30;
+
+  function parseWindowDaysParam(
+    searchParams: Pick<URLSearchParams, 'get'>,
+  ): number {
+    const raw = searchParams.get('days') || searchParams.get('windowDays');
+    if (!raw || !/^\d+$/.test(raw.trim())) return DEFAULT_WINDOW_DAYS;
+    const parsed = Number(raw.trim());
+    if (
+      !Number.isInteger(parsed) ||
+      parsed < MIN_WINDOW_DAYS ||
+      parsed > MAX_WINDOW_DAYS
+    ) {
+      return DEFAULT_WINDOW_DAYS;
+    }
+    return parsed;
+  }
+
   let digest = $state<WeeklyDigest>(EMPTY_DIGEST);
   let loading = $state(true);
   let hasLoaded = $state(false);
   let refreshing = $state(false);
   let errorMessage = $state('');
   let statusAnnouncement = $state('');
-  let selectedDays = $state(7);
+  let selectedDays = $state(parseWindowDaysParam(pageStore.url.searchParams));
+  let lastSyncedUrlSearch = $state<string | null>(null);
   let showAll = $state(false);
   let allQuery = $state('');
   let activeClusterFilter = $state<{
@@ -55,10 +77,45 @@
     return String(pageStore.data.userId || 'admin');
   }
 
-  const digestSource = $derived(
-    validateStreamOrigin(`${pageStore.url.pathname}${pageStore.url.search}`) ??
-      '/digest',
-  );
+  const digestSource = $derived.by(() => {
+    const params = new SvelteURLSearchParams(pageStore.url.search);
+    params.delete('windowDays');
+    if (selectedDays === DEFAULT_WINDOW_DAYS) {
+      params.delete('days');
+    } else {
+      params.set('days', String(selectedDays));
+    }
+    const queryString = params.toString();
+    return (
+      validateStreamOrigin(`/digest${queryString ? `?${queryString}` : ''}`) ??
+      '/digest'
+    );
+  });
+
+  async function syncDigestUrlWindow(days: number): Promise<void> {
+    const params = new SvelteURLSearchParams(pageStore.url.search);
+    params.delete('windowDays');
+    if (days === DEFAULT_WINDOW_DAYS) {
+      params.delete('days');
+    } else {
+      params.set('days', String(days));
+    }
+    const queryString = params.toString();
+    const nextSearch = queryString ? `?${queryString}` : '';
+    const target = `/digest${nextSearch}`;
+    const current = `${pageStore.url.pathname}${pageStore.url.search}`;
+    lastSyncedUrlSearch = nextSearch;
+    if (target !== current) {
+      try {
+        await goto(target, {
+          replaceState: true,
+          reset: false,
+        });
+      } catch {
+        // Ignore URL sync errors in non-navigation contexts.
+      }
+    }
+  }
 
   function digestArticleHref(articleId: string): string {
     return buildReaderArticleHref(articleId, {
@@ -368,7 +425,23 @@
     }
   }
 
+  $effect(() => {
+    const currentSearch = pageStore.url.search;
+    if (lastSyncedUrlSearch === null || currentSearch === lastSyncedUrlSearch) {
+      return;
+    }
+    lastSyncedUrlSearch = currentSearch;
+    const urlDays = parseWindowDaysParam(pageStore.url.searchParams);
+    if (urlDays !== selectedDays) {
+      selectedDays = urlDays;
+      void loadDigest();
+    }
+  });
+
   onMount(() => {
+    const urlDays = parseWindowDaysParam(pageStore.url.searchParams);
+    selectedDays = urlDays;
+    lastSyncedUrlSearch = pageStore.url.search;
     void loadDigest();
     return () => abortController?.abort();
   });
@@ -376,8 +449,11 @@
     void loadDigest({ force: true });
   }
   function handleWindowChange(event: Event) {
-    selectedDays =
-      Number((event.currentTarget as HTMLSelectElement).value) || 7;
+    const nextDays =
+      Number((event.currentTarget as HTMLSelectElement).value) ||
+      DEFAULT_WINDOW_DAYS;
+    selectedDays = nextDays;
+    void syncDigestUrlWindow(nextDays);
     void loadDigest();
   }
 </script>
@@ -454,13 +530,16 @@
         ><select
           id="briefing-window"
           class="input min-w-32"
-          value={selectedDays}
+          value={String(selectedDays)}
           onchange={handleWindowChange}
-          ><option value="1">Past day</option><option value="3"
-            >Past 3 days</option
-          ><option value="7">Past 7 days</option><option value="14"
+          ><option value="1" selected={selectedDays === 1}>Past day</option
+          ><option value="3" selected={selectedDays === 3}>Past 3 days</option
+          ><option value="7" selected={selectedDays === 7}>Past 7 days</option
+          ><option value="14" selected={selectedDays === 14}
             >Past 14 days</option
-          ><option value="30">Past 30 days</option></select
+          ><option value="30" selected={selectedDays === 30}
+            >Past 30 days</option
+          ></select
         ><button
           type="button"
           class="btn preset-filled-surface-200-800"

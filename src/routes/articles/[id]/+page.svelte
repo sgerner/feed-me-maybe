@@ -1,7 +1,7 @@
 <script lang="ts">
   import { fade, fly } from 'svelte/transition';
   import { onMount, tick, untrack } from 'svelte';
-  import { goto } from '$app/navigation';
+  import { goto, invalidate } from '$app/navigation';
   import {
     canTriggerSingleKeyShortcut,
     getSingleKeyShortcutsEnabled,
@@ -30,8 +30,10 @@
     applyQueuePageResponse,
     buildQueueNextPageRequest,
     buildReaderArticleHref,
+    extendReaderQueue,
     extractSameOriginReferrer,
     getPaginationAttemptKey,
+    isArticleDismissedFromStream,
     parseStoredReaderQueue,
     queueCanLoadMore,
     READER_QUEUE_STORAGE_KEY,
@@ -73,6 +75,7 @@
   let { data: pageData } = $props<{
     data: {
       article: ArticleData;
+      effectiveMode?: 'app' | 'iframe' | 'proxy' | 'archive';
       proxyBaseUrl?: string | null;
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
@@ -81,7 +84,43 @@
   }>();
 
   const article = $derived(pageData.article);
-  const mode = $derived(page.url.searchParams.get('mode') || 'app');
+  const mode = $derived.by(() => {
+    const urlMode = page.url.searchParams.get('mode');
+    if (
+      urlMode === 'app' ||
+      urlMode === 'iframe' ||
+      urlMode === 'proxy' ||
+      urlMode === 'archive'
+    ) {
+      return urlMode;
+    }
+    if (
+      pageData.effectiveMode === 'app' ||
+      pageData.effectiveMode === 'iframe' ||
+      pageData.effectiveMode === 'proxy' ||
+      pageData.effectiveMode === 'archive'
+    ) {
+      return pageData.effectiveMode;
+    }
+    if (
+      article.feed_open_mode === 'app' ||
+      article.feed_open_mode === 'iframe' ||
+      article.feed_open_mode === 'proxy' ||
+      article.feed_open_mode === 'archive'
+    ) {
+      return article.feed_open_mode;
+    }
+    const globalMode = page.data.globalSettings?.articleOpenMode;
+    if (
+      globalMode === 'app' ||
+      globalMode === 'iframe' ||
+      globalMode === 'proxy' ||
+      globalMode === 'archive'
+    ) {
+      return globalMode;
+    }
+    return 'app';
+  });
 
   // Reactive interaction state
   let liked = $state(false);
@@ -335,7 +374,8 @@
     );
     if (!requestUrl) return;
 
-    const attemptKey = getPaginationAttemptKey(snapshotQueue);
+    const attemptKey = getPaginationAttemptKey(snapshotQueue, article.id);
+    failedPrefetchKey = null;
     let task: Promise<void> | null = null;
     task = (async () => {
       try {
@@ -396,6 +436,7 @@
     if (activeArticleId !== nextArticleId) {
       const hadPreviousArticle = activeArticleId !== '';
       activeArticleId = nextArticleId;
+      failedPrefetchKey = null;
       loadFullTextController?.abort();
       loadFullTextController = null;
       fetchedContent = null;
@@ -553,10 +594,21 @@
       syncActiveHeading(main);
     };
 
+    const handleOnline = () => {
+      failedPrefetchKey = null;
+      if (
+        shouldPrefetchReaderQueue(readerQueue, article.id, dismissedQueueIds)
+      ) {
+        void prefetchNextQueuePage();
+      }
+    };
+
     main?.addEventListener('scroll', updateProgress, { passive: true });
+    window.addEventListener('online', handleOnline);
 
     return () => {
       main?.removeEventListener('scroll', updateProgress);
+      window.removeEventListener('online', handleOnline);
       loadFullTextController?.abort();
       loadFullTextController = null;
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -570,6 +622,7 @@
     if (typeof window === 'undefined') return;
     const currentId = article.id;
     const currentRawFrom = rawFrom;
+    const currentNeighbors = pageData.neighbors ?? null;
     const expectedSource =
       currentRawFrom !== null ? validatedFrom : referrerStream;
     const currentQueue = untrack(() => readerQueue);
@@ -577,26 +630,63 @@
     if (
       currentQueue &&
       expectedSource &&
-      currentQueue.source === expectedSource &&
-      (currentQueue.ids.includes(currentId) || prefetchInFlight !== null)
+      currentQueue.source === expectedSource
     ) {
-      return;
+      if (currentQueue.ids.includes(currentId) || prefetchInFlight !== null) {
+        return;
+      }
+      if (currentRawFrom !== null && validatedFrom === currentQueue.source) {
+        const currentDismissed = untrack(() => dismissedQueueIds);
+        const extended = extendReaderQueue(currentQueue, currentId, {
+          neighbors: currentNeighbors,
+        });
+        readerQueue = extended;
+        failedPrefetchKey = null;
+        persistReaderQueue(extended, currentDismissed);
+        return;
+      }
     }
 
     try {
-      const stored = parseStoredReaderQueue(
-        sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
-        {
-          articleId: currentId,
-          rawFrom: currentRawFrom,
-          referrer: referrerStream
-            ? `${location.origin}${referrerStream}`
-            : document.referrer,
-          currentOrigin: location.origin,
-        },
-      );
+      const rawStored = sessionStorage.getItem(READER_QUEUE_STORAGE_KEY);
+      const stored = parseStoredReaderQueue(rawStored, {
+        articleId: currentId,
+        rawFrom: currentRawFrom,
+        referrer: referrerStream
+          ? `${location.origin}${referrerStream}`
+          : document.referrer,
+        currentOrigin: location.origin,
+        neighbors: currentNeighbors,
+      });
+      let initialDismissed: string[] = [];
+      if (stored && rawStored) {
+        try {
+          const parsedRaw = JSON.parse(rawStored) as { ids?: unknown };
+          const wasInStoredIds =
+            Array.isArray(parsedRaw?.ids) && parsedRaw.ids.includes(currentId);
+          if (!wasInStoredIds) {
+            const shouldTreatReloadAsDismissed = isArticleDismissedFromStream(
+              stored.source,
+              {
+                saved: Boolean(article.saved),
+                hidden: Boolean(article.hidden),
+                explicitlyHidden: Boolean(article.explicitly_hidden),
+                disliked:
+                  Boolean(article.thumbs_down) || Boolean(article.rejected),
+              },
+            );
+            if (shouldTreatReloadAsDismissed) {
+              initialDismissed = [currentId];
+            } else {
+              persistReaderQueue(stored, []);
+            }
+          }
+        } catch {
+          // Ignore malformed raw queue inspection.
+        }
+      }
       readerQueue = stored;
-      dismissedQueueIds = [];
+      dismissedQueueIds = initialDismissed;
       failedPrefetchKey = null;
     } catch {
       readerQueue = null;
@@ -611,7 +701,7 @@
     ) {
       return;
     }
-    const attemptKey = getPaginationAttemptKey(readerQueue);
+    const attemptKey = getPaginationAttemptKey(readerQueue, article.id);
     if (attemptKey && failedPrefetchKey === attemptKey) return;
     void prefetchNextQueuePage();
   });
@@ -1144,11 +1234,16 @@
       if (type === 'hide') explicitlyHidden = true;
     }
 
-    if (shouldHide) {
-      markQueueArticleDismissed(targetArticleId, true);
-    } else if (restoring || (type === 'thumbs_up' && !prevLiked)) {
-      markQueueArticleDismissed(targetArticleId, false);
-    }
+    const streamAtAction = preservedFrom;
+    markQueueArticleDismissed(
+      targetArticleId,
+      isArticleDismissedFromStream(streamAtAction, {
+        saved,
+        hidden,
+        explicitlyHidden,
+        disliked,
+      }),
+    );
 
     try {
       const actualType: TriageAction =
@@ -1180,8 +1275,16 @@
           }
           markQueueArticleDismissed(
             targetArticleId,
-            prevHidden || prevDisliked,
+            isArticleDismissedFromStream(streamAtAction, {
+              saved: prevSaved,
+              hidden: prevHidden,
+              explicitlyHidden: prevExplicitlyHidden,
+              disliked: prevDisliked,
+            }),
           );
+          if (!readerQueue && article.id !== targetArticleId) {
+            void invalidate((url) => url.pathname.startsWith('/articles/'));
+          }
           void cacheReaderState(
             {
               read: prevRead,
@@ -1227,6 +1330,15 @@
         ) {
           explicitlyHidden = false;
         }
+        markQueueArticleDismissed(
+          targetArticleId,
+          isArticleDismissedFromStream(streamAtAction, {
+            saved: state.saved,
+            hidden: state.hidden,
+            explicitlyHidden,
+            disliked: state.thumbsDown,
+          }),
+        );
         void cacheReaderState(state, targetArticleId);
       }
     } catch {
@@ -1239,7 +1351,15 @@
         explicitlyHidden = prevExplicitlyHidden;
         read = prevRead;
       }
-      markQueueArticleDismissed(targetArticleId, prevHidden || prevDisliked);
+      markQueueArticleDismissed(
+        targetArticleId,
+        isArticleDismissedFromStream(streamAtAction, {
+          saved: prevSaved,
+          hidden: prevHidden,
+          explicitlyHidden: prevExplicitlyHidden,
+          disliked: prevDisliked,
+        }),
+      );
       addToast('Action failed', 'error');
     } finally {
       pendingAction = null;
@@ -1247,7 +1367,7 @@
   }
 
   function readerHref(id: string) {
-    return buildReaderArticleHref(id, { mode, from: preservedFrom });
+    return buildReaderArticleHref(id, { from: preservedFrom });
   }
 
   async function toggleRead() {
