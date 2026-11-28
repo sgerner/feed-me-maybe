@@ -447,23 +447,34 @@ export async function flushRankingRefreshQueue(
   ).run();
   const rows = db
     .prepare(
-      `SELECT q.article_id, q.requested_revision, q.heuristic_revision,
-              q.not_before, a.feed_id
-       FROM ranking_refresh_queue q
-       JOIN articles a ON a.id = q.article_id
-       JOIN feeds f ON f.id = a.feed_id
-       WHERE (? = 0 OR f.enabled = 0 OR q.not_before <= ?)
-         AND (
-           f.enabled = 0
-           OR NOT EXISTS (
-             SELECT 1 FROM jobs crawl
-             WHERE crawl.type = 'article_crawl'
-               AND crawl.status IN ('queued', 'processing')
-               AND CASE WHEN json_valid(crawl.payload) = 1
-                        THEN json_extract(crawl.payload, '$.articleId') END = q.article_id
+      `SELECT article_id, requested_revision, heuristic_revision, not_before, feed_id
+       FROM (
+         SELECT q.article_id, q.requested_revision, q.heuristic_revision,
+                q.not_before, q.created_at, a.feed_id,
+                CASE WHEN f.enabled = 0 THEN 0 ELSE 1 END AS disabled_first,
+                ROW_NUMBER() OVER (
+                  PARTITION BY a.feed_id
+                  ORDER BY q.created_at ASC, q.article_id ASC
+                ) AS feed_rank
+         FROM ranking_refresh_queue q
+         JOIN articles a ON a.id = q.article_id
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE (? = 0 OR f.enabled = 0 OR q.not_before <= ?)
+           AND (
+             f.enabled = 0
+             OR NOT EXISTS (
+               SELECT 1 FROM jobs crawl
+               WHERE crawl.type = 'article_crawl'
+                 AND crawl.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(crawl.payload) = 1
+                          THEN json_extract(crawl.payload, '$.articleId') END = q.article_id
+             )
            )
-         )
-       ORDER BY q.created_at ASC, q.article_id ASC
+       ) ranked
+       ORDER BY ranked.disabled_first ASC,
+                ranked.feed_rank ASC,
+                ranked.created_at ASC,
+                ranked.article_id ASC
        LIMIT ?`,
     )
     .all(
