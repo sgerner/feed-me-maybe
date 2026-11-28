@@ -448,20 +448,76 @@ describe('ranking freshness after explicit feedback', () => {
         ),
       );
       expect(await pending).toBeNull();
-      expect(
-        getDb()
-          .prepare('SELECT jev_score FROM articles WHERE id = ?')
-          .get('implicit-race'),
-      ).toEqual({ jev_score: null });
-      expect(
-        getDb()
-          .prepare(
-            'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-          )
-          .get('implicit-race'),
-      ).toBeTruthy();
+      if (type === 'open') {
+        expect(
+          getDb()
+            .prepare('SELECT jev_score FROM articles WHERE id = ?')
+            .get('implicit-race'),
+        ).toEqual({ jev_score: 0.8 });
+        expect(
+          getDb()
+            .prepare(
+              'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+            )
+            .get('implicit-race'),
+        ).toBeUndefined();
+      } else {
+        expect(
+          getDb()
+            .prepare('SELECT jev_score FROM articles WHERE id = ?')
+            .get('implicit-race'),
+        ).toEqual({ jev_score: null });
+        expect(
+          getDb()
+            .prepare(
+              'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+            )
+            .get('implicit-race'),
+        ).toBeTruthy();
+      }
     },
   );
+
+  it('clears jev_score and queues refresh on open when hide_on_open is false', async () => {
+    await article('visible-open-race');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    getDb()
+      .prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
+      )
+      .run(Date.now());
+    let resolveFetch!: (response: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    const { scoreArticleWithJev } = await import('./ai/jev');
+    const { recordInteraction } = await import('./interactions');
+    const pending = scoreArticleWithJev('visible-open-race');
+    await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'));
+    recordInteraction('visible-open-race', 'open');
+    resolveFetch(
+      new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.99 } } }),
+        { status: 200 },
+      ),
+    );
+    expect(await pending).toBeNull();
+    expect(
+      getDb()
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('visible-open-race'),
+    ).toEqual({ jev_score: null });
+    expect(
+      getDb()
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('visible-open-race'),
+    ).toEqual({ article_id: 'visible-open-race' });
+  });
 
   it('defers ordinary queued Jev work behind a feedback cooldown', async () => {
     await article('ordinary-cooldown');

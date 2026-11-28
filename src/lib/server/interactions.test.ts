@@ -477,4 +477,390 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('sets read=1 and resolves neighbors before mode=app extraction, avoids preference_model hides, preserves digest scores, and learns AI features on feedback', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { listRecoveryArticles } =
+      await import('#lib/server/article-state.ts');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const { getFeedArticles } = await import('#lib/server/feed/articles.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+
+    // Seed strong negative preference that would auto-hide an unread obituary if applyPreferenceModelToArticle ran
+    db.prepare(
+      'INSERT OR REPLACE INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'neg-filter-open',
+      'negative_filter:obituary',
+      'negative_filter',
+      'negative',
+      1.0,
+      5,
+      now,
+      '',
+      now,
+    );
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-hoo-app',
+      'https://example.com/hoo-app.xml',
+      'HOO App Feed',
+      'app',
+      now,
+      now,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT OR REPLACE INTO articles
+       (id, feed_id, url, title, summary, content, heuristic_score, jev_score, combined_score, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-hoo-app', ?, ?, 'Short teaser.', '<p>Short teaser.</p>', 72, 0.91, 88, ?, ?, ?, ?)`,
+    );
+    insertArt.run(
+      'art-hoo-save',
+      'https://example.com/hoo-save',
+      'Systems Deep Dive',
+      now - 1_000,
+      now - 1_000,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-hoo-like',
+      'https://example.com/hoo-like',
+      'Liked Systems Story',
+      now - 2_000,
+      now - 2_000,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-hoo-dislike',
+      'https://example.com/hoo-dislike',
+      'Disliked Systems Story',
+      now - 3_000,
+      now - 3_000,
+      now,
+      now,
+    );
+
+    const insertMeta = db.prepare(
+      `INSERT OR REPLACE INTO article_ai_metadata
+       (id, article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, signals, analysis_status, processed_at, created_at)
+       VALUES (?, ?, 'Ready AI summary', ?, ?, 'obituary', 0.92, 0.85, 0.9, ?, 'ready', ?, ?)`,
+    );
+    insertMeta.run(
+      'meta-save',
+      'art-hoo-save',
+      '["storage-engines"]',
+      '["sqlite"]',
+      '["deep_dive"]',
+      now,
+      now,
+    );
+    insertMeta.run(
+      'meta-like',
+      'art-hoo-like',
+      '["query-planners"]',
+      '["duckdb"]',
+      '["benchmark"]',
+      now,
+      now,
+    );
+    insertMeta.run(
+      'meta-dislike',
+      'art-hoo-dislike',
+      '["hype-cycle"]',
+      '["vaporware-corp"]',
+      '["clickbait"]',
+      now,
+      now,
+    );
+
+    let stateDuringExtraction: { read: number; hidden: number } | undefined;
+    const spy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (targetUrl: string) => {
+        if (targetUrl.endsWith('/hoo-save')) {
+          stateDuringExtraction = db
+            .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+            .get('art-hoo-save') as { read: number; hidden: number };
+        }
+        return {
+          title: 'Expanded Story',
+          content:
+            '<p>Expanded full article body extracted after open recorded read=1 and hide_on_open=1.</p>',
+          imageUrl: undefined,
+        };
+      });
+
+    try {
+      const loaded = (await load({
+        params: { id: 'art-hoo-save' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          'http://localhost/articles/art-hoo-save?mode=app&from=%2Finbox',
+        ),
+      } as never)) as {
+        article: {
+          read: number;
+          hidden: number;
+          jev_score: number | null;
+          combined_score: number | null;
+          ai_summary: string | null;
+        };
+        neighbors: { next: string | null };
+      };
+
+      // Open and stream neighbors ran BEFORE extraction
+      expect(stateDuringExtraction).toEqual({ read: 1, hidden: 1 });
+      expect(loaded.neighbors.next).toBe('art-hoo-like');
+      expect(loaded.article.jev_score).toBe(0.91);
+      expect(loaded.article.combined_score).not.toBeNull();
+      expect(loaded.article.ai_summary).toBe('Ready AI summary');
+
+      // Does not leak into /feeds/[id]?showHidden=1 or /recovery?reason=actionable
+      const feedWithHidden = getFeedArticles({
+        feedId: 'feed-hoo-app',
+        showHiddenContent: true,
+      });
+      expect(feedWithHidden.articles.some((a) => a.id === 'art-hoo-save')).toBe(
+        false,
+      );
+      const actionableRecovery = listRecoveryArticles({ reason: 'actionable' });
+      expect(
+        actionableRecovery.articles.some((a) => a.id === 'art-hoo-save'),
+      ).toBe(false);
+
+      // Weekly digest retains the upgraded hide_on_open article with its combined_score
+      const digest = await getWeeklyDigestArticles({ now: now + 100 });
+      const digestEntry = digest.allArticles.find(
+        (a) => a.id === 'art-hoo-save',
+      );
+      expect(digestEntry).toBeDefined();
+      expect(digestEntry?.combined_score).toBeGreaterThanOrEqual(80);
+
+      // Open & upgrade the other two articles via mode=app, then test save, like, and dislike learning
+      await load({
+        params: { id: 'art-hoo-like' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-hoo-like?mode=app'),
+      } as never);
+      await load({
+        params: { id: 'art-hoo-dislike' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-hoo-dislike?mode=app'),
+      } as never);
+
+      recordInteraction('art-hoo-save', 'save');
+      recordInteraction('art-hoo-like', 'thumbs_up');
+      recordInteraction('art-hoo-dislike', 'thumbs_down');
+
+      const learnedLabels = new Set(
+        db
+          .prepare('SELECT label FROM user_preference_memory')
+          .pluck()
+          .all() as string[],
+      );
+      // Save learned topics, entities, signals
+      expect(learnedLabels.has('topic:storage_engines')).toBe(true);
+      expect(learnedLabels.has('entity:sqlite')).toBe(true);
+      expect(learnedLabels.has('signal:deep_dive')).toBe(true);
+      // Like learned topics, entities, signals
+      expect(learnedLabels.has('topic:query_planners')).toBe(true);
+      expect(learnedLabels.has('entity:duckdb')).toBe(true);
+      expect(learnedLabels.has('signal:benchmark')).toBe(true);
+      // Dislike learned topics, entities, signals
+      expect(learnedLabels.has('topic:hype_cycle')).toBe(true);
+      expect(learnedLabels.has('entity:vaporware_corp')).toBe(true);
+      expect(learnedLabels.has('signal:clickbait')).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('passes feed.css_selector and settles crawl jobs in ?mode=archive, preserving scores when hidden and refreshing when hide_on_open=false', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const runtimeMod = await import('#lib/server/ai/runtime.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-archive-mode',
+      'https://example.com/archive-mode.xml',
+      'Archive Mode Feed',
+      '.archive-article-body',
+      now,
+      now,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT OR REPLACE INTO articles
+       (id, feed_id, url, title, summary, content, heuristic_score, jev_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-archive-mode', ?, ?, 'Short stub.', '<p>Short stub.</p>', 65, 0.89, 85, ?, ?, ?)`,
+    );
+    insertArt.run(
+      'art-archive-hoo',
+      'https://example.com/archive-hoo',
+      'Archive HOO',
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-archive-vis',
+      'https://example.com/archive-vis',
+      'Archive Visible',
+      now,
+      now,
+      now,
+    );
+
+    const insertMeta = db.prepare(
+      `INSERT OR REPLACE INTO article_ai_metadata
+       (id, article_id, summary, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
+       VALUES (?, ?, 'Cached AI', 0.9, 0.85, 0.8, 'ready', ?, ?)`,
+    );
+    insertMeta.run('meta-arch-hoo', 'art-archive-hoo', now, now);
+    insertMeta.run('meta-arch-vis', 'art-archive-vis', now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('crawl-arch-hoo', 'article_crawl', 'queued', ?, 0, 2, ?),
+              ('crawl-arch-vis', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-archive-hoo',
+        feedId: 'feed-archive-mode',
+      }),
+      now,
+      JSON.stringify({
+        articleId: 'art-archive-vis',
+        feedId: 'feed-archive-mode',
+      }),
+      now,
+    );
+
+    const aiConfiguredSpy = vi
+      .spyOn(runtimeMod, 'isAiProcessingConfigured')
+      .mockReturnValue(true);
+    const archiveSpy = vi
+      .spyOn(archiveMod, 'fetchArchivedArticle')
+      .mockResolvedValue({
+        title: 'Archived Full Title',
+        content:
+          '<p>Archived full article prose extracted with custom feed CSS selector fallback support.</p>',
+        archiveUrl: 'https://web.archive.org/web/example',
+        imageUrl: 'https://example.com/arch.jpg',
+      });
+
+    try {
+      // 1. Default hide_on_open = 'true': preserves jev_score, combined_score, and ready AI metadata
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+      ).run(now);
+      await load({
+        params: { id: 'art-archive-hoo' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-archive-hoo?mode=archive'),
+      } as never);
+
+      expect(archiveSpy).toHaveBeenCalledWith(
+        'https://example.com/archive-hoo',
+        'Archive HOO',
+        undefined,
+        '.archive-article-body',
+      );
+      const hooRow = db
+        .prepare(
+          'SELECT hidden, read, jev_score, combined_score FROM articles WHERE id = ?',
+        )
+        .get('art-archive-hoo') as {
+        hidden: number;
+        read: number;
+        jev_score: number | null;
+        combined_score: number | null;
+      };
+      expect(hooRow.hidden).toBe(1);
+      expect(hooRow.read).toBe(1);
+      expect(hooRow.jev_score).toBe(0.89);
+      expect(hooRow.combined_score).not.toBeNull();
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .pluck()
+          .get('art-archive-hoo'),
+      ).toBe('ready');
+      expect(
+        db.prepare("SELECT status FROM jobs WHERE id = 'crawl-arch-hoo'").get(),
+      ).toEqual({ status: 'completed' });
+
+      // 2. hide_on_open = 'false': invalidates stale AI metadata + jev_score, queues refresh, settles crawl
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
+      ).run(now + 1);
+      await load({
+        params: { id: 'art-archive-vis' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-archive-vis?mode=archive'),
+      } as never);
+
+      const visRow = db
+        .prepare(
+          'SELECT hidden, read, jev_score, combined_score FROM articles WHERE id = ?',
+        )
+        .get('art-archive-vis') as {
+        hidden: number;
+        read: number;
+        jev_score: number | null;
+        combined_score: number | null;
+      };
+      expect(visRow.hidden).toBe(0);
+      expect(visRow.read).toBe(1);
+      expect(visRow.jev_score).toBeNull();
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .pluck()
+          .get('art-archive-vis'),
+      ).toBe('pending');
+      expect(
+        db
+          .prepare(
+            'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+          )
+          .get('art-archive-vis'),
+      ).toEqual({ article_id: 'art-archive-vis' });
+      expect(
+        db
+          .prepare(
+            "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+          )
+          .get('art-archive-vis'),
+      ).toEqual({ status: 'queued' });
+      expect(
+        db.prepare("SELECT status FROM jobs WHERE id = 'crawl-arch-vis'").get(),
+      ).toEqual({ status: 'completed' });
+    } finally {
+      archiveSpy.mockRestore();
+      aiConfiguredSpy.mockRestore();
+    }
+  });
 });

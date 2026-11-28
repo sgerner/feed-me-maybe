@@ -224,4 +224,63 @@ describe('archive fetching safety and challenge detection', () => {
     expect(ssrfBlocked).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('passes cssSelector into publisher extraction fallback in fetchArchivedArticle', async () => {
+    const publisherHtml = `<!doctype html>
+      <html>
+        <head><title>Archive Fallback Selector Story</title></head>
+        <body>
+          <article>
+            <h1>Archive Fallback Selector Story</h1>
+            <p>Readability generic article container text that should only be used when the configured CSS selector misses on the publisher page.</p>
+            <p>Second paragraph of generic Readability prose to ensure Readability considers this a valid article body.</p>
+          </article>
+          <section class="paywall-bypass-body">
+            <p>Targeted CSS selector fallback body extracted directly from the publisher markup during archive fallback mode.</p>
+            <p>Second detailed paragraph inside the configured feed selector container with complete article prose.</p>
+          </section>
+        </body>
+      </html>`;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'https://93.184.216.34/fallback-story') {
+        return new Response(publisherHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response('Not archived', {
+        status: 404,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const withSelector = await fetchArchivedArticle(
+      'https://93.184.216.34/fallback-story',
+      'Fallback Story',
+      undefined,
+      '.paywall-bypass-body',
+    );
+    expect(withSelector?.archiveUrl).toBe(
+      'https://93.184.216.34/fallback-story',
+    );
+    expect(withSelector?.content).toContain(
+      'Targeted CSS selector fallback body extracted directly',
+    );
+    expect(withSelector?.content).not.toContain(
+      'Readability generic article container text',
+    );
+
+    const withMissedSelector = await fetchArchivedArticle(
+      'https://93.184.216.34/fallback-story',
+      'Fallback Story',
+      undefined,
+      '.does-not-exist',
+    );
+    expect(withMissedSelector?.content).toContain(
+      'Readability generic article container text',
+    );
+  });
 });

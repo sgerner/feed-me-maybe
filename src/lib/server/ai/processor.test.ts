@@ -327,4 +327,141 @@ describe('article enrichment', () => {
         .get(),
     ).toBe(0);
   });
+
+  it('analyzes hide_on_open articles only when missing ready metadata and exempts read=1 rows from auto-hide', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-hoo-proc',
+      url: 'https://example.com/hoo-proc',
+      now,
+    });
+
+    // Strong negative filter that would auto-hide unread articles
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'neg-obit-read',
+      'negative_filter:obituary',
+      'negative_filter',
+      'negative',
+      1.0,
+      5,
+      now,
+      '',
+      now,
+    );
+
+    insertTestArticle(db, {
+      id: 'hoo-unanalyzed',
+      feedId: 'feed-hoo-proc',
+      url: 'https://example.com/hoo-u',
+      title: 'Opened Unanalyzed',
+      content:
+        'Full extracted body text after opening an initially summaryless item.',
+      jevScore: 0.84,
+      now,
+    });
+    db.prepare(
+      'UPDATE articles SET read = 1, read_at = ?, hidden = 1, hidden_at = ? WHERE id = ?',
+    ).run(now, now, 'hoo-unanalyzed');
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'hoo-hide-u',
+      'hoo-unanalyzed',
+      'hide',
+      now,
+      '{"auto":true,"reason":"hide_on_open"}',
+    );
+
+    insertTestArticle(db, {
+      id: 'manual-hidden',
+      feedId: 'feed-hoo-proc',
+      url: 'https://example.com/manual-h',
+      title: 'Manually Hidden',
+      content: 'Readable body text',
+      now,
+    });
+    db.prepare(
+      'UPDATE articles SET hidden = 1, hidden_at = ? WHERE id = ?',
+    ).run(now, 'manual-hidden');
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('manual-hide-i', 'manual-hidden', 'hide', now, '{}');
+
+    insertTestArticle(db, {
+      id: 'read-visible-obit',
+      feedId: 'feed-hoo-proc',
+      url: 'https://example.com/read-visible',
+      title: 'Read Visible Story',
+      content: 'Obituary body text while hide_on_open is false',
+      now,
+    });
+    db.prepare('UPDATE articles SET read = 1, read_at = ? WHERE id = ?').run(
+      now,
+      'read-visible-obit',
+    );
+
+    const analyzeMock = vi.fn(async () => ({
+      summary: 'Enriched summary',
+      topics: ['obituary'],
+      entities: ['compiler-team'],
+      signals: ['deep_dive'],
+      contentType: 'obituary',
+      relevanceScore: 0.85,
+      noveltyScore: 0.8,
+      qualityScore: 0.9,
+    }));
+    vi.mocked(getConfiguredAiClient).mockResolvedValue({
+      analyzeArticle: analyzeMock,
+    } as never);
+
+    // 1. Processes unanalyzed hide_on_open article once, preserving jev_score and computing combined_score
+    await processArticle('hoo-unanalyzed');
+    expect(analyzeMock).toHaveBeenCalledTimes(1);
+    const enrichedHoo = db
+      .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+      .get('hoo-unanalyzed') as {
+      jev_score: number | null;
+      combined_score: number | null;
+    };
+    expect(enrichedHoo.jev_score).toBe(0.84);
+    expect(enrichedHoo.combined_score).not.toBeNull();
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .pluck()
+        .get('hoo-unanalyzed'),
+    ).toBe('ready');
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('hoo-unanalyzed'),
+    ).toBeUndefined();
+
+    // 2. Skips second run now that hide_on_open article has ready AI metadata
+    await processArticle('hoo-unanalyzed');
+    expect(analyzeMock).toHaveBeenCalledTimes(1);
+
+    // 3. Skips manually hidden article
+    await processArticle('manual-hidden');
+    expect(analyzeMock).toHaveBeenCalledTimes(1);
+
+    // 4. Visible read=1 article is analyzed without being auto-hidden by preference_model
+    await processArticle('read-visible-obit');
+    expect(analyzeMock).toHaveBeenCalledTimes(2);
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('read-visible-obit'),
+    ).toEqual({ hidden: 0 });
+  });
 });

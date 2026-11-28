@@ -1950,4 +1950,156 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('permits ai_process queueing, backfill, and execution only for hide_on_open articles lacking ready AI metadata', async () => {
+    const { enqueueAiBackfill, enqueueAiProcess, getJob, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 95_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-hoo-ai',
+      'https://hoo-ai.example/rss',
+      'Hide On Open Feed',
+      now,
+      now,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, rejected, thumbs_down, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-hoo-ai', ?, ?, 'Summary text', '<p>Full text for analysis</p>', 1, 1, ?, ?, ?, ?, ?)`,
+    );
+    insertArt.run(
+      'art-hoo-missing',
+      'https://hoo-ai.example/missing',
+      'Missing AI',
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-hoo-pending',
+      'https://hoo-ai.example/pending',
+      'Pending AI',
+      0,
+      0,
+      now + 1,
+      now + 1,
+      now + 1,
+    );
+    insertArt.run(
+      'art-hoo-ready',
+      'https://hoo-ai.example/ready',
+      'Ready AI',
+      0,
+      0,
+      now + 2,
+      now + 2,
+      now + 2,
+    );
+    insertArt.run(
+      'art-manual-hide',
+      'https://hoo-ai.example/manual',
+      'Manual Hide',
+      0,
+      0,
+      now + 3,
+      now + 3,
+      now + 3,
+    );
+    insertArt.run(
+      'art-pref-hide',
+      'https://hoo-ai.example/pref',
+      'Pref Hide',
+      0,
+      0,
+      now + 4,
+      now + 4,
+      now + 4,
+    );
+
+    const insertHideInteraction = db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    );
+    for (const id of ['art-hoo-missing', 'art-hoo-pending', 'art-hoo-ready']) {
+      insertHideInteraction.run(
+        `open-hide-${id}`,
+        id,
+        'hide',
+        now,
+        '{"auto":true,"reason":"hide_on_open"}',
+      );
+    }
+    insertHideInteraction.run(
+      'manual-hide-1',
+      'art-manual-hide',
+      'hide',
+      now,
+      '{}',
+    );
+    insertHideInteraction.run(
+      'pref-hide-1',
+      'art-pref-hide',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+
+    const insertMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, created_at)
+       VALUES (?, ?, 'Summary', ?, ?)`,
+    );
+    insertMeta.run('meta-hoo-pending', 'art-hoo-pending', 'pending', now);
+    insertMeta.run('meta-hoo-ready', 'art-hoo-ready', 'ready', now);
+    insertMeta.run('meta-manual-pending', 'art-manual-hide', 'pending', now);
+    insertMeta.run('meta-pref-pending', 'art-pref-hide', 'pending', now);
+
+    // Direct enqueue allowed only for hide_on_open lacking ready AI metadata
+    const missingJob = enqueueAiProcess('art-hoo-missing', {
+      feedId: 'feed-hoo-ai',
+      now,
+    });
+    expect(missingJob).not.toBeNull();
+    expect(
+      enqueueAiProcess('art-hoo-ready', { feedId: 'feed-hoo-ai', now }),
+    ).toBeNull();
+    expect(
+      enqueueAiProcess('art-manual-hide', { feedId: 'feed-hoo-ai', now }),
+    ).toBeNull();
+    expect(
+      enqueueAiProcess('art-pref-hide', { feedId: 'feed-hoo-ai', now }),
+    ).toBeNull();
+
+    // Backfill picks up pending hide_on_open row, ignoring ready, manual, and preference_model hides
+    expect(enqueueAiBackfill({ now: now + 5 })).toBe(1);
+
+    // Even if a pre-existing queued job exists for ready or manually hidden articles, executeJob skips it
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('prequeued-ready', 'ai_process', 'queued', ?, 0, 2, ?, ?),
+              ('prequeued-manual', 'ai_process', 'queued', ?, 0, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-hoo-ready' }),
+      now,
+      now,
+      JSON.stringify({ articleId: 'art-manual-hide' }),
+      now,
+      now,
+    );
+
+    await runDueJobs({ now: now + 10, maxJobs: 10 });
+
+    expect(aiMocks.processArticle).toHaveBeenCalledWith('art-hoo-missing');
+    expect(aiMocks.processArticle).toHaveBeenCalledWith('art-hoo-pending');
+    expect(aiMocks.processArticle).not.toHaveBeenCalledWith('art-hoo-ready');
+    expect(aiMocks.processArticle).not.toHaveBeenCalledWith('art-manual-hide');
+    expect(aiMocks.processArticle).not.toHaveBeenCalledWith('art-pref-hide');
+    expect(getJob('prequeued-ready')?.status).toBe('completed');
+    expect(getJob('prequeued-manual')?.status).toBe('completed');
+  });
 });

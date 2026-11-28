@@ -194,7 +194,12 @@ export function markArticleForRankingRefresh(
       `SELECT a.ranking_refreshed_at
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
-       WHERE a.id = ? AND f.enabled = 1`,
+       WHERE a.id = ?
+         AND f.enabled = 1
+         AND a.cleared_at IS NULL
+         AND COALESCE(a.hidden, 0) = 0
+         AND COALESCE(a.rejected, 0) = 0
+         AND COALESCE(a.thumbs_down, 0) = 0`,
     )
     .get(articleId) as { ranking_refreshed_at: number | null } | undefined;
   if (!article) return;
@@ -239,20 +244,35 @@ function refreshTargetImmediately(articleId: string, revision: number): void {
 export function refreshRankingAfterProfileMutation(articleId: string): void {
   const existingIds = getExistingIds([articleId]);
   if (!existingIds.length) return;
-  const enabledIds = getExistingIds([articleId], true);
   const now = Date.now();
   const db = getDb();
-  const transaction = db.transaction(() => {
-    const revision = advanceRankingFeedbackRevision(now);
-    if (enabledIds.length > 0) {
-      markArticleForRankingRefresh(enabledIds[0], revision, now);
-      refreshTargetImmediately(enabledIds[0], revision);
-    } else {
+  const refreshedVisible = db
+    .transaction(() => {
+      const revision = advanceRankingFeedbackRevision(now);
+      const isVisible = Boolean(
+        db
+          .prepare(
+            `SELECT 1 FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE a.id = ?
+               AND f.enabled = 1
+               AND a.cleared_at IS NULL
+               AND COALESCE(a.hidden, 0) = 0
+               AND COALESCE(a.rejected, 0) = 0
+               AND COALESCE(a.thumbs_down, 0) = 0`,
+          )
+          .get(existingIds[0]),
+      );
+      if (isVisible) {
+        markArticleForRankingRefresh(existingIds[0], revision, now);
+        refreshTargetImmediately(existingIds[0], revision);
+        return true;
+      }
       updateHeuristicScore(existingIds[0]);
-    }
-  });
-  transaction.immediate();
-  if (enabledIds.length > 0) wakePoller();
+      return false;
+    })
+    .immediate();
+  if (refreshedVisible) wakePoller();
 }
 
 function refreshCohortTargets(input: {

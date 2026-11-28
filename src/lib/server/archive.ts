@@ -1036,6 +1036,7 @@ export async function fetchArchivedArticle(
   originalUrl: string,
   fallbackTitle: string,
   proxyBaseUrl?: string,
+  cssSelector?: string | null,
 ): Promise<ArchivedArticle | null> {
   try {
     // Validate before sending the URL to an archive mirror or extraction
@@ -1072,6 +1073,22 @@ export async function fetchArchivedArticle(
   // 3. Last resort: fetch original directly with Readability
   const originalPage = await fetchPage(originalUrl, 8_000, proxyBaseUrl);
   if (originalPage && !isCloudflareChallenge(originalPage.html)) {
+    const trimmedSelector = cssSelector?.trim() || '';
+    const selectorParsed = trimmedSelector
+      ? extractWithCssSelector(
+          originalPage.html,
+          originalPage.url,
+          trimmedSelector,
+        )
+      : null;
+    if (selectorParsed?.content && !isGarbageContent(selectorParsed.content)) {
+      return {
+        archiveUrl: originalPage.url,
+        title: selectorParsed.title || fallbackTitle,
+        content: selectorParsed.content,
+        imageUrl: extractImageFromHtml(originalPage.html, originalPage.url),
+      };
+    }
     const readability = extractWithReadability(
       originalPage.html,
       originalPage.url,

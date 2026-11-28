@@ -8,6 +8,7 @@ import {
   applyPreferenceModelToArticle,
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
+import { canProcessAiForExistingArticle } from '#lib/server/feed/job-queue.ts';
 import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
 import { isRankingProviderConfigured } from './jev';
 
@@ -29,16 +30,22 @@ type ArticleAnalysisRow = {
 };
 
 function shouldSkipArticleAnalysis(
+  articleId: string,
   article: ArticleAnalysisRow | undefined,
 ): boolean {
-  return (
+  if (
     !article ||
     !article.feed_enabled ||
     article.cleared_at != null ||
-    Boolean(article.hidden) ||
     Boolean(article.rejected) ||
     Boolean(article.thumbs_down)
-  );
+  ) {
+    return true;
+  }
+  if (!article.hidden) {
+    return false;
+  }
+  return !canProcessAiForExistingArticle(articleId);
 }
 
 type CachedAiMetadataRow = {
@@ -207,7 +214,7 @@ export async function processArticle(
   );
   const article = selectArticle.get(articleId) as
     ArticleAnalysisRow | undefined;
-  if (!article || shouldSkipArticleAnalysis(article)) {
+  if (!article || shouldSkipArticleAnalysis(articleId, article)) {
     return;
   }
   if (!hasArticleAnalysisText(article.summary, article.content)) {
@@ -290,7 +297,8 @@ export async function processArticle(
       if (!isAiProcessingConfigured()) return false;
       const current = selectArticle.get(articleId) as
         ArticleAnalysisRow | undefined;
-      if (!current || shouldSkipArticleAnalysis(current)) return false;
+      if (!current || shouldSkipArticleAnalysis(articleId, current))
+        return false;
       if (
         current.content !== article.content ||
         current.summary !== article.summary

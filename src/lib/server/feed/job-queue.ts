@@ -702,30 +702,7 @@ export function enqueueAiProcess(
       .get(options.feedId) as { enabled: number } | undefined;
     if (feed && !feed.enabled) return null;
   }
-  const article = db
-    .prepare(
-      `SELECT a.hidden, a.rejected, a.thumbs_down, a.cleared_at, f.enabled AS feed_enabled
-       FROM articles a
-       JOIN feeds f ON f.id = a.feed_id
-       WHERE a.id = ?`,
-    )
-    .get(articleId) as
-    | {
-        hidden: number | null;
-        rejected: number | null;
-        thumbs_down: number | null;
-        cleared_at: number | null;
-        feed_enabled: number | null;
-      }
-    | undefined;
-  if (
-    article &&
-    (!article.feed_enabled ||
-      article.cleared_at != null ||
-      article.hidden ||
-      article.rejected ||
-      article.thumbs_down)
-  ) {
+  if (!canProcessAiForExistingArticle(articleId)) {
     return null;
   }
 
@@ -739,6 +716,91 @@ export function enqueueAiProcess(
       maxAttempts: DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
     },
   );
+}
+
+const SAFE_INTERACTION_META_EXPR =
+  "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+
+function buildHideOnOpenWhereClause(alias: string): string {
+  return `
+    ${alias}.hidden = 1
+    AND COALESCE(${alias}.rejected, 0) = 0
+    AND COALESCE(${alias}.thumbs_down, 0) = 0
+    AND COALESCE((
+      SELECT ui.interaction_type
+      FROM user_interactions ui
+      WHERE ui.article_id = ${alias}.id
+        AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND (
+          ui.interaction_type != 'hide'
+          OR COALESCE(json_extract(${SAFE_INTERACTION_META_EXPR}, '$.auto'), 0) = 0
+        )
+        AND COALESCE(json_extract(${SAFE_INTERACTION_META_EXPR}, '$.undone_at'), 0) = 0
+      ORDER BY ui.timestamp DESC, ui.rowid DESC
+      LIMIT 1
+    ), '') != 'hide'
+    AND COALESCE((
+      SELECT CASE
+        WHEN ui.interaction_type = 'hide'
+          AND COALESCE(json_extract(${SAFE_INTERACTION_META_EXPR}, '$.auto'), 0) = 1
+          AND json_extract(${SAFE_INTERACTION_META_EXPR}, '$.reason') = 'hide_on_open'
+        THEN 1
+        ELSE 0
+      END
+      FROM user_interactions ui
+      WHERE ui.article_id = ${alias}.id
+        AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+        AND COALESCE(json_extract(${SAFE_INTERACTION_META_EXPR}, '$.undone_at'), 0) = 0
+      ORDER BY ui.timestamp DESC, ui.rowid DESC
+      LIMIT 1
+    ), 0) = 1
+  `;
+}
+
+/**
+ * Determine whether an article may run `ai_process`.
+ * Visible active articles are eligible; hidden articles are eligible only when
+ * hidden strictly by `hide_on_open` and lacking `ready` AI metadata.
+ * Missing rows return `true` so isolated queue unit tests without seeded
+ * article rows continue to work.
+ */
+export function canProcessAiForExistingArticle(articleId: string): boolean {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
+              f.enabled AS feed_enabled,
+              am.analysis_status,
+              CASE WHEN (${buildHideOnOpenWhereClause('a')}) THEN 1 ELSE 0 END AS is_hide_on_open
+       FROM articles a
+       JOIN feeds f ON f.id = a.feed_id
+       LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+       WHERE a.id = ?`,
+    )
+    .get(articleId) as
+    | {
+        hidden: number | null;
+        rejected: number | null;
+        thumbs_down: number | null;
+        cleared_at: number | null;
+        feed_enabled: number | null;
+        analysis_status: string | null;
+        is_hide_on_open: number;
+      }
+    | undefined;
+  if (!row) return true;
+  if (
+    !row.feed_enabled ||
+    row.cleared_at != null ||
+    row.rejected ||
+    row.thumbs_down
+  ) {
+    return false;
+  }
+  if (!row.hidden) {
+    return true;
+  }
+  return Boolean(row.is_hide_on_open) && row.analysis_status !== 'ready';
 }
 
 export function enqueueJevProcess(
@@ -1009,12 +1071,20 @@ export function enqueueAiBackfill(
            LEFT JOIN article_ai_metadata am ON am.article_id = a.id
            WHERE f.enabled = 1
              AND a.cleared_at IS NULL
-             AND COALESCE(a.hidden, 0) = 0
              AND COALESCE(a.rejected, 0) = 0
              AND COALESCE(a.thumbs_down, 0) = 0
              AND (
-               am.article_id IS NULL
-               OR am.analysis_status IN ('pending', 'failed', 'skipped')
+               (
+                 COALESCE(a.hidden, 0) = 0
+                 AND (
+                   am.article_id IS NULL
+                   OR am.analysis_status IN ('pending', 'failed', 'skipped')
+                 )
+               )
+               OR (
+                 am.analysis_status = 'pending'
+                 AND (${buildHideOnOpenWhereClause('a')})
+               )
              )
              AND NOT EXISTS (
                SELECT 1 FROM jobs ai
@@ -1708,30 +1778,7 @@ async function executeJob(
     const articleId =
       typeof payload.articleId === 'string' ? payload.articleId : '';
     if (!articleId) throw new Error('AI process job is missing articleId');
-    const article = getDb()
-      .prepare(
-        `SELECT a.hidden, a.rejected, a.thumbs_down, a.cleared_at, f.enabled AS feed_enabled
-         FROM articles a
-         JOIN feeds f ON f.id = a.feed_id
-         WHERE a.id = ?`,
-      )
-      .get(articleId) as
-      | {
-          hidden: number;
-          rejected: number;
-          thumbs_down: number;
-          cleared_at: number | null;
-          feed_enabled: number;
-        }
-      | undefined;
-    if (
-      article &&
-      (!article.feed_enabled ||
-        article.cleared_at != null ||
-        article.hidden ||
-        article.rejected ||
-        article.thumbs_down)
-    ) {
+    if (!canProcessAiForExistingArticle(articleId)) {
       return { articleId, processed: false, skipped: true };
     }
     const { processArticle } = await import('#lib/server/ai/processor.ts');

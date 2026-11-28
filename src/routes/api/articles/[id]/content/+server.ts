@@ -1,13 +1,9 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { fetchPublisherArticle } from '#lib/server/archive.ts';
+import { commitArticleContentUpgrade } from '#lib/server/feed/article-crawl.ts';
+import { stripHtml } from '#lib/server/normalization.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
-import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
-import {
-  enqueueAiProcess,
-  settleArticleCrawlJob,
-} from '#lib/server/feed/job-queue.ts';
-import { refreshRankingAfterProfileMutation } from '#lib/server/ranking-freshness.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 
 export const POST: RequestHandler = async ({ locals, params }) => {
@@ -50,10 +46,7 @@ export const POST: RequestHandler = async ({ locals, params }) => {
   }
 
   const plainText = (content: string | null | undefined) =>
-    (content || '')
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
+    stripHtml(content || '');
   const textLength = (content: string | null | undefined) =>
     plainText(content).length;
   const existingLength = Math.max(
@@ -82,40 +75,33 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
-  const updated = db.transaction(() => {
-    const update = db
-      .prepare(
-        "UPDATE articles SET content = ?, image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ? AND content IS ?",
-      )
-      .run(
-        result.content,
-        result.imageUrl ?? null,
-        Date.now(),
-        params.id,
-        article.content,
-      );
-    if (!update.changes) return false;
-    db.prepare(
-      `UPDATE article_ai_metadata
-       SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-       WHERE article_id = ?`,
-    ).run(params.id);
-    settleArticleCrawlJob(params.id, 'completed', {
-      feedId: article.feed_id,
-      result: { upgraded: true, source: 'manual' },
-    });
-    refreshRankingAfterProfileMutation(params.id);
-    if (isAiProcessingConfigured()) {
-      enqueueAiProcess(params.id);
-    }
-    return true;
-  })();
-  if (!updated) {
+  const outcome = commitArticleContentUpgrade(params.id, {
+    content: result.content,
+    imageUrl: result.imageUrl ?? null,
+    interactive: true,
+    source: 'manual',
+    settleCrawl: true,
+    expectedContent: article.content,
+    allowFootnoteIdRestore: true,
+  });
+  if (outcome.status === 'conflict') {
     return Response.json(
       { error: 'The article changed while fetching text. Try again.' },
       { status: 409 },
     );
   }
-  wakePoller();
+  if (!outcome.upgraded) {
+    return Response.json(
+      {
+        error:
+          'The publisher did not return more text than is already available.',
+        alreadyFullText: true,
+      },
+      { status: 422 },
+    );
+  }
+  if (outcome.queuedWork) {
+    wakePoller();
+  }
   return Response.json({ content: result.content });
 };

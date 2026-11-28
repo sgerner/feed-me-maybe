@@ -5,7 +5,10 @@ import {
   type ArticleOpenMode,
 } from '#lib/constants/article-open-modes.ts';
 import { getDb } from '#lib/server/db/index.ts';
-import { crawlAndSaveArticleFullText } from '#lib/server/feed/article-crawl.ts';
+import {
+  commitArticleContentUpgrade,
+  crawlAndSaveArticleFullText,
+} from '#lib/server/feed/article-crawl.ts';
 import {
   ARTICLE_CRAWL_JOB_TYPE,
   settleArticleCrawlJob,
@@ -15,14 +18,34 @@ import { recordInteraction } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
+import { stripHtml } from '#lib/server/normalization.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
 
 function stripHtmlText(value: unknown): string {
   if (typeof value !== 'string') return '';
-  return value
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return stripHtml(value);
+}
+
+function refreshArticleUpgradeState(
+  db: ReturnType<typeof getDb>,
+  article: Record<string, unknown>,
+  articleId: string,
+): void {
+  const refreshed = db
+    .prepare(
+      `
+        SELECT a.heuristic_score, a.jev_score, a.combined_score, a.updated_at,
+               am.summary AS ai_summary, am.topics, am.content_type, am.explanation
+        FROM articles a
+        LEFT JOIN article_ai_metadata am
+          ON am.article_id = a.id AND am.analysis_status = 'ready'
+        WHERE a.id = ?
+      `,
+    )
+    .get(articleId) as Record<string, unknown> | undefined;
+  if (refreshed) {
+    Object.assign(article, refreshed);
+  }
 }
 
 function resolveEffectiveOpenMode(
@@ -106,41 +129,6 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
 
   article.feed_site_url = safeFeedSiteUrl(article.feed_site_url);
 
-  const effectiveMode = resolveEffectiveOpenMode(
-    db,
-    url.searchParams.get('mode'),
-    article.feed_open_mode,
-  );
-  if (
-    effectiveMode === 'app' &&
-    shouldExtractImmediatelyInAppMode(db, article, params.id)
-  ) {
-    const outcome = await crawlAndSaveArticleFullText(params.id, {
-      interactive: true,
-    });
-    settleArticleCrawlJob(
-      params.id,
-      outcome.status === 'failed' ? 'failed' : 'completed',
-      {
-        feedId: String(article.feed_id || ''),
-        recordIfMissing: true,
-        result: {
-          upgraded: outcome.upgraded,
-          status: outcome.status,
-          source: 'app_open',
-        },
-        ...(outcome.status === 'failed' ? { errorMessage: outcome.error } : {}),
-      },
-    );
-    if (outcome.status === 'upgraded') {
-      article.content = outcome.content;
-      if (!article.image_url && outcome.imageUrl) {
-        article.image_url = outcome.imageUrl;
-      }
-    }
-    wakePoller();
-  }
-
   // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
   // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
   const { neighbors, returnPath } = resolveStreamNeighbors(
@@ -159,21 +147,69 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   }
 
   // Read state and explicit-hide flag after `open` so hidden, state_version,
-  // and read flags reflect any hide-on-open / open updates immediately.
+  // scores, and read flags reflect any hide-on-open / open updates before extraction.
   const readerState = db
     .prepare(
-      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, state_version, updated_at FROM articles WHERE id = ?',
+      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, heuristic_score, jev_score, combined_score, state_version, updated_at FROM articles WHERE id = ?',
     )
     .get(params.id);
   if (readerState) Object.assign(article, readerState);
   article.explicitly_hidden = hasExplicitHide(params.id);
 
+  const effectiveMode = resolveEffectiveOpenMode(
+    db,
+    url.searchParams.get('mode'),
+    article.feed_open_mode,
+  );
+  if (
+    effectiveMode === 'app' &&
+    shouldExtractImmediatelyInAppMode(db, article, params.id)
+  ) {
+    const outcome = await crawlAndSaveArticleFullText(params.id, {
+      interactive: true,
+      settleCrawl: true,
+      recordCrawlIfMissing: true,
+      source: 'app_open',
+    });
+    if (outcome.status !== 'upgraded') {
+      settleArticleCrawlJob(
+        params.id,
+        outcome.status === 'failed' ? 'failed' : 'completed',
+        {
+          feedId: String(article.feed_id || ''),
+          recordIfMissing: true,
+          result: {
+            upgraded: outcome.upgraded,
+            status: outcome.status,
+            source: 'app_open',
+          },
+          ...(outcome.status === 'failed'
+            ? { errorMessage: outcome.error }
+            : {}),
+        },
+      );
+    }
+    if (outcome.status === 'upgraded') {
+      article.content = outcome.content;
+      if (!article.image_url && outcome.imageUrl) {
+        article.image_url = outcome.imageUrl;
+      }
+      refreshArticleUpgradeState(db, article, params.id);
+    }
+    wakePoller();
+  }
+
   let archiveFailed = false;
   if (url.searchParams.get('mode') === 'archive') {
+    const cssSelector =
+      typeof article.feed_css_selector === 'string'
+        ? article.feed_css_selector.trim() || undefined
+        : undefined;
     const archived = await fetchArchivedArticle(
       String(article.external_url || article.url || ''),
       String(article.title || 'Archived Article'),
       article.feed_use_proxy ? getConfiguredProxyBaseUrl() : undefined,
+      cssSelector,
     );
 
     if (archived && archived.content && !isGarbageContent(archived.content)) {
@@ -186,29 +222,30 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       article.image_url = archived.imageUrl || article.image_url;
 
       if (archivedLength >= existingLength || !existingLength) {
-        const countUserContentIds = (html: unknown) =>
-          typeof html === 'string'
-            ? (html.match(/\bid="user-content-/gi) ?? []).length
-            : 0;
         article.title = archived.title || article.title;
-        const previousContent = article.content;
         article.content = archived.content;
-        if (
-          archivedLength > existingLength ||
-          (archivedLength === existingLength &&
-            stripHtmlText(archived.content) ===
-              stripHtmlText(previousContent) &&
-            countUserContentIds(archived.content) >
-              countUserContentIds(previousContent))
-        ) {
-          db.prepare(
-            "UPDATE articles SET content = ?, image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ?",
-          ).run(
-            archived.content,
-            archived.imageUrl ?? null,
-            Date.now(),
-            params.id,
-          );
+        const commitOutcome = commitArticleContentUpgrade(params.id, {
+          content: archived.content,
+          imageUrl: archived.imageUrl ?? null,
+          interactive: true,
+          source: 'archive',
+          settleCrawl: true,
+          allowFootnoteIdRestore: true,
+        });
+        if (commitOutcome.upgraded) {
+          refreshArticleUpgradeState(db, article, params.id);
+        } else {
+          settleArticleCrawlJob(params.id, 'completed', {
+            feedId: String(article.feed_id || ''),
+            result: {
+              upgraded: false,
+              status: commitOutcome.status,
+              source: 'archive',
+            },
+          });
+        }
+        if (commitOutcome.queuedWork) {
+          wakePoller();
         }
       } else {
         archiveFailed = true;
