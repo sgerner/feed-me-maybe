@@ -26,6 +26,48 @@ function escapeHtmlAttribute(value: string): string {
     .replace(/>/g, '&gt;');
 }
 
+const PROXY_SHELL_STYLES = [
+  ':root, html { color-scheme: dark; background-color: #09090b; color: #e4e4e7; }',
+  '*, *::before, *::after { box-sizing: border-box; }',
+  "body { margin: 0 auto; max-width: 48rem; padding: 1rem 1rem calc(1.5rem + env(safe-area-inset-bottom)); background-color: #09090b; color: #e4e4e7; font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 1rem; line-height: 1.65; overflow-wrap: break-word; word-break: break-word; }",
+  '@media (min-width: 768px) { body { padding: 2rem; } }',
+  'h1, h2, h3, h4, h5, h6 { color: #fafafa; line-height: 1.3; }',
+  'a { color: #7dd3fc; }',
+  'a:visited { color: #c4b5fd; }',
+  'img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }',
+  'figure { margin-inline: 0; max-width: 100%; }',
+  'pre, table { display: block; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }',
+  'code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.9em; }',
+  'blockquote { margin-inline: 0; padding-left: 1rem; border-left: 3px solid #3f3f46; color: #d4d4d8; }',
+  'hr { border: 0; border-top: 1px solid #27272a; margin: 1.5rem 0; }',
+].join(' ');
+
+function buildProxyHtmlDocument(
+  bodyHtml: string,
+  options: { baseUrl?: string } = {},
+): string {
+  const baseTag = options.baseUrl
+    ? `<base href="${escapeHtmlAttribute(options.baseUrl)}">`
+    : '';
+  return [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
+    '<meta name="color-scheme" content="dark">',
+    '<meta name="theme-color" content="#0f172a">',
+    '<meta name="apple-mobile-web-app-capable" content="yes">',
+    '<meta name="mobile-web-app-capable" content="yes">',
+    '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">',
+    baseTag,
+    `<style>${PROXY_SHELL_STYLES}</style>`,
+    '</head>',
+    `<body>${bodyHtml}</body>`,
+    '</html>',
+  ].join('');
+}
+
 export const GET: RequestHandler = async ({ url, locals }) => {
   if (!locals.sessionId) {
     throw error(401, 'Unauthorized');
@@ -71,7 +113,9 @@ export const GET: RequestHandler = async ({ url, locals }) => {
         method: 'GET',
       });
       return new Response(
-        `<html><body><h2>Proxy Access Denied (${response.status})</h2><p>This website is actively blocking automated access.</p><p>Try Reader mode or open the source directly.</p></body></html>`,
+        buildProxyHtmlDocument(
+          `<h2>Proxy Access Denied (${response.status})</h2><p>This website is actively blocking automated access.</p><p>Try Reader mode or open the source directly.</p>`,
+        ),
         {
           status: 200,
           headers: {
@@ -88,8 +132,7 @@ export const GET: RequestHandler = async ({ url, locals }) => {
     const html = sanitizeHtml(
       await readResponseText(response, MAX_HTML_RESPONSE_BYTES),
     );
-    const baseTag = `<base href="${escapeHtmlAttribute(finalUrl)}">`;
-    const safeDocument = `<!doctype html><html><head>${baseTag}</head><body>${html}</body></html>`;
+    const safeDocument = buildProxyHtmlDocument(html, { baseUrl: finalUrl });
 
     return new Response(safeDocument, {
       headers: {

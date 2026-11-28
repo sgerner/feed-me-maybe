@@ -39,6 +39,15 @@ function resolveEffectiveOpenMode(
   return isArticleOpenMode(globalRow?.value) ? globalRow.value : 'app';
 }
 
+function hasStoredFullText(article: Record<string, unknown>): boolean {
+  const contentText = stripHtmlText(article.content);
+  if (!contentText || isGarbageContent(String(article.content || ''))) {
+    return false;
+  }
+  const summaryLength = stripHtmlText(article.summary).length;
+  return contentText.length > summaryLength;
+}
+
 function shouldExtractImmediatelyInAppMode(
   db: ReturnType<typeof getDb>,
   article: Record<string, unknown>,
@@ -74,9 +83,7 @@ function shouldExtractImmediatelyInAppMode(
     return false;
   }
 
-  const contentLength = stripHtmlText(article.content).length;
-  const summaryLength = stripHtmlText(article.summary).length;
-  return contentLength <= summaryLength;
+  return !hasStoredFullText(article);
 }
 
 export const load: PageServerLoad = async ({ params, locals, url }) => {
@@ -169,7 +176,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   article.explicitly_hidden = hasExplicitHide(params.id);
 
   let archiveFailed = false;
-  if (url.searchParams.get('mode') === 'archive') {
+  if (effectiveMode === 'archive' && !hasStoredFullText(article)) {
     const archived = await fetchArchivedArticle(
       String(article.external_url || article.url || ''),
       String(article.title || 'Archived Article'),
@@ -209,6 +216,16 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
             Date.now(),
             params.id,
           );
+          settleArticleCrawlJob(params.id, 'completed', {
+            feedId: String(article.feed_id || ''),
+            recordIfMissing: true,
+            result: {
+              upgraded: true,
+              status: 'upgraded',
+              source: 'archive_open',
+            },
+          });
+          wakePoller();
         }
       } else {
         archiveFailed = true;

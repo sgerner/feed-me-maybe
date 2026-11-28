@@ -92,6 +92,8 @@
   let read = $state(false);
   let pendingAction = $state<InteractionType | null>(null);
   let iframeLoading = $state(true);
+  let iframeNoticeDismissed = $state(false);
+  let iframeEl = $state<HTMLIFrameElement | null>(null);
   let lightboxOpen = $state(false);
   let lightboxIndex = $state(0);
   let articleContentEl = $state<HTMLDivElement | null>(null);
@@ -111,7 +113,16 @@
   let activeHeadingId = $state('');
   let loadFullTextController: AbortController | null = null;
   let activeArticleId = '';
+  let activeEmbeddedUrl = '';
+  let iframeLoadTimeout: ReturnType<typeof setTimeout> | null = null;
   let restoringScroll = false;
+
+  const EMBEDDED_FRAME_LOAD_TIMEOUT_MS = 4000;
+  const READER_MODE_SWITCHES = [
+    { mode: 'app', label: 'Reader' },
+    { mode: 'proxy', label: 'Proxy' },
+    { mode: 'archive', label: 'Archive' },
+  ] as const;
 
   let readerQueue = $state<ReaderQueue | null>(null);
   let dismissedQueueIds = $state<string[]>([]);
@@ -182,7 +193,8 @@
 
   const preservedFrom = $derived(
     validatedFrom ??
-      (readerIndex >= 0 ? validateStreamOrigin(readerQueue?.source) : null),
+      (readerIndex >= 0 ? validateStreamOrigin(readerQueue?.source) : null) ??
+      (rawFrom === null ? validateStreamOrigin(referrerStream) : null),
   );
   const articleContent = $derived(fetchedContent ?? article.content);
 
@@ -409,7 +421,6 @@
       readerMoreOpen = false;
       lightboxOpen = false;
       lightboxIndex = 0;
-      iframeLoading = true;
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
@@ -544,6 +555,9 @@
 
     const main = document.querySelector<HTMLElement>('#main-content, main');
     void restoreArticleScrollProgress(article.id);
+    if (isEmbeddedMode && iframeLoading && isIframeAlreadyReady(iframeEl)) {
+      dismissIframeLoading();
+    }
 
     const updateProgress = () => {
       if (!main) return;
@@ -557,6 +571,7 @@
 
     return () => {
       main?.removeEventListener('scroll', updateProgress);
+      clearIframeLoadTimer();
       loadFullTextController?.abort();
       loadFullTextController = null;
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -1250,6 +1265,13 @@
     return buildReaderArticleHref(id, { mode, from: preservedFrom });
   }
 
+  function readerModeHref(targetMode: string) {
+    return buildReaderArticleHref(article.id, {
+      mode: targetMode,
+      from: preservedFrom,
+    });
+  }
+
   async function toggleRead() {
     if (pendingAction) return;
     const targetArticleId = article.id;
@@ -1374,6 +1396,67 @@
       : article.url,
   );
 
+  function clearIframeLoadTimer(): void {
+    if (iframeLoadTimeout !== null) {
+      clearTimeout(iframeLoadTimeout);
+      iframeLoadTimeout = null;
+    }
+  }
+
+  function dismissIframeLoading(): void {
+    clearIframeLoadTimer();
+    iframeLoading = false;
+  }
+
+  function isIframeAlreadyReady(frame: HTMLIFrameElement | null): boolean {
+    if (!frame) return false;
+    try {
+      const doc = frame.contentDocument;
+      if (!doc) {
+        return true;
+      }
+      return (
+        doc.URL !== 'about:blank' &&
+        (doc.readyState === 'complete' || doc.readyState === 'interactive')
+      );
+    } catch {
+      return true;
+    }
+  }
+
+  $effect(() => {
+    if (!isEmbeddedMode) {
+      activeEmbeddedUrl = '';
+      clearIframeLoadTimer();
+      iframeLoading = false;
+      iframeNoticeDismissed = false;
+      return;
+    }
+
+    const nextFrameUrl = iframeUrl;
+    if (nextFrameUrl === activeEmbeddedUrl) {
+      return;
+    }
+
+    const wasUnmounted = activeEmbeddedUrl === '';
+    activeEmbeddedUrl = nextFrameUrl;
+    iframeNoticeDismissed = false;
+    clearIframeLoadTimer();
+
+    if (wasUnmounted && isIframeAlreadyReady(untrack(() => iframeEl))) {
+      iframeLoading = false;
+      return;
+    }
+
+    iframeLoading = true;
+    if (typeof window !== 'undefined') {
+      iframeLoadTimeout = setTimeout(() => {
+        iframeLoadTimeout = null;
+        iframeLoading = false;
+      }, EMBEDDED_FRAME_LOAD_TIMEOUT_MS);
+    }
+  });
+
   let touchStartX: number | null = null;
   let touchStartY: number | null = null;
   let swipeOffsetX = $state(0);
@@ -1470,15 +1553,59 @@
 />
 
 <div
+  data-embedded-container={isEmbeddedMode ? '' : undefined}
   class={isEmbeddedMode
-    ? 'absolute inset-x-0 top-0 bottom-[calc(var(--fmm-reader-bar-height)+env(safe-area-inset-bottom))] z-0 bg-surface-950 md:bottom-0'
+    ? 'absolute inset-x-0 top-[env(safe-area-inset-top)] bottom-[calc(var(--fmm-reader-bar-height)+env(safe-area-inset-bottom))] z-0 flex flex-col bg-surface-950 md:bottom-0'
     : 'mx-auto max-w-4xl'}
 >
   {#if isEmbeddedMode}
-    <div class="relative h-full w-full overflow-hidden" in:fade>
+    {#if mode === 'iframe' && !iframeNoticeDismissed}
+      <div
+        class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-surface-950/95 px-2 py-1 text-xs text-surface-200"
+        role="region"
+        aria-label="Blocked frame recovery"
+      >
+        <span class="text-surface-300">Blocked?</span>
+        <div class="flex flex-wrap items-center gap-1">
+          {#each READER_MODE_SWITCHES as option (option.mode)}
+            <a
+              href={readerModeHref(option.mode)}
+              data-sveltekit-replacestate
+              class="action-btn min-h-11 rounded-full px-2.5 no-underline"
+            >
+              {option.label}
+            </a>
+          {/each}
+          <button
+            type="button"
+            class="action-btn min-h-11 min-w-11 rounded-full !p-0"
+            onclick={() => (iframeNoticeDismissed = true)}
+            aria-label="Dismiss frame notice"
+            title="Dismiss notice"
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+            >
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    {/if}
+    <div class="relative min-h-0 flex-1 w-full overflow-hidden" in:fade>
       {#if iframeLoading}
         <div
-          class="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-surface-950/50 backdrop-blur-sm z-10"
+          class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-surface-950/50 p-4 backdrop-blur-sm"
+          role="status"
+          aria-live="polite"
         >
           <div
             class="h-8 w-8 animate-spin rounded-full border-4 border-primary-500 border-t-transparent"
@@ -1486,21 +1613,23 @@
           <p class="text-sm font-medium text-surface-200">
             {mode === 'proxy' ? 'Fetching via Proxy...' : 'Loading Article...'}
           </p>
-          {#if mode === 'iframe'}
-            <p class="max-w-xs text-center text-xs text-surface-300">
-              If the site remains blank, it may be blocking iframes. Try
-              switching to <strong>Proxy</strong> mode in settings.
-            </p>
-          {/if}
+          <button
+            type="button"
+            class="action-btn min-h-11 rounded-full px-4"
+            onclick={dismissIframeLoading}
+          >
+            Dismiss
+          </button>
         </div>
       {/if}
       <iframe
+        bind:this={iframeEl}
         src={iframeUrl}
         title={article.title}
         class="h-full w-full border-none"
         sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"
         referrerpolicy="no-referrer"
-        onload={() => (iframeLoading = false)}
+        onload={dismissIframeLoading}
       ></iframe>
     </div>
   {:else}
@@ -2160,33 +2289,31 @@
       </button>
     {/if}
 
-    {#if isReaderMode}
-      <button
-        type="button"
-        class="reader-bar-btn"
-        onclick={() => void shareArticle()}
-        aria-label="Share article"
-        title="Share article"
+    <button
+      type="button"
+      class="reader-bar-btn"
+      onclick={() => void shareArticle()}
+      aria-label="Share article"
+      title="Share article"
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="18"
+        height="18"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+        ><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle
+          cx="18"
+          cy="19"
+          r="3"
+        /><path d="m8.6 13.5 6.8 4" /><path d="m15.4 6.5-6.8 4" /></svg
       >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-          ><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle
-            cx="18"
-            cy="19"
-            r="3"
-          /><path d="m8.6 13.5 6.8 4" /><path d="m15.4 6.5-6.8 4" /></svg
-        >
-      </button>
-    {/if}
+    </button>
 
     <details
       class="reader-bar-more"
@@ -2326,6 +2453,24 @@
             <span class="ml-1.5">{isSpeaking ? 'Stop' : 'Listen'}</span>
           </button>
         {/if}
+
+        <div class="grid grid-cols-3 gap-1" role="group" aria-label="Open mode">
+          {#each READER_MODE_SWITCHES as option (option.mode)}
+            {@const isCurrentMode = mode === option.mode}
+            <a
+              href={readerModeHref(option.mode)}
+              data-sveltekit-replacestate
+              onclick={() => (readerMoreOpen = false)}
+              aria-current={isCurrentMode ? 'page' : undefined}
+              aria-label={`Switch to ${option.label} mode`}
+              class="action-btn min-h-11 rounded-full px-3 no-underline {isCurrentMode
+                ? '!text-primary-300 !bg-primary-500/12 !border-primary-400/40'
+                : ''}"
+            >
+              {option.label}
+            </a>
+          {/each}
+        </div>
 
         <a
           href={sourceHref}
