@@ -30,6 +30,180 @@ export type ArticleStatePayload = {
   thumbsDown: boolean;
 };
 
+export type TriageArticleFlags = {
+  read?: boolean | number | null;
+  saved?: boolean | number | null;
+  hidden?: boolean | number | null;
+  thumbs_up?: boolean | number | null;
+  thumbs_down?: boolean | number | null;
+  rejected?: boolean | number | null;
+};
+
+export type CardTriageContext = {
+  savedOnly?: boolean;
+  feedbackMode?: 'standard' | 'boost';
+};
+
+export type CardTriageActions = {
+  canHide: boolean;
+  canRestore: boolean;
+  canDislike: boolean;
+  canBoost: boolean;
+  canLike: boolean;
+  canSave: boolean;
+};
+
+export type SearchStateFilters = {
+  unread?: boolean;
+  read?: boolean;
+  saved?: boolean;
+  hidden?: boolean;
+  rejected?: boolean;
+};
+
+export function getCardTriageActions(
+  article: Pick<TriageArticleFlags, 'hidden' | 'thumbs_down' | 'rejected'>,
+  context: CardTriageContext = {},
+): CardTriageActions {
+  const isBoostReview = context.feedbackMode === 'boost';
+  if (isBoostReview) {
+    return {
+      canHide: false,
+      canRestore: false,
+      canDislike: false,
+      canBoost: true,
+      canLike: false,
+      canSave: true,
+    };
+  }
+
+  const isBookmarkOnly = Boolean(context.savedOnly);
+  if (isBookmarkOnly) {
+    return {
+      canHide: false,
+      canRestore: false,
+      canDislike: false,
+      canBoost: false,
+      canLike: true,
+      canSave: true,
+    };
+  }
+
+  const isRejected = Boolean(article.thumbs_down || article.rejected);
+  const isHiddenOrRejected = Boolean(article.hidden) || isRejected;
+  return {
+    canHide: !isHiddenOrRejected,
+    canRestore: isHiddenOrRejected,
+    canDislike: !isRejected,
+    canBoost: false,
+    canLike: true,
+    canSave: true,
+  };
+}
+
+export function applyTriageActionToArticle<T extends TriageArticleFlags>(
+  article: T,
+  action: TriageAction,
+): T {
+  const hasRejectedField = 'rejected' in article;
+  switch (action) {
+    case 'read':
+      return { ...article, read: true };
+    case 'unread':
+      return { ...article, read: false };
+    case 'save':
+      return { ...article, saved: true };
+    case 'unsave':
+      return { ...article, saved: false };
+    case 'hide':
+      return { ...article, hidden: true };
+    case 'unhide':
+    case 'restore':
+      return {
+        ...article,
+        hidden: false,
+        thumbs_down: false,
+        ...(hasRejectedField ? { rejected: false } : {}),
+      };
+    case 'thumbs_up':
+      return {
+        ...article,
+        thumbs_up: true,
+        thumbs_down: false,
+        ...(hasRejectedField ? { rejected: false } : {}),
+      };
+    case 'unthumbs_up':
+      return { ...article, thumbs_up: false };
+    case 'thumbs_down':
+      return {
+        ...article,
+        thumbs_up: false,
+        thumbs_down: true,
+        hidden: true,
+        ...(hasRejectedField ? { rejected: true } : {}),
+      };
+    case 'boost':
+      return {
+        ...article,
+        thumbs_up: true,
+        thumbs_down: false,
+        hidden: false,
+        ...(hasRejectedField ? { rejected: false } : {}),
+      };
+  }
+}
+
+export function parseSearchStateFilters(rawQuery: string): SearchStateFilters {
+  const filters: SearchStateFilters = {};
+  const tokens = rawQuery.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+  for (const token of tokens) {
+    const match = token.match(/^is\s*:(.*)$/i);
+    if (!match) continue;
+    const rawValue = match[1].trim();
+    const unquoted =
+      rawValue.length >= 2 && rawValue.startsWith('"') && rawValue.endsWith('"')
+        ? rawValue.slice(1, -1).replace(/""/g, '"')
+        : rawValue;
+    const states = unquoted
+      .toLowerCase()
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+    for (const state of states) {
+      if (state === 'unread') filters.unread = true;
+      else if (state === 'read') filters.read = true;
+      else if (state === 'saved') filters.saved = true;
+      else if (state === 'hidden') filters.hidden = true;
+      else if (state === 'rejected') filters.rejected = true;
+    }
+  }
+  return filters;
+}
+
+export function matchesSearchStateFilters(
+  article: Pick<
+    TriageArticleFlags,
+    'read' | 'saved' | 'hidden' | 'thumbs_down' | 'rejected'
+  >,
+  filters: SearchStateFilters,
+): boolean {
+  const isRead = Boolean(article.read);
+  const isSaved = Boolean(article.saved);
+  const isHidden = Boolean(article.hidden);
+  const isRejected = Boolean(article.rejected || article.thumbs_down);
+
+  if (filters.unread && isRead) return false;
+  if (filters.read && !isRead) return false;
+  if (filters.saved && !isSaved) return false;
+  if (!filters.hidden && !filters.rejected && !filters.saved && isHidden) {
+    return false;
+  }
+  if (filters.hidden && !isHidden) return false;
+  if (filters.rejected && !isRejected) return false;
+
+  return true;
+}
+
 const ACTION_LABELS: Record<TriageAction, string> = {
   read: 'Marked as read',
   unread: 'Marked as unread',
@@ -118,7 +292,10 @@ export async function executeArticleTriage(options: {
 
   if (
     cacheSnapshot &&
-    (action === 'save' || action === 'thumbs_up' || action === 'boost')
+    (action === 'save' ||
+      action === 'thumbs_up' ||
+      action === 'boost' ||
+      action === 'restore')
   ) {
     void cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
   } else {

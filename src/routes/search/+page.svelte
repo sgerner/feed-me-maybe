@@ -6,7 +6,11 @@
   import ArticleList from '#lib/components/ArticleList.svelte';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { canTriggerSingleKeyShortcut } from '#lib/utils/keyboard-shortcuts.ts';
-  import { invalidateReaderCounts } from '#lib/client/triage.ts';
+  import {
+    invalidateReaderCounts,
+    matchesSearchStateFilters,
+    parseSearchStateFilters,
+  } from '#lib/client/triage.ts';
   import {
     getCachedArticles,
     matchesOfflineVisibility,
@@ -34,6 +38,7 @@
     hidden?: boolean | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
+    rejected?: boolean | null;
   };
 
   type SearchSort = 'relevance' | 'recent';
@@ -113,7 +118,9 @@
   let activeSearchSort = $state<SearchSort>('relevance');
   let preferredSort = $state<SearchSort>('relevance');
   let articles = $state<Article[]>([]);
-  let total = $state(0);
+  let baseTotal = $state(0);
+  let snapshotCountDelta = $state(0);
+  const total = $derived(Math.max(0, baseTotal + snapshotCountDelta));
   let nextCursor = $state<string | null>(null);
   let loading = $state(false);
   let loadingMore = $state(false);
@@ -192,8 +199,13 @@
       read: Boolean(article.read),
       saved: Boolean(article.saved),
       hidden: Boolean(article.hidden),
-      thumbs_up: Boolean(article.thumbsUp),
-      thumbs_down: Boolean(article.thumbsDown),
+      thumbs_up: Boolean(article.thumbsUp ?? article.thumbs_up),
+      thumbs_down: Boolean(
+        article.thumbsDown ?? article.thumbs_down ?? article.rejected,
+      ),
+      rejected: Boolean(
+        article.rejected ?? article.thumbsDown ?? article.thumbs_down,
+      ),
     };
   }
 
@@ -217,6 +229,25 @@
     if (activeSearchSort === 'recent') params.set('sort', 'recent');
     return `/search${params.toString() ? `?${params}` : ''}`;
   });
+
+  const activeSearchStateFilters = $derived(
+    parseSearchStateFilters(activeSearchQuery),
+  );
+  const isSavedSearchView = $derived(
+    Boolean(
+      activeSearchStateFilters.saved &&
+      !activeSearchStateFilters.hidden &&
+      !activeSearchStateFilters.rejected,
+    ),
+  );
+
+  function applySnapshotCountDelta(delta: number): void {
+    snapshotCountDelta += delta;
+  }
+
+  function matchesActiveSearchArticle(article: Article): boolean {
+    return matchesSearchStateFilters(article, activeSearchStateFilters);
+  }
 
   const searchQueuePagination = $derived<ReaderQueuePagination | null>(
     searched
@@ -343,7 +374,8 @@
       );
       activeSearchQuery = searchQuery;
       activeSearchSort = sort;
-      total = payload.total ?? payload.totalArticles ?? articles.length;
+      baseTotal = payload.total ?? payload.totalArticles ?? articles.length;
+      snapshotCountDelta = 0;
       nextCursor = payload.nextCursor ?? null;
       searched = true;
       showFilters = true;
@@ -391,7 +423,8 @@
         activeSearchQuery = searchQuery;
         sort = term ? requestedSort : 'recent';
         activeSearchSort = sort;
-        total = articles.length;
+        baseTotal = articles.length;
+        snapshotCountDelta = 0;
         nextCursor = null;
         searched = true;
         showFilters = true;
@@ -404,7 +437,8 @@
       } else {
         errorMessage = httpErrorMessage;
         articles = [];
-        total = 0;
+        baseTotal = 0;
+        snapshotCountDelta = 0;
         statusAnnouncement = '';
       }
     } finally {
@@ -748,7 +782,8 @@
       preferredSort = urlSort;
       sort = urlSort;
       articles = [];
-      total = 0;
+      baseTotal = 0;
+      snapshotCountDelta = 0;
       nextCursor = null;
       searched = false;
       errorMessage = '';
@@ -1222,6 +1257,9 @@
       bind:articles
       totalPages={1}
       showInfiniteScroll={false}
+      savedOnly={isSavedSearchView}
+      matchesArticleFilter={matchesActiveSearchArticle}
+      onSnapshotCountDelta={applySnapshotCountDelta}
       queuePagination={searchQueuePagination}
       streamOrigin={activeSearchOrigin}
       emptyTitle={buildSearchQuery()
