@@ -6,6 +6,16 @@ import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import { validateCssSelector } from '#lib/server/archive.ts';
+import {
+  extractFeedUrlCredentials,
+  protectFeedSecret,
+  redactFeedSecrets,
+  resolvePlainFeedOutboundHeaders,
+  validateFeedAuthPassword,
+  validateFeedAuthUsername,
+  validateFeedCookieHeader,
+  validateFeedUserAgent,
+} from '#lib/server/feed-auth.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import {
   discoverAndValidateFeedSource,
@@ -25,6 +35,9 @@ export const GET: RequestHandler = async ({ locals }) => {
     .prepare(
       `SELECT f.id, f.url, f.title, f.description, f.site_url, f.category,
               f.icon_url, f.enabled, f.use_proxy, f.fetch_full_text, f.css_selector,
+              f.auth_username, f.user_agent,
+              CASE WHEN f.auth_password IS NOT NULL AND f.auth_password != '' THEN 1 ELSE 0 END AS has_auth_password,
+              CASE WHEN f.cookie_header IS NOT NULL AND f.cookie_header != '' THEN 1 ELSE 0 END AS has_cookie_header,
               f.error_count, f.last_fetch_status, f.last_fetch_at, f.last_error,
               f.source_type, f.source_metadata, f.created_at, f.updated_at,
               COUNT(CASE WHEN COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
@@ -39,6 +52,8 @@ export const GET: RequestHandler = async ({ locals }) => {
     .all() as Array<{
     id: string;
     enabled: number;
+    has_auth_password: number;
+    has_cookie_header: number;
     unread_count: number;
     saved_count: number;
     visible_count: number;
@@ -57,6 +72,8 @@ export const GET: RequestHandler = async ({ locals }) => {
   return Response.json({
     feeds: rows.map((feed) => ({
       ...feed,
+      has_auth_password: Boolean(feed.has_auth_password),
+      has_cookie_header: Boolean(feed.has_cookie_header),
       health: healthByFeed.get(feed.id) ?? null,
     })),
     totalUnread,
@@ -119,17 +136,92 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     cssSelector = selectorValidation.normalized;
   }
 
-  // Reject unsupported protocols, embedded credentials, and obvious private
-  // network targets before storing a user-controlled feed URL.
+  const explicitUsernameValidation = validateFeedAuthUsername(
+    body.auth_username,
+  );
+  if (!explicitUsernameValidation.valid) {
+    return Response.json(
+      {
+        error: explicitUsernameValidation.error,
+        field: explicitUsernameValidation.field,
+      },
+      { status: 400 },
+    );
+  }
+
+  const explicitPasswordValidation = validateFeedAuthPassword(
+    body.auth_password,
+  );
+  if (!explicitPasswordValidation.valid) {
+    return Response.json(
+      {
+        error: explicitPasswordValidation.error,
+        field: explicitPasswordValidation.field,
+      },
+      { status: 400 },
+    );
+  }
+
+  const cookieValidation = validateFeedCookieHeader(body.cookie_header);
+  if (!cookieValidation.valid) {
+    return Response.json(
+      { error: cookieValidation.error, field: cookieValidation.field },
+      { status: 400 },
+    );
+  }
+
+  const userAgentValidation = validateFeedUserAgent(body.user_agent);
+  if (!userAgentValidation.valid) {
+    return Response.json(
+      { error: userAgentValidation.error, field: userAgentValidation.field },
+      { status: 400 },
+    );
+  }
+
+  const extractedUrl = extractFeedUrlCredentials(requestedUrl);
+  const urlUsernameValidation = validateFeedAuthUsername(extractedUrl.username);
+  if (!urlUsernameValidation.valid) {
+    return Response.json(
+      { error: urlUsernameValidation.error, field: 'auth_username' },
+      { status: 400 },
+    );
+  }
+  const urlPasswordValidation = validateFeedAuthPassword(extractedUrl.password);
+  if (!urlPasswordValidation.valid) {
+    return Response.json(
+      { error: urlPasswordValidation.error, field: 'auth_password' },
+      { status: 400 },
+    );
+  }
+
+  // Strip URL-embedded credentials before validatePublicUrl while preserving
+  // validatePublicUrl's own credential and private-network checks.
   let url: string;
   try {
-    url = normalizeFeedUrl(validatePublicUrl(requestedUrl).href);
+    url = normalizeFeedUrl(validatePublicUrl(extractedUrl.cleanUrl).href);
   } catch {
     return Response.json(
       { error: 'Only public http/https feed URLs are supported', field: 'url' },
       { status: 400 },
     );
   }
+
+  const explicitUsernameProvided = explicitUsernameValidation.value.length > 0;
+  const explicitPasswordProvided = explicitPasswordValidation.value.length > 0;
+  let effectiveUsername = explicitUsernameProvided
+    ? explicitUsernameValidation.value
+    : urlUsernameValidation.value;
+  let effectivePassword = explicitPasswordProvided
+    ? explicitPasswordValidation.value
+    : urlPasswordValidation.value;
+  const cookieHeader = cookieValidation.value;
+  const userAgent = userAgentValidation.value;
+  const outboundHeaders = resolvePlainFeedOutboundHeaders({
+    authUsername: effectiveUsername,
+    authPassword: effectivePassword,
+    cookieHeader,
+    userAgent,
+  });
 
   const db = getDb();
   const now = new Date();
@@ -150,6 +242,13 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const discovered = await discoverAndValidateFeedSource({
     url,
     proxyBaseUrl,
+    ...(outboundHeaders.authorization
+      ? { authorization: outboundHeaders.authorization }
+      : {}),
+    ...(outboundHeaders.cookie ? { cookie: outboundHeaders.cookie } : {}),
+    ...(outboundHeaders.userAgent
+      ? { userAgent: outboundHeaders.userAgent }
+      : {}),
   });
   if (!discovered.ok) {
     if (discovered.sourceType === 'reddit') {
@@ -214,16 +313,38 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   } = discovered;
   if (!title) title = defaultTitle;
 
+  if (
+    extractedUrl.hadEmbeddedCredentials &&
+    !explicitUsernameProvided &&
+    !explicitPasswordProvided
+  ) {
+    try {
+      if (new URL(normalizedUrl).origin !== new URL(url).origin) {
+        effectiveUsername = '';
+        effectivePassword = '';
+      }
+    } catch {
+      effectiveUsername = '';
+      effectivePassword = '';
+    }
+  }
+
   try {
+    const encryptedPassword = effectivePassword
+      ? protectFeedSecret(effectivePassword)
+      : '';
+    const encryptedCookie = cookieHeader ? protectFeedSecret(cookieHeader) : '';
+
     db.transaction(() => {
       db.prepare(
         `INSERT INTO feeds (
           id, url, title, custom_title, description, site_url, icon_url,
           category, source_type, source_metadata, use_proxy,
           fetch_full_text, css_selector,
+          auth_username, auth_password, cookie_header, user_agent,
           etag, last_modified_header, last_fetch_status, last_fetch_at,
           poll_interval_mins, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
       ).run(
         id,
         normalizedUrl,
@@ -238,6 +359,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         useProxy ? 1 : 0,
         fetchFullText ? 1 : 0,
         cssSelector,
+        effectiveUsername,
+        encryptedPassword,
+        encryptedCookie,
+        userAgent,
         fetchResult.etag || null,
         fetchResult.lastModified || null,
         nowMs,
@@ -265,6 +390,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
 
   wakePoller();
-  const feed = db.prepare('SELECT * FROM feeds WHERE id = ?').get(id);
-  return Response.json({ feed }, { status: 201 });
+  const feed = db.prepare('SELECT * FROM feeds WHERE id = ?').get(id) as
+    Record<string, unknown> | undefined;
+  return Response.json(
+    { feed: feed ? redactFeedSecrets(feed) : null },
+    { status: 201 },
+  );
 };

@@ -358,4 +358,88 @@ describe('parseOpml', () => {
       css_selector: '',
     });
   });
+
+  it('imports Basic Auth xmlUrl credentials and FreshRSS user-agent/cookie attributes encrypted, while exporting only fmmUserAgent and omitting all secrets', async () => {
+    const { revealFeedSecret } = await import('./feed-auth');
+    const db = getDb();
+
+    const freshRssOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0" xmlns:frss="https://freshrss.org/opml">
+  <body>
+    <outline
+      text="Private Members Feed"
+      type="rss"
+      xmlUrl="https://member%40site.test:s3cr3t%3Apass@private-opml.example/feed.xml"
+      frss:CURLOPT_USERAGENT="FreshRSS-Compat/1.2"
+      frss:CURLOPT_COOKIE="sid=cookie-secret-123; paid=1"
+    />
+    <outline
+      text="Private SSRF Attempt"
+      type="rss"
+      xmlUrl="http://admin:leak-me-not@127.0.0.1/internal.xml"
+    />
+  </body>
+</opml>`;
+
+    const importRes = importOpml(freshRssOpml);
+    expect(importRes.imported).toBe(1);
+    expect(importRes.errors).toHaveLength(1);
+    expect(importRes.errors[0]).not.toContain('leak-me-not');
+    expect(importRes.errors[0]).not.toContain('admin');
+
+    const stored = db
+      .prepare(
+        'SELECT url, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE url = ?',
+      )
+      .get('https://private-opml.example/feed.xml') as {
+      url: string;
+      auth_username: string;
+      auth_password: string;
+      cookie_header: string;
+      user_agent: string;
+    };
+
+    expect(stored.url).toBe('https://private-opml.example/feed.xml');
+    expect(stored.auth_username).toBe('member@site.test');
+    expect(stored.auth_password.startsWith('v1:')).toBe(true);
+    expect(stored.auth_password).not.toContain('s3cr3t:pass');
+    expect(revealFeedSecret(stored.auth_password)).toBe('s3cr3t:pass');
+    expect(stored.cookie_header.startsWith('v1:')).toBe(true);
+    expect(stored.cookie_header).not.toContain('cookie-secret-123');
+    expect(revealFeedSecret(stored.cookie_header)).toBe(
+      'sid=cookie-secret-123; paid=1',
+    );
+    expect(stored.user_agent).toBe('FreshRSS-Compat/1.2');
+
+    // Export writes non-secret fmmUserAgent and omits all usernames, passwords, and cookies
+    const exported = exportOpml();
+    expect(exported).toContain(
+      'xmlUrl="https://private-opml.example/feed.xml"',
+    );
+    expect(exported).toContain('fmmUserAgent="FreshRSS-Compat/1.2"');
+    expect(exported).not.toContain('member@site.test');
+    expect(exported).not.toContain('member%40site.test');
+    expect(exported).not.toContain('s3cr3t');
+    expect(exported).not.toContain('cookie-secret-123');
+    expect(exported).not.toContain('CURLOPT_COOKIE');
+    expect(exported).not.toContain('v1:');
+
+    // Re-importing exported OPML preserves fmmUserAgent without secrets
+    db.prepare('DELETE FROM feeds WHERE url = ?').run(
+      'https://private-opml.example/feed.xml',
+    );
+    expect(importOpml(exported).errors).toEqual([]);
+    expect(
+      db
+        .prepare(
+          'SELECT auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE url = ?',
+        )
+        .get('https://private-opml.example/feed.xml'),
+    ).toEqual({
+      auth_username: '',
+      auth_password: '',
+      cookie_header: '',
+      user_agent: 'FreshRSS-Compat/1.2',
+    });
+  });
 });

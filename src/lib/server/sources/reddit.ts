@@ -425,6 +425,9 @@ export async function fetchRedditSource(
     etag?: string;
     lastModified?: string;
     deadline?: AbortSignal;
+    authorization?: string;
+    cookie?: string;
+    userAgent?: string;
   } = {},
 ): Promise<FetchResult> {
   const deadline = options.deadline ?? AbortSignal.timeout(15000);
@@ -460,10 +463,14 @@ export async function fetchRedditSource(
   // If RSS failed or returned nothing, try the JSON API as a fallback
   const jsonUrl = source.fetchUrl.replace(/\.rss(\?|$)/, '.json$1');
   const userAgent =
-    process.env.REDDIT_USER_AGENT || 'web:feed-me-maybe:v1.0 (by /u/sgerner)';
+    options.userAgent?.trim() ||
+    process.env.REDDIT_USER_AGENT ||
+    'web:feed-me-maybe:v1.0 (by /u/sgerner)';
   const headers: Record<string, string> = {
     'User-Agent': userAgent,
     Accept: 'application/json',
+    ...(options.authorization ? { Authorization: options.authorization } : {}),
+    ...(options.cookie ? { Cookie: options.cookie } : {}),
   };
 
   try {

@@ -752,6 +752,16 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 14,
+    name: 'feed_encrypted_auth_and_headers',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'auth_username', "TEXT DEFAULT ''");
+      ensureColumn(db, 'feeds', 'auth_password', "TEXT DEFAULT ''");
+      ensureColumn(db, 'feeds', 'cookie_header', "TEXT DEFAULT ''");
+      ensureColumn(db, 'feeds', 'user_agent', "TEXT DEFAULT ''");
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -805,6 +815,10 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'use_proxy', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'fetch_full_text', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'css_selector', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'auth_username', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'auth_password', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'cookie_header', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'user_agent', "TEXT DEFAULT ''");
 
   db.prepare(
     "CREATE TABLE IF NOT EXISTS articles (id TEXT PRIMARY KEY, feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE, guid TEXT DEFAULT '', url TEXT NOT NULL, title TEXT NOT NULL DEFAULT 'Untitled', author TEXT DEFAULT '', summary TEXT DEFAULT '', content TEXT DEFAULT '', image_url TEXT DEFAULT '', categories TEXT DEFAULT '', published_at INTEGER, fetched_at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, saved INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, thumbs_up INTEGER NOT NULL DEFAULT 0, thumbs_down INTEGER NOT NULL DEFAULT 0, heuristic_score REAL DEFAULT 0, combined_score REAL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",

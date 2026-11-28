@@ -1,6 +1,7 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { redactFeedSecrets } from '#lib/server/feed-auth.ts';
 import { hasConfiguredProxy } from '#lib/server/proxy.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import { parseArticleSort } from '#lib/server/ranking.ts';
@@ -19,12 +20,12 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   const snapshotAt = Date.now();
 
   // Verify feed exists
-  const feed = db
-    .prepare('SELECT * FROM feeds WHERE id = ?')
-    .get(feedId) as any;
-  if (!feed) {
+  const rawFeed = db.prepare('SELECT * FROM feeds WHERE id = ?').get(feedId) as
+    Record<string, unknown> | undefined;
+  if (!rawFeed) {
     throw error(404, 'Feed not found');
   }
+  const feed = redactFeedSecrets(rawFeed);
 
   const articlePage = getFeedArticles({
     feedId,

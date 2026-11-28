@@ -40,6 +40,7 @@ import {
   enqueueJevProcess,
 } from '#lib/server/feed/job-queue.ts';
 import { normalizeFeedUrl } from '#lib/server/feed-management.ts';
+import { resolveStoredFeedOutboundHeaders } from '#lib/server/feed-auth.ts';
 import crypto from 'node:crypto';
 
 interface IngestOptions {
@@ -131,7 +132,7 @@ export async function ingestFeed(
 
   const feedRecord = db
     .prepare(
-      'SELECT url, enabled, etag, last_modified_header, fetch_count_since_change, custom_title, source_type, source_metadata, use_proxy FROM feeds WHERE id = ?',
+      'SELECT url, enabled, etag, last_modified_header, fetch_count_since_change, custom_title, source_type, source_metadata, use_proxy, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE id = ?',
     )
     .get(feedId) as
     | {
@@ -144,6 +145,10 @@ export async function ingestFeed(
         source_type: string | null;
         source_metadata: string | null;
         use_proxy: number | null;
+        auth_username: string | null;
+        auth_password: string | null;
+        cookie_header: string | null;
+        user_agent: string | null;
       }
     | undefined;
 
@@ -228,7 +233,21 @@ export async function ingestFeed(
       sourceType === 'reddit'
         ? sourceMetadata.originalUrl || feedRecord.url
         : normalizeFeedUrl(feedRecord.url);
-    const proxyBaseUrl = getConfiguredProxyBaseUrl();
+    const outboundHeaders = resolveStoredFeedOutboundHeaders(feedRecord, {
+      strictSecretRead: true,
+    });
+    const authFetchOptions = {
+      ...(outboundHeaders.authorization
+        ? { authorization: outboundHeaders.authorization }
+        : {}),
+      ...(outboundHeaders.cookie ? { cookie: outboundHeaders.cookie } : {}),
+      ...(outboundHeaders.userAgent
+        ? { userAgent: outboundHeaders.userAgent }
+        : {}),
+    };
+    const proxyBaseUrl = outboundHeaders.hasSensitiveAuthHeaders
+      ? undefined
+      : getConfiguredProxyBaseUrl();
     const proxyEnabled =
       Boolean(feedRecord.use_proxy && proxyBaseUrl) &&
       (sourceType !== 'reddit' ||
@@ -254,6 +273,7 @@ export async function ingestFeed(
         lastModified: options.force
           ? undefined
           : feedRecord.last_modified_header || undefined,
+        ...authFetchOptions,
       });
     } else {
       fetchResult = await fetchFeed(canonicalUrl, {
@@ -262,6 +282,7 @@ export async function ingestFeed(
           ? undefined
           : feedRecord.last_modified_header || undefined,
         proxyBaseUrl: feedRecord.use_proxy ? proxyBaseUrl : undefined,
+        ...authFetchOptions,
       });
     }
 

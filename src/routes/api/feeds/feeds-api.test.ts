@@ -22,6 +22,7 @@ vi.mock('#lib/server/sources/reddit.ts', async (importOriginal) => {
 });
 vi.mock('#lib/server/proxy.ts', () => ({
   getConfiguredProxyBaseUrl: () => 'https://proxy.example.workers.dev',
+  hasConfiguredProxy: () => true,
 }));
 vi.mock('#lib/server/poller.ts', () => ({
   wakePoller: vi.fn(),
@@ -394,4 +395,197 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       });
     },
   );
+
+  it('extracts credentialed URLs, applies explicit-over-URL precedence, encrypts secrets at rest, skips proxy for sensitive headers, and redacts secrets in API and page loaders', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { revealFeedSecret, buildBasicAuthorizationHeader } =
+      await import('#lib/server/feed-auth.ts');
+    const { load: loadFeedsPage } = await import('../../feeds/+page.server');
+    const { load: loadFeedDetailPage } =
+      await import('../../feeds/[id]/+page.server');
+    const db = getDb();
+
+    // 1. Credentialed URL alone extracts percent-decoded username & password and stores clean URL
+    vi.mocked(fetchFeed).mockImplementationOnce(async (url, opts) => {
+      expect(url).toBe('https://members.example.com/private/rss.xml');
+      expect(opts?.proxyBaseUrl).toBeUndefined();
+      expect(opts?.authorization).toBe(
+        buildBasicAuthorizationHeader('url@user', 'url:pass'),
+      );
+      expect(opts?.cookie).toBe('sid=cookie-123');
+      expect(opts?.userAgent).toBe('CustomReader/1.0');
+      return {
+        success: true,
+        subscriptionUrl: url,
+        title: 'Members Only',
+        items: [],
+      };
+    });
+
+    const createRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://url%40user:url%3Apass@members.example.com/private/rss.xml',
+          cookie_header: 'sid=cookie-123',
+          user_agent: 'CustomReader/1.0',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+
+    expect(createRes.status).toBe(201);
+    const createdPayload = await createRes.json();
+    const createdJson = JSON.stringify(createdPayload);
+    expect(createdPayload.feed).toMatchObject({
+      url: 'https://members.example.com/private/rss.xml',
+      auth_username: 'url@user',
+      has_auth_password: true,
+      has_cookie_header: true,
+      user_agent: 'CustomReader/1.0',
+      use_proxy: 0,
+    });
+    expect('auth_password' in createdPayload.feed).toBe(false);
+    expect('cookie_header' in createdPayload.feed).toBe(false);
+    expect(createdJson).not.toContain('url:pass');
+    expect(createdJson).not.toContain('cookie-123');
+    expect(createdJson).not.toContain('v1:');
+
+    const rawRow = db
+      .prepare(
+        'SELECT url, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE id = ?',
+      )
+      .get(createdPayload.feed.id) as {
+      url: string;
+      auth_username: string;
+      auth_password: string;
+      cookie_header: string;
+      user_agent: string;
+    };
+    expect(rawRow.url).toBe('https://members.example.com/private/rss.xml');
+    expect(rawRow.auth_password.startsWith('v1:')).toBe(true);
+    expect(rawRow.cookie_header.startsWith('v1:')).toBe(true);
+    expect(revealFeedSecret(rawRow.auth_password)).toBe('url:pass');
+    expect(revealFeedSecret(rawRow.cookie_header)).toBe('sid=cookie-123');
+
+    // 2. Explicit username/password inputs take precedence over URL-embedded credentials
+    vi.mocked(fetchFeed).mockImplementationOnce(async (url, opts) => {
+      expect(url).toBe('https://override.example.com/feed.xml');
+      expect(opts?.authorization).toBe(
+        buildBasicAuthorizationHeader('explicit-user', 'explicit-pass'),
+      );
+      return {
+        success: true,
+        subscriptionUrl: url,
+        title: 'Override Feed',
+        items: [],
+      };
+    });
+
+    const overrideRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://ignored-user:ignored-pass@override.example.com/feed.xml',
+          auth_username: 'explicit-user',
+          auth_password: 'explicit-pass',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(overrideRes.status).toBe(201);
+    const overrideBody = await overrideRes.json();
+    expect(overrideBody.feed.auth_username).toBe('explicit-user');
+    const overrideDb = db
+      .prepare('SELECT auth_password FROM feeds WHERE id = ?')
+      .get(overrideBody.feed.id) as { auth_password: string };
+    expect(revealFeedSecret(overrideDb.auth_password)).toBe('explicit-pass');
+
+    // 3. GET /api/feeds, /feeds/+page.server, and /feeds/[id]/+page.server expose booleans and never secrets
+    const listRes = await GET({
+      locals: { sessionId: 'sess-1' },
+    } as Parameters<typeof GET>[0]);
+    const listPayload = await listRes.json();
+    const listJson = JSON.stringify(listPayload);
+    expect(listJson).not.toContain('url:pass');
+    expect(listJson).not.toContain('explicit-pass');
+    expect(listJson).not.toContain('cookie-123');
+    expect(listJson).not.toContain('v1:');
+    const listedMembers = listPayload.feeds.find(
+      (f: { id: string }) => f.id === createdPayload.feed.id,
+    );
+    expect(listedMembers).toMatchObject({
+      has_auth_password: true,
+      has_cookie_header: true,
+      auth_username: 'url@user',
+      user_agent: 'CustomReader/1.0',
+    });
+
+    const feedsPageData = await loadFeedsPage({
+      locals: { sessionId: 'sess-1' },
+      depends: () => undefined,
+    } as never);
+    expect(JSON.stringify(feedsPageData)).not.toContain('v1:');
+    expect(JSON.stringify(feedsPageData)).not.toContain('url:pass');
+
+    const detailPageData = await loadFeedDetailPage({
+      locals: { sessionId: 'sess-1' },
+      depends: () => undefined,
+      params: { id: createdPayload.feed.id },
+      url: new URL(`http://localhost/feeds/${createdPayload.feed.id}`),
+    } as never);
+    if (!detailPageData) {
+      throw new Error('Expected detailPageData to be defined');
+    }
+    expect(detailPageData.feed).toMatchObject({
+      has_auth_password: true,
+      has_cookie_header: true,
+      auth_username: 'url@user',
+      user_agent: 'CustomReader/1.0',
+    });
+    expect(JSON.stringify(detailPageData)).not.toContain('v1:');
+    expect(JSON.stringify(detailPageData)).not.toContain('cookie-123');
+
+    // 4. Rejects CR/LF injection, colon in username, and length caps (>256, >512, >4096)
+    for (const [badBody, expectedField] of [
+      [
+        { url: 'https://example.com/a', auth_username: 'bad:user' },
+        'auth_username',
+      ],
+      [
+        { url: 'https://example.com/a', auth_username: 'u'.repeat(257) },
+        'auth_username',
+      ],
+      [
+        { url: 'https://example.com/a', auth_password: 'p'.repeat(513) },
+        'auth_password',
+      ],
+      [
+        { url: 'https://example.com/a', user_agent: 'Bot\r\nInjected: 1' },
+        'user_agent',
+      ],
+      [
+        { url: 'https://example.com/a', user_agent: 'a'.repeat(513) },
+        'user_agent',
+      ],
+      [
+        { url: 'https://example.com/a', cookie_header: 'c'.repeat(4097) },
+        'cookie_header',
+      ],
+    ] as const) {
+      const badRes = await POST({
+        locals: { sessionId: 'sess-1' },
+        request: new Request('http://localhost/api/feeds', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(badBody),
+        }),
+      } as Parameters<typeof POST>[0]);
+      expect(badRes.status).toBe(400);
+      expect((await badRes.json()).field).toBe(expectedField);
+    }
+  });
 });

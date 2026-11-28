@@ -23,7 +23,7 @@ vi.mock('#lib/server/realtime.ts', () => ({
   broadcast: vi.fn(),
 }));
 vi.mock('#lib/server/proxy.ts', () => ({
-  getConfiguredProxyBaseUrl: () => undefined,
+  getConfiguredProxyBaseUrl: vi.fn(() => undefined),
 }));
 
 describe('feed ingester identity and duplicate handling', () => {
@@ -877,6 +877,82 @@ describe('feed ingester identity and duplicate handling', () => {
       ]);
     } finally {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
+    }
+  });
+
+  it('decrypts stored Basic Auth and Cookie secrets during polling and bypasses external proxy when sensitive headers exist', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getConfiguredProxyBaseUrl } = await import('#lib/server/proxy.ts');
+    const { protectFeedSecret, buildBasicAuthorizationHeader } =
+      await import('#lib/server/feed-auth.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    vi.mocked(getConfiguredProxyBaseUrl).mockReturnValue(
+      'https://proxy.example.workers.dev',
+    );
+
+    try {
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, enabled, use_proxy, auth_username, auth_password, cookie_header, user_agent, created_at, updated_at
+        ) VALUES (?, ?, 1, 1, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        'feed-encrypted-poll',
+        'https://members.example.com/private.xml',
+        'reader',
+        protectFeedSecret('poll-pass'),
+        protectFeedSecret('sid=poll-cookie'),
+        'ReaderBot/2.0',
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, enabled, use_proxy, user_agent, created_at, updated_at
+        ) VALUES (?, ?, 1, 1, ?, ?, ?)`,
+      ).run(
+        'feed-ua-only-proxy',
+        'https://public.example.com/feed.xml',
+        'PublicBot/1.0',
+        now,
+        now,
+      );
+
+      vi.mocked(fetchFeed).mockResolvedValue({
+        success: true,
+        items: [],
+      });
+
+      const authRes = await ingestFeed({ feedId: 'feed-encrypted-poll' });
+      expect(authRes.success).toBe(true);
+      expect(fetchFeed).toHaveBeenLastCalledWith(
+        'https://members.example.com/private.xml',
+        expect.objectContaining({
+          proxyBaseUrl: undefined,
+          authorization: buildBasicAuthorizationHeader('reader', 'poll-pass'),
+          cookie: 'sid=poll-cookie',
+          userAgent: 'ReaderBot/2.0',
+        }),
+      );
+
+      const uaOnlyRes = await ingestFeed({ feedId: 'feed-ua-only-proxy' });
+      expect(uaOnlyRes.success).toBe(true);
+      expect(fetchFeed).toHaveBeenLastCalledWith(
+        'https://public.example.com/feed.xml',
+        expect.objectContaining({
+          proxyBaseUrl: 'https://proxy.example.workers.dev',
+          userAgent: 'PublicBot/1.0',
+        }),
+      );
+      const uaOnlyCallOpts = vi.mocked(fetchFeed).mock.lastCall?.[1];
+      expect(uaOnlyCallOpts?.authorization).toBeUndefined();
+      expect(uaOnlyCallOpts?.cookie).toBeUndefined();
+    } finally {
+      vi.mocked(getConfiguredProxyBaseUrl).mockReturnValue(undefined);
     }
   });
 });

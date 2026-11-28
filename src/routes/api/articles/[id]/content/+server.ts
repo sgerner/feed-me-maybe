@@ -1,6 +1,7 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { fetchPublisherArticle } from '#lib/server/archive.ts';
+import { buildPublisherArticleRequestOptions } from '#lib/server/feed-auth.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
@@ -18,7 +19,9 @@ export const POST: RequestHandler = async ({ locals, params }) => {
   const article = db
     .prepare(
       `
-    SELECT a.feed_id, a.url, a.external_url, a.content, a.summary, f.use_proxy, f.css_selector
+    SELECT a.feed_id, a.url, a.external_url, a.content, a.summary,
+           f.url AS feed_url, f.use_proxy, f.css_selector,
+           f.auth_username, f.auth_password, f.cookie_header, f.user_agent
     FROM articles a JOIN feeds f ON f.id = a.feed_id
     WHERE a.id = ?
   `,
@@ -30,17 +33,39 @@ export const POST: RequestHandler = async ({ locals, params }) => {
         external_url: string | null;
         content: string | null;
         summary: string | null;
+        feed_url: string;
         use_proxy: number;
         css_selector: string | null;
+        auth_username: string | null;
+        auth_password: string | null;
+        cookie_header: string | null;
+        user_agent: string | null;
       }
     | undefined;
   if (!article)
     return Response.json({ error: 'Article not found' }, { status: 404 });
 
+  const targetUrl = article.external_url || article.url;
+  const requestOptions = buildPublisherArticleRequestOptions(
+    {
+      url: article.feed_url,
+      auth_username: article.auth_username,
+      auth_password: article.auth_password,
+      cookie_header: article.cookie_header,
+      user_agent: article.user_agent,
+    },
+    targetUrl,
+  );
+  const hasSensitiveHeaders = Boolean(
+    requestOptions?.authorization || requestOptions?.cookie,
+  );
   const result = await fetchPublisherArticle(
-    article.external_url || article.url,
-    article.use_proxy ? getConfiguredProxyBaseUrl() : undefined,
+    targetUrl,
+    article.use_proxy && !hasSensitiveHeaders
+      ? getConfiguredProxyBaseUrl()
+      : undefined,
     article.css_selector || undefined,
+    ...(requestOptions ? [requestOptions] : []),
   );
   if (!result?.content) {
     return Response.json(

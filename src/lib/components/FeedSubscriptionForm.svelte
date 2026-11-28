@@ -36,6 +36,16 @@
   let feedUrl = $state('');
   let feedTitle = $state('');
   let feedCategory = $state('');
+  let showAuthOptions = $state(false);
+  let authUsername = $state('');
+  let authPassword = $state('');
+  let cookieHeader = $state('');
+  let userAgent = $state('');
+  let candidateFallbackAuth = $state<{
+    origin: string | null;
+    username: string;
+    password: string;
+  } | null>(null);
   let loading = $state(false);
   let feedError = $state('');
   let feedUrlInvalid = $state(false);
@@ -52,6 +62,14 @@
       null,
   );
   const formDisabled = $derived(loading || disabled);
+  const hasConfiguredAuthOrHeaders = $derived(
+    Boolean(
+      authUsername.trim() ||
+      authPassword.length > 0 ||
+      cookieHeader.trim().length > 0 ||
+      userAgent.trim().length > 0,
+    ),
+  );
   const uniqueCategories = $derived(
     Array.from(
       new Set(
@@ -61,6 +79,44 @@
       ),
     ).sort((left, right) => left.localeCompare(right)),
   );
+
+  function extractClientUrlCredentials(rawUrl: string): {
+    cleanUrl: string;
+    origin: string | null;
+    username: string;
+    password: string;
+  } {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { cleanUrl: rawUrl, origin: null, username: '', password: '' };
+      }
+      let username = '';
+      let password = '';
+      if (parsed.username) {
+        try {
+          username = decodeURIComponent(parsed.username);
+        } catch {
+          username = parsed.username;
+        }
+      }
+      if (parsed.password) {
+        try {
+          password = decodeURIComponent(parsed.password);
+        } catch {
+          password = parsed.password;
+        }
+      }
+      return {
+        cleanUrl: `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search}${parsed.hash}`,
+        origin: parsed.origin,
+        username,
+        password,
+      };
+    } catch {
+      return { cleanUrl: rawUrl, origin: null, username: '', password: '' };
+    }
+  }
 
   function setBusy(nextBusy: boolean) {
     loading = nextBusy;
@@ -77,6 +133,7 @@
     candidates = [];
     selectedCandidateUrl = '';
     submittedSiteUrl = '';
+    candidateFallbackAuth = null;
     feedError = '';
     feedUrlInvalid = false;
     await tick();
@@ -96,14 +153,48 @@
     feedUrlInvalid = false;
 
     try {
+      const requestBody: Record<string, unknown> = {
+        url: targetUrl,
+        title: feedTitle.trim(),
+        category: feedCategory.trim(),
+      };
+
+      const candidateOrigin = submittingCandidate
+        ? extractClientUrlCredentials(targetUrl).origin
+        : null;
+      const canUseFallbackAuth = Boolean(
+        submittingCandidate &&
+        candidateFallbackAuth?.origin &&
+        candidateOrigin === candidateFallbackAuth.origin,
+      );
+
+      const effectiveUsername =
+        authUsername.trim() ||
+        (canUseFallbackAuth ? (candidateFallbackAuth?.username ?? '') : '');
+      const effectivePassword =
+        authPassword.length > 0
+          ? authPassword
+          : canUseFallbackAuth
+            ? (candidateFallbackAuth?.password ?? '')
+            : '';
+
+      if (effectiveUsername) {
+        requestBody.auth_username = effectiveUsername;
+      }
+      if (effectivePassword.length > 0) {
+        requestBody.auth_password = effectivePassword;
+      }
+      if (cookieHeader.trim()) {
+        requestBody.cookie_header = cookieHeader.trim();
+      }
+      if (userAgent.trim()) {
+        requestBody.user_agent = userAgent.trim();
+      }
+
       const response = await fetchWithCsrf('/api/feeds', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          url: targetUrl,
-          title: feedTitle.trim(),
-          category: feedCategory.trim(),
-        }),
+        body: JSON.stringify(requestBody),
       });
 
       const payload = (await response.json().catch(() => null)) as {
@@ -116,6 +207,14 @@
       if (!response.ok) {
         feedError = payload?.error || 'Failed to add feed';
         feedUrlInvalid = !submittingCandidate && payload?.field === 'url';
+        if (
+          payload?.field === 'auth_username' ||
+          payload?.field === 'auth_password' ||
+          payload?.field === 'cookie_header' ||
+          payload?.field === 'user_agent'
+        ) {
+          showAuthOptions = true;
+        }
         return;
       }
 
@@ -128,8 +227,17 @@
         const firstUnsubscribed = discoveredCandidates.find(
           (candidate) => !candidate.alreadySubscribed,
         );
+        const extractedUrl = extractClientUrlCredentials(targetUrl);
         candidates = discoveredCandidates;
-        submittedSiteUrl = targetUrl;
+        submittedSiteUrl = extractedUrl.cleanUrl;
+        candidateFallbackAuth =
+          extractedUrl.username || extractedUrl.password
+            ? {
+                origin: extractedUrl.origin,
+                username: extractedUrl.username,
+                password: extractedUrl.password,
+              }
+            : null;
         selectedCandidateUrl = (firstUnsubscribed ?? discoveredCandidates[0])
           .url;
         setBusy(false);
@@ -148,6 +256,12 @@
       feedUrl = '';
       feedTitle = '';
       feedCategory = '';
+      authUsername = '';
+      authPassword = '';
+      cookieHeader = '';
+      userAgent = '';
+      showAuthOptions = false;
+      candidateFallbackAuth = null;
       candidates = [];
       selectedCandidateUrl = '';
       submittedSiteUrl = '';
@@ -270,7 +384,8 @@
         id="{idPrefix}-url-help"
         class="mt-1 block text-xs text-surface-300"
       >
-        RSS, Atom, JSON Feed, website, or Reddit URLs work too.
+        RSS, Atom, JSON Feed, website, Reddit, or
+        <code>https://user:pass@host/feed.xml</code> URLs work too.
       </span>
     </label>
   {/if}
@@ -315,6 +430,138 @@
       <option value={category}></option>
     {/each}
   </datalist>
+
+  <div class="rounded-sm border border-white/10 bg-white/[0.03]">
+    <button
+      type="button"
+      class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-medium text-surface-200 transition hover:text-surface-100"
+      onclick={() => (showAuthOptions = !showAuthOptions)}
+      aria-expanded={showAuthOptions}
+      aria-controls="{idPrefix}-auth-options"
+      disabled={formDisabled}
+    >
+      <span class="flex items-center gap-2">
+        <span>Authentication &amp; headers</span>
+        <span class="font-normal text-surface-300">(optional)</span>
+        {#if hasConfiguredAuthOrHeaders}
+          <span
+            class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-primary-300"
+          >
+            Configured
+          </span>
+        {/if}
+      </span>
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        class="shrink-0 transition-transform {showAuthOptions
+          ? 'rotate-180'
+          : ''}"
+        aria-hidden="true"
+      >
+        <path d="m6 9 6 6 6-6" />
+      </svg>
+    </button>
+
+    {#if showAuthOptions}
+      <div
+        id="{idPrefix}-auth-options"
+        class="space-y-3 border-t border-white/10 px-3 py-3"
+      >
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              HTTP Username
+            </span>
+            <input
+              id="{idPrefix}-auth-username"
+              name="authUsername"
+              type="text"
+              maxlength={256}
+              bind:value={authUsername}
+              oninput={() => {
+                feedError = '';
+              }}
+              placeholder="Optional username"
+              autocomplete="off"
+              class="input glass-input w-full text-sm"
+              disabled={formDisabled}
+            />
+          </label>
+
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              HTTP Password
+            </span>
+            <input
+              id="{idPrefix}-auth-password"
+              name="authPassword"
+              type="password"
+              maxlength={512}
+              bind:value={authPassword}
+              oninput={() => {
+                feedError = '';
+              }}
+              placeholder="Optional password"
+              autocomplete="new-password"
+              class="input glass-input w-full text-sm"
+              disabled={formDisabled}
+            />
+          </label>
+        </div>
+
+        <label class="label block">
+          <span class="mb-1 block text-xs font-medium text-surface-200">
+            Cookie header
+          </span>
+          <input
+            id="{idPrefix}-cookie-header"
+            name="cookieHeader"
+            type="password"
+            maxlength={4096}
+            bind:value={cookieHeader}
+            oninput={() => {
+              feedError = '';
+            }}
+            placeholder="e.g. session=...; subscriber=1"
+            autocomplete="off"
+            class="input glass-input w-full text-sm"
+            disabled={formDisabled}
+          />
+        </label>
+
+        <label class="label block">
+          <span class="mb-1 block text-xs font-medium text-surface-200">
+            Custom User-Agent
+          </span>
+          <input
+            id="{idPrefix}-user-agent"
+            name="userAgent"
+            type="text"
+            maxlength={512}
+            bind:value={userAgent}
+            oninput={() => {
+              feedError = '';
+            }}
+            placeholder="Use default Feed Me Maybe User-Agent"
+            autocomplete="off"
+            class="input glass-input w-full text-sm"
+            disabled={formDisabled}
+          />
+        </label>
+
+        <p class="text-[11px] text-surface-300">
+          Passwords and cookies are encrypted at rest and never included in OPML
+          exports.
+        </p>
+      </div>
+    {/if}
+  </div>
 
   {#if feedError}
     <div

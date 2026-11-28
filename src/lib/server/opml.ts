@@ -4,6 +4,15 @@ import { getDb } from './db';
 import { isRedditUrl, normalizeRedditUrl } from './sources/reddit';
 import { enqueueFeedFetch } from './feed/job-queue';
 import {
+  extractFeedUrlCredentials,
+  protectFeedSecret,
+  redactUrlCredentials,
+  validateFeedAuthPassword,
+  validateFeedAuthUsername,
+  validateFeedCookieHeader,
+  validateFeedUserAgent,
+} from './feed-auth';
+import {
   normalizeFeedUrl,
   parseRedditSourceMetadata,
   serializeRedditSourceMetadata,
@@ -25,6 +34,7 @@ type OpmlExportFeedRow = {
   use_proxy: number | null;
   fetch_full_text: number | null;
   css_selector: string | null;
+  user_agent: string | null;
   open_mode: string | null;
   poll_interval_mins: number | null;
   custom_title: number | null;
@@ -56,6 +66,9 @@ function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   if (feed.css_selector && feed.css_selector.trim()) {
     attrs.push(`fmmCssSelector="${escapeXml(feed.css_selector.trim())}"`);
   }
+  if (feed.user_agent && feed.user_agent.trim()) {
+    attrs.push(`fmmUserAgent="${escapeXml(feed.user_agent.trim())}"`);
+  }
   if (feed.open_mode && isArticleOpenMode(feed.open_mode)) {
     attrs.push(`fmmOpenMode="${escapeXml(feed.open_mode)}"`);
   }
@@ -79,7 +92,7 @@ export function exportOpml(): string {
     .prepare(
       `SELECT url, title, site_url, description, category, source_type,
               source_metadata, enabled, use_proxy, fetch_full_text,
-              css_selector, open_mode, poll_interval_mins, custom_title
+              css_selector, user_agent, open_mode, poll_interval_mins, custom_title
        FROM feeds
        ORDER BY category COLLATE NOCASE, title COLLATE NOCASE`,
     )
@@ -129,6 +142,9 @@ export interface OpmlOutline {
   fmmUseProxy?: string;
   fmmFetchFullText?: string;
   fmmCssSelector?: string;
+  fmmUserAgent?: string;
+  frssUserAgent?: string;
+  frssCookie?: string;
   crawler?: string;
   scraperRules?: string;
   fmmOpenMode?: string;
@@ -164,6 +180,13 @@ export function parseOpml(xml: string): OpmlOutline[] {
         const fmmUseProxy = getAttr(child, 'fmmUseProxy');
         const fmmFetchFullText = getAttr(child, 'fmmFetchFullText');
         const fmmCssSelector = getAttr(child, 'fmmCssSelector');
+        const fmmUserAgent = getAttr(child, 'fmmUserAgent');
+        const frssUserAgent =
+          getAttr(child, 'frss:CURLOPT_USERAGENT') ??
+          getAttr(child, 'CURLOPT_USERAGENT');
+        const frssCookie =
+          getAttr(child, 'frss:CURLOPT_COOKIE') ??
+          getAttr(child, 'CURLOPT_COOKIE');
         const crawler = getAttr(child, 'crawler');
         const scraperRules =
           getAttr(child, 'scraper_rules') ?? getAttr(child, 'scraperRules');
@@ -180,6 +203,9 @@ export function parseOpml(xml: string): OpmlOutline[] {
           ...(fmmUseProxy !== undefined ? { fmmUseProxy } : {}),
           ...(fmmFetchFullText !== undefined ? { fmmFetchFullText } : {}),
           ...(fmmCssSelector !== undefined ? { fmmCssSelector } : {}),
+          ...(fmmUserAgent !== undefined ? { fmmUserAgent } : {}),
+          ...(frssUserAgent !== undefined ? { frssUserAgent } : {}),
+          ...(frssCookie !== undefined ? { frssCookie } : {}),
           ...(crawler !== undefined ? { crawler } : {}),
           ...(scraperRules !== undefined ? { scraperRules } : {}),
           ...(fmmOpenMode !== undefined ? { fmmOpenMode } : {}),
@@ -230,9 +256,25 @@ export function importOpml(xml: string): {
       if (!outline.xmlUrl) continue;
       try {
         const added = db.transaction(() => {
-          const safeUrl = safeHttpUrl(outline.xmlUrl);
+          const extractedCredentials = extractFeedUrlCredentials(
+            outline.xmlUrl!,
+          );
+          const safeUrl = safeHttpUrl(extractedCredentials.cleanUrl);
           if (!safeUrl) throw new Error('Feed URL must use http or https');
           const feedUrl = normalizeFeedUrl(validatePublicUrl(safeUrl).href);
+
+          const usernameValidation = validateFeedAuthUsername(
+            extractedCredentials.username,
+          );
+          if (!usernameValidation.valid) {
+            throw new Error(usernameValidation.error);
+          }
+          const passwordValidation = validateFeedAuthPassword(
+            extractedCredentials.password,
+          );
+          if (!passwordValidation.valid) {
+            throw new Error(passwordValidation.error);
+          }
 
           const redditSource = isRedditUrl(feedUrl)
             ? normalizeRedditUrl(feedUrl)
@@ -260,6 +302,27 @@ export function importOpml(xml: string): {
             validatedCssSelector && validatedCssSelector.valid
               ? validatedCssSelector.normalized
               : '';
+          const rawUserAgent = outline.fmmUserAgent ?? outline.frssUserAgent;
+          const validatedUserAgent =
+            rawUserAgent !== undefined
+              ? validateFeedUserAgent(rawUserAgent)
+              : null;
+          const userAgent =
+            validatedUserAgent && validatedUserAgent.valid
+              ? validatedUserAgent.value
+              : '';
+          const validatedCookie =
+            outline.frssCookie !== undefined
+              ? validateFeedCookieHeader(outline.frssCookie)
+              : null;
+          const cookieHeader =
+            validatedCookie && validatedCookie.valid && validatedCookie.value
+              ? protectFeedSecret(validatedCookie.value)
+              : '';
+          const authUsername = usernameValidation.value;
+          const authPassword = passwordValidation.value
+            ? protectFeedSecret(passwordValidation.value)
+            : '';
           const customTitle =
             parseOpmlBoolean(outline.fmmCustomTitle, false) &&
             Boolean(outline.text?.trim())
@@ -276,9 +339,10 @@ export function importOpml(xml: string): {
           db.prepare(
             `INSERT INTO feeds (
               id, url, title, site_url, category, source_type, source_metadata,
-              enabled, use_proxy, fetch_full_text, css_selector, open_mode,
-              custom_title, poll_interval_mins, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              enabled, use_proxy, fetch_full_text, css_selector,
+              auth_username, auth_password, cookie_header, user_agent,
+              open_mode, custom_title, poll_interval_mins, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           ).run(
             id,
             storedUrl,
@@ -293,6 +357,10 @@ export function importOpml(xml: string): {
             useProxy,
             fetchFullText,
             cssSelector,
+            authUsername,
+            authPassword,
+            cookieHeader,
+            userAgent,
             openMode,
             customTitle,
             pollIntervalMins,
@@ -310,7 +378,9 @@ export function importOpml(xml: string): {
         }
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : 'Unknown error';
-        errors.push(`Error importing ${outline.xmlUrl}: ${message}`);
+        errors.push(
+          `Error importing ${redactUrlCredentials(outline.xmlUrl)}: ${message}`,
+        );
       }
     }
   });

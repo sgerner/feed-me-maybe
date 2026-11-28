@@ -1,6 +1,7 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { fetchPublisherArticle } from '#lib/server/archive.ts';
+import { buildPublisherArticleRequestOptions } from '#lib/server/feed-auth.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   enqueueAiProcess,
@@ -57,9 +58,14 @@ type ArticleCrawlRow = {
   thumbs_down: number | null;
   cleared_at: number | null;
   feed_enabled: number | null;
+  feed_url: string;
   feed_use_proxy: number | null;
   feed_fetch_full_text: number | null;
   feed_css_selector: string | null;
+  feed_auth_username: string | null;
+  feed_auth_password: string | null;
+  feed_cookie_header: string | null;
+  feed_user_agent: string | null;
 };
 
 function getStoredPlainTextLength(
@@ -87,10 +93,15 @@ export async function crawlAndSaveArticleFullText(
         SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
                a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
                a.cleared_at,
+               f.url AS feed_url,
                f.enabled AS feed_enabled,
                f.use_proxy AS feed_use_proxy,
                f.fetch_full_text AS feed_fetch_full_text,
-               f.css_selector AS feed_css_selector
+               f.css_selector AS feed_css_selector,
+               f.auth_username AS feed_auth_username,
+               f.auth_password AS feed_auth_password,
+               f.cookie_header AS feed_cookie_header,
+               f.user_agent AS feed_user_agent
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE a.id = ?
@@ -125,14 +136,29 @@ export async function crawlAndSaveArticleFullText(
     };
   }
 
-  const proxyBaseUrl = initial.feed_use_proxy
-    ? getConfiguredProxyBaseUrl()
-    : undefined;
+  const requestOptions = buildPublisherArticleRequestOptions(
+    {
+      url: initial.feed_url,
+      auth_username: initial.feed_auth_username,
+      auth_password: initial.feed_auth_password,
+      cookie_header: initial.feed_cookie_header,
+      user_agent: initial.feed_user_agent,
+    },
+    targetUrl,
+  );
+  const hasSensitiveHeaders = Boolean(
+    requestOptions?.authorization || requestOptions?.cookie,
+  );
+  const proxyBaseUrl =
+    initial.feed_use_proxy && !hasSensitiveHeaders
+      ? getConfiguredProxyBaseUrl()
+      : undefined;
   const cssSelector = initial.feed_css_selector?.trim() || undefined;
   const extracted = await fetchPublisherArticle(
     targetUrl,
     proxyBaseUrl,
     cssSelector,
+    ...(requestOptions ? [requestOptions] : []),
   );
   if (!extracted || !extracted.content?.trim()) {
     return {
@@ -154,10 +180,15 @@ export async function crawlAndSaveArticleFullText(
             SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
                    a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
                    a.cleared_at,
+                   f.url AS feed_url,
                    f.enabled AS feed_enabled,
                    f.use_proxy AS feed_use_proxy,
                    f.fetch_full_text AS feed_fetch_full_text,
-                   f.css_selector AS feed_css_selector
+                   f.css_selector AS feed_css_selector,
+                   f.auth_username AS feed_auth_username,
+                   f.auth_password AS feed_auth_password,
+                   f.cookie_header AS feed_cookie_header,
+                   f.user_agent AS feed_user_agent
             FROM articles a
             JOIN feeds f ON f.id = a.feed_id
             WHERE a.id = ?

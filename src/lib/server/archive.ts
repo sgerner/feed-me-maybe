@@ -10,6 +10,10 @@ import {
   fetchSafe,
   readResponseText,
 } from './network';
+import {
+  isSameHttpOrigin,
+  type PublisherArticleAuthOptions,
+} from './feed-auth';
 
 const ARCHIVE_MIRRORS = [
   'https://archive.is',
@@ -32,9 +36,13 @@ export type ArchivedArticle = {
   imageUrl?: string;
 };
 
-function buildHeaders(): HeadersInit {
+function buildHeaders(options?: {
+  userAgent?: string;
+  authorization?: string;
+  cookie?: string;
+}): HeadersInit {
   return {
-    'User-Agent': ARCHIVE_USER_AGENT,
+    'User-Agent': options?.userAgent?.trim() || ARCHIVE_USER_AGENT,
     Accept:
       'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
@@ -49,6 +57,8 @@ function buildHeaders(): HeadersInit {
     'Sec-Fetch-Site': 'none',
     'Sec-Fetch-User': '?1',
     'Upgrade-Insecure-Requests': '1',
+    ...(options?.authorization ? { Authorization: options.authorization } : {}),
+    ...(options?.cookie ? { Cookie: options.cookie } : {}),
   };
 }
 
@@ -57,12 +67,17 @@ async function fetchPage(
   timeoutMs = 15000,
   proxyBaseUrl?: string,
   deadline?: AbortSignal,
+  headerOptions?: {
+    userAgent?: string;
+    authorization?: string;
+    cookie?: string;
+  },
 ): Promise<{ url: string; html: string } | null> {
   try {
     const { response, finalUrl } = await fetchSafe(
       url,
       {
-        headers: buildHeaders(),
+        headers: buildHeaders(headerOptions),
         signal: deadline
           ? AbortSignal.any([deadline, AbortSignal.timeout(timeoutMs)])
           : AbortSignal.timeout(timeoutMs),
@@ -783,8 +798,30 @@ export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
+  requestOptions?: PublisherArticleAuthOptions,
 ) {
-  const page = await fetchPage(url, 12000, proxyBaseUrl);
+  const allowCredentials =
+    !requestOptions?.feedOrigin ||
+    isSameHttpOrigin(url, requestOptions.feedOrigin);
+  const authorization = allowCredentials
+    ? requestOptions?.authorization
+    : undefined;
+  const cookie = allowCredentials ? requestOptions?.cookie : undefined;
+  const effectiveProxyBaseUrl =
+    authorization || cookie ? undefined : proxyBaseUrl;
+  const page = await fetchPage(
+    url,
+    12000,
+    effectiveProxyBaseUrl,
+    undefined,
+    requestOptions
+      ? {
+          userAgent: requestOptions.userAgent,
+          authorization,
+          cookie,
+        }
+      : undefined,
+  );
   if (!page || isCloudflareChallenge(page.html)) return null;
   const trimmedSelector = cssSelector?.trim() || '';
   const selectorParsed = trimmedSelector

@@ -24,6 +24,10 @@
     saved_count?: number;
     visible_count: number;
     article_count: number;
+    auth_username?: string | null;
+    has_auth_password?: boolean;
+    has_cookie_header?: boolean;
+    user_agent?: string | null;
   };
 
   type StatusFilter = 'all' | 'active' | 'paused' | 'errored';
@@ -688,6 +692,32 @@
                     )}">{statusLabel(feed)}</span
                   >
                 </div>
+
+                {#if feed.auth_username || feed.has_auth_password || feed.has_cookie_header || feed.user_agent}
+                  <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    {#if feed.auth_username || feed.has_auth_password}
+                      <span
+                        class="rounded-sm bg-primary-500/12 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-primary-300"
+                      >
+                        Basic Auth
+                      </span>
+                    {/if}
+                    {#if feed.has_cookie_header}
+                      <span
+                        class="rounded-sm bg-secondary-500/12 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-secondary-300"
+                      >
+                        Cookie
+                      </span>
+                    {/if}
+                    {#if feed.user_agent}
+                      <span
+                        class="rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-surface-200"
+                      >
+                        User-Agent
+                      </span>
+                    {/if}
+                  </div>
+                {/if}
 
                 <div class="mt-3">
                   {#if editingCategoryFeedId === feed.id}

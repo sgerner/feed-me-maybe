@@ -9,6 +9,17 @@ import {
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
 import { validateCssSelector } from '#lib/server/archive.ts';
+import {
+  extractFeedUrlCredentials,
+  protectFeedSecret,
+  redactFeedSecrets,
+  resolvePlainFeedOutboundHeaders,
+  revealFeedSecret,
+  validateFeedAuthPassword,
+  validateFeedAuthUsername,
+  validateFeedCookieHeader,
+  validateFeedUserAgent,
+} from '#lib/server/feed-auth.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
@@ -24,13 +35,14 @@ import { readJsonObject } from '#lib/server/request-body.ts';
 
 function readFeedWithCounts(feedId: string) {
   const db = getDb();
-  return db
+  const row = db
     .prepare(
       `SELECT f.*,
               (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND COALESCE(a.saved, 0) = 1) AS saved_count
        FROM feeds f WHERE f.id = ?`,
     )
-    .get(feedId);
+    .get(feedId) as Record<string, unknown> | undefined;
+  return row ? redactFeedSecrets(row) : undefined;
 }
 
 export const GET: RequestHandler = async ({ params, locals }) => {
@@ -55,7 +67,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      'SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, poll_interval_mins FROM feeds WHERE id = ?',
+      'SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins FROM feeds WHERE id = ?',
     )
     .get(params.id) as
     | {
@@ -67,6 +79,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         use_proxy: number;
         fetch_full_text: number;
         css_selector: string | null;
+        auth_username: string | null;
+        auth_password: string | null;
+        cookie_header: string | null;
+        user_agent: string | null;
         poll_interval_mins: number | null;
       }
     | undefined;
@@ -84,6 +100,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let nextCustomTitle = Boolean(existing.custom_title);
   let nextEnabled = Boolean(existing.enabled);
   let useProxyChanged = false;
+  let authOrHeadersChanged = false;
   let fullTextDisabledNow = false;
   let reEnabled = false;
   let pollIntervalChanged = false;
@@ -174,6 +191,198 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(validation.normalized);
   }
 
+  if (
+    body.clear_auth_password !== undefined &&
+    typeof body.clear_auth_password !== 'boolean'
+  ) {
+    return Response.json(
+      {
+        error: 'clear_auth_password must be a boolean',
+        field: 'auth_password',
+      },
+      { status: 400 },
+    );
+  }
+
+  if (
+    body.clear_cookie_header !== undefined &&
+    typeof body.clear_cookie_header !== 'boolean'
+  ) {
+    return Response.json(
+      {
+        error: 'clear_cookie_header must be a boolean',
+        field: 'cookie_header',
+      },
+      { status: 400 },
+    );
+  }
+
+  const explicitUsernameValidation = validateFeedAuthUsername(
+    body.auth_username,
+  );
+  if (!explicitUsernameValidation.valid) {
+    return Response.json(
+      {
+        error: explicitUsernameValidation.error,
+        field: explicitUsernameValidation.field,
+      },
+      { status: 400 },
+    );
+  }
+
+  const explicitPasswordValidation = validateFeedAuthPassword(
+    body.auth_password,
+  );
+  if (!explicitPasswordValidation.valid) {
+    return Response.json(
+      {
+        error: explicitPasswordValidation.error,
+        field: explicitPasswordValidation.field,
+      },
+      { status: 400 },
+    );
+  }
+
+  const cookieValidation = validateFeedCookieHeader(body.cookie_header);
+  if (!cookieValidation.valid) {
+    return Response.json(
+      { error: cookieValidation.error, field: cookieValidation.field },
+      { status: 400 },
+    );
+  }
+
+  const userAgentValidation = validateFeedUserAgent(body.user_agent);
+  if (!userAgentValidation.valid) {
+    return Response.json(
+      { error: userAgentValidation.error, field: userAgentValidation.field },
+      { status: 400 },
+    );
+  }
+
+  let parsedBodyUrl: string | undefined;
+  let embeddedUsername = '';
+  let embeddedPassword = '';
+  let hadEmbeddedUrlCredentials = false;
+  if (body.url !== undefined) {
+    if (typeof body.url !== 'string') {
+      return Response.json(
+        { error: 'Enter a public HTTP or HTTPS feed URL', field: 'url' },
+        { status: 400 },
+      );
+    }
+    const extracted = extractFeedUrlCredentials(body.url.trim());
+    hadEmbeddedUrlCredentials = extracted.hadEmbeddedCredentials;
+    const urlUserValidation = validateFeedAuthUsername(extracted.username);
+    if (!urlUserValidation.valid) {
+      return Response.json(
+        { error: urlUserValidation.error, field: 'auth_username' },
+        { status: 400 },
+      );
+    }
+    const urlPassValidation = validateFeedAuthPassword(extracted.password);
+    if (!urlPassValidation.valid) {
+      return Response.json(
+        { error: urlPassValidation.error, field: 'auth_password' },
+        { status: 400 },
+      );
+    }
+    embeddedUsername = urlUserValidation.value;
+    embeddedPassword = urlPassValidation.value;
+    try {
+      parsedBodyUrl = normalizeFeedUrl(
+        validatePublicUrl(extracted.cleanUrl).href,
+      );
+    } catch {
+      return Response.json(
+        { error: 'Enter a public HTTP or HTTPS feed URL', field: 'url' },
+        { status: 400 },
+      );
+    }
+  }
+
+  let nextAuthUsername = existing.auth_username ?? '';
+  if (body.auth_username === null) {
+    nextAuthUsername = '';
+    authOrHeadersChanged ||=
+      nextAuthUsername !== (existing.auth_username ?? '');
+    updates.push('auth_username = ?');
+    values.push('');
+  } else if (body.auth_username !== undefined) {
+    nextAuthUsername =
+      explicitUsernameValidation.value.length > 0
+        ? explicitUsernameValidation.value
+        : embeddedUsername;
+    authOrHeadersChanged ||=
+      nextAuthUsername !== (existing.auth_username ?? '');
+    updates.push('auth_username = ?');
+    values.push(nextAuthUsername);
+  } else if (embeddedUsername.length > 0 || hadEmbeddedUrlCredentials) {
+    nextAuthUsername = embeddedUsername;
+    authOrHeadersChanged ||=
+      nextAuthUsername !== (existing.auth_username ?? '');
+    updates.push('auth_username = ?');
+    values.push(nextAuthUsername);
+  }
+
+  let effectivePlainPassword = revealFeedSecret(existing.auth_password);
+  const clearPasswordRequested =
+    body.auth_password === null || body.clear_auth_password === true;
+  if (
+    typeof body.auth_password === 'string' &&
+    explicitPasswordValidation.value.length > 0
+  ) {
+    effectivePlainPassword = explicitPasswordValidation.value;
+    authOrHeadersChanged = true;
+    updates.push('auth_password = ?');
+    values.push(protectFeedSecret(explicitPasswordValidation.value));
+  } else if (clearPasswordRequested) {
+    effectivePlainPassword = '';
+    authOrHeadersChanged ||= Boolean(existing.auth_password);
+    updates.push('auth_password = ?');
+    values.push('');
+  } else if (embeddedPassword.length > 0) {
+    effectivePlainPassword = embeddedPassword;
+    authOrHeadersChanged = true;
+    updates.push('auth_password = ?');
+    values.push(protectFeedSecret(embeddedPassword));
+  } else if (
+    body.auth_password !== undefined ||
+    body.clear_auth_password !== undefined
+  ) {
+    updates.push('auth_password = auth_password');
+  }
+
+  let effectivePlainCookie = revealFeedSecret(existing.cookie_header);
+  const clearCookieRequested =
+    body.cookie_header === null || body.clear_cookie_header === true;
+  if (
+    typeof body.cookie_header === 'string' &&
+    cookieValidation.value.length > 0
+  ) {
+    effectivePlainCookie = cookieValidation.value;
+    authOrHeadersChanged = true;
+    updates.push('cookie_header = ?');
+    values.push(protectFeedSecret(cookieValidation.value));
+  } else if (clearCookieRequested) {
+    effectivePlainCookie = '';
+    authOrHeadersChanged ||= Boolean(existing.cookie_header);
+    updates.push('cookie_header = ?');
+    values.push('');
+  } else if (
+    body.cookie_header !== undefined ||
+    body.clear_cookie_header !== undefined
+  ) {
+    updates.push('cookie_header = cookie_header');
+  }
+
+  let nextUserAgent = existing.user_agent ?? '';
+  if (body.user_agent !== undefined) {
+    nextUserAgent = userAgentValidation.value;
+    authOrHeadersChanged ||= nextUserAgent !== (existing.user_agent ?? '');
+    updates.push('user_agent = ?');
+    values.push(nextUserAgent);
+  }
+
   if (body.open_mode !== undefined) {
     if (body.open_mode !== null && !isArticleOpenMode(body.open_mode)) {
       return Response.json({ error: 'Invalid open mode' }, { status: 400 });
@@ -207,18 +416,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   let urlChanged = false;
   let validatedUrlResult: FetchResult | null = null;
-  if (body.url !== undefined) {
-    let url: string;
-    try {
-      if (typeof body.url !== 'string') throw new Error('Invalid URL');
-      url = normalizeFeedUrl(validatePublicUrl(body.url.trim()).href);
-    } catch {
-      return Response.json(
-        { error: 'Enter a public HTTP or HTTPS feed URL' },
-        { status: 400 },
-      );
-    }
-    if (url !== existing.url) {
+  if (parsedBodyUrl !== undefined) {
+    let url = parsedBodyUrl;
+    if (url === existing.url) {
+      updates.push('url = ?');
+      values.push(url);
+    } else {
       const proxyBaseUrl = getConfiguredProxyBaseUrl();
       const requestedUseProxy =
         typeof body.use_proxy === 'boolean'
@@ -235,11 +438,25 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         );
       }
 
+      const outboundHeaders = resolvePlainFeedOutboundHeaders({
+        authUsername: nextAuthUsername,
+        authPassword: effectivePlainPassword,
+        cookieHeader: effectivePlainCookie,
+        userAgent: nextUserAgent,
+      });
+
       const discovered = await discoverAndValidateFeedSource({
         url,
         proxyBaseUrl,
         requestedUseProxy,
         allowProxyFallback: !requestedUseProxy && body.use_proxy === undefined,
+        ...(outboundHeaders.authorization
+          ? { authorization: outboundHeaders.authorization }
+          : {}),
+        ...(outboundHeaders.cookie ? { cookie: outboundHeaders.cookie } : {}),
+        ...(outboundHeaders.userAgent
+          ? { userAgent: outboundHeaders.userAgent }
+          : {}),
       });
       if (!discovered.ok) {
         return Response.json({ error: discovered.error }, { status: 422 });
@@ -290,7 +507,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
   }
 
-  if (!urlChanged && (useProxyChanged || reEnabled)) {
+  if (!urlChanged && (useProxyChanged || reEnabled || authOrHeadersChanged)) {
     updates.push(
       'error_count = 0',
       'last_error = NULL',
@@ -339,7 +556,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           ) {
             enqueueFeedFetch(params.id, { force: true, now });
           }
-        } else if ((useProxyChanged || reEnabled) && nextEnabled) {
+        } else if (
+          (useProxyChanged || reEnabled || authOrHeadersChanged) &&
+          nextEnabled
+        ) {
           enqueueFeedFetch(params.id, { force: true, now });
         }
         return result.changes;
@@ -374,7 +594,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     return Response.json({ error: 'Failed to update feed' }, { status: 500 });
   }
 
-  if ((urlChanged || useProxyChanged || reEnabled) && nextEnabled) {
+  if (
+    (urlChanged || useProxyChanged || reEnabled || authOrHeadersChanged) &&
+    nextEnabled
+  ) {
     wakePoller();
   } else if (pollIntervalChanged && nextEnabled) {
     scheduleNextPoll();

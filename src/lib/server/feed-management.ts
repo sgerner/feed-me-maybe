@@ -547,13 +547,28 @@ export async function discoverAndValidateFeedSource(input: {
   proxyBaseUrl?: string;
   requestedUseProxy?: boolean;
   allowProxyFallback?: boolean;
+  authorization?: string;
+  cookie?: string;
+  userAgent?: string;
 }): Promise<DiscoveredFeedSource> {
   const {
     url,
     proxyBaseUrl,
     requestedUseProxy = false,
     allowProxyFallback = true,
+    authorization,
+    cookie,
+    userAgent,
   } = input;
+  const hasSensitiveAuthHeaders = Boolean(authorization || cookie);
+  const effectiveProxyBaseUrl = hasSensitiveAuthHeaders
+    ? undefined
+    : proxyBaseUrl;
+  const authFetchOptions = {
+    ...(authorization ? { authorization } : {}),
+    ...(cookie ? { cookie } : {}),
+    ...(userAgent ? { userAgent } : {}),
+  };
   const overallDeadline = AbortSignal.timeout(DISCOVERY_OVERALL_TIMEOUT_MS);
   const nextAttemptDeadline = () =>
     AbortSignal.any([
@@ -563,22 +578,24 @@ export async function discoverAndValidateFeedSource(input: {
 
   if (isRedditUrl(url)) {
     const redditSource = normalizeRedditUrl(url);
-    let useProxy = Boolean(requestedUseProxy && proxyBaseUrl);
+    let useProxy = Boolean(requestedUseProxy && effectiveProxyBaseUrl);
     let autoEnabledProxy = false;
     let validation = await fetchRedditSource(redditSource, {
-      proxyBaseUrl: useProxy ? proxyBaseUrl : undefined,
+      proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
       deadline: nextAttemptDeadline(),
+      ...authFetchOptions,
     });
     if (
       !validation.success &&
       !useProxy &&
       allowProxyFallback &&
-      proxyBaseUrl &&
+      effectiveProxyBaseUrl &&
       !overallDeadline.aborted
     ) {
       const proxied = await fetchRedditSource(redditSource, {
-        proxyBaseUrl,
+        proxyBaseUrl: effectiveProxyBaseUrl,
         deadline: nextAttemptDeadline(),
+        ...authFetchOptions,
       });
       if (proxied.success) {
         validation = proxied;
@@ -615,21 +632,23 @@ export async function discoverAndValidateFeedSource(input: {
     };
   }
 
-  let useProxy = Boolean(requestedUseProxy && proxyBaseUrl);
+  let useProxy = Boolean(requestedUseProxy && effectiveProxyBaseUrl);
   let autoEnabledProxy = false;
   const canFallbackToProxy = Boolean(
-    !useProxy && allowProxyFallback && proxyBaseUrl,
+    !useProxy && allowProxyFallback && effectiveProxyBaseUrl,
   );
   let result = await fetchFeed(url, {
     discover: true,
-    proxyBaseUrl: useProxy ? proxyBaseUrl : undefined,
+    proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
     deadline: canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
+    ...authFetchOptions,
   });
   if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
     const proxied = await fetchFeed(url, {
       discover: true,
-      proxyBaseUrl,
+      proxyBaseUrl: effectiveProxyBaseUrl,
       deadline: nextAttemptDeadline(),
+      ...authFetchOptions,
     });
     if (proxied.success) {
       result = proxied;

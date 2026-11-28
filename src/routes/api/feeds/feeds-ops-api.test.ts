@@ -691,4 +691,146 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
   });
+
+  it('preserves saved secrets when blank, replaces or clears each secret independently, resets error counters, queues refresh, and redacts secrets in PATCH /api/feeds/[id]', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { protectFeedSecret, revealFeedSecret } =
+      await import('#lib/server/feed-auth.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, error_count, last_error, last_fetch_status,
+        auth_username, auth_password, cookie_header, user_agent,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 4, 'HTTP 401 Unauthorized', 'error', ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'feed-secrets',
+      'https://members.example.com/rss',
+      'Members Feed',
+      'alice',
+      protectFeedSecret('initial-pass'),
+      protectFeedSecret('sid=initial-cookie'),
+      'InitialUA/1.0',
+      now,
+      now,
+    );
+
+    // 1. Keeping password and cookie inputs blank/omitted preserves saved secrets while updating non-secret settings
+    const keepRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          category: 'VIP',
+          auth_username: 'alice',
+          auth_password: '',
+          cookie_header: '',
+          user_agent: 'InitialUA/1.0',
+        },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(keepRes.status).toBe(200);
+    const keepBody = await keepRes.json();
+    expect(keepBody.feed).toMatchObject({
+      category: 'VIP',
+      auth_username: 'alice',
+      has_auth_password: true,
+      has_cookie_header: true,
+      user_agent: 'InitialUA/1.0',
+      // Unchanged auth/headers should not reset error_count yet
+      error_count: 4,
+    });
+    expect('auth_password' in keepBody.feed).toBe(false);
+    expect('cookie_header' in keepBody.feed).toBe(false);
+    expect(JSON.stringify(keepBody)).not.toContain('initial-pass');
+    expect(JSON.stringify(keepBody)).not.toContain('v1:');
+
+    const afterKeep = db
+      .prepare('SELECT auth_password, cookie_header FROM feeds WHERE id = ?')
+      .get('feed-secrets') as { auth_password: string; cookie_header: string };
+    expect(revealFeedSecret(afterKeep.auth_password)).toBe('initial-pass');
+    expect(revealFeedSecret(afterKeep.cookie_header)).toBe(
+      'sid=initial-cookie',
+    );
+
+    // 2. Replacing password alone preserves cookie, resets error_count & last_error, and queues a forced refresh
+    pollerMocks.wakePoller.mockClear();
+    const replacePassRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { auth_password: 'rotated-pass' },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(replacePassRes.status).toBe(200);
+    const replacePassBody = await replacePassRes.json();
+    expect(replacePassBody.feed).toMatchObject({
+      has_auth_password: true,
+      has_cookie_header: true,
+      error_count: 0,
+      last_error: null,
+    });
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+    const queuedAfterRotate = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'feed-secrets'",
+      )
+      .pluck()
+      .get();
+    expect(queuedAfterRotate).toBe(1);
+
+    const afterRotate = db
+      .prepare('SELECT auth_password, cookie_header FROM feeds WHERE id = ?')
+      .get('feed-secrets') as { auth_password: string; cookie_header: string };
+    expect(revealFeedSecret(afterRotate.auth_password)).toBe('rotated-pass');
+    expect(revealFeedSecret(afterRotate.cookie_header)).toBe(
+      'sid=initial-cookie',
+    );
+
+    // 3. Clearing cookie independently via null keeps password intact
+    const clearCookieRes = await PATCH(
+      requestEvent('PATCH', { cookie_header: null }, { id: 'feed-secrets' }),
+    );
+    expect(clearCookieRes.status).toBe(200);
+    const clearCookieBody = await clearCookieRes.json();
+    expect(clearCookieBody.feed).toMatchObject({
+      has_auth_password: true,
+      has_cookie_header: false,
+    });
+
+    // 4. Clearing password independently via clear_auth_password: true
+    db.prepare(
+      "UPDATE feeds SET error_count = 2, last_error = 'HTTP 403' WHERE id = 'feed-secrets'",
+    ).run();
+    const clearPassRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { clear_auth_password: true, user_agent: 'UpdatedUA/2.0' },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(clearPassRes.status).toBe(200);
+    const clearPassBody = await clearPassRes.json();
+    expect(clearPassBody.feed).toMatchObject({
+      has_auth_password: false,
+      has_cookie_header: false,
+      user_agent: 'UpdatedUA/2.0',
+      error_count: 0,
+      last_error: null,
+    });
+
+    // 5. Rejects CR/LF or oversized headers in PATCH with HTTP 400
+    const badPatch = await PATCH(
+      requestEvent(
+        'PATCH',
+        { cookie_header: 'sid=1\r\nX-Evil: 1' },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(badPatch.status).toBe(400);
+    expect((await badPatch.json()).field).toBe('cookie_header');
+  });
 });

@@ -588,4 +588,120 @@ describe('Feed Fetcher', () => {
     expect(maxInFlight).toBeLessThanOrEqual(4);
     expect(maxInFlight).toBeGreaterThan(1);
   });
+
+  it('sends Basic Authorization, Cookie, and User-Agent headers to authenticate HTTP 401 feeds and bypass HTTP 403 bot filters', async () => {
+    const expectedAuth = `Basic ${Buffer.from('reader:secret-pass', 'utf8').toString('base64')}`;
+    const fetchMock = vi.fn(
+      async (_input: string | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        if (headers.get('user-agent') !== 'CustomFeedBot/2.0') {
+          return new Response('Forbidden bot filter', { status: 403 });
+        }
+        if (
+          headers.get('authorization') !== expectedAuth ||
+          headers.get('cookie') !== 'session=valid-token'
+        ) {
+          return new Response('Unauthorized', {
+            status: 401,
+            headers: { 'www-authenticate': 'Basic realm="Members"' },
+          });
+        }
+        return new Response(
+          '<rss version="2.0"><channel><title>Authenticated Feed</title><item><title>Protected Story</title><link>https://example.com/p/1</link></item></channel></rss>',
+          { headers: { 'content-type': 'application/rss+xml' } },
+        );
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchFeed } = await import('./fetcher');
+
+    // Without custom User-Agent -> 403
+    const blocked = await fetchFeed('https://example.com/private.xml');
+    expect(blocked.success).toBe(false);
+    expect(blocked.httpStatus).toBe(403);
+
+    // With User-Agent but without Basic Auth -> 401
+    const unauth = await fetchFeed('https://example.com/private.xml', {
+      userAgent: 'CustomFeedBot/2.0',
+    });
+    expect(unauth.success).toBe(false);
+    expect(unauth.httpStatus).toBe(401);
+
+    // With User-Agent, Authorization, and Cookie -> 200
+    const authed = await fetchFeed('https://example.com/private.xml', {
+      authorization: expectedAuth,
+      cookie: 'session=valid-token',
+      userAgent: 'CustomFeedBot/2.0',
+    });
+    expect(authed.success).toBe(true);
+    expect(authed.title).toBe('Authenticated Feed');
+    expect(authed.items).toHaveLength(1);
+  });
+
+  it('forwards Authorization and Cookie only to same-origin HTML autodiscovery candidates while keeping User-Agent on cross-origin candidates', async () => {
+    const seenRequests: Array<{
+      url: string;
+      authorization: string | null;
+      cookie: string | null;
+      userAgent: string | null;
+    }> = [];
+
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const target = String(input);
+      const headers = new Headers(init?.headers);
+      seenRequests.push({
+        url: target,
+        authorization: headers.get('authorization'),
+        cookie: headers.get('cookie'),
+        userAgent: headers.get('user-agent'),
+      });
+
+      if (target === 'https://members.example.com/') {
+        return new Response(
+          `<!doctype html><html><head>
+            <link rel="alternate" type="application/rss+xml" title="Same Origin" href="/member-feed.xml">
+            <link rel="alternate" type="application/rss+xml" title="CDN Mirror" href="https://cdn.other.example/public-feed.xml">
+          </head></html>`,
+          { headers: { 'content-type': 'text/html' } },
+        );
+      }
+      return new Response(
+        `<rss version="2.0"><channel><title>${target}</title></channel></rss>`,
+        { headers: { 'content-type': 'application/rss+xml' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://members.example.com/', {
+      discover: true,
+      authorization: 'Basic dXNlcjpwYXNz',
+      cookie: 'sid=secret',
+      userAgent: 'CustomUA/3.0',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.discoveredFeeds).toHaveLength(2);
+
+    const sameOriginReq = seenRequests.find(
+      (r) => r.url === 'https://members.example.com/member-feed.xml',
+    );
+    expect(sameOriginReq).toEqual({
+      url: 'https://members.example.com/member-feed.xml',
+      authorization: 'Basic dXNlcjpwYXNz',
+      cookie: 'sid=secret',
+      userAgent: 'CustomUA/3.0',
+    });
+
+    const crossOriginReq = seenRequests.find(
+      (r) => r.url === 'https://cdn.other.example/public-feed.xml',
+    );
+    expect(crossOriginReq).toEqual({
+      url: 'https://cdn.other.example/public-feed.xml',
+      authorization: null,
+      cookie: null,
+      userAgent: 'CustomUA/3.0',
+    });
+  });
 });

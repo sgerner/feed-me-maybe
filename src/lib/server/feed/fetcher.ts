@@ -648,6 +648,9 @@ export async function fetchFeed(
     proxyBaseUrl?: string;
     discover?: boolean;
     deadline?: AbortSignal;
+    authorization?: string;
+    cookie?: string;
+    userAgent?: string;
   } = {},
 ): Promise<FetchResult> {
   try {
@@ -679,7 +682,7 @@ export async function fetchFeed(
       ? AbortSignal.any([overallDeadline, AbortSignal.timeout(15000)])
       : overallDeadline;
     const headers: Record<string, string> = {
-      'User-Agent': 'FeedMeMaybe/1.0 RSS Reader',
+      'User-Agent': options.userAgent?.trim() || 'FeedMeMaybe/1.0 RSS Reader',
       Accept:
         'application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml' +
         (options.discover
@@ -687,6 +690,12 @@ export async function fetchFeed(
           : ''),
     };
 
+    if (options.authorization) {
+      headers['Authorization'] = options.authorization;
+    }
+    if (options.cookie) {
+      headers['Cookie'] = options.cookie;
+    }
     if (options.etag) {
       headers['If-None-Match'] = options.etag;
     }
@@ -808,6 +817,14 @@ export async function fetchFeed(
         };
       }
 
+      const initialOriginMatches = (() => {
+        try {
+          return new URL(finalUrl).origin === parsedUrl.origin;
+        } catch {
+          return false;
+        }
+      })();
+
       const settledCandidates = await mapWithConcurrency(
         candidates,
         MAX_CONCURRENT_DISCOVERY_FETCHES,
@@ -817,9 +834,25 @@ export async function fetchFeed(
             overallDeadline,
             AbortSignal.timeout(15000),
           ]);
+          const forwardSensitiveHeaders =
+            initialOriginMatches &&
+            (() => {
+              try {
+                return new URL(candidate.url).origin === parsedUrl.origin;
+              } catch {
+                return false;
+              }
+            })();
           const candidateResult = await fetchFeed(candidate.url, {
             deadline: candidateDeadline,
             proxyBaseUrl: options.proxyBaseUrl,
+            ...(options.userAgent ? { userAgent: options.userAgent } : {}),
+            ...(forwardSensitiveHeaders && options.authorization
+              ? { authorization: options.authorization }
+              : {}),
+            ...(forwardSensitiveHeaders && options.cookie
+              ? { cookie: options.cookie }
+              : {}),
           });
           if (!candidateResult.success || !candidateResult.subscriptionUrl) {
             return null;

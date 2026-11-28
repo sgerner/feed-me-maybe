@@ -37,6 +37,10 @@ describe('Database initialization', () => {
       expect.arrayContaining([
         expect.objectContaining({ name: 'fetch_full_text' }),
         expect.objectContaining({ name: 'css_selector' }),
+        expect.objectContaining({ name: 'auth_username' }),
+        expect.objectContaining({ name: 'auth_password' }),
+        expect.objectContaining({ name: 'cookie_header' }),
+        expect.objectContaining({ name: 'user_agent' }),
       ]),
     );
 
@@ -102,7 +106,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",

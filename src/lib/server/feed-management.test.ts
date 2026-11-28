@@ -241,4 +241,64 @@ describe('feed management', () => {
       spy.mockRestore();
     }
   });
+
+  it('skips external proxy fallback when Authorization or Cookie headers exist while allowing proxy with User-Agent only', async () => {
+    const fetcher = await import('#lib/server/feed/fetcher.ts');
+    const { vi } = await import('vitest');
+    const spy = vi
+      .spyOn(fetcher, 'fetchFeed')
+      .mockResolvedValue({ success: false, items: [], error: 'HTTP 401' });
+
+    try {
+      const { discoverAndValidateFeedSource } =
+        await import('./feed-management');
+
+      // Sensitive Authorization header skips proxy fallback (only 1 direct call)
+      const withAuth = await discoverAndValidateFeedSource({
+        url: 'https://members.example.com/feed.xml',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+        authorization: 'Basic dXNlcjpwYXNz',
+        userAgent: 'CustomUA/1.0',
+      });
+      expect(withAuth.ok).toBe(false);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenLastCalledWith(
+        'https://members.example.com/feed.xml',
+        expect.objectContaining({
+          proxyBaseUrl: undefined,
+          authorization: 'Basic dXNlcjpwYXNz',
+          userAgent: 'CustomUA/1.0',
+        }),
+      );
+
+      spy.mockClear();
+
+      // Sensitive Cookie header skips proxy fallback (only 1 direct call)
+      await discoverAndValidateFeedSource({
+        url: 'https://members.example.com/feed.xml',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+        cookie: 'sid=abc',
+      });
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      spy.mockClear();
+
+      // User-Agent alone still falls back to proxy on direct failure (2 calls)
+      await discoverAndValidateFeedSource({
+        url: 'https://members.example.com/feed.xml',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+        userAgent: 'CustomUA/1.0',
+      });
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(spy).toHaveBeenLastCalledWith(
+        'https://members.example.com/feed.xml',
+        expect.objectContaining({
+          proxyBaseUrl: 'https://proxy.example.workers.dev',
+          userAgent: 'CustomUA/1.0',
+        }),
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
