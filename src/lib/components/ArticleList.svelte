@@ -66,6 +66,7 @@
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
+    getCachedHistoryArticles,
     matchesOfflineVisibility,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
@@ -98,9 +99,11 @@
     feed_open_mode?: string | null;
     feed_url?: string | null;
     read?: boolean | null;
+    read_at?: number | null;
     feed_site_url?: string | null;
     saved?: boolean | null;
     hidden?: boolean | null;
+    hide_on_open?: boolean | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
   };
@@ -120,6 +123,7 @@
     onLiveArticleVisibilityChanged,
     onSnapshotCountDelta,
     savedOnly = false,
+    historyOnly = false,
     feedbackMode = 'standard',
     emptyTitle,
     emptyMessage,
@@ -144,6 +148,7 @@
     ) => void;
     onSnapshotCountDelta?: (delta: number) => void;
     savedOnly?: boolean;
+    historyOnly?: boolean;
     feedbackMode?: 'standard' | 'boost';
     emptyTitle?: string;
     emptyMessage?: string;
@@ -286,7 +291,8 @@
     const globalMode = pageStore.data.globalSettings?.articleOpenMode || 'app';
     const hideOnOpen = Boolean(pageStore.data.globalSettings?.hideOnOpen);
     const mode = forceTab ? 'tab' : article.feed_open_mode || globalMode;
-    const shouldMarkOpened = !savedOnly && (mode === 'tab' || hideOnOpen);
+    const shouldMarkOpened =
+      !savedOnly && !historyOnly && (mode === 'tab' || hideOnOpen);
     const articleIndex = shouldMarkOpened
       ? articles.findIndex((a: Article) => a.id === article.id)
       : -1;
@@ -595,7 +601,12 @@
   // Keep the most recently rendered library available for a fast, private
   // offline reopen. The cache module bounds and account-scopes the records.
   $effect(() => {
-    if (typeof window === 'undefined' || !pageStore.data.sessionId || savedOnly)
+    if (
+      typeof window === 'undefined' ||
+      !pageStore.data.sessionId ||
+      savedOnly ||
+      historyOnly
+    )
       return;
     void cacheArticles(offlineScope(), articles.slice(0, 150)).catch(
       (error) => {
@@ -643,10 +654,14 @@
     const visibleArticleIds = needsVisibilityContext
       ? getVisibleArticleContext(articleId)
       : undefined;
+    const isHistoryView = historyOnly || pageStore.url.pathname === '/history';
     const shouldRemove =
       (type === 'unsave' && savedOnly) ||
+      (type === 'unread' && isHistoryView) ||
       (!savedOnly &&
-        (type === 'hide' || type === 'thumbs_down' || type === 'boost')) ||
+        (type === 'hide' ||
+          type === 'thumbs_down' ||
+          (!isHistoryView && type === 'boost'))) ||
       (type === 'read' && pageStore.url.pathname === '/inbox');
     const previousRead = previousArticle?.read;
     const previousReaction = previousArticle
@@ -692,7 +707,15 @@
 
     if ((type === 'read' || type === 'unread') && previousArticle) {
       articles = articles.map((a: Article) =>
-        a.id === articleId ? { ...a, read: type === 'read' } : a,
+        a.id === articleId
+          ? {
+              ...a,
+              read: type === 'read',
+              ...(type === 'unread' && a.hide_on_open && !a.thumbs_down
+                ? { hidden: false, hide_on_open: false }
+                : {}),
+            }
+          : a,
       );
     }
 
@@ -1018,17 +1041,22 @@
 
   async function appendCachedFallbackArticles(): Promise<boolean> {
     try {
-      const cached = await getCachedArticles(offlineScope(), {
-        limit: 150,
-        savedOnly,
-      });
+      const cached = historyOnly
+        ? await getCachedHistoryArticles(offlineScope())
+        : await getCachedArticles(offlineScope(), {
+            limit: 150,
+            savedOnly,
+          });
       const unreadOnly = loadMoreSearchParams.unread === '1';
       const seen = new SvelteSet(
         articles.map((article: Article) => article.id),
       );
       const matching = cached.filter((article) => {
         if (seen.has(article.id)) return false;
-        if (!savedOnly && !matchesOfflineVisibility(article)) return false;
+        if (!savedOnly && !historyOnly && !matchesOfflineVisibility(article))
+          return false;
+        if (historyOnly && !matchesOfflineVisibility(article, 'history'))
+          return false;
         if (feedId && article.feed_id !== feedId) return false;
         if (unreadOnly && article.read === true) return false;
         seen.add(article.id);
@@ -1265,8 +1293,10 @@
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
       if (!updated?.id) return;
       const isInbox = pageStore.url.pathname === '/inbox';
+      const isHistory = historyOnly || pageStore.url.pathname === '/history';
       if (
-        (!savedOnly && (updated.hidden || updated.thumbs_down)) ||
+        (!savedOnly && !isHistory && (updated.hidden || updated.thumbs_down)) ||
+        (isHistory && !matchesOfflineVisibility(updated, 'history')) ||
         (savedOnly && !updated.saved) ||
         (isInbox && updated.read)
       ) {
@@ -1277,8 +1307,10 @@
             ? {
                 ...item,
                 read: updated.read,
+                read_at: updated.read_at ?? item.read_at,
                 saved: updated.saved,
                 hidden: updated.hidden,
+                hide_on_open: updated.hide_on_open ?? item.hide_on_open,
                 thumbs_down: updated.thumbs_down,
               }
             : item,
@@ -1672,7 +1704,9 @@
       {@const isPending = Boolean(pendingArticleIds[article.id])}
       {@const swipeOffset =
         activeSwipeId === article.id ? activeSwipeOffset : 0}
-      {@const articleDate = article.published_at || article.fetched_at}
+      {@const articleDate = historyOnly
+        ? article.read_at || article.published_at || article.fetched_at
+        : article.published_at || article.fetched_at}
       {@const highlightedSummary = getHighlightedExcerpt(article)}
       {@const formattedSummary =
         highlightedSummary ||

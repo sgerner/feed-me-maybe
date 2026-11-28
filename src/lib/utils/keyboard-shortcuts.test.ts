@@ -242,6 +242,7 @@ describe('keyboard-shortcuts utilities', () => {
     const routes = {
       a: '/',
       u: '/inbox',
+      h: '/history',
       b: '/saved',
       d: '/digest',
       f: '/feeds',
@@ -262,6 +263,11 @@ describe('keyboard-shortcuts utilities', () => {
       expect(second.preventDefault).toHaveBeenCalledOnce();
       expect(second.defaultPrevented).toBe(true);
       expect(tracker.isPending()).toBe(false);
+
+      tracker.handleKeydown(createKeyEvent('g'));
+      const historyKey = createKeyEvent('h');
+      expect(tracker.handleKeydown(historyKey)).toBe('/history');
+      expect(historyKey.preventDefault).toHaveBeenCalledOnce();
     });
 
     it('expires pending g chords after 1000ms without preventing downstream single-key handlers', () => {

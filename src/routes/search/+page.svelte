@@ -31,7 +31,9 @@
     feed_url?: string | null;
     saved?: boolean | null;
     read?: boolean | null;
+    read_at?: number | null;
     hidden?: boolean | null;
+    hide_on_open?: boolean | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
   };
@@ -190,10 +192,15 @@
         (article.feed_url as string | null) ??
         null,
       read: Boolean(article.read),
+      read_at:
+        (article.readAt as number | null) ??
+        (article.read_at as number | null) ??
+        null,
       saved: Boolean(article.saved),
       hidden: Boolean(article.hidden),
-      thumbs_up: Boolean(article.thumbsUp),
-      thumbs_down: Boolean(article.thumbsDown),
+      hide_on_open: Boolean(article.hide_on_open),
+      thumbs_up: Boolean(article.thumbsUp ?? article.thumbs_up),
+      thumbs_down: Boolean(article.thumbsDown ?? article.thumbs_down),
     };
   }
 
@@ -362,7 +369,7 @@
       if (httpErrorMessage === null) {
         const cached = await getCachedArticles(
           String(pageStore.data.userId || 'admin'),
-          { limit: 150 },
+          { limit: 250 },
         ).catch(() => []);
         if (sequence !== searchSequence) return;
         const term = searchText.toLowerCase();
@@ -370,9 +377,13 @@
           const visibilityFilter =
             searchFilter === 'hidden' || searchFilter === 'rejected'
               ? searchFilter
-              : 'visible';
+              : searchFilter === 'unread'
+                ? 'visible'
+                : 'searchable';
           const stateMatches =
-            matchesOfflineVisibility(article, visibilityFilter) &&
+            (searchFilter === 'saved'
+              ? article.saved === true
+              : matchesOfflineVisibility(article, visibilityFilter)) &&
             (searchFilter === 'all' ||
               (searchFilter === 'unread' && article.read !== true) ||
               (searchFilter === 'saved' && article.saved === true) ||
@@ -385,6 +396,15 @@
             .toLowerCase()
             .includes(term);
         });
+        if (searchFilter === 'read' && (!term || requestedSort === 'recent')) {
+          filtered.sort((left, right) => {
+            const leftRead =
+              left.read_at ?? left.updatedAt ?? left.fetched_at ?? 0;
+            const rightRead =
+              right.read_at ?? right.updatedAt ?? right.fetched_at ?? 0;
+            return rightRead - leftRead || right.id.localeCompare(left.id);
+          });
+        }
         articles = filtered.map((article) =>
           toListArticle(article as unknown as Record<string, unknown>),
         );

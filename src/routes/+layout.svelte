@@ -468,6 +468,7 @@
     a: '/',
     u: '/inbox',
     b: '/saved',
+    h: '/history',
     d: '/digest',
     f: '/feeds',
     s: '/settings',
@@ -553,6 +554,7 @@
     { href: '/inbox', label: 'Unread' },
     { href: '/search', label: 'Search' },
     { href: '/saved', label: 'Saved' },
+    { href: '/history', label: 'History' },
     { href: '/digest', label: 'Briefing' },
     { href: '/feeds', label: 'Feeds' },
   ];
@@ -837,6 +839,21 @@
       stroke-linecap="round"
       stroke-linejoin="round"
       ><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg
+    >
+  {:else if href === '/history'}
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      ><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /><path
+        d="M12 7v5l3 2"
+      /></svg
     >
   {:else if href === '/digest'}
     <svg

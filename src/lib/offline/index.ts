@@ -3,10 +3,12 @@ export {
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
+  cacheHistoryArticles,
   cacheSavedArticles,
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
+  getCachedHistoryArticles,
   reconcileCachedFeed,
 } from './store';
 export {

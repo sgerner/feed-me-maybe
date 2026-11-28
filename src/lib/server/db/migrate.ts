@@ -752,6 +752,17 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 14,
+    name: 'articles_read_order_index',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_read_order
+          ON articles(COALESCE(read_at, updated_at, fetched_at) DESC, id DESC)
+          WHERE read = 1;
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -900,6 +911,9 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_saved_order ON articles(COALESCE(saved_at, updated_at, fetched_at) DESC, id DESC) WHERE saved = 1',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_read_order ON articles(COALESCE(read_at, updated_at, fetched_at) DESC, id DESC) WHERE read = 1',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_effective_publication ON articles(COALESCE(published_at, fetched_at))',

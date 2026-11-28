@@ -2,6 +2,7 @@ import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
+import { listHistoryArticles } from '#lib/server/history.ts';
 import {
   parseArticleSort,
   queryGlobalArticleRanking,
@@ -20,6 +21,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   );
   const feedId = url.searchParams.get('feedId');
   const unreadOnly = url.searchParams.get('unread') === '1';
+  const historyOnly = url.searchParams.get('history') === '1';
   const sort = parseArticleSort(url.searchParams.get('sort'));
   const requestedIds = url.searchParams.getAll('id');
   const isArticleIdRequest = requestedIds.length > 0;
@@ -53,6 +55,21 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     rawSnapshotAt && /^\d{1,13}$/.test(rawSnapshotAt)
       ? Number(rawSnapshotAt)
       : undefined;
+
+  if (historyOnly && !isArticleIdRequest) {
+    return Response.json(
+      listHistoryArticles({
+        page,
+        limit,
+        offset: effectiveOffset,
+        snapshotAt:
+          snapshotAt !== undefined && Number.isSafeInteger(snapshotAt)
+            ? snapshotAt
+            : undefined,
+        excludeIds,
+      }),
+    );
+  }
 
   if (feedId && !isArticleIdRequest) {
     return Response.json({

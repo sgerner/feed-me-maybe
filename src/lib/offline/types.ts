@@ -11,6 +11,7 @@ export const OFFLINE_CACHE_VERSION = 'v1';
 export const DEFAULT_OFFLINE_LIMITS = {
   articles: 150,
   savedArticles: 100,
+  historyArticles: 50,
   digests: 8,
 } as const;
 
@@ -54,8 +55,11 @@ export interface OfflineArticle {
   feed_enabled?: boolean | number | null;
   cleared_at?: number | null;
   read?: boolean | null;
+  read_at?: number | null;
   saved?: boolean | null;
   hidden?: boolean | null;
+  hide_on_open?: boolean | null;
+  history_cached?: boolean | null;
   thumbs_up?: boolean | null;
   thumbs_down?: boolean | null;
   heuristic_score?: number | null;
@@ -106,12 +110,14 @@ export interface OfflineMutation {
 export interface OfflineStorageLimits {
   articles?: number;
   savedArticles?: number;
+  historyArticles?: number;
   digests?: number;
 }
 
 export interface OfflineLibrarySnapshot {
   articles?: OfflineArticle[];
   savedArticles?: OfflineArticle[];
+  historyArticles?: OfflineArticle[];
   digests?: OfflineDigest[];
 }
 

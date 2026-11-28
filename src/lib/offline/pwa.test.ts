@@ -54,6 +54,7 @@ describe('offline PWA contract', () => {
     expect(serviceWorker).toContain("'sync'");
     expect(serviceWorker).toContain("request.mode === 'navigate'");
     expect(serviceWorker).toContain("matchPrecache('/offline')");
+    expect(serviceWorker).toContain("routePath !== '/history'");
     expect(serviceWorker).toContain('return await fetch(request)');
     expect(serviceWorker).toContain('PRIVATE_CACHE_NAMES.includes(name)');
     expect(serviceWorker).not.toContain('startsWith(PRIVATE_CACHE_PREFIX)');
@@ -73,6 +74,7 @@ describe('offline PWA contract', () => {
     expect(offlinePage).toContain('heading.textContent = article.title');
     expect(offlinePage).toContain('<a href="/">All</a>');
     expect(offlinePage).toContain('<a href="/inbox">Unread</a>');
+    expect(offlinePage).toContain('<a href="/history">History</a>');
     expect(offlinePage).toContain('<a href="/search">Search</a>');
     expect(offlinePage).toContain('<a href="/saved">Saved</a>');
     expect(offlinePage).toContain('<a href="/digest">Briefing</a>');

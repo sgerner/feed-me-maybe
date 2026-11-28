@@ -1,4 +1,8 @@
 import { getDb } from '#lib/server/db/index.ts';
+import {
+  buildPureHideOnOpenWhereClause,
+  readOrderExpression,
+} from '#lib/server/history.ts';
 
 export const DEFAULT_SEARCH_LIMIT = 25;
 export const MAX_SEARCH_LIMIT = 100;
@@ -307,6 +311,13 @@ function dateExpression(): string {
   return 'COALESCE(a.published_at, a.fetched_at)';
 }
 
+function sortDateExpression(parsed: ParsedSearchQuery): string {
+  if (parsed.filters.read && !parsed.filters.unread) {
+    return readOrderExpression('a');
+  }
+  return dateExpression();
+}
+
 type QueryParts = {
   from: string;
   where: string;
@@ -377,10 +388,14 @@ function buildQueryParts(
   if (!filters.feed && !filters.saved && !filters.hidden && !filters.rejected) {
     where.push('f.enabled = 1');
   }
-  // Hidden articles are discoverable through an explicit state filter, and
-  // saved bookmarks remain findable under is:saved even if previously hidden.
+  // Hidden articles are discoverable through an explicit state filter,
+  // saved bookmarks remain findable under is:saved even if previously hidden,
+  // and read stories hidden solely via automatic hide_on_open remain searchable
+  // in default keyword and is:read queries.
   if (!filters.hidden && !filters.rejected && !filters.saved) {
-    where.push('a.hidden = 0');
+    where.push(
+      `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
+    );
   }
   if (filters.hidden) where.push('a.hidden = 1');
   if (filters.rejected) where.push('(a.rejected = 1 OR a.thumbs_down = 1)');
@@ -553,7 +568,7 @@ export function searchArticles(
     ? options.sort || 'relevance'
     : 'recent';
   const limit = limitValue(options.limit);
-  const expression = dateExpression();
+  const expression = sortDateExpression(parsed);
   const cursorParts: string[] = [];
   const cursorParams: Array<string | number> = [];
 
@@ -611,7 +626,8 @@ export function searchArticles(
                   snippet(article_search, 4, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS content_highlight,
                   highlight(article_search, 5, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS feed_title_highlight,
                   highlight(article_search, 6, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS category_highlight,
-                  m.relevance AS relevance
+                  m.relevance AS relevance,
+                  m.effective_date AS effective_date
            FROM matched m
            JOIN articles a ON a.rowid = m.article_rowid
            JOIN feeds f ON f.id = a.feed_id
@@ -643,7 +659,8 @@ export function searchArticles(
                   NULL AS content_highlight,
                   NULL AS feed_title_highlight,
                   NULL AS category_highlight,
-                  ${sort === 'relevance' ? '0.0' : 'NULL'} AS relevance
+                  ${sort === 'relevance' ? '0.0' : 'NULL'} AS relevance,
+                  m.effective_date AS effective_date
            FROM matched m
            JOIN articles a ON a.rowid = m.article_rowid
            JOIN feeds f ON f.id = a.feed_id
@@ -664,7 +681,9 @@ export function searchArticles(
       ? encodeCursor({
           sort,
           rank: sort === 'relevance' ? Number(last.relevance ?? 0) : undefined,
-          timestamp: Number(last.published_at ?? last.fetched_at ?? 0),
+          timestamp: Number(
+            last.effective_date ?? last.published_at ?? last.fetched_at ?? 0,
+          ),
           id: String(last.id),
         })
       : null;
@@ -699,7 +718,7 @@ export function findSearchNeighbors(
       return { previous: null, next: null };
     }
 
-    const expression = dateExpression();
+    const expression = sortDateExpression(parsed);
     const db = getDb();
     const row = parts.hasPositiveFts
       ? (db

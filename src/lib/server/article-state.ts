@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  hasPureHideOnOpen,
+  markHideOnOpenInteractionsUndone,
+} from '#lib/server/history.ts';
+import {
   refreshRankingAfterFeedback,
   refreshRankingAfterProfileMutation,
   refreshRankingAfterReversal,
@@ -763,6 +767,17 @@ export function applyArticleState(
         stateTimestamp,
         input.patch,
       );
+      const clearAutoHideOnUnread =
+        (input.action === 'unread' ||
+          (input.action === 'state_change' &&
+            input.patch?.read === false &&
+            input.patch?.hidden === undefined)) &&
+        before.hidden &&
+        hasPureHideOnOpen(articleId);
+      if (clearAutoHideOnUnread) {
+        next.hidden = false;
+        next.hiddenAt = null;
+      }
       // A model or hide-on-open may already have set hidden=1. A user's
       // explicit Hide still needs a reversible state change so its preference
       // delta and heuristic penalty are recorded independently.
@@ -790,6 +805,9 @@ export function applyArticleState(
           now,
           articleId,
         );
+        if (clearAutoHideOnUnread) {
+          markHideOnOpenInteractionsUndone(articleId, now, operationId);
+        }
       }
       // Compatibility triggers can fill missing timestamps on older rows.
       const after = changed ? getState(articleId) : before;
@@ -1095,12 +1113,13 @@ function restoreInteractionsUndoneBy(
     delete metadata.undo_operation_id;
     const type = row.interaction_type;
     if (
-      type === 'hide' ||
-      type === 'thumbs_down' ||
-      type === 'save' ||
-      type === 'read' ||
-      type === 'thumbs_up' ||
-      type === 'boost'
+      !metadata.auto &&
+      (type === 'hide' ||
+        type === 'thumbs_down' ||
+        type === 'save' ||
+        type === 'read' ||
+        type === 'thumbs_up' ||
+        type === 'boost')
     ) {
       const deltas: PreferenceMemoryDelta[] = [];
       for (const key of updatePreferenceMemoryFromInteraction(

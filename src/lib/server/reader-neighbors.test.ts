@@ -506,4 +506,100 @@ describe('stream-aware reader server neighbors', () => {
       expect(result.returnPath).toBe('/');
     }
   });
+
+  it('resolves /history neighbors in descending read-time order including pure hide_on_open items and sets returnPath to /history', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { recordInteraction } = await import('./interactions');
+    const { applyArticleState } = await import('./article-state');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+
+    const feedA = insertTestFeed(db, { id: 'hist-feed-a', now });
+    const feedB = insertTestFeed(db, { id: 'hist-feed-b', now });
+
+    insertTestArticle(db, {
+      id: 'hist-newest',
+      feedId: feedA,
+      title: 'Newest Read',
+      publishedAt: now - 50_000,
+      fetchedAt: now - 50_000,
+      read: 0,
+      now,
+    });
+    recordInteraction('hist-newest', 'open');
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 1_000,
+      'hist-newest',
+    );
+
+    insertTestArticle(db, {
+      id: 'hist-middle',
+      feedId: feedB,
+      title: 'Middle Read Marked With M',
+      publishedAt: now - 5_000,
+      fetchedAt: now - 5_000,
+      read: 1,
+      hidden: 0,
+      now,
+    });
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 3_000,
+      'hist-middle',
+    );
+
+    insertTestArticle(db, {
+      id: 'hist-oldest',
+      feedId: feedA,
+      title: 'Oldest Auto Hidden Read',
+      publishedAt: now - 2_000,
+      fetchedAt: now - 2_000,
+      read: 0,
+      now,
+    });
+    recordInteraction('hist-oldest', 'open');
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 5_000,
+      'hist-oldest',
+    );
+
+    // Manually hidden read story in between must be skipped
+    insertTestArticle(db, {
+      id: 'hist-manual-hidden',
+      feedId: feedB,
+      title: 'Skipped Manual Hide',
+      fetchedAt: now - 4_000,
+      read: 0,
+      now,
+    });
+    recordInteraction('hist-manual-hidden', 'open');
+    applyArticleState({
+      articleIds: ['hist-manual-hidden'],
+      action: 'hide',
+    });
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 2_000,
+      'hist-manual-hidden',
+    );
+
+    const middleLoad = (await load({
+      params: { id: 'hist-middle' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/hist-middle?mode=app&from=%2Fhistory',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+
+    expect(middleLoad.returnPath).toBe('/history');
+    expect(middleLoad.neighbors).toEqual({
+      previous: 'hist-newest',
+      next: 'hist-oldest',
+    });
+  });
 });

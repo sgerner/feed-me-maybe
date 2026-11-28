@@ -509,8 +509,18 @@
           feed_site_url: article.feed_site_url,
           feed_open_mode: article.feed_open_mode,
           read: state.read,
+          read_at: state.read
+            ? ((article.read_at as number | null | undefined) ??
+              existing?.read_at ??
+              Date.now())
+            : null,
           saved: state.saved,
           hidden: state.hidden,
+          hide_on_open: state.hidden && !explicitlyHidden && !state.thumbsDown,
+          history_cached:
+            state.read &&
+            !state.thumbsDown &&
+            (!state.hidden || !explicitlyHidden),
           thumbs_up: state.thumbsUp,
           thumbs_down: state.thumbsDown,
         },
@@ -1254,9 +1264,15 @@
     if (pendingAction) return;
     const targetArticleId = article.id;
     const prevRead = read;
+    const prevHidden = hidden;
     const nextAction: TriageAction = prevRead ? 'unread' : 'read';
+    const clearsAutoHide =
+      nextAction === 'unread' && prevHidden && !explicitlyHidden && !disliked;
     pendingAction = nextAction;
     read = !prevRead;
+    if (clearsAutoHide) {
+      hidden = false;
+    }
     try {
       const result = await executeArticleTriage({
         articleId: targetArticleId,
@@ -1265,12 +1281,13 @@
         onUndo: () => {
           if (article.id === targetArticleId) {
             read = prevRead;
+            hidden = prevHidden;
           }
           void cacheReaderState(
             {
               read: prevRead,
               saved,
-              hidden,
+              hidden: prevHidden,
               thumbsUp: liked,
               thumbsDown: disliked,
             },
@@ -1284,10 +1301,12 @@
         article.id === targetArticleId
       ) {
         read = result.after.read;
+        hidden = result.after.hidden;
       }
     } catch {
       if (article.id === targetArticleId) {
         read = prevRead;
+        hidden = prevHidden;
       }
       addToast(
         prevRead

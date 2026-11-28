@@ -565,4 +565,148 @@ describe('personal search engine', () => {
       searchArticles({ query: 'climate', sort: 'relevance' }).articles,
     ).toHaveLength(0);
   });
+
+  it('includes pure hide_on_open read stories in keyword and is:read searches and orders is:read by read_at DESC', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { applyArticleState } = await import('./article-state');
+    const { findSearchNeighbors, searchArticles } = await import('./search');
+    const db = getDb();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+
+    const insertReadCandidate = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, content, published_at, fetched_at, read, saved, hidden, thumbs_down, created_at, updated_at)
+       VALUES (?, 'feed-science', ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`,
+    );
+
+    // Older published_at, but opened most recently -> should rank #1 in is:read recent sort
+    insertReadCandidate.run(
+      'opened-recent-read',
+      'https://example.com/opened-recent',
+      'Quantum retrospection opened recently',
+      'Opened recently despite older publish date.',
+      'Deep quantum retrospection notes.',
+      now - 100_000,
+      now - 100_000,
+      now,
+      now,
+    );
+    recordInteraction('opened-recent-read', 'open');
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 500,
+      'opened-recent-read',
+    );
+
+    // Opened earlier -> should appear in keyword & is:read after opened-recent-read (and before article-climate at now - 2_000)
+    insertReadCandidate.run(
+      'opened-middle-read',
+      'https://example.com/opened-middle',
+      'Quantum field journal opened earlier',
+      'Opened earlier today.',
+      'Quantum field notes.',
+      now - 500,
+      now - 500,
+      now,
+      now,
+    );
+    recordInteraction('opened-middle-read', 'open');
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 1_200,
+      'opened-middle-read',
+    );
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 2_000,
+      'article-climate',
+    );
+
+    // Opened then manually hidden -> must remain excluded unless is:hidden
+    insertReadCandidate.run(
+      'opened-manual-hidden',
+      'https://example.com/opened-manual',
+      'Quantum manual hide after open',
+      'Manually hidden.',
+      'Quantum manual hide body.',
+      now - 800,
+      now - 800,
+      now,
+      now,
+    );
+    recordInteraction('opened-manual-hidden', 'open');
+    applyArticleState({
+      articleIds: ['opened-manual-hidden'],
+      action: 'hide',
+    });
+
+    // Preference-model hidden read article -> must remain excluded
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, content, published_at, fetched_at, read, read_at, saved, hidden, thumbs_down, created_at, updated_at)
+       VALUES ('model-hidden-read', 'feed-science', 'https://example.com/model-read', 'Quantum model hide', 'Model summary', 'Quantum model body', ?, ?, 1, ?, 0, 1, 0, ?, ?)`,
+    ).run(now - 300, now - 300, now - 300, now, now);
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-search-model-hide',
+      'model-hidden-read',
+      'hide',
+      now - 300,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+
+    // Default keyword search finds unread + pure hide_on_open read matches, excluding manual/model/rejected hides
+    const keywordResults = searchArticles({
+      query: 'quantum',
+      sort: 'recent',
+    });
+    expect(keywordResults.articles.map((a) => a.id)).toEqual(
+      expect.arrayContaining([
+        'article-quantum',
+        'opened-recent-read',
+        'opened-middle-read',
+      ]),
+    );
+    expect(keywordResults.articles.map((a) => a.id)).not.toEqual(
+      expect.arrayContaining([
+        'article-hidden',
+        'article-rejected',
+        'opened-manual-hidden',
+        'model-hidden-read',
+      ]),
+    );
+
+    // is:read sorts by COALESCE(read_at, updated_at, fetched_at) DESC with stable cursor pagination
+    const readPage1 = searchArticles({
+      query: 'is:read',
+      sort: 'recent',
+      limit: 2,
+    });
+    expect(readPage1.total).toBe(3);
+    expect(readPage1.articles.map((a) => a.id)).toEqual([
+      'opened-recent-read',
+      'opened-middle-read',
+    ]);
+    expect(readPage1.nextCursor).toBeTruthy();
+
+    const readPage2 = searchArticles({
+      query: 'is:read',
+      sort: 'recent',
+      limit: 2,
+      cursor: readPage1.nextCursor!,
+    });
+    expect(readPage2.articles.map((a) => a.id)).toEqual(['article-climate']);
+
+    // findSearchNeighbors matches the exact read-time order for is:read
+    const neighbors = findSearchNeighbors('opened-middle-read', {
+      query: 'is:read',
+      sort: 'recent',
+    });
+    expect(neighbors).toEqual({
+      previous: 'opened-recent-read',
+      next: 'article-climate',
+    });
+  });
 });
