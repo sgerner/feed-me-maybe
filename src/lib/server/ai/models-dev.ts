@@ -139,11 +139,3 @@ export async function getProvider(id: string): Promise<AiProvider | undefined> {
   const providers = await getProviders();
   return providers.find((p) => p.id === id);
 }
-
-export async function getModel(
-  providerId: string,
-  modelId: string,
-): Promise<AiModel | undefined> {
-  const provider = await getProvider(providerId);
-  return provider?.models.find((m) => m.id === modelId);
-}

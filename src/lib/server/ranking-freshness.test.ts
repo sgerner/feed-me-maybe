@@ -295,10 +295,12 @@ describe('ranking freshness after explicit feedback', () => {
         status: 200,
       }),
     );
-    const { scoreArticleWithJev } = await import('./ai/jev');
+    const { processJevArticle } = await import('./ai/jev');
     const { getDb } = await import('#lib/server/db/index.ts');
     const before = Date.now();
-    expect(await scoreArticleWithJev('fresh-result')).toBe(0.9);
+    expect(await processJevArticle('fresh-result')).toEqual({
+      model: 'jev-latest',
+    });
     const row = getDb()
       .prepare(
         'SELECT jev_score, combined_score, ranking_refreshed_at FROM articles WHERE id = ?',
@@ -316,7 +318,7 @@ describe('ranking freshness after explicit feedback', () => {
   it('satisfies a pending refresh when another current-profile score completes', async () => {
     await article('already-fresh');
     const { recordInteraction } = await import('./interactions');
-    const { scoreArticleWithJev } = await import('./ai/jev');
+    const { processJevArticle } = await import('./ai/jev');
     const { flushRankingRefreshQueue } = await import('./ranking-freshness');
     const { getDb } = await import('#lib/server/db/index.ts');
     recordInteraction('already-fresh', 'thumbs_up');
@@ -325,7 +327,7 @@ describe('ranking freshness after explicit feedback', () => {
         status: 200,
       }),
     );
-    await scoreArticleWithJev('already-fresh');
+    await processJevArticle('already-fresh');
     expect(
       getDb()
         .prepare(
@@ -346,7 +348,7 @@ describe('ranking freshness after explicit feedback', () => {
     const { enqueueJevProcess, runDueJobs } = await import('./feed/job-queue');
     const { recordInteraction } = await import('./interactions');
     const { flushRankingRefreshQueue } = await import('./ranking-freshness');
-    const { scoreArticleWithJev } = await import('./ai/jev');
+    const { processJevArticle } = await import('./ai/jev');
     const { getDb } = await import('#lib/server/db/index.ts');
     const now = Date.now();
     const first = enqueueJevProcess('successor-fresh', { now })!;
@@ -363,7 +365,7 @@ describe('ranking freshness after explicit feedback', () => {
         status: 200,
       }),
     );
-    await scoreArticleWithJev('successor-fresh');
+    await processJevArticle('successor-fresh');
 
     const fetchSpy = vi.mocked(globalThis.fetch);
     await runDueJobs({ now: Date.now() + 1, maxJobs: 1 });
@@ -408,7 +410,7 @@ describe('ranking freshness after explicit feedback', () => {
   it('skips queued feedback scoring that a current-profile result already satisfied', async () => {
     await article('satisfied-job', { score: null });
     const { enqueueJevProcess, runDueJobs } = await import('./feed/job-queue');
-    const { scoreArticleWithJev } = await import('./ai/jev');
+    const { processJevArticle } = await import('./ai/jev');
     enqueueJevProcess('satisfied-job', { feedback: true });
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
@@ -418,7 +420,7 @@ describe('ranking freshness after explicit feedback', () => {
           { status: 200 },
         ),
       );
-    await scoreArticleWithJev('satisfied-job');
+    await processJevArticle('satisfied-job');
     const result = await runDueJobs({ maxJobs: 1 });
     expect(result.completed).toBe(1);
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -435,10 +437,10 @@ describe('ranking freshness after explicit feedback', () => {
             resolveFetch = resolve;
           }),
       );
-      const { scoreArticleWithJev } = await import('./ai/jev');
+      const { processJevArticle } = await import('./ai/jev');
       const { recordInteraction } = await import('./interactions');
       const { getDb } = await import('#lib/server/db/index.ts');
-      const pending = scoreArticleWithJev('implicit-race');
+      const pending = processJevArticle('implicit-race');
       await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'));
       recordInteraction('implicit-race', type);
       resolveFetch(
@@ -447,7 +449,7 @@ describe('ranking freshness after explicit feedback', () => {
           { status: 200 },
         ),
       );
-      expect(await pending).toBeNull();
+      expect(await pending).toBeUndefined();
       expect(
         getDb()
           .prepare('SELECT jev_score FROM articles WHERE id = ?')
@@ -521,10 +523,10 @@ describe('ranking freshness after explicit feedback', () => {
             rejectFetch = reject;
           }),
       );
-      const { scoreArticleWithJev } = await import('./ai/jev');
+      const { processJevArticle } = await import('./ai/jev');
       const { recordInteraction } = await import('./interactions');
       const { getDb } = await import('#lib/server/db/index.ts');
-      const pending = scoreArticleWithJev('racing');
+      const pending = processJevArticle('racing');
       await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'));
       recordInteraction('racing', 'thumbs_up');
       if (fail) rejectFetch(new Error('old request failed'));
@@ -535,7 +537,7 @@ describe('ranking freshness after explicit feedback', () => {
             { status: 200 },
           ),
         );
-      await pending.catch(() => null);
+      expect(await pending).toBeUndefined();
       const row = getDb()
         .prepare('SELECT jev_score, jev_error FROM articles WHERE id = ?')
         .get('racing');
