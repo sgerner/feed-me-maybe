@@ -25,6 +25,12 @@
     type WeeklyDigestResult as WeeklyDigest,
     type WeeklyDigestStory as DigestStory,
   } from '#lib/digest-types.ts';
+  import {
+    briefingFromLegacy,
+    createBriefingRequestSignal,
+    createBriefingRequestTracker,
+    findMatchingCachedBriefing,
+  } from '#lib/client/digest.ts';
 
   type RankedStory = DigestStory & {
     section: string;
@@ -44,8 +50,7 @@
     title: string;
     articleIds: string[];
   } | null>(null);
-  let requestId = 0;
-  let abortController: AbortController | null = null;
+  const requestTracker = createBriefingRequestTracker();
   let usingCachedFallback = $state(false);
   const openCachedArticle = getContext<
     ((article: OfflineArticle) => Promise<void>) | undefined
@@ -221,39 +226,11 @@
     });
   }
   function formatError(value: unknown): string {
-    return value instanceof Error
+    return value instanceof Error && value.message
       ? value.message
-      : typeof value === 'string'
+      : typeof value === 'string' && value
         ? value
         : 'Unable to load the calm daily briefing.';
-  }
-
-  function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
-    if (data.briefing) {
-      return {
-        ...data,
-        aiEnabled: Boolean(data.aiEnabled),
-        aiGenerated: Boolean(data.aiGenerated),
-      };
-    }
-    return {
-      ...data,
-      aiEnabled: Boolean(data.aiEnabled),
-      aiGenerated: Boolean(data.aiGenerated),
-      briefing: {
-        headline: data.headline,
-        summary: data.summary,
-        topSignal: data.topStories || [],
-        worthYourTime: data.missedStories || [],
-        whatChanged: [],
-        uncertainty: [],
-      },
-      inclusionCounts: data.inclusionCounts || EMPTY_DIGEST.inclusionCounts,
-      allArticles: data.allArticles || [],
-      history: data.history || [],
-      clusters: data.clusters || [],
-      deduplicatedArticles: data.deduplicatedArticles || data.totalArticles,
-    };
   }
 
   function filterByCluster(story: DigestStory) {
@@ -285,9 +262,14 @@
   }
 
   async function loadDigest(options: { sync?: boolean; force?: boolean } = {}) {
-    const currentRequest = ++requestId;
-    abortController?.abort();
-    abortController = new AbortController();
+    const requestedDays = selectedDays;
+    const {
+      requestId: currentRequest,
+      controller: requestController,
+      release,
+    } = requestTracker.begin(requestedDays);
+    const { signal, cleanup: clearRequestTimeout } =
+      createBriefingRequestSignal(requestController.signal);
     if (!hasLoaded) loading = true;
     else refreshing = true;
     statusAnnouncement = hasLoaded
@@ -296,15 +278,11 @@
     errorMessage = '';
     try {
       if (options.sync) await syncFeeds({ silent: true });
-      const params = new SvelteURLSearchParams({ days: String(selectedDays) });
+      if (requestController.signal.aborted) return;
+      const params = new SvelteURLSearchParams({
+        days: String(requestedDays),
+      });
       if (options.force) params.set('refresh', '1');
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([
-              abortController.signal,
-              AbortSignal.timeout(15_000),
-            ])
-          : abortController.signal;
       const res = await fetch(`/api/digest?${params.toString()}`, {
         headers: { Accept: 'application/json' },
         signal,
@@ -314,10 +292,15 @@
           res.status === 401 ? 'Unauthorized' : 'Failed to load the briefing.',
         );
       const data = briefingFromLegacy((await res.json()) as WeeklyDigest);
-      if (currentRequest !== requestId) return;
+      if (
+        requestController.signal.aborted ||
+        !requestTracker.isCurrent(currentRequest)
+      ) {
+        return;
+      }
       usingCachedFallback = false;
       digest = data;
-      selectedDays = data.windowDays || selectedDays;
+      selectedDays = data.windowDays || requestedDays;
       hasLoaded = true;
       if (data.aiEnabled && !data.aiGenerated) {
         statusAnnouncement = `AI synthesis unavailable; showing heuristic fallback briefing for ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
@@ -333,34 +316,39 @@
         statusAnnouncement = `AI briefing ready. ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
       }
       void cacheDigest(offlineScope(), {
-        id: `briefing-${data.windowDays || selectedDays}-${data.generatedAt}`,
+        id: `briefing-${data.windowDays || requestedDays}-${data.generatedAt}`,
         generatedAt: data.generatedAt,
         payload: JSON.parse(JSON.stringify(data)) as OfflineJsonValue,
       }).catch(() => undefined);
     } catch (err) {
-      if (abortController?.signal.aborted) return;
-      if (currentRequest !== requestId) return;
+      if (requestController.signal.aborted) return;
+      if (!requestTracker.isCurrent(currentRequest)) return;
       const cached = await getCachedDigests(offlineScope(), 8).catch(() => []);
-      const cachedBriefing =
-        cached.find((item) => {
-          const payload = item.payload as Partial<WeeklyDigest>;
-          return payload.windowDays === selectedDays;
-        }) ?? cached[0];
+      if (
+        requestController.signal.aborted ||
+        !requestTracker.isCurrent(currentRequest)
+      ) {
+        return;
+      }
+      const cachedBriefing = findMatchingCachedBriefing(cached, requestedDays);
       if (cachedBriefing) {
         digest = briefingFromLegacy(
           cachedBriefing.payload as unknown as WeeklyDigest,
         );
-        selectedDays = digest.windowDays || selectedDays;
+        selectedDays = requestedDays;
         usingCachedFallback = true;
         hasLoaded = true;
         errorMessage = '';
         statusAnnouncement = `Loaded cached briefing. ${digest.totalArticles} eligible stories.`;
         return;
       }
+      selectedDays = requestedDays;
       errorMessage = formatError(err);
       statusAnnouncement = '';
     } finally {
-      if (currentRequest === requestId) {
+      clearRequestTimeout();
+      release();
+      if (requestTracker.isCurrent(currentRequest)) {
         loading = false;
         refreshing = false;
         hasLoaded = true;
@@ -370,14 +358,13 @@
 
   onMount(() => {
     void loadDigest();
-    return () => abortController?.abort();
+    return () => requestTracker.abortAll();
   });
   function handleRefresh() {
     void loadDigest({ force: true });
   }
-  function handleWindowChange(event: Event) {
-    selectedDays =
-      Number((event.currentTarget as HTMLSelectElement).value) || 7;
+  function handleWindowChange() {
+    selectedDays = Number(selectedDays) || 7;
     void loadDigest();
   }
 </script>
@@ -419,11 +406,24 @@
         Briefing unavailable
       </p>
       <p class="section-subtitle" role="alert">{errorMessage}</p>
-      <button
-        type="button"
-        class="btn preset-filled-surface-200-800 mt-6"
-        onclick={handleRefresh}>Retry</button
-      >
+      <div class="mt-6 flex flex-wrap items-center justify-center gap-2">
+        <label class="sr-only" for="briefing-window">Briefing window</label
+        ><select
+          id="briefing-window"
+          class="input w-auto min-w-36"
+          bind:value={selectedDays}
+          onchange={handleWindowChange}
+          ><option value={1}>Past day</option><option value={3}
+            >Past 3 days</option
+          ><option value={7}>Past 7 days</option><option value={14}
+            >Past 14 days</option
+          ><option value={30}>Past 30 days</option></select
+        ><button
+          type="button"
+          class="btn preset-filled-surface-200-800"
+          onclick={handleRefresh}>Retry</button
+        >
+      </div>
     </div>
   {:else}
     <header
@@ -454,13 +454,13 @@
         ><select
           id="briefing-window"
           class="input min-w-32"
-          value={selectedDays}
+          bind:value={selectedDays}
           onchange={handleWindowChange}
-          ><option value="1">Past day</option><option value="3"
+          ><option value={1}>Past day</option><option value={3}
             >Past 3 days</option
-          ><option value="7">Past 7 days</option><option value="14"
+          ><option value={7}>Past 7 days</option><option value={14}
             >Past 14 days</option
-          ><option value="30">Past 30 days</option></select
+          ><option value={30}>Past 30 days</option></select
         ><button
           type="button"
           class="btn preset-filled-surface-200-800"

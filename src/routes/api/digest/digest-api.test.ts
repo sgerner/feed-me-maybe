@@ -1,8 +1,95 @@
-import { describe, expect, it } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+import { createBriefingRequestSignal } from '#lib/client/digest.ts';
 import { parseDigestQuery } from '#lib/server/digest.ts';
 import { GET } from './+server';
 
-describe('digest API query', () => {
+describe('digest API query and timeout handling', () => {
+  let testDb: TestDbHandle;
+  let originalSecret: string | undefined;
+
+  beforeAll(() => {
+    originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    testDb = createTestDb('feed-me-maybe-digest-api-');
+  });
+
+  beforeEach(() => {
+    testDb.reset();
+    testDb.db
+      .prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled')",
+      )
+      .run();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+    if (originalSecret === undefined) delete process.env.APP_SECRET;
+    else process.env.APP_SECRET = originalSecret;
+  });
+
+  async function seedDigestFixtures(now: number) {
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const creds = encrypt(JSON.stringify({ apiKey: 'sk-test-digest-key' }));
+    testDb.db
+      .prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      )
+      .run(
+        'api-digest-cfg',
+        'openai',
+        'gpt-4o-mini',
+        'https://1.1.1.1/v1',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+    testDb.db
+      .prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      )
+      .run(
+        'api-feed-1',
+        'https://example.com/api-feed.xml',
+        'API Feed',
+        now,
+        now,
+      );
+    testDb.db
+      .prepare(
+        'INSERT INTO articles (id, feed_id, url, title, summary, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 88, 88, ?, ?, ?)',
+      )
+      .run(
+        'api-story-1',
+        'api-feed-1',
+        'https://example.com/api-story-1',
+        'Thirty day synthesis benchmark',
+        'Detailed findings across the past month.',
+        now - 10 * 24 * 60 * 60 * 1000,
+        now - 10 * 24 * 60 * 60 * 1000,
+        '["research"]',
+        now,
+        now,
+      );
+  }
+
   it('accepts configurable windows and explicit cache refresh', () => {
     const query = parseDigestQuery(
       new URL('http://localhost/api/digest?days=14&refresh=true'),
@@ -35,5 +122,274 @@ describe('digest API query', () => {
       url: new URL('http://localhost/api/digest'),
     } as unknown as Parameters<typeof GET>[0]);
     expect(response.status).toBe(401);
+  });
+
+  it('completes a simulated 22-second LLM synthesis with HTTP 200 and renders the AI briefing', async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    await seedDigestFixtures(now);
+
+    const modelsDev = await import('#lib/server/ai/models-dev.ts');
+    vi.spyOn(modelsDev, 'getProvider').mockResolvedValue({
+      id: 'openai',
+      name: 'OpenAI',
+      baseUrl: 'https://1.1.1.1/v1',
+      requiredEnvVars: ['OPENAI_API_KEY'],
+      models: [
+        {
+          id: 'gpt-4o-mini',
+          name: 'GPT-4o mini',
+          contextWindow: 128_000,
+          inputPrice: 0.15,
+          outputPrice: 0.6,
+          temperature: true,
+        },
+      ],
+    });
+
+    const fetchMock = vi.fn(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            resolve(
+              Response.json({
+                model: 'gpt-4o-mini',
+                choices: [
+                  {
+                    finish_reason: 'stop',
+                    message: {
+                      content: JSON.stringify({
+                        headline: 'Slow 30-day AI briefing',
+                        summary: 'Completed cleanly at 22 seconds.',
+                        takeaways: ['Patience paid off.'],
+                        topSignal: [
+                          {
+                            articleId: 'api-story-1',
+                            reason: 'Key monthly benchmark.',
+                            status: 'new',
+                          },
+                        ],
+                        worthYourTime: [],
+                        whatChanged: [],
+                        uncertainty: [],
+                        themes: [],
+                      }),
+                    },
+                  },
+                ],
+              }),
+            );
+          }, 22_000);
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              reject(
+                init.signal?.reason instanceof Error
+                  ? init.signal.reason
+                  : new DOMException('Aborted', 'AbortError'),
+              );
+            },
+            { once: true },
+          );
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pageController = new AbortController();
+    const { signal: clientSignal, cleanup } = createBriefingRequestSignal(
+      pageController.signal,
+    );
+    const url = new URL('http://localhost/api/digest?days=30');
+    const responsePromise = GET({
+      locals: { sessionId: 'user-session' },
+      url,
+      request: new Request(url, { signal: clientSignal }),
+    } as unknown as Parameters<typeof GET>[0]);
+
+    await vi.advanceTimersByTimeAsync(22_000);
+    const response = await responsePromise;
+    cleanup();
+
+    expect(clientSignal.aborted).toBe(false);
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.aiEnabled).toBe(true);
+    expect(body.aiGenerated).toBe(true);
+    expect(body.windowDays).toBe(30);
+    expect(body.headline).toBe('Slow 30-day AI briefing');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns HTTP 200 with deterministic fallback briefing on a simulated 31-second upstream hang', async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    await seedDigestFixtures(now);
+
+    const modelsDev = await import('#lib/server/ai/models-dev.ts');
+    vi.spyOn(modelsDev, 'getProvider').mockResolvedValue({
+      id: 'openai',
+      name: 'OpenAI',
+      baseUrl: 'https://1.1.1.1/v1',
+      requiredEnvVars: ['OPENAI_API_KEY'],
+      models: [
+        {
+          id: 'gpt-4o-mini',
+          name: 'GPT-4o mini',
+          contextWindow: 128_000,
+          inputPrice: 0.15,
+          outputPrice: 0.6,
+          temperature: true,
+        },
+      ],
+    });
+
+    const fetchMock = vi.fn(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            resolve(Response.json({ choices: [] }));
+          }, 31_000);
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              // Even if upstream fetch rejects with AbortError on timeout, server must detect !flightSignal.aborted
+              reject(new DOMException('Aborted', 'AbortError'));
+            },
+            { once: true },
+          );
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pageController = new AbortController();
+    const { signal: clientSignal, cleanup } = createBriefingRequestSignal(
+      pageController.signal,
+    );
+    const url = new URL('http://localhost/api/digest?days=30&refresh=1');
+    const responsePromise = GET({
+      locals: { sessionId: 'user-session' },
+      url,
+      request: new Request(url, { signal: clientSignal }),
+    } as unknown as Parameters<typeof GET>[0]);
+
+    await vi.advanceTimersByTimeAsync(31_000);
+    const response = await responsePromise;
+    cleanup();
+
+    expect(clientSignal.aborted).toBe(false);
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.aiEnabled).toBe(true);
+    expect(body.aiGenerated).toBe(false);
+    expect(body.windowDays).toBe(30);
+    expect(body.headline).toBe('A calm look at your reading');
+    expect(body.allArticles).toHaveLength(1);
+  });
+
+  it('coaleasces three concurrent refresh=1 API requests into one upstream LLM call and returns 499 on caller cancellation', async () => {
+    const now = Date.now();
+    await seedDigestFixtures(now);
+
+    const modelsDev = await import('#lib/server/ai/models-dev.ts');
+    vi.spyOn(modelsDev, 'getProvider').mockResolvedValue({
+      id: 'openai',
+      name: 'OpenAI',
+      baseUrl: 'https://1.1.1.1/v1',
+      requiredEnvVars: ['OPENAI_API_KEY'],
+      models: [
+        {
+          id: 'gpt-4o-mini',
+          name: 'GPT-4o mini',
+          contextWindow: 128_000,
+          inputPrice: 0.15,
+          outputPrice: 0.6,
+          temperature: true,
+        },
+      ],
+    });
+
+    let resolveUpstream!: (res: Response) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveUpstream = resolve;
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const url = new URL('http://localhost/api/digest?days=30&refresh=1');
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const c3 = new AbortController();
+    const cAborted = new AbortController();
+
+    const p1 = GET({
+      locals: { sessionId: 'user-session' },
+      url,
+      request: new Request(url, { signal: c1.signal }),
+    } as unknown as Parameters<typeof GET>[0]);
+    const p2 = GET({
+      locals: { sessionId: 'user-session' },
+      url,
+      request: new Request(url, { signal: c2.signal }),
+    } as unknown as Parameters<typeof GET>[0]);
+    const p3 = GET({
+      locals: { sessionId: 'user-session' },
+      url,
+      request: new Request(url, { signal: c3.signal }),
+    } as unknown as Parameters<typeof GET>[0]);
+    const pAborted = GET({
+      locals: { sessionId: 'user-session' },
+      url,
+      request: new Request(url, { signal: cAborted.signal }),
+    } as unknown as Parameters<typeof GET>[0]);
+
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    cAborted.abort();
+    const abortedResponse = await pAborted;
+    expect(abortedResponse.status).toBe(499);
+
+    resolveUpstream(
+      Response.json({
+        model: 'gpt-4o-mini',
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                headline: 'Single coalesced refresh call',
+                summary: 'Shared by all three refresh callers.',
+                takeaways: ['Zero wasted tokens.'],
+                topSignal: [
+                  {
+                    articleId: 'api-story-1',
+                    reason: 'Top monthly signal.',
+                    status: 'new',
+                  },
+                ],
+                worthYourTime: [],
+                whatChanged: [],
+                uncertainty: [],
+                themes: [],
+              }),
+            },
+          },
+        ],
+      }),
+    );
+
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    for (const res of [r1, r2, r3]) {
+      expect(res.status).toBe(200);
+      const payload = await res.json();
+      expect(payload.aiGenerated).toBe(true);
+      expect(payload.headline).toBe('Single coalesced refresh call');
+    }
   });
 });

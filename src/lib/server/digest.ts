@@ -130,6 +130,7 @@ type DigestCachePayload = {
   windowDays: number;
   raw: WeeklyDigestRaw;
   source?: 'ai' | 'fallback';
+  aiAttempted?: boolean;
 };
 
 function buildFeedArticleSelect(): string {
@@ -475,11 +476,9 @@ function getAiCacheState(db: ReturnType<typeof getDb>): {
       setting?.value !== 'false' &&
       hasProviderCredentials(config?.api_key_encrypted, config?.api_key_nonce),
     signature: JSON.stringify({
-      setting: setting?.value ?? '',
       provider: config?.provider_id ?? '',
       model: config?.model_id ?? '',
       baseUrl: config?.custom_base_url ?? '',
-      updatedAt: config?.updated_at ?? 0,
     }),
   };
 }
@@ -1177,11 +1176,12 @@ async function buildWeeklyDigestRaw(
         if (parsed) return { raw: parsed, source: 'ai' };
       }
     } catch (error) {
-      if (
-        signal?.aborted ||
-        (error instanceof Error && error.name === 'AbortError')
-      ) {
-        throw error;
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : error instanceof Error
+            ? error
+            : new DOMException('Aborted', 'AbortError');
       }
       if (
         error instanceof ProviderHttpError &&
@@ -1582,13 +1582,18 @@ export async function getWeeklyDigestArticles(
   const matchingCache = cacheEntry?.signature === signature ? cacheEntry : null;
   const cachedFallbackIsFresh = Boolean(
     matchingCache?.source === 'fallback' &&
+    matchingCache.aiAttempted !== false &&
     now - matchingCache.generatedAt < FALLBACK_CACHE_RETRY_MS,
   );
-  const cached =
-    matchingCache &&
-    (matchingCache.source === 'ai' || !aiState.enabled || cachedFallbackIsFresh)
-      ? matchingCache
-      : null;
+  const cached = matchingCache
+    ? aiState.enabled
+      ? matchingCache.source === 'ai' || cachedFallbackIsFresh
+        ? matchingCache
+        : null
+      : matchingCache.source === 'fallback'
+        ? matchingCache
+        : null
+    : null;
   const history = loadHistory(db);
 
   if (cached?.signature === signature) {
@@ -1609,7 +1614,7 @@ export async function getWeeklyDigestArticles(
     );
   }
 
-  const flightKey = `${windowDays}:${signature}`;
+  const flightKey = `${windowDays}:${aiState.enabled ? 'ai' : 'heuristic'}:${signature}`;
   const runGeneration = async (
     flightController: AbortController,
   ): Promise<WeeklyDigestResult> => {
@@ -1627,21 +1632,30 @@ export async function getWeeklyDigestArticles(
         ? flightController.signal.reason
         : new DOMException('Aborted', 'AbortError');
     }
+    const existingCache = loadCache(db, cacheKey(windowDays));
+    const preservesExistingAiBriefing = Boolean(
+      source === 'fallback' &&
+      existingCache?.signature === signature &&
+      existingCache.source === 'ai',
+    );
     saveCache(db, cacheKey(windowDays), {
       signature,
       generatedAt: now,
       windowDays,
       raw,
       source,
+      aiAttempted: aiState.enabled,
     });
-    const nextHistory = saveHistory(db, {
-      generatedAt: now,
-      windowDays,
-      headline: raw.headline || 'A calm look at your reading',
-      totalArticles: allArticles.length,
-      deduplicatedArticles: representatives.length,
-      signature,
-    });
+    const nextHistory = preservesExistingAiBriefing
+      ? loadHistory(db)
+      : saveHistory(db, {
+          generatedAt: now,
+          windowDays,
+          headline: raw.headline || 'A calm look at your reading',
+          totalArticles: allArticles.length,
+          deduplicatedArticles: representatives.length,
+          signature,
+        });
 
     return buildDigestResult(
       raw,
@@ -1660,7 +1674,11 @@ export async function getWeeklyDigestArticles(
     );
   };
 
-  let flight = forceRefresh ? undefined : inFlightDigests.get(flightKey);
+  let flight = inFlightDigests.get(flightKey);
+  if (flight?.controller.signal.aborted) {
+    inFlightDigests.delete(flightKey);
+    flight = undefined;
+  }
   if (!flight) {
     const controller = new AbortController();
     const created: DigestFlight = {
@@ -1672,7 +1690,7 @@ export async function getWeeklyDigestArticles(
         }
       }),
     };
-    if (!forceRefresh) inFlightDigests.set(flightKey, created);
+    inFlightDigests.set(flightKey, created);
     flight = created;
   }
 
@@ -1684,6 +1702,9 @@ export async function getWeeklyDigestArticles(
       settled = true;
       flight.waiters = Math.max(0, flight.waiters - 1);
       if (flight.waiters === 0) {
+        if (inFlightDigests.get(flightKey) === flight) {
+          inFlightDigests.delete(flightKey);
+        }
         flight.controller.abort(signal?.reason);
       }
       reject(

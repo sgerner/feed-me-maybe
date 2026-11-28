@@ -1,0 +1,133 @@
+import {
+  EMPTY_DIGEST,
+  type WeeklyDigestResult as WeeklyDigest,
+} from '#lib/digest-types.ts';
+
+/**
+ * Upstream AI synthesis in `src/lib/server/ai/client.ts` enforces a 30-second
+ * timeout (`AbortSignal.timeout(30_000)`). Give the client 45 seconds so
+ * 15–30s completions and >30s server-side deterministic fallbacks both settle
+ * cleanly before any client-side timeout fires.
+ */
+export const BRIEFING_SERVER_SYNTHESIS_TIMEOUT_MS = 30_000;
+export const BRIEFING_CLIENT_TIMEOUT_MS = 45_000;
+
+export function createBriefingRequestSignal(
+  controllerSignal: AbortSignal,
+  timeoutMs = BRIEFING_CLIENT_TIMEOUT_MS,
+): { signal: AbortSignal; cleanup: () => void } {
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => {
+    timeoutController.abort(
+      new DOMException(
+        'The operation was aborted due to timeout',
+        'TimeoutError',
+      ),
+    );
+  }, timeoutMs);
+
+  const signal =
+    typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
+      ? AbortSignal.any([controllerSignal, timeoutController.signal])
+      : controllerSignal;
+
+  return {
+    signal,
+    cleanup: () => clearTimeout(timer),
+  };
+}
+
+export function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
+  if (data.briefing) {
+    return {
+      ...data,
+      aiEnabled: Boolean(data.aiEnabled),
+      aiGenerated: Boolean(data.aiGenerated),
+    };
+  }
+  return {
+    ...data,
+    aiEnabled: Boolean(data.aiEnabled),
+    aiGenerated: Boolean(data.aiGenerated),
+    briefing: {
+      headline: data.headline,
+      summary: data.summary,
+      topSignal: data.topStories || [],
+      worthYourTime: data.missedStories || [],
+      whatChanged: [],
+      uncertainty: [],
+    },
+    inclusionCounts: data.inclusionCounts || EMPTY_DIGEST.inclusionCounts,
+    allArticles: data.allArticles || [],
+    history: data.history || [],
+    clusters: data.clusters || [],
+    deduplicatedArticles: data.deduplicatedArticles || data.totalArticles,
+  };
+}
+
+export function findMatchingCachedBriefing<T extends { payload: unknown }>(
+  cached: readonly T[],
+  selectedDays: number,
+): T | undefined {
+  return cached.find((item) => {
+    if (!item?.payload || typeof item.payload !== 'object') return false;
+    const payload = item.payload as Partial<WeeklyDigest>;
+    return payload.windowDays === selectedDays;
+  });
+}
+
+export type BriefingRequestTracker = {
+  begin: (windowDays: number) => {
+    requestId: number;
+    controller: AbortController;
+    release: () => void;
+  };
+  isCurrent: (requestId: number) => boolean;
+  abortAll: () => void;
+};
+
+/**
+ * Tracks active `/digest` requests by day window:
+ * - Immediately aborts stale fetches when the user changes windows or leaves `/digest`.
+ * - Keeps same-window in-flight fetches alive during rapid Refresh/Retry clicks
+ *   so matching requests coalesce onto the active server synthesis flight.
+ */
+export function createBriefingRequestTracker(): BriefingRequestTracker {
+  let latestRequestId = 0;
+  let activeWindowDays: number | null = null;
+  const activeControllers = new Set<AbortController>();
+
+  function abortAll(): void {
+    for (const controller of activeControllers) {
+      controller.abort();
+    }
+    activeControllers.clear();
+    activeWindowDays = null;
+  }
+
+  return {
+    begin(windowDays: number) {
+      if (activeWindowDays !== null && activeWindowDays !== windowDays) {
+        abortAll();
+      }
+      activeWindowDays = windowDays;
+      const requestId = ++latestRequestId;
+      const controller = new AbortController();
+      activeControllers.add(controller);
+      return {
+        requestId,
+        controller,
+        release: () => {
+          activeControllers.delete(controller);
+          if (activeControllers.size === 0) {
+            activeWindowDays = null;
+          }
+        },
+      };
+    },
+    isCurrent(requestId: number) {
+      return requestId === latestRequestId;
+    },
+    abortAll,
+  };
+}

@@ -912,4 +912,474 @@ describe('weekly digest', () => {
     expect(empty.aiGenerated).toBe(false);
     expect(empty.inclusionCounts.eligibleArticles).toBe(0);
   });
+
+  it('reuses cached AI briefing across default settings, explicit enable, AI pause, and resume with one LLM call', async () => {
+    const { vi } = await import('vitest');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const modelsDev = await import('#lib/server/ai/models-dev.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    const providerSpy = vi.spyOn(modelsDev, 'getProvider').mockResolvedValue({
+      id: 'openai',
+      name: 'OpenAI',
+      baseUrl: 'https://1.1.1.1/v1',
+      requiredEnvVars: ['OPENAI_API_KEY'],
+      models: [
+        {
+          id: 'gpt-4o-mini',
+          name: 'GPT-4o mini',
+          contextWindow: 128_000,
+          inputPrice: 0.15,
+          outputPrice: 0.6,
+          temperature: true,
+        },
+      ],
+    });
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        Response.json({
+          model: 'gpt-4o-mini',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  headline: 'Paid AI synthesis headline',
+                  summary: 'Synthesized from two stories.',
+                  takeaways: ['Grid storage investments accelerated.'],
+                  topSignal: [
+                    {
+                      articleId: 'pause-1',
+                      reason: 'Grid battery capacity doubled.',
+                      status: 'new',
+                    },
+                  ],
+                  worthYourTime: [
+                    {
+                      articleId: 'pause-2',
+                      reason: 'Transmission permitting update.',
+                      status: 'ongoing',
+                    },
+                  ],
+                  whatChanged: [
+                    {
+                      articleId: 'pause-1',
+                      reason: 'New interconnection rule.',
+                      status: 'new',
+                    },
+                  ],
+                  uncertainty: [],
+                  themes: [
+                    {
+                      name: 'Grid Storage',
+                      summary: 'Two articles cover storage rollouts.',
+                      articleIds: ['pause-1', 'pause-2'],
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const db = getDb();
+      const now = Date.now();
+      db.prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'",
+      ).run();
+      const creds = encrypt(JSON.stringify({ apiKey: 'digest-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'pause-cfg',
+        'openai',
+        'gpt-4o-mini',
+        'https://1.1.1.1/v1',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-pause',
+        'https://example.com/pause.xml',
+        'Pause Feed',
+        now,
+        now,
+      );
+      for (const [id, title] of [
+        ['pause-1', 'Battery storage rollout expands'],
+        ['pause-2', 'Regional transmission rules updated'],
+      ] as const) {
+        db.prepare(
+          'INSERT INTO articles (id, feed_id, url, title, summary, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 85, 85, ?, ?, ?)',
+        ).run(
+          id,
+          'feed-pause',
+          `https://example.com/${id}`,
+          title,
+          `${title} summary`,
+          now - 5_000,
+          now - 5_000,
+          '["energy"]',
+          now,
+          now,
+        );
+      }
+
+      // 1. Default settings (no ai_enabled row in app_settings): synthesizes once
+      const initial = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(initial.aiEnabled).toBe(true);
+      expect(initial.aiGenerated).toBe(true);
+      expect(initial.cacheHit).toBe(false);
+      expect(initial.headline).toBe('Paid AI synthesis headline');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // 2. Explicitly enabling AI from default settings ('ai_enabled' = 'true') reuses cache
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 100);
+      const afterEnable = await getWeeklyDigestArticles({
+        now: now + 200,
+        windowDays: 7,
+      });
+      expect(afterEnable.aiEnabled).toBe(true);
+      expect(afterEnable.aiGenerated).toBe(true);
+      expect(afterEnable.cacheHit).toBe(true);
+      expect(afterEnable.headline).toBe('Paid AI synthesis headline');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // 3. Pausing AI ('ai_enabled' = 'false') shows heuristic mode without overwriting cached AI briefing
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      ).run(now + 300);
+      const duringPause = await getWeeklyDigestArticles({
+        now: now + 400,
+        windowDays: 7,
+      });
+      expect(duringPause.aiEnabled).toBe(false);
+      expect(duringPause.aiGenerated).toBe(false);
+      expect(duringPause.headline).toBe('A calm look at your reading');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      const persistedRow = db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache'",
+        )
+        .get() as { value: string };
+      expect(JSON.parse(persistedRow.value)).toMatchObject({
+        source: 'ai',
+        raw: expect.objectContaining({
+          headline: 'Paid AI synthesis headline',
+        }),
+      });
+
+      // 4. Resuming AI ('ai_enabled' = 'true') restores cached AI briefing immediately with zero new LLM calls
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 500);
+      const afterResume = await getWeeklyDigestArticles({
+        now: now + 600,
+        windowDays: 7,
+      });
+      expect(afterResume.aiEnabled).toBe(true);
+      expect(afterResume.aiGenerated).toBe(true);
+      expect(afterResume.cacheHit).toBe(true);
+      expect(afterResume.headline).toBe('Paid AI synthesis headline');
+      expect(afterResume.history[0]?.headline).toBe(
+        'Paid AI synthesis headline',
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      providerSpy.mockRestore();
+      vi.unstubAllGlobals();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
+
+  it('synthesizes immediately when enabling AI after viewing heuristic mode while paused', async () => {
+    const { vi } = await import('vitest');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const modelsDev = await import('#lib/server/ai/models-dev.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    const providerSpy = vi.spyOn(modelsDev, 'getProvider').mockResolvedValue({
+      id: 'openai',
+      name: 'OpenAI',
+      baseUrl: 'https://1.1.1.1/v1',
+      requiredEnvVars: ['OPENAI_API_KEY'],
+      models: [
+        {
+          id: 'gpt-4o-mini',
+          name: 'GPT-4o mini',
+          contextWindow: 128_000,
+          inputPrice: 0.15,
+          outputPrice: 0.6,
+          temperature: true,
+        },
+      ],
+    });
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        Response.json({
+          model: 'gpt-4o-mini',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  headline: 'Fresh AI briefing after unpause',
+                  summary: 'Grounded summary.',
+                  takeaways: ['Key point.'],
+                  topSignal: [
+                    {
+                      articleId: 'unpause-1',
+                      reason: 'Top development.',
+                      status: 'new',
+                    },
+                  ],
+                  worthYourTime: [],
+                  whatChanged: [],
+                  uncertainty: [],
+                  themes: [],
+                }),
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const db = getDb();
+      const now = Date.now();
+      db.prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'",
+      ).run();
+      const creds = encrypt(JSON.stringify({ apiKey: 'digest-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'unpause-cfg',
+        'openai',
+        'gpt-4o-mini',
+        'https://1.1.1.1/v1',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      ).run(now);
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-unpause',
+        'https://example.com/unpause.xml',
+        'Unpause Feed',
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, summary, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 80, 80, ?, ?, ?)',
+      ).run(
+        'unpause-1',
+        'feed-unpause',
+        'https://example.com/unpause-1',
+        'Unpause story',
+        'Unpause summary',
+        now - 1_000,
+        now - 1_000,
+        '["news"]',
+        now,
+        now,
+      );
+
+      const pausedView = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(pausedView.aiEnabled).toBe(false);
+      expect(pausedView.aiGenerated).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(0);
+
+      // Enabling AI 1 second later must synthesize rather than waiting 5 minutes on non-AI fallback cache
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 1_000);
+      const enabledView = await getWeeklyDigestArticles({
+        now: now + 1_000,
+        windowDays: 7,
+      });
+      expect(enabledView.aiEnabled).toBe(true);
+      expect(enabledView.aiGenerated).toBe(true);
+      expect(enabledView.headline).toBe('Fresh AI briefing after unpause');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      providerSpy.mockRestore();
+      vi.unstubAllGlobals();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
+
+  it('coalesces concurrent forceRefresh requests into one LLM call and keeps flights alive until the last waiter cancels', async () => {
+    const { vi } = await import('vitest');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const modelsDev = await import('#lib/server/ai/models-dev.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    const providerSpy = vi.spyOn(modelsDev, 'getProvider').mockResolvedValue({
+      id: 'openai',
+      name: 'OpenAI',
+      baseUrl: 'https://1.1.1.1/v1',
+      requiredEnvVars: ['OPENAI_API_KEY'],
+      models: [
+        {
+          id: 'gpt-4o-mini',
+          name: 'GPT-4o mini',
+          contextWindow: 128_000,
+          inputPrice: 0.15,
+          outputPrice: 0.6,
+          temperature: true,
+        },
+      ],
+    });
+    let resolveLlm!: (value: Response) => void;
+    let upstreamSignalSeen: AbortSignal | null | undefined;
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      upstreamSignalSeen = init?.signal;
+      return new Promise<Response>((resolve) => {
+        resolveLlm = resolve;
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const db = getDb();
+      const now = Date.now();
+      db.prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'",
+      ).run();
+      const creds = encrypt(JSON.stringify({ apiKey: 'digest-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'coalesce-cfg',
+        'openai',
+        'gpt-4o-mini',
+        'https://1.1.1.1/v1',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-coalesce',
+        'https://example.com/coalesce.xml',
+        'Coalesce Feed',
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, summary, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 90, 90, ?, ?, ?)',
+      ).run(
+        'coalesce-1',
+        'feed-coalesce',
+        'https://example.com/coalesce-1',
+        'Coalesced briefing story',
+        'Coalesced summary',
+        now - 2_000,
+        now - 2_000,
+        '["news"]',
+        now,
+        now,
+      );
+
+      const cancelFirst = new AbortController();
+      const req1 = getWeeklyDigestArticles({
+        now,
+        windowDays: 30,
+        forceRefresh: true,
+        signal: cancelFirst.signal,
+      });
+      const req2 = getWeeklyDigestArticles({
+        now: now + 5,
+        windowDays: 30,
+        forceRefresh: true,
+      });
+      const req3 = getWeeklyDigestArticles({
+        now: now + 10,
+        windowDays: 30,
+        forceRefresh: true,
+      });
+
+      await vi.waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      });
+
+      // Canceling one caller rejects only that caller while keeping the active flight alive
+      cancelFirst.abort();
+      await expect(req1).rejects.toThrow(/abort/i);
+      expect(upstreamSignalSeen?.aborted).toBe(false);
+
+      resolveLlm(
+        Response.json({
+          model: 'gpt-4o-mini',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  headline: 'Shared refresh synthesis',
+                  summary: 'One completion shared across concurrent refreshes.',
+                  takeaways: ['Single completion executed.'],
+                  topSignal: [
+                    {
+                      articleId: 'coalesce-1',
+                      reason: 'Shared result.',
+                      status: 'new',
+                    },
+                  ],
+                  worthYourTime: [],
+                  whatChanged: [],
+                  uncertainty: [],
+                  themes: [],
+                }),
+              },
+            },
+          ],
+        }),
+      );
+
+      const [res2, res3] = await Promise.all([req2, req3]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(res2.aiGenerated).toBe(true);
+      expect(res3.aiGenerated).toBe(true);
+      expect(res2.headline).toBe('Shared refresh synthesis');
+      expect(res3.headline).toBe('Shared refresh synthesis');
+    } finally {
+      providerSpy.mockRestore();
+      vi.unstubAllGlobals();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
 });

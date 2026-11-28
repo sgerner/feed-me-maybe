@@ -1,0 +1,138 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  createEmptyDigest,
+  type WeeklyDigestResult,
+} from '#lib/digest-types.ts';
+import {
+  BRIEFING_CLIENT_TIMEOUT_MS,
+  BRIEFING_SERVER_SYNTHESIS_TIMEOUT_MS,
+  briefingFromLegacy,
+  createBriefingRequestSignal,
+  createBriefingRequestTracker,
+  findMatchingCachedBriefing,
+} from './digest';
+
+describe('client digest helpers', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('allows a 18-to-28-second synthesis budget above the 30-second server limit before timing out', async () => {
+    vi.useFakeTimers();
+    expect(BRIEFING_CLIENT_TIMEOUT_MS).toBeGreaterThan(
+      BRIEFING_SERVER_SYNTHESIS_TIMEOUT_MS,
+    );
+
+    const controller = new AbortController();
+    const { signal, cleanup } = createBriefingRequestSignal(controller.signal);
+
+    await vi.advanceTimersByTimeAsync(28_000);
+    expect(signal.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(31_000 - 28_000);
+    expect(signal.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(BRIEFING_CLIENT_TIMEOUT_MS - 31_000);
+    expect(signal.aborted).toBe(true);
+    expect((signal.reason as Error)?.name).toBe('TimeoutError');
+    cleanup();
+  });
+
+  it('matches offline cached briefings strictly by selected day window and never falls back to mismatched windows', () => {
+    const cachedSevenDay = {
+      id: 'briefing-7-1000',
+      generatedAt: 1000,
+      payload: {
+        ...createEmptyDigest(1000),
+        windowDays: 7,
+        headline: 'Seven day cached briefing',
+      } satisfies WeeklyDigestResult,
+    };
+    const cachedThirtyDay = {
+      id: 'briefing-30-2000',
+      generatedAt: 2000,
+      payload: {
+        ...createEmptyDigest(2000),
+        windowDays: 30,
+        headline: 'Thirty day cached briefing',
+      } satisfies WeeklyDigestResult,
+    };
+
+    // Failed 30-day load with only a 7-day offline cache entry must NOT return the 7-day entry
+    expect(findMatchingCachedBriefing([cachedSevenDay], 30)).toBeUndefined();
+
+    // Matching 30-day cache entry is returned when present
+    expect(
+      findMatchingCachedBriefing([cachedSevenDay, cachedThirtyDay], 30),
+    ).toBe(cachedThirtyDay);
+  });
+
+  it('keeps selected 30-day window and surfaces error when a 30-day load fails with only a 7-day offline cache', async () => {
+    const tracker = createBriefingRequestTracker();
+    let selectedDays = 30;
+    let errorMessage = '';
+    let usingCachedFallback = false;
+    let digest = createEmptyDigest(1000);
+
+    const cachedEntries = [
+      {
+        id: 'briefing-7-1000',
+        generatedAt: 1000,
+        payload: {
+          ...createEmptyDigest(1000),
+          windowDays: 7,
+          headline: 'Seven day cached briefing',
+        },
+      },
+    ];
+
+    const requestedDays = selectedDays;
+    const { requestId, controller, release } = tracker.begin(requestedDays);
+    try {
+      throw new Error('Failed to load the briefing.');
+    } catch (err) {
+      if (!controller.signal.aborted && tracker.isCurrent(requestId)) {
+        const match = findMatchingCachedBriefing(cachedEntries, requestedDays);
+        if (match) {
+          digest = briefingFromLegacy(match.payload);
+          selectedDays = requestedDays;
+          usingCachedFallback = true;
+        } else {
+          selectedDays = requestedDays;
+          errorMessage = (err as Error).message;
+        }
+      }
+    } finally {
+      release();
+    }
+
+    expect(selectedDays).toBe(30);
+    expect(usingCachedFallback).toBe(false);
+    expect(errorMessage).toBe('Failed to load the briefing.');
+    expect(digest.headline).toBe('Calm Daily Briefing');
+  });
+
+  it('aborts stale fetches immediately on window switch or unmount while preserving same-window refresh flights', () => {
+    const tracker = createBriefingRequestTracker();
+
+    const firstSeven = tracker.begin(7);
+    const secondSevenRefresh = tracker.begin(7);
+
+    // Same-window refresh keeps first request controller un-aborted so server flight stays alive
+    expect(firstSeven.controller.signal.aborted).toBe(false);
+    expect(secondSevenRefresh.controller.signal.aborted).toBe(false);
+    expect(tracker.isCurrent(firstSeven.requestId)).toBe(false);
+    expect(tracker.isCurrent(secondSevenRefresh.requestId)).toBe(true);
+
+    // Changing windows aborts all stale 7-day controllers immediately
+    const thirtyDay = tracker.begin(30);
+    expect(firstSeven.controller.signal.aborted).toBe(true);
+    expect(secondSevenRefresh.controller.signal.aborted).toBe(true);
+    expect(thirtyDay.controller.signal.aborted).toBe(false);
+    expect(tracker.isCurrent(thirtyDay.requestId)).toBe(true);
+
+    // Leaving /digest aborts active controllers immediately
+    tracker.abortAll();
+    expect(thirtyDay.controller.signal.aborted).toBe(true);
+  });
+});
