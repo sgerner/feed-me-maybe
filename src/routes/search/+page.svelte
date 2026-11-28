@@ -4,6 +4,8 @@
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
+  import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { canTriggerSingleKeyShortcut } from '#lib/utils/keyboard-shortcuts.ts';
   import { invalidateReaderCounts } from '#lib/client/triage.ts';
@@ -812,26 +814,27 @@
   <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">
     {statusAnnouncement}
   </p>
-  <div class="mb-8">
-    <p class="eyebrow text-primary-300">Search your library</p>
-    <h1 class="section-title">Search</h1>
-    <p class="section-subtitle max-w-2xl">
-      Find stories by title, source, summary, or full article text.
-    </p>
-    <details class="mt-3 max-w-2xl text-sm text-surface-300">
-      <summary class="cursor-pointer text-primary-300">Search tips</summary>
-      <p class="mt-2 leading-relaxed">
-        Add filters such as
-        <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-          >is:unread</code
-        >
-        or
-        <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-          >after:2026-01-01</code
-        >. You can also use a source name or ordinary words.
-      </p>
-    </details>
-  </div>
+  <StreamHeader
+    eyebrow="Search your library"
+    title="Search"
+    subtitle="Find stories by title, source, summary, or full article text."
+  >
+    {#snippet badges()}
+      <details class="mt-3 max-w-2xl text-sm text-surface-300">
+        <summary class="cursor-pointer text-primary-300">Search tips</summary>
+        <p class="mt-2 leading-relaxed">
+          Add filters such as
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
+            >is:unread</code
+          >
+          or
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
+            >after:2026-01-01</code
+          >. You can also use a source name or ordinary words.
+        </p>
+      </details>
+    {/snippet}
+  </StreamHeader>
 
   <form
     class="mb-5"
@@ -870,7 +873,18 @@
     </div>
   </form>
 
-  <div class="mb-8 flex flex-wrap items-center gap-2">
+  <FeedToolbar>
+    <div class="feed-sort-tabs" role="group" aria-label="Sort search results">
+      {#each SORT_OPTIONS as option (option.value)}
+        <button
+          type="button"
+          class="feed-sort-tab"
+          class:feed-sort-tab-active={sort === option.value}
+          aria-pressed={sort === option.value}
+          onclick={() => applySort(option.value)}>{option.label}</button
+        >
+      {/each}
+    </div>
     <button
       type="button"
       class="btn preset-tonal h-9 px-3 text-xs"
@@ -885,51 +899,44 @@
             ?.label}</span
         >{/if}</button
     >
-    <div
-      id="search-filter-group"
-      class="flex flex-wrap items-center gap-2"
-      role="group"
-      aria-label="Search filters"
-      hidden={!showFilters}
-    >
-      {#each FILTERS as filter (filter.value)}
-        <button
-          type="button"
-          class="rounded-full border px-3 py-1.5 text-xs font-semibold transition {activeFilter ===
-          filter.value
-            ? 'border-primary-400/40 bg-primary-500/15 text-primary-200'
-            : 'border-white/10 bg-white/5 text-surface-300 hover:border-white/20 hover:text-surface-200'}"
-          aria-pressed={activeFilter === filter.value}
-          onclick={() => applyFilter(filter.value)}>{filter.label}</button
+    {#snippet actions()}
+      {#if searched}
+        <span class="text-xs text-surface-400"
+          >{total} {total === 1 ? 'match' : 'matches'}</span
         >
-      {/each}
-    </div>
-    <div class="feed-sort-tabs" role="group" aria-label="Sort search results">
-      {#each SORT_OPTIONS as option (option.value)}
-        <button
-          type="button"
-          class="feed-sort-tab"
-          class:feed-sort-tab-active={sort === option.value}
-          aria-pressed={sort === option.value}
-          onclick={() => applySort(option.value)}>{option.label}</button
-        >
-      {/each}
-    </div>
-    {#if searched}
-      <span class="ml-auto text-xs text-surface-500"
-        >{total} {total === 1 ? 'match' : 'matches'}</span
-      >
-      {#if buildSearchQuery()}
-        <button
-          type="button"
-          class="btn preset-tonal ml-2 h-8 px-3 text-xs"
-          aria-expanded={showSaveSearch}
-          aria-controls="save-search-form"
-          onclick={toggleSaveSearchForm}>Save search</button
-        >
+        {#if buildSearchQuery()}
+          <button
+            type="button"
+            class="btn preset-tonal h-9 px-3 text-xs"
+            aria-expanded={showSaveSearch}
+            aria-controls="save-search-form"
+            onclick={toggleSaveSearchForm}>Save search</button
+          >
+        {/if}
       {/if}
-    {/if}
-  </div>
+    {/snippet}
+    {#snippet filters()}
+      <div
+        id="search-filter-group"
+        class={showFilters ? 'flex flex-wrap items-center gap-2' : 'hidden'}
+        role="group"
+        aria-label="Search filters"
+        hidden={!showFilters}
+      >
+        {#each FILTERS as filter (filter.value)}
+          <button
+            type="button"
+            class="rounded-full border px-3 py-1.5 text-xs font-semibold transition {activeFilter ===
+            filter.value
+              ? 'border-primary-400/40 bg-primary-500/15 text-primary-200'
+              : 'border-white/10 bg-white/5 text-surface-300 hover:border-white/20 hover:text-surface-200'}"
+            aria-pressed={activeFilter === filter.value}
+            onclick={() => applyFilter(filter.value)}>{filter.label}</button
+          >
+        {/each}
+      </div>
+    {/snippet}
+  </FeedToolbar>
 
   {#if savedSearches.length > 0 || showSaveSearch || showSavedSearchDetails}
     <details

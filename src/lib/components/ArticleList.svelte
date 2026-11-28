@@ -1764,7 +1764,7 @@
           {/if}
 
           <div
-            class="relative z-10 flex flex-1 flex-col px-4 pt-3.5 pb-2 md:p-5 md:pb-3.5"
+            class="relative z-10 flex flex-1 flex-col px-[var(--fmm-mobile-gutter)] pt-3.5 pb-2 md:p-5 md:px-5 md:pb-3.5"
           >
             <div
               class="mb-2 flex flex-wrap items-center gap-2 text-xs"
