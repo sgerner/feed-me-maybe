@@ -32,6 +32,7 @@
     buildReaderArticleHref,
     extractSameOriginReferrer,
     getPaginationAttemptKey,
+    isSavedStreamOrigin,
     parseStoredReaderQueue,
     queueCanLoadMore,
     READER_QUEUE_STORAGE_KEY,
@@ -183,6 +184,9 @@
   const preservedFrom = $derived(
     validatedFrom ??
       (readerIndex >= 0 ? validateStreamOrigin(readerQueue?.source) : null),
+  );
+  const isSavedQueue = $derived(
+    isSavedStreamOrigin(readerQueue?.source ?? preservedFrom),
   );
   const articleContent = $derived(fetchedContent ?? article.content);
 
@@ -1144,7 +1148,11 @@
       if (type === 'hide') explicitlyHidden = true;
     }
 
-    if (shouldHide) {
+    if (isSavedQueue) {
+      if (type === 'save') {
+        markQueueArticleDismissed(targetArticleId, !saved);
+      }
+    } else if (shouldHide) {
       markQueueArticleDismissed(targetArticleId, true);
     } else if (restoring || (type === 'thumbs_up' && !prevLiked)) {
       markQueueArticleDismissed(targetArticleId, false);
@@ -1180,7 +1188,7 @@
           }
           markQueueArticleDismissed(
             targetArticleId,
-            prevHidden || prevDisliked,
+            isSavedQueue ? !prevSaved : prevHidden || prevDisliked,
           );
           void cacheReaderState(
             {
@@ -1218,6 +1226,9 @@
           hidden = state.hidden;
           liked = state.thumbsUp;
           disliked = state.thumbsDown;
+          if (isSavedQueue) {
+            markQueueArticleDismissed(targetArticleId, !state.saved);
+          }
         }
         if (actualType === 'hide') explicitlyHidden = true;
         else if (
@@ -1239,7 +1250,10 @@
         explicitlyHidden = prevExplicitlyHidden;
         read = prevRead;
       }
-      markQueueArticleDismissed(targetArticleId, prevHidden || prevDisliked);
+      markQueueArticleDismissed(
+        targetArticleId,
+        isSavedQueue ? !prevSaved : prevHidden || prevDisliked,
+      );
       addToast('Action failed', 'error');
     } finally {
       pendingAction = null;

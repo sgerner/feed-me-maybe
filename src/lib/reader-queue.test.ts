@@ -3,6 +3,7 @@ import {
   applyQueuePageResponse,
   buildQueueNextPageRequest,
   buildReaderArticleHref,
+  isSavedStreamOrigin,
   parseStoredReaderQueue,
   resolveReaderReturnPath,
   serializeReaderQueue,
@@ -22,6 +23,11 @@ describe('reader stream origin validation and returnPath routing', () => {
       '/feeds/feed-1?unread=1&sort=oldest',
     );
     expect(validateStreamOrigin('/saved')).toBe('/saved');
+    expect(isSavedStreamOrigin('/saved')).toBe(true);
+    expect(isSavedStreamOrigin('/saved?page=2')).toBe(true);
+    expect(isSavedStreamOrigin('/inbox')).toBe(false);
+    expect(isSavedStreamOrigin('/search?q=is%3Asaved')).toBe(false);
+    expect(isSavedStreamOrigin('//evil.example/saved')).toBe(false);
     expect(validateStreamOrigin('/digest')).toBe('/digest');
     expect(validateStreamOrigin('/recovery?kind=hidden')).toBe(
       '/recovery?kind=hidden',
@@ -263,6 +269,83 @@ describe('stale-queue rejection and cross-page reader queues', () => {
       hasMore: false,
     });
     expect(shouldPrefetchReaderQueue(finalQueue, 'id-51')).toBe(false);
+  });
+
+  it('prefetches /saved queues with saved=1, adjusts for unsaved dismissals, and protects pagination params', () => {
+    const savedPageIds = Array.from(
+      { length: 25 },
+      (_, idx) => `saved-${idx + 1}`,
+    );
+    const savedQueue: ReaderQueue = {
+      ids: savedPageIds,
+      source: '/saved',
+      pagination: {
+        kind: 'articles',
+        hasMore: true,
+        page: 1,
+        limit: 25,
+        removedCount: 0,
+        initialPage: 1,
+        feedId: null,
+        params: {
+          saved: '0',
+          snapshotAt: '1700000000500',
+          page: '99',
+          offset: '999',
+          limit: '5',
+          excludeIds: 'tampered-id',
+          excludeId: 'tampered-id-2',
+          feedId: 'tampered-feed',
+        },
+      },
+    };
+
+    expect(shouldPrefetchReaderQueue(savedQueue, 'saved-21')).toBe(false);
+    expect(shouldPrefetchReaderQueue(savedQueue, 'saved-22')).toBe(true);
+
+    // Unsaving `saved-4` and `saved-10` marks them dismissed and reduces offset to 23
+    const dismissedUnsaved = ['saved-4', 'saved-10'];
+    const requestUrl = buildQueueNextPageRequest(savedQueue, dismissedUnsaved);
+    expect(requestUrl).toBeTruthy();
+
+    const parsed = new URL(requestUrl!, 'http://localhost');
+    expect(parsed.pathname).toBe('/api/articles');
+    expect(parsed.searchParams.get('saved')).toBe('1');
+    expect(parsed.searchParams.get('snapshotAt')).toBe('1700000000500');
+    expect(parsed.searchParams.get('page')).toBe('2');
+    expect(parsed.searchParams.get('offset')).toBe('23');
+    expect(parsed.searchParams.get('limit')).toBe('25');
+    expect(parsed.searchParams.get('feedId')).toBeNull();
+    expect(parsed.searchParams.get('excludeId')).toBeNull();
+
+    const excluded = parsed.searchParams.get('excludeIds')?.split(',') ?? [];
+    expect(excluded).toHaveLength(23);
+    expect(excluded).not.toContain('saved-4');
+    expect(excluded).not.toContain('saved-10');
+    expect(excluded).not.toContain('tampered-id');
+
+    const appended = applyQueuePageResponse(
+      savedQueue,
+      {
+        articles: [
+          { id: 'saved-25' },
+          { id: 'saved-4' },
+          { id: 'saved-26' },
+          { id: 'saved-27' },
+        ],
+      },
+      dismissedUnsaved,
+    );
+    expect(appended.ids.slice(-3)).toEqual([
+      'saved-25',
+      'saved-26',
+      'saved-27',
+    ]);
+    expect(appended.pagination).toMatchObject({
+      kind: 'articles',
+      page: 2,
+      hasMore: false,
+    });
   });
 
   it('paginates cursor queues for /api/search and /api/article-state/recovery', () => {
