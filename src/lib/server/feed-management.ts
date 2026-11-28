@@ -393,6 +393,47 @@ export function parseRedditSourceMetadata(raw: string | null | undefined): {
   }
 }
 
+export function findExistingRedditFeedId(
+  canonicalNormalizedUrl: string,
+  db = getDb(),
+): string | null {
+  const direct = db
+    .prepare('SELECT id FROM feeds WHERE url = ?')
+    .get(canonicalNormalizedUrl) as { id: string } | undefined;
+  if (direct) return direct.id;
+
+  const redditFeeds = db
+    .prepare(
+      "SELECT id, url, source_metadata FROM feeds WHERE source_type = 'reddit'",
+    )
+    .all() as Array<{
+    id: string;
+    url: string;
+    source_metadata: string | null;
+  }>;
+
+  for (const row of redditFeeds) {
+    if (
+      isRedditUrl(row.url) &&
+      normalizeRedditUrl(row.url).normalizedUrl === canonicalNormalizedUrl
+    ) {
+      return row.id;
+    }
+    const originalUrl = parseRedditSourceMetadata(
+      row.source_metadata,
+    ).originalUrl;
+    if (
+      originalUrl &&
+      isRedditUrl(originalUrl) &&
+      normalizeRedditUrl(originalUrl).normalizedUrl === canonicalNormalizedUrl
+    ) {
+      return row.id;
+    }
+  }
+
+  return null;
+}
+
 export function getFeedExists(feedId: string): { id: string } | undefined {
   return getDb().prepare('SELECT id FROM feeds WHERE id = ?').get(feedId) as
     { id: string } | undefined;
