@@ -348,4 +348,61 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(filteredRecoveryUrl.searchParams.get('feedId')).toBe('feed-1');
     expect(filteredRecoveryUrl.searchParams.get('q')).toBe('paywall');
   });
+
+  it('persists dismissedIds separately so reloading a hidden/dismissed article retains queue membership, pagination, and exclusions', () => {
+    const ids = ['q-1', 'q-2', 'q-3', 'q-4', 'q-5'];
+    const pagination = {
+      kind: 'articles' as const,
+      hasMore: true,
+      page: 1,
+      limit: 5,
+      removedCount: 0,
+      initialPage: 1,
+      feedId: null,
+      params: { unread: '1', snapshotAt: '1700000000000' },
+    };
+
+    // Simulate pressing `h` or `x` on `q-2` (and previously dismissing `q-1`), then reloading `/articles/q-2?from=%2Finbox`
+    const serialized = serializeReaderQueue({
+      ids,
+      dismissedIds: ['q-1', 'q-2'],
+      source: '/inbox',
+      pagination,
+    });
+    expect(serialized).toBeTruthy();
+
+    const restored = parseStoredReaderQueue(serialized, {
+      articleId: 'q-2',
+      rawFrom: '/inbox',
+    });
+    expect(restored).not.toBeNull();
+    expect(restored!.ids).toEqual(ids);
+    expect(restored!.dismissedIds).toEqual(['q-1', 'q-2']);
+    expect(restored!.pagination).toEqual(pagination);
+
+    // Remaining items after `q-2` are `q-3`, `q-4`, `q-5` (3 <= threshold 3), so prefetch triggers
+    expect(shouldPrefetchReaderQueue(restored, 'q-2')).toBe(true);
+
+    // Offset accounts for the 2 dismissed items (5 - 2 = 3) without double-counting when passed explicitly too
+    const nextReqWithDefault = new URL(
+      buildQueueNextPageRequest(restored!)!,
+      'http://localhost',
+    );
+    const nextReqWithExplicit = new URL(
+      buildQueueNextPageRequest(restored!, restored!.dismissedIds)!,
+      'http://localhost',
+    );
+    expect(nextReqWithDefault.searchParams.get('offset')).toBe('3');
+    expect(nextReqWithExplicit.searchParams.get('offset')).toBe('3');
+    expect(
+      nextReqWithExplicit.searchParams.get('excludeIds')?.split(','),
+    ).toEqual(['q-3', 'q-4', 'q-5']);
+
+    // Appending next page preserves `dismissedIds` and skips any dismissed items echoed in payload
+    const appended = applyQueuePageResponse(restored!, {
+      articles: [{ id: 'q-2' }, { id: 'q-5' }, { id: 'q-6' }],
+    });
+    expect(appended.ids).toEqual(['q-1', 'q-2', 'q-3', 'q-4', 'q-5', 'q-6']);
+    expect(appended.dismissedIds).toEqual(['q-1', 'q-2']);
+  });
 });

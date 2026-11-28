@@ -316,7 +316,7 @@ type QueryParts = {
 
 function buildQueryParts(
   parsed: ParsedSearchQuery,
-  includeUnreadArticleId?: string,
+  anchorArticleId?: string,
 ): QueryParts {
   const { filters } = parsed;
   const params: Array<string | number> = [];
@@ -365,25 +365,58 @@ function buildQueryParts(
     params.push(filters.after);
   }
   if (filters.unread) {
-    if (includeUnreadArticleId && !filters.read) {
+    if (anchorArticleId && !filters.read) {
       where.push('(a.read = 0 OR a.id = ?)');
-      params.push(includeUnreadArticleId);
+      params.push(anchorArticleId);
     } else {
       where.push('a.read = 0');
     }
   }
-  if (filters.read) where.push('a.read = 1');
-  if (filters.saved) where.push('a.saved = 1');
+  if (filters.read) {
+    if (anchorArticleId && !filters.unread) {
+      where.push('(a.read = 1 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      where.push('a.read = 1');
+    }
+  }
+  if (filters.saved) {
+    if (anchorArticleId) {
+      where.push('(a.saved = 1 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      where.push('a.saved = 1');
+    }
+  }
   if (!filters.feed && !filters.saved && !filters.hidden && !filters.rejected) {
     where.push('f.enabled = 1');
   }
   // Hidden articles are discoverable through an explicit state filter, and
   // saved bookmarks remain findable under is:saved even if previously hidden.
   if (!filters.hidden && !filters.rejected && !filters.saved) {
-    where.push('a.hidden = 0');
+    if (anchorArticleId) {
+      where.push('(a.hidden = 0 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      where.push('a.hidden = 0');
+    }
   }
-  if (filters.hidden) where.push('a.hidden = 1');
-  if (filters.rejected) where.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+  if (filters.hidden) {
+    if (anchorArticleId) {
+      where.push('(a.hidden = 1 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      where.push('a.hidden = 1');
+    }
+  }
+  if (filters.rejected) {
+    if (anchorArticleId) {
+      where.push('(a.rejected = 1 OR a.thumbs_down = 1 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      where.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+    }
+  }
 
   return { from, where: where.join(' AND '), params, hasPositiveFts };
 }
@@ -689,15 +722,11 @@ export function findSearchNeighbors(
     const parsed = parseSearchQuery(rawQuery);
     const parts = buildQueryParts(parsed, articleId);
     const rawSort = options.sort;
-    const sort: SearchSort =
-      rawSort === 'recent' || rawSort === 'relevance'
-        ? rawSort
-        : parts.hasPositiveFts
-          ? 'relevance'
-          : 'recent';
-    if (sort === 'relevance' && !parsed.text) {
-      return { previous: null, next: null };
-    }
+    const sort: SearchSort = parts.hasPositiveFts
+      ? rawSort === 'recent'
+        ? 'recent'
+        : 'relevance'
+      : 'recent';
 
     const expression = dateExpression();
     const db = getDb();

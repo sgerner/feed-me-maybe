@@ -19,6 +19,11 @@ vi.mock('#lib/offline/index.ts', () => ({
 }));
 
 import {
+  clearOnlineSaves,
+  getProtectedOnlineSaveIds,
+  hasInFlightOnlineSaves,
+} from '#lib/offline/online-saves.ts';
+import {
   executeArticleTriage,
   shareArticleLink,
   toOfflineMutationType,
@@ -29,6 +34,7 @@ import {
 describe('shared client triage helper', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearOnlineSaves();
     vi.stubGlobal('navigator', { onLine: true });
   });
 
@@ -120,5 +126,66 @@ describe('shared client triage helper', () => {
 
     expect(writeText).toHaveBeenCalledWith('https://example.com/a');
     expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
+  });
+
+  it('tracks in-flight online saves until cache updates finish and clears protection on undo', async () => {
+    let resolveFetch!: (response: Response) => void;
+    mocks.fetchWithCsrf
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFetch = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ restoredArticleIds: ['bookmark-1'], conflicts: [] }),
+      );
+
+    const snapshot = {
+      id: 'bookmark-1',
+      url: 'https://example.com/bookmark-1',
+      title: 'Bookmark 1',
+      content: '<p>Saved body</p>',
+      saved: true,
+    };
+
+    const onUndo = vi.fn();
+    const savePromise = executeArticleTriage({
+      articleId: 'bookmark-1',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: snapshot,
+      onUndo,
+    });
+
+    expect(hasInFlightOnlineSaves('user-1')).toBe(true);
+    expect([...getProtectedOnlineSaveIds('user-1')]).toEqual(['bookmark-1']);
+
+    resolveFetch(
+      Response.json({
+        operationId: 'op-save-1',
+        changes: [{ changed: true, after: { saved: true } }],
+      }),
+    );
+
+    const result = await savePromise;
+    expect(result.mode).toBe('online');
+    expect(hasInFlightOnlineSaves('user-1')).toBe(false);
+    // Still protected against stale pre-save snapshots until snapshotAt advances
+    expect([
+      ...getProtectedOnlineSaveIds('user-1', Date.now() - 1_000),
+    ]).toEqual(['bookmark-1']);
+    expect([
+      ...getProtectedOnlineSaveIds('user-1', Date.now() + 1_000),
+    ]).toEqual([]);
+
+    // Undoing the save clears the settled online-save marker immediately
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+    expect([
+      ...getProtectedOnlineSaveIds('user-1', Date.now() - 1_000),
+    ]).toEqual([]);
   });
 });

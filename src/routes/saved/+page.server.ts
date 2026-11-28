@@ -3,8 +3,10 @@ import type { PageServerLoad } from './$types';
 import type { OfflineArticle } from '#lib/offline/types.ts';
 import { getDb } from '#lib/server/db/index.ts';
 
-export const load: PageServerLoad = async ({ locals }) => {
+export const load: PageServerLoad = async ({ locals, depends }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
+  depends?.('app:reader-counts');
+  const snapshotAt = Date.now();
   const db = getDb();
   const articles = db
     .prepare(
@@ -17,5 +19,5 @@ export const load: PageServerLoad = async ({ locals }) => {
   `,
     )
     .all() as OfflineArticle[];
-  return { articles };
+  return { articles, snapshotAt };
 };

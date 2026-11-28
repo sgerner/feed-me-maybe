@@ -43,6 +43,7 @@ export type ReaderQueuePagination =
 export type ReaderQueue = {
   ids: string[];
   source: string;
+  dismissedIds?: string[];
   pagination?: ReaderQueuePagination | null;
 };
 
@@ -284,9 +285,11 @@ export function serializeReaderQueue(queue: ReaderQueue): string | null {
   const validSource = validateStreamOrigin(queue.source);
   if (!validSource) return null;
   const ids = deduplicateArticleIds(queue.ids);
+  const dismissedIds = deduplicateArticleIds(queue.dismissedIds ?? []);
   const pagination = normalizeQueuePagination(queue.pagination);
   return JSON.stringify({
     ids,
+    dismissedIds,
     source: validSource,
     ...(pagination ? { pagination } : { pagination: null }),
   });
@@ -323,6 +326,9 @@ export function parseStoredReaderQueue(
   if (!Array.isArray(record.ids)) return null;
   const ids = deduplicateArticleIds(record.ids);
   if (!ids.includes(context.articleId)) return null;
+  const dismissedIds = Array.isArray(record.dismissedIds)
+    ? deduplicateArticleIds(record.dismissedIds)
+    : [];
 
   const source = validateStreamOrigin(record.source);
   if (!source) return null;
@@ -344,6 +350,7 @@ export function parseStoredReaderQueue(
 
   return {
     ids,
+    dismissedIds,
     source,
     pagination: normalizeQueuePagination(record.pagination),
   };
@@ -363,12 +370,12 @@ export function queueCanLoadMore(
 export function countRemainingQueueItems(
   queue: ReaderQueue | null | undefined,
   currentArticleId: string,
-  dismissedIds: readonly string[] = [],
+  dismissedIds?: readonly string[],
 ): number {
   if (!queue) return 0;
   const index = queue.ids.indexOf(currentArticleId);
   if (index < 0) return 0;
-  const dismissed = new Set(dismissedIds);
+  const dismissed = new Set(dismissedIds ?? queue.dismissedIds ?? []);
   let remaining = 0;
   for (let i = index + 1; i < queue.ids.length; i += 1) {
     if (!dismissed.has(queue.ids[i])) {
@@ -381,7 +388,7 @@ export function countRemainingQueueItems(
 export function shouldPrefetchReaderQueue(
   queue: ReaderQueue | null | undefined,
   currentArticleId: string,
-  dismissedIds: readonly string[] = [],
+  dismissedIds?: readonly string[],
   threshold = DEFAULT_PREFETCH_THRESHOLD,
 ): boolean {
   if (!queue || !queueCanLoadMore(queue)) return false;
@@ -404,7 +411,7 @@ export function getPaginationAttemptKey(
 
 export function buildQueueNextPageRequest(
   queue: ReaderQueue,
-  dismissedIds: readonly string[] = [],
+  dismissedIds?: readonly string[],
 ): string | null {
   const pagination = queue.pagination;
   if (!pagination || !queueCanLoadMore(queue)) return null;
@@ -412,7 +419,7 @@ export function buildQueueNextPageRequest(
   if (pagination.kind === 'articles') {
     const params = new URLSearchParams();
     const nextPage = pagination.page + 1;
-    const dismissed = new Set(dismissedIds);
+    const dismissed = new Set(dismissedIds ?? queue.dismissedIds ?? []);
     const activeIds = queue.ids.filter((id) => !dismissed.has(id));
     const excludeSlice = activeIds.slice(-200);
     const initialOffset =
@@ -483,11 +490,14 @@ export function buildQueueNextPageRequest(
 export function applyQueuePageResponse(
   queue: ReaderQueue,
   payload: unknown,
-  dismissedIds: readonly string[] = [],
+  dismissedIds?: readonly string[],
 ): ReaderQueue {
   const pagination = queue.pagination;
   if (!pagination) return queue;
 
+  const effectiveDismissed = deduplicateArticleIds(
+    dismissedIds ?? queue.dismissedIds ?? [],
+  );
   const record =
     payload && typeof payload === 'object' && !Array.isArray(payload)
       ? (payload as Record<string, unknown>)
@@ -500,7 +510,7 @@ export function applyQueuePageResponse(
   );
   const incomingIds = deduplicateArticleIds(rawIds);
 
-  const existingSet = new Set([...queue.ids, ...dismissedIds]);
+  const existingSet = new Set([...queue.ids, ...effectiveDismissed]);
   const appendedIds = incomingIds.filter((id) => !existingSet.has(id));
   const mergedIds = [...queue.ids, ...appendedIds];
 
@@ -510,6 +520,7 @@ export function applyQueuePageResponse(
     return {
       ...queue,
       ids: mergedIds,
+      dismissedIds: effectiveDismissed,
       pagination: {
         ...pagination,
         page: rawArticles.length > 0 ? pagination.page + 1 : pagination.page,
@@ -532,6 +543,7 @@ export function applyQueuePageResponse(
   return {
     ...queue,
     ids: mergedIds,
+    dismissedIds: effectiveDismissed,
     pagination: {
       ...pagination,
       nextCursor,

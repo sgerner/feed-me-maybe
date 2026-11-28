@@ -1,5 +1,11 @@
 import type Database from 'better-sqlite3';
 import { validateStreamOrigin } from '#lib/reader-queue.ts';
+import {
+  buildRecoveryHideReasonExpression,
+  RECOVERY_REASON_FILTERS,
+  type RecoveryKind,
+  type RecoveryReasonFilter,
+} from '#lib/server/article-state.ts';
 import { getCachedDigestNeighbors } from '#lib/server/digest.ts';
 import {
   buildAutoHiddenWhereClause,
@@ -11,7 +17,10 @@ import {
   rankingScoreExpression,
   type ArticleSort,
 } from '#lib/server/ranking.ts';
-import { findSearchNeighbors } from '#lib/server/search.ts';
+import {
+  findSearchNeighbors,
+  normalizeFtsSearchQuery,
+} from '#lib/server/search.ts';
 
 export type ArticleNeighbors = {
   previous: string | null;
@@ -65,8 +74,11 @@ function queryGlobalStreamNeighbors(
     unreadOnly: boolean;
   },
 ): ArticleNeighbors {
-  const whereParts = ['f.enabled = 1', 'a.hidden = 0', 'a.thumbs_down = 0'];
-  const whereParams: Array<string | number> = [];
+  const whereParts = [
+    'f.enabled = 1',
+    '((a.hidden = 0 AND a.thumbs_down = 0) OR a.id = ?)',
+  ];
+  const whereParams: Array<string | number> = [articleId];
 
   if (options.unreadOnly) {
     whereParts.push('(a.read = 0 OR a.id = ?)');
@@ -173,7 +185,7 @@ function queryFeedStreamNeighbors(
           FROM articles a
           JOIN feeds f ON f.id = a.feed_id
           WHERE a.feed_id = ?
-            AND ${buildAutoHiddenWhereClause('a')}
+            AND ((${buildAutoHiddenWhereClause('a')}) OR a.id = ?)
           ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.fetched_at DESC
           LIMIT ?
         ),
@@ -186,7 +198,7 @@ function queryFeedStreamNeighbors(
         SELECT previous_id, next_id FROM ordered WHERE id = ?
       `,
       )
-      .get(feedId, HIDDEN_FEED_CONTENT_LIMIT, articleId) as
+      .get(feedId, articleId, HIDDEN_FEED_CONTENT_LIMIT, articleId) as
       { previous_id: string | null; next_id: string | null } | undefined;
 
     return {
@@ -195,8 +207,8 @@ function queryFeedStreamNeighbors(
     };
   }
 
-  const whereParts = ['a.hidden = 0', 'a.feed_id = ?'];
-  const whereParams: Array<string | number> = [feedId];
+  const whereParts = ['(a.hidden = 0 OR a.id = ?)', 'a.feed_id = ?'];
+  const whereParams: Array<string | number> = [articleId, feedId];
   if (options.unreadOnly) {
     whereParts.push('(a.read = 0 OR a.id = ?)');
     whereParams.push(articleId);
@@ -236,25 +248,56 @@ function querySavedNeighbors(
   db: Database.Database,
   articleId: string,
 ): ArticleNeighbors {
+  const savedSortExpr = `CASE
+    WHEN a.saved = 1 THEN COALESCE(a.saved_at, a.updated_at, a.fetched_at)
+    ELSE COALESCE(
+      a.saved_at,
+      (
+        SELECT CAST(
+          json_extract(
+            CASE WHEN json_valid(ash.before_state) THEN ash.before_state ELSE '{}' END,
+            '$.savedAt'
+          ) AS INTEGER
+        )
+        FROM article_state_history ash
+        WHERE ash.article_id = a.id
+          AND json_extract(
+            CASE WHEN json_valid(ash.before_state) THEN ash.before_state ELSE '{}' END,
+            '$.saved'
+          ) = 1
+        ORDER BY ash.created_at DESC, ash.rowid DESC
+        LIMIT 1
+      ),
+      (
+        SELECT MAX(ui.timestamp)
+        FROM user_interactions ui
+        WHERE ui.article_id = a.id AND ui.interaction_type = 'save'
+      ),
+      a.published_at,
+      a.fetched_at,
+      a.updated_at
+    )
+  END`;
+
   const row = db
     .prepare(
       `
       WITH ordered AS (
         SELECT a.id,
                LAG(a.id) OVER (
-                 ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+                 ORDER BY ${savedSortExpr} DESC, a.id DESC
                ) AS previous_id,
                LEAD(a.id) OVER (
-                 ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+                 ORDER BY ${savedSortExpr} DESC, a.id DESC
                ) AS next_id
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
-        WHERE a.saved = 1
+        WHERE a.saved = 1 OR a.id = ?
       )
       SELECT previous_id, next_id FROM ordered WHERE id = ?
     `,
     )
-    .get(articleId) as
+    .get(articleId, articleId) as
     { previous_id: string | null; next_id: string | null } | undefined;
 
   return {
@@ -266,40 +309,181 @@ function querySavedNeighbors(
 function queryRecoveryNeighbors(
   db: Database.Database,
   articleId: string,
-  options: { kind: string; feedId?: string | null },
+  options: {
+    rawReason?: string | null;
+    rawKind?: string | null;
+    feedId?: string | null;
+    q?: string | null;
+  },
 ): ArticleNeighbors {
-  const kindClause =
-    options.kind === 'hidden'
-      ? 'a.hidden = 1'
-      : options.kind === 'rejected'
-        ? '(a.rejected = 1 OR a.thumbs_down = 1)'
-        : '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
-  const whereParts = ['a.cleared_at IS NULL', kindClause];
-  const whereParams: Array<string | number> = [];
-  if (options.feedId) {
-    whereParts.push('a.feed_id = ?');
-    whereParams.push(options.feedId);
+  let reason: RecoveryReasonFilter | undefined;
+  if (
+    options.rawReason !== null &&
+    options.rawReason !== undefined &&
+    options.rawReason.trim() !== ''
+  ) {
+    const normalizedReason = options.rawReason.trim().toLowerCase();
+    if (
+      !RECOVERY_REASON_FILTERS.includes(
+        normalizedReason as RecoveryReasonFilter,
+      )
+    ) {
+      return { previous: null, next: null };
+    }
+    reason = normalizedReason as RecoveryReasonFilter;
   }
+
+  let kind: RecoveryKind | undefined;
+  if (
+    options.rawKind !== null &&
+    options.rawKind !== undefined &&
+    options.rawKind.trim() !== ''
+  ) {
+    const normalizedKind = options.rawKind.trim().toLowerCase();
+    if (!['all', 'hidden', 'rejected'].includes(normalizedKind)) {
+      return { previous: null, next: null };
+    }
+    kind = normalizedKind as RecoveryKind;
+  }
+
+  let normalizedSearch: ReturnType<typeof normalizeFtsSearchQuery> = null;
+  if (options.q !== null && options.q !== undefined) {
+    try {
+      normalizedSearch = normalizeFtsSearchQuery(options.q);
+    } catch {
+      return { previous: null, next: null };
+    }
+  }
+  if (normalizedSearch?.emptyMatch) {
+    return { previous: null, next: null };
+  }
+
+  const effectiveReason: RecoveryReasonFilter | null =
+    reason ?? (kind ? null : 'actionable');
+  const feedId = options.feedId?.trim() || undefined;
+  const hasPositiveFts = Boolean(
+    normalizedSearch &&
+    normalizedSearch.ftsQuery &&
+    !normalizedSearch.standaloneNegation,
+  );
+  const searchJoin = hasPositiveFts
+    ? 'JOIN article_search ON article_search.rowid = a.rowid'
+    : '';
+
+  const isRestoredAnchorExpr = `(
+    a.id = ?
+    AND a.hidden = 0
+    AND a.rejected = 0
+    AND a.thumbs_down = 0
+    AND (
+      EXISTS (
+        SELECT 1 FROM article_state_history ash
+        WHERE ash.article_id = a.id
+          AND ash.action IN ('unhide', 'restore', 'unreject', 'boost')
+          AND ash.undone_at IS NULL
+      )
+      OR EXISTS (
+        SELECT 1 FROM user_interactions ui
+        WHERE ui.article_id = a.id
+          AND ui.interaction_type IN ('unhide', 'restore', 'unreject', 'boost')
+          AND COALESCE(json_extract(CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.undone_at'), 0) = 0
+      )
+    )
+  )`;
+
+  const baseWhereParts = [
+    'a.cleared_at IS NULL',
+    `((a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1) OR ${isRestoredAnchorExpr})`,
+  ];
+  const baseParams: Array<string | number> = [articleId, articleId];
+
+  if (feedId) {
+    baseWhereParts.push('a.feed_id = ?');
+    baseParams.push(feedId);
+  }
+  if (hasPositiveFts && normalizedSearch) {
+    baseWhereParts.push('article_search MATCH ?');
+    baseParams.push(normalizedSearch.ftsQuery);
+  } else if (normalizedSearch?.standaloneNegation) {
+    baseWhereParts.push(
+      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
+    );
+    baseParams.push(normalizedSearch.standaloneNegation);
+  }
+
+  const stateChangedAtExpr = `CASE
+    WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
+      THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)
+    ELSE COALESCE(
+      (
+        SELECT COALESCE(
+          CAST(json_extract(CASE WHEN json_valid(ash.before_state) THEN ash.before_state ELSE '{}' END, '$.hiddenAt') AS INTEGER),
+          CAST(json_extract(CASE WHEN json_valid(ash.before_state) THEN ash.before_state ELSE '{}' END, '$.rejectedAt') AS INTEGER)
+        )
+        FROM article_state_history ash
+        WHERE ash.article_id = a.id
+          AND ash.action IN ('unhide', 'restore', 'unreject', 'boost')
+          AND ash.undone_at IS NULL
+        ORDER BY ash.created_at DESC, ash.rowid DESC
+        LIMIT 1
+      ),
+      a.fetched_at
+    )
+  END`;
+
+  const filterWhereParts: string[] = [];
+  const filterParams: Array<string | number> = [];
+
+  if (effectiveReason === 'actionable') {
+    filterWhereParts.push(
+      `(hide_reason != 'hide_on_open' OR is_restored_anchor = 1)`,
+    );
+  } else if (effectiveReason && effectiveReason !== 'all') {
+    filterWhereParts.push('(hide_reason = ? OR is_restored_anchor = 1)');
+    filterParams.push(effectiveReason);
+  } else if (!effectiveReason && kind === 'hidden') {
+    filterWhereParts.push('(hidden = 1 OR is_restored_anchor = 1)');
+  } else if (!effectiveReason && kind === 'rejected') {
+    filterWhereParts.push(
+      '(rejected = 1 OR thumbs_down = 1 OR is_restored_anchor = 1)',
+    );
+  }
+
+  const filterWhere = filterWhereParts.length
+    ? `WHERE ${filterWhereParts.join(' AND ')}`
+    : '';
 
   const row = db
     .prepare(
       `
-      WITH ordered AS (
+      WITH classified AS (
         SELECT a.id,
-               LAG(a.id) OVER (
-                 ORDER BY COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) DESC, a.id DESC
-               ) AS previous_id,
-               LEAD(a.id) OVER (
-                 ORDER BY COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) DESC, a.id DESC
-               ) AS next_id
+               a.hidden,
+               a.rejected,
+               a.thumbs_down,
+               CASE WHEN ${isRestoredAnchorExpr} THEN 1 ELSE 0 END AS is_restored_anchor,
+               ${stateChangedAtExpr} AS state_changed_at,
+               ${buildRecoveryHideReasonExpression('a')} AS hide_reason
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
-        WHERE ${whereParts.join(' AND ')}
+        ${searchJoin}
+        WHERE ${baseWhereParts.join(' AND ')}
+      ),
+      ordered AS (
+        SELECT id,
+               LAG(id) OVER (
+                 ORDER BY state_changed_at DESC, id DESC
+               ) AS previous_id,
+               LEAD(id) OVER (
+                 ORDER BY state_changed_at DESC, id DESC
+               ) AS next_id
+        FROM classified
+        ${filterWhere}
       )
       SELECT previous_id, next_id FROM ordered WHERE id = ?
     `,
     )
-    .get(...whereParams, articleId) as
+    .get(...baseParams, ...filterParams, articleId) as
     { previous_id: string | null; next_id: string | null } | undefined;
 
   return {
@@ -372,12 +556,13 @@ export function resolveStreamNeighbors(
   }
 
   if (pathname === '/recovery') {
-    const rawKind = (fromUrl.searchParams.get('kind') || 'all').toLowerCase();
     return {
       returnPath: validFrom,
       neighbors: queryRecoveryNeighbors(db, article.id, {
-        kind: rawKind,
+        rawReason: fromUrl.searchParams.get('reason'),
+        rawKind: fromUrl.searchParams.get('kind'),
         feedId: fromUrl.searchParams.get('feedId'),
+        q: fromUrl.searchParams.get('q'),
       }),
     };
   }

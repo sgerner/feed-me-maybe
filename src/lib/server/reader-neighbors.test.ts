@@ -506,4 +506,420 @@ describe('stream-aware reader server neighbors', () => {
       expect(result.returnPath).toBe('/');
     }
   });
+
+  it('retains previous and next neighbors across reloads under hide_on_open on /, /today, /inbox, /feeds/[id], and /search', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+
+    const feedId = insertTestFeed(db, {
+      id: 'feed-reload',
+      title: 'Reload Stream Feed',
+      category: 'Tech',
+      now,
+    });
+    const otherFeedId = insertTestFeed(db, {
+      id: 'feed-other',
+      title: 'Other Category Feed',
+      category: 'Finance',
+      now,
+    });
+
+    const { refreshCombinedScore } = await import('#lib/server/scoring.ts');
+    const setAiScore = (id: string, score: number) => {
+      db.prepare(
+        `INSERT OR REPLACE INTO article_ai_metadata (
+          article_id, analysis_status, ai_relevance_score, quality_score, novelty_score, created_at
+        ) VALUES (?, 'ready', ?, ?, ?, ?)`,
+      ).run(id, score, score, score, now);
+      refreshCombinedScore(id);
+    };
+
+    insertTestArticle(db, {
+      id: 'rel-1',
+      feedId,
+      title: 'Anchor Query Alpha',
+      content: 'anchor query keyword alpha',
+      heuristicScore: 50,
+      publishedAt: now - 10_000,
+      fetchedAt: now - 10_000,
+      read: 0,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'rel-hidden-other',
+      feedId,
+      title: 'Anchor Query Prehidden',
+      content: 'anchor query keyword prehidden',
+      heuristicScore: 50,
+      publishedAt: now - 15_000,
+      fetchedAt: now - 15_000,
+      hidden: 1,
+      read: 1,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'rel-other-cat',
+      feedId: otherFeedId,
+      title: 'Anchor Query Finance',
+      content: 'anchor query keyword finance',
+      heuristicScore: 50,
+      publishedAt: now - 18_000,
+      fetchedAt: now - 18_000,
+      read: 0,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'rel-2',
+      feedId,
+      title: 'Anchor Query Beta',
+      content: 'anchor query keyword beta',
+      heuristicScore: 50,
+      publishedAt: now - 20_000,
+      fetchedAt: now - 20_000,
+      read: 0,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'rel-3',
+      feedId,
+      title: 'Anchor Query Gamma',
+      content: 'anchor query keyword gamma',
+      heuristicScore: 50,
+      publishedAt: now - 30_000,
+      fetchedAt: now - 30_000,
+      read: 0,
+      now,
+    });
+    setAiScore('rel-1', 1.0);
+    setAiScore('rel-hidden-other', 0.85);
+    setAiScore('rel-other-cat', 0.8);
+    setAiScore('rel-2', 0.5);
+    setAiScore('rel-3', 0.05);
+
+    // First open on `/` under `hide_on_open = true` marks `rel-2` read=1 and hidden=1
+    const initialHomeLoad = (await load({
+      params: { id: 'rel-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/rel-2?from=%2F%3Fcategory%3DTech',
+      ),
+    } as never)) as {
+      article: { hidden: number; read: number };
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(initialHomeLoad.article.read).toBe(1);
+    expect(initialHomeLoad.article.hidden).toBe(1);
+    expect(initialHomeLoad.neighbors).toEqual({
+      previous: 'rel-1',
+      next: 'rel-3',
+    });
+
+    // Reload across `/`, `/today`, `/inbox`, `/feeds/[id]`, and `/search` while `rel-2` is hidden=1 and read=1
+    const streamUrls = [
+      '/?category=Tech',
+      '/today?category=Tech&sort=newest',
+      '/inbox?category=Tech',
+      '/feeds/feed-reload?unread=1',
+      '/search?q=anchor+query+category%3ATech+is%3Aunread&sort=recent',
+    ];
+
+    for (const fromPath of streamUrls) {
+      const reloaded = (await load({
+        params: { id: 'rel-2' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          `http://localhost/articles/rel-2?from=${encodeURIComponent(fromPath)}`,
+        ),
+      } as never)) as {
+        returnPath: string;
+        neighbors: { previous: string | null; next: string | null };
+      };
+      expect(reloaded.returnPath).toBe(fromPath);
+      expect(reloaded.neighbors).toEqual({
+        previous: 'rel-1',
+        next: 'rel-3',
+      });
+    }
+  });
+
+  it('retains adjacent /saved neighbors after unsaving the active article and reloading', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const feedId = insertTestFeed(db, { id: 'feed-saved-anchor', now });
+    insertTestArticle(db, {
+      id: 'sav-1',
+      feedId,
+      title: 'Saved Latest',
+      saved: 1,
+      fetchedAt: now - 30_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'sav-2',
+      feedId,
+      title: 'Saved Middle',
+      saved: 1,
+      fetchedAt: now - 20_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'sav-unsaved-other',
+      feedId,
+      title: 'Other Unsaved Article',
+      saved: 0,
+      fetchedAt: now - 15_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'sav-3',
+      feedId,
+      title: 'Saved Earliest',
+      saved: 1,
+      fetchedAt: now - 10_000,
+      now,
+    });
+
+    db.prepare('UPDATE articles SET saved_at = ? WHERE id = ?').run(
+      now - 1_000,
+      'sav-1',
+    );
+    db.prepare('UPDATE articles SET saved_at = ? WHERE id = ?').run(
+      now - 5_000,
+      'sav-2',
+    );
+    db.prepare('UPDATE articles SET saved_at = ? WHERE id = ?').run(
+      now - 9_000,
+      'sav-3',
+    );
+
+    // Unsave `sav-2` via article-state API (clears saved_at and bumps updated_at to now)
+    applyArticleState({
+      articleIds: ['sav-2'],
+      action: 'unsave',
+    });
+
+    const reloaded = (await load({
+      params: { id: 'sav-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/sav-2?from=%2Fsaved'),
+    } as never)) as {
+      article: { saved: number };
+      returnPath: string;
+      neighbors: { previous: string | null; next: string | null };
+    };
+
+    expect(reloaded.article.saved).toBe(0);
+    expect(reloaded.returnPath).toBe('/saved');
+    expect(reloaded.neighbors).toEqual({
+      previous: 'sav-1',
+      next: 'sav-3',
+    });
+  });
+
+  it('applies default actionable reason, explicit reason, kind, feedId, and q filters to /recovery neighbors', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const feedA = insertTestFeed(db, { id: 'rec-feed-a', now });
+    const feedB = insertTestFeed(db, { id: 'rec-feed-b', now });
+
+    // `rec-open` hidden via hide_on_open (excluded from default `actionable` view)
+    insertTestArticle(db, {
+      id: 'rec-open',
+      feedId: feedA,
+      title: 'Opened Automatically Rust',
+      content: 'rust systems article',
+      hidden: 1,
+      fetchedAt: now - 40_000,
+      now,
+    });
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 1_000,
+      'rec-open',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-open-hide',
+      'rec-open',
+      'hide',
+      now - 1_000,
+      '{"auto":true,"reason":"hide_on_open"}',
+    );
+
+    // `rec-manual-top` manually hidden in feedA
+    insertTestArticle(db, {
+      id: 'rec-manual-top',
+      feedId: feedA,
+      title: 'Manual Hide Rust Top',
+      content: 'rust compiler article',
+      hidden: 1,
+      fetchedAt: now - 35_000,
+      now,
+    });
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 2_000,
+      'rec-manual-top',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('ui-man-top', 'rec-manual-top', 'hide', now - 2_000, '{}');
+
+    // `rec-other-feed` manually hidden in feedB
+    insertTestArticle(db, {
+      id: 'rec-other-feed',
+      feedId: feedB,
+      title: 'Manual Hide Rust Other Feed',
+      content: 'rust cargo article',
+      hidden: 1,
+      fetchedAt: now - 30_000,
+      now,
+    });
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 3_000,
+      'rec-other-feed',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('ui-other-feed', 'rec-other-feed', 'hide', now - 3_000, '{}');
+
+    // `rec-mid` rejected in feedA
+    insertTestArticle(db, {
+      id: 'rec-mid',
+      feedId: feedA,
+      title: 'Rejected Rust Middle',
+      content: 'rust borrow checker',
+      hidden: 1,
+      rejected: 1,
+      thumbsDown: 1,
+      fetchedAt: now - 25_000,
+      now,
+    });
+    db.prepare(
+      'UPDATE articles SET hidden_at = ?, rejected_at = ? WHERE id = ?',
+    ).run(now - 4_000, now - 4_000, 'rec-mid');
+
+    // `rec-nonmatching-q` manually hidden in feedA without "rust"
+    insertTestArticle(db, {
+      id: 'rec-python',
+      feedId: feedA,
+      title: 'Manual Hide Python',
+      content: 'python packaging notes',
+      hidden: 1,
+      fetchedAt: now - 22_000,
+      now,
+    });
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 5_000,
+      'rec-python',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('ui-python', 'rec-python', 'hide', now - 5_000, '{}');
+
+    // `rec-low` manually hidden in feedA with "rust"
+    insertTestArticle(db, {
+      id: 'rec-low',
+      feedId: feedA,
+      title: 'Manual Hide Rust Lower',
+      content: 'rust async traits',
+      hidden: 1,
+      fetchedAt: now - 20_000,
+      now,
+    });
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 6_000,
+      'rec-low',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('ui-low', 'rec-low', 'hide', now - 6_000, '{}');
+
+    // 1. Bare `/recovery` defaults to `reason=actionable`, so `rec-open` (hide_on_open) is skipped!
+    const defaultActionable = (await load({
+      params: { id: 'rec-manual-top' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/rec-manual-top?from=%2Frecovery'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(defaultActionable.neighbors).toEqual({
+      previous: null,
+      next: 'rec-other-feed',
+    });
+
+    // 2. Explicit `/recovery?reason=all` includes `rec-open`
+    const allReasons = (await load({
+      params: { id: 'rec-manual-top' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/rec-manual-top?from=%2Frecovery%3Freason%3Dall',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(allReasons.neighbors).toEqual({
+      previous: 'rec-open',
+      next: 'rec-other-feed',
+    });
+
+    // 3. Combined `feedId` + `q=rust` + default actionable skips `rec-open`, `rec-other-feed`, and `rec-python`
+    const scopedRecovery = (await load({
+      params: { id: 'rec-mid' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/rec-mid?from=%2Frecovery%3FfeedId%3Drec-feed-a%26q%3Drust',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(scopedRecovery.neighbors).toEqual({
+      previous: 'rec-manual-top',
+      next: 'rec-low',
+    });
+
+    // 4. Explicit `kind=rejected` restricts to rejected items
+    const rejectedOnly = (await load({
+      params: { id: 'rec-mid' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/rec-mid?from=%2Frecovery%3Fkind%3Drejected',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(rejectedOnly.neighbors).toEqual({
+      previous: null,
+      next: null,
+    });
+
+    // 5. Restoring `rec-mid` and reloading `/articles/rec-mid?from=%2Frecovery%3FfeedId%3Drec-feed-a%26q%3Drust` retains its neighbors
+    applyArticleState({
+      articleIds: ['rec-mid'],
+      action: 'restore',
+    });
+    const restoredReload = (await load({
+      params: { id: 'rec-mid' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/rec-mid?from=%2Frecovery%3FfeedId%3Drec-feed-a%26q%3Drust',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(restoredReload.neighbors).toEqual({
+      previous: 'rec-manual-top',
+      next: 'rec-low',
+    });
+  });
 });

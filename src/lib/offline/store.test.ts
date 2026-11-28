@@ -49,6 +49,11 @@ const memory = vi.hoisted(() => {
 vi.mock('./db', () => memory);
 
 import {
+  beginOnlineSave,
+  clearOnlineSaves,
+  clearSettledOnlineSave,
+} from './online-saves';
+import {
   cacheArticles,
   cacheSavedArticles,
   getCachedArticles,
@@ -73,7 +78,10 @@ function cachedArticle(id: string, updatedAt: number): CachedArticle {
 }
 
 describe('offline article cache', () => {
-  beforeEach(() => memory.reset());
+  beforeEach(() => {
+    memory.reset();
+    clearOnlineSaves();
+  });
 
   it('normalizes SQLite flags and preserves full cached bodies during snapshot refresh', async () => {
     const existing = cachedArticle('saved-body', 10);
@@ -319,5 +327,98 @@ describe('offline article cache', () => {
     expect(replaceSpy.mock.calls[1][1]).toHaveLength(0);
     expect(replaceSpy.mock.calls[1][2]).toHaveLength(0);
     replaceSpy.mockRestore();
+  });
+
+  it('protects in-flight and post-snapshot online saves and their bodies from /saved eviction', async () => {
+    // 1. User opens an article in reader, caching its full body, then presses `s` (online save in flight)
+    await cacheArticles('reader', [
+      {
+        id: 'fresh-bookmark',
+        url: 'https://example.com/fresh-bookmark',
+        title: 'Fresh Bookmark',
+        content: '<p>Full reader body that must survive /saved navigation</p>',
+        read: true,
+        saved: true,
+      },
+    ]);
+
+    const finishSave = beginOnlineSave('reader', 'fresh-bookmark');
+
+    // Stale `/saved` server payload arrives BEFORE the save POST settles on the server
+    const staleSnapshotAt = Date.now() - 1_000;
+    await cacheSavedArticles(
+      'reader',
+      [
+        {
+          id: 'older-bookmark',
+          url: 'https://example.com/older-bookmark',
+          title: 'Older Bookmark',
+          saved: true,
+        },
+      ],
+      { savedArticles: 1, snapshotAt: staleSnapshotAt },
+    );
+
+    const savedWhileInFlight = await getCachedSavedArticles('reader');
+    expect(new Set(savedWhileInFlight.map((item) => item.id))).toEqual(
+      new Set(['fresh-bookmark', 'older-bookmark']),
+    );
+    expect(
+      savedWhileInFlight.find((item) => item.id === 'fresh-bookmark'),
+    ).toMatchObject({
+      id: 'fresh-bookmark',
+      saved: true,
+      content: '<p>Full reader body that must survive /saved navigation</p>',
+    });
+
+    // 2. Online save settles AFTER `staleSnapshotAt`, and interleaved newer + older snapshots run out of order
+    finishSave({ committed: true });
+    await cacheSavedArticles(
+      'reader',
+      [
+        {
+          id: 'fresh-bookmark',
+          url: 'https://example.com/fresh-bookmark',
+          title: 'Fresh Bookmark',
+          content: null,
+          saved: true,
+        },
+        {
+          id: 'older-bookmark',
+          url: 'https://example.com/older-bookmark',
+          title: 'Older Bookmark',
+          saved: true,
+        },
+      ],
+      { snapshotAt: Date.now() + 1_000 },
+    );
+    await cacheSavedArticles(
+      'reader',
+      [
+        {
+          id: 'older-bookmark',
+          url: 'https://example.com/older-bookmark',
+          title: 'Older Bookmark',
+          saved: true,
+        },
+      ],
+      { snapshotAt: staleSnapshotAt },
+    );
+
+    const savedAfterStaleRender = await getCachedSavedArticles('reader');
+    expect(new Set(savedAfterStaleRender.map((item) => item.id))).toEqual(
+      new Set(['fresh-bookmark', 'older-bookmark']),
+    );
+    expect(
+      savedAfterStaleRender.find((item) => item.id === 'fresh-bookmark')
+        ?.content,
+    ).toBe('<p>Full reader body that must survive /saved navigation</p>');
+
+    // 3. Clearing the settled marker (e.g. unsave or undo) allows authoritative removal on a fresh snapshot
+    clearSettledOnlineSave('reader', 'fresh-bookmark');
+    await cacheSavedArticles('reader', [], {
+      snapshotAt: Date.now() + 5_000,
+    });
+    expect(await getCachedSavedArticles('reader')).toEqual([]);
   });
 });

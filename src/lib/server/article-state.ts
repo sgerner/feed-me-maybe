@@ -1421,7 +1421,7 @@ function decodeRecoveryCursor(value: string): RecoveryCursor {
 
 export type RecoveryKind = 'all' | 'hidden' | 'rejected';
 
-function buildRecoveryHideReasonExpression(alias: string): string {
+export function buildRecoveryHideReasonExpression(alias: string): string {
   const safeMeta =
     "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
   return `

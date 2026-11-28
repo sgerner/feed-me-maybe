@@ -63,6 +63,7 @@
     SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
+    applyMutationToCachedArticle,
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
@@ -256,6 +257,47 @@
     return '';
   }
 
+  function stripQuotedSearchSegments(rawQuery: string): string {
+    return rawQuery.replace(/"[^"]*"/g, ' ');
+  }
+
+  function isUnreadOnlyStream(): boolean {
+    if (savedOnly) return false;
+    if (pageStore.url.pathname === '/inbox') return true;
+    if (loadMoreSearchParams.unread === '1') return true;
+    if (pageStore.url.searchParams.get('unread') === '1') return true;
+    if (pageStore.url.pathname === '/search') {
+      const rawSearch =
+        pageStore.url.searchParams.get('q') ||
+        pageStore.url.searchParams.get('query') ||
+        '';
+      const unquoted = stripQuotedSearchSegments(rawSearch);
+      const hasUnread = /(?:^|\s)is:unread(?=\s|$)/i.test(unquoted);
+      const hasRead = /(?:^|\s)is:read(?=\s|$)/i.test(unquoted);
+      return hasUnread && !hasRead;
+    }
+    return false;
+  }
+
+  function streamAllowsHiddenArticles(): boolean {
+    if (savedOnly) return true;
+    if (
+      pageStore.url.pathname.startsWith('/feeds/') &&
+      pageStore.url.searchParams.get('showHidden') === '1'
+    ) {
+      return true;
+    }
+    if (pageStore.url.pathname === '/search') {
+      const rawSearch =
+        pageStore.url.searchParams.get('q') ||
+        pageStore.url.searchParams.get('query') ||
+        '';
+      const unquoted = stripQuotedSearchSegments(rawSearch);
+      return /(?:^|\s)is:(?:hidden|rejected)(?=\s|$)/i.test(unquoted);
+    }
+    return false;
+  }
+
   async function openArticle(
     article: Article,
     options: { forceTab?: boolean } = {},
@@ -286,12 +328,18 @@
     const globalMode = pageStore.data.globalSettings?.articleOpenMode || 'app';
     const hideOnOpen = Boolean(pageStore.data.globalSettings?.hideOnOpen);
     const mode = forceTab ? 'tab' : article.feed_open_mode || globalMode;
-    const shouldMarkOpened = !savedOnly && (mode === 'tab' || hideOnOpen);
-    const articleIndex = shouldMarkOpened
-      ? articles.findIndex((a: Article) => a.id === article.id)
-      : -1;
-    const previousArticle =
-      shouldMarkOpened && articleIndex >= 0 ? articles[articleIndex] : null;
+    const willHideOnOpen =
+      hideOnOpen &&
+      !savedOnly &&
+      !article.saved &&
+      !article.hidden &&
+      !streamAllowsHiddenArticles();
+    const shouldRemoveOnTabOpen =
+      mode === 'tab' && !savedOnly && (willHideOnOpen || isUnreadOnlyStream());
+    const articleIndex = articles.findIndex(
+      (a: Article) => a.id === article.id,
+    );
+    const previousArticle = articleIndex >= 0 ? articles[articleIndex] : null;
 
     writeScrollRestoreState();
     if (mode !== 'tab') {
@@ -312,7 +360,7 @@
         }
       }, 1200);
 
-      if (shouldMarkOpened && previousArticle) {
+      if (shouldRemoveOnTabOpen && previousArticle) {
         const card = document.getElementById(`article-${article.id}`);
         const focusedInCard = card?.contains(document.activeElement);
         articles = articles.filter((a: Article) => a.id !== article.id);
@@ -334,6 +382,17 @@
         } else {
           removedFromPage++;
           onSnapshotCountDelta?.(-1);
+        }
+      } else if (previousArticle && !previousArticle.read) {
+        articles = articles.map((a: Article) =>
+          a.id === article.id ? { ...a, read: true } : a,
+        );
+        if (savedOnly) {
+          void applyMutationToCachedArticle(
+            offlineScope(),
+            article.id,
+            'read',
+          ).catch(() => undefined);
         }
       }
 
