@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -12,6 +13,7 @@ import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +33,7 @@ class TemporalExportTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp.name) / "fixture.sqlite"
         self.connection = sqlite3.connect(self.db_path)
+        self.connection.execute("PRAGMA journal_mode = WAL")
         self.connection.executescript(
             """
             CREATE TABLE feeds (
@@ -244,9 +247,214 @@ class TemporalExportTests(unittest.TestCase):
         self.assertEqual(next(row["label"] for row in before["rows"] if row["id"] == "undone-down"), 0)
 
     def test_export_does_not_modify_database(self) -> None:
+        wal_file = Path(f"{self.db_path}-wal")
         before = self.db_path.read_bytes()
+        before_wal = wal_file.read_bytes() if wal_file.exists() else b""
         self._export()
         self.assertEqual(self.db_path.read_bytes(), before)
+        if wal_file.exists():
+            self.assertEqual(wal_file.read_bytes(), before_wal)
+
+        # Standalone online backup keeps WAL header bytes (2, 2) with no sidecars.
+        writable_dir = Path(self.temp.name) / "writable-snap"
+        writable_dir.mkdir()
+        writable_snap = writable_dir / "snapshot.sqlite"
+        backup_conn = sqlite3.connect(writable_snap)
+        try:
+            self.connection.backup(backup_conn)
+        finally:
+            backup_conn.close()
+        self.assertEqual(list(writable_snap.read_bytes()[18:20]), [2, 2])
+        snap_before = writable_snap.read_bytes()
+
+        writable_result = exporter.export_cohort(
+            Namespace(
+                input=str(writable_snap),
+                profile="temporal",
+                cutoff="2026-09-22T00:00:00Z",
+                as_of="2026-10-13T03:05:00Z",
+                max_per_label=40,
+                current_limit=80,
+            )
+        )
+        self.assertEqual(
+            {row["id"] for row in writable_result["rows"]},
+            {"new-open", "new-down-late-ai", "new-mixed"},
+        )
+        self.assertEqual(writable_snap.read_bytes(), snap_before)
+        self.assertEqual([p.name for p in writable_dir.iterdir()], ["snapshot.sqlite"])
+
+        # Read-only 0555 directory with WAL-header snapshot (and 0-byte -wal edge case).
+        readonly_dir = Path(self.temp.name) / "readonly-snap"
+        readonly_dir.mkdir()
+        readonly_snap = readonly_dir / "snapshot.sqlite"
+        shutil.copy2(writable_snap, readonly_snap)
+        empty_wal_dir = Path(self.temp.name) / "readonly-empty-wal"
+        empty_wal_dir.mkdir()
+        empty_wal_snap = empty_wal_dir / "snapshot.sqlite"
+        shutil.copy2(writable_snap, empty_wal_snap)
+        Path(f"{empty_wal_snap}-wal").touch()
+
+        os.chmod(readonly_dir, 0o555)
+        os.chmod(empty_wal_dir, 0o555)
+        try:
+            ro_result = exporter.export_cohort(
+                Namespace(
+                    input=str(readonly_snap),
+                    profile="temporal",
+                    cutoff="2026-09-22T00:00:00Z",
+                    as_of="2026-10-13T03:05:00Z",
+                    max_per_label=40,
+                    current_limit=80,
+                )
+            )
+            self.assertEqual(
+                {row["id"] for row in ro_result["rows"]},
+                {"new-open", "new-down-late-ai", "new-mixed"},
+            )
+            self.assertEqual(readonly_snap.read_bytes(), snap_before)
+            self.assertEqual([p.name for p in readonly_dir.iterdir()], ["snapshot.sqlite"])
+
+            empty_wal_result = exporter.export_cohort(
+                Namespace(
+                    input=str(empty_wal_snap),
+                    profile="temporal",
+                    cutoff="2026-09-22T00:00:00Z",
+                    as_of="2026-10-13T03:05:00Z",
+                    max_per_label=40,
+                    current_limit=80,
+                )
+            )
+            self.assertEqual(
+                {row["id"] for row in empty_wal_result["rows"]},
+                {"new-open", "new-down-late-ai", "new-mixed"},
+            )
+        finally:
+            os.chmod(readonly_dir, 0o755)
+            os.chmod(empty_wal_dir, 0o755)
+
+    def test_file_copy_backup_reads_uncheckpointed_wal_frames(self) -> None:
+        source_dir = Path(self.temp.name) / "wal-source"
+        source_dir.mkdir()
+        source_db = source_dir / "live.db"
+        writer = sqlite3.connect(source_db)
+        try:
+            self.connection.backup(writer)
+            writer.execute("PRAGMA journal_mode = WAL")
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+            writer.execute(
+                """INSERT INTO articles
+                   (id, feed_id, url, image_url, title, author, summary, content,
+                    categories, published_at, fetched_at, heuristic_score,
+                    combined_score, jev_score)
+                   VALUES ('wal-only-open', 'feed', 'https://example.test/wal',
+                           'https://example.test/wal.jpg', 'Uncheckpointed WAL candidate',
+                           'WAL Author', 'wal summary', 'wal body', '["science"]',
+                           ?, ?, 58, 64, 0.71)""",
+                (self.cutoff + 35_000, self.cutoff + 40_000),
+            )
+            writer.execute(
+                "INSERT INTO user_interactions VALUES ('wal-only-evt', 'wal-only-open', 'open', ?, '{}')",
+                (self.cutoff + 120_000,),
+            )
+            writer.commit()
+
+            copy_dir = Path(self.temp.name) / "wal-file-copy"
+            copy_dir.mkdir()
+            copied_db = copy_dir / "feed-me-maybe.db"
+            copied_wal = Path(f"{copied_db}-wal")
+            shutil.copy2(source_db, copied_db)
+            shutil.copy2(f"{source_db}-wal", copied_wal)
+            self.assertGreater(copied_wal.stat().st_size, 0)
+        finally:
+            writer.close()
+
+        db_before = copied_db.read_bytes()
+        wal_before = copied_wal.read_bytes()
+        result = exporter.export_cohort(
+            Namespace(
+                input=str(copied_db),
+                profile="temporal",
+                cutoff="2026-09-22T00:00:00Z",
+                as_of="2026-10-13T03:05:00Z",
+                max_per_label=40,
+                current_limit=80,
+            )
+        )
+        ids = {row["id"] for row in result["rows"]}
+        self.assertIn("wal-only-open", ids)
+        self.assertEqual(copied_db.read_bytes(), db_before)
+        self.assertEqual(copied_wal.read_bytes(), wal_before)
+
+    def test_validate_schema_requires_all_queried_article_columns(self) -> None:
+        all_article_cols = [
+            "id TEXT PRIMARY KEY",
+            "feed_id TEXT NOT NULL",
+            "url TEXT",
+            "image_url TEXT",
+            "title TEXT",
+            "author TEXT",
+            "summary TEXT",
+            "content TEXT",
+            "categories TEXT",
+            "published_at INTEGER",
+            "fetched_at INTEGER",
+            "heuristic_score REAL",
+            "combined_score REAL",
+            "jev_score REAL",
+        ]
+        required_checked = (
+            "url",
+            "image_url",
+            "author",
+            "heuristic_score",
+            "combined_score",
+            "jev_score",
+        )
+        for missing_col in required_checked:
+            with self.subTest(missing_col=missing_col):
+                bad_path = Path(self.temp.name) / f"missing-{missing_col}.sqlite"
+                kept_defs = [
+                    col_def
+                    for col_def in all_article_cols
+                    if col_def.split()[0] != missing_col
+                ]
+                conn = sqlite3.connect(bad_path)
+                try:
+                    conn.executescript(
+                        f"""
+                        CREATE TABLE feeds (
+                          id TEXT PRIMARY KEY, title TEXT, url TEXT, category TEXT
+                        );
+                        CREATE TABLE articles ({", ".join(kept_defs)});
+                        CREATE TABLE user_interactions (
+                          id TEXT PRIMARY KEY, article_id TEXT NOT NULL,
+                          interaction_type TEXT NOT NULL, timestamp INTEGER NOT NULL,
+                          metadata TEXT
+                        );
+                        """
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                with mock.patch.object(
+                    exporter,
+                    "candidate_select",
+                    side_effect=AssertionError("candidate_select should not be called"),
+                ):
+                    with self.assertRaisesRegex(ValueError, rf"articles\.{missing_col}"):
+                        exporter.export_cohort(
+                            Namespace(
+                                input=str(bad_path),
+                                profile="temporal",
+                                cutoff="2026-09-22T00:00:00Z",
+                                as_of="2026-10-13T03:05:00Z",
+                                max_per_label=40,
+                                current_limit=80,
+                            )
+                        )
 
     def test_profile_alignment_normalization_gating_and_no_cap(self) -> None:
         self.connection.execute(
