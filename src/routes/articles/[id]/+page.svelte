@@ -56,6 +56,13 @@
     feed_site_url?: string | null;
     feed_use_proxy?: boolean | number | null;
     feed_open_mode?: string | null;
+    feed_fetch_full_text?: boolean | number | null;
+    feed_css_selector?: string | null;
+    crawl_status?:
+      'queued' | 'processing' | 'completed' | 'failed' | 'skipped' | null;
+    crawl_forced?: boolean | null;
+    crawl_error?: string | null;
+    crawl_pending_extraction?: boolean | null;
     published_at?: number | null;
     fetched_at?: number | null;
     feed_id?: string | null;
@@ -111,6 +118,7 @@
   let activeHeadingId = $state('');
   let loadFullTextController: AbortController | null = null;
   let activeArticleId = '';
+  let autoExtractAttemptedId = '';
   let restoringScroll = false;
 
   let readerQueue = $state<ReaderQueue | null>(null);
@@ -400,8 +408,11 @@
       loadFullTextController = null;
       fetchedContent = null;
       fetchingContent = false;
-      fetchContentError = '';
-      fullTextConfirmed = false;
+      fetchContentError =
+        article.crawl_status === 'failed' && article.crawl_error
+          ? article.crawl_error
+          : '';
+      fullTextConfirmed = article.crawl_status === 'completed';
       showSummaryInstead = false;
       heroImageBroken = false;
       outlineHeadings = [];
@@ -478,7 +489,10 @@
       const existing = (await getCachedArticles(scope)).find(
         (item) => item.id === targetId,
       );
-      if (existing?.content) {
+      const allowConfirmedReplacement = Boolean(
+        fetchedContent || fullTextConfirmed,
+      );
+      if (existing?.content && !allowConfirmedReplacement) {
         const existingPlainLen = stripPlainText(existing.content).length;
         const candidatePlainLen = stripPlainText(candidateContent).length;
         const candidateHasMoreIds =
@@ -614,6 +628,29 @@
     const attemptKey = getPaginationAttemptKey(readerQueue);
     if (attemptKey && failedPrefetchKey === attemptKey) return;
     void prefetchNextQueuePage();
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const currentId = article.id;
+    const currentMode = mode;
+    const shouldAutoExtract =
+      currentMode === 'app' &&
+      (article.crawl_status === 'queued' ||
+        article.crawl_status === 'processing' ||
+        Boolean(article.crawl_pending_extraction));
+    if (!shouldAutoExtract || autoExtractAttemptedId === currentId) {
+      return;
+    }
+    autoExtractAttemptedId = currentId;
+    void untrack(() =>
+      loadFullText({
+        force: Boolean(
+          article.crawl_forced || article.feed_css_selector?.trim(),
+        ),
+        silentAlreadyLoaded: true,
+      }),
+    );
   });
 
   $effect(() => {
@@ -1074,7 +1111,7 @@
     }
     if (key === 'd') {
       event.preventDefault();
-      if (!isEmbeddedMode) void loadFullText();
+      if (!isEmbeddedMode) void loadFullText({ force: true });
       return;
     }
     if (key === 'h' || key === 's' || key === 'm') {
@@ -1300,11 +1337,16 @@
     }
   }
 
-  async function loadFullText() {
+  async function loadFullText(
+    options: { force?: boolean; silentAlreadyLoaded?: boolean } = {},
+  ) {
     if (fetchingContent) return;
-    if (fetchedContent || fullTextConfirmed) {
+    const force = options.force === true;
+    if (!force && (fetchedContent || fullTextConfirmed)) {
       showSummaryInstead = false;
-      addToast('Full article text is already loaded', 'info');
+      if (!options.silentAlreadyLoaded) {
+        addToast('Full article text is already loaded', 'info');
+      }
       return;
     }
     const requestedId = article.id;
@@ -1316,7 +1358,12 @@
     try {
       const response = await fetchWithCsrf(
         `/api/articles/${encodeURIComponent(requestedId)}/content`,
-        { method: 'POST', signal: controller.signal },
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force }),
+          signal: controller.signal,
+        },
       );
       const result = (await response.json()) as {
         content?: string;
@@ -1332,7 +1379,9 @@
         ) {
           fullTextConfirmed = true;
           fetchContentError = '';
-          addToast('Full article text is already loaded', 'info');
+          if (!options.silentAlreadyLoaded) {
+            addToast('Full article text is already loaded', 'info');
+          }
           return;
         }
         throw new Error(result.error);
@@ -1527,20 +1576,34 @@
       {/if}
 
       <div class="flex flex-wrap items-center gap-2 px-4 pt-4 md:px-8 md:pt-6">
-        <button
-          type="button"
-          class="btn preset-tonal"
-          onclick={loadFullText}
-          disabled={fetchingContent ||
-            Boolean(fetchedContent) ||
-            fullTextConfirmed}
-        >
-          {fetchingContent
-            ? 'Fetching full text…'
-            : fetchedContent || fullTextConfirmed
-              ? 'Full text loaded'
-              : 'Fetch full text'}
-        </button>
+        {#if !fetchingContent && (fetchedContent || fullTextConfirmed)}
+          <span
+            class="inline-flex min-h-9 items-center gap-1.5 rounded-sm border border-success-500/25 bg-success-500/10 px-3 py-1.5 text-xs font-semibold text-success-300"
+            role="status"
+          >
+            Full text loaded
+          </span>
+          <button
+            type="button"
+            class="btn btn-sm preset-tonal"
+            onclick={() => void loadFullText({ force: true })}
+          >
+            Refresh full text
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="btn preset-tonal"
+            onclick={() => void loadFullText({ force: true })}
+            disabled={fetchingContent}
+          >
+            {fetchingContent
+              ? 'Fetching full text…'
+              : article.crawl_status === 'failed' || fetchContentError
+                ? 'Retry full text'
+                : 'Fetch full text'}
+          </button>
+        {/if}
         {#if canToggleSummaryAndFullText}
           <button
             type="button"

@@ -1,11 +1,15 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
-import { fetchPublisherArticle } from '#lib/server/archive.ts';
+import {
+  PublisherFetchError,
+  fetchPublisherArticle,
+} from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   enqueueAiProcess,
   enqueueJevProcess,
 } from '#lib/server/feed/job-queue.ts';
+import { SafeFetchError } from '#lib/server/network.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
@@ -40,6 +44,8 @@ export type ArticleCrawlOutcome =
       status: 'failed';
       upgraded: false;
       error: string;
+      retryable?: boolean;
+      retryAt?: number;
     };
 
 type ArticleCrawlRow = {
@@ -77,6 +83,8 @@ export async function crawlAndSaveArticleFullText(
   options: {
     /** Allow interactive reader extraction even if automatic feed crawling is off or article was auto-hidden on open. */
     interactive?: boolean;
+    /** Allow overwriting longer stored bodies when a configured CSS selector matches non-empty prose. */
+    force?: boolean;
     now?: number;
   } = {},
 ): Promise<ArticleCrawlOutcome> {
@@ -108,7 +116,7 @@ export async function crawlAndSaveArticleFullText(
     }
     if (
       initial.cleared_at != null ||
-      initial.hidden ||
+      (initial.hidden && !initial.saved) ||
       initial.rejected ||
       initial.thumbs_down
     ) {
@@ -122,6 +130,7 @@ export async function crawlAndSaveArticleFullText(
       status: 'failed',
       upgraded: false,
       error: 'Article has no publisher URL',
+      retryable: false,
     };
   }
 
@@ -129,16 +138,47 @@ export async function crawlAndSaveArticleFullText(
     ? getConfiguredProxyBaseUrl()
     : undefined;
   const cssSelector = initial.feed_css_selector?.trim() || undefined;
-  const extracted = await fetchPublisherArticle(
-    targetUrl,
-    proxyBaseUrl,
-    cssSelector,
-  );
+  let extracted: Awaited<ReturnType<typeof fetchPublisherArticle>>;
+  try {
+    extracted = await fetchPublisherArticle(
+      targetUrl,
+      proxyBaseUrl,
+      cssSelector,
+    );
+  } catch (error) {
+    if (error instanceof PublisherFetchError) {
+      return {
+        status: 'failed',
+        upgraded: false,
+        error: error.message || 'Failed to fetch publisher article',
+        retryable: error.retryable,
+        retryAt: error.retryAt,
+      };
+    }
+    if (error instanceof SafeFetchError) {
+      return {
+        status: 'failed',
+        upgraded: false,
+        error: error.message,
+        retryable: error.code === 'dns_failure',
+      };
+    }
+    return {
+      status: 'failed',
+      upgraded: false,
+      error:
+        error instanceof Error && error.message
+          ? error.message
+          : 'Failed to fetch publisher article',
+      retryable: true,
+    };
+  }
   if (!extracted || !extracted.content?.trim()) {
     return {
       status: 'failed',
       upgraded: false,
       error: 'Failed to extract full text from publisher',
+      retryable: false,
     };
   }
 
@@ -193,7 +233,7 @@ export async function crawlAndSaveArticleFullText(
         }
         if (
           fresh.cleared_at != null ||
-          fresh.hidden ||
+          (fresh.hidden && !fresh.saved) ||
           fresh.rejected ||
           fresh.thumbs_down
         ) {
@@ -210,11 +250,21 @@ export async function crawlAndSaveArticleFullText(
         }
       }
 
+      const freshCssSelector = fresh.feed_css_selector?.trim() || '';
+      const selectorMatched =
+        extracted.selectorMatched ?? Boolean(freshCssSelector);
+      const allowShorterForcedSelector = Boolean(
+        options.force && selectorMatched && extractedPlainLength > 0,
+      );
       const previousLength = getStoredPlainTextLength(
         fresh.content,
         fresh.summary,
       );
-      if (extractedPlainLength <= previousLength) {
+      if (
+        (extractedPlainLength <= previousLength &&
+          !allowShorterForcedSelector) ||
+        extracted.content === (fresh.content || '')
+      ) {
         return {
           outcome: {
             status: 'unchanged',

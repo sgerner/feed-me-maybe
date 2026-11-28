@@ -1,21 +1,15 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
-import {
-  isArticleOpenMode,
-  type ArticleOpenMode,
-} from '#lib/constants/article-open-modes.ts';
 import { getDb } from '#lib/server/db/index.ts';
-import { crawlAndSaveArticleFullText } from '#lib/server/feed/article-crawl.ts';
-import {
-  ARTICLE_CRAWL_JOB_TYPE,
-  settleArticleCrawlJob,
-} from '#lib/server/feed/job-queue.ts';
+import { ARTICLE_CRAWL_JOB_TYPE } from '#lib/server/feed/job-queue.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
-import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
+
+export type ReaderCrawlStatus =
+  'queued' | 'processing' | 'completed' | 'failed' | 'skipped' | null;
 
 function stripHtmlText(value: unknown): string {
   if (typeof value !== 'string') return '';
@@ -25,58 +19,100 @@ function stripHtmlText(value: unknown): string {
     .trim();
 }
 
-function resolveEffectiveOpenMode(
-  db: ReturnType<typeof getDb>,
-  requestedMode: string | null,
-  feedOpenMode: unknown,
-): ArticleOpenMode | 'archive' {
-  if (requestedMode === 'archive') return 'archive';
-  if (isArticleOpenMode(requestedMode)) return requestedMode;
-  if (isArticleOpenMode(feedOpenMode)) return feedOpenMode;
-  const globalRow = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'article_open_mode'")
-    .get() as { value: string | null } | undefined;
-  return isArticleOpenMode(globalRow?.value) ? globalRow.value : 'app';
+function parseJsonRecord(
+  value: string | null | undefined,
+): Record<string, unknown> {
+  if (!value) return {};
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
 }
 
-function shouldExtractImmediatelyInAppMode(
+function deriveArticleCrawlMetadata(
   db: ReturnType<typeof getDb>,
   article: Record<string, unknown>,
   articleId: string,
-): boolean {
-  const existingJobs = db
+): {
+  crawl_status: ReaderCrawlStatus;
+  crawl_forced: boolean;
+  crawl_error: string;
+  crawl_pending_extraction: boolean;
+} {
+  const latestJob = db
     .prepare(
       `
-        SELECT status FROM jobs
+        SELECT status, payload, result, error_message
+        FROM jobs
         WHERE type = ?
           AND CASE WHEN json_valid(payload) = 1
                    THEN json_extract(payload, '$.articleId') END = ?
-        ORDER BY created_at DESC
+        ORDER BY COALESCE(completed_at, started_at, created_at) DESC,
+                 created_at DESC,
+                 rowid DESC
+        LIMIT 1
       `,
     )
-    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{ status: string }>;
+    .get(ARTICLE_CRAWL_JOB_TYPE, articleId) as
+    | {
+        status: string;
+        payload: string | null;
+        result: string | null;
+        error_message: string | null;
+      }
+    | undefined;
 
-  if (existingJobs.some((job) => job.status === 'queued')) {
-    return true;
+  if (!latestJob) {
+    const contentLength = stripHtmlText(article.content).length;
+    const summaryLength = stripHtmlText(article.summary).length;
+    return {
+      crawl_status: null,
+      crawl_forced: false,
+      crawl_error: '',
+      crawl_pending_extraction: Boolean(
+        article.feed_fetch_full_text && contentLength <= summaryLength,
+      ),
+    };
   }
+
+  const payload = parseJsonRecord(latestJob.payload);
+  const result = parseJsonRecord(latestJob.result);
+  const crawlForced = payload.force === true || payload.force === 1;
+
+  if (latestJob.status === 'completed') {
+    const skipped = result.status === 'skipped' || result.crawled === false;
+    return {
+      crawl_status: skipped ? 'skipped' : 'completed',
+      crawl_forced: crawlForced,
+      crawl_error: '',
+      crawl_pending_extraction: false,
+    };
+  }
+
   if (
-    existingJobs.some(
-      (job) =>
-        job.status === 'processing' ||
-        job.status === 'completed' ||
-        job.status === 'failed',
-    )
+    latestJob.status === 'queued' ||
+    latestJob.status === 'processing' ||
+    latestJob.status === 'failed'
   ) {
-    return false;
+    return {
+      crawl_status: latestJob.status,
+      crawl_forced: crawlForced,
+      crawl_error:
+        latestJob.status === 'failed' ? latestJob.error_message || '' : '',
+      crawl_pending_extraction: false,
+    };
   }
 
-  if (!article.feed_fetch_full_text) {
-    return false;
-  }
-
-  const contentLength = stripHtmlText(article.content).length;
-  const summaryLength = stripHtmlText(article.summary).length;
-  return contentLength <= summaryLength;
+  return {
+    crawl_status: null,
+    crawl_forced: crawlForced,
+    crawl_error: '',
+    crawl_pending_extraction: false,
+  };
 }
 
 export const load: PageServerLoad = async ({ params, locals, url }) => {
@@ -105,41 +141,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   }
 
   article.feed_site_url = safeFeedSiteUrl(article.feed_site_url);
-
-  const effectiveMode = resolveEffectiveOpenMode(
-    db,
-    url.searchParams.get('mode'),
-    article.feed_open_mode,
-  );
-  if (
-    effectiveMode === 'app' &&
-    shouldExtractImmediatelyInAppMode(db, article, params.id)
-  ) {
-    const outcome = await crawlAndSaveArticleFullText(params.id, {
-      interactive: true,
-    });
-    settleArticleCrawlJob(
-      params.id,
-      outcome.status === 'failed' ? 'failed' : 'completed',
-      {
-        feedId: String(article.feed_id || ''),
-        recordIfMissing: true,
-        result: {
-          upgraded: outcome.upgraded,
-          status: outcome.status,
-          source: 'app_open',
-        },
-        ...(outcome.status === 'failed' ? { errorMessage: outcome.error } : {}),
-      },
-    );
-    if (outcome.status === 'upgraded') {
-      article.content = outcome.content;
-      if (!article.image_url && outcome.imageUrl) {
-        article.image_url = outcome.imageUrl;
-      }
-    }
-    wakePoller();
-  }
+  Object.assign(article, deriveArticleCrawlMetadata(db, article, params.id));
 
   // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
   // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).

@@ -855,13 +855,15 @@ describe('feed ingester identity and duplicate handling', () => {
       const crawlJobs = db
         .prepare(
           `SELECT status, json_extract(payload, '$.articleId') AS article_id,
-                  json_extract(payload, '$.feedId') AS feed_id
+                  json_extract(payload, '$.feedId') AS feed_id,
+                  json_extract(payload, '$.force') AS force_flag
            FROM jobs WHERE type = 'article_crawl'`,
         )
         .all() as Array<{
         status: string;
         article_id: string;
         feed_id: string;
+        force_flag: number | boolean | null;
       }>;
 
       const visibleId = db
@@ -873,10 +875,53 @@ describe('feed ingester identity and duplicate handling', () => {
           status: 'queued',
           article_id: visibleId,
           feed_id: 'feed-auto-crawl',
+          force_flag: 1,
         },
       ]);
     } finally {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
     }
+  });
+
+  it('caps automatic article_crawl queueing per feed ingest batch at 25 visible items', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-cap-25',
+      'https://example.com/many-items.xml',
+      '.post-content',
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: Array.from({ length: 30 }, (_, idx) => ({
+        guid: `cap-guid-${idx + 1}`,
+        url: `https://example.com/many/${idx + 1}`,
+        title: `Batch Story ${idx + 1}`,
+        summary: 'Teaser',
+        content: '<p>Teaser</p>',
+        categories: [],
+      })),
+    });
+
+    const res = await ingestFeed({ feedId: 'feed-cap-25' });
+    expect(res.success).toBe(true);
+    expect(res.articlesNew).toBe(30);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.feedId') = 'feed-cap-25'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(25);
   });
 });

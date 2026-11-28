@@ -9,9 +9,14 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
-vi.mock('#lib/server/archive.ts', () => ({
-  fetchPublisherArticle: vi.fn(),
-}));
+vi.mock('#lib/server/archive.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/archive.ts')>();
+  return {
+    PublisherFetchError: actual.PublisherFetchError,
+    fetchPublisherArticle: vi.fn(),
+  };
+});
 vi.mock('#lib/server/poller.ts', () => ({
   wakePoller: vi.fn(),
 }));
@@ -332,5 +337,116 @@ describe('POST /api/articles/[id]/content', () => {
         .prepare('SELECT content FROM articles WHERE id = ?')
         .get('art-equal-length'),
     ).toEqual({ content: '<p>Original story body.</p>' });
+  });
+
+  it('replaces longer bloated stored bodies without HTTP 422 when selectorMatched is true or manual force=true is passed, and returns 502 on PublisherFetchError', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PublisherFetchError, fetchPublisherArticle } =
+      await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)',
+    ).run(
+      'feed-bloated',
+      'https://example.com/bloated-rss',
+      'Bloated Feed',
+      '.clean-article',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-bloated',
+      'feed-bloated',
+      'https://example.com/bloated-post',
+      'Bloated Post',
+      'Short feed summary.',
+      '<p>Previously crawled Readability body polluted with hundreds of characters of related links, newsletter signup widgets, navigation menus, and footer boilerplate that made the stored body artificially long.</p>',
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Bloated Post',
+      content: '<p>Concise clean selector body.</p>',
+      imageUrl: undefined,
+      selectorMatched: true,
+    });
+
+    const selectorRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-bloated' },
+      request: new Request(
+        'http://localhost/api/articles/art-bloated/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: false }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(selectorRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .get('art-bloated'),
+    ).toEqual({ content: '<p>Concise clean selector body.</p>' });
+
+    // Manual { force: true } without selectorMatched also replaces bloated content when longer than summary
+    db.prepare('UPDATE articles SET content = ? WHERE id = ?').run(
+      '<p>Very long stale article body with navigation chrome and outdated paragraphs that the user wants to refresh manually right now.</p>',
+      'art-bloated',
+    );
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Bloated Post',
+      content: '<p>Updated concise publisher article body.</p>',
+      imageUrl: undefined,
+      selectorMatched: false,
+    });
+
+    const forcedRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-bloated' },
+      request: new Request(
+        'http://localhost/api/articles/art-bloated/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(forcedRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .get('art-bloated'),
+    ).toEqual({ content: '<p>Updated concise publisher article body.</p>' });
+
+    // Transient PublisherFetchError surfaces 502 instead of throwing unhandled 500
+    vi.mocked(fetchPublisherArticle).mockRejectedValueOnce(
+      new PublisherFetchError('Publisher returned HTTP 503', {
+        retryable: true,
+        httpStatus: 503,
+      }),
+    );
+    const errRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-bloated' },
+      request: new Request(
+        'http://localhost/api/articles/art-bloated/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(errRes.status).toBe(502);
   });
 });

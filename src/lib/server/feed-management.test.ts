@@ -176,6 +176,179 @@ describe('feed management', () => {
     expect(errorState?.lastError).toBe('HTTP error 503');
   });
 
+  it('aggregates active article_crawl failures and pending counts separately from RSS feed_fetch errors', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getAllFeedHealth, getFeedHealth } =
+      await import('./feed-management');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT OR REPLACE INTO feeds (
+        id, url, enabled, fetch_full_text, poll_interval_mins,
+        error_count, last_fetch_status, last_fetch_at, last_error,
+        created_at, updated_at
+      ) VALUES (?, ?, 1, 1, 15, 0, 'success', ?, '', ?, ?)`,
+    ).run(
+      'feed-crawl-health',
+      'https://example.com/crawl-health.xml',
+      now - 2 * 60_000,
+      now,
+      now,
+    );
+
+    // Visible unread article whose latest crawl failed
+    db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, hidden, cleared_at, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, 0, NULL, ?, ?, ?)',
+    ).run(
+      'art-ch-fail',
+      'feed-crawl-health',
+      'https://example.com/ch/1',
+      'Failed Crawl Story',
+      now,
+      now,
+      now,
+    );
+    // Visible saved article even if hidden = 1 whose latest crawl failed
+    db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, hidden, saved, cleared_at, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 1, NULL, ?, ?, ?)',
+    ).run(
+      'art-ch-saved-fail',
+      'feed-crawl-health',
+      'https://example.com/ch/2',
+      'Saved Failed Crawl Story',
+      now,
+      now,
+      now,
+    );
+    // Visible article whose earlier crawl failed, then succeeded (should NOT count as failed)
+    db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, hidden, cleared_at, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, 0, NULL, ?, ?, ?)',
+    ).run(
+      'art-ch-recovered',
+      'feed-crawl-health',
+      'https://example.com/ch/3',
+      'Recovered Story',
+      now,
+      now,
+      now,
+    );
+    // Visible article with a queued crawl
+    db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, hidden, cleared_at, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, 0, NULL, ?, ?, ?)',
+    ).run(
+      'art-ch-queued',
+      'feed-crawl-health',
+      'https://example.com/ch/4',
+      'Queued Story',
+      now,
+      now,
+      now,
+    );
+    // Cleared article with a failed crawl (excluded)
+    db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, hidden, cleared_at, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)',
+    ).run(
+      'art-ch-cleared',
+      'feed-crawl-health',
+      'https://example.com/ch/5',
+      'Cleared Story',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const insertJob = db.prepare(
+      `INSERT OR REPLACE INTO jobs (id, type, status, payload, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES (?, 'article_crawl', ?, ?, ?, 2, 2, ?, ?)`,
+    );
+    insertJob.run(
+      'job-ch-fail-1',
+      'failed',
+      JSON.stringify({ articleId: 'art-ch-fail', feedId: 'feed-crawl-health' }),
+      'Publisher returned HTTP 503',
+      now - 2_000,
+      now - 3_000,
+    );
+    insertJob.run(
+      'job-ch-fail-2',
+      'failed',
+      JSON.stringify({
+        articleId: 'art-ch-saved-fail',
+        feedId: 'feed-crawl-health',
+      }),
+      'Publisher fetch timed out',
+      now - 1_000,
+      now - 2_000,
+    );
+    insertJob.run(
+      'job-ch-rec-old',
+      'failed',
+      JSON.stringify({
+        articleId: 'art-ch-recovered',
+        feedId: 'feed-crawl-health',
+      }),
+      'Old failure',
+      now - 5_000,
+      now - 6_000,
+    );
+    insertJob.run(
+      'job-ch-rec-new',
+      'completed',
+      JSON.stringify({
+        articleId: 'art-ch-recovered',
+        feedId: 'feed-crawl-health',
+      }),
+      null,
+      now - 500,
+      now - 1_000,
+    );
+    insertJob.run(
+      'job-ch-queued',
+      'queued',
+      JSON.stringify({
+        articleId: 'art-ch-queued',
+        feedId: 'feed-crawl-health',
+      }),
+      null,
+      null,
+      now,
+    );
+    insertJob.run(
+      'job-ch-cleared',
+      'failed',
+      JSON.stringify({
+        articleId: 'art-ch-cleared',
+        feedId: 'feed-crawl-health',
+      }),
+      'Ignored cleared error',
+      now - 100,
+      now - 200,
+    );
+
+    const health = getFeedHealth('feed-crawl-health', now);
+    expect(health).toMatchObject({
+      status: 'healthy',
+      errorCount: 0,
+      effectivePollIntervalMins: 15,
+      crawlFailureCount: 2,
+      crawlPendingCount: 1,
+      lastCrawlError: 'Publisher fetch timed out',
+    });
+
+    const all = getAllFeedHealth(now).find(
+      (item) => item.feedId === 'feed-crawl-health',
+    );
+    expect(all).toMatchObject({
+      status: 'healthy',
+      errorCount: 0,
+      crawlFailureCount: 2,
+      crawlPendingCount: 1,
+      lastCrawlError: 'Publisher fetch timed out',
+    });
+  });
+
   it('normalizes multi-feed discovery candidates while preserving descriptive link titles and formats', async () => {
     const fetcher = await import('#lib/server/feed/fetcher.ts');
     const { vi } = await import('vitest');

@@ -13,6 +13,7 @@
     category?: string | null;
     icon_url?: string | null;
     enabled: boolean | number;
+    fetch_full_text?: boolean | number | null;
     error_count: number;
     last_fetch_status?: string | null;
     last_fetch_at?: number | null;
@@ -20,6 +21,9 @@
     poll_interval_mins?: number | null;
     health_status?: string;
     health_stale?: boolean;
+    crawl_failure_count?: number;
+    crawl_pending_count?: number;
+    last_crawl_error?: string;
     unread_count: number;
     saved_count?: number;
     visible_count: number;
@@ -39,6 +43,7 @@
   let editingCategoryFeedId = $state<string | null>(null);
   let editingCategoryValue = $state('');
   let savingCategory = $state(false);
+  let retryingCrawlFeedId = $state<string | null>(null);
 
   const openAddFeed = getContext<() => void>('openAddFeed');
 
@@ -54,7 +59,8 @@
     return (
       feed.health_status === 'error' ||
       Number(feed.error_count || 0) > 0 ||
-      feed.last_fetch_status === 'error'
+      feed.last_fetch_status === 'error' ||
+      Number(feed.crawl_failure_count || 0) > 0
     );
   }
 
@@ -286,6 +292,39 @@
       }
     };
     input.click();
+  }
+
+  async function retryFeedCrawls(feed: Feed) {
+    if (retryingCrawlFeedId) return;
+    retryingCrawlFeedId = feed.id;
+    try {
+      const res = await fetchWithCsrf(`/api/feeds/${feed.id}/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ retryCrawls: true }),
+      });
+      const result = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(result?.error || 'Could not retry article crawls');
+      }
+      const count = Number(result?.retriedCrawls ?? 0);
+      addToast(
+        count > 0
+          ? `Queued ${count} full-text ${count === 1 ? 'crawl' : 'crawls'}`
+          : 'No failed crawls to retry',
+        'success',
+      );
+      await refreshAll();
+    } catch (error) {
+      addToast(
+        error instanceof Error
+          ? error.message
+          : 'Could not retry article crawls',
+        'error',
+      );
+    } finally {
+      retryingCrawlFeedId = null;
+    }
   }
 
   function feedLabel(feed: Feed): string {
@@ -779,6 +818,36 @@
                   <p class="mt-3 line-clamp-2 text-xs text-error-300">
                     {feed.last_error}
                   </p>
+                {/if}
+
+                {#if Number(feed.crawl_failure_count || 0) > 0}
+                  <div
+                    class="mt-3 flex items-start justify-between gap-2 rounded-sm border border-warning-500/25 bg-warning-500/10 px-2.5 py-2 text-xs"
+                  >
+                    <div class="min-w-0">
+                      <p class="font-semibold text-warning-300">
+                        {feed.crawl_failure_count} failed full-text {feed.crawl_failure_count ===
+                        1
+                          ? 'crawl'
+                          : 'crawls'}
+                      </p>
+                      {#if feed.last_crawl_error}
+                        <p class="mt-0.5 line-clamp-2 text-surface-200">
+                          {feed.last_crawl_error}
+                        </p>
+                      {/if}
+                    </div>
+                    <button
+                      type="button"
+                      class="btn preset-tonal shrink-0 px-2.5 py-1 text-xs"
+                      disabled={retryingCrawlFeedId === feed.id}
+                      onclick={() => void retryFeedCrawls(feed)}
+                    >
+                      {retryingCrawlFeedId === feed.id
+                        ? 'Retrying…'
+                        : 'Retry crawls'}
+                    </button>
+                  </div>
                 {/if}
               </div>
             {/each}

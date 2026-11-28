@@ -178,6 +178,28 @@ describe('formatContent', () => {
     const md = formatContent('[Post](post/2)', 'https://example.com/blog/');
     expect(md).toContain('href="https://example.com/blog/post/2"');
   });
+
+  it('drops button, form, label, select, and dialog control text from prose and pre/code while keeping escaped HTML code examples', () => {
+    const html = renderContent(
+      '<p>Article prose before controls.</p>' +
+        '<button type="button">Copy link</button>' +
+        '<form action="/subscribe"><label for="email">Subscribe to newsletter</label><select><option>Weekly</option><option>Daily</option></select><button>Sign up</button></form>' +
+        '<dialog open><p>Cookie preferences modal</p><button>Accept all</button></dialog>' +
+        '<pre><button class="copy-btn">Copy code</button><code>const btn = "&lt;button&gt;Click&lt;/button&gt;";</code></pre>',
+    );
+
+    expect(html).toContain('<p>Article prose before controls.</p>');
+    expect(html).toContain(
+      '<pre tabindex="0"><code>const btn = "&lt;button&gt;Click&lt;/button&gt;";</code></pre>',
+    );
+    expect(html).not.toContain('Copy link');
+    expect(html).not.toContain('Subscribe to newsletter');
+    expect(html).not.toContain('Weekly');
+    expect(html).not.toContain('Sign up');
+    expect(html).not.toContain('Cookie preferences modal');
+    expect(html).not.toContain('Accept all');
+    expect(html).not.toContain('Copy code');
+  });
 });
 
 describe('reader prose styles, heading outline extraction, and [ shortcut guards', () => {

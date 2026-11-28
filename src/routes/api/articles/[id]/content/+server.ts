@@ -9,10 +9,14 @@ import {
 } from '#lib/server/feed/job-queue.ts';
 import { refreshRankingAfterProfileMutation } from '#lib/server/ranking-freshness.ts';
 import { wakePoller } from '#lib/server/poller.ts';
+import { readJsonObject } from '#lib/server/request-body.ts';
 
-export const POST: RequestHandler = async ({ locals, params }) => {
+export const POST: RequestHandler = async ({ locals, params, request }) => {
   if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
+
+  const body = request ? await readJsonObject(request) : null;
+  const force = body?.force === true;
 
   const db = getDb();
   const article = db
@@ -37,11 +41,21 @@ export const POST: RequestHandler = async ({ locals, params }) => {
   if (!article)
     return Response.json({ error: 'Article not found' }, { status: 404 });
 
-  const result = await fetchPublisherArticle(
-    article.external_url || article.url,
-    article.use_proxy ? getConfiguredProxyBaseUrl() : undefined,
-    article.css_selector || undefined,
-  );
+  let result: Awaited<ReturnType<typeof fetchPublisherArticle>>;
+  try {
+    result = await fetchPublisherArticle(
+      article.external_url || article.url,
+      article.use_proxy ? getConfiguredProxyBaseUrl() : undefined,
+      article.css_selector || undefined,
+    );
+  } catch (error) {
+    const message =
+      error instanceof Error && error.message
+        ? error.message
+        : 'Failed to fetch article from publisher.';
+    return Response.json({ error: message }, { status: 502 });
+  }
+
   if (!result?.content) {
     return Response.json(
       { error: 'The publisher did not return readable article text.' },
@@ -56,22 +70,34 @@ export const POST: RequestHandler = async ({ locals, params }) => {
       .trim();
   const textLength = (content: string | null | undefined) =>
     plainText(content).length;
-  const existingLength = Math.max(
-    textLength(article.content),
-    textLength(article.summary),
-  );
+  const summaryLength = textLength(article.summary);
+  const existingLength = Math.max(textLength(article.content), summaryLength);
   const nextLength = textLength(result.content);
+  const existingPlain = plainText(article.content);
+  const nextPlain = plainText(result.content);
+  const trimmedSelector = article.css_selector?.trim() || '';
+  const selectorMatched = result.selectorMatched ?? Boolean(trimmedSelector);
   const countUserContentIds = (html: string | null | undefined) =>
     (html?.match(/\bid="user-content-/gi) ?? []).length;
   const restoresMissingIds =
     nextLength === existingLength &&
-    plainText(result.content) === plainText(article.content) &&
+    nextPlain === existingPlain &&
     countUserContentIds(result.content) > countUserContentIds(article.content);
+  const allowShorterRefresh =
+    nextLength > 0 &&
+    ((selectorMatched && (force || nextPlain !== existingPlain)) ||
+      (force && nextLength > summaryLength));
+
   if (
     existingLength > 0 &&
     nextLength <= existingLength &&
-    !restoresMissingIds
+    !restoresMissingIds &&
+    !allowShorterRefresh
   ) {
+    settleArticleCrawlJob(params.id, 'completed', {
+      feedId: article.feed_id,
+      result: { upgraded: false, status: 'unchanged', source: 'manual' },
+    });
     return Response.json(
       {
         error:
@@ -82,6 +108,7 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
+  const contentChanged = result.content !== (article.content ?? '');
   const updated = db.transaction(() => {
     const update = db
       .prepare(
@@ -95,18 +122,23 @@ export const POST: RequestHandler = async ({ locals, params }) => {
         article.content,
       );
     if (!update.changes) return false;
-    db.prepare(
-      `UPDATE article_ai_metadata
-       SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-       WHERE article_id = ?`,
-    ).run(params.id);
+    if (contentChanged) {
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
+         WHERE article_id = ?`,
+      ).run(params.id);
+    }
     settleArticleCrawlJob(params.id, 'completed', {
       feedId: article.feed_id,
-      result: { upgraded: true, source: 'manual' },
+      result: { upgraded: contentChanged, source: 'manual' },
+      recordIfMissing: true,
     });
-    refreshRankingAfterProfileMutation(params.id);
-    if (isAiProcessingConfigured()) {
-      enqueueAiProcess(params.id);
+    if (contentChanged) {
+      refreshRankingAfterProfileMutation(params.id);
+      if (isAiProcessingConfigured()) {
+        enqueueAiProcess(params.id);
+      }
     }
     return true;
   })();

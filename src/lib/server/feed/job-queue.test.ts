@@ -1950,4 +1950,154 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('retries transient HTTP 503 article_crawl failures up to DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS and saves shorter forced selector text', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const {
+      DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+      clearFinishedCrawlJobsForFeed,
+      enqueueArticleCrawl,
+      enqueueFeedCrawlBackfill,
+      getJob,
+      retryFailedArticleCrawlsForFeed,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 95_000_000;
+
+    db.prepare(
+      "INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 1, '.clean-entry', ?, ?)",
+    ).run(
+      'feed-crawl-retry',
+      'https://crawl-retry.example/rss',
+      'Retry Crawl Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-transient-ok',
+      'feed-crawl-retry',
+      'https://crawl-retry.example/1',
+      'Transient Recovery Post',
+      'Short teaser.',
+      '<p>Bloated Readability body with sidebar navigation, related posts, newsletter signup form, and footer clutter making it much longer than the clean article body.</p>',
+      now,
+      now,
+      now,
+      'art-transient-exhaust',
+      'feed-crawl-retry',
+      'https://crawl-retry.example/2',
+      'Persistent 503 Post',
+      'Short teaser 2.',
+      '<p>Short teaser 2.</p>',
+      now - 1_000,
+      now - 1_000,
+      now - 1_000,
+    );
+
+    const fetchPubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url: string) => {
+        if (url.endsWith('/1')) {
+          if (fetchPubSpy.mock.calls.filter((c) => c[0] === url).length === 1) {
+            throw new archiveMod.PublisherFetchError(
+              'Publisher returned HTTP 503',
+              { retryable: true, httpStatus: 503, retryAt: now + 45_000 },
+            );
+          }
+          return {
+            title: 'Transient Recovery Post',
+            content: '<p>Clean concise selector text.</p>',
+            selectorMatched: true,
+          };
+        }
+        throw new archiveMod.PublisherFetchError(
+          'Publisher returned HTTP 503',
+          { retryable: true, httpStatus: 503, retryAt: now + 45_000 },
+        );
+      });
+
+    try {
+      const job1 = enqueueArticleCrawl('art-transient-ok', {
+        feedId: 'feed-crawl-retry',
+        force: true,
+        now,
+      })!;
+      const job2 = enqueueArticleCrawl('art-transient-exhaust', {
+        feedId: 'feed-crawl-retry',
+        force: true,
+        now,
+      })!;
+
+      // Attempt 1 -> both hit transient 503 and re-queue honoring retryAt (now + 45_000 > default 30s)
+      await runDueJobs({ now: now + 10, maxJobs: 4 });
+      expect(getJob(job1.id)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        maxAttempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+        scheduledAt: now + 45_000,
+      });
+      expect(getJob(job2.id)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        maxAttempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+      });
+
+      // Attempt 2 -> job1 succeeds and overwrites longer bloated content; job2 exhausts max_attempts and marks failed
+      await runDueJobs({ now: now + 46_000, maxJobs: 4 });
+      expect(getJob(job1.id)?.status).toBe('completed');
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .get('art-transient-ok'),
+      ).toEqual({ content: '<p>Clean concise selector text.</p>' });
+      expect(getJob(job2.id)).toMatchObject({
+        status: 'failed',
+        attempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+      });
+
+      // Manual retryFailedArticleCrawlsForFeed re-queues failed job2 without touching completed job1
+      const retried = retryFailedArticleCrawlsForFeed('feed-crawl-retry', {
+        now: now + 47_000,
+      });
+      expect(retried).toBe(1);
+      expect(getJob(job1.id)?.status).toBe('completed');
+
+      // Rule update clearFinishedCrawlJobsForFeed + enqueueFeedCrawlBackfill caps at 25 visible unread/saved stories
+      for (let i = 3; i <= 32; i++) {
+        db.prepare(
+          `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
+           VALUES (?, 'feed-crawl-retry', ?, ?, 'Teaser', '<p>Teaser</p>', ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          `art-bf-${i}`,
+          `https://crawl-retry.example/${i}`,
+          `Backfill ${i}`,
+          i === 31 ? 1 : 0, // art-bf-31 is read & unsaved -> excluded
+          i === 32 ? 1 : 0, // art-bf-32 is hidden & unsaved -> excluded
+          i === 30 ? 1 : 0, // art-bf-30 is saved -> included
+          now + i,
+          now + i,
+          now + i,
+        );
+      }
+
+      const cleared = clearFinishedCrawlJobsForFeed('feed-crawl-retry', db);
+      expect(cleared).toBeGreaterThanOrEqual(1);
+      // Cancel the 1 queued retry job first so we test pure 25-item cap from scratch
+      db.prepare(
+        "DELETE FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      ).run();
+      const queuedCount = enqueueFeedCrawlBackfill('feed-crawl-retry', {
+        force: true,
+        now: now + 48_000,
+      });
+      expect(queuedCount).toBe(25);
+    } finally {
+      fetchPubSpy.mockRestore();
+    }
+  });
 });

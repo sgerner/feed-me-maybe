@@ -394,4 +394,64 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       });
     },
   );
+
+  it('saves fetch_full_text and css_selector on POST /api/feeds and queues bounded initial crawls', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://example.com/fulltext.xml',
+      title: 'Full Text Stream',
+      format: 'rss',
+      items: Array.from({ length: 28 }, (_, idx) => ({
+        guid: `sub-ft-${idx + 1}`,
+        url: `https://example.com/ft/${idx + 1}`,
+        title: `Story ${idx + 1}`,
+        summary: 'Short summary',
+        content: '<p>Short summary</p>',
+        categories: [],
+      })),
+    });
+
+    const res = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://example.com/fulltext.xml',
+          category: 'Reading',
+          fetch_full_text: true,
+          css_selector: '  article .entry-body  ',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as {
+      feed: {
+        id: string;
+        fetch_full_text: number;
+        css_selector: string;
+      };
+    };
+    expect(body.feed).toMatchObject({
+      fetch_full_text: 1,
+      css_selector: 'article .entry-body',
+    });
+
+    const queuedCrawls = db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN json_extract(payload, '$.force') = 1 THEN 1 ELSE 0 END) AS forced
+         FROM jobs
+         WHERE type = 'article_crawl'
+           AND status = 'queued'
+           AND json_extract(payload, '$.feedId') = ?`,
+      )
+      .get(body.feed.id) as { total: number; forced: number };
+    expect(queuedCrawls).toEqual({ total: 25, forced: 25 });
+  });
 });

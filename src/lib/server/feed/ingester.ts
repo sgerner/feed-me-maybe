@@ -38,6 +38,7 @@ import {
   enqueueAiProcess,
   enqueueArticleCrawl,
   enqueueJevProcess,
+  MAX_FEED_CRAWL_BACKFILL,
 } from '#lib/server/feed/job-queue.ts';
 import { normalizeFeedUrl } from '#lib/server/feed-management.ts';
 import crypto from 'node:crypto';
@@ -439,17 +440,26 @@ export function commitFetchedFeedResult(options: {
   const rankingArticleIds = new Set<string>();
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
+  const supportsCssSelector = hasFeedColumn('css_selector');
   const feedCrawlConfig = hasFeedColumn('fetch_full_text')
     ? (db
-        .prepare('SELECT enabled, fetch_full_text FROM feeds WHERE id = ?')
+        .prepare(
+          `SELECT enabled, fetch_full_text, ${supportsCssSelector ? 'css_selector' : "'' AS css_selector"} FROM feeds WHERE id = ?`,
+        )
         .get(feedId) as
-        { enabled: number | null; fetch_full_text: number | null } | undefined)
+        | {
+            enabled: number | null;
+            fetch_full_text: number | null;
+            css_selector: string | null;
+          }
+        | undefined)
     : undefined;
   const queueFullTextCrawl = Boolean(
     fetchResult.items.length > 0 &&
     feedCrawlConfig?.enabled &&
     feedCrawlConfig?.fetch_full_text,
   );
+  const hasCssSelector = Boolean(feedCrawlConfig?.css_selector?.trim());
 
   const ingestTx = db.transaction(() => {
     const logId = options.logId ?? crypto.randomUUID();
@@ -460,6 +470,7 @@ export function commitFetchedFeedResult(options: {
     }
 
     let articlesNew = 0;
+    let crawlJobsQueued = 0;
     const batchFetchedAt = Date.now();
     type ExistingArticle = {
       id: string;
@@ -843,7 +854,12 @@ export function commitFetchedFeedResult(options: {
       let existingVisible =
         !existing.hidden && !existing.rejected && !existing.thumbs_down;
 
-      if (queueFullTextCrawl && existingVisible && !existing.read) {
+      if (
+        queueFullTextCrawl &&
+        crawlJobsQueued < MAX_FEED_CRAWL_BACKFILL &&
+        existingVisible &&
+        !existing.read
+      ) {
         const hasPriorCrawl = db
           .prepare(
             `SELECT 1 FROM jobs
@@ -858,8 +874,12 @@ export function commitFetchedFeedResult(options: {
             { content: string | null } | undefined;
           const currentPlainLen = stripHtml(currentRow?.content || '').length;
           const summaryPlainLen = stripHtml(existing.summary || '').length;
-          if (currentPlainLen <= summaryPlainLen) {
-            enqueueArticleCrawl(existing.id, { feedId });
+          if (currentPlainLen <= summaryPlainLen || hasCssSelector) {
+            const job = enqueueArticleCrawl(existing.id, {
+              feedId,
+              ...(hasCssSelector ? { force: true } : {}),
+            });
+            if (job) crawlJobsQueued += 1;
           }
         }
       }
@@ -1020,8 +1040,16 @@ export function commitFetchedFeedResult(options: {
         !visibility?.hidden &&
         !visibility?.rejected &&
         !visibility?.thumbs_down;
-      if (isVisible && queueFullTextCrawl) {
-        enqueueArticleCrawl(articleId, { feedId });
+      if (
+        isVisible &&
+        queueFullTextCrawl &&
+        crawlJobsQueued < MAX_FEED_CRAWL_BACKFILL
+      ) {
+        const job = enqueueArticleCrawl(articleId, {
+          feedId,
+          ...(hasCssSelector ? { force: true } : {}),
+        });
+        if (job) crawlJobsQueued += 1;
       }
       if (
         isVisible &&

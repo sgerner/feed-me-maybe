@@ -6,6 +6,7 @@ import {
 } from '../utils/format';
 import {
   MAX_HTML_RESPONSE_BYTES,
+  SafeFetchError,
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
@@ -52,12 +53,61 @@ function buildHeaders(): HeadersInit {
   };
 }
 
-async function fetchPage(
+export class PublisherFetchError extends Error {
+  readonly retryable: boolean;
+  readonly httpStatus?: number;
+  readonly retryAt?: number;
+
+  constructor(
+    message: string,
+    options: {
+      retryable: boolean;
+      httpStatus?: number;
+      retryAt?: number;
+      cause?: unknown;
+    },
+  ) {
+    super(
+      message,
+      options.cause !== undefined ? { cause: options.cause } : undefined,
+    );
+    this.name = 'PublisherFetchError';
+    this.retryable = options.retryable;
+    this.httpStatus = options.httpStatus;
+    this.retryAt = options.retryAt;
+  }
+}
+
+type PageFetchResult =
+  | { ok: true; url: string; html: string }
+  | {
+      ok: false;
+      error: string;
+      retryable: boolean;
+      httpStatus?: number;
+      retryAt?: number;
+    };
+
+function parseRetryAfterHeader(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const parsed = /^\d+$/.test(trimmed)
+    ? Date.now() + Number(trimmed) * 1000
+    : Date.parse(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+async function fetchPageResult(
   url: string,
   timeoutMs = 15000,
   proxyBaseUrl?: string,
   deadline?: AbortSignal,
-): Promise<{ url: string; html: string } | null> {
+): Promise<PageFetchResult> {
   try {
     const { response, finalUrl } = await fetchSafe(
       url,
@@ -74,14 +124,53 @@ async function fetchPage(
       },
     );
     if (!response.ok) {
+      const status = response.status;
+      const retryable = isRetryableHttpStatus(status);
+      const retryAt = retryable
+        ? parseRetryAfterHeader(response.headers.get('retry-after'))
+        : undefined;
       await response.body?.cancel();
-      return null;
+      return {
+        ok: false,
+        error: `Publisher returned HTTP ${status}`,
+        retryable,
+        httpStatus: status,
+        retryAt,
+      };
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
-    return { url: finalUrl, html };
-  } catch {
-    return null;
+    return { ok: true, url: finalUrl, html };
+  } catch (error) {
+    if (error instanceof SafeFetchError) {
+      return {
+        ok: false,
+        error: error.message,
+        retryable: error.code === 'dns_failure',
+      };
+    }
+    const isTimeout =
+      error instanceof Error &&
+      (error.name === 'TimeoutError' || error.name === 'AbortError');
+    return {
+      ok: false,
+      error: isTimeout
+        ? 'Publisher request timed out'
+        : error instanceof Error && error.message
+          ? error.message
+          : 'Publisher request failed',
+      retryable: true,
+    };
   }
+}
+
+async function fetchPage(
+  url: string,
+  timeoutMs = 15000,
+  proxyBaseUrl?: string,
+  deadline?: AbortSignal,
+): Promise<{ url: string; html: string } | null> {
+  const result = await fetchPageResult(url, timeoutMs, proxyBaseUrl, deadline);
+  return result.ok ? { url: result.url, html: result.html } : null;
 }
 
 export function isCloudflareChallenge(html: string): boolean {
@@ -706,6 +795,15 @@ function normalizeContent(html: string, baseUrl: string): string {
   return sanitizeContent(absolutizeUrls(html, baseUrl), baseUrl);
 }
 
+const STRIPPED_CONTROL_TAGS = new Set([
+  'button',
+  'select',
+  'label',
+  'form',
+  'dialog',
+]);
+const STRIPPED_CONTROL_SELECTOR = 'button, select, label, form, dialog';
+
 export function extractWithCssSelector(
   html: string,
   pageUrl: string,
@@ -718,9 +816,24 @@ export function extractWithCssSelector(
 
   try {
     const { document } = parseHTML(html);
-    const matches = Array.from(
+    const rawMatches = Array.from(
       document.querySelectorAll(validation.normalized),
     );
+    if (rawMatches.length === 0) {
+      return null;
+    }
+
+    for (const control of Array.from(
+      document.querySelectorAll(STRIPPED_CONTROL_SELECTOR),
+    )) {
+      control.remove();
+    }
+
+    const matches = rawMatches.filter((candidate) => {
+      const tag = candidate.tagName?.toLowerCase() || '';
+      if (STRIPPED_CONTROL_TAGS.has(tag)) return false;
+      return candidate.isConnected !== false;
+    });
     if (matches.length === 0) {
       return null;
     }
@@ -767,6 +880,11 @@ function extractWithReadability(
 ): { title: string; content: string } | null {
   try {
     const { document } = parseHTML(html);
+    for (const control of Array.from(
+      document.querySelectorAll(STRIPPED_CONTROL_SELECTOR),
+    )) {
+      control.remove();
+    }
     const reader = new Readability(document);
     const article = reader.parse();
     if (!article || !article.content) return null;
@@ -783,9 +901,25 @@ export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
-) {
-  const page = await fetchPage(url, 12000, proxyBaseUrl);
-  if (!page || isCloudflareChallenge(page.html)) return null;
+): Promise<{
+  title: string;
+  content: string;
+  imageUrl?: string;
+  selectorMatched?: boolean;
+} | null> {
+  const pageResult = await fetchPageResult(url, 12000, proxyBaseUrl);
+  if (!pageResult.ok) {
+    if (pageResult.retryable) {
+      throw new PublisherFetchError(pageResult.error, {
+        retryable: true,
+        httpStatus: pageResult.httpStatus,
+        retryAt: pageResult.retryAt,
+      });
+    }
+    return null;
+  }
+  const page = { url: pageResult.url, html: pageResult.html };
+  if (isCloudflareChallenge(page.html)) return null;
   const trimmedSelector = cssSelector?.trim() || '';
   const selectorParsed = trimmedSelector
     ? extractWithCssSelector(page.html, page.url, trimmedSelector)
@@ -798,7 +932,11 @@ export async function fetchPublisherArticle(
   ) {
     return null;
   }
-  return { ...parsed, imageUrl: extractImageFromHtml(page.html, page.url) };
+  return {
+    ...parsed,
+    imageUrl: extractImageFromHtml(page.html, page.url),
+    selectorMatched: Boolean(selectorParsed),
+  };
 }
 
 function extractWithFallback(

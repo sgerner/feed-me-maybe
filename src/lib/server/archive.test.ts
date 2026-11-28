@@ -1,6 +1,7 @@
 import dns from 'node:dns/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  PublisherFetchError,
   extractWithCssSelector,
   fetchArchivedArticle,
   fetchPublisherArticle,
@@ -223,5 +224,120 @@ describe('archive fetching safety and challenge detection', () => {
     );
     expect(ssrfBlocked).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('drops button, form, label, select, and dialog elements during CSS selector extraction and sets selectorMatched accurately', async () => {
+    const htmlWithControls = `<!doctype html>
+      <html>
+        <head><title>Technical Post</title></head>
+        <body>
+          <div class="controls-only">
+            <button>Share</button>
+            <form><label>Subscribe</label><select><option>Daily</option></select></form>
+            <dialog open><p>Cookie banner</p></dialog>
+          </div>
+          <div class="article-body">
+            <p>Clean technical explanation paragraph that should remain intact.</p>
+            <pre><button>Copy</button><code>const value = 42;</code></pre>
+            <form><label>Email</label><button>Join</button></form>
+            <dialog open>Modal noise</dialog>
+          </div>
+        </body>
+      </html>`;
+
+    expect(
+      extractWithCssSelector(
+        htmlWithControls,
+        'https://93.184.216.34/posts/2',
+        '.controls-only',
+      ),
+    ).toBeNull();
+
+    const extracted = extractWithCssSelector(
+      htmlWithControls,
+      'https://93.184.216.34/posts/2',
+      '.article-body',
+    );
+    expect(extracted?.content).toContain(
+      'Clean technical explanation paragraph',
+    );
+    expect(extracted?.content).toContain('const value = 42;');
+    expect(extracted?.content).not.toContain('Copy');
+    expect(extracted?.content).not.toContain('Email');
+    expect(extracted?.content).not.toContain('Join');
+    expect(extracted?.content).not.toContain('Modal noise');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(htmlWithControls, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+
+    const matched = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/2',
+      undefined,
+      '.article-body',
+    );
+    expect(matched?.selectorMatched).toBe(true);
+    expect(matched?.content).not.toContain('Copy');
+  });
+
+  it('throws retryable PublisherFetchError on HTTP 503, 429 (with Retry-After), and timeouts while returning null on HTTP 404', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('Service Unavailable', { status: 503 }),
+      )
+      .mockResolvedValueOnce(
+        new Response('Too Many Requests', {
+          status: 429,
+          headers: { 'retry-after': '12' },
+        }),
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error('The operation was aborted due to timeout'), {
+          name: 'TimeoutError',
+        }),
+      )
+      .mockResolvedValueOnce(new Response('Not Found', { status: 404 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      fetchPublisherArticle('https://93.184.216.34/story-503'),
+    ).rejects.toMatchObject({
+      name: 'PublisherFetchError',
+      retryable: true,
+      httpStatus: 503,
+    });
+
+    let rateLimitedError: unknown;
+    try {
+      await fetchPublisherArticle('https://93.184.216.34/story-429');
+    } catch (err) {
+      rateLimitedError = err;
+    }
+    expect(rateLimitedError).toBeInstanceOf(PublisherFetchError);
+    expect((rateLimitedError as PublisherFetchError).retryable).toBe(true);
+    expect((rateLimitedError as PublisherFetchError).httpStatus).toBe(429);
+    expect((rateLimitedError as PublisherFetchError).retryAt).toBeGreaterThan(
+      Date.now() + 9_000,
+    );
+
+    await expect(
+      fetchPublisherArticle('https://93.184.216.34/story-timeout'),
+    ).rejects.toMatchObject({
+      name: 'PublisherFetchError',
+      retryable: true,
+    });
+
+    const missing = await fetchPublisherArticle(
+      'https://93.184.216.34/story-404',
+    );
+    expect(missing).toBeNull();
   });
 });

@@ -691,4 +691,130 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
   });
+
+  it('clears finished article_crawl tombstones and queues up to 25 forced crawls on rule updates, and supports retryCrawls on refresh', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: refreshOne } = await import('./[id]/refresh/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-backfill-ops',
+      'https://backfill-ops.example/rss',
+      'Backfill Ops Feed',
+      '.old-selector',
+      now,
+      now,
+    );
+
+    for (let i = 1; i <= 28; i++) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-backfill-ops', ?, ?, 'Summary', '<p>Bloated old content</p>', 0, 0, 0, ?, ?, ?)`,
+      ).run(
+        `art-ops-${i}`,
+        `https://backfill-ops.example/${i}`,
+        `Story ${i}`,
+        now + i,
+        now + i,
+        now + i,
+      );
+    }
+
+    // Insert completed and failed tombstones from the previous crawl rule
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+       VALUES ('tombstone-done', 'article_crawl', 'completed', ?, 1, 2, ?, ?),
+              ('tombstone-fail', 'article_crawl', 'failed', ?, 2, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-ops-28',
+        feedId: 'feed-backfill-ops',
+      }),
+      now,
+      now,
+      JSON.stringify({
+        articleId: 'art-ops-27',
+        feedId: 'feed-backfill-ops',
+      }),
+      now,
+      now,
+    );
+
+    pollerMocks.wakePoller.mockReset();
+    const updateSelectorRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { css_selector: '.new-clean-selector' },
+        { id: 'feed-backfill-ops' },
+      ),
+    );
+    expect(updateSelectorRes.status).toBe(200);
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+
+    // Tombstones deleted and 25 newest unread visible articles queued with force=true
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE id IN ('tombstone-done', 'tombstone-fail')",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    const queuedAfterPatch = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS articleId,
+                json_extract(payload, '$.force') AS forceFlag
+         FROM jobs
+         WHERE type = 'article_crawl' AND status = 'queued'
+           AND json_extract(payload, '$.feedId') = 'feed-backfill-ops'`,
+      )
+      .all() as Array<{ articleId: string; forceFlag: number }>;
+    expect(queuedAfterPatch).toHaveLength(25);
+    expect(queuedAfterPatch.every((row) => row.forceFlag === 1)).toBe(true);
+    expect(queuedAfterPatch.map((r) => r.articleId)).toContain('art-ops-28');
+    expect(queuedAfterPatch.map((r) => r.articleId)).toContain('art-ops-27');
+
+    // Simulate one failed crawl and verify POST /api/feeds/[id]/refresh with retryCrawls=true re-queues it
+    db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('retry-target-fail', 'article_crawl', 'failed', ?, 'HTTP 503', 2, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-ops-28',
+        feedId: 'feed-backfill-ops',
+        force: true,
+      }),
+      now + 100,
+      now + 50,
+    );
+
+    pollerMocks.wakePoller.mockReset();
+    const retryRes = await refreshOne(
+      requestEvent('POST', { retryCrawls: true }, { id: 'feed-backfill-ops' }),
+    );
+    expect(retryRes.status).toBe(202);
+    expect(await retryRes.json()).toMatchObject({
+      success: true,
+      queued: true,
+      retriedCrawls: 1,
+      health: {
+        crawlFailureCount: 0,
+        crawlPendingCount: 1,
+      },
+    });
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare(
+          "SELECT status, json_extract(payload, '$.articleId') AS articleId FROM jobs WHERE type = 'article_crawl'",
+        )
+        .all(),
+    ).toEqual([{ status: 'queued', articleId: 'art-ops-28' }]);
+  });
 });

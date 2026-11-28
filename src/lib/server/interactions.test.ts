@@ -386,7 +386,7 @@ describe('interaction side effects', () => {
     ).toEqual({ evidence_count: 1 });
   });
 
-  it('immediately extracts and saves full text when opening a pending article in app mode', async () => {
+  it('skips synchronous publisher crawls when opening a pending article and derives crawl_status from jobs', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const { load } = await import('../../routes/articles/[id]/+page.server');
@@ -425,18 +425,12 @@ describe('interaction side effects', () => {
       JSON.stringify({
         articleId: 'article-pending-app',
         feedId: 'feed-app-open',
+        force: true,
       }),
       now,
     );
 
-    const spy = vi
-      .spyOn(archiveMod, 'fetchPublisherArticle')
-      .mockResolvedValueOnce({
-        title: 'Pending Story',
-        content:
-          '<p>Immediate app mode extracted full article body with rich details saved directly to SQLite.</p>',
-        imageUrl: 'https://example.com/story-cover.jpg',
-      });
+    const spy = vi.spyOn(archiveMod, 'fetchPublisherArticle');
 
     try {
       const loaded = (await load({
@@ -444,35 +438,62 @@ describe('interaction side effects', () => {
         locals: { sessionId: 'sess' },
         url: new URL('http://localhost/articles/article-pending-app?mode=app'),
       } as never)) as {
-        article: { content: string; image_url: string; read: number };
+        article: {
+          content: string;
+          read: number;
+          crawl_status: string | null;
+          crawl_forced: boolean;
+          crawl_error: string;
+        };
       };
 
-      expect(spy).toHaveBeenCalledWith(
-        'https://example.com/pending-story',
-        undefined,
-        '.story-content',
-      );
-      expect(loaded.article.content).toContain(
-        'Immediate app mode extracted full article body',
-      );
-      expect(loaded.article.image_url).toBe(
-        'https://example.com/story-cover.jpg',
-      );
-
-      expect(
-        db
-          .prepare('SELECT content, image_url FROM articles WHERE id = ?')
-          .get('article-pending-app'),
-      ).toEqual({
-        content:
-          '<p>Immediate app mode extracted full article body with rich details saved directly to SQLite.</p>',
-        image_url: 'https://example.com/story-cover.jpg',
-      });
+      expect(spy).not.toHaveBeenCalled();
+      expect(loaded.article.content).toBe('<p>Short RSS teaser.</p>');
+      expect(loaded.article.crawl_status).toBe('queued');
+      expect(loaded.article.crawl_forced).toBe(true);
       expect(
         db
           .prepare("SELECT status FROM jobs WHERE id = 'pending-crawl-job'")
           .get(),
-      ).toEqual({ status: 'completed' });
+      ).toEqual({ status: 'queued' });
+
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'completed',
+             result = ?,
+             completed_at = ?
+         WHERE id = 'pending-crawl-job'`,
+      ).run(JSON.stringify({ status: 'completed', crawled: true }), now + 50);
+
+      const completedLoad = (await load({
+        params: { id: 'article-pending-app' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/article-pending-app?mode=app'),
+      } as never)) as {
+        article: { crawl_status: string | null; crawl_error: string };
+      };
+      expect(completedLoad.article.crawl_status).toBe('completed');
+      expect(completedLoad.article.crawl_error).toBe('');
+
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'failed',
+             error_message = 'Publisher returned HTTP 503',
+             completed_at = ?
+         WHERE id = 'pending-crawl-job'`,
+      ).run(now + 100);
+
+      const failedLoad = (await load({
+        params: { id: 'article-pending-app' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/article-pending-app?mode=app'),
+      } as never)) as {
+        article: { crawl_status: string | null; crawl_error: string };
+      };
+      expect(failedLoad.article.crawl_status).toBe('failed');
+      expect(failedLoad.article.crawl_error).toBe(
+        'Publisher returned HTTP 503',
+      );
     } finally {
       spy.mockRestore();
     }

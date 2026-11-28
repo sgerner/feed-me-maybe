@@ -1,6 +1,7 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { getFeedHealth } from '#lib/server/feed-management.ts';
 import { hasConfiguredProxy } from '#lib/server/proxy.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import { parseArticleSort } from '#lib/server/ranking.ts';
@@ -37,6 +38,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
 
   return {
     feed,
+    health: getFeedHealth(feedId, snapshotAt),
     articles: articlePage.articles,
     page: articlePage.page,
     totalPages: articlePage.totalPages,
