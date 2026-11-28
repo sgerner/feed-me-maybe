@@ -10,6 +10,7 @@ import {
   fetchSafe,
   readResponseText,
 } from './network';
+import { stripHtml } from './normalization';
 
 const ARCHIVE_MIRRORS = [
   'https://archive.is',
@@ -706,10 +707,43 @@ function normalizeContent(html: string, baseUrl: string): string {
   return sanitizeContent(absolutizeUrls(html, baseUrl), baseUrl);
 }
 
+function deduplicateTopLevelElements<T extends Node>(elements: T[]): T[] {
+  return elements.filter(
+    (candidate, index) =>
+      !elements.some(
+        (other, otherIndex) =>
+          otherIndex !== index &&
+          typeof other.contains === 'function' &&
+          other.contains(candidate),
+      ),
+  );
+}
+
+function stripRemovedElements(
+  document: Document,
+  removeSelector?: string | null,
+): number {
+  if (!removeSelector || !removeSelector.trim()) return 0;
+  const validation = validateCssSelector(removeSelector);
+  if (!validation.valid || !validation.normalized) return 0;
+
+  const matches = Array.from(document.querySelectorAll(validation.normalized));
+  const topLevel = deduplicateTopLevelElements(matches);
+  for (const element of topLevel) {
+    if (typeof element.remove === 'function') {
+      element.remove();
+    } else {
+      element.parentNode?.removeChild(element);
+    }
+  }
+  return topLevel.length;
+}
+
 export function extractWithCssSelector(
   html: string,
   pageUrl: string,
   cssSelector: string,
+  removeSelector?: string | null,
 ): { title: string; content: string } | null {
   const validation = validateCssSelector(cssSelector);
   if (!validation.valid || !validation.normalized) {
@@ -718,6 +752,7 @@ export function extractWithCssSelector(
 
   try {
     const { document } = parseHTML(html);
+    stripRemovedElements(document, removeSelector);
     const matches = Array.from(
       document.querySelectorAll(validation.normalized),
     );
@@ -725,15 +760,7 @@ export function extractWithCssSelector(
       return null;
     }
 
-    const topLevelMatches = matches.filter(
-      (candidate, index) =>
-        !matches.some(
-          (other, otherIndex) =>
-            otherIndex !== index &&
-            typeof other.contains === 'function' &&
-            other.contains(candidate),
-        ),
-    );
+    const topLevelMatches = deduplicateTopLevelElements(matches);
 
     const combinedHtml = topLevelMatches
       .map((element) => element.outerHTML || element.innerHTML || '')
@@ -764,9 +791,11 @@ export function extractWithCssSelector(
 function extractWithReadability(
   html: string,
   pageUrl: string,
+  removeSelector?: string | null,
 ): { title: string; content: string } | null {
   try {
     const { document } = parseHTML(html);
+    stripRemovedElements(document, removeSelector);
     const reader = new Readability(document);
     const article = reader.parse();
     if (!article || !article.content) return null;
@@ -779,18 +808,155 @@ function extractWithReadability(
   }
 }
 
+export type SelectorPreviewResult = {
+  title: string;
+  content: string;
+  plainTextLength: number;
+  selectorMatches: number;
+  removedMatches: number;
+  matchCounts: {
+    selector: number;
+    removed: number;
+  };
+  mode: 'selector' | 'readability';
+  usedFallback: boolean;
+  finalUrl: string;
+};
+
+export function previewHtmlWithSelectors(
+  html: string,
+  pageUrl: string,
+  options: {
+    cssSelector?: string | null;
+    removeSelector?: string | null;
+  } = {},
+): Omit<SelectorPreviewResult, 'finalUrl'> | null {
+  if (isCloudflareChallenge(html)) return null;
+
+  const trimmedCss = options.cssSelector?.trim() || '';
+  const trimmedRemove = options.removeSelector?.trim() || '';
+
+  let removedMatches: number;
+  let selectorMatches = 0;
+  let selectorContent: string | null = null;
+
+  try {
+    const { document } = parseHTML(html);
+    removedMatches = stripRemovedElements(document, trimmedRemove);
+
+    if (trimmedCss) {
+      const cssValidation = validateCssSelector(trimmedCss);
+      if (!cssValidation.valid) return null;
+      const matches = Array.from(
+        document.querySelectorAll(cssValidation.normalized),
+      );
+      const topLevelMatches = deduplicateTopLevelElements(matches);
+      selectorMatches = topLevelMatches.length;
+
+      if (topLevelMatches.length > 0) {
+        const combinedHtml = topLevelMatches
+          .map((element) => element.outerHTML || element.innerHTML || '')
+          .filter(Boolean)
+          .join('\n');
+        if (combinedHtml.trim()) {
+          const normalized = normalizeContent(combinedHtml, pageUrl);
+          if (
+            normalized.trim() &&
+            !isCloudflareChallenge(normalized) &&
+            !isGarbageContent(normalized)
+          ) {
+            selectorContent = normalized;
+          }
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  if (selectorContent !== null) {
+    return {
+      title: extractTitleFromHtml(html, ''),
+      content: selectorContent,
+      plainTextLength: stripHtml(selectorContent).length,
+      selectorMatches,
+      removedMatches,
+      matchCounts: {
+        selector: selectorMatches,
+        removed: removedMatches,
+      },
+      mode: 'selector',
+      usedFallback: false,
+    };
+  }
+
+  const readability = extractWithReadability(html, pageUrl, trimmedRemove);
+  if (
+    !readability ||
+    !readability.content.trim() ||
+    isCloudflareChallenge(readability.content) ||
+    isGarbageContent(readability.content)
+  ) {
+    return null;
+  }
+
+  return {
+    title: readability.title || extractTitleFromHtml(html, ''),
+    content: readability.content,
+    plainTextLength: stripHtml(readability.content).length,
+    selectorMatches,
+    removedMatches,
+    matchCounts: {
+      selector: selectorMatches,
+      removed: removedMatches,
+    },
+    mode: 'readability',
+    usedFallback: Boolean(trimmedCss),
+  };
+}
+
+export async function previewPublisherArticle(
+  url: string,
+  options: {
+    proxyBaseUrl?: string;
+    cssSelector?: string | null;
+    removeSelector?: string | null;
+  } = {},
+): Promise<SelectorPreviewResult | null> {
+  const page = await fetchPage(url, 12000, options.proxyBaseUrl);
+  if (!page || isCloudflareChallenge(page.html)) return null;
+  const preview = previewHtmlWithSelectors(page.html, page.url, {
+    cssSelector: options.cssSelector,
+    removeSelector: options.removeSelector,
+  });
+  if (!preview) return null;
+  return {
+    ...preview,
+    finalUrl: page.url,
+  };
+}
+
 export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
+  removeSelector?: string | null,
 ) {
   const page = await fetchPage(url, 12000, proxyBaseUrl);
   if (!page || isCloudflareChallenge(page.html)) return null;
   const trimmedSelector = cssSelector?.trim() || '';
+  const trimmedRemoveSelector = removeSelector?.trim() || undefined;
   const selectorParsed = trimmedSelector
-    ? extractWithCssSelector(page.html, page.url, trimmedSelector)
+    ? extractWithCssSelector(
+        page.html,
+        page.url,
+        trimmedSelector,
+        trimmedRemoveSelector,
+      )
     : null;
-  const parsed = selectorParsed ?? extractWithReadability(page.html, page.url);
+  const parsed =
+    selectorParsed ??
+    extractWithReadability(page.html, page.url, trimmedRemoveSelector);
   if (
     !parsed ||
     isCloudflareChallenge(parsed.content) ||

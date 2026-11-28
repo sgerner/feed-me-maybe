@@ -68,6 +68,8 @@
     explicitly_hidden?: boolean | number | null;
     rejected?: boolean | null;
     archive_url?: string | null;
+    feed_css_selector?: string | null;
+    feed_remove_selector?: string | null;
   };
 
   let { data: pageData } = $props<{
@@ -430,6 +432,11 @@
   );
   const reactionsLocked = $derived(explicitlyHidden || disliked);
   const canRestore = $derived(hidden || explicitlyHidden || disliked);
+  const hasFeedSelectors = $derived(
+    Boolean(
+      article.feed_css_selector?.trim() || article.feed_remove_selector?.trim(),
+    ),
+  );
   const isRedditPost = $derived(
     Boolean(
       article.url?.includes('reddit.com') &&
@@ -1300,9 +1307,9 @@
     }
   }
 
-  async function loadFullText() {
+  async function loadFullText(forceReload = false) {
     if (fetchingContent) return;
-    if (fetchedContent || fullTextConfirmed) {
+    if (!forceReload && (fetchedContent || fullTextConfirmed)) {
       showSummaryInstead = false;
       addToast('Full article text is already loaded', 'info');
       return;
@@ -1316,7 +1323,14 @@
     try {
       const response = await fetchWithCsrf(
         `/api/articles/${encodeURIComponent(requestedId)}/content`,
-        { method: 'POST', signal: controller.signal },
+        forceReload
+          ? {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ force: true }),
+              signal: controller.signal,
+            }
+          : { method: 'POST', signal: controller.signal },
       );
       const result = (await response.json()) as {
         content?: string;
@@ -1530,7 +1544,7 @@
         <button
           type="button"
           class="btn preset-tonal"
-          onclick={loadFullText}
+          onclick={() => loadFullText(false)}
           disabled={fetchingContent ||
             Boolean(fetchedContent) ||
             fullTextConfirmed}
@@ -1541,6 +1555,16 @@
               ? 'Full text loaded'
               : 'Fetch full text'}
         </button>
+        {#if (fetchedContent || fullTextConfirmed) && hasFeedSelectors}
+          <button
+            type="button"
+            class="btn btn-sm preset-outlined"
+            onclick={() => loadFullText(true)}
+            disabled={fetchingContent}
+          >
+            Reload full text
+          </button>
+        {/if}
         {#if canToggleSummaryAndFullText}
           <button
             type="button"

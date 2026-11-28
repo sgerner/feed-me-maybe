@@ -7,6 +7,7 @@ import {
   isCloudflareChallenge,
   isGarbageContent,
   isJinaErrorPayload,
+  previewPublisherArticle,
   validateCssSelector,
 } from './archive';
 
@@ -222,6 +223,108 @@ describe('archive fetching safety and challenge detection', () => {
       '.custom-story-body',
     );
     expect(ssrfBlocked).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('strips remove_selector nodes before normalization in both CSS selector and Readability modes and reports preview match counts', async () => {
+    const clutteredHtml = `<!doctype html>
+      <html>
+        <head><title>Cluttered Tech Post</title></head>
+        <body>
+          <article class="post-root">
+            <h1>Cluttered Tech Post</h1>
+            <p>First clean editorial paragraph describing the kernel subsystem design and trade-offs in full detail.</p>
+            <div class="newsletter-cta" data-widget="promo">
+              <p>Subscribe to our daily newsletter for exclusive insider updates and sponsor messages!</p>
+            </div>
+            <p>Second clean editorial paragraph walking through benchmark methodology, memory footprint, and latency results.</p>
+            <aside id="related-links">
+              <p>Read next: 10 unrelated clickbait stories you should not index.</p>
+            </aside>
+            <p>Third clean editorial paragraph summarizing the rollout lessons and operational recommendations.</p>
+          </article>
+        </body>
+      </html>`;
+
+    // 1. Direct CSS selector extraction strips remove_selector before sanitization strips classes
+    const cssCleaned = extractWithCssSelector(
+      clutteredHtml,
+      'https://93.184.216.34/cluttered',
+      'article.post-root',
+      '.newsletter-cta, #related-links',
+    );
+    expect(cssCleaned?.content).toContain('First clean editorial paragraph');
+    expect(cssCleaned?.content).toContain('Second clean editorial paragraph');
+    expect(cssCleaned?.content).not.toContain(
+      'Subscribe to our daily newsletter',
+    );
+    expect(cssCleaned?.content).not.toContain('unrelated clickbait stories');
+
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(clutteredHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 2. Readability mode (no cssSelector) ALSO strips remove_selector before Readability parses DOM
+    const readabilityCleaned = await fetchPublisherArticle(
+      'https://93.184.216.34/cluttered',
+      undefined,
+      undefined,
+      '[data-widget="promo"], #related-links',
+    );
+    expect(readabilityCleaned?.content).toContain(
+      'First clean editorial paragraph',
+    );
+    expect(readabilityCleaned?.content).not.toContain(
+      'Subscribe to our daily newsletter',
+    );
+    expect(readabilityCleaned?.content).not.toContain(
+      'unrelated clickbait stories',
+    );
+
+    // 3. previewPublisherArticle returns match counts, plainTextLength, mode, fallback info, and blocks SSRF
+    const previewCss = await previewPublisherArticle(
+      'https://93.184.216.34/cluttered',
+      {
+        cssSelector: 'article.post-root',
+        removeSelector: '.newsletter-cta, #related-links',
+      },
+    );
+    expect(previewCss).not.toBeNull();
+    expect(previewCss?.mode).toBe('selector');
+    expect(previewCss?.usedFallback).toBe(false);
+    expect(previewCss?.selectorMatches).toBe(1);
+    expect(previewCss?.removedMatches).toBe(2);
+    expect(previewCss?.matchCounts).toEqual({ selector: 1, removed: 2 });
+    expect(previewCss?.plainTextLength).toBeGreaterThan(150);
+    expect(previewCss?.content).not.toContain('newsletter');
+
+    const previewFallback = await previewPublisherArticle(
+      'https://93.184.216.34/cluttered',
+      {
+        cssSelector: '.missing-body',
+        removeSelector: '.newsletter-cta, #related-links',
+      },
+    );
+    expect(previewFallback?.mode).toBe('readability');
+    expect(previewFallback?.usedFallback).toBe(true);
+    expect(previewFallback?.selectorMatches).toBe(0);
+    expect(previewFallback?.removedMatches).toBe(2);
+    expect(previewFallback?.content).not.toContain('newsletter');
+
+    fetchMock.mockClear();
+    const previewPrivate = await previewPublisherArticle(
+      'http://127.0.0.1/private-post',
+      {
+        cssSelector: 'article',
+        removeSelector: '.newsletter-cta',
+      },
+    );
+    expect(previewPrivate).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

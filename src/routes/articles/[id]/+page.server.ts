@@ -91,6 +91,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
+           f.remove_selector as feed_remove_selector,
            am.summary as ai_summary, am.topics, am.content_type, am.explanation
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id

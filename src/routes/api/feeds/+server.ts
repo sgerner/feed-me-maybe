@@ -24,7 +24,7 @@ export const GET: RequestHandler = async ({ locals }) => {
   const rows = db
     .prepare(
       `SELECT f.id, f.url, f.title, f.description, f.site_url, f.category,
-              f.icon_url, f.enabled, f.use_proxy, f.fetch_full_text, f.css_selector,
+              f.icon_url, f.enabled, f.use_proxy, f.fetch_full_text, f.css_selector, f.remove_selector,
               f.error_count, f.last_fetch_status, f.last_fetch_at, f.last_error,
               f.source_type, f.source_metadata, f.created_at, f.updated_at,
               COUNT(CASE WHEN COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
@@ -117,6 +117,24 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
     cssSelector = selectorValidation.normalized;
+  }
+
+  let removeSelector = '';
+  if (body.remove_selector !== undefined && body.remove_selector !== null) {
+    if (typeof body.remove_selector !== 'string') {
+      return Response.json(
+        { error: 'remove_selector must be a string', field: 'remove_selector' },
+        { status: 400 },
+      );
+    }
+    const removeValidation = validateCssSelector(body.remove_selector);
+    if (!removeValidation.valid) {
+      return Response.json(
+        { error: removeValidation.error, field: 'remove_selector' },
+        { status: 400 },
+      );
+    }
+    removeSelector = removeValidation.normalized;
   }
 
   // Reject unsupported protocols, embedded credentials, and obvious private
@@ -220,10 +238,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         `INSERT INTO feeds (
           id, url, title, custom_title, description, site_url, icon_url,
           category, source_type, source_metadata, use_proxy,
-          fetch_full_text, css_selector,
+          fetch_full_text, css_selector, remove_selector,
           etag, last_modified_header, last_fetch_status, last_fetch_at,
           poll_interval_mins, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
       ).run(
         id,
         normalizedUrl,
@@ -238,6 +256,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         useProxy ? 1 : 0,
         fetchFullText ? 1 : 0,
         cssSelector,
+        removeSelector,
         fetchResult.etag || null,
         fetchResult.lastModified || null,
         nowMs,

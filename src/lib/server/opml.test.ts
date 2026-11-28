@@ -358,4 +358,83 @@ describe('parseOpml', () => {
       css_selector: '',
     });
   });
+
+  it('round-trips fmmRemoveSelector and imports Miniflux rewrite_rules remove(...) directives', () => {
+    const db = getDb();
+    const now = Date.now();
+    const roundTripUrl = 'https://remove-opml.example/feed.xml';
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, css_selector, remove_selector, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 1, ?, ?, ?, ?)`,
+    ).run(
+      'remove-opml-feed',
+      roundTripUrl,
+      'Remove Selector Feed',
+      'article .story-body',
+      '.ad-slot, [data-widget="newsletter"]',
+      now,
+      now,
+    );
+
+    const exported = exportOpml();
+    expect(exported).toContain(
+      'fmmRemoveSelector=".ad-slot, [data-widget=&quot;newsletter&quot;]"',
+    );
+
+    db.prepare('DELETE FROM feeds WHERE id = ?').run('remove-opml-feed');
+    expect(importOpml(exported)).toEqual({ imported: 1, errors: [] });
+
+    expect(
+      db
+        .prepare(
+          'SELECT fetch_full_text, css_selector, remove_selector FROM feeds WHERE url = ?',
+        )
+        .get(roundTripUrl),
+    ).toEqual({
+      fetch_full_text: 1,
+      css_selector: 'article .story-body',
+      remove_selector: '.ad-slot, [data-widget="newsletter"]',
+    });
+
+    const minifluxRewriteOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Miniflux Remove Single" xmlUrl="https://miniflux-remove-1.example/rss" crawler="true" scraper_rules="article" rewrite_rules='remove(".ads, #sidebar")' />
+    <outline text="Miniflux Remove Multi" xmlUrl="https://miniflux-remove-2.example/rss" crawler="true" rewrite_rules='add_image_title|remove(".newsletter-box")|remove(".share-links")' />
+    <outline text="Miniflux Invalid Remove" xmlUrl="https://miniflux-remove-bad.example/rss" rewrite_rules='remove("div[")' />
+  </body>
+</opml>`;
+    expect(importOpml(minifluxRewriteOpml)).toEqual({
+      imported: 3,
+      errors: [],
+    });
+
+    expect(
+      db
+        .prepare(
+          'SELECT fetch_full_text, css_selector, remove_selector FROM feeds WHERE url = ?',
+        )
+        .get('https://miniflux-remove-1.example/rss'),
+    ).toEqual({
+      fetch_full_text: 1,
+      css_selector: 'article',
+      remove_selector: '.ads, #sidebar',
+    });
+    expect(
+      db
+        .prepare('SELECT remove_selector FROM feeds WHERE url = ?')
+        .get('https://miniflux-remove-2.example/rss'),
+    ).toEqual({
+      remove_selector: '.newsletter-box, .share-links',
+    });
+    expect(
+      db
+        .prepare('SELECT remove_selector FROM feeds WHERE url = ?')
+        .get('https://miniflux-remove-bad.example/rss'),
+    ).toEqual({
+      remove_selector: '',
+    });
+  });
 });

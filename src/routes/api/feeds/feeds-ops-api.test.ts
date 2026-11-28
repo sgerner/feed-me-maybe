@@ -691,4 +691,321 @@ describe('feed settings, refresh, and batch APIs', () => {
       db.prepare("SELECT id FROM jobs WHERE id = 'crawl-q-delete'").get(),
     ).toBeUndefined();
   });
+
+  it('clears etag/last_modified_header on fetch_full_text enable so ingestFeed reconciles existing items, queues up to 25 forced backfill crawls despite 30-day job history, and wakes poller', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, css_selector, remove_selector,
+        etag, last_modified_header, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 0, '', '', ?, ?, ?, ?)`,
+    ).run(
+      'feed-etag-backfill',
+      'https://etag-backfill.example/rss',
+      'ETag Backfill Feed',
+      '"etag-old-123"',
+      'Wed, 21 Oct 2026 07:28:00 GMT',
+      now,
+      now,
+    );
+
+    // Seed 27 unread visible unsaved articles + 1 saved article + 30-day history in jobs
+    const insertArt = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, summary, content, read, saved, hidden, published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, 'feed-etag-backfill', ?, ?, ?, 'Teaser', '<p>Teaser</p>', 0, ?, 0, ?, ?, ?, ?)`,
+    );
+    for (let i = 1; i <= 27; i++) {
+      const ts = now - i * 1000;
+      insertArt.run(
+        `art-eb-${i}`,
+        `guid-${i}`,
+        `https://etag-backfill.example/item-${i}`,
+        `Item ${i}`,
+        0,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+    }
+    insertArt.run(
+      'art-eb-saved',
+      'guid-saved',
+      'https://etag-backfill.example/saved',
+      'Saved Item',
+      1,
+      now + 1000,
+      now + 1000,
+      now + 1000,
+      now + 1000,
+    );
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+       VALUES ('old-crawl-1', 'article_crawl', 'completed', ?, 1, 2, ?, ?),
+              ('old-crawl-2', 'article_crawl', 'failed', ?, 2, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-eb-1', feedId: 'feed-etag-backfill' }),
+      now - 86_400_000,
+      now - 86_400_000,
+      JSON.stringify({ articleId: 'art-eb-2', feedId: 'feed-etag-backfill' }),
+      now - 86_400_000,
+      now - 86_400_000,
+    );
+
+    // Rejects invalid remove_selector with 400
+    const badRemoveRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { remove_selector: 'aside > [broken' },
+        { id: 'feed-etag-backfill' },
+      ),
+    );
+    expect(badRemoveRes.status).toBe(400);
+    expect(await badRemoveRes.json()).toMatchObject({
+      field: 'remove_selector',
+    });
+
+    pollerMocks.wakePoller.mockClear();
+
+    const patchRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          fetch_full_text: true,
+          css_selector: 'article .story',
+          remove_selector: '  .ad-box , .promo  ',
+        },
+        { id: 'feed-etag-backfill' },
+      ),
+    );
+    expect(patchRes.status).toBe(200);
+    const patchBody = await patchRes.json();
+    expect(patchBody.queuedCrawls).toBe(25);
+    expect(patchBody.feed).toMatchObject({
+      fetch_full_text: 1,
+      css_selector: 'article .story',
+      remove_selector: '.ad-box , .promo',
+      etag: null,
+      last_modified_header: null,
+    });
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+
+    const queuedPayloads = (
+      db
+        .prepare(
+          "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .all() as Array<{ payload: string }>
+    ).map(
+      (r) =>
+        JSON.parse(r.payload) as {
+          articleId: string;
+          forceOverwrite?: boolean;
+        },
+    );
+    expect(queuedPayloads).toHaveLength(25);
+    expect(queuedPayloads.every((p) => p.forceOverwrite === true)).toBe(true);
+    expect(queuedPayloads.map((p) => p.articleId)).not.toContain(
+      'art-eb-saved',
+    );
+    expect(queuedPayloads.map((p) => p.articleId)).toContain('art-eb-1');
+    expect(queuedPayloads.map((p) => p.articleId)).toContain('art-eb-2');
+
+    // Subsequent background ingestFeed does NOT send stale ETag/Last-Modified and reconciles existing items instead of hitting 304
+    fetcherMocks.fetchFeed.mockImplementationOnce(async (_url, opts) => {
+      if (opts?.etag || opts?.lastModified) {
+        return {
+          success: true,
+          notModified: true,
+          items: [],
+        };
+      }
+      return {
+        success: true,
+        title: 'ETag Backfill Feed',
+        etag: '"etag-new-456"',
+        items: [
+          {
+            guid: 'guid-27',
+            url: 'https://etag-backfill.example/item-27',
+            title: 'Item 27',
+            summary: 'Teaser',
+            categories: [],
+          },
+        ],
+      };
+    });
+
+    const ingestResult = await ingestFeed({ feedId: 'feed-etag-backfill' });
+    expect(ingestResult.success).toBe(true);
+    expect(ingestResult.articlesFound).toBe(1);
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledWith(
+      'https://etag-backfill.example/rss',
+      expect.objectContaining({
+        etag: undefined,
+        lastModified: undefined,
+      }),
+    );
+
+    // Item 27 (outside the initial 25 cap) was reconciled by ingestFeed and queued for crawl
+    const art27Crawl = db
+      .prepare(
+        "SELECT status FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'art-eb-27'",
+      )
+      .get();
+    expect(art27Crawl).toEqual({ status: 'queued' });
+  });
+
+  it('previews css_selector and remove_selector on a stored feed article without DB writes and blocks non-feed URLs', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: previewPost } =
+      await import('./[id]/preview-selector/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, remove_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?, ?)',
+    ).run(
+      'feed-preview',
+      'https://preview-feed.example/rss',
+      'Preview Feed',
+      'article',
+      '.ads',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-other',
+      'https://other-feed.example/rss',
+      'Other Feed',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-prev-1', 'feed-preview', 'https://preview-feed.example/post-1', 'Preview Story', 'Original summary', '<p>Original untouched HTML</p>', ?, ?, ?),
+              ('art-other-1', 'feed-other', 'https://other-feed.example/secret', 'Other Story', 'Other', '<p>Other</p>', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const previewSpy = vi
+      .spyOn(archiveMod, 'previewPublisherArticle')
+      .mockResolvedValue({
+        title: 'Preview Story',
+        content: '<p>Cleaned preview paragraph without sponsor widgets.</p>',
+        plainTextLength: 50,
+        selectorMatches: 1,
+        removedMatches: 3,
+        matchCounts: { selector: 1, removed: 3 },
+        mode: 'selector',
+        usedFallback: false,
+        finalUrl: 'https://preview-feed.example/post-1',
+      });
+
+    try {
+      // Blocks arbitrary external/internal URLs not belonging to stored articles of this feed (SSRF guard)
+      const arbitraryUrlRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            url: 'http://169.254.169.254/latest/meta-data',
+            css_selector: 'body',
+          },
+          { id: 'feed-preview' },
+        ),
+      );
+      expect(arbitraryUrlRes.status).toBe(400);
+      expect(previewSpy).not.toHaveBeenCalled();
+
+      // Blocks URL belonging to a different feed
+      const crossFeedRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            url: 'https://other-feed.example/secret',
+          },
+          { id: 'feed-preview' },
+        ),
+      );
+      expect(crossFeedRes.status).toBe(400);
+      expect(previewSpy).not.toHaveBeenCalled();
+
+      // Rejects invalid selector syntax with 400
+      const invalidSelRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-prev-1',
+            remove_selector: 'div[broken',
+          },
+          { id: 'feed-preview' },
+        ),
+      );
+      expect(invalidSelRes.status).toBe(400);
+      expect(previewSpy).not.toHaveBeenCalled();
+
+      // Valid preview succeeds and leaves DB completely untouched
+      const okRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-prev-1',
+            css_selector: 'article .post-body',
+            remove_selector: '.ads, .newsletter-cta',
+          },
+          { id: 'feed-preview' },
+        ),
+      );
+      expect(okRes.status).toBe(200);
+      const okBody = await okRes.json();
+      expect(okBody).toMatchObject({
+        article: {
+          id: 'art-prev-1',
+          title: 'Preview Story',
+          url: 'https://preview-feed.example/post-1',
+        },
+        content: '<p>Cleaned preview paragraph without sponsor widgets.</p>',
+        plainTextLength: 50,
+        selectorMatches: 1,
+        removedMatches: 3,
+        matchCounts: { selector: 1, removed: 3 },
+        mode: 'selector',
+        usedFallback: false,
+      });
+      expect(previewSpy).toHaveBeenCalledWith(
+        'https://preview-feed.example/post-1',
+        {
+          proxyBaseUrl: undefined,
+          cssSelector: 'article .post-body',
+          removeSelector: '.ads, .newsletter-cta',
+        },
+      );
+
+      // Verify zero DB writes to articles or feeds
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .get('art-prev-1'),
+      ).toEqual({ content: '<p>Original untouched HTML</p>' });
+      expect(
+        db
+          .prepare(
+            'SELECT css_selector, remove_selector FROM feeds WHERE id = ?',
+          )
+          .get('feed-preview'),
+      ).toEqual({ css_selector: 'article', remove_selector: '.ads' });
+    } finally {
+      previewSpy.mockRestore();
+    }
+  });
 });

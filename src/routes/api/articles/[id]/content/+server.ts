@@ -9,16 +9,47 @@ import {
 } from '#lib/server/feed/job-queue.ts';
 import { refreshRankingAfterProfileMutation } from '#lib/server/ranking-freshness.ts';
 import { wakePoller } from '#lib/server/poller.ts';
+import { readJsonObject } from '#lib/server/request-body.ts';
 
-export const POST: RequestHandler = async ({ locals, params }) => {
+export const POST: RequestHandler = async ({
+  locals,
+  params,
+  request,
+  url,
+}) => {
   if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
+
+  let force =
+    url?.searchParams.get('force') === '1' ||
+    url?.searchParams.get('force') === 'true';
+  if (request) {
+    const contentLength = request.headers.get('content-length');
+    const contentType = request.headers.get('content-type') || '';
+    if (
+      (contentLength && contentLength !== '0') ||
+      contentType.includes('application/json')
+    ) {
+      const body = await readJsonObject(request);
+      if (body) {
+        if (body.force !== undefined) {
+          if (typeof body.force !== 'boolean') {
+            return Response.json(
+              { error: 'force must be a boolean' },
+              { status: 400 },
+            );
+          }
+          if (body.force) force = true;
+        }
+      }
+    }
+  }
 
   const db = getDb();
   const article = db
     .prepare(
       `
-    SELECT a.feed_id, a.url, a.external_url, a.content, a.summary, f.use_proxy, f.css_selector
+    SELECT a.feed_id, a.url, a.external_url, a.content, a.summary, f.use_proxy, f.css_selector, f.remove_selector
     FROM articles a JOIN feeds f ON f.id = a.feed_id
     WHERE a.id = ?
   `,
@@ -32,16 +63,24 @@ export const POST: RequestHandler = async ({ locals, params }) => {
         summary: string | null;
         use_proxy: number;
         css_selector: string | null;
+        remove_selector: string | null;
       }
     | undefined;
   if (!article)
     return Response.json({ error: 'Article not found' }, { status: 404 });
 
-  const result = await fetchPublisherArticle(
-    article.external_url || article.url,
-    article.use_proxy ? getConfiguredProxyBaseUrl() : undefined,
-    article.css_selector || undefined,
-  );
+  const targetUrl = article.external_url || article.url;
+  const proxyUrl = article.use_proxy ? getConfiguredProxyBaseUrl() : undefined;
+  const cssSelector = article.css_selector?.trim() || undefined;
+  const removeSelector = article.remove_selector?.trim() || undefined;
+  const result = removeSelector
+    ? await fetchPublisherArticle(
+        targetUrl,
+        proxyUrl,
+        cssSelector,
+        removeSelector,
+      )
+    : await fetchPublisherArticle(targetUrl, proxyUrl, cssSelector);
   if (!result?.content) {
     return Response.json(
       { error: 'The publisher did not return readable article text.' },
@@ -67,10 +106,14 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     nextLength === existingLength &&
     plainText(result.content) === plainText(article.content) &&
     countUserContentIds(result.content) > countUserContentIds(article.content);
+  const hasActiveSelectors = Boolean(cssSelector || removeSelector);
+  const allowsShorterReplacement =
+    nextLength > 0 && (force || hasActiveSelectors);
   if (
     existingLength > 0 &&
     nextLength <= existingLength &&
-    !restoresMissingIds
+    !restoresMissingIds &&
+    !allowsShorterReplacement
   ) {
     return Response.json(
       {

@@ -1950,4 +1950,181 @@ describe('feed job queue', () => {
       fetchPubSpy.mockRestore();
     }
   });
+
+  it('allows forceOverwrite crawls to replace 2,682-char noisy Readability HTML with shorter clean selector output, skips saved=1 articles, and caps backfill at 25 with concurrency preserved', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const {
+      enqueueFeedCrawlBackfill,
+      getJob,
+      MAX_CONCURRENT_ARTICLE_CRAWLS,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 95_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, remove_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?, ?)',
+    ).run(
+      'feed-force-backfill',
+      'https://force-backfill.example/rss',
+      'Force Backfill Feed',
+      'article .clean-body',
+      '.related-clutter, .promo-banner',
+      now,
+      now,
+    );
+
+    const noisyText = 'X'.repeat(2682);
+    const noisyHtml = `<p>${noisyText}</p>`;
+    expect(noisyText).toHaveLength(2682);
+
+    // Insert 28 unread visible unsaved articles + 1 saved article + 1 read article + 1 hidden article
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, read, saved, hidden, published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, 'feed-force-backfill', ?, ?, 'Short summary', ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (let i = 1; i <= 28; i++) {
+      const ts = now - i * 1000;
+      insertArticle.run(
+        `art-bf-${i}`,
+        `https://force-backfill.example/post-${i}`,
+        `Post ${i}`,
+        noisyHtml,
+        0,
+        0,
+        0,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+    }
+    insertArticle.run(
+      'art-bf-saved',
+      'https://force-backfill.example/saved',
+      'Saved Post',
+      noisyHtml,
+      0,
+      1,
+      0,
+      now + 5000,
+      now + 5000,
+      now + 5000,
+      now + 5000,
+    );
+    insertArticle.run(
+      'art-bf-read',
+      'https://force-backfill.example/read',
+      'Read Post',
+      noisyHtml,
+      1,
+      0,
+      0,
+      now + 4000,
+      now + 4000,
+      now + 4000,
+      now + 4000,
+    );
+    insertArticle.run(
+      'art-bf-hidden',
+      'https://force-backfill.example/hidden',
+      'Hidden Post',
+      noisyHtml,
+      0,
+      0,
+      1,
+      now + 3000,
+      now + 3000,
+      now + 3000,
+      now + 3000,
+    );
+
+    // Seed prior completed/failed crawl history within 30-day window to ensure forceOverwrite ignores terminal history
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+       VALUES ('hist-completed-1', 'article_crawl', 'completed', ?, 1, 2, ?, ?),
+              ('hist-failed-2', 'article_crawl', 'failed', ?, 2, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-bf-1', feedId: 'feed-force-backfill' }),
+      now - 60_000,
+      now - 60_000,
+      JSON.stringify({ articleId: 'art-bf-2', feedId: 'feed-force-backfill' }),
+      now - 60_000,
+      now - 60_000,
+    );
+
+    let activeCrawls = 0;
+    let peakCrawls = 0;
+    const seenRemoveSelectors = new Set<string>();
+
+    const fetchPubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url, _proxy, _css, removeSelector) => {
+        activeCrawls += 1;
+        peakCrawls = Math.max(peakCrawls, activeCrawls);
+        if (removeSelector) seenRemoveSelectors.add(removeSelector);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        activeCrawls -= 1;
+        return {
+          title: 'Clean Post',
+          content: `<p>Clean concise selector text for ${url}.</p>`,
+          imageUrl: undefined,
+        };
+      });
+
+    try {
+      const queuedCount = enqueueFeedCrawlBackfill('feed-force-backfill', {
+        now,
+      });
+      expect(queuedCount).toBe(25);
+
+      const queuedRows = db
+        .prepare(
+          "SELECT id, payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .all() as Array<{ id: string; payload: string }>;
+      expect(queuedRows).toHaveLength(25);
+
+      const queuedArticleIds = queuedRows.map(
+        (r) => (JSON.parse(r.payload) as { articleId: string }).articleId,
+      );
+      expect(queuedArticleIds).not.toContain('art-bf-saved');
+      expect(queuedArticleIds).not.toContain('art-bf-read');
+      expect(queuedArticleIds).not.toContain('art-bf-hidden');
+      expect(queuedArticleIds).toContain('art-bf-1');
+      expect(queuedArticleIds).toContain('art-bf-2');
+      expect(queuedArticleIds).not.toContain('art-bf-26');
+
+      await runDueJobs({ now: now + 10, maxJobs: 30 });
+
+      expect(peakCrawls).toBeLessThanOrEqual(MAX_CONCURRENT_ARTICLE_CRAWLS);
+      expect(seenRemoveSelectors).toEqual(
+        new Set(['.related-clutter, .promo-banner']),
+      );
+
+      for (const row of queuedRows) {
+        expect(getJob(row.id)?.status).toBe('completed');
+      }
+
+      // 2,682-char noisy Readability HTML was overwritten with shorter clean selector output
+      const cleanedArt1 = db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .pluck()
+        .get('art-bf-1') as string;
+      expect(cleanedArt1).toBe(
+        '<p>Clean concise selector text for https://force-backfill.example/post-1.</p>',
+      );
+
+      // Saved article was never overwritten
+      const savedContent = db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .pluck()
+        .get('art-bf-saved') as string;
+      expect(savedContent).toBe(noisyHtml);
+    } finally {
+      fetchPubSpy.mockRestore();
+    }
+  });
 });

@@ -43,8 +43,29 @@
     use_proxy?: boolean | number | null;
     fetch_full_text?: boolean | number | null;
     css_selector?: string | null;
+    remove_selector?: string | null;
     source_type?: string | null;
     source_metadata?: string | null;
+  };
+
+  type SelectorPreviewResponse = {
+    article: {
+      id: string;
+      title: string;
+      url: string;
+    };
+    title: string;
+    content: string;
+    plainTextLength: number;
+    selectorMatches: number;
+    removedMatches: number;
+    matchCounts: {
+      selector: number;
+      removed: number;
+    };
+    mode: 'selector' | 'readability';
+    usedFallback: boolean;
+    finalUrl: string;
   };
 
   let { data: pageData } = $props<{
@@ -89,6 +110,16 @@
   let useProxy = $state(false);
   let fetchFullText = $state(false);
   let cssSelector = $state('');
+  let removeSelector = $state('');
+  let reloadingArticles = $state(false);
+
+  // Live selector preview drawer state
+  let showPreviewDrawer = $state(false);
+  let selectedPreviewArticleId = $state('');
+  let previewLoading = $state(false);
+  let previewError = $state('');
+  let previewResult = $state<SelectorPreviewResponse | null>(null);
+  let showPreviewHtmlSource = $state(false);
 
   let syncing = $state(false);
 
@@ -184,6 +215,17 @@
     useProxy = Boolean(pageData.feed.use_proxy);
     fetchFullText = Boolean(pageData.feed.fetch_full_text);
     cssSelector = String(pageData.feed.css_selector ?? '');
+    removeSelector = String(pageData.feed.remove_selector ?? '');
+  });
+
+  $effect(() => {
+    if (
+      articles.length > 0 &&
+      (!selectedPreviewArticleId ||
+        !articles.some((item) => item.id === selectedPreviewArticleId))
+    ) {
+      selectedPreviewArticleId = articles[0].id;
+    }
   });
 
   async function handleSync() {
@@ -216,6 +258,7 @@
         use_proxy: useProxy,
         fetch_full_text: fetchFullText,
         css_selector: cssSelector.trim(),
+        remove_selector: removeSelector.trim(),
       };
       if (title.trim() !== String(feed.title ?? '').trim()) {
         payload.title = title;
@@ -259,6 +302,13 @@
           useProxy = Boolean(data.feed.use_proxy);
           fetchFullText = Boolean(data.feed.fetch_full_text);
           cssSelector = String(data.feed.css_selector ?? '');
+          removeSelector = String(data.feed.remove_selector ?? '');
+        }
+        if (typeof data.queuedCrawls === 'number' && data.queuedCrawls > 0) {
+          addToast(
+            `Queued full-text extraction for ${data.queuedCrawls} unread ${data.queuedCrawls === 1 ? 'article' : 'articles'}`,
+            'info',
+          );
         }
         await reconcileCachedFeed(
           String(pageStore.data.userId || 'admin'),
@@ -283,6 +333,108 @@
         error instanceof Error ? error.message : 'Failed to save settings';
     } finally {
       saving = false;
+    }
+  }
+
+  async function reloadUnreadArticles() {
+    if (reloadingArticles || saving) return;
+    reloadingArticles = true;
+    saveError = '';
+    try {
+      const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fetch_full_text: fetchFullText,
+          css_selector: cssSelector.trim(),
+          remove_selector: removeSelector.trim(),
+          reload_articles: true,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        error?: string;
+        feed?: FeedData;
+        queuedCrawls?: number;
+      } | null;
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to reload unread articles');
+      }
+      if (data?.feed) {
+        feed = data.feed;
+        fetchFullText = Boolean(data.feed.fetch_full_text);
+        cssSelector = String(data.feed.css_selector ?? '');
+        removeSelector = String(data.feed.remove_selector ?? '');
+      }
+      const queued = Number(data?.queuedCrawls || 0);
+      addToast(
+        queued > 0
+          ? `Queued re-extraction for ${queued} unread ${queued === 1 ? 'article' : 'articles'}`
+          : 'No unread unsaved articles to reload',
+        queued > 0 ? 'success' : 'info',
+      );
+      await refreshAll();
+    } catch (error) {
+      saveError =
+        error instanceof Error
+          ? error.message
+          : 'Failed to reload unread articles';
+    } finally {
+      reloadingArticles = false;
+    }
+  }
+
+  async function runSelectorPreview() {
+    if (previewLoading) return;
+    previewLoading = true;
+    previewError = '';
+    try {
+      const res = await fetchWithCsrf(
+        `/api/feeds/${pageData.feedId}/preview-selector`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(selectedPreviewArticleId
+              ? { article_id: selectedPreviewArticleId }
+              : {}),
+            css_selector: cssSelector.trim(),
+            remove_selector: removeSelector.trim(),
+            use_proxy: useProxy,
+          }),
+        },
+      );
+      const data = (await res.json().catch(() => null)) as
+        (SelectorPreviewResponse & { error?: string }) | null;
+      if (!res.ok || !data?.content) {
+        previewResult = null;
+        throw new Error(
+          data?.error || 'Could not preview selectors for this article.',
+        );
+      }
+      previewResult = data;
+    } catch (error) {
+      previewError =
+        error instanceof Error
+          ? error.message
+          : 'Could not preview selectors for this article.';
+    } finally {
+      previewLoading = false;
+    }
+  }
+
+  function openPreviewDrawer() {
+    showPreviewDrawer = true;
+    void runSelectorPreview();
+  }
+
+  function closePreviewDrawer() {
+    showPreviewDrawer = false;
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.key === 'Escape' && showPreviewDrawer) {
+      event.preventDefault();
+      closePreviewDrawer();
     }
   }
 
@@ -351,6 +503,8 @@
     }
   }
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <svelte:head>
   <title>{feed.title || 'Feed'} · Feed Me Maybe</title>
@@ -657,7 +811,7 @@
             Queue background publisher extraction for summary-only articles.
           </p>
         </div>
-        <label class="label md:col-span-2">
+        <label class="label">
           <span class="mb-1 block text-sm font-medium"
             >CSS Selector Rules (optional)</span
           >
@@ -675,6 +829,76 @@
             blank to use automatic Readability extraction.
           </span>
         </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium"
+            >Remove Elements Selector (optional)</span
+          >
+          <input
+            class="input glass-input font-mono text-sm"
+            type="text"
+            bind:value={removeSelector}
+            placeholder="e.g., .ads, #sidebar, .newsletter-signup"
+          />
+          <span
+            class="mt-1 block text-xs"
+            style="color: var(--color-surface-300);"
+          >
+            Strips matching nodes before HTML sanitization in both selector and
+            Readability modes.
+          </span>
+        </label>
+        <div
+          class="flex flex-col gap-3 rounded-sm border p-4 md:col-span-2 md:flex-row md:items-end md:justify-between"
+          style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent); background: color-mix(in oklch, var(--color-surface-900) 45%, transparent);"
+        >
+          <div class="min-w-0 flex-1">
+            <label class="label block">
+              <span class="mb-1 block text-xs font-medium text-surface-200">
+                Sample article for selector preview
+              </span>
+              {#if articles.length > 0}
+                <select
+                  class="select glass-input text-sm"
+                  bind:value={selectedPreviewArticleId}
+                >
+                  {#each articles as sample (sample.id)}
+                    <option value={sample.id}>
+                      {sample.title || sample.url}
+                    </option>
+                  {/each}
+                </select>
+              {:else}
+                <p class="text-xs text-surface-300">
+                  Uses the latest stored article in this feed without saving
+                  changes.
+                </p>
+              {/if}
+            </label>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn preset-filled-surface-200-800"
+              onclick={openPreviewDrawer}
+              disabled={previewLoading}
+              aria-haspopup="dialog"
+              aria-expanded={showPreviewDrawer}
+            >
+              {previewLoading && !showPreviewDrawer
+                ? 'Previewing…'
+                : 'Preview Selectors'}
+            </button>
+            <button
+              type="button"
+              class="btn preset-tonal"
+              onclick={reloadUnreadArticles}
+              disabled={reloadingArticles || saving || !enabled}
+              aria-busy={reloadingArticles}
+            >
+              {reloadingArticles ? 'Queueing…' : 'Reload Unread Articles'}
+            </button>
+          </div>
+        </div>
       </div>
       <div class="mt-6 flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-4">
@@ -778,3 +1002,207 @@
     />
   {/key}
 </PullToRefresh>
+
+{#if showPreviewDrawer}
+  <div
+    class="fixed inset-0 z-50 flex justify-end"
+    style="background: rgba(5, 8, 15, 0.72); backdrop-filter: blur(4px);"
+    role="presentation"
+    onclick={(event) => {
+      if (event.target === event.currentTarget) closePreviewDrawer();
+    }}
+  >
+    <div
+      class="flex h-full w-full max-w-2xl flex-col overflow-hidden border-l shadow-2xl"
+      style="background: var(--color-surface-950, #0d1117); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent);"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="selector-preview-drawer-title"
+      in:fly={{ x: 28, duration: 180 }}
+    >
+      <div
+        class="flex items-start justify-between gap-4 border-b px-5 py-4"
+        style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
+      >
+        <div class="min-w-0">
+          <h2
+            id="selector-preview-drawer-title"
+            class="text-base font-bold text-surface-50"
+          >
+            Live Selector Preview
+          </h2>
+          <p class="mt-0.5 truncate text-xs text-surface-300">
+            Test inclusion and removal selectors without mutating stored
+            articles.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="btn preset-tonal px-2.5 py-1.5 text-xs"
+          onclick={closePreviewDrawer}
+          aria-label="Close selector preview"
+        >
+          Close
+        </button>
+      </div>
+
+      <div
+        class="space-y-3 border-b px-5 py-4"
+        style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent); background: color-mix(in oklch, var(--color-surface-900) 60%, transparent);"
+      >
+        {#if articles.length > 0}
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              Stored article
+            </span>
+            <select
+              class="select glass-input text-xs"
+              bind:value={selectedPreviewArticleId}
+              onchange={() => void runSelectorPreview()}
+              disabled={previewLoading}
+            >
+              {#each articles as sample (sample.id)}
+                <option value={sample.id}>
+                  {sample.title || sample.url}
+                </option>
+              {/each}
+            </select>
+          </label>
+        {/if}
+
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              CSS Selector Rules
+            </span>
+            <input
+              class="input glass-input font-mono text-xs"
+              type="text"
+              bind:value={cssSelector}
+              placeholder="e.g. article .post-body"
+              disabled={previewLoading}
+            />
+          </label>
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              Remove Elements Selector
+            </span>
+            <input
+              class="input glass-input font-mono text-xs"
+              type="text"
+              bind:value={removeSelector}
+              placeholder="e.g. .ads, #sidebar"
+              disabled={previewLoading}
+            />
+          </label>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
+              onclick={runSelectorPreview}
+              disabled={previewLoading}
+              aria-busy={previewLoading}
+            >
+              {previewLoading ? 'Testing…' : 'Test Preview'}
+            </button>
+            {#if previewResult}
+              <button
+                type="button"
+                class="btn preset-tonal px-3 py-1.5 text-xs"
+                onclick={() => (showPreviewHtmlSource = !showPreviewHtmlSource)}
+              >
+                {showPreviewHtmlSource ? 'Rendered View' : 'Sanitized HTML'}
+              </button>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
+            onclick={async () => {
+              await saveSettings();
+              if (!saveError) closePreviewDrawer();
+            }}
+            disabled={saving || previewLoading}
+          >
+            {saving ? 'Saving…' : 'Save Rules'}
+          </button>
+        </div>
+      </div>
+
+      <div class="flex-1 overflow-y-auto px-5 py-4">
+        {#if previewError}
+          <div
+            role="alert"
+            class="mb-4 rounded-sm border px-3 py-2.5 text-sm text-error-300"
+            style="background: color-mix(in oklch, var(--color-error-500) 10%, transparent); border-color: color-mix(in oklch, var(--color-error-500) 24%, transparent);"
+          >
+            {previewError}
+          </div>
+        {/if}
+
+        {#if previewLoading && !previewResult}
+          <p class="text-sm text-surface-300" role="status">
+            Fetching publisher page and evaluating selectors…
+          </p>
+        {:else if previewResult}
+          <div class="mb-4 flex flex-wrap items-center gap-2 text-xs">
+            <span
+              class="rounded-sm px-2 py-1 font-semibold"
+              style={previewResult.usedFallback
+                ? 'background: color-mix(in oklch, var(--color-warning-500) 16%, transparent); color: var(--color-warning-300);'
+                : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);'}
+            >
+              {#if previewResult.mode === 'selector'}
+                CSS Selector Mode
+              {:else if previewResult.usedFallback}
+                0 Selector Matches · Readability Fallback
+              {:else}
+                Readability Mode
+              {/if}
+            </span>
+            <span
+              class="rounded-sm border border-white/10 bg-white/5 px-2 py-1 text-surface-200"
+            >
+              Selector matches: <strong>{previewResult.selectorMatches}</strong>
+            </span>
+            <span
+              class="rounded-sm border border-white/10 bg-white/5 px-2 py-1 text-surface-200"
+            >
+              Removed: <strong>{previewResult.removedMatches}</strong>
+            </span>
+            <span
+              class="rounded-sm border border-white/10 bg-white/5 px-2 py-1 text-surface-200"
+            >
+              Plain text:
+              <strong
+                >{previewResult.plainTextLength.toLocaleString()} chars</strong
+              >
+            </span>
+          </div>
+
+          <div class="mb-3 border-b border-white/10 pb-3">
+            <h3 class="text-base font-semibold text-surface-50">
+              {previewResult.title || previewResult.article.title}
+            </h3>
+            <p class="mt-0.5 break-all text-xs text-surface-300">
+              {previewResult.finalUrl || previewResult.article.url}
+            </p>
+          </div>
+
+          {#if showPreviewHtmlSource}
+            <pre
+              class="overflow-x-auto rounded-sm border border-white/10 bg-black/40 p-3 font-mono text-xs text-surface-200 whitespace-pre-wrap break-words">{previewResult.content}</pre>
+          {:else}
+            <div class="article-prose max-w-none text-sm text-surface-100">
+              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+              {@html previewResult.content}
+            </div>
+          {/if}
+        {/if}
+      </div>
+    </div>
+  </div>
+{/if}

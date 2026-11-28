@@ -46,6 +46,7 @@ export const feeds = sqliteTable('feeds', {
     .notNull()
     .default(false),
   cssSelector: text('css_selector').default(''),
+  removeSelector: text('remove_selector').default(''),
   errorCount: integer('error_count').notNull().default(0),
   lastFetchStatus: text('last_fetch_status').default('never'),
   lastFetchAt: integer('last_fetch_at', { mode: 'timestamp' }),

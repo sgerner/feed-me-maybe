@@ -36,9 +36,15 @@
   let feedUrl = $state('');
   let feedTitle = $state('');
   let feedCategory = $state('');
+  let fetchFullText = $state(false);
+  let cssSelector = $state('');
+  let removeSelector = $state('');
+  let advancedOpen = $state(false);
   let loading = $state(false);
   let feedError = $state('');
   let feedUrlInvalid = $state(false);
+  let cssSelectorInvalid = $state(false);
+  let removeSelectorInvalid = $state(false);
   let candidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
   let submittedSiteUrl = $state('');
@@ -52,6 +58,11 @@
       null,
   );
   const formDisabled = $derived(loading || disabled);
+  const hasExtractionOverrides = $derived(
+    fetchFullText ||
+      cssSelector.trim().length > 0 ||
+      removeSelector.trim().length > 0,
+  );
   const uniqueCategories = $derived(
     Array.from(
       new Set(
@@ -94,6 +105,8 @@
     setBusy(true);
     feedError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
+    removeSelectorInvalid = false;
 
     try {
       const response = await fetchWithCsrf('/api/feeds', {
@@ -103,6 +116,9 @@
           url: targetUrl,
           title: feedTitle.trim(),
           category: feedCategory.trim(),
+          fetch_full_text: fetchFullText,
+          css_selector: cssSelector.trim(),
+          remove_selector: removeSelector.trim(),
         }),
       });
 
@@ -116,6 +132,11 @@
       if (!response.ok) {
         feedError = payload?.error || 'Failed to add feed';
         feedUrlInvalid = !submittingCandidate && payload?.field === 'url';
+        cssSelectorInvalid = payload?.field === 'css_selector';
+        removeSelectorInvalid = payload?.field === 'remove_selector';
+        if (cssSelectorInvalid || removeSelectorInvalid) {
+          advancedOpen = true;
+        }
         return;
       }
 
@@ -148,6 +169,12 @@
       feedUrl = '';
       feedTitle = '';
       feedCategory = '';
+      fetchFullText = false;
+      cssSelector = '';
+      removeSelector = '';
+      advancedOpen = false;
+      cssSelectorInvalid = false;
+      removeSelectorInvalid = false;
       candidates = [];
       selectedCandidateUrl = '';
       submittedSiteUrl = '';
@@ -315,6 +342,123 @@
       <option value={category}></option>
     {/each}
   </datalist>
+
+  <div class="rounded-sm border border-white/10 bg-white/[0.03]">
+    <button
+      type="button"
+      class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-sm font-medium text-surface-200 transition hover:text-surface-100"
+      aria-expanded={advancedOpen}
+      aria-controls="{idPrefix}-extraction-options"
+      onclick={() => {
+        advancedOpen = !advancedOpen;
+      }}
+      disabled={formDisabled}
+    >
+      <span class="flex items-center gap-2">
+        <span>Full-text &amp; extraction options</span>
+        {#if hasExtractionOverrides}
+          <span
+            class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-primary-300"
+          >
+            Configured
+          </span>
+        {/if}
+      </span>
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        class="shrink-0 text-surface-300 transition-transform {advancedOpen
+          ? 'rotate-180'
+          : ''}"
+        aria-hidden="true"
+      >
+        <path d="m6 9 6 6 6-6" />
+      </svg>
+    </button>
+
+    {#if advancedOpen}
+      <div
+        id="{idPrefix}-extraction-options"
+        class="space-y-3 border-t border-white/10 px-3 py-3"
+      >
+        <div class="space-y-1">
+          <label class="flex cursor-pointer items-center gap-2.5">
+            <input
+              id="{idPrefix}-fetch-full-text"
+              name="fetchFullText"
+              type="checkbox"
+              bind:checked={fetchFullText}
+              class="checkbox"
+              disabled={formDisabled}
+            />
+            <span class="text-sm font-medium text-surface-100">
+              Fetch full text automatically
+            </span>
+          </label>
+          <p class="pl-6 text-xs text-surface-300">
+            Queue publisher full-text extraction for unread articles from the
+            initial subscription batch onward.
+          </p>
+        </div>
+
+        <label class="label block">
+          <span class="mb-1 block text-xs font-medium text-surface-200">
+            Article CSS selector
+            <span class="font-normal text-surface-300">(optional)</span>
+          </span>
+          <input
+            id="{idPrefix}-css-selector"
+            name="cssSelector"
+            type="text"
+            bind:value={cssSelector}
+            oninput={() => {
+              feedError = '';
+              cssSelectorInvalid = false;
+            }}
+            placeholder="e.g. article .post-body, [itemprop=&quot;articleBody&quot;]"
+            autocomplete="off"
+            class="input glass-input w-full font-mono text-xs"
+            aria-invalid={cssSelectorInvalid ? 'true' : undefined}
+            disabled={formDisabled}
+          />
+          <span class="mt-1 block text-xs text-surface-300">
+            Included elements tried before Readability fallback.
+          </span>
+        </label>
+
+        <label class="label block">
+          <span class="mb-1 block text-xs font-medium text-surface-200">
+            Remove elements selector
+            <span class="font-normal text-surface-300">(optional)</span>
+          </span>
+          <input
+            id="{idPrefix}-remove-selector"
+            name="removeSelector"
+            type="text"
+            bind:value={removeSelector}
+            oninput={() => {
+              feedError = '';
+              removeSelectorInvalid = false;
+            }}
+            placeholder="e.g. .ads, #sidebar, .newsletter-signup"
+            autocomplete="off"
+            class="input glass-input w-full font-mono text-xs"
+            aria-invalid={removeSelectorInvalid ? 'true' : undefined}
+            disabled={formDisabled}
+          />
+          <span class="mt-1 block text-xs text-surface-300">
+            Stripped from extracted HTML before sanitization in both selector
+            and Readability modes.
+          </span>
+        </label>
+      </div>
+    {/if}
+  </div>
 
   {#if feedError}
     <div

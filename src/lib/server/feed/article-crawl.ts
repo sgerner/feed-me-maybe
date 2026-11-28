@@ -60,6 +60,7 @@ type ArticleCrawlRow = {
   feed_use_proxy: number | null;
   feed_fetch_full_text: number | null;
   feed_css_selector: string | null;
+  feed_remove_selector: string | null;
 };
 
 function getStoredPlainTextLength(
@@ -77,6 +78,8 @@ export async function crawlAndSaveArticleFullText(
   options: {
     /** Allow interactive reader extraction even if automatic feed crawling is off or article was auto-hidden on open. */
     interactive?: boolean;
+    /** Allow queued backfill crawls to replace longer noisy stored HTML when extracted clean text is non-empty. */
+    forceOverwrite?: boolean;
     now?: number;
   } = {},
 ): Promise<ArticleCrawlOutcome> {
@@ -90,7 +93,8 @@ export async function crawlAndSaveArticleFullText(
                f.enabled AS feed_enabled,
                f.use_proxy AS feed_use_proxy,
                f.fetch_full_text AS feed_fetch_full_text,
-               f.css_selector AS feed_css_selector
+               f.css_selector AS feed_css_selector,
+               f.remove_selector AS feed_remove_selector
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE a.id = ?
@@ -103,8 +107,14 @@ export async function crawlAndSaveArticleFullText(
   }
 
   if (!options.interactive) {
-    if (!initial.feed_enabled || !initial.feed_fetch_full_text) {
+    if (
+      !initial.feed_enabled ||
+      (!initial.feed_fetch_full_text && !options.forceOverwrite)
+    ) {
       return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
+    }
+    if (options.forceOverwrite && initial.saved) {
+      return { status: 'skipped', upgraded: false, reason: 'article_saved' };
     }
     if (
       initial.cleared_at != null ||
@@ -129,11 +139,15 @@ export async function crawlAndSaveArticleFullText(
     ? getConfiguredProxyBaseUrl()
     : undefined;
   const cssSelector = initial.feed_css_selector?.trim() || undefined;
-  const extracted = await fetchPublisherArticle(
-    targetUrl,
-    proxyBaseUrl,
-    cssSelector,
-  );
+  const removeSelector = initial.feed_remove_selector?.trim() || undefined;
+  const extracted = removeSelector
+    ? await fetchPublisherArticle(
+        targetUrl,
+        proxyBaseUrl,
+        cssSelector,
+        removeSelector,
+      )
+    : await fetchPublisherArticle(targetUrl, proxyBaseUrl, cssSelector);
   if (!extracted || !extracted.content?.trim()) {
     return {
       status: 'failed',
@@ -157,7 +171,8 @@ export async function crawlAndSaveArticleFullText(
                    f.enabled AS feed_enabled,
                    f.use_proxy AS feed_use_proxy,
                    f.fetch_full_text AS feed_fetch_full_text,
-                   f.css_selector AS feed_css_selector
+                   f.css_selector AS feed_css_selector,
+                   f.remove_selector AS feed_remove_selector
             FROM articles a
             JOIN feeds f ON f.id = a.feed_id
             WHERE a.id = ?
@@ -179,12 +194,27 @@ export async function crawlAndSaveArticleFullText(
       }
 
       if (!options.interactive) {
-        if (!fresh.feed_enabled || !fresh.feed_fetch_full_text) {
+        if (
+          !fresh.feed_enabled ||
+          (!fresh.feed_fetch_full_text && !options.forceOverwrite)
+        ) {
           return {
             outcome: {
               status: 'skipped',
               upgraded: false,
               reason: 'feed_inactive',
+            } satisfies ArticleCrawlOutcome,
+            shouldQueueScoring: false,
+            feedId: fresh.feed_id,
+            summary: fresh.summary,
+          };
+        }
+        if (options.forceOverwrite && fresh.saved) {
+          return {
+            outcome: {
+              status: 'skipped',
+              upgraded: false,
+              reason: 'article_saved',
             } satisfies ArticleCrawlOutcome,
             shouldQueueScoring: false,
             feedId: fresh.feed_id,
@@ -214,7 +244,11 @@ export async function crawlAndSaveArticleFullText(
         fresh.content,
         fresh.summary,
       );
-      if (extractedPlainLength <= previousLength) {
+      const canForceOverwrite =
+        Boolean(options.forceOverwrite) &&
+        extractedPlainLength > 0 &&
+        extracted.content !== (fresh.content || '');
+      if (extractedPlainLength <= previousLength && !canForceOverwrite) {
         return {
           outcome: {
             status: 'unchanged',

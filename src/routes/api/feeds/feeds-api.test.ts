@@ -394,4 +394,90 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       });
     },
   );
+
+  it('validates remove_selector and persists fetch_full_text, css_selector, and remove_selector on POST /api/feeds while queueing initial crawls', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { GET } = await import('./+server');
+    const db = getDb();
+
+    // Invalid remove_selector fails with 400 before fetching or creating feed
+    const badRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://clean-sub.example/rss.xml',
+          fetch_full_text: true,
+          remove_selector: 'div[unclosed',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(badRes.status).toBe(400);
+    expect(await badRes.json()).toMatchObject({ field: 'remove_selector' });
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://clean-sub.example/rss.xml',
+      title: 'Clean Subscription',
+      format: 'rss',
+      items: [
+        {
+          guid: 'item-1',
+          url: 'https://clean-sub.example/post-1',
+          title: 'Initial Story 1',
+          summary: 'Teaser 1',
+          categories: [],
+        },
+      ],
+    });
+
+    const createRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://clean-sub.example/rss.xml',
+          fetch_full_text: true,
+          css_selector: '  article .post-content  ',
+          remove_selector: '  .ad-banner ,  .newsletter-box  ',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      feed: {
+        id: string;
+        fetch_full_text: number;
+        css_selector: string;
+        remove_selector: string;
+      };
+    };
+    expect(created.feed).toMatchObject({
+      fetch_full_text: 1,
+      css_selector: 'article .post-content',
+      remove_selector: '.ad-banner , .newsletter-box',
+    });
+
+    const crawlJobs = db
+      .prepare(
+        "SELECT status FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.feedId') = ?",
+      )
+      .all(created.feed.id);
+    expect(crawlJobs).toEqual([{ status: 'queued' }]);
+
+    const listRes = await GET({
+      locals: { sessionId: 'sess-1' },
+    } as Parameters<typeof GET>[0]);
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      feeds: Array<{ id: string; remove_selector: string }>;
+    };
+    expect(
+      listBody.feeds.find((f) => f.id === created.feed.id)?.remove_selector,
+    ).toBe('.ad-banner , .newsletter-box');
+  });
 });

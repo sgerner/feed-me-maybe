@@ -9,6 +9,7 @@ import {
   POST as searchesPost,
 } from './searches/+server';
 import { POST as settingsPost } from './settings/+server';
+import { POST as previewSelectorPost } from './feeds/[id]/preview-selector/+server';
 
 type Handler = (event: never) => Response | Promise<Response>;
 
@@ -16,6 +17,7 @@ type Handler = (event: never) => Response | Promise<Response>;
 // first property access and surface as a 500.
 const routes: Array<[string, string, Handler]> = [
   ['POST /api/article-state', 'POST', articleStatePost],
+  ['POST /api/feeds/[id]/preview-selector', 'POST', previewSelectorPost],
   ['POST /api/opml/import', 'POST', opmlImportPost],
   ['POST /api/reddit/comments', 'POST', redditCommentsPost],
   ['POST /api/searches', 'POST', searchesPost],
