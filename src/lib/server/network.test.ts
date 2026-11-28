@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import dns from 'node:dns/promises';
 import {
@@ -10,6 +12,7 @@ import {
 
 describe('safe server-side networking', () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -109,5 +112,31 @@ describe('safe server-side networking', () => {
     ).rejects.toMatchObject({
       code: 'response_too_large',
     });
+  });
+
+  it('blocks unmocked external fetch and DNS calls while allowing loopback HTTP servers', async () => {
+    await expect(fetch('https://models.dev/api.json')).rejects.toThrow(
+      /blocked live network fetch/i,
+    );
+    await expect(dns.lookup('models.dev')).rejects.toMatchObject({
+      code: 'ENOTFOUND',
+    });
+
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('loopback-ok');
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve),
+    );
+    try {
+      const { port } = server.address() as AddressInfo;
+      const response = await fetch(`http://127.0.0.1:${port}/health`);
+      expect(await response.text()).toBe('loopback-ok');
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+    }
   });
 });
