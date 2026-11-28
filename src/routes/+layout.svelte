@@ -22,6 +22,11 @@
     canTriggerSingleKeyShortcut,
     createGChordTracker,
   } from '#lib/utils/keyboard-shortcuts.ts';
+  import {
+    focusFirstConnected,
+    guardAriaDisabled,
+    runWithFocusHandoff,
+  } from '#lib/utils/focus.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
   import {
@@ -52,8 +57,10 @@
   let syncNeedsAttention = $state(false);
   let syncNeedsSignIn = $state(false);
   let showAddFeedModal = $state(false);
+  let addingFeedBusy = $state(false);
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
+  let suppressAddFeedCleanupFocus = false;
   const toasts = getToasts();
   const sidebarFeedGroups = $derived.by(() => {
     type SidebarFeed = NonNullable<typeof data.feeds>[number];
@@ -324,10 +331,17 @@
   });
 
   async function handleFeedSubscribed() {
-    showAddFeedModal = false;
+    const opener = addFeedPreviouslyFocused;
+    await runWithFocusHandoff(async () => {
+      // Refresh the page before closing the modal so empty-state openers
+      // unmount prior to focus restoration.
+      await refreshAll();
+      await tick();
+      suppressAddFeedCleanupFocus = true;
+      addFeedPreviouslyFocused = null;
+      showAddFeedModal = false;
+    }, [opener, () => mainContentEl]);
     addToast('Feed added successfully', 'success');
-    // Refresh the page to show the new feed in the sidebar
-    await refreshAll();
   }
 
   async function logout() {
@@ -412,7 +426,9 @@
     const handleKeydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        showAddFeedModal = false;
+        if (!addingFeedBusy) {
+          showAddFeedModal = false;
+        }
         return;
       }
 
@@ -455,12 +471,12 @@
 
     return () => {
       document.removeEventListener('keydown', handleKeydown);
-      if (addFeedPreviouslyFocused?.isConnected) {
-        addFeedPreviouslyFocused.focus();
-      } else {
-        mainContentEl?.focus();
+      if (!suppressAddFeedCleanupFocus) {
+        focusFirstConnected([addFeedPreviouslyFocused, mainContentEl]);
       }
+      suppressAddFeedCleanupFocus = false;
       addFeedPreviouslyFocused = null;
+      addingFeedBusy = false;
     };
   });
 
@@ -1732,8 +1748,11 @@
         class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-md"
         transition:fade={{ duration: 200 }}
         onclick={(event) => {
-          if (event.target === event.currentTarget) showAddFeedModal = false;
+          if (event.target === event.currentTarget && !addingFeedBusy) {
+            showAddFeedModal = false;
+          }
         }}
+        inert={!showAddFeedModal}
         role="presentation"
       >
         <div
@@ -1741,15 +1760,20 @@
           class="glass-card max-h-[90dvh] w-full max-w-md overflow-y-auto p-6 shadow-2xl"
           transition:fly={{ y: 20, duration: 300 }}
           role="dialog"
-          aria-modal="true"
+          aria-modal={showAddFeedModal ? 'true' : undefined}
           aria-labelledby="add-feed-title"
           tabindex="-1"
         >
           <div class="mb-4 flex items-center justify-between">
             <h3 id="add-feed-title" class="text-lg font-bold">Add New Feed</h3>
             <button
+              type="button"
               class="btn-icon"
-              onclick={() => (showAddFeedModal = false)}
+              aria-disabled={addingFeedBusy ? 'true' : undefined}
+              onclick={(event) => {
+                if (guardAriaDisabled(event, addingFeedBusy)) return;
+                showAddFeedModal = false;
+              }}
               aria-label="Close"
             >
               <svg
@@ -1769,7 +1793,12 @@
             categories={modalCategories}
             submitLabel="Add Feed"
             submittingLabel="Adding..."
-            onCancel={() => (showAddFeedModal = false)}
+            onBusyChange={(busy) => {
+              addingFeedBusy = busy;
+            }}
+            onCancel={() => {
+              if (!addingFeedBusy) showAddFeedModal = false;
+            }}
             onSuccess={handleFeedSubscribed}
           />
         </div>

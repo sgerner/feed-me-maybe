@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { tick } from 'svelte';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import { guardAriaDisabled, handoffFocus } from '#lib/utils/focus.ts';
 
   export type DiscoveredCandidateOption = {
     url: string;
@@ -42,16 +42,31 @@
   let candidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
   let submittedSiteUrl = $state('');
+  let formEl = $state<HTMLFormElement | null>(null);
   let urlInputEl = $state<HTMLInputElement | null>(null);
   let candidateFieldsetEl = $state<HTMLFieldSetElement | null>(null);
+  let changeUrlButtonEl = $state<HTMLButtonElement | null>(null);
+  let submitButtonEl = $state<HTMLButtonElement | null>(null);
 
   const isSelectingCandidate = $derived(candidates.length > 1);
+  const hasUnsubscribedCandidates = $derived(
+    candidates.some((candidate) => !candidate.alreadySubscribed),
+  );
+  const allCandidatesSubscribed = $derived(
+    isSelectingCandidate && !hasUnsubscribedCandidates,
+  );
   const selectedCandidate = $derived(
     candidates.find((candidate) => candidate.url === selectedCandidateUrl) ??
       candidates[0] ??
       null,
   );
   const formDisabled = $derived(loading || disabled);
+  const canSubmit = $derived(
+    !formDisabled &&
+      (isSelectingCandidate
+        ? Boolean(selectedCandidateUrl) && !selectedCandidate?.alreadySubscribed
+        : Boolean(feedUrl.trim())),
+  );
   const uniqueCategories = $derived(
     Array.from(
       new Set(
@@ -74,22 +89,41 @@
   }
 
   async function resetCandidateSelection() {
+    if (formDisabled) return;
     candidates = [];
     selectedCandidateUrl = '';
     submittedSiteUrl = '';
     feedError = '';
     feedUrlInvalid = false;
-    await tick();
-    urlInputEl?.focus();
+    await handoffFocus([() => urlInputEl]);
   }
 
   async function handleSubmit(event: Event) {
     event.preventDefault();
+    if (formDisabled) return;
+
+    if (isSelectingCandidate) {
+      const targetCandidateUrl = selectedCandidateUrl.trim();
+      if (!targetCandidateUrl || selectedCandidate?.alreadySubscribed) {
+        feedError = allCandidatesSubscribed
+          ? 'You already follow every feed discovered at this URL.'
+          : 'Feed URL already exists';
+        feedUrlInvalid = false;
+        await handoffFocus([() => changeUrlButtonEl, () => submitButtonEl], {
+          preserveWithin: formEl,
+        });
+        return;
+      }
+    } else if (!feedUrl.trim()) {
+      feedError = 'Feed URL is required';
+      feedUrlInvalid = true;
+      await handoffFocus([() => urlInputEl]);
+      return;
+    }
+
     const targetUrl = isSelectingCandidate
       ? selectedCandidateUrl.trim()
       : feedUrl.trim();
-    if (!targetUrl || formDisabled) return;
-
     const submittingCandidate = isSelectingCandidate;
     setBusy(true);
     feedError = '';
@@ -115,7 +149,28 @@
 
       if (!response.ok) {
         feedError = payload?.error || 'Failed to add feed';
-        feedUrlInvalid = !submittingCandidate && payload?.field === 'url';
+        feedUrlInvalid =
+          !submittingCandidate &&
+          (payload?.field === 'url' ||
+            response.status === 400 ||
+            response.status === 409 ||
+            response.status === 422);
+        setBusy(false);
+        if (!submittingCandidate) {
+          await handoffFocus([() => urlInputEl, () => submitButtonEl]);
+        } else {
+          await handoffFocus(
+            [
+              () =>
+                candidateFieldsetEl?.querySelector<HTMLInputElement>(
+                  'input[type="radio"]:checked',
+                ),
+              () => changeUrlButtonEl,
+              () => submitButtonEl,
+            ],
+            { preserveWithin: formEl },
+          );
+        }
         return;
       }
 
@@ -132,19 +187,34 @@
         submittedSiteUrl = targetUrl;
         selectedCandidateUrl = (firstUnsubscribed ?? discoveredCandidates[0])
           .url;
+        feedError = firstUnsubscribed
+          ? ''
+          : 'You already follow every feed discovered at this URL.';
         setBusy(false);
-        await tick();
-        const focusTarget =
-          candidateFieldsetEl?.querySelector<HTMLInputElement>(
-            'input[type="radio"]:checked',
-          ) ??
-          candidateFieldsetEl?.querySelector<HTMLInputElement>(
-            'input[type="radio"]',
-          );
-        focusTarget?.focus();
+        if (firstUnsubscribed) {
+          await handoffFocus([
+            () =>
+              candidateFieldsetEl?.querySelector<HTMLInputElement>(
+                'input[type="radio"]:checked',
+              ),
+            () =>
+              candidateFieldsetEl?.querySelector<HTMLInputElement>(
+                'input[type="radio"]:not([disabled])',
+              ),
+          ]);
+        } else {
+          await handoffFocus([
+            () => changeUrlButtonEl,
+            () =>
+              candidateFieldsetEl?.querySelector<HTMLInputElement>(
+                'input[type="radio"]',
+              ),
+          ]);
+        }
         return;
       }
 
+      await onSuccess?.(payload?.feed ?? {});
       feedUrl = '';
       feedTitle = '';
       feedCategory = '';
@@ -152,9 +222,15 @@
       selectedCandidateUrl = '';
       submittedSiteUrl = '';
       setBusy(false);
-      await onSuccess?.(payload?.feed ?? {});
     } catch {
       feedError = 'Failed to add feed. Check your connection and try again.';
+      setBusy(false);
+      await handoffFocus(
+        !submittingCandidate
+          ? [() => urlInputEl, () => submitButtonEl]
+          : [() => submitButtonEl],
+        { preserveWithin: formEl },
+      );
     } finally {
       if (loading) setBusy(false);
     }
@@ -162,7 +238,10 @@
 </script>
 
 <form
+  bind:this={formEl}
   class="space-y-4"
+  novalidate
+  aria-busy={loading || undefined}
   aria-describedby={feedError && !feedUrlInvalid
     ? `${idPrefix}-error`
     : undefined}
@@ -181,10 +260,14 @@
         </p>
       </div>
       <button
+        bind:this={changeUrlButtonEl}
         type="button"
         class="shrink-0 text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
-        onclick={resetCandidateSelection}
-        disabled={formDisabled}
+        aria-disabled={formDisabled ? 'true' : undefined}
+        onclick={(event) => {
+          if (guardAriaDisabled(event, formDisabled)) return;
+          void resetCandidateSelection();
+        }}
       >
         Change URL
       </button>
@@ -193,28 +276,62 @@
     <fieldset
       bind:this={candidateFieldsetEl}
       class="space-y-2"
-      disabled={formDisabled}
+      aria-busy={loading || undefined}
+      aria-disabled={formDisabled ? 'true' : undefined}
     >
       <legend class="mb-1 block text-sm font-medium text-surface-200">
         Select a feed
       </legend>
       {#each candidates as candidate (candidate.url)}
         {@const isSelected = selectedCandidateUrl === candidate.url}
+        {@const isBlockedSubscribed = Boolean(
+          candidate.alreadySubscribed && hasUnsubscribedCandidates,
+        )}
+        {@const isRadioAriaDisabled =
+          !isBlockedSubscribed &&
+          Boolean(formDisabled || candidate.alreadySubscribed)}
         <label
-          class="flex cursor-pointer items-start gap-3 rounded-sm border p-3 transition {isSelected
+          class="flex items-start gap-3 rounded-sm border p-3 transition {isBlockedSubscribed ||
+          formDisabled
+            ? 'cursor-not-allowed opacity-65'
+            : 'cursor-pointer'} {isSelected && !isBlockedSubscribed
             ? 'border-primary-400/60 bg-primary-500/12'
-            : 'border-white/10 bg-white/5 hover:border-white/25'}"
+            : isBlockedSubscribed
+              ? 'border-white/10 bg-white/[0.03]'
+              : 'border-white/10 bg-white/5 hover:border-white/25'}"
         >
           <input
             type="radio"
             name="{idPrefix}-candidate"
             value={candidate.url}
-            bind:group={selectedCandidateUrl}
+            checked={isSelected}
+            disabled={isBlockedSubscribed}
+            aria-disabled={isRadioAriaDisabled ? 'true' : undefined}
+            onclick={(event) => {
+              guardAriaDisabled(event, formDisabled);
+            }}
+            onkeydown={(event) => {
+              if (
+                formDisabled &&
+                [
+                  'ArrowUp',
+                  'ArrowDown',
+                  'ArrowLeft',
+                  'ArrowRight',
+                  ' ',
+                ].includes(event.key)
+              ) {
+                event.preventDefault();
+              }
+            }}
             onchange={() => {
-              feedError = '';
+              if (formDisabled || isBlockedSubscribed) return;
+              selectedCandidateUrl = candidate.url;
+              if (!candidate.alreadySubscribed) {
+                feedError = '';
+              }
             }}
             class="mt-1 shrink-0 accent-primary-500"
-            disabled={formDisabled}
           />
           <span class="min-w-0 flex-1">
             <span class="flex flex-wrap items-center gap-2">
@@ -260,11 +377,12 @@
         autocomplete="url"
         class="input glass-input w-full"
         aria-invalid={feedUrlInvalid ? 'true' : undefined}
-        aria-describedby={feedUrlInvalid
+        aria-describedby={feedUrlInvalid && feedError
           ? `${idPrefix}-url-help ${idPrefix}-error`
           : `${idPrefix}-url-help`}
         required
-        disabled={formDisabled}
+        readonly={formDisabled}
+        aria-disabled={formDisabled ? 'true' : undefined}
       />
       <span
         id="{idPrefix}-url-help"
@@ -289,7 +407,8 @@
         : "Use the feed's title"}
       autocomplete="off"
       class="input glass-input w-full"
-      disabled={formDisabled}
+      readonly={formDisabled}
+      aria-disabled={formDisabled ? 'true' : undefined}
     />
   </label>
 
@@ -306,7 +425,8 @@
       list="{idPrefix}-categories"
       autocomplete="off"
       class="input glass-input w-full"
-      disabled={formDisabled}
+      readonly={formDisabled}
+      aria-disabled={formDisabled ? 'true' : undefined}
     />
   </label>
 
@@ -349,16 +469,23 @@
       <button
         type="button"
         class="btn preset-tonal"
-        onclick={onCancel}
-        disabled={formDisabled}
+        aria-disabled={formDisabled ? 'true' : undefined}
+        onclick={(event) => {
+          if (guardAriaDisabled(event, formDisabled)) return;
+          onCancel();
+        }}
       >
         Cancel
       </button>
       <button
+        bind:this={submitButtonEl}
         type="submit"
         class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2"
-        disabled={formDisabled ||
-          (isSelectingCandidate ? !selectedCandidateUrl : !feedUrl.trim())}
+        aria-busy={loading || undefined}
+        aria-disabled={!canSubmit ? 'true' : undefined}
+        onclick={(event) => {
+          guardAriaDisabled(event, formDisabled);
+        }}
       >
         {#if loading}
           <svg
@@ -378,10 +505,14 @@
     </div>
   {:else}
     <button
+      bind:this={submitButtonEl}
       type="submit"
       class="btn preset-filled-primary-500 inline-flex min-h-11 w-full items-center justify-center gap-2"
-      disabled={formDisabled ||
-        (isSelectingCandidate ? !selectedCandidateUrl : !feedUrl.trim())}
+      aria-busy={loading || undefined}
+      aria-disabled={!canSubmit ? 'true' : undefined}
+      onclick={(event) => {
+        guardAriaDisabled(event, formDisabled);
+      }}
     >
       {#if loading}
         <svg

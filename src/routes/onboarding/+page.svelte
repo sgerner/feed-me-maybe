@@ -4,10 +4,12 @@
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import FeedSubscriptionForm from '#lib/components/FeedSubscriptionForm.svelte';
+  import { guardAriaDisabled, runWithFocusHandoff } from '#lib/utils/focus.ts';
 
   let step = $state(1);
   const totalSteps = 2;
-  let loading = $state(false);
+  let submittingFeed = $state(false);
+  let finishingSetup = $state(false);
   let importing = $state(false);
   let opmlError = $state('');
   let feedImportStatus = $state('');
@@ -15,18 +17,23 @@
     'info',
   );
   let setupError = $state('');
+  let startReadingButtonEl = $state<HTMLButtonElement | null>(null);
+  const stepOneBusy = $derived(submittingFeed || importing);
   const existingCategories = $derived<string[]>(
     Array.isArray(page.data.feedCategories) ? page.data.feedCategories : [],
   );
 
-  function finishFeeds(preserveImportStatus = false) {
-    step = 2;
-    opmlError = '';
-    setupError = '';
-    if (!preserveImportStatus) feedImportStatus = '';
+  async function finishFeeds(preserveImportStatus = false) {
+    await runWithFocusHandoff(() => {
+      step = 2;
+      opmlError = '';
+      setupError = '';
+      if (!preserveImportStatus) feedImportStatus = '';
+    }, [() => startReadingButtonEl]);
   }
 
   async function importOpml() {
+    if (stepOneBusy) return;
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = '.opml,.xml';
@@ -76,7 +83,7 @@
           feedImportStatusKind = 'info';
         }
 
-        if (importedCount > 0) finishFeeds(true);
+        if (importedCount > 0) await finishFeeds(true);
       } catch {
         opmlError = 'Connection error';
       } finally {
@@ -87,8 +94,8 @@
   }
 
   async function finishSetup(destination: string) {
-    if (loading) return;
-    loading = true;
+    if (finishingSetup) return;
+    finishingSetup = true;
     setupError = '';
 
     try {
@@ -102,7 +109,7 @@
     } catch {
       setupError = 'Could not finish setup. Please try again.';
     } finally {
-      loading = false;
+      finishingSetup = false;
     }
   }
 </script>
@@ -166,11 +173,9 @@
         submittingLabel="Adding feed..."
         disabled={importing}
         onBusyChange={(busy) => {
-          loading = busy;
+          submittingFeed = busy;
         }}
-        onSuccess={() => {
-          finishFeeds();
-        }}
+        onSuccess={() => finishFeeds()}
       />
 
       <div
@@ -179,17 +184,24 @@
         <button
           type="button"
           class="action-btn min-h-11 px-4 py-2"
-          onclick={importOpml}
-          disabled={loading || importing}
+          aria-busy={importing || undefined}
+          aria-disabled={stepOneBusy ? 'true' : undefined}
           aria-describedby={opmlError ? 'opml-error' : undefined}
+          onclick={(event) => {
+            if (guardAriaDisabled(event, stepOneBusy)) return;
+            void importOpml();
+          }}
         >
           {#if importing}Importing...{:else}Import OPML{/if}
         </button>
         <button
           type="button"
           class="min-h-11 px-2 py-2 text-sm text-surface-300 underline decoration-surface-500 underline-offset-4 hover:text-surface-100"
-          onclick={() => finishFeeds()}
-          disabled={loading || importing}
+          aria-disabled={stepOneBusy ? 'true' : undefined}
+          onclick={(event) => {
+            if (guardAriaDisabled(event, stepOneBusy)) return;
+            void finishFeeds();
+          }}
         >
           I'll add feeds later
         </button>
@@ -255,13 +267,18 @@
         class="mt-8 flex flex-col items-stretch justify-center gap-3 sm:flex-row sm:items-center"
       >
         <button
+          bind:this={startReadingButtonEl}
           type="button"
           class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2"
-          onclick={() => finishSetup('/')}
-          disabled={loading}
+          aria-busy={finishingSetup || undefined}
+          aria-disabled={finishingSetup ? 'true' : undefined}
           aria-describedby={setupError ? 'setup-error' : undefined}
+          onclick={(event) => {
+            if (guardAriaDisabled(event, finishingSetup)) return;
+            void finishSetup('/');
+          }}
         >
-          {#if loading}
+          {#if finishingSetup}
             <svg
               class="animate-spin"
               xmlns="http://www.w3.org/2000/svg"
@@ -280,8 +297,11 @@
         </button>
         <button
           type="button"
-          onclick={() => finishSetup('/settings/ai')}
-          disabled={loading}
+          aria-disabled={finishingSetup ? 'true' : undefined}
+          onclick={(event) => {
+            if (guardAriaDisabled(event, finishingSetup)) return;
+            void finishSetup('/settings/ai');
+          }}
           class="min-h-11 px-3 py-2 text-sm text-surface-300 underline decoration-surface-500 underline-offset-4 hover:text-surface-100"
           aria-describedby={setupError ? 'setup-error' : undefined}
         >

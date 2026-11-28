@@ -9,6 +9,7 @@
   import { page as pageStore } from '$app/state';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { reconcileCachedFeed } from '#lib/offline/index.ts';
+  import { guardAriaDisabled, handoffFocus } from '#lib/utils/focus.ts';
 
   type FeedArticle = {
     id: string;
@@ -82,6 +83,10 @@
   let title = $state('');
   let feedUrl = $state('');
   let saveError = $state('');
+  let saveErrorField = $state<
+    'url' | 'poll_interval_mins' | 'css_selector' | null
+  >(null);
+  let saveButtonEl = $state<HTMLButtonElement | null>(null);
   let category = $state('');
   let enabled = $state(true);
   let openMode = $state('');
@@ -204,12 +209,20 @@
   }
 
   async function saveSettings() {
+    if (saving) return;
     saving = true;
     saveSuccess = false;
     saveError = '';
+    saveErrorField = null;
     try {
+      const trimmedUrl = feedUrl.trim();
+      if (!trimmedUrl) {
+        saveErrorField = 'url';
+        throw new Error('Enter a public HTTP or HTTPS feed URL');
+      }
+
       const payload: Record<string, unknown> = {
-        url: feedUrl,
+        url: trimmedUrl,
         category,
         enabled,
         open_mode: openMode || null,
@@ -230,6 +243,7 @@
           parsedInterval < 1 ||
           parsedInterval > 1440
         ) {
+          saveErrorField = 'poll_interval_mins';
           throw new Error(
             'Poll interval must be a whole number from 1 to 1440 minutes.',
           );
@@ -275,7 +289,23 @@
           saveSuccess = false;
         }, 2000);
       } else {
-        const result = await res.json().catch(() => null);
+        const result = (await res.json().catch(() => null)) as {
+          error?: string;
+          field?: string;
+        } | null;
+        if (result?.field === 'css_selector') {
+          saveErrorField = 'css_selector';
+        } else if (
+          result?.field === 'poll_interval_mins' ||
+          result?.error?.includes('poll_interval_mins')
+        ) {
+          saveErrorField = 'poll_interval_mins';
+        } else if (
+          result?.field === 'url' ||
+          result?.error?.toLowerCase().includes('url')
+        ) {
+          saveErrorField = 'url';
+        }
         throw new Error(result?.error || 'Failed to save settings');
       }
     } catch (error) {
@@ -283,6 +313,7 @@
         error instanceof Error ? error.message : 'Failed to save settings';
     } finally {
       saving = false;
+      await handoffFocus([() => saveButtonEl]);
     }
   }
 
@@ -578,11 +609,25 @@
 
   {#if showSettings}
     <div class="glass-card mb-12 p-6" in:fly={{ y: -10, duration: 200 }}>
-      <p class="text-error-300" role="alert">{saveError}</p>
+      {#if saveError}
+        <p
+          id="feed-settings-error"
+          class="mb-4 text-sm text-error-300"
+          role="alert"
+        >
+          {saveError}
+        </p>
+      {/if}
       <div class="grid grid-cols-1 gap-6 md:grid-cols-2">
         <label class="label">
           <span class="mb-1 block text-sm font-medium">Title</span>
-          <input class="input glass-input" type="text" bind:value={title} />
+          <input
+            class="input glass-input"
+            type="text"
+            bind:value={title}
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+          />
         </label>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">Feed URL</span>
@@ -590,6 +635,18 @@
             class="input glass-input"
             type="url"
             bind:value={feedUrl}
+            oninput={() => {
+              if (saveErrorField === 'url') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            aria-invalid={saveErrorField === 'url' ? 'true' : undefined}
+            aria-describedby={saveErrorField === 'url' && saveError
+              ? 'feed-settings-error'
+              : undefined}
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
             required
           />
         </label>
@@ -600,11 +657,17 @@
             type="text"
             bind:value={category}
             placeholder="e.g., Technology, News"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
           />
         </label>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">Open Mode Override</span>
-          <select class="select glass-input" bind:value={openMode}>
+          <select
+            class="select glass-input"
+            bind:value={openMode}
+            aria-disabled={saving ? 'true' : undefined}
+          >
             <option value="">Use Global Default</option>
             {#each ARTICLE_OPEN_MODES as option (option.value)}
               <option value={option.value}>{option.label}</option>
@@ -621,11 +684,34 @@
             min="1"
             max="1440"
             bind:value={pollInterval}
+            oninput={() => {
+              if (saveErrorField === 'poll_interval_mins') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            aria-invalid={saveErrorField === 'poll_interval_mins'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'poll_interval_mins' &&
+            saveError
+              ? 'feed-settings-error'
+              : undefined}
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
             placeholder="Use global default"
           />
         </label>
         <label class="flex items-center gap-3 pt-5">
-          <input type="checkbox" bind:checked={enabled} class="checkbox" />
+          <input
+            type="checkbox"
+            bind:checked={enabled}
+            class="checkbox"
+            aria-disabled={saving ? 'true' : undefined}
+            onclick={(event) => {
+              guardAriaDisabled(event, saving);
+            }}
+          />
           <span class="text-sm">Feed enabled</span>
         </label>
         <div class="flex flex-col gap-2 pt-5">
@@ -635,6 +721,12 @@
               bind:checked={useProxy}
               class="checkbox"
               disabled={!pageData.proxyAvailable}
+              aria-disabled={pageData.proxyAvailable && saving
+                ? 'true'
+                : undefined}
+              onclick={(event) => {
+                if (pageData.proxyAvailable) guardAriaDisabled(event, saving);
+              }}
             />
             <span class="text-sm">Fetch through proxy</span>
           </label>
@@ -650,6 +742,10 @@
               type="checkbox"
               bind:checked={fetchFullText}
               class="checkbox"
+              aria-disabled={saving ? 'true' : undefined}
+              onclick={(event) => {
+                guardAriaDisabled(event, saving);
+              }}
             />
             <span class="text-sm">Fetch full text automatically</span>
           </label>
@@ -665,9 +761,24 @@
             class="input glass-input font-mono text-sm"
             type="text"
             bind:value={cssSelector}
+            oninput={() => {
+              if (saveErrorField === 'css_selector') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            aria-invalid={saveErrorField === 'css_selector'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'css_selector' && saveError
+              ? 'feed-settings-css-help feed-settings-error'
+              : 'feed-settings-css-help'}
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
             placeholder="e.g., article .post-body, [itemprop=&quot;articleBody&quot;]"
           />
           <span
+            id="feed-settings-css-help"
             class="mt-1 block text-xs"
             style="color: var(--color-surface-300);"
           >
@@ -679,22 +790,35 @@
       <div class="mt-6 flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-4">
           <button
+            bind:this={saveButtonEl}
             class="btn preset-filled-primary-500"
-            onclick={saveSettings}
-            disabled={saving}
+            onclick={(event) => {
+              if (guardAriaDisabled(event, saving)) return;
+              void saveSettings();
+            }}
+            aria-disabled={saving ? 'true' : undefined}
             aria-busy={saving}
+            aria-describedby={saveError
+              ? 'feed-settings-error'
+              : saveSuccess
+                ? 'feed-settings-saved'
+                : undefined}
             type="button"
           >
             {saving ? 'Saving...' : 'Save Changes'}
           </button>
           {#if saveSuccess}
-            <span class="text-sm text-success-400" role="status" in:fade
-              >Settings saved!</span
+            <span
+              id="feed-settings-saved"
+              class="text-sm text-success-400"
+              role="status"
+              in:fade>Settings saved!</span
             >
           {/if}
         </div>
         <div class="flex flex-wrap items-center gap-3">
           <button
+            type="button"
             class="btn action-btn"
             style="border-color: color-mix(in oklch, var(--color-warning-500) 20%, transparent); background: color-mix(in oklch, var(--color-warning-500) 10%, transparent); color: var(--color-warning-300);"
             onclick={clearFeedItems}
@@ -703,6 +827,7 @@
             {clearing ? 'Clearing...' : 'Clear Items'}
           </button>
           <button
+            type="button"
             class="btn preset-tonal-error"
             onclick={deleteFeed}
             disabled={deleting}

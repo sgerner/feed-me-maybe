@@ -68,8 +68,9 @@ body {
   transform: translateY(0);
 }
 
-:where(button, input, select, textarea):disabled {
+:where(button, input, select, textarea):is(:disabled, [aria-disabled='true']) {
   cursor: not-allowed;
+  opacity: 0.5;
 }
 
 /* =====================================================================
@@ -587,14 +588,14 @@ body {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .action-btn:hover {
+  .action-btn:hover:not(:disabled):not([aria-disabled='true']) {
     background: color-mix(in oklch, var(--color-primary-500) 14%, transparent);
     border-color: var(--color-primary-400);
     color: var(--color-primary-300);
   }
 }
 
-.action-btn:active:not(:disabled) {
+.action-btn:active:not(:disabled):not([aria-disabled='true']) {
   transform: translate3d(0, 1px, 0);
 }
 
@@ -825,6 +826,10 @@ main {
       transparent
     )
     transparent;
+}
+
+main:focus-visible {
+  outline-offset: -2px;
 }
 
 /* ── Gradient Text ── */
@@ -1456,7 +1461,7 @@ main::-webkit-scrollbar-thumb,
   .glass-card-hover:hover,
   .stat-card:hover,
   .nav-item:hover,
-  .action-btn:active:not(:disabled),
+  .action-btn:active:not(:disabled):not([aria-disabled='true']),
   .reader-bar-btn:active:not(:disabled),
   .card-action-btn:active:not(:disabled),
   .btn-icon:active:not(:disabled) {
