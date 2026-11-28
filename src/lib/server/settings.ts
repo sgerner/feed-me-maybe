@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   advanceRankingProviderRevision,
@@ -6,11 +7,154 @@ import {
 } from '#lib/server/ranking-provider.ts';
 import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
-import { reconcileAutoHiddenArticles } from '#lib/server/preferences.ts';
+import {
+  applyPreferenceModelToArticle,
+  getUnclampedDecayedStrength,
+  reconcileAutoHiddenArticles,
+} from '#lib/server/preferences.ts';
 import {
   getRankingFeedbackRevision,
   refreshRankingAfterGlobalProfileMutation,
 } from '#lib/server/ranking-freshness.ts';
+
+export const USER_ARCHIVED_PREFERENCE_WHERE = `
+  archive_reason IN ('user_deleted', 'reset_training')
+  AND polarity IN ('positive', 'negative')
+  AND TRIM(label) != ''
+  AND TRIM(type) != ''
+  AND lower(label) NOT LIKE '%objectobject%'
+  AND lower(label) NOT LIKE '%[object%'
+  AND lower(label) NOT LIKE '%undefined%'
+`;
+
+type ArchivedPreferenceRow = {
+  original_id: string;
+  label: string;
+  type: string;
+  polarity: 'positive' | 'negative';
+  strength: number;
+  evidence_count: number;
+  last_reinforced: number;
+  explanation: string | null;
+  created_at: number;
+  archive_reason: string;
+  archived_at: number;
+};
+
+function isValidRestorableArchiveRow(row: ArchivedPreferenceRow): boolean {
+  if (
+    row.archive_reason !== 'user_deleted' &&
+    row.archive_reason !== 'reset_training'
+  ) {
+    return false;
+  }
+  if (row.polarity !== 'positive' && row.polarity !== 'negative') {
+    return false;
+  }
+  const label = (row.label || '').trim();
+  const type = (row.type || '').trim();
+  if (!label || !type) return false;
+  const lowerLabel = label.toLowerCase();
+  if (
+    lowerLabel.includes('objectobject') ||
+    lowerLabel.includes('[object') ||
+    lowerLabel.includes('undefined')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function restoreArchivedRows(
+  rows: ArchivedPreferenceRow[],
+  now: number,
+): number {
+  const db = getDb();
+  const findMatching = db.prepare(
+    `SELECT id, strength, evidence_count, last_reinforced, explanation
+     FROM user_preference_memory
+     WHERE type = ? AND label = ? AND polarity = ?
+     ORDER BY strength DESC
+     LIMIT 1`,
+  );
+  const idExists = db.prepare(
+    'SELECT 1 FROM user_preference_memory WHERE id = ? LIMIT 1',
+  );
+  const updateExisting = db.prepare(
+    `UPDATE user_preference_memory
+     SET strength = ?, evidence_count = ?, last_reinforced = ?, explanation = ?
+     WHERE id = ?`,
+  );
+  const insertRestored = db.prepare(
+    `INSERT INTO user_preference_memory
+       (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const deleteArchived = db.prepare(
+    'DELETE FROM user_preference_memory_archive WHERE original_id = ?',
+  );
+
+  let restoredCount = 0;
+  for (const row of rows) {
+    if (!isValidRestorableArchiveRow(row)) continue;
+    const existing = findMatching.get(row.type, row.label, row.polarity) as
+      | {
+          id: string;
+          strength: number;
+          evidence_count: number;
+          last_reinforced: number;
+          explanation: string | null;
+        }
+      | undefined;
+
+    if (existing) {
+      const combinedStrength = Math.max(
+        0.02,
+        getUnclampedDecayedStrength(
+          Number(existing.strength || 0),
+          Number(existing.last_reinforced || 0),
+        ) +
+          getUnclampedDecayedStrength(
+            Number(row.strength || 0),
+            Number(row.last_reinforced || 0),
+          ),
+      );
+      const combinedEvidence = Math.max(
+        1,
+        Math.max(0, Number(existing.evidence_count || 0)) +
+          Math.max(0, Number(row.evidence_count || 0)),
+      );
+      const explanation =
+        (existing.explanation || '').trim() || (row.explanation || '').trim();
+      updateExisting.run(
+        combinedStrength,
+        combinedEvidence,
+        now,
+        explanation,
+        existing.id,
+      );
+    } else {
+      const targetId = idExists.get(row.original_id)
+        ? crypto.randomUUID()
+        : row.original_id;
+      insertRestored.run(
+        targetId,
+        row.label,
+        row.type,
+        row.polarity,
+        Math.max(0.02, Number(row.strength || 0)),
+        Math.max(1, Number(row.evidence_count || 1)),
+        Number(row.last_reinforced || now),
+        row.explanation ?? '',
+        Number(row.created_at || now),
+      );
+    }
+    deleteArchived.run(row.original_id);
+    restoredCount += 1;
+  }
+
+  return restoredCount;
+}
 
 function updateRankingProvider(value: string): {
   success: boolean;
@@ -111,7 +255,68 @@ export function applySettingsMutation(
       ).run(now);
       db.prepare('DELETE FROM user_preference_memory').run();
       reconcileAutoHiddenArticles();
-      db.prepare('DELETE FROM user_interactions').run();
+      db.prepare(
+        `DELETE FROM user_interactions
+         WHERE id NOT IN (
+           SELECT ui.id
+           FROM user_interactions ui
+           JOIN articles a ON a.id = ui.article_id
+           WHERE a.hidden = 1
+             AND a.cleared_at IS NULL
+             AND ui.interaction_type = 'hide'
+             AND COALESCE(
+               json_extract(
+                 CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+                 '$.undone_at'
+               ),
+               0
+             ) = 0
+             AND (
+               COALESCE(
+                 json_extract(
+                   CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+                   '$.auto'
+                 ),
+                 0
+               ) = 0
+               OR COALESCE(
+                 json_extract(
+                   CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+                   '$.reason'
+                 ),
+                 'hide_on_open'
+               ) != 'preference_model'
+             )
+             AND NOT EXISTS (
+               SELECT 1
+               FROM user_interactions newer
+               WHERE newer.article_id = ui.article_id
+                 AND newer.interaction_type IN ('unhide', 'restore', 'unreject', 'boost')
+                 AND COALESCE(
+                   json_extract(
+                     CASE WHEN json_valid(newer.metadata) THEN newer.metadata ELSE '{}' END,
+                     '$.undone_at'
+                   ),
+                   0
+                 ) = 0
+                 AND (
+                   newer.timestamp > ui.timestamp
+                   OR (newer.timestamp = ui.timestamp AND newer.rowid > ui.rowid)
+                 )
+             )
+         )`,
+      ).run();
+      db.prepare(
+        `UPDATE user_interactions
+         SET metadata = json_remove(
+           json_set(
+             CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+             '$.training_reset_at',
+             ?
+           ),
+           '$.preference_deltas'
+         )`,
+      ).run(now);
       refreshRankingAfterGlobalProfileMutation();
     }).immediate();
     return { success: true, message: 'Training data reset' };
@@ -140,6 +345,106 @@ export function applySettingsMutation(
       }
     }).immediate();
     return { success: true, message: 'Preference deleted' };
+  }
+
+  if (key.startsWith('restore_pref_') && value === 'true') {
+    const prefId = key.slice('restore_pref_'.length).trim();
+    if (!prefId) return { success: false, message: 'Preference id missing' };
+    const now = Date.now();
+    const restored = db
+      .transaction(() => {
+        const rows = db
+          .prepare(
+            `SELECT original_id, label, type, polarity, strength, evidence_count,
+                    last_reinforced, explanation, created_at, archive_reason, archived_at
+             FROM user_preference_memory_archive
+             WHERE original_id = ?
+               AND ${USER_ARCHIVED_PREFERENCE_WHERE}`,
+          )
+          .all(prefId) as ArchivedPreferenceRow[];
+        const count = restoreArchivedRows(rows, now);
+        if (count > 0) {
+          reconcileAutoHiddenArticles();
+          refreshRankingAfterGlobalProfileMutation();
+          if (rows.some((row) => row.polarity === 'negative')) {
+            const visibleCandidates = db
+              .prepare(
+                `SELECT a.id FROM articles a
+                 JOIN feeds f ON f.id = a.feed_id
+                 WHERE f.enabled = 1
+                   AND a.cleared_at IS NULL
+                   AND a.hidden = 0
+                   AND COALESCE(a.rejected, 0) = 0
+                   AND COALESCE(a.thumbs_down, 0) = 0`,
+              )
+              .all() as Array<{ id: string }>;
+            for (const { id } of visibleCandidates) {
+              applyPreferenceModelToArticle(id);
+            }
+          }
+        }
+        return count;
+      })
+      .immediate();
+    if (restored === 0) {
+      return {
+        success: false,
+        message: 'Archived preference cannot be restored',
+      };
+    }
+    return { success: true, message: 'Preference restored' };
+  }
+
+  if (key === 'restore_archived_training' && value === 'true') {
+    const now = Date.now();
+    const restored = db
+      .transaction(() => {
+        const rows = db
+          .prepare(
+            `SELECT original_id, label, type, polarity, strength, evidence_count,
+                    last_reinforced, explanation, created_at, archive_reason, archived_at
+             FROM user_preference_memory_archive
+             WHERE ${USER_ARCHIVED_PREFERENCE_WHERE}
+             ORDER BY archived_at ASC, original_id ASC`,
+          )
+          .all() as ArchivedPreferenceRow[];
+        const count = restoreArchivedRows(rows, now);
+        if (count > 0) {
+          reconcileAutoHiddenArticles();
+          refreshRankingAfterGlobalProfileMutation();
+          if (rows.some((row) => row.polarity === 'negative')) {
+            const visibleCandidates = db
+              .prepare(
+                `SELECT a.id FROM articles a
+                 JOIN feeds f ON f.id = a.feed_id
+                 WHERE f.enabled = 1
+                   AND a.cleared_at IS NULL
+                   AND a.hidden = 0
+                   AND COALESCE(a.rejected, 0) = 0
+                   AND COALESCE(a.thumbs_down, 0) = 0`,
+              )
+              .all() as Array<{ id: string }>;
+            for (const { id } of visibleCandidates) {
+              applyPreferenceModelToArticle(id);
+            }
+          }
+        }
+        return count;
+      })
+      .immediate();
+    if (restored === 0) {
+      return {
+        success: false,
+        message: 'No archived preferences to restore',
+      };
+    }
+    return {
+      success: true,
+      message:
+        restored === 1
+          ? '1 preference restored'
+          : `${restored} preferences restored`,
+    };
   }
 
   db.prepare(

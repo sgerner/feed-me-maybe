@@ -673,4 +673,62 @@ describe('selected ranking provider', () => {
     // Cached profile must not re-run the two user_interactions GROUP BY scans
     expect(interactionScansAfterSecond).toBe(2);
   });
+
+  it('excludes reset_training provenance markers from Jev reader profile stats and avoided sources', async () => {
+    await insertArticle('jev-target');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { clearReaderProfileCache, scoreArticleWithJev } =
+      await import('./jev');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'avoided-feed',
+      'https://example.com/avoided.xml',
+      'Avoided Feed',
+      now,
+      now,
+    );
+    for (let i = 1; i <= 3; i++) {
+      const artId = `reset-hidden-${i}`;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, hidden, hidden_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'avoided-feed', ?, ?, 1, ?, ?, ?, ?)`,
+      ).run(
+        artId,
+        `https://example.com/${artId}`,
+        `Hidden ${i}`,
+        now,
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(`reset-hide-${i}`, artId, 'hide', now, '{}');
+    }
+
+    expect(applySettingsMutation('reset_training', 'true').success).toBe(true);
+    clearReaderProfileCache();
+
+    let capturedBody = '';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      capturedBody = String(init?.body ?? '');
+      return new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.64 } } }),
+        { status: 200 },
+      );
+    });
+
+    expect(await scoreArticleWithJev('jev-target')).toBe(0.64);
+    expect(capturedBody).not.toContain('Avoided Feed');
+    const parsedPayload = JSON.parse(capturedBody) as {
+      state: { reader_profile: Record<string, unknown> };
+    };
+    expect(parsedPayload.state.reader_profile).toEqual({});
+  });
 });

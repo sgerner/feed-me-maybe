@@ -56,6 +56,8 @@ export interface OfflineArticle {
   read?: boolean | null;
   saved?: boolean | null;
   hidden?: boolean | null;
+  hide_reason?:
+    'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open' | null;
   thumbs_up?: boolean | null;
   thumbs_down?: boolean | null;
   heuristic_score?: number | null;

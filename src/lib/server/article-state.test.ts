@@ -1121,4 +1121,296 @@ describe('article state foundation', () => {
       beforeCounts,
     );
   });
+
+  it('retracts preference_model markers on restore and reactivates them on undo without adding preference evidence', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyArticleState,
+      getArticleState,
+      listRecoveryArticles,
+      undoArticleState,
+    } = await import('./article-state');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare('DELETE FROM user_preference_memory').run();
+    db.prepare(
+      `INSERT OR REPLACE INTO articles
+         (id, feed_id, url, title, author, hidden, hidden_at, state_version, fetched_at, created_at, updated_at)
+       VALUES ('pm-restore-art', 'feed-state', 'https://example.com/pm-restore', 'Auto Hidden Story', 'Model Author', 1, ?, 1, ?, ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'pm-marker-1',
+      'pm-restore-art',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+
+    const restored = applyArticleState({
+      articleIds: ['pm-restore-art'],
+      action: 'restore',
+    });
+    expect(getArticleState('pm-restore-art')?.hidden).toBe(false);
+    const retractedMeta = JSON.parse(
+      (
+        db
+          .prepare('SELECT metadata FROM user_interactions WHERE id = ?')
+          .get('pm-marker-1') as { metadata: string }
+      ).metadata,
+    ) as Record<string, unknown>;
+    expect(retractedMeta.undone_at).toEqual(expect.any(Number));
+
+    const undone = undoArticleState({ operationId: restored.operationId });
+    expect(undone.restoredArticleIds).toEqual(['pm-restore-art']);
+    expect(getArticleState('pm-restore-art')?.hidden).toBe(true);
+    const restoredMeta = JSON.parse(
+      (
+        db
+          .prepare('SELECT metadata FROM user_interactions WHERE id = ?')
+          .get('pm-marker-1') as { metadata: string }
+      ).metadata,
+    ) as Record<string, unknown>;
+    expect(restoredMeta.undone_at).toBeUndefined();
+    expect(
+      db.prepare('SELECT COUNT(*) AS count FROM user_preference_memory').get(),
+    ).toEqual({ count: 0 });
+    const recoveryItem = listRecoveryArticles({ reason: 'all' }).articles.find(
+      (item) => item.id === 'pm-restore-art',
+    );
+    expect(recoveryItem?.hideReason).toBe('preference_model');
+  });
+
+  it('skips cleared items in ?showHidden=1 and reconcileAutoHiddenArticles, and preserves hide_on_open after preference deletion', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, listRecoveryArticles } =
+      await import('./article-state');
+    const { clearFeedArticles } = await import('./feed-management');
+    const { getFeedArticles } = await import('./feed/articles');
+    const { recordInteraction } = await import('./interactions');
+    const { applySettingsMutation } = await import('./settings');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'clear-guard-feed',
+      'https://example.com/cg.xml',
+      'Clear Guard',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'hoo-guard-feed',
+      'https://example.com/hg.xml',
+      'HOO Guard',
+      now,
+      now,
+    );
+
+    db.prepare(
+      'INSERT OR REPLACE INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'pref-clear-guard',
+      'author:guarded_author',
+      'author',
+      'negative',
+      1.5,
+      4,
+      now,
+      '',
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+         (id, feed_id, url, title, author, hidden, hidden_at, read, saved, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Guarded Author', 1, ?, 0, 0, 1, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'ah-cleared',
+      'clear-guard-feed',
+      'https://example.com/ah-cleared',
+      'Cleared Auto Hidden',
+      now,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'ah-opened',
+      'hoo-guard-feed',
+      'https://example.com/ah-opened',
+      'Opened Auto Hidden',
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'pm-cleared',
+      'ah-cleared',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'pm-opened',
+      'ah-opened',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+
+    // Scenario A: restore auto-hidden item -> clear feed -> delete_pref_*
+    applyArticleState({ articleIds: ['ah-cleared'], action: 'restore' });
+    expect(clearFeedArticles('clear-guard-feed').cleared).toBe(1);
+
+    // Scenario B: restore auto-hidden item -> open with hide_on_open -> delete_pref_*
+    applyArticleState({ articleIds: ['ah-opened'], action: 'restore' });
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+    recordInteraction('ah-opened', 'open');
+
+    // Delete preference rule
+    expect(
+      applySettingsMutation('delete_pref_pref-clear-guard', 'true').success,
+    ).toBe(true);
+
+    const hiddenStreamIds = getFeedArticles({
+      feedId: 'clear-guard-feed',
+      showHiddenContent: true,
+    }).articles.map((a) => a.id);
+    const visibleStreamIds = getFeedArticles({
+      feedId: 'clear-guard-feed',
+      showHiddenContent: false,
+    }).articles.map((a) => a.id);
+    expect(hiddenStreamIds).not.toContain('ah-cleared');
+    expect(visibleStreamIds).not.toContain('ah-cleared');
+
+    const clearedRow = db
+      .prepare('SELECT hidden, cleared_at FROM articles WHERE id = ?')
+      .get('ah-cleared') as { hidden: number; cleared_at: number | null };
+    expect(clearedRow.hidden).toBe(1);
+    expect(clearedRow.cleared_at).toEqual(expect.any(Number));
+
+    const openedRow = db
+      .prepare('SELECT hidden, read FROM articles WHERE id = ?')
+      .get('ah-opened') as { hidden: number; read: number };
+    expect(openedRow).toEqual({ hidden: 1, read: 1 });
+    const recoveryOpened = listRecoveryArticles({
+      reason: 'all',
+    }).articles.find((item) => item.id === 'ah-opened');
+    expect(recoveryOpened?.hideReason).toBe('hide_on_open');
+  });
+
+  it('unhides preference_model siblings when reversing rejections drops negative evidence to zero rules, and unhides rejected items on thumbs_up unless manually hidden', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, undoArticleState } =
+      await import('./article-state');
+    const { applyPreferenceModelToArticle } = await import('./preferences');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare('DELETE FROM user_preference_memory').run();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('sibling-feed', 'https://example.com/sib.xml', 'Siblings', now, now);
+
+    const insertSibling = db.prepare(
+      `INSERT OR REPLACE INTO articles
+         (id, feed_id, url, title, author, categories, hidden, rejected, thumbs_up, thumbs_down, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, 'sibling-feed', ?, ?, 'Repeated Critic', '["clickbait","gossip","rumors"]', 0, 0, 0, 0, 1, ?, ?, ?)`,
+    );
+    insertSibling.run(
+      'sib-1',
+      'https://example.com/sib-1',
+      'Repeated Saga Alpha',
+      now,
+      now,
+      now,
+    );
+    insertSibling.run(
+      'sib-2',
+      'https://example.com/sib-2',
+      'Repeated Saga Beta',
+      now,
+      now,
+      now,
+    );
+    insertSibling.run(
+      'sib-3',
+      'https://example.com/sib-3',
+      'Repeated Saga Gamma',
+      now,
+      now,
+      now,
+    );
+    insertSibling.run(
+      'sib-auto',
+      'https://example.com/sib-auto',
+      'Repeated Saga Delta',
+      now,
+      now,
+      now,
+    );
+
+    const r1 = applyArticleState({ articleIds: ['sib-1'], action: 'reject' });
+    applyArticleState({ articleIds: ['sib-2'], action: 'reject' });
+    applyArticleState({ articleIds: ['sib-3'], action: 'reject' });
+    applyPreferenceModelToArticle('sib-auto');
+    expect(getArticleState('sib-auto')?.hidden).toBe(true);
+
+    // Reverse all three rejections via undo, unreject, and thumbs_up -> zero preference rules remain
+    undoArticleState({ operationId: r1.operationId });
+    applyArticleState({ articleIds: ['sib-2'], action: 'unreject' });
+    applyArticleState({ articleIds: ['sib-3'], action: 'thumbs_up' });
+
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_preference_memory WHERE polarity = 'negative'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+    expect(getArticleState('sib-auto')?.hidden).toBe(false);
+    expect(getArticleState('sib-3')).toMatchObject({
+      hidden: false,
+      rejected: false,
+      thumbsDown: false,
+      thumbsUp: true,
+    });
+
+    // Explicitly hidden + rejected item stays hidden on thumbs_up while clearing rejection
+    insertSibling.run(
+      'sib-manual-reject',
+      'https://example.com/sib-mr',
+      'Manual Plus Reject',
+      now,
+      now,
+      now,
+    );
+    applyArticleState({ articleIds: ['sib-manual-reject'], action: 'hide' });
+    applyArticleState({ articleIds: ['sib-manual-reject'], action: 'reject' });
+    applyArticleState({
+      articleIds: ['sib-manual-reject'],
+      action: 'thumbs_up',
+    });
+    expect(getArticleState('sib-manual-reject')).toMatchObject({
+      hidden: true,
+      rejected: false,
+      thumbsDown: false,
+      thumbsUp: true,
+    });
+  });
 });

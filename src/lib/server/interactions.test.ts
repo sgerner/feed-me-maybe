@@ -477,4 +477,140 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('retracts preference_model markers on unhide, reconciles auto-hidden siblings on reversal, and unhides rejected items on thumbs_up unless manually hidden', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { applyPreferenceModelToArticle } = await import('./preferences');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare('DELETE FROM user_preference_memory').run();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-reconcile-int',
+      'https://example.com/reconcile-int.xml',
+      'Reconcile Interactions',
+      now,
+      now,
+    );
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+         (id, feed_id, url, title, author, categories, hidden, rejected, thumbs_up, thumbs_down, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-reconcile-int', ?, ?, 'Noisy Commentator', '["clickbait","gossip","rumors"]', 0, 0, 0, 0, 1, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'int-neg-1',
+      'https://example.com/in1',
+      'Noisy Story One',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'int-neg-2',
+      'https://example.com/in2',
+      'Noisy Story Two',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'int-neg-3',
+      'https://example.com/in3',
+      'Noisy Story Three',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'int-pm-sibling',
+      'https://example.com/in4',
+      'Noisy Story Four',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'int-pm-direct',
+      'https://example.com/in5',
+      'Direct Auto Hidden',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'int-manual-reject',
+      'https://example.com/in6',
+      'Manual Hide Then Dislike',
+      now,
+      now,
+      now,
+    );
+
+    // Direct preference_model marker retraction via unhide
+    db.prepare(
+      'UPDATE articles SET hidden = 1, hidden_at = ? WHERE id = ?',
+    ).run(now, 'int-pm-direct');
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'int-pm-marker',
+      'int-pm-direct',
+      'hide',
+      now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    recordInteraction('int-pm-direct', 'unhide');
+    const directMeta = JSON.parse(
+      (
+        db
+          .prepare('SELECT metadata FROM user_interactions WHERE id = ?')
+          .get('int-pm-marker') as { metadata: string }
+      ).metadata,
+    ) as Record<string, unknown>;
+    expect(directMeta.undone_at).toEqual(expect.any(Number));
+
+    // Build negative evidence -> auto-hide sibling -> reverse via unhide + thumbs_up
+    recordInteraction('int-neg-1', 'thumbs_down');
+    recordInteraction('int-neg-2', 'thumbs_down');
+    recordInteraction('int-neg-3', 'thumbs_down');
+    applyPreferenceModelToArticle('int-pm-sibling');
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('int-pm-sibling'),
+    ).toEqual({ hidden: 1 });
+
+    recordInteraction('int-neg-1', 'unhide');
+    recordInteraction('int-neg-2', 'unhide');
+    recordInteraction('int-neg-3', 'thumbs_up');
+
+    // Sibling unhidden when negative evidence drops below threshold, and int-neg-3 unhidden by thumbs_up
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('int-pm-sibling'),
+    ).toEqual({ hidden: 0 });
+    expect(
+      db
+        .prepare(
+          'SELECT hidden, rejected, thumbs_down, thumbs_up FROM articles WHERE id = ?',
+        )
+        .get('int-neg-3'),
+    ).toEqual({ hidden: 0, rejected: 0, thumbs_down: 0, thumbs_up: 1 });
+
+    // Explicit hide + thumbs_down stays hidden when liked
+    recordInteraction('int-manual-reject', 'hide');
+    recordInteraction('int-manual-reject', 'thumbs_down');
+    recordInteraction('int-manual-reject', 'thumbs_up');
+    expect(
+      db
+        .prepare(
+          'SELECT hidden, rejected, thumbs_down, thumbs_up FROM articles WHERE id = ?',
+        )
+        .get('int-manual-reject'),
+    ).toEqual({ hidden: 1, rejected: 0, thumbs_down: 0, thumbs_up: 1 });
+  });
 });

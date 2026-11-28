@@ -51,7 +51,12 @@ export function applyMutationToArticle(
     case 'hide':
       return { ...article, hidden: true };
     case 'unhide':
-      return { ...article, hidden: false, thumbs_down: false };
+      return {
+        ...article,
+        hidden: false,
+        thumbs_down: false,
+        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
+      };
     case 'thumbs_up':
       return { ...article, thumbs_up: true, thumbs_down: false };
     case 'unthumbs_up':
@@ -62,6 +67,7 @@ export function applyMutationToArticle(
         thumbs_up: true,
         thumbs_down: false,
         hidden: false,
+        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
     case 'thumbs_down':
       return {
@@ -69,8 +75,16 @@ export function applyMutationToArticle(
         thumbs_down: true,
         thumbs_up: false,
         hidden: true,
+        ...(article.hide_reason !== undefined
+          ? { hide_reason: 'rejected' }
+          : {}),
       };
     case 'restore':
-      return { ...article, thumbs_down: false, hidden: false };
+      return {
+        ...article,
+        thumbs_down: false,
+        hidden: false,
+        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
+      };
   }
 }

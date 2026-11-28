@@ -1,6 +1,8 @@
 import { getDb } from '#lib/server/db/index.ts';
 import crypto from 'node:crypto';
 import {
+  hasExplicitHide,
+  reconcileAutoHiddenArticles,
   reversePreferenceMemoryDeltas,
   updateHeuristicScore,
   updatePreferenceMemoryFromInteraction,
@@ -52,7 +54,10 @@ function retractActiveInteractions(
       `SELECT id, timestamp, metadata FROM user_interactions
        WHERE article_id = ?
          AND interaction_type IN (${placeholders})
-         AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
+         AND (
+           COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
+           OR json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.reason') = 'preference_model'
+         )
          AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL`,
     )
     .all(articleId, ...interactionTypes) as Array<{
@@ -97,6 +102,7 @@ export function recordInteraction(
     .transaction(() => {
       let firstOpen = true;
 
+      let unhideRejectedOnThumbsUp = false;
       // Repeated clicks on an already active reaction should not multiply
       // preference evidence. A different reaction still replaces the current
       // state through the normal path below.
@@ -113,6 +119,14 @@ export function recordInteraction(
               hidden: number;
             }
           | undefined;
+        if (
+          type === 'thumbs_up' &&
+          current &&
+          (current.thumbs_down === 1 || current.rejected === 1) &&
+          !hasExplicitHide(articleId)
+        ) {
+          unhideRejectedOnThumbsUp = true;
+        }
         if (
           (type === 'thumbs_up' &&
             current?.thumbs_up === 1 &&
@@ -155,7 +169,9 @@ export function recordInteraction(
               : type === 'unthumbs_up'
                 ? ['thumbs_up', 'boost']
                 : type === 'thumbs_up'
-                  ? ['thumbs_down']
+                  ? unhideRejectedOnThumbsUp
+                    ? ['thumbs_down', 'hide']
+                    : ['thumbs_down']
                   : type === 'boost'
                     ? ['thumbs_down', 'hide', 'thumbs_up']
                     : type === 'thumbs_down'
@@ -235,9 +251,15 @@ export function recordInteraction(
           break;
         }
         case 'thumbs_up': {
-          db.prepare(
-            'UPDATE articles SET thumbs_up = 1, thumbs_down = 0, rejected = 0, rejected_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
-          ).run(now, articleId);
+          if (unhideRejectedOnThumbsUp) {
+            db.prepare(
+              'UPDATE articles SET thumbs_up = 1, thumbs_down = 0, rejected = 0, rejected_at = NULL, hidden = 0, hidden_at = NULL, cleared_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
+            ).run(now, articleId);
+          } else {
+            db.prepare(
+              'UPDATE articles SET thumbs_up = 1, thumbs_down = 0, rejected = 0, rejected_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
+            ).run(now, articleId);
+          }
           pendingWebhook = 'article.thumbs_up';
           break;
         }
@@ -298,6 +320,14 @@ export function recordInteraction(
             'UPDATE articles SET read = 0, read_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 1',
           ).run(now, articleId);
           break;
+      }
+
+      const reversedNegativeFeedback =
+        (supersededTypes.includes('thumbs_down') ||
+          supersededTypes.includes('hide')) &&
+        reversedFeatures.length > 0;
+      if (reversedNegativeFeedback) {
+        reconcileAutoHiddenArticles();
       }
 
       if (

@@ -143,11 +143,13 @@ function getReaderProfile(): Record<string, unknown> {
   const db = getDb();
   const now = Date.now();
   const revision = getRankingFeedbackRevision();
+  const notResetMeta = (column: string) =>
+    `COALESCE(json_extract(CASE WHEN json_valid(${column}) THEN ${column} ELSE '{}' END, '$.training_reset_at'), 0) = 0`;
   const stats = db
     .prepare(
       `SELECT
-         (SELECT COUNT(*) FROM user_interactions) AS interaction_count,
-         (SELECT COALESCE(MAX(rowid), 0) FROM user_interactions) AS interaction_max_rowid,
+         (SELECT COUNT(*) FROM user_interactions WHERE ${notResetMeta('metadata')}) AS interaction_count,
+         (SELECT COALESCE(MAX(rowid), 0) FROM user_interactions WHERE ${notResetMeta('metadata')}) AS interaction_max_rowid,
          (SELECT COUNT(*) FROM user_preference_memory WHERE evidence_count > 0) AS pref_count,
          (SELECT COALESCE(MAX(last_reinforced), 0) FROM user_preference_memory WHERE evidence_count > 0) AS pref_last_reinforced`,
     )
@@ -256,6 +258,7 @@ function getReaderProfile(): Record<string, unknown> {
         JOIN articles a ON a.id = ui.article_id
         JOIN feeds f ON f.id = a.feed_id
         WHERE ui.interaction_type IN ('open', 'read', 'thumbs_up', 'boost', 'save')
+          AND ${notResetMeta('ui.metadata')}
           AND COALESCE(a.thumbs_down, 0) = 0
           AND COALESCE(a.rejected, 0) = 0
           AND COALESCE(
@@ -269,6 +272,7 @@ function getReaderProfile(): Record<string, unknown> {
             SELECT 1 FROM user_interactions ui_neg
             WHERE ui_neg.article_id = a.id
               AND ui_neg.interaction_type IN ('thumbs_down', 'hide')
+              AND ${notResetMeta('ui_neg.metadata')}
               AND COALESCE(
                 json_extract(
                   CASE WHEN json_valid(ui_neg.metadata) THEN ui_neg.metadata ELSE '{}' END,
@@ -302,6 +306,7 @@ function getReaderProfile(): Record<string, unknown> {
         JOIN articles a ON a.id = ui.article_id
         JOIN feeds f ON f.id = a.feed_id
         WHERE ui.interaction_type IN ('thumbs_down', 'hide')
+          AND ${notResetMeta('ui.metadata')}
           AND COALESCE(a.thumbs_up, 0) = 0
           AND COALESCE(
             json_extract(

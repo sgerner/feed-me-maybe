@@ -138,6 +138,7 @@ function hasCachedArticleChanged(
     Boolean(previous.read) !== Boolean(next.read) ||
     Boolean(previous.saved) !== Boolean(next.saved) ||
     Boolean(previous.hidden) !== Boolean(next.hidden) ||
+    (previous.hide_reason ?? null) !== (next.hide_reason ?? null) ||
     Boolean(previous.thumbs_up) !== Boolean(next.thumbs_up) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
@@ -640,15 +641,23 @@ export async function applyMutationToCachedArticle(
   userScope: string,
   articleId: string,
   type: OfflineMutationType,
+  fallbackArticle?: OfflineArticle,
 ): Promise<void> {
   return serialize(async () => {
-    const scope = normalizeOfflineScope(userScope);
+    const scope = fallbackArticle
+      ? await activateOfflineUserInternal(userScope)
+      : normalizeOfflineScope(userScope);
     const articles = await getScopedArticles(scope);
     const article = articles.find((item) => item.id === articleId);
-    if (!article) return;
+    const base = article
+      ? fallbackArticle?.hide_reason !== undefined
+        ? { ...article, hide_reason: fallbackArticle.hide_reason }
+        : article
+      : fallbackArticle;
+    if (!base) return;
     const updated = makeCachedArticle(
       scope,
-      applyMutationToArticle(article, type),
+      applyMutationToArticle(base, type),
       article,
     );
     if (updated === article) return;
