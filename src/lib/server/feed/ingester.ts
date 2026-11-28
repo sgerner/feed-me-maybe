@@ -70,6 +70,26 @@ function normalizeGuid(value: string | undefined): string {
   return String(value || '').trim();
 }
 
+function getRedditCanonicalIdSuffix(guid: string): string | undefined {
+  const match = /^t[13]_(.+)$/i.exec(guid);
+  return match ? match[1] : undefined;
+}
+
+function getRedditLegacyIdSuffix(guid: string): string | undefined {
+  const match = /^reddit_(.+)$/i.exec(guid);
+  return match ? match[1] : undefined;
+}
+
+function areRedditGuidAliases(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const aLegacy = getRedditLegacyIdSuffix(a);
+  const bCanonical = getRedditCanonicalIdSuffix(b);
+  if (aLegacy && bCanonical && aLegacy === bCanonical) return true;
+  const bLegacy = getRedditLegacyIdSuffix(b);
+  const aCanonical = getRedditCanonicalIdSuffix(a);
+  return Boolean(bLegacy && aCanonical && bLegacy === aCanonical);
+}
+
 export function generateArticleId(
   feedId: string,
   url: string,
@@ -658,16 +678,29 @@ export function commitFetchedFeedResult(options: {
         }
       }
 
-      if (!normalizeGuid(existing.guid || undefined) && guid) {
+      const priorGuid = normalizeGuid(existing.guid || undefined);
+      const legacyRedditSuffix = getRedditLegacyIdSuffix(priorGuid);
+      const canonicalRedditSuffix = getRedditCanonicalIdSuffix(guid);
+      const upgradedLegacyRedditGuid = Boolean(
+        legacyRedditSuffix &&
+        canonicalRedditSuffix &&
+        legacyRedditSuffix === canonicalRedditSuffix &&
+        !existingByGuid.has(guid),
+      );
+
+      if ((!priorGuid && guid) || upgradedLegacyRedditGuid) {
         articleUpdates.push('guid = ?');
         params.push(guid);
         needsUpdate = true;
+        if (priorGuid) existingByGuid.delete(priorGuid);
         existing.guid = guid;
         existingByGuid.set(guid, existing);
       }
 
+      const currentGuid = normalizeGuid(existing.guid || undefined);
       const isPopulatedGuidMatch =
-        Boolean(guid) && normalizeGuid(existing.guid || undefined) === guid;
+        Boolean(guid) &&
+        (currentGuid === guid || areRedditGuidAliases(currentGuid, guid));
 
       if (
         ((!existing.title || existing.title === 'Untitled') && item.title) ||
@@ -694,7 +727,10 @@ export function commitFetchedFeedResult(options: {
       const hasCandidateContent = rawBodies
         ? Boolean(rawBodies.rawContent)
         : Boolean(item.content);
-      if (hasCandidateContent && !(existing.saved && existing.has_content)) {
+      if (
+        hasCandidateContent &&
+        (upgradedLegacyRedditGuid || !(existing.saved && existing.has_content))
+      ) {
         if (!existing.has_content) {
           const newLen = item.content?.length || 0;
           shouldUpgradeContent = newLen > 0;
@@ -720,7 +756,22 @@ export function commitFetchedFeedResult(options: {
             return storedContent;
           };
 
-          if (maxPossibleLen > lowerLength + 50) {
+          if (upgradedLegacyRedditGuid) {
+            const existingBody = getStoredContent() || '';
+            const newContent = item.content || '';
+            if (newContent.length > 0 && newContent !== existingBody) {
+              const existingTextLen = stripHtml(existingBody).length;
+              const newTextLen = stripHtml(newContent).length;
+              const existingLooksFormattedHtml =
+                /<\/?(?:p|div|pre|code|blockquote|ul|ol|li|table|h[1-6]|article|section)\b/i.test(
+                  existingBody,
+                );
+              shouldUpgradeContent =
+                newTextLen >= existingTextLen || !existingLooksFormattedHtml;
+            }
+          }
+
+          if (!shouldUpgradeContent && maxPossibleLen > lowerLength + 50) {
             const newContent = item.content || '';
             const newLen = newContent.length;
             let exceedsLengthThreshold = false;
@@ -764,7 +815,8 @@ export function commitFetchedFeedResult(options: {
           ? Boolean(rawBodies ? rawSummaryCandidate : item.summary)
           : isPopulatedGuidMatch &&
             Boolean(rawBodies ? rawSummaryCandidate : item.summary) &&
-            (!rawBodies ||
+            (upgradedLegacyRedditGuid ||
+              !rawBodies ||
               (rawSummaryCandidate !== (existing.summary || '') &&
                 stripHtml(rawSummaryCandidate || '')
                   .slice(0, 500)
@@ -792,8 +844,14 @@ export function commitFetchedFeedResult(options: {
 
       const hasExistingCategories =
         parseJsonTextArray(existing.categories).length > 0;
-      if (!hasExistingCategories && item.categories.length > 0) {
-        const serializedCategories = JSON.stringify(item.categories);
+      const serializedCategories =
+        item.categories.length > 0 ? JSON.stringify(item.categories) : '';
+      if (
+        item.categories.length > 0 &&
+        (!hasExistingCategories ||
+          (upgradedLegacyRedditGuid &&
+            serializedCategories !== (existing.categories || '')))
+      ) {
         articleUpdates.push('categories = ?');
         params.push(serializedCategories);
         existing.categories = serializedCategories;
@@ -927,6 +985,25 @@ export function commitFetchedFeedResult(options: {
       }
     };
 
+    const findGuidMatch = (
+      candidateGuid: string,
+    ): ExistingArticle | undefined => {
+      const exact = existingByGuid.get(candidateGuid);
+      if (exact) return exact;
+      const canonicalSuffix = getRedditCanonicalIdSuffix(candidateGuid);
+      if (canonicalSuffix) {
+        return existingByGuid.get(`reddit_${canonicalSuffix}`);
+      }
+      const legacySuffix = getRedditLegacyIdSuffix(candidateGuid);
+      if (legacySuffix) {
+        return (
+          existingByGuid.get(`t3_${legacySuffix}`) ||
+          existingByGuid.get(`t1_${legacySuffix}`)
+        );
+      }
+      return undefined;
+    };
+
     const deferredItems: PreparedItem[] = [];
     for (const prepared of preparedItems) {
       if (!prepared.guid) {
@@ -934,7 +1011,7 @@ export function commitFetchedFeedResult(options: {
         continue;
       }
       const guidMatch =
-        existingByGuid.get(prepared.guid) ||
+        findGuidMatch(prepared.guid) ||
         existingById.get(prepared.articleId) ||
         existingById.get(prepared.legacyId);
       if (guidMatch) {
