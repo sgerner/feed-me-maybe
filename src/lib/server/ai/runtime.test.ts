@@ -47,6 +47,15 @@ vi.mock('./models-dev', () => ({
         models: [{ id: 'abliteration-model', temperature: true }],
       };
     }
+    if (id === 'multi-key-provider') {
+      return {
+        id: 'multi-key-provider',
+        name: 'Multi Key',
+        baseUrl: 'https://1.1.1.1/v1',
+        requiredEnvVars: ['PRIMARY_API_KEY', 'SECONDARY_API_KEY', 'ORG_ID'],
+        models: [{ id: 'multi-model', temperature: true }],
+      };
+    }
     return undefined;
   }),
 }));
@@ -123,6 +132,95 @@ describe('AI runtime configuration', () => {
         now,
       );
       expect(await getConfiguredAiClient()).not.toBeNull();
+    }
+  });
+
+  it('prefers rotated provider credentials over legacy apiKey and sibling entries on outbound calls', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('./crypto');
+    const { mergeProviderCredentials } = await import('./credentials');
+    const { getConfiguredAiClient } = await import('./runtime');
+    const db = getDb();
+    const now = Date.now();
+
+    const fetchMock = vi.fn().mockImplementation(async () =>
+      Response.json({
+        choices: [{ message: { content: 'Short summary.' } }],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      // Pre-existing row with both legacy apiKey and rotated OPENAI_API_KEY
+      const shadowed = encrypt(
+        JSON.stringify({
+          apiKey: 'sk-old-revoked',
+          OPENAI_API_KEY: 'sk-rotated-openai',
+        }),
+      );
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'cfg-shadowed',
+        'openai',
+        'gpt-active',
+        shadowed.encrypted,
+        shadowed.nonce,
+        'https://1.1.1.1/v1',
+        now,
+        now,
+      );
+
+      const openaiClient = await getConfiguredAiClient();
+      expect(openaiClient).not.toBeNull();
+      await openaiClient!.summarizeArticle('Article body');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][1]?.headers).toMatchObject({
+        Authorization: 'Bearer sk-rotated-openai',
+      });
+
+      // Multi-field provider rotation from PRIMARY_API_KEY to SECONDARY_API_KEY
+      const initialMulti = mergeProviderCredentials(
+        {},
+        { PRIMARY_API_KEY: 'key-primary-old', ORG_ID: 'org-42' },
+        ['PRIMARY_API_KEY', 'SECONDARY_API_KEY', 'ORG_ID'],
+      );
+      const rotatedMulti = mergeProviderCredentials(
+        initialMulti,
+        { SECONDARY_API_KEY: 'key-secondary-new' },
+        ['PRIMARY_API_KEY', 'SECONDARY_API_KEY', 'ORG_ID'],
+      );
+      expect(rotatedMulti).toEqual({
+        ORG_ID: 'org-42',
+        SECONDARY_API_KEY: 'key-secondary-new',
+      });
+
+      db.prepare('DELETE FROM provider_configs').run();
+      const multiEncrypted = encrypt(JSON.stringify(rotatedMulti));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?)',
+      ).run(
+        'cfg-multi',
+        'multi-key-provider',
+        'multi-model',
+        multiEncrypted.encrypted,
+        multiEncrypted.nonce,
+        now,
+        now,
+      );
+
+      const multiClient = await getConfiguredAiClient();
+      expect(multiClient).not.toBeNull();
+      await multiClient!.summarizeArticle('Article body');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[1][0]).toBe(
+        'https://1.1.1.1/v1/chat/completions',
+      );
+      expect(fetchMock.mock.calls[1][1]?.headers).toMatchObject({
+        Authorization: 'Bearer key-secondary-new',
+      });
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

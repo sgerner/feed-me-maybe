@@ -1,6 +1,7 @@
 import { stripHtml } from '#lib/server/normalization.ts';
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
+import { getAiConfigRevision } from '#lib/server/ai/config-revision.ts';
 import { getConfiguredAiClient } from '#lib/server/ai/runtime.ts';
 import { parseLlmJsonObject } from '#lib/server/ai/client.ts';
 import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
@@ -450,11 +451,13 @@ function hashArticles(
 
 function getAiCacheState(db: ReturnType<typeof getDb>): {
   enabled: boolean;
+  revision: number;
   signature: string;
 } {
   const setting = db
     .prepare("SELECT value FROM app_settings WHERE key = 'ai_enabled'")
     .get() as { value: string } | undefined;
+  const revision = getAiConfigRevision(db);
   const config = db
     .prepare(
       'SELECT provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, updated_at FROM provider_configs WHERE enabled = 1 ORDER BY updated_at DESC, id DESC LIMIT 1',
@@ -474,8 +477,10 @@ function getAiCacheState(db: ReturnType<typeof getDb>): {
     enabled:
       setting?.value !== 'false' &&
       hasProviderCredentials(config?.api_key_encrypted, config?.api_key_nonce),
+    revision,
     signature: JSON.stringify({
       setting: setting?.value ?? '',
+      revision,
       provider: config?.provider_id ?? '',
       model: config?.model_id ?? '',
       baseUrl: config?.custom_base_url ?? '',
@@ -1131,8 +1136,10 @@ async function buildWeeklyDigestRaw(
   windowDays: number,
   clusters: DigestCluster[],
   digestClient: Awaited<ReturnType<typeof getConfiguredAiClient>>,
+  startedRevision: number,
   signal?: AbortSignal,
 ): Promise<{ raw: WeeklyDigestRaw; source: 'ai' | 'fallback' }> {
+  const db = getDb();
   const clusterMap = clusterLookup(clusters);
   // The AI receives a bounded, ranked sample; all eligible articles still
   // remain in the result and in deterministic fallback selection.
@@ -1148,6 +1155,7 @@ async function buildWeeklyDigestRaw(
   if (
     digestClient &&
     corpus.length > 0 &&
+    getAiConfigRevision(db) === startedRevision &&
     getProviderCooldown(AI_PROCESS_JOB_TYPE) <= now
   ) {
     try {
@@ -1169,7 +1177,7 @@ async function buildWeeklyDigestRaw(
         { jsonMode: true, signal },
       );
 
-      if (response) {
+      if (response && getAiConfigRevision(db) === startedRevision) {
         const parsed = normalizeCalmBriefingResponse(
           extractDigestJson(response),
           promptedArticleIds,
@@ -1184,6 +1192,7 @@ async function buildWeeklyDigestRaw(
         throw error;
       }
       if (
+        getAiConfigRevision(db) === startedRevision &&
         error instanceof ProviderHttpError &&
         [400, 401, 402, 403, 404, 429].includes(error.status)
       ) {
@@ -1609,17 +1618,22 @@ export async function getWeeklyDigestArticles(
     );
   }
 
+  const startedRevision = aiState.revision;
   const flightKey = `${windowDays}:${signature}`;
   const runGeneration = async (
     flightController: AbortController,
   ): Promise<WeeklyDigestResult> => {
-    const digestClient = aiState.enabled ? await getConfiguredAiClient() : null;
+    const digestClient =
+      aiState.enabled && getAiConfigRevision(db) === startedRevision
+        ? await getConfiguredAiClient()
+        : null;
     const { raw, source } = await buildWeeklyDigestRaw(
       allArticles,
       now,
       windowDays,
       clusters,
       digestClient,
+      startedRevision,
       flightController.signal,
     );
     if (flightController.signal.aborted) {
@@ -1627,24 +1641,40 @@ export async function getWeeklyDigestArticles(
         ? flightController.signal.reason
         : new DOMException('Aborted', 'AbortError');
     }
-    saveCache(db, cacheKey(windowDays), {
-      signature,
-      generatedAt: now,
-      windowDays,
-      raw,
-      source,
-    });
-    const nextHistory = saveHistory(db, {
-      generatedAt: now,
-      windowDays,
-      headline: raw.headline || 'A calm look at your reading',
-      totalArticles: allArticles.length,
-      deduplicatedArticles: representatives.length,
-      signature,
-    });
+    const persisted = db
+      .transaction(() => {
+        if (getAiConfigRevision(db) !== startedRevision) {
+          return null;
+        }
+        saveCache(db, cacheKey(windowDays), {
+          signature,
+          generatedAt: now,
+          windowDays,
+          raw,
+          source,
+        });
+        const savedHistory = saveHistory(db, {
+          generatedAt: now,
+          windowDays,
+          headline: raw.headline || 'A calm look at your reading',
+          totalArticles: allArticles.length,
+          deduplicatedArticles: representatives.length,
+          signature,
+        });
+        return { raw, source, history: savedHistory };
+      })
+      .immediate();
+
+    const effectiveRaw = persisted
+      ? persisted.raw
+      : source === 'ai'
+        ? buildDeterministicBriefing(allArticles, now, clusters, windowDays)
+        : raw;
+    const effectiveSource = persisted ? persisted.source : 'fallback';
+    const nextHistory = persisted ? persisted.history : loadHistory(db);
 
     return buildDigestResult(
-      raw,
+      effectiveRaw,
       allArticles,
       windowStart,
       windowEnd,
@@ -1653,7 +1683,7 @@ export async function getWeeklyDigestArticles(
       false,
       now,
       aiState.enabled,
-      source === 'ai',
+      effectiveSource === 'ai',
       inclusionCounts,
       clusters,
       nextHistory,

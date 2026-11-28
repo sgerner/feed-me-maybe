@@ -3,6 +3,10 @@
   import { fly, fade } from 'svelte/transition';
   import type { AiProvider, AiModel } from '#lib/server/ai/types.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    buildSaveAiConfigPayload,
+    resolveProviderSelectionTransition,
+  } from '#lib/client/ai-settings-state.ts';
 
   let providers = $state<AiProvider[]>([]);
   let searchQuery = $state('');
@@ -13,8 +17,11 @@
   let modelSuggestionsDismissed = $state(false);
   let envConfig = $state<Record<string, string>>({});
   let customBaseUrl = $state('');
+  let savedCustomBaseUrl = $state('');
+  let customBaseUrlEdited = $state(false);
   let hasSavedConfig = $state(false);
   let savedProviderId = $state('');
+  let savedHasCredential = $state(false);
   let hasSavedCredential = $state(false);
   let loading = $state(true);
   let message = $state('');
@@ -139,10 +146,13 @@
     savedConfigModelUnavailable = Boolean(cfg && cfg.model_available === false);
     savedConfigMissingCredentials = Boolean(cfg && !cfg.has_api_key);
     savedProviderId = cfg?.provider_id ?? '';
-    hasSavedCredential = Boolean(cfg?.has_api_key);
+    savedHasCredential = Boolean(cfg?.has_api_key);
+    hasSavedCredential = savedHasCredential;
     selectedProviderId = cfg?.provider_id ?? '';
     selectedModelId = cfg?.model_id ?? '';
-    customBaseUrl = cfg?.custom_base_url ?? '';
+    savedCustomBaseUrl = cfg?.custom_base_url ?? '';
+    customBaseUrl = savedCustomBaseUrl;
+    customBaseUrlEdited = false;
     const currentProvider = providers.find(
       (provider) => provider.id === selectedProviderId,
     );
@@ -308,42 +318,46 @@
   }
 
   function selectModel(model: AiModel & { provider: AiProvider }) {
-    if (selectedProviderId !== model.provider.id) {
-      envConfig = {};
-      hasSavedCredential =
-        savedProviderId === model.provider.id && hasSavedCredential;
-    }
-    selectedProviderId = model.provider.id;
+    const transition = resolveProviderSelectionTransition({
+      currentProviderId: selectedProviderId,
+      nextProvider: model.provider,
+      currentEnvConfig: envConfig,
+      currentCustomBaseUrl: customBaseUrl,
+      currentCustomBaseUrlEdited: customBaseUrlEdited,
+      currentHasSavedCredential: hasSavedCredential,
+      savedProviderId,
+      savedCustomBaseUrl,
+      savedHasCredential,
+    });
+    selectedProviderId = transition.selectedProviderId;
+    envConfig = transition.envConfig;
+    customBaseUrl = transition.customBaseUrl;
+    customBaseUrlEdited = transition.customBaseUrlEdited;
+    hasSavedCredential = transition.hasSavedCredential;
     selectedModelId = model.id;
     customModelId = '';
     searchQuery = '';
     activeModelIndex = -1;
     modelSuggestionsDismissed = false;
-
-    // Initialize env vars if not present
-    model.provider.requiredEnvVars.forEach((ev: string) => {
-      if (!envConfig[ev]) envConfig[ev] = '';
-    });
   }
 
   async function saveConfig() {
     message = '';
     messageIsError = false;
     saving = true;
+    const payload = buildSaveAiConfigPayload({
+      selectedProviderId,
+      effectiveModelId,
+      envConfig,
+      customBaseUrl,
+      customBaseUrlEdited,
+      savedProviderId,
+    });
     try {
       const res = await fetchWithCsrf('/api/ai/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          providerId: selectedProviderId,
-          modelId: effectiveModelId,
-          config: Object.fromEntries(
-            Object.entries(envConfig).filter(
-              ([, value]) => value.trim().length > 0,
-            ),
-          ),
-          customBaseUrl,
-        }),
+        body: JSON.stringify(payload),
       });
       if (res.ok) {
         await refreshAiSettings();
@@ -385,7 +399,11 @@
       selectedModelId = '';
       customModelId = '';
       customBaseUrl = '';
+      savedCustomBaseUrl = '';
+      customBaseUrlEdited = false;
       envConfig = {};
+      savedProviderId = '';
+      savedHasCredential = false;
       hasSavedCredential = false;
       return;
     }
@@ -857,6 +875,9 @@
                 class="input glass-input w-full"
                 type="url"
                 bind:value={customBaseUrl}
+                oninput={() => {
+                  customBaseUrlEdited = true;
+                }}
                 placeholder={selectedProvider?.baseUrl}
               />
             </label>

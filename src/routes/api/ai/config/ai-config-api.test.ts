@@ -10,21 +10,59 @@ import {
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
 vi.mock('#lib/server/ai/models-dev.ts', () => ({
-  getProvider: vi.fn(async (id: string) =>
-    id === 'test-provider'
-      ? {
-          id,
-          requiredEnvVars: ['TEST_API_KEY'],
-          models: [{ id: 'test-model' }],
-        }
-      : undefined,
-  ),
+  getProvider: vi.fn(async (id: string) => {
+    if (id === 'test-provider') {
+      return {
+        id,
+        baseUrl: 'https://1.1.1.1/v1',
+        requiredEnvVars: ['TEST_API_KEY'],
+        models: [{ id: 'test-model' }, { id: 'test-model-v2' }],
+      };
+    }
+    if (id === 'openrouter') {
+      return {
+        id,
+        baseUrl: 'https://openrouter.ai/api/v1',
+        requiredEnvVars: ['OPENROUTER_API_KEY'],
+        models: [{ id: 'openrouter/auto' }],
+      };
+    }
+    if (id === 'deepseek') {
+      return {
+        id,
+        baseUrl: 'https://8.8.8.8/v1',
+        requiredEnvVars: ['DEEPSEEK_API_KEY'],
+        models: [{ id: 'deepseek-chat' }],
+      };
+    }
+    if (id === 'generic-provider') {
+      return {
+        id,
+        baseUrl: 'https://1.0.0.1/v1',
+        requiredEnvVars: [],
+        models: [{ id: 'generic-model' }],
+      };
+    }
+    if (id === 'multi-field') {
+      return {
+        id,
+        baseUrl: 'https://8.8.4.4/v1',
+        requiredEnvVars: ['PRIMARY_API_KEY', 'SECONDARY_API_KEY', 'ORG_ID'],
+        models: [{ id: 'multi-model' }],
+      };
+    }
+    return undefined;
+  }),
 }));
 
-vi.mock('#lib/server/network.ts', () => ({
-  assertPublicNetworkUrl: vi.fn(async (value: string) => new URL(value)),
-  SafeFetchError: class SafeFetchError extends Error {},
-}));
+vi.mock('#lib/server/network.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/network.ts')>();
+  return {
+    ...actual,
+    assertPublicNetworkUrl: vi.fn(async (value: string) => new URL(value)),
+  };
+});
 
 import { GET, POST } from './+server';
 
@@ -41,7 +79,7 @@ describe('AI configuration API', () => {
     testDb.reset();
     testDb.db
       .prepare(
-        "DELETE FROM app_settings WHERE key IN ('ai_enabled', 'provider_cooldown_ai_process')",
+        "DELETE FROM app_settings WHERE key IN ('ai_enabled', 'ai_config_revision', 'provider_cooldown_ai_process')",
       )
       .run();
   });
@@ -405,5 +443,293 @@ describe('AI configuration API', () => {
     expect(status.aiJobCounts.queued).toBe(1);
     expect(status.analysisCounts.pending).toBe(1);
     expect(status.oldestQueuedJobAt).toBeTypeOf('number');
+  });
+
+  it('strips unconfirmed cross-provider custom URLs, prunes inactive rows, and routes outbound requests only to the target provider', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getConfiguredAiClient } = await import('#lib/server/ai/runtime.ts');
+    const db = getDb();
+
+    const saveOpenRouter = await post({
+      providerId: 'openrouter',
+      modelId: 'openrouter/auto',
+      config: { OPENROUTER_API_KEY: 'sk-or-proxy' },
+      customBaseUrl: 'https://openrouter-gateway.example/v1',
+    });
+    expect(saveOpenRouter.status).toBe(200);
+
+    // Unconfirmed customBaseUrl carried over during switch to DeepSeek is stripped
+    const switchToDeepSeek = await post({
+      providerId: 'deepseek',
+      modelId: 'deepseek-chat',
+      config: { DEEPSEEK_API_KEY: 'sk-deepseek-fresh' },
+      customBaseUrl: 'https://openrouter-gateway.example/v1',
+    });
+    expect(switchToDeepSeek.status).toBe(200);
+
+    const rows = db
+      .prepare(
+        'SELECT provider_id, model_id, custom_base_url, enabled FROM provider_configs',
+      )
+      .all();
+    expect(rows).toEqual([
+      {
+        provider_id: 'deepseek',
+        model_id: 'deepseek-chat',
+        custom_base_url: null,
+        enabled: 1,
+      },
+    ]);
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      Response.json({
+        choices: [{ message: { content: 'Brief summary.' } }],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const client = await getConfiguredAiClient();
+      expect(client).not.toBeNull();
+      await client!.summarizeArticle('Article content');
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(fetchMock.mock.calls[0][0]).toBe(
+        'https://8.8.8.8/v1/chat/completions',
+      );
+      expect(fetchMock.mock.calls[0][1]?.headers).toMatchObject({
+        Authorization: 'Bearer sk-deepseek-fresh',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // Explicitly confirmed cross-provider customBaseUrl is kept when valid
+    const confirmedGatewaySwitch = await post({
+      providerId: 'openrouter',
+      modelId: 'openrouter/auto',
+      config: { OPENROUTER_API_KEY: 'sk-or-confirmed' },
+      customBaseUrl: 'https://confirmed-gateway.example/v1/',
+      confirmCustomBaseUrl: true,
+    });
+    expect(confirmedGatewaySwitch.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT provider_id, custom_base_url FROM provider_configs WHERE enabled = 1',
+        )
+        .get(),
+    ).toEqual({
+      provider_id: 'openrouter',
+      custom_base_url: 'https://confirmed-gateway.example/v1',
+    });
+  });
+
+  it('replaces legacy apiKey and sibling bearer keys on rotation while preserving credentials on blank save', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { decryptProviderCredentials } =
+      await import('#lib/server/ai/credentials.ts');
+    const { getConfiguredAiClient } = await import('#lib/server/ai/runtime.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // Seed legacy plain-text encrypted key on test-provider
+    const legacy = encrypt('sk-legacy-plaintext');
+    db.prepare(
+      `INSERT INTO provider_configs
+       (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('legacy-row', 'test-provider', 'test-model', ?, ?, NULL, 1, ?, ?)`,
+    ).run(legacy.encrypted, legacy.nonce, now, now);
+
+    // Rotate via TEST_API_KEY: removes legacy apiKey entry
+    const rotated = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-rotated-v2' },
+    });
+    expect(rotated.status).toBe(200);
+
+    const rowAfterLegacyRotation = db
+      .prepare(
+        'SELECT api_key_encrypted, api_key_nonce FROM provider_configs WHERE enabled = 1',
+      )
+      .get() as { api_key_encrypted: string; api_key_nonce: string };
+    expect(
+      decryptProviderCredentials(
+        rowAfterLegacyRotation.api_key_encrypted,
+        rowAfterLegacyRotation.api_key_nonce,
+      ),
+    ).toEqual({ TEST_API_KEY: 'sk-rotated-v2' });
+
+    // Blank save changing model preserves rotated credential
+    const blankSave = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model-v2',
+      config: {},
+    });
+    expect(blankSave.status).toBe(200);
+
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(async () =>
+        Response.json({ choices: [{ message: { content: 'Summary.' } }] }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const clientAfterLegacy = await getConfiguredAiClient();
+      await clientAfterLegacy!.summarizeArticle('Body');
+      expect(fetchMock.mock.calls[0][1]?.headers).toMatchObject({
+        Authorization: 'Bearer sk-rotated-v2',
+      });
+
+      // Generic provider rotation
+      await post({
+        providerId: 'generic-provider',
+        modelId: 'generic-model',
+        config: { apiKey: 'sk-generic-1' },
+      });
+      await post({
+        providerId: 'generic-provider',
+        modelId: 'generic-model',
+        config: { apiKey: 'sk-generic-2' },
+      });
+      const genericClient = await getConfiguredAiClient();
+      await genericClient!.summarizeArticle('Body');
+      expect(fetchMock.mock.calls[1][1]?.headers).toMatchObject({
+        Authorization: 'Bearer sk-generic-2',
+      });
+
+      // Multi-field provider rotation across sibling bearer keys
+      await post({
+        providerId: 'multi-field',
+        modelId: 'multi-model',
+        config: { PRIMARY_API_KEY: 'sk-primary-1', ORG_ID: 'team-1' },
+      });
+      await post({
+        providerId: 'multi-field',
+        modelId: 'multi-model',
+        config: { SECONDARY_API_KEY: 'sk-secondary-2' },
+      });
+      const multiRow = db
+        .prepare(
+          'SELECT api_key_encrypted, api_key_nonce FROM provider_configs WHERE enabled = 1',
+        )
+        .get() as { api_key_encrypted: string; api_key_nonce: string };
+      expect(
+        decryptProviderCredentials(
+          multiRow.api_key_encrypted,
+          multiRow.api_key_nonce,
+        ),
+      ).toEqual({
+        ORG_ID: 'team-1',
+        SECONDARY_API_KEY: 'sk-secondary-2',
+      });
+      const multiClient = await getConfiguredAiClient();
+      await multiClient!.summarizeArticle('Body');
+      expect(fetchMock.mock.calls[2][1]?.headers).toMatchObject({
+        Authorization: 'Bearer sk-secondary-2',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('advances ai_config_revision on provider, model, URL, credential, and clear changes, clearing cooldowns and queued retry backoffs', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    expect(getAiConfigRevision(db)).toBe(0);
+
+    // 1. Initial configuration -> revision 1
+    await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'key-1' },
+    });
+    expect(getAiConfigRevision(db)).toBe(1);
+
+    // No-op blank save -> stays revision 1
+    await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: {},
+    });
+    expect(getAiConfigRevision(db)).toBe(1);
+
+    // 2. Model change -> revision 2
+    await post({
+      providerId: 'test-provider',
+      modelId: 'test-model-v2',
+      config: {},
+    });
+    expect(getAiConfigRevision(db)).toBe(2);
+
+    // 3. Custom URL change -> revision 3
+    await post({
+      providerId: 'test-provider',
+      modelId: 'test-model-v2',
+      config: {},
+      customBaseUrl: 'https://public.example/v1',
+    });
+    expect(getAiConfigRevision(db)).toBe(3);
+
+    // 4. Credential rotation -> revision 4 (also resets queued retry job + cooldown)
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('provider_cooldown_ai_process', ?, ?)`,
+    ).run(String(now + 90_000), now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('retry-ai-job', 'ai_process', 'queued', '{"articleId":"art-1"}', '{"retryAt":9999999999999}', 'HTTP 429', 2, 3, ?, ?)`,
+    ).run(now + 120_000, now - 5_000);
+
+    const beforeRotate = Date.now();
+    await post({
+      providerId: 'test-provider',
+      modelId: 'test-model-v2',
+      config: { TEST_API_KEY: 'key-2' },
+      customBaseUrl: 'https://public.example/v1',
+    });
+    expect(getAiConfigRevision(db)).toBe(4);
+    expect(
+      db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        )
+        .get(),
+    ).toBeUndefined();
+    const resetJob = db
+      .prepare(
+        'SELECT attempts, scheduled_at, error_message, result FROM jobs WHERE id = ?',
+      )
+      .get('retry-ai-job') as {
+      attempts: number;
+      scheduled_at: number;
+      error_message: string;
+      result: string;
+    };
+    expect(resetJob.attempts).toBe(0);
+    expect(resetJob.scheduled_at).toBeGreaterThanOrEqual(beforeRotate);
+    expect(resetJob.scheduled_at).toBeLessThanOrEqual(Date.now());
+    expect(resetJob.error_message).toBe('');
+    expect(resetJob.result).toBe('{}');
+
+    // 5. Provider switch -> revision 5
+    await post({
+      providerId: 'deepseek',
+      modelId: 'deepseek-chat',
+      config: { DEEPSEEK_API_KEY: 'ds-key' },
+    });
+    expect(getAiConfigRevision(db)).toBe(5);
+
+    // 6. Clear -> revision 6
+    await post({ clear: true });
+    expect(getAiConfigRevision(db)).toBe(6);
+
+    // Repeated clear when already empty -> stays revision 6
+    await post({ clear: true });
+    expect(getAiConfigRevision(db)).toBe(6);
   });
 });

@@ -1,4 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
 describe('weekly digest', () => {
@@ -12,7 +20,7 @@ describe('weekly digest', () => {
     testDb.reset();
     testDb.db
       .prepare(
-        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key IN ('calm_daily_briefing_history', 'ai_enabled')",
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled', 'ai_config_revision')",
       )
       .run();
   });
@@ -911,5 +919,153 @@ describe('weekly digest', () => {
     expect(empty.aiEnabled).toBe(false);
     expect(empty.aiGenerated).toBe(false);
     expect(empty.inclusionCounts.eligibleArticles).toBe(0);
+  });
+
+  it('ignores stale HTTP 401/429 cooldowns and stale late AI responses when ai_config_revision advances mid-flight', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    try {
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const { encrypt } = await import('#lib/server/ai/crypto.ts');
+      const { advanceAiConfigRevision } =
+        await import('#lib/server/ai/config-revision.ts');
+      const { AI_PROCESS_JOB_TYPE, getProviderCooldown } =
+        await import('#lib/server/feed/job-queue.ts');
+      const { getWeeklyDigestArticles } = await import('./digest');
+
+      const db = getDb();
+      const now = Date.now();
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run('feed-rev', 'https://example.com/rss', 'Digest Feed', now, now);
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, summary, hidden, read, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, 90, 90, ?, ?, ?)',
+      ).run(
+        'digest-art-1',
+        'feed-rev',
+        'https://example.com/digest-art-1',
+        'Grid modernization update',
+        'Grid capacity expanded across two regions.',
+        now - 3600_000,
+        now - 3600_000,
+        '["energy"]',
+        now,
+        now,
+      );
+
+      const creds = encrypt(JSON.stringify({ OPENAI_API_KEY: 'sk-old-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'cfg-digest',
+        'openai',
+        'gpt-4o-mini',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+
+      // 1) Stale HTTP 401 and 429 during an older revision must NOT set provider cooldown or cache
+      for (const status of [401, 429]) {
+        fetchSpy.mockImplementationOnce(async () => {
+          advanceAiConfigRevision(now + 10, db);
+          return new Response(
+            JSON.stringify({ error: { message: `Stale ${status}` } }),
+            {
+              status,
+              headers: {
+                'content-type': 'application/json',
+                'retry-after': '120',
+              },
+            },
+          );
+        });
+
+        const fallback = await getWeeklyDigestArticles({
+          now,
+          forceRefresh: true,
+        });
+        expect(fallback.aiGenerated).toBe(false);
+        expect(fallback.briefing.topSignal.length).toBeGreaterThan(0);
+        expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db)).toBe(0);
+        expect(
+          db
+            .prepare(
+              "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache'",
+            )
+            .get(),
+        ).toBeUndefined();
+      }
+
+      // 2) Late 200 OK from an older revision must NOT mark aiGenerated or write cache/history
+      fetchSpy.mockImplementationOnce(async () => {
+        advanceAiConfigRevision(now + 50, db);
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    headline: 'Stale Provider Headline',
+                    summary: 'Should be discarded because revision changed.',
+                    takeaways: ['Stale takeaway'],
+                    topSignal: [
+                      {
+                        articleId: 'digest-art-1',
+                        reason: 'Stale reason',
+                        status: 'new',
+                      },
+                    ],
+                    worthYourTime: [],
+                    whatChanged: [],
+                    uncertainty: [],
+                    themes: [
+                      {
+                        name: 'Stale Theme',
+                        summary: 'Stale summary',
+                        articleIds: ['digest-art-1'],
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      });
+
+      const staleResult = await getWeeklyDigestArticles({
+        now: now + 60,
+        forceRefresh: true,
+      });
+      expect(staleResult.aiGenerated).toBe(false);
+      expect(staleResult.briefing.headline).not.toBe('Stale Provider Headline');
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key IN ('weekly_digest_cache', 'calm_daily_briefing_history')",
+          )
+          .all(),
+      ).toEqual([]);
+
+      // 3) Pausing or clearing AI keeps deterministic briefings usable
+      db.prepare('DELETE FROM provider_configs').run();
+      advanceAiConfigRevision(now + 100, db);
+      const deterministic = await getWeeklyDigestArticles({
+        now: now + 110,
+        forceRefresh: true,
+      });
+      expect(deterministic.aiEnabled).toBe(false);
+      expect(deterministic.aiGenerated).toBe(false);
+      expect(deterministic.briefing.topSignal.length).toBeGreaterThan(0);
+    } finally {
+      fetchSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
   });
 });

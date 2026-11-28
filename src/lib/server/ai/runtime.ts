@@ -2,9 +2,16 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   decryptProviderCredentials,
   hasProviderCredentials,
+  resolveProviderApiKey,
 } from './credentials';
 import { createAiClient } from './client';
 import { getProvider } from './models-dev';
+
+export {
+  AI_CONFIG_REVISION_SETTING,
+  advanceAiConfigRevision,
+  getAiConfigRevision,
+} from './config-revision';
 
 type ProviderConfigRow = {
   provider_id: string;
@@ -35,9 +42,6 @@ function getProviderConfig() {
     .get() as ProviderConfigRow | undefined;
 }
 
-const CREDENTIAL_KEY_PATTERN =
-  /(?:API[_-]?KEY|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|(?:^|[_-])(?:TOKEN|PAT|KEY|SECRET))$/i;
-
 export async function getConfiguredAiClient() {
   const config = getProviderConfig();
 
@@ -49,24 +53,18 @@ export async function getConfiguredAiClient() {
   );
   if (Object.keys(decryptedConfig).length === 0) return null;
 
-  const providerInfo = await getProvider(config.provider_id);
-  if (!providerInfo) return null;
+  const providerInfo = await getProvider(config.provider_id).catch(
+    () => undefined,
+  );
+  if (!providerInfo && !config.custom_base_url) return null;
   const modelInfo = providerInfo?.models.find(
     (model) => model.id === config.model_id,
   );
-  const baseUrl = config.custom_base_url || providerInfo.baseUrl;
-
-  const keyVariable = [
-    ...providerInfo.requiredEnvVars.filter((name) =>
-      CREDENTIAL_KEY_PATTERN.test(name),
-    ),
-    ...Object.keys(decryptedConfig).filter((name) =>
-      CREDENTIAL_KEY_PATTERN.test(name),
-    ),
-  ].find((name) => decryptedConfig[name]?.trim());
-  const apiKey =
-    decryptedConfig.apiKey?.trim() ||
-    (keyVariable ? decryptedConfig[keyVariable].trim() : '');
+  const baseUrl = config.custom_base_url || providerInfo?.baseUrl;
+  const apiKey = resolveProviderApiKey(
+    decryptedConfig,
+    providerInfo?.requiredEnvVars ?? [],
+  );
 
   if (!apiKey || !baseUrl) return null;
 

@@ -327,4 +327,72 @@ describe('article enrichment', () => {
         .get(),
     ).toBe(0);
   });
+
+  it('discards late responses and stale errors when ai_config_revision advances mid-flight', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { advanceAiConfigRevision } = await import('./config-revision');
+    const { processArticle } = await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-rev',
+      url: 'https://example.com/rev',
+      enabled: true,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'late-success',
+      feedId: 'feed-rev',
+      url: 'https://example.com/late-success',
+      title: 'Late Success',
+      content: 'Readable body text for revision guard test',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'late-error',
+      feedId: 'feed-rev',
+      url: 'https://example.com/late-error',
+      title: 'Late Error',
+      content: 'Readable body text for stale error test',
+      now,
+    });
+
+    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticle: async () => {
+        advanceAiConfigRevision(now, db);
+        return {
+          summary: 'Stale provider summary',
+          relevanceScore: 0.9,
+        };
+      },
+    } as never);
+
+    await processArticle('late-success');
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id = 'late-success'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticle: async () => {
+        advanceAiConfigRevision(now + 1, db);
+        throw new Error('AI provider returned HTTP 401');
+      },
+    } as never);
+
+    await expect(processArticle('late-error')).resolves.toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id = 'late-error'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+  });
 });
