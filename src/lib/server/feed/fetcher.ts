@@ -368,15 +368,241 @@ function decodeFeed(bytes: Buffer, contentType: string): string {
   }
 }
 
+function isXmlWhitespace(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0d ||
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0xfeff
+  );
+}
+
+function matchesIgnoreCase(
+  source: string,
+  start: number,
+  lowerTarget: string,
+): boolean {
+  if (start + lowerTarget.length > source.length) return false;
+  for (let idx = 0; idx < lowerTarget.length; idx += 1) {
+    const code = source.charCodeAt(start + idx);
+    const normalized =
+      code >= 0x41 && code <= 0x5a
+        ? code + 0x20
+        : code > 0x7f
+          ? source[start + idx].toLowerCase().charCodeAt(0)
+          : code;
+    if (normalized !== lowerTarget.charCodeAt(idx)) return false;
+  }
+  return true;
+}
+
+function skipXmlProlog(xml: string): number {
+  const len = xml.length;
+  let i = 0;
+
+  while (i < len) {
+    while (i < len && isXmlWhitespace(xml.charCodeAt(i))) {
+      i += 1;
+    }
+    if (i >= len || xml.charCodeAt(i) !== 0x3c /* < */) {
+      return -1;
+    }
+    if (xml.startsWith('<?', i)) {
+      const end = xml.indexOf('?>', i + 2);
+      if (end === -1) return -1;
+      i = end + 2;
+      continue;
+    }
+    if (xml.startsWith('<!--', i)) {
+      const end = xml.indexOf('-->', i + 4);
+      if (end === -1) return -1;
+      i = end + 3;
+      continue;
+    }
+    if (
+      matchesIgnoreCase(xml, i, '<!doctype') &&
+      i + 9 < len &&
+      (isXmlWhitespace(xml.charCodeAt(i + 9)) ||
+        xml.charCodeAt(i + 9) === 0x5b /* [ */ ||
+        xml.charCodeAt(i + 9) === 0x3e) /* > */
+    ) {
+      let j = i + 9;
+      let quote: '"' | "'" | null = null;
+      let bracketDepth = 0;
+      let doctypeEnd = -1;
+      while (j < len) {
+        const ch = xml[j];
+        if (quote) {
+          if (ch === quote) quote = null;
+          j += 1;
+        } else if (xml.startsWith('<!--', j)) {
+          const commentEnd = xml.indexOf('-->', j + 4);
+          if (commentEnd === -1) return -1;
+          j = commentEnd + 3;
+        } else if (xml.startsWith('<?', j)) {
+          const piEnd = xml.indexOf('?>', j + 2);
+          if (piEnd === -1) return -1;
+          j = piEnd + 2;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+          j += 1;
+        } else if (ch === '[') {
+          bracketDepth += 1;
+          j += 1;
+        } else if (ch === ']') {
+          if (bracketDepth > 0) bracketDepth -= 1;
+          j += 1;
+        } else if (ch === '>' && bracketDepth === 0) {
+          doctypeEnd = j;
+          break;
+        } else {
+          j += 1;
+        }
+      }
+      if (doctypeEnd === -1) return -1;
+      i = doctypeEnd + 1;
+      continue;
+    }
+    return i;
+  }
+
+  return -1;
+}
+
+function isAtomRootStart(xml: string): boolean {
+  const rootStart = skipXmlProlog(xml);
+  if (rootStart === -1) return false;
+  let i = rootStart + 1;
+  let colonIndex = -1;
+  while (i < xml.length) {
+    const code = xml.charCodeAt(i);
+    if (code === 0x3a /* : */) {
+      if (i === rootStart + 1 || colonIndex !== -1) return false;
+      colonIndex = i;
+      break;
+    }
+    const isPrefixChar =
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a) ||
+      (code >= 0x30 && code <= 0x39) ||
+      code === 0x5f ||
+      code === 0x2e ||
+      code === 0x2d;
+    if (!isPrefixChar) break;
+    i += 1;
+  }
+  const localStart = colonIndex === -1 ? rootStart + 1 : colonIndex + 1;
+  if (!matchesIgnoreCase(xml, localStart, 'feed')) return false;
+  const boundaryIndex = localStart + 4;
+  if (boundaryIndex >= xml.length) return false;
+  const boundaryCode = xml.charCodeAt(boundaryIndex);
+  return (
+    boundaryCode === 0x3e /* > */ ||
+    boundaryCode === 0x2f /* / */ ||
+    isXmlWhitespace(boundaryCode)
+  );
+}
+
+function hasClosedRootElement(xml: string, rootTagName: string): boolean {
+  const len = xml.length;
+  const rootStart = skipXmlProlog(xml);
+  if (rootStart === -1) return false;
+
+  const targetTag = rootTagName.toLowerCase();
+  const afterName = rootStart + 1 + targetTag.length;
+  if (afterName >= len || !matchesIgnoreCase(xml, rootStart + 1, targetTag)) {
+    return false;
+  }
+  const boundaryCode = xml.charCodeAt(afterName);
+  if (
+    boundaryCode !== 0x3e /* > */ &&
+    boundaryCode !== 0x2f /* / */ &&
+    !isXmlWhitespace(boundaryCode)
+  ) {
+    return false;
+  }
+
+  let quote: '"' | "'" | null = null;
+  let rootTagEnd = -1;
+  for (let j = afterName; j < len; j += 1) {
+    const ch = xml[j];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      rootTagEnd = j;
+      break;
+    } else if (ch === '<') {
+      return false;
+    }
+  }
+  if (rootTagEnd === -1) return false;
+  if (xml.charCodeAt(rootTagEnd - 1) === 0x2f /* / */) {
+    return true;
+  }
+
+  let i = rootTagEnd + 1;
+  while (i < len) {
+    const lt = xml.indexOf('<', i);
+    if (lt === -1 || lt + 1 >= len) return false;
+
+    const next = xml.charCodeAt(lt + 1);
+    if (next === 0x21 /* ! */) {
+      if (xml.startsWith('<!--', lt)) {
+        const commentEnd = xml.indexOf('-->', lt + 4);
+        if (commentEnd === -1) return false;
+        i = commentEnd + 3;
+        continue;
+      }
+      if (xml.startsWith('<![CDATA[', lt)) {
+        const cdataEnd = xml.indexOf(']]>', lt + 9);
+        if (cdataEnd === -1) return false;
+        i = cdataEnd + 3;
+        continue;
+      }
+      i = lt + 2;
+      continue;
+    }
+    if (next === 0x3f /* ? */) {
+      const piEnd = xml.indexOf('?>', lt + 2);
+      if (piEnd === -1) return false;
+      i = piEnd + 2;
+      continue;
+    }
+    if (next === 0x2f /* / */) {
+      const closeStart = lt + 2;
+      const closeEnd = closeStart + targetTag.length;
+      if (closeEnd < len && matchesIgnoreCase(xml, closeStart, targetTag)) {
+        let k = closeEnd;
+        while (k < len && isXmlWhitespace(xml.charCodeAt(k))) {
+          k += 1;
+        }
+        if (k >= len) return false;
+        if (xml.charCodeAt(k) === 0x3e /* > */) {
+          return true;
+        }
+        i = k;
+        continue;
+      }
+      i = closeStart;
+      continue;
+    }
+    i = lt + 1;
+  }
+
+  return false;
+}
+
 function parseAtom(xml: string, baseUrl: string) {
   const root = new DOMParser().parseFromString(xml, 'text/xml')
     .documentElement as unknown as Element | null;
-  if (root?.localName.split(':').at(-1) !== 'feed') return null;
+  if (root?.localName.split(':').at(-1)?.toLowerCase() !== 'feed') return null;
 
-  const hasClosingFeed =
-    /<\/(?:[\w.-]+:)?feed\s*>/i.test(xml) ||
-    /<(?:[\w.-]+:)?feed\b[^>]*\/>/i.test(xml);
-  if (!hasClosingFeed) {
+  if (!hasClosedRootElement(xml, root.tagName)) {
     throw new Error('Truncated Atom feed: missing closing </feed> tag');
   }
 
@@ -852,10 +1078,7 @@ export async function fetchFeed(
           'The website advertised feeds, but none returned a readable feed.',
       };
     }
-    const isAtom =
-      /^(?:\s|\uFEFF)*(?:<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE\b(?:\[[\s\S]*?\]|[^>])*>)*(?:<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE\b(?:\[[\s\S]*?\]|[^>])*>|\s)*<(?:[\w.-]+:)?feed[\s>]/i.test(
-        xml,
-      );
+    const isAtom = isAtomRootStart(xml);
     let format: FeedFormat = 'rss';
     let result: {
       title?: string;
