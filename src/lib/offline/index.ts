@@ -15,11 +15,11 @@ export {
 export {
   enqueueOfflineMutation,
   getOfflineSyncStatus,
-  installOfflineSync,
   removeOfflineMutationsForArticles,
   retryBlockedOfflineMutations,
   retryUnauthorizedMutations,
 } from './outbox';
+export { installOfflineSync } from './sync';
 export { applyMutationToArticle, matchesOfflineVisibility } from './state';
 export type {
   OfflineArticle,

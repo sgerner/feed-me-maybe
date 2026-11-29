@@ -284,6 +284,15 @@ async function getScopedArticles(scope: string): Promise<CachedArticle[]> {
     .map(normalizeArticleFlags);
 }
 
+function dispatchBrowserEvent(type: string): void {
+  const browserTarget = (
+    globalThis as { window?: { dispatchEvent?: (event: Event) => boolean } }
+  ).window;
+  if (typeof browserTarget?.dispatchEvent === 'function') {
+    browserTarget.dispatchEvent(new CustomEvent(type));
+  }
+}
+
 async function commitArticleChanges(
   existing: CachedArticle[],
   kept: CachedArticle[],
@@ -300,13 +309,8 @@ async function commitArticleChanges(
     return !previous || hasCachedArticleChanged(previous, article);
   });
   await replaceRecords('articles', changedRecords, deleteKeys);
-  if (
-    typeof window !== 'undefined' &&
-    (changedRecords.length > 0 || deleteKeys.length > 0)
-  ) {
-    window.dispatchEvent(
-      new CustomEvent('feed-me-maybe:offline-articles-changed'),
-    );
+  if (changedRecords.length > 0 || deleteKeys.length > 0) {
+    dispatchBrowserEvent('feed-me-maybe:offline-articles-changed');
   }
 }
 
@@ -316,9 +320,7 @@ function createOfflineId(prefix: string): string {
 }
 
 function dispatchOutboxReplay(): void {
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('feed-me-maybe:replay-outbox'));
-  }
+  dispatchBrowserEvent('feed-me-maybe:replay-outbox');
 }
 
 async function evaluateServerWatermark(
