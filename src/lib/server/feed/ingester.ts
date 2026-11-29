@@ -29,7 +29,11 @@ import {
   applyPreferenceModelToArticle,
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
-import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
+import {
+  coerceText,
+  parseJsonTextArray,
+  stripHtml,
+} from '#lib/server/normalization.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 import { broadcast } from '#lib/server/realtime.ts';
@@ -607,6 +611,9 @@ export function commitFetchedFeedResult(options: {
   const startedAt = options.startedAt ?? Date.now();
   const supportsLifecycleColumns = hasFeedColumn('poll_suspended_reason');
 
+  const coercedTitle = coerceText(fetchResult.title) || undefined;
+  const coercedDescription = coerceText(fetchResult.description) || undefined;
+
   const updates: string[] = [];
   const values: (string | number | null)[] = [];
   if (options.migratedRedirect) {
@@ -624,13 +631,13 @@ export function commitFetchedFeedResult(options: {
       values.push(options.recordHttpStatus);
     }
   }
-  if (fetchResult.title && !options.customTitle) {
+  if (coercedTitle && !options.customTitle) {
     updates.push('title = ?');
-    values.push(fetchResult.title);
+    values.push(coercedTitle);
   }
-  if (fetchResult.description) {
+  if (coercedDescription) {
     updates.push('description = ?');
-    values.push(fetchResult.description);
+    values.push(coercedDescription);
   }
   if (fetchResult.link) {
     updates.push('site_url = ?');
@@ -1355,8 +1362,8 @@ export function commitFetchedFeedResult(options: {
     articlesFound: fetchResult.items.length,
     articlesNew,
     status: 'completed',
-    feedTitle: fetchResult.title,
-    feedDescription: fetchResult.description,
+    feedTitle: coercedTitle,
+    feedDescription: coercedDescription,
     feedLink: fetchResult.link,
     feedImageUrl: fetchResult.imageUrl,
   };

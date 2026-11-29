@@ -573,4 +573,114 @@ describe('POST /api/feeds discovery timeout budgets', () => {
     expect(db.prepare('SELECT COUNT(*) FROM feeds').pluck().get()).toBe(1);
     expect(db.prepare('SELECT COUNT(*) FROM articles').pluck().get()).toBe(1);
   });
+
+  it('creates subscriptions for RSS feeds with attributed or nested channel metadata without HTTP 500', async () => {
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const actualFetcher = await vi.importActual<
+      typeof import('#lib/server/feed/fetcher.ts')
+    >('#lib/server/feed/fetcher.ts');
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const emptyAttributedRss = `<?xml version="1.0" encoding="utf-8"?>
+      <rss version="2.0">
+        <channel>
+          <title xml:lang="en">Attributed Feed</title>
+          <description xml:lang="en"/>
+          <link href="https://example.com/attributed"/>
+          <item>
+            <guid>attr-item-1</guid>
+            <title>Attributed Item</title>
+            <link>https://example.com/attributed/1</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(emptyAttributedRss, {
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      ),
+    );
+    vi.mocked(fetchFeed).mockImplementationOnce(actualFetcher.fetchFeed);
+
+    try {
+      const firstRes = await POST({
+        locals: { sessionId: 'sess-1' },
+        request: new Request('http://localhost/api/feeds', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url: 'https://example.com/attributed.xml' }),
+        }),
+      } as Parameters<typeof POST>[0]);
+
+      expect(firstRes.status).toBe(201);
+      const firstBody = (await firstRes.json()) as {
+        feed: {
+          id: string;
+          title: string;
+          description: string;
+          site_url: string;
+        };
+      };
+      expect(firstBody.feed).toMatchObject({
+        title: 'Attributed Feed',
+        description: '',
+        site_url: 'https://example.com/attributed',
+      });
+      expect(
+        db
+          .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+          .pluck()
+          .get(firstBody.feed.id),
+      ).toBe(1);
+
+      // Defense-in-depth when fetchFeed returns raw xml2js objects directly
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        subscriptionUrl: 'https://example.com/nested-meta.xml',
+        title: { span: ['Nested', 'Feed'] } as unknown as string,
+        description: {
+          $: { 'xml:lang': 'en' },
+          p: ['First paragraph.', 'Second paragraph.'],
+        } as unknown as string,
+        link: 'https://example.com/nested',
+        items: [
+          {
+            guid: 'nested-item-1',
+            url: 'https://example.com/nested/1',
+            title: 'Nested Item',
+            categories: [],
+          },
+        ],
+      });
+
+      const secondRes = await POST({
+        locals: { sessionId: 'sess-1' },
+        request: new Request('http://localhost/api/feeds', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url: 'https://example.com/nested-meta.xml' }),
+        }),
+      } as Parameters<typeof POST>[0]);
+
+      expect(secondRes.status).toBe(201);
+      const secondBody = (await secondRes.json()) as {
+        feed: { id: string; title: string; description: string };
+      };
+      expect(secondBody.feed).toMatchObject({
+        title: 'Nested Feed',
+        description: 'First paragraph. Second paragraph.',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      dnsSpy.mockRestore();
+    }
+  });
 });
