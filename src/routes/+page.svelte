@@ -63,7 +63,7 @@
     }
     next.searchParams.delete('page');
     void goto(`${next.pathname}${next.search}`, {
-      replaceState: true,
+      replace: true,
       reset: false,
     });
   }
@@ -76,7 +76,7 @@
       currentSort,
     );
     void goto(target, {
-      replaceState: true,
+      replace: true,
       reset: false,
     });
   }

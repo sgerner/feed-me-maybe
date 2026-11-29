@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
 
   export type DiscoveredCandidateOption = {
@@ -105,6 +106,11 @@
           category: feedCategory.trim(),
         }),
       });
+
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
 
       const payload = (await response.json().catch(() => null)) as {
         error?: string;

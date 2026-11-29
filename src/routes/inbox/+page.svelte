@@ -109,7 +109,7 @@
     }
     next.searchParams.delete('page');
     void goto(`${next.pathname}${next.search}`, {
-      replaceState: true,
+      replace: true,
       reset: false,
     });
   }
@@ -118,7 +118,7 @@
     if (!data.category || unreadOnly) return;
     const target = buildCategoryStreamHref(data.category, false, currentSort);
     void goto(target, {
-      replaceState: true,
+      replace: true,
       reset: false,
     });
   }
