@@ -4,6 +4,7 @@
   import { goto, invalidate } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     applyMutationToCachedArticle,
@@ -274,7 +275,7 @@
     if (target !== current) {
       try {
         await goto(target, {
-          replaceState: true,
+          replace: true,
           reset: false,
         });
       } catch {
@@ -713,6 +714,10 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ operationId }),
       });
+      if (undoRes.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
       if (!undoRes.ok) {
         throw new Error('Could not undo this restore.');
       }
@@ -856,6 +861,10 @@
           action: 'restore',
         }),
       });
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
       if (!response.ok) {
         const message = await responseErrorMessage(
           response,

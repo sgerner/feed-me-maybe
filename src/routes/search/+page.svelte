@@ -484,7 +484,7 @@
         const current = `${pageStore.url.pathname}${pageStore.url.search}`;
         if (target !== current) {
           lastAppliedUrlSearch = params.toString() ? `?${params}` : '';
-          await goto(target, { replaceState: true, reset: false });
+          await goto(target, { replace: true, reset: false });
         }
       }
     } catch {
