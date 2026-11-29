@@ -80,6 +80,15 @@
     SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
+    clampCardSwipeOffset,
+    closeOpenOverflowMenus,
+    getCardSwipeIndicator,
+    resolveCardSwipeAction,
+    SWIPE_DIRECTION_RATIO,
+    SWIPE_INTENT_THRESHOLD,
+    type CardSwipeDirection,
+  } from '#lib/utils/article-card-ui.ts';
+  import {
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
@@ -894,7 +903,7 @@
       }
       return;
     }
-    if (key === 'h') {
+    if (key === 'h' && !savedOnly) {
       e.preventDefault();
       if (articleIds[focusedIndex]) {
         void interact(articleIds[focusedIndex], 'hide');
@@ -1097,6 +1106,8 @@
   let overflowMenuPlacements = $state<Record<string, OverflowMenuPlacement>>(
     {},
   );
+  let lastMenuPointerDownScrollTop: number | null = null;
+  let lastMenuPointerDownAt = 0;
   const overflowDismissalGuard = createOverflowMenuDismissalGuard();
 
   function markThumbnailBroken(
@@ -1150,6 +1161,7 @@
       return;
     }
 
+    closeOpenOverflowMenus(document, { except: details });
     document
       .querySelectorAll<HTMLDetailsElement>('[data-article-overflow][open]')
       .forEach((other) => {
@@ -1163,9 +1175,12 @@
     const summary = details.querySelector<HTMLElement>('summary');
     const menu = details.querySelector<HTMLElement>('[role="group"]');
     const mainContent =
-      document.getElementById('main-content') ?? scrollContainerEl;
+      document.getElementById('main-content') ??
+      scrollContainerEl ??
+      details.closest('main');
     const triggerRect = (summary ?? details).getBoundingClientRect();
-    const menuHeight = menu?.getBoundingClientRect().height || 160;
+    const menuHeight =
+      menu?.getBoundingClientRect().height || menu?.offsetHeight || 160;
     const mainRect = mainContent?.getBoundingClientRect();
 
     const placement = resolveOverflowMenuPlacement({
@@ -1567,6 +1582,18 @@
     let scrollRaf = 0;
     const onScroll = () => {
       if (isRestoringScroll) return;
+      const isStalePreTapScroll =
+        lastMenuPointerDownScrollTop !== null &&
+        performance.now() - lastMenuPointerDownAt < 100 &&
+        scrollContainerEl?.scrollTop === lastMenuPointerDownScrollTop;
+      if (!isStalePreTapScroll) {
+        lastMenuPointerDownScrollTop = null;
+        closeOpenOverflowMenus(document, { isRestoringScroll });
+        if (openOverflowArticleId !== null) {
+          openOverflowArticleId = null;
+          overflowMenuPlacements = {};
+        }
+      }
       if (scrollRaf) return;
       scrollRaf = window.requestAnimationFrame(() => {
         scrollRaf = 0;
@@ -1704,14 +1731,7 @@
   let lastSwipeTime = 0;
   let activeSwipeId = $state<string | null>(null);
   let activeSwipeOffset = $state(0);
-  let swipeDirection = $state<'none' | 'undecided' | 'horizontal' | 'vertical'>(
-    'none',
-  );
-
-  const SWIPE_INTENT_THRESHOLD = 10;
-  const SWIPE_DIRECTION_RATIO = 1.2;
-  const SWIPE_ACTION_THRESHOLD = 60;
-  const SWIPE_LONG_LEFT_THRESHOLD = 140;
+  let swipeDirection = $state<CardSwipeDirection>('none');
 
   function handlePointerDown(e: PointerEvent, articleId: string) {
     if (overflowDismissalGuard.isArmed() || !shouldStartCardSwipe(e)) {
@@ -1757,11 +1777,16 @@
 
     if (swipeDirection !== 'horizontal') return;
 
-    if (isBoostReview && dx < 0) return;
+    const nextOffset = clampCardSwipeOffset(dx, {
+      savedOnly,
+      isBoostReview,
+    });
+    if (nextOffset === 0 && activeSwipeOffset === 0) return;
 
-    const nextOffset = Math.max(-180, Math.min(180, dx * 0.8));
     if (Math.abs(activeSwipeOffset - nextOffset) > 0.5) {
-      e.preventDefault();
+      if (nextOffset !== 0) {
+        e.preventDefault();
+      }
       activeSwipeOffset = nextOffset;
     }
   }
@@ -1779,17 +1804,16 @@
     activeSwipeId = null;
 
     let triggeredAction = false;
-    if (swipeDirection === 'horizontal' && Math.abs(dx) > Math.abs(dy)) {
-      if (!isBoostReview && dx < -SWIPE_LONG_LEFT_THRESHOLD) {
-        triggeredAction = true;
-        interact(articleId, 'thumbs_down');
-      } else if (!isBoostReview && dx < -SWIPE_ACTION_THRESHOLD) {
-        triggeredAction = true;
-        interact(articleId, 'hide');
-      } else if (dx > SWIPE_ACTION_THRESHOLD) {
-        triggeredAction = true;
-        interact(articleId, 'save');
-      }
+    const action = resolveCardSwipeAction({
+      dx,
+      dy,
+      swipeDirection,
+      savedOnly,
+      isBoostReview,
+    });
+    if (action) {
+      triggeredAction = true;
+      void interact(articleId, action);
     }
 
     if (triggeredAction) {
@@ -1895,6 +1919,12 @@
       {@const isPending = Boolean(pendingArticleIds[article.id])}
       {@const swipeOffset =
         activeSwipeId === article.id ? activeSwipeOffset : 0}
+      {@const swipeIndicator = getCardSwipeIndicator({
+        swipeOffset,
+        saved: article.saved,
+        savedOnly,
+        isBoostReview,
+      })}
       {@const articleDate = article.published_at || article.fetched_at}
       {@const highlightedSummary = getHighlightedExcerpt(article)}
       {@const formattedSummary =
@@ -1908,19 +1938,12 @@
         class:overflow-visible={isOverflowOpen}
       >
         <!-- Swipe Action Indicators -->
-        {#if swipeOffset !== 0}
+        {#if swipeIndicator}
           <div
             class="pointer-events-none absolute inset-0 z-0 transition-opacity duration-200"
-            style="background: {swipeOffset > 0
-              ? 'var(--color-success-500)'
-              : !isBoostReview && swipeOffset < 0
-                ? 'var(--color-error-500)'
-                : 'transparent'}; opacity: {Math.min(
-              Math.abs(swipeOffset) / 60,
-              0.8,
-            )};"
+            style="background: {swipeIndicator.background}; opacity: {swipeIndicator.opacity};"
           >
-            {#if swipeOffset > 0}
+            {#if swipeIndicator.direction === 'right'}
               <div class="flex h-full items-center justify-start px-6">
                 <div class="flex items-center gap-2 text-white font-bold">
                   <svg
@@ -1928,25 +1951,20 @@
                     width="20"
                     height="20"
                     viewBox="0 0 24 24"
-                    fill="currentColor"
+                    fill={swipeIndicator.willUnsave ? 'none' : 'currentColor'}
                     stroke="currentColor"
                     stroke-width="2"
                     ><path
                       d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
                     /></svg
                   >
-                  Save
+                  {swipeIndicator.label}
                 </div>
               </div>
-            {/if}
-            {#if !isBoostReview && swipeOffset < 0}
+            {:else}
               <div class="flex h-full items-center justify-end px-6">
                 <div class="flex items-center gap-2 text-white font-bold">
-                  {#if swipeOffset < -SWIPE_LONG_LEFT_THRESHOLD}
-                    Dislike + Hide
-                  {:else}
-                    Hide
-                  {/if}
+                  {swipeIndicator.label}
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
                     width="20"
@@ -2178,36 +2196,38 @@
                 Keep &amp; boost
               </button>
             {:else}
-              <button
-                type="button"
-                class="card-action-btn card-action-desktop"
-                disabled={isPending}
-                onpointerdown={(e) => e.stopPropagation()}
-                onpointerup={(e) => e.stopPropagation()}
-                onclick={(e) => {
-                  e.stopPropagation();
-                  interact(article.id, 'hide');
-                }}
-                aria-label="Hide {article.title}"
-                title="Hide article (h)"
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  aria-hidden="true"
-                  ><path d="M3 6h18" /><path
-                    d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
-                  /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
+              {#if !savedOnly}
+                <button
+                  type="button"
+                  class="card-action-btn card-action-desktop"
+                  disabled={isPending}
+                  onpointerdown={(e) => e.stopPropagation()}
+                  onpointerup={(e) => e.stopPropagation()}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    interact(article.id, 'hide');
+                  }}
+                  aria-label="Hide {article.title}"
+                  title="Hide article (h)"
                 >
-                <span>Hide</span>
-              </button>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                    ><path d="M3 6h18" /><path
+                      d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+                    /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
+                  >
+                  <span>Hide</span>
+                </button>
+              {/if}
               <button
                 type="button"
                 class="card-action-btn md:mr-auto"
@@ -2311,6 +2331,11 @@
               <details
                 class="relative"
                 data-article-overflow
+                onpointerdown={() => {
+                  lastMenuPointerDownScrollTop =
+                    scrollContainerEl?.scrollTop ?? null;
+                  lastMenuPointerDownAt = performance.now();
+                }}
                 ontoggle={(e) => handleOverflowToggle(e, article.id)}
                 use:disclosureMenu={{
                   groupSelector: '[data-article-overflow]',
@@ -2348,33 +2373,35 @@
                   aria-label="Article actions"
                   style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
                 >
-                  <button
-                    type="button"
-                    class="article-menu-item md:hidden"
-                    aria-label="Hide {article.title}"
-                    disabled={isPending}
-                    onclick={(e) => {
-                      closeDisclosureMenu(e.currentTarget);
-                      interact(article.id, 'hide');
-                    }}
-                  >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      width="16"
-                      height="16"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      aria-hidden="true"
-                      ><path d="M3 6h18" /><path
-                        d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
-                      /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
+                  {#if !savedOnly}
+                    <button
+                      type="button"
+                      class="article-menu-item md:hidden"
+                      aria-label="Hide {article.title}"
+                      disabled={isPending}
+                      onclick={(e) => {
+                        closeDisclosureMenu(e.currentTarget);
+                        interact(article.id, 'hide');
+                      }}
                     >
-                    Hide
-                  </button>
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                        ><path d="M3 6h18" /><path
+                          d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+                        /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
+                      >
+                      Hide
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="article-menu-item"

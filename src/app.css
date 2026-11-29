@@ -240,6 +240,7 @@ body {
   contain-intrinsic-size: auto 180px;
 }
 
+.article-feed-grid > div:has([data-article-overflow][open]),
 .article-card-wrapper:has([data-article-overflow][open]),
 .article-card:has([data-article-overflow][open]) {
   z-index: 30;

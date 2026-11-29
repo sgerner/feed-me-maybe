@@ -1,4 +1,5 @@
-const CARD_CONTROL_SELECTOR = 'button, summary, [data-article-overflow]';
+const CARD_CONTROL_SELECTOR =
+  'button, summary, [data-article-overflow], [data-card-action-cluster]';
 const CARD_INTERACTIVE_SELECTOR =
   'a.article-card-link, a, button, summary, [data-article-overflow]';
 const OPEN_OVERFLOW_SELECTOR = '[data-article-overflow][open]';
