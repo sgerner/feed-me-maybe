@@ -285,7 +285,7 @@
     if (target !== current) {
       try {
         await goto(target, {
-          replaceState: true,
+          replace: true,
           reset: false,
         });
       } catch {
