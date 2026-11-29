@@ -80,6 +80,11 @@
     validateStreamOrigin,
     type ReaderQueuePagination,
   } from '#lib/reader-queue.ts';
+  import {
+    isUnreadOnlyStream,
+    shouldRemoveArticleFromStream,
+    shouldRemoveOfflineUpdatedArticle,
+  } from '#lib/search-query.ts';
 
   type InteractionType = TriageAction;
   type ReactionType = 'thumbs_up' | 'unthumbs_up' | 'thumbs_down' | 'boost';
@@ -123,6 +128,7 @@
     onLiveArticlesAdded,
     onLiveArticleVisibilityChanged,
     onSnapshotCountDelta,
+    unreadOnly = false,
     savedOnly = false,
     feedbackMode = 'standard',
     emptyTitle,
@@ -147,6 +153,7 @@
       visible: boolean,
     ) => void;
     onSnapshotCountDelta?: (delta: number) => void;
+    unreadOnly?: boolean;
     savedOnly?: boolean;
     feedbackMode?: 'standard' | 'boost';
     emptyTitle?: string;
@@ -159,6 +166,15 @@
   const openCachedArticle =
     getContext<(article: OfflineArticle) => Promise<void>>('openCachedArticle');
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
+  const isUnreadOnlyView = $derived(
+    isUnreadOnlyStream({
+      unreadOnly,
+      savedOnly,
+      feedbackMode,
+      pathname: pageStore.url.pathname,
+      loadMoreSearchParams,
+    }),
+  );
 
   const totalFeedsCount = $derived(
     Number(pageStore.data.totalFeeds ?? (pageStore.data.feeds?.length || 0)),
@@ -276,9 +292,25 @@
             articleId: article.id,
             type: 'read',
           });
-          articles = articles.map((item: Article) =>
-            item.id === article.id ? { ...item, read: true } : item,
-          );
+          if (isUnreadOnlyView) {
+            const wasPresent = articles.some(
+              (item: Article) => item.id === article.id,
+            );
+            articles = articles.filter(
+              (item: Article) => item.id !== article.id,
+            );
+            if (wasPresent) {
+              if (liveOnlyArticleIds.has(article.id)) {
+                onLiveArticleVisibilityChanged?.(article.id, false);
+              } else {
+                onSnapshotCountDelta?.(-1);
+              }
+            }
+          } else {
+            articles = articles.map((item: Article) =>
+              item.id === article.id ? { ...item, read: true } : item,
+            );
+          }
         }
       } catch {
         addToast('Could not queue this article as read', 'error');
@@ -647,11 +679,10 @@
     const visibleArticleIds = needsVisibilityContext
       ? getVisibleArticleContext(articleId)
       : undefined;
-    const shouldRemove =
-      (type === 'unsave' && savedOnly) ||
-      (!savedOnly &&
-        (type === 'hide' || type === 'thumbs_down' || type === 'boost')) ||
-      (type === 'read' && pageStore.url.pathname === '/inbox');
+    const shouldRemove = shouldRemoveArticleFromStream(type, {
+      unreadOnly: isUnreadOnlyView,
+      savedOnly,
+    });
     const previousRead = previousArticle?.read;
     const previousReaction = previousArticle
       ? {
@@ -1015,7 +1046,6 @@
         limit: 150,
         savedOnly,
       });
-      const unreadOnly = loadMoreSearchParams.unread === '1';
       const seen = new SvelteSet(
         articles.map((article: Article) => article.id),
       );
@@ -1023,7 +1053,7 @@
         if (seen.has(article.id)) return false;
         if (!savedOnly && !matchesOfflineVisibility(article)) return false;
         if (feedId && article.feed_id !== feedId) return false;
-        if (unreadOnly && article.read === true) return false;
+        if (isUnreadOnlyView && article.read === true) return false;
         seen.add(article.id);
         return true;
       });
@@ -1256,13 +1286,23 @@
     const handleOfflineArticleUpdated = (event: Event) => {
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
       if (!updated?.id) return;
-      const isInbox = pageStore.url.pathname === '/inbox';
       if (
-        (!savedOnly && (updated.hidden || updated.thumbs_down)) ||
-        (savedOnly && !updated.saved) ||
-        (isInbox && updated.read)
+        shouldRemoveOfflineUpdatedArticle(updated, {
+          unreadOnly: isUnreadOnlyView,
+          savedOnly,
+        })
       ) {
+        const wasPresent = articles.some(
+          (item: Article) => item.id === updated.id,
+        );
         articles = articles.filter((item: Article) => item.id !== updated.id);
+        if (wasPresent) {
+          if (liveOnlyArticleIds.has(updated.id)) {
+            onLiveArticleVisibilityChanged?.(updated.id, false);
+          } else {
+            onSnapshotCountDelta?.(-1);
+          }
+        }
       } else {
         articles = articles.map((item: Article) =>
           item.id === updated.id
