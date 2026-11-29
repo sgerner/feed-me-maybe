@@ -71,13 +71,7 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-beforeAll(async () => {
-  const parsed = parseHTML(
-    '<!doctype html><html><head></head><body></body></html>',
-  );
-  domWindow = parsed.window as unknown as Window & typeof globalThis;
-  domDocument = parsed.document as unknown as Document;
-
+function stubDomGlobals(): void {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
   stubbedGlobals = [
@@ -123,6 +117,23 @@ beforeAll(async () => {
   for (const [key, value] of stubbedGlobals) {
     vi.stubGlobal(key, value);
   }
+  if (typeof globalThis.requestAnimationFrame !== 'function') {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    );
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+  }
+}
+
+beforeAll(async () => {
+  const parsed = parseHTML(
+    '<!doctype html><html><head></head><body></body></html>',
+  );
+  domWindow = parsed.window as unknown as Window & typeof globalThis;
+  domDocument = parsed.document as unknown as Document;
+
+  const winRecord = domWindow as unknown as Record<string, unknown>;
+  stubDomGlobals();
 
   // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
   // the registered EventTarget, breaking Svelte 5's `handle_event_propagation`.
@@ -270,6 +281,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  stubDomGlobals();
   vi.clearAllMocks();
   for (const [key, value] of stubbedGlobals) {
     vi.stubGlobal(key, value);
