@@ -98,9 +98,9 @@ npm run dev            # Development server
 npm run format         # Prettier format
 
 # Local verification (matches .github/workflows/ci.yml)
-npm run lint           # Prettier and runtime-scoped ESLint
+npm run lint           # Prettier and runtime-scoped ESLint (fails on warnings)
 npm run lint:python    # Run Ruff checks for Python scripts
-npm run check          # Sync SvelteKit and type-check app, service worker, scripts, and Cloudflare worker
+npm run check          # Sync SvelteKit and type-check app, service worker, scripts, and Cloudflare worker (fails on warnings)
 npm run check:python   # Run mypy checks for Python scripts
 npm run db:generate && npm run db:migrate # Verify Drizzle scratch schema and migrations
 APP_SECRET=ci-only-test-key-not-for-production npm test  # Run Vitest and Python unit tests
@@ -123,7 +123,6 @@ docker-compose up -d
 
 ## Known Issues
 
-- svelte-check reports ~19 type warnings (non-blocking, build succeeds)
 - Interaction API FK constraint error if passed invalid article IDs
 - No rate limiting on login endpoint
 - AI settings page saves config metadata but doesn't persist API key to provider_configs table
