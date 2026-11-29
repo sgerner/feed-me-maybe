@@ -500,7 +500,7 @@ function toAsciiLowerCase(value: string): string {
   );
 }
 
-function isHtmlWhitespace(code: number): boolean {
+function isHtmlWhitespaceCode(code: number): boolean {
   return (
     code === 0x20 ||
     code === 0x09 ||
@@ -511,7 +511,7 @@ function isHtmlWhitespace(code: number): boolean {
 }
 
 function isHtmlTagBoundary(code: number): boolean {
-  return isHtmlWhitespace(code) || code === 0x2f || code === 0x3e;
+  return isHtmlWhitespaceCode(code) || code === 0x2f || code === 0x3e;
 }
 
 function parseMetaTagContent(
@@ -527,7 +527,7 @@ function parseMetaTagContent(
   while (i < len) {
     while (
       i < len &&
-      (isHtmlWhitespace(lowerTag.charCodeAt(i)) ||
+      (isHtmlWhitespaceCode(lowerTag.charCodeAt(i)) ||
         lowerTag.charCodeAt(i) === 0x2f)
     ) {
       i++;
@@ -551,7 +551,7 @@ function parseMetaTagContent(
     while (i < len) {
       const code = lowerTag.charCodeAt(i);
       if (
-        isHtmlWhitespace(code) ||
+        isHtmlWhitespaceCode(code) ||
         code === 0x2f ||
         code === 0x3d ||
         code === 0x22 ||
@@ -563,7 +563,7 @@ function parseMetaTagContent(
     }
     const attrName = lowerTag.slice(nameStart, i);
 
-    while (i < len && isHtmlWhitespace(lowerTag.charCodeAt(i))) {
+    while (i < len && isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
       i++;
     }
     if (i >= len || lowerTag.charCodeAt(i) !== 0x3d) {
@@ -571,7 +571,7 @@ function parseMetaTagContent(
     }
     i++; // consume '='
 
-    while (i < len && isHtmlWhitespace(lowerTag.charCodeAt(i))) {
+    while (i < len && isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
       i++;
     }
     if (i >= len) break;
@@ -592,7 +592,7 @@ function parseMetaTagContent(
         break;
       }
       const valueStart = i;
-      while (i < len && !isHtmlWhitespace(lowerTag.charCodeAt(i))) {
+      while (i < len && !isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
         i++;
       }
       attrValue = rawTag.slice(valueStart, i);
