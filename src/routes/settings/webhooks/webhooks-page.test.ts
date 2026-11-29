@@ -70,43 +70,41 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-const DOM_GLOBAL_KEYS = [
-  'window',
-  'document',
-  'navigator',
-  'Node',
-  'Element',
-  'HTMLElement',
-  'HTMLAudioElement',
-  'HTMLButtonElement',
-  'HTMLDivElement',
-  'HTMLFormElement',
-  'HTMLImageElement',
-  'HTMLInputElement',
-  'HTMLMediaElement',
-  'HTMLOptGroupElement',
-  'HTMLOptionElement',
-  'HTMLScriptElement',
-  'HTMLSelectElement',
-  'HTMLSourceElement',
-  'HTMLStyleElement',
-  'HTMLTemplateElement',
-  'HTMLTextAreaElement',
-  'HTMLVideoElement',
-  'SVGGElement',
-  'MutationObserver',
-  'Text',
-  'Comment',
-  'DocumentFragment',
-  'Event',
-  'CustomEvent',
-] as const;
-
-let domGlobalFallbacks: Record<string, unknown> = {};
-
-function stubDomGlobals() {
-  for (const key of DOM_GLOBAL_KEYS) {
-    vi.stubGlobal(key, domGlobalFallbacks[key]);
+function stubDomGlobals(): void {
+  const winRecord = domWindow as unknown as Record<string, unknown>;
+  const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
+  for (const key of [
+    'window',
+    'document',
+    'navigator',
+    'Node',
+    'Element',
+    'HTMLElement',
+    'HTMLAudioElement',
+    'HTMLButtonElement',
+    'HTMLDivElement',
+    'HTMLFormElement',
+    'HTMLImageElement',
+    'HTMLInputElement',
+    'HTMLMediaElement',
+    'HTMLOptGroupElement',
+    'HTMLOptionElement',
+    'HTMLScriptElement',
+    'HTMLSelectElement',
+    'HTMLSourceElement',
+    'HTMLStyleElement',
+    'HTMLTemplateElement',
+    'HTMLTextAreaElement',
+    'HTMLVideoElement',
+    'SVGGElement',
+    'MutationObserver',
+    'Text',
+    'Comment',
+    'DocumentFragment',
+    'Event',
+    'CustomEvent',
+  ]) {
+    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
   }
   if (typeof globalThis.requestAnimationFrame !== 'function') {
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
@@ -124,13 +122,6 @@ beforeAll(async () => {
   domDocument = parsed.document as unknown as Document;
 
   const winRecord = domWindow as unknown as Record<string, unknown>;
-  const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
-  domGlobalFallbacks = Object.fromEntries(
-    DOM_GLOBAL_KEYS.map((key) => [
-      key,
-      winRecord[key] ?? class extends BaseHtmlElement {},
-    ]),
-  );
   stubDomGlobals();
 
   // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
