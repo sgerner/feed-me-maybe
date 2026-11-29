@@ -6,15 +6,85 @@ from __future__ import annotations
 import email.utils
 import importlib.util
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
 import tempfile
 import unittest
 from argparse import Namespace
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
+
+
+class ExporterModule(Protocol):
+    HALF_LIFE_MS: int
+
+    def export_cohort(self, args: Namespace) -> dict[str, Any]:
+        ...
+
+    def iso_timestamp(self, epoch_ms: int | float | None) -> str | None:
+        ...
+
+    def parse_authors(self, raw_author: str) -> list[str]:
+        ...
+
+    def parse_timestamp(self, value: str) -> int:
+        ...
+
+
+class ImageEvaluatorModule(Protocol):
+    TEXT_ONLY_QUESTION_NAMES: tuple[str, ...]
+
+    def retry_at_from_header(
+        self, value: str | None, *, now_ms: int | None = None
+    ) -> int | None:
+        ...
+
+    def compute_rate_limit_delay_ms(
+        self,
+        attempt: int,
+        retry_at_ms: int | None,
+        *,
+        now_ms: int,
+        base_ms: int = ...,
+        max_ms: int = ...,
+    ) -> int:
+        ...
+
+    def api_call(
+        self,
+        *,
+        api_key: str,
+        state: Any,
+        questions: dict[str, Any],
+        question_names: tuple[str, ...],
+        image: tuple[bytes, str, str] | None,
+        backoff_base_ms: int | None = None,
+        backoff_max_ms: int | None = None,
+        max_retries: int | None = None,
+        sleep_fn: Callable[[float], None] = ...,
+        now_ms_fn: Callable[[], int] | None = None,
+        connection_factory: Callable[[], Any] | None = None,
+        retry_state: dict[str, int | None] | None = None,
+    ) -> dict[str, Any]:
+        ...
+
+    def jsonl_records(self, path: Path) -> list[dict[str, Any]]:
+        ...
+
+    def run(
+        self,
+        argv: list[str] | None = None,
+        *,
+        sleep_fn: Callable[[float], None] = ...,
+        now_ms_fn: Callable[[], int] | None = None,
+        connection_factory: Callable[[], Any] | None = None,
+        image_fetcher: Callable[[Any], tuple[bytes, str, str]] = ...,
+    ) -> int:
+        ...
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,15 +94,17 @@ BATCH_EVALUATOR_PATH = ROOT / "scripts" / "evaluate-decision-batches.ts"
 IMAGE_EVALUATOR_PATH = ROOT / "scripts" / "evaluate-decision-images.py"
 SPEC = importlib.util.spec_from_file_location("export_decision_cohort", EXPORTER_PATH)
 assert SPEC and SPEC.loader
-exporter = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(exporter)
+_exporter_module = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(_exporter_module)
+exporter: ExporterModule = _exporter_module
 
 IMAGE_SPEC = importlib.util.spec_from_file_location(
     "evaluate_decision_images", IMAGE_EVALUATOR_PATH
 )
 assert IMAGE_SPEC and IMAGE_SPEC.loader
-image_evaluator = importlib.util.module_from_spec(IMAGE_SPEC)
-IMAGE_SPEC.loader.exec_module(image_evaluator)
+_image_evaluator_module = importlib.util.module_from_spec(IMAGE_SPEC)
+IMAGE_SPEC.loader.exec_module(_image_evaluator_module)
+image_evaluator: ImageEvaluatorModule = _image_evaluator_module
 
 
 class TemporalExportTests(unittest.TestCase):
@@ -155,7 +227,7 @@ class TemporalExportTests(unittest.TestCase):
             (f"metadata-{article_id}", article_id, summary, json.dumps(topics), processed_at),
         )
 
-    def _export(self) -> dict:
+    def _export(self) -> dict[str, Any]:
         return exporter.export_cohort(
             Namespace(
                 input=str(self.db_path),
@@ -710,7 +782,7 @@ class EvaluatorMetricTests(unittest.TestCase):
             max_retries=3,
             sleep_fn=sleeps.append,
             now_ms_fn=lambda: fixed_now_ms,
-            connection_factory=lambda: FakeConnection(responses.pop(0)),  # type: ignore[return-value]
+            connection_factory=lambda: FakeConnection(responses.pop(0)),
         )
         self.assertEqual(result["status"], "ok")
         self.assertEqual(sleeps, [4.0, 9.0, 12.0])
@@ -743,10 +815,10 @@ class EvaluatorMetricTests(unittest.TestCase):
                 call_count += 1
                 return FakeConnection(FakeResponse(429, b"rate limited", {"Retry-After": "2"}))
 
-            old_key_env = image_evaluator.os.environ.get("SUBQ_API_KEY_FILE")
-            old_retries_env = image_evaluator.os.environ.get("EVAL_MAX_429_RETRIES")
-            image_evaluator.os.environ["SUBQ_API_KEY_FILE"] = str(key_path)
-            image_evaluator.os.environ["EVAL_MAX_429_RETRIES"] = "1"
+            old_key_env = os.environ.get("SUBQ_API_KEY_FILE")
+            old_retries_env = os.environ.get("EVAL_MAX_429_RETRIES")
+            os.environ["SUBQ_API_KEY_FILE"] = str(key_path)
+            os.environ["EVAL_MAX_429_RETRIES"] = "1"
             run_sleeps: list[float] = []
             try:
                 exit_code = image_evaluator.run(
@@ -769,13 +841,13 @@ class EvaluatorMetricTests(unittest.TestCase):
                 )
             finally:
                 if old_key_env is None:
-                    image_evaluator.os.environ.pop("SUBQ_API_KEY_FILE", None)
+                    os.environ.pop("SUBQ_API_KEY_FILE", None)
                 else:
-                    image_evaluator.os.environ["SUBQ_API_KEY_FILE"] = old_key_env
+                    os.environ["SUBQ_API_KEY_FILE"] = old_key_env
                 if old_retries_env is None:
-                    image_evaluator.os.environ.pop("EVAL_MAX_429_RETRIES", None)
+                    os.environ.pop("EVAL_MAX_429_RETRIES", None)
                 else:
-                    image_evaluator.os.environ["EVAL_MAX_429_RETRIES"] = old_retries_env
+                    os.environ["EVAL_MAX_429_RETRIES"] = old_retries_env
 
             self.assertEqual(exit_code, 1)
             # 3 rows * (1 initial + 1 retry) = 6 HTTP attempts; rows 4 and 5 are skipped.
