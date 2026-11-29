@@ -5,7 +5,7 @@ import {
   formatContent,
   sanitizeHtml as sanitizeContent,
 } from '../utils/format';
-import { readRetryAt } from './feed/fetcher';
+import * as fetcherModule from './feed/fetcher';
 import {
   MAX_HTML_RESPONSE_BYTES,
   SafeFetchError,
@@ -228,9 +228,15 @@ async function fetchPage(
       if (options.captureDiagnostics) {
         const retryable = isRetryablePublisherHttpStatus(status);
         const now = publisherFetchDiagnostics.getStore()?.now ?? Date.now();
-        const retryAt = retryable
-          ? readRetryAt(response.headers.get('retry-after'), now)
-          : undefined;
+        const retryAt =
+          retryable &&
+          'readRetryAt' in fetcherModule &&
+          typeof fetcherModule.readRetryAt === 'function'
+            ? fetcherModule.readRetryAt(
+                response.headers.get('retry-after'),
+                now,
+              )
+            : undefined;
         recordPublisherFailure({
           error: `HTTP error ${status}`,
           retryable,

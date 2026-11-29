@@ -514,6 +514,44 @@ describe('feed settings, refresh, and batch APIs', () => {
         )
         .all(),
     ).toEqual([]);
+
+    // Re-enabling via PATCH and batch enable restores refresh entries when prior backfill completed
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+       VALUES ('done-bf-d1', 'jev_process', 'completed', ?, 1, 4, ?, ?),
+              ('done-bf-d2', 'jev_process', 'completed', ?, 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-d1', backfill: true }),
+      now,
+      now,
+      JSON.stringify({ articleId: 'art-d2', backfill: true }),
+      now,
+      now,
+    );
+
+    const reEnableOne = await PATCH(
+      requestEvent('PATCH', { enabled: true }, { id: 'disable-one' }),
+    );
+    expect(reEnableOne.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT article_id FROM ranking_refresh_queue WHERE article_id = 'art-d1'",
+        )
+        .all(),
+    ).toEqual([{ article_id: 'art-d1' }]);
+
+    const reEnableTwo = await batchPost(
+      requestEvent('POST', { feedIds: ['disable-two'], action: 'enable' }),
+    );
+    expect(reEnableTwo.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT article_id FROM ranking_refresh_queue WHERE article_id = 'art-d2'",
+        )
+        .all(),
+    ).toEqual([{ article_id: 'art-d2' }]);
   });
 
   it('validates and saves fetch_full_text and css_selector in PATCH /api/feeds/[id] and cancels queued crawl jobs on disable, clear, or delete', async () => {

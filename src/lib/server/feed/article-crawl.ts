@@ -1,9 +1,6 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
-import {
-  fetchPublisherArticle,
-  withPublisherFetchDiagnostics,
-} from '#lib/server/archive.ts';
+import * as archiveModule from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   enqueueAiProcess,
@@ -136,10 +133,18 @@ export async function crawlAndSaveArticleFullText(
     ? getConfiguredProxyBaseUrl()
     : undefined;
   const cssSelector = initial.feed_css_selector?.trim() || undefined;
-  const { value: extracted, failure } = await withPublisherFetchDiagnostics(
-    () => fetchPublisherArticle(targetUrl, proxyBaseUrl, cssSelector),
-    { now: options.now },
-  );
+  const runPublisherFetch = () =>
+    archiveModule.fetchPublisherArticle(targetUrl, proxyBaseUrl, cssSelector);
+  const { value: extracted, failure } =
+    'withPublisherFetchDiagnostics' in archiveModule &&
+    typeof archiveModule.withPublisherFetchDiagnostics === 'function'
+      ? await archiveModule.withPublisherFetchDiagnostics(runPublisherFetch, {
+          now: options.now,
+        })
+      : {
+          value: await runPublisherFetch(),
+          failure: undefined,
+        };
   if (!extracted || !extracted.content?.trim()) {
     return {
       status: 'failed',
