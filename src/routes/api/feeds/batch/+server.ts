@@ -1,11 +1,10 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import {
-  backfillUnreadFeedWork,
   cancelQueuedArticleWorkForFeeds,
   deleteJobsForFeeds,
-  enqueueFeedFetch,
 } from '#lib/server/feed/job-queue.ts';
+import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
@@ -98,16 +97,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           `,
           )
           .run(now, ...feedIds);
-        for (const row of disabledRows) {
-          enqueueFeedFetch(row.id, { force: true, now });
-        }
-        if (disabledRows.length > 0) {
-          backfillUnreadFeedWork(
-            disabledRows.map((row) => row.id),
-            { now },
-          );
-        }
-        shouldWakePoller = disabledRows.length > 0;
+        const resumedFeedIds = disabledRows.map((row) => row.id);
+        reconcileResumedFeeds(resumedFeedIds, { now, db });
+        shouldWakePoller = resumedFeedIds.length > 0;
         return result.changes;
       }
 

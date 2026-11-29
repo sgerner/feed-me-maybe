@@ -12,13 +12,13 @@ import { validateCssSelector } from '#lib/server/archive.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
-  backfillUnreadFeedWork,
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
   deleteJobsForFeeds,
   enqueueFeedFetch,
   FEED_FETCH_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
+import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { scheduleNextPoll, wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -334,6 +334,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             `UPDATE jobs SET status = 'completed', completed_at = ?
             WHERE type = ? AND status = 'queued' AND json_extract(payload, '$.feedId') = ?`,
           ).run(now, FEED_FETCH_JOB_TYPE, params.id);
+          if (reEnabled && nextEnabled) {
+            reconcileResumedFeeds([params.id], {
+              now,
+              db,
+              enqueueFetch: false,
+            });
+          }
           if (
             nextEnabled &&
             (!validatedUrlResult || validatedUrlResult.items.length === 0)
@@ -344,11 +351,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               now,
             });
           }
-        } else if ((useProxyChanged || reEnabled) && nextEnabled) {
+        } else if (reEnabled && nextEnabled) {
+          reconcileResumedFeeds([params.id], { now, db });
+        } else if (useProxyChanged && nextEnabled) {
           enqueueFeedFetch(params.id, { force: true, now });
-        }
-        if (reEnabled && nextEnabled) {
-          backfillUnreadFeedWork([params.id], { now });
         }
         return result.changes;
       })
