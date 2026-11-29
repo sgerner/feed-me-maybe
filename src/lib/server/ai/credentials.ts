@@ -7,6 +7,10 @@ export function isCredentialKey(name: string): boolean {
   return name === 'apiKey' || CREDENTIAL_KEY_PATTERN.test(name);
 }
 
+export function isNamedCredentialKey(name: string): boolean {
+  return name !== 'apiKey' && CREDENTIAL_KEY_PATTERN.test(name);
+}
+
 export function decryptProviderCredentials(
   encrypted: string | null | undefined,
   nonce: string | null | undefined,
@@ -37,14 +41,14 @@ export function resolveCanonicalCredential(
   requiredEnvVars: readonly string[] = [],
 ): { key: string; value: string } | null {
   for (const name of requiredEnvVars) {
-    if (name !== 'apiKey' && isCredentialKey(name)) {
+    if (isNamedCredentialKey(name)) {
       const value = credentials[name]?.trim();
       if (value) return { key: name, value };
     }
   }
 
   for (const name of Object.keys(credentials)) {
-    if (name !== 'apiKey' && isCredentialKey(name)) {
+    if (isNamedCredentialKey(name)) {
       const value = credentials[name]?.trim();
       if (value) return { key: name, value };
     }
@@ -67,22 +71,30 @@ export function resolveProviderApiKey(
 
 export function mergeProviderCredentials(
   existingCredentials: Record<string, string>,
-  incomingConfig: Record<string, string>,
+  incomingConfig: Record<string, unknown>,
   requiredEnvVars: readonly string[] = [],
 ): Record<string, string> {
+  const sanitizedIncoming = Object.fromEntries(
+    Object.entries(incomingConfig)
+      .filter(
+        ([, value]) => typeof value === 'string' && value.trim().length > 0,
+      )
+      .map(([key, value]) => [key, String(value).trim()]),
+  );
+
   const nonSecretEntries = Object.fromEntries(
-    Object.entries({ ...existingCredentials, ...incomingConfig })
+    Object.entries({ ...existingCredentials, ...sanitizedIncoming })
       .filter(
         ([key, value]) => !isCredentialKey(key) && value.trim().length > 0,
       )
       .map(([key, value]) => [key, value.trim()]),
   );
 
-  const preferredEnvKey = requiredEnvVars.find(
-    (name) => name !== 'apiKey' && isCredentialKey(name),
+  const preferredEnvKey = requiredEnvVars.find((name) =>
+    isNamedCredentialKey(name),
   );
   const incomingCredential = resolveCanonicalCredential(
-    incomingConfig,
+    sanitizedIncoming,
     requiredEnvVars,
   );
   if (incomingCredential) {

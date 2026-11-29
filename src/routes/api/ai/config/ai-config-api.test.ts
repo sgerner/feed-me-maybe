@@ -1,5 +1,7 @@
+import dns from 'node:dns/promises';
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -9,50 +11,106 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
-vi.mock('#lib/server/ai/models-dev.ts', () => ({
-  getProvider: vi.fn(async (id: string) => {
+const { defaultGetProvider } = vi.hoisted(() => ({
+  defaultGetProvider: async (id: string) => {
     if (id === 'test-provider') {
       return {
         id,
-        baseUrl: 'https://1.1.1.1/v1',
+        name: 'Test Provider',
+        baseUrl: 'https://api.test-provider.example/v1',
         requiredEnvVars: ['TEST_API_KEY'],
-        models: [{ id: 'test-model' }, { id: 'test-model-v2' }],
+        models: [
+          {
+            id: 'test-model',
+            name: 'Test Model',
+            contextWindow: 16_000,
+            inputPrice: 0,
+            outputPrice: 0,
+          },
+          {
+            id: 'test-model-v2',
+            name: 'Test Model v2',
+            contextWindow: 16_000,
+            inputPrice: 0,
+            outputPrice: 0,
+          },
+        ],
       };
     }
     if (id === 'openrouter') {
       return {
         id,
+        name: 'OpenRouter',
         baseUrl: 'https://openrouter.ai/api/v1',
         requiredEnvVars: ['OPENROUTER_API_KEY'],
-        models: [{ id: 'openrouter/auto' }],
+        models: [
+          {
+            id: 'openrouter/auto',
+            name: 'OpenRouter Auto',
+            contextWindow: 128_000,
+            inputPrice: 0,
+            outputPrice: 0,
+          },
+        ],
       };
     }
     if (id === 'deepseek') {
       return {
         id,
+        name: 'DeepSeek',
         baseUrl: 'https://8.8.8.8/v1',
         requiredEnvVars: ['DEEPSEEK_API_KEY'],
-        models: [{ id: 'deepseek-chat' }],
+        models: [
+          {
+            id: 'deepseek-chat',
+            name: 'DeepSeek Chat',
+            contextWindow: 64_000,
+            inputPrice: 0,
+            outputPrice: 0,
+          },
+        ],
       };
     }
     if (id === 'generic-provider') {
       return {
         id,
+        name: 'Generic Provider',
         baseUrl: 'https://1.0.0.1/v1',
         requiredEnvVars: [],
-        models: [{ id: 'generic-model' }],
+        models: [
+          {
+            id: 'generic-model',
+            name: 'Generic Model',
+            contextWindow: 16_000,
+            inputPrice: 0,
+            outputPrice: 0,
+          },
+        ],
       };
     }
     if (id === 'multi-field') {
       return {
         id,
+        name: 'Multi Field',
         baseUrl: 'https://8.8.4.4/v1',
         requiredEnvVars: ['PRIMARY_API_KEY', 'SECONDARY_API_KEY', 'ORG_ID'],
-        models: [{ id: 'multi-model' }],
+        models: [
+          {
+            id: 'multi-model',
+            name: 'Multi Model',
+            contextWindow: 16_000,
+            inputPrice: 0,
+            outputPrice: 0,
+          },
+        ],
       };
     }
     return undefined;
-  }),
+  },
+}));
+
+vi.mock('#lib/server/ai/models-dev.ts', () => ({
+  getProvider: vi.fn(defaultGetProvider),
 }));
 
 vi.mock('#lib/server/network.ts', async (importOriginal) => {
@@ -75,13 +133,23 @@ describe('AI configuration API', () => {
     testDb = createTestDb('feed-me-maybe-ai-config-api-');
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
     testDb.reset();
     testDb.db
       .prepare(
         "DELETE FROM app_settings WHERE key IN ('ai_enabled', 'ai_config_revision', 'provider_cooldown_ai_process')",
       )
       .run();
+    const { getProvider } = await import('#lib/server/ai/models-dev.ts');
+    vi.mocked(getProvider).mockImplementation(defaultGetProvider);
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   afterAll(() => {
@@ -560,6 +628,15 @@ describe('AI configuration API', () => {
       ),
     ).toEqual({ TEST_API_KEY: 'sk-rotated-v2' });
 
+    // GET /api/ai/config never exposes decrypted credentials
+    const getPayload = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(JSON.stringify(getPayload)).not.toContain('sk-rotated-v2');
+    expect(JSON.stringify(getPayload)).not.toContain('sk-legacy-plaintext');
+
     // Blank save changing model preserves rotated credential
     const blankSave = await post({
       providerId: 'test-provider',
@@ -731,5 +808,123 @@ describe('AI configuration API', () => {
     // Repeated clear when already empty -> stays revision 6
     await post({ clear: true });
     expect(getAiConfigRevision(db)).toBe(6);
+  });
+
+  it('preserves custom_base_url when customBaseUrl is omitted and clears it when empty string is sent', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const created = await post({
+      providerId: 'test-provider',
+      modelId: 'local-llama:8b',
+      config: { TEST_API_KEY: 'sk-initial' },
+      customBaseUrl: 'http://127.0.0.1:11434/v1',
+    });
+    expect(created.status).toBe(200);
+
+    // Partial update rotating key / changing custom model without re-sending customBaseUrl
+    const partialUpdate = await post({
+      providerId: 'test-provider',
+      modelId: 'local-qwen:14b',
+      config: { TEST_API_KEY: 'sk-rotated' },
+    });
+    expect(partialUpdate.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT model_id, custom_base_url FROM provider_configs WHERE enabled = 1',
+        )
+        .get(),
+    ).toEqual({
+      model_id: 'local-qwen:14b',
+      custom_base_url: 'http://127.0.0.1:11434/v1',
+    });
+
+    // Clearing customBaseUrl with "" resets custom_base_url to null
+    const clearedUrl = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: {},
+      customBaseUrl: '',
+    });
+    expect(clearedUrl.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT model_id, custom_base_url FROM provider_configs WHERE enabled = 1',
+        )
+        .get(),
+    ).toEqual({
+      model_id: 'test-model',
+      custom_base_url: null,
+    });
+  });
+
+  it('accepts valid updates for saved providers and custom endpoints during cold-cache catalog outages while enforcing SSRF', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getProvider } = await import('#lib/server/ai/models-dev.ts');
+    const { assertPublicNetworkUrl, SafeFetchError } =
+      await import('#lib/server/network.ts');
+    const { decryptProviderCredentials } =
+      await import('#lib/server/ai/credentials.ts');
+    const db = getDb();
+
+    // Save initial provider while catalog is reachable
+    const initial = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-before-outage' },
+    });
+    expect(initial.status).toBe(200);
+
+    // Simulate cold-cache catalog outage
+    vi.mocked(getProvider).mockRejectedValue(
+      new Error('Failed to fetch models.dev'),
+    );
+
+    // Rejects brand-new unknown provider without custom endpoint during outage
+    const unsavedNoUrl = await post({
+      providerId: 'unsaved-provider',
+      modelId: 'some-model',
+      config: { apiKey: 'sk-unsaved' },
+    });
+    expect(unsavedNoUrl.status).toBe(400);
+
+    // Enforces SSRF check during outage
+    vi.mocked(assertPublicNetworkUrl).mockRejectedValueOnce(
+      new SafeFetchError('Private network host blocked', 'private_network'),
+    );
+    const ssrfBlocked = await post({
+      providerId: 'test-provider',
+      modelId: 'local-llama:8b',
+      config: { apiKey: 'sk-outage-key' },
+      customBaseUrl: 'https://internal.private.example/v1',
+    });
+    expect(ssrfBlocked.status).toBe(400);
+
+    // Accepts credential + custom endpoint update on saved provider during outage
+    const outageUpdate = await post({
+      providerId: 'test-provider',
+      modelId: 'local-llama:8b',
+      config: { apiKey: 'sk-rotated-during-outage' },
+      customBaseUrl: 'http://localhost:11434/v1/',
+    });
+    expect(outageUpdate.status).toBe(200);
+
+    const row = db
+      .prepare(
+        'SELECT model_id, custom_base_url, api_key_encrypted, api_key_nonce FROM provider_configs WHERE enabled = 1',
+      )
+      .get() as {
+      model_id: string;
+      custom_base_url: string | null;
+      api_key_encrypted: string;
+      api_key_nonce: string;
+    };
+    expect(row.model_id).toBe('local-llama:8b');
+    expect(row.custom_base_url).toBe('http://localhost:11434/v1');
+    expect(
+      decryptProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
+    ).toEqual({ apiKey: 'sk-rotated-during-outage' });
   });
 });

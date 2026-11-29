@@ -56,17 +56,19 @@ export async function getConfiguredAiClient() {
   const providerInfo = await getProvider(config.provider_id).catch(
     () => undefined,
   );
-  if (!providerInfo && !config.custom_base_url) return null;
+  const customBaseUrl = config.custom_base_url?.trim() || '';
+  const baseUrl = customBaseUrl || providerInfo?.baseUrl || '';
+  if (!baseUrl) return null;
+
   const modelInfo = providerInfo?.models.find(
     (model) => model.id === config.model_id,
   );
-  const baseUrl = config.custom_base_url || providerInfo?.baseUrl;
   const apiKey = resolveProviderApiKey(
     decryptedConfig,
     providerInfo?.requiredEnvVars ?? [],
   );
 
-  if (!apiKey || !baseUrl) return null;
+  if (!apiKey) return null;
 
   return createAiClient({
     baseUrl,

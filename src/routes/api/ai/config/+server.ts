@@ -244,20 +244,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
 
-  const rawCustomBaseUrl =
-    typeof customBaseUrl === 'string' ? customBaseUrl.trim() : '';
-  const provider = await getProvider(providerIdValue);
-  if (!provider) {
-    return Response.json(
-      {
-        error: rawCustomBaseUrl
-          ? 'Enter a valid model ID for the selected provider.'
-          : 'Select a supported text chat model and provider.',
-      },
-      { status: 400 },
-    );
-  }
-
   const db = getDb();
   const allConfigRows = db
     .prepare(
@@ -276,6 +262,25 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     api_key_nonce: string | null;
   }>;
   const previousActive = allConfigRows.find((row) => row.enabled === 1);
+  const existingRows = allConfigRows.filter(
+    (row) => row.provider_id === providerIdValue,
+  );
+  const existing =
+    existingRows.find((row) =>
+      hasProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
+    ) ?? existingRows[0];
+
+  let provider;
+  let catalogUnavailable = false;
+  try {
+    provider = await getProvider(providerIdValue);
+  } catch {
+    provider = undefined;
+    catalogUnavailable = true;
+  }
+
+  const rawCustomBaseUrl =
+    typeof customBaseUrl === 'string' ? customBaseUrl.trim() : '';
   const normalizeComparableUrl = (value: string | null | undefined) =>
     (value ?? '').trim().replace(/\/+$/, '');
   const isCrossProviderSwitch = Boolean(
@@ -289,8 +294,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         normalizeComparableUrl(row.custom_base_url) ===
           normalizeComparableUrl(rawCustomBaseUrl),
     );
-  const isCatalogModel = provider.models.some(
-    (model) => model.id === modelIdValue,
+  const isCatalogModel = Boolean(
+    provider?.models.some((model) => model.id === modelIdValue),
   );
   const stripUnconfirmedCrossProviderUrl =
     rawCustomBaseUrl.length > 0 &&
@@ -301,19 +306,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const effectiveCustomBaseUrl = stripUnconfirmedCrossProviderUrl
     ? ''
     : rawCustomBaseUrl;
-  const isCustomModel = effectiveCustomBaseUrl.length > 0;
-  if (isCustomModel ? !isValidCustomModelId(modelIdValue) : !isCatalogModel) {
-    return Response.json(
-      {
-        error: isCustomModel
-          ? 'Enter a valid model ID for the selected provider.'
-          : 'Select a supported text chat model and provider.',
-      },
-      { status: 400 },
-    );
-  }
 
-  let validatedBaseUrl: string | null = null;
+  let validatedBaseUrl: string | null =
+    customBaseUrl === undefined && !isCrossProviderSwitch
+      ? (existing?.custom_base_url ?? null)
+      : null;
   if (effectiveCustomBaseUrl) {
     let parsedCustomUrl: URL;
     try {
@@ -361,6 +358,34 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
   }
 
+  const isCustomModel = Boolean(validatedBaseUrl);
+  const canUseWithoutCatalogProvider = Boolean(
+    isCustomModel || (catalogUnavailable && existing),
+  );
+  const isModelValid =
+    isCustomModel || (catalogUnavailable && !provider && Boolean(existing))
+      ? isValidCustomModelId(modelIdValue)
+      : Boolean(
+          provider &&
+          (provider.models.some((model) => model.id === modelIdValue) ||
+            (existing &&
+              !existing.custom_base_url &&
+              existing.model_id === modelIdValue &&
+              isValidCustomModelId(modelIdValue))),
+        );
+
+  if ((!provider && !canUseWithoutCatalogProvider) || !isModelValid) {
+    return Response.json(
+      {
+        error:
+          isCustomModel || (catalogUnavailable && Boolean(existing))
+            ? 'Enter a valid model ID for the selected provider.'
+            : 'Select a supported text chat model and provider.',
+      },
+      { status: 400 },
+    );
+  }
+
   const safeConfig = Object.fromEntries(
     Object.entries((config || {}) as Record<string, unknown>)
       .filter(
@@ -369,14 +394,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       .map(([key, value]) => [key, String(value).trim()]),
   );
 
-  const existingRows = allConfigRows.filter(
-    (row) => row.provider_id === providerIdValue,
-  );
-  const existing =
-    existingRows.find((row) =>
-      hasProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
-    ) ?? existingRows[0];
-
   const existingCredentials = decryptProviderCredentials(
     existing?.api_key_encrypted,
     existing?.api_key_nonce,
@@ -384,7 +401,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const credentialsToStore = mergeProviderCredentials(
     existingCredentials,
     safeConfig,
-    provider.requiredEnvVars,
+    provider?.requiredEnvVars ?? [],
   );
   if (Object.keys(credentialsToStore).length === 0) {
     return Response.json(
