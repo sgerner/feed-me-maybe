@@ -102,6 +102,7 @@ export default [
       'src/lib/stores/**/*.js',
       'src/lib/feeds.ts',
       'src/lib/utils/disclosure-menu.ts',
+      'src/lib/utils/focus.ts',
       'src/lib/utils/keyboard-shortcuts.ts',
       'src/lib/offline/sync.ts',
       'src/lib/offline/index.ts',
