@@ -86,15 +86,15 @@ async function fetchPage(
 
 const MAX_ROOT_HTML_TAG_LENGTH = 4096;
 
-function isHtmlWhitespace(ch: string): boolean {
-  return isHtmlWhitespaceCode(ch.charCodeAt(0));
+function isHtmlWhitespaceChar(ch: string): boolean {
+  return ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\f';
 }
 
 function findRootHtmlTagStart(html: string): number {
   let i = html.charCodeAt(0) === 0xfeff ? 1 : 0;
 
   while (i < html.length) {
-    while (i < html.length && isHtmlWhitespace(html[i])) {
+    while (i < html.length && isHtmlWhitespaceChar(html[i])) {
       i++;
     }
     if (i >= html.length) {
@@ -121,7 +121,7 @@ function findRootHtmlTagStart(html: string): number {
 
     if (html.slice(i, i + 9).toLowerCase() === '<!doctype') {
       const next = html[i + 9];
-      if (next === '>' || (next !== undefined && isHtmlWhitespace(next))) {
+      if (next === '>' || (next !== undefined && isHtmlWhitespaceChar(next))) {
         const doctypeEnd = html.indexOf('>', i + 9);
         if (doctypeEnd === -1) {
           return -1;
@@ -139,7 +139,7 @@ function findRootHtmlTagStart(html: string): number {
     if (
       boundary === '>' ||
       boundary === '/' ||
-      (boundary !== undefined && isHtmlWhitespace(boundary))
+      (boundary !== undefined && isHtmlWhitespaceChar(boundary))
     ) {
       return i;
     }
@@ -244,7 +244,7 @@ export function hasRootHtmlBackgroundColor(
   while (pos < tagEnd) {
     while (
       pos < tagEnd &&
-      (isHtmlWhitespace(tagSlice[pos]) || tagSlice[pos] === '/')
+      (isHtmlWhitespaceChar(tagSlice[pos]) || tagSlice[pos] === '/')
     ) {
       pos++;
     }
@@ -255,7 +255,7 @@ export function hasRootHtmlBackgroundColor(
     const nameStart = pos;
     while (
       pos < tagEnd &&
-      !isHtmlWhitespace(tagSlice[pos]) &&
+      !isHtmlWhitespaceChar(tagSlice[pos]) &&
       tagSlice[pos] !== '=' &&
       tagSlice[pos] !== '/'
     ) {
@@ -263,7 +263,7 @@ export function hasRootHtmlBackgroundColor(
     }
     const attrName = tagSlice.slice(nameStart, pos).toLowerCase();
 
-    while (pos < tagEnd && isHtmlWhitespace(tagSlice[pos])) {
+    while (pos < tagEnd && isHtmlWhitespaceChar(tagSlice[pos])) {
       pos++;
     }
 
@@ -272,7 +272,7 @@ export function hasRootHtmlBackgroundColor(
     }
     pos++;
 
-    while (pos < tagEnd && isHtmlWhitespace(tagSlice[pos])) {
+    while (pos < tagEnd && isHtmlWhitespaceChar(tagSlice[pos])) {
       pos++;
     }
     if (pos >= tagEnd) {
@@ -291,7 +291,7 @@ export function hasRootHtmlBackgroundColor(
       pos = closeQuote + 1;
     } else {
       const valueStart = pos;
-      while (pos < tagEnd && !isHtmlWhitespace(tagSlice[pos])) {
+      while (pos < tagEnd && !isHtmlWhitespaceChar(tagSlice[pos])) {
         pos++;
       }
       attrValue = tagSlice.slice(valueStart, pos);
@@ -411,7 +411,7 @@ function toAsciiLowerCase(value: string): string {
   );
 }
 
-function isHtmlWhitespaceCode(code: number): boolean {
+function isHtmlWhitespace(code: number): boolean {
   return (
     code === 0x20 ||
     code === 0x09 ||
@@ -422,7 +422,7 @@ function isHtmlWhitespaceCode(code: number): boolean {
 }
 
 function isHtmlTagBoundary(code: number): boolean {
-  return isHtmlWhitespaceCode(code) || code === 0x2f || code === 0x3e;
+  return isHtmlWhitespace(code) || code === 0x2f || code === 0x3e;
 }
 
 function parseMetaTagContent(
@@ -438,7 +438,7 @@ function parseMetaTagContent(
   while (i < len) {
     while (
       i < len &&
-      (isHtmlWhitespaceCode(lowerTag.charCodeAt(i)) ||
+      (isHtmlWhitespace(lowerTag.charCodeAt(i)) ||
         lowerTag.charCodeAt(i) === 0x2f)
     ) {
       i++;
@@ -462,7 +462,7 @@ function parseMetaTagContent(
     while (i < len) {
       const code = lowerTag.charCodeAt(i);
       if (
-        isHtmlWhitespaceCode(code) ||
+        isHtmlWhitespace(code) ||
         code === 0x2f ||
         code === 0x3d ||
         code === 0x22 ||
@@ -474,7 +474,7 @@ function parseMetaTagContent(
     }
     const attrName = lowerTag.slice(nameStart, i);
 
-    while (i < len && isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
+    while (i < len && isHtmlWhitespace(lowerTag.charCodeAt(i))) {
       i++;
     }
     if (i >= len || lowerTag.charCodeAt(i) !== 0x3d) {
@@ -482,7 +482,7 @@ function parseMetaTagContent(
     }
     i++; // consume '='
 
-    while (i < len && isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
+    while (i < len && isHtmlWhitespace(lowerTag.charCodeAt(i))) {
       i++;
     }
     if (i >= len) break;
@@ -503,7 +503,7 @@ function parseMetaTagContent(
         break;
       }
       const valueStart = i;
-      while (i < len && !isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
+      while (i < len && !isHtmlWhitespace(lowerTag.charCodeAt(i))) {
         i++;
       }
       attrValue = rawTag.slice(valueStart, i);
