@@ -224,4 +224,156 @@ describe('archive fetching safety and challenge detection', () => {
     expect(ssrfBlocked).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('extracts case-insensitive <meta> and <title> metadata across attribute orderings and edge cases', async () => {
+    const body = 'Readable paragraph sentence. '.repeat(24);
+
+    // Uppercase <META>, whitespace around '=', content before property/name, and skipping empty content
+    const metaEdgeCasesHtml = `<!doctype html>
+      <html>
+        <head>
+          <metadata property="og:title" content="Ignored Non-Meta Tag">
+          <meta property="og:title" content="">
+          <meta property="og:title" content="   ">
+          <META CONTENT="  İstanbul &amp; Beyond  " PROPERTY = "OG:TITLE" />
+          <meta name="og:image" content="">
+          <meta content = '/images/cover.png' name = 'og:image'>
+          <title>Fallback Head Title</title>
+        </head>
+        <body>
+          <article class="story"><p>${body}</p></article>
+        </body>
+      </html>`;
+
+    const selectorResult = extractWithCssSelector(
+      metaEdgeCasesHtml,
+      'https://93.184.216.34/posts/edge',
+      '.story',
+    );
+    expect(selectorResult?.title).toBe('İstanbul & Beyond');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(metaEdgeCasesHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const publisherResult = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/edge',
+      undefined,
+      '.story',
+    );
+    expect(publisherResult?.title).toBe('İstanbul & Beyond');
+    expect(publisherResult?.imageUrl).toBe(
+      'https://93.184.216.34/images/cover.png',
+    );
+
+    // Case-insensitive <TITLE>, ignoring <title-banner>, stripping nested tags, and preserving unclosed '<'
+    const uppercaseTitleHtml = `<!doctype html>
+      <html>
+        <head>
+          <title-banner>Ignored Banner</title-banner>
+          <TITLE lang="en">  <span>Breaking &quot;Story&quot;</span>&lt;2026&gt; </TITLE>
+        </head>
+        <body>
+          <article class="story"><p>${body}</p></article>
+        </body>
+      </html>`;
+    const titleResult = extractWithCssSelector(
+      uppercaseTitleHtml,
+      'https://93.184.216.34/posts/title',
+      '.story',
+    );
+    expect(titleResult?.title).toBe('Breaking "Story" <2026>');
+
+    // Single-quoted attributes and unclosed quote in an earlier <meta> tag falling through to a valid later <meta> tag
+    const singleQuoteAndBrokenPriorMetaHtml = `<!doctype html>
+      <html>
+        <head>
+          <meta property='og:title' content="unclosed quote in first tag>
+          <meta property='og:title' content='Single Quoted Title'>
+          <!-- " -->
+        </head>
+        <body>
+          <article class="story"><p>${body}</p></article>
+        </body>
+      </html>`;
+    const singleQuoteResult = extractWithCssSelector(
+      singleQuoteAndBrokenPriorMetaHtml,
+      'https://93.184.216.34/posts/single-quote',
+      '.story',
+    );
+    expect(singleQuoteResult?.title).toBe('Single Quoted Title');
+  });
+
+  it('parses malformed unclosed <meta>, quote, and <title> HTML in linear time (< 200ms)', async () => {
+    const body = 'Readable paragraph sentence. '.repeat(24);
+    const unclosedMetaHtml =
+      `<!doctype html><html><body><article><h1>Story</h1><p>${body}</p></article></body></html><!-- ` +
+      '<meta '.repeat(40_000);
+    const unclosedQuoteHtml =
+      `<!doctype html><html><head><meta property='og:image' ` +
+      'content="a '.repeat(40_000) +
+      `></head><body><article><h1>Story</h1><p>${body}</p></article></body></html>`;
+    const unclosedTitleHtml =
+      `<!doctype html><html><body><article><h1>Story</h1><p>${body}</p></article></body></html><!-- ` +
+      '<title>'.repeat(40_000);
+    const unclosedTagInTitleHtml =
+      `<!doctype html><html><head><title>Story ` +
+      '<'.repeat(40_000) +
+      `</title></head><body><article><h1>Story</h1><p>${body}</p></article></body></html>`;
+
+    // Warm up HTML parser & Readability once before measuring per-input runtime
+    extractWithCssSelector(
+      `<!doctype html><html><body><article><p>${body}</p></article></body></html>`,
+      'https://93.184.216.34/warmup',
+      'article',
+    );
+
+    for (const html of [
+      unclosedMetaHtml,
+      unclosedQuoteHtml,
+      unclosedTitleHtml,
+      unclosedTagInTitleHtml,
+    ]) {
+      const selectorStart = performance.now();
+      const selectorExtracted = extractWithCssSelector(
+        html,
+        'https://93.184.216.34/story',
+        'article',
+      );
+      const selectorElapsedMs = performance.now() - selectorStart;
+
+      expect(selectorExtracted?.content).toContain(
+        'Readable paragraph sentence.',
+      );
+      expect(selectorElapsedMs).toBeLessThan(200);
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async () =>
+            new Response(html, {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            }),
+        ),
+      );
+
+      const publisherStart = performance.now();
+      const publisherExtracted = await fetchPublisherArticle(
+        'https://93.184.216.34/story',
+      );
+      const publisherElapsedMs = performance.now() - publisherStart;
+
+      expect(publisherExtracted?.content).toContain(
+        'Readable paragraph sentence.',
+      );
+      expect(publisherElapsedMs).toBeLessThan(200);
+    }
+  });
 });
