@@ -8,6 +8,7 @@
   "include": [
     "src/**/*.ts",
     "src/**/*.svelte",
+    "static/**/*.js",
     "scripts/**/*.js",
     "scripts/**/*.mjs",
     "scripts/**/*.ts",
