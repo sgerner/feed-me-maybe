@@ -6,6 +6,7 @@ import {
   deleteJobsForFeeds,
   enqueueFeedFetch,
 } from '#lib/server/feed/job-queue.ts';
+import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
@@ -89,7 +90,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             `SELECT id FROM feeds WHERE id IN (${placeholders}) AND enabled = 0`,
           )
           .all(...feedIds) as Array<{ id: string }>;
-        queuedCount = disabledRows.length;
         if (disabledRows.length === 0) {
           return 0;
         }
@@ -106,10 +106,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           `,
           )
           .run(now, ...feedIds);
-        for (const row of disabledRows) {
-          enqueueFeedFetch(row.id, { force: true, resetAttempts: true, now });
-        }
-        shouldWakePoller = result.changes > 0;
+        const resumedFeedIds = disabledRows.map((row) => row.id);
+        reconcileResumedFeeds(resumedFeedIds, { now, db });
+        shouldWakePoller = resumedFeedIds.length > 0;
         return result.changes;
       }
 
