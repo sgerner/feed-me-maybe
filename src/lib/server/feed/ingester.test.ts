@@ -964,7 +964,218 @@ describe('feed ingester identity and duplicate handling', () => {
     ]);
   });
 
+  it('deduplicates Atom entries whose href attributes contain XML-escaped utm_* parameters', async () => {
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const actualFetcher =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-atom-utm', 'https://example.com/atom.xml', 'rss', now, now);
+
+    const pollOneXml = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Atom Dedup</title>
+        <entry>
+          <id>urn:entry:poll-1</id>
+          <title>Shared Story</title>
+          <link href="https://example.com/story?id=7&amp;utm_source=atom&amp;utm_medium=feed&amp;lang=en"/>
+          <summary type="text/html">&lt;p&gt;Initial summary&lt;/p&gt;</summary>
+        </entry>
+      </feed>`;
+    const pollTwoXml = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Atom Dedup</title>
+        <entry>
+          <id>urn:entry:poll-2</id>
+          <title>Shared Story</title>
+          <link href="https://example.com/story?lang=en&amp;id=7&amp;utm_campaign=repost"/>
+          <summary type="application/xhtml+xml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Initial summary</p></div></summary>
+        </entry>
+      </feed>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(pollOneXml, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(pollTwoXml, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+    );
+    vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
+
+    try {
+      const first = await ingestFeed({ feedId: 'feed-atom-utm' });
+      expect(first.success).toBe(true);
+      expect(first.articlesNew).toBe(1);
+
+      const second = await ingestFeed({ feedId: 'feed-atom-utm' });
+      expect(second.success).toBe(true);
+      expect(second.articlesNew).toBe(0);
+
+      const rows = db
+        .prepare('SELECT url, summary FROM articles WHERE feed_id = ?')
+        .all('feed-atom-utm') as Array<{ url: string; summary: string }>;
+      expect(rows).toEqual([
+        {
+          url: 'https://example.com/story?id=7&lang=en',
+          summary: '<p>Initial summary</p>',
+        },
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+      dnsSpy.mockRestore();
+    }
+  });
+
+  it('commits RSS feeds with attributed or nested channel metadata without SQLite RangeError', async () => {
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const actualFetcher =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { fetchFeed } = await import('./fetcher');
+    const { commitFetchedFeedResult, ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, description, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-rss-meta',
+      'https://example.com/rss-meta.xml',
+      'Existing description',
+      'rss',
+      now,
+      now,
+    );
+
+    const attributedEmptyDescRss = `<?xml version="1.0" encoding="utf-8"?>
+      <rss version="2.0">
+        <channel>
+          <title xml:lang="en">Attributed RSS</title>
+          <description xml:lang="en"/>
+          <link href="https://example.com/site"/>
+          <item>
+            <guid>rss-meta-1</guid>
+            <title>First RSS Item</title>
+            <link>https://example.com/posts/1</link>
+          </item>
+        </channel>
+      </rss>`;
+    const nestedDescRss = `<?xml version="1.0" encoding="utf-8"?>
+      <rss version="2.0">
+        <channel>
+          <title><span>Nested</span> <b>Channel</b></title>
+          <description><p>Channel line one.</p><p>Channel line two.</p></description>
+          <item>
+            <guid>rss-meta-2</guid>
+            <title>Second RSS Item</title>
+            <link>https://example.com/posts/2</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(attributedEmptyDescRss, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(nestedDescRss, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        ),
+    );
+    vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
+
+    try {
+      const first = await ingestFeed({ feedId: 'feed-rss-meta' });
+      expect(first.success).toBe(true);
+      expect(first.articlesNew).toBe(1);
+      expect(
+        db
+          .prepare(
+            'SELECT title, description, site_url FROM feeds WHERE id = ?',
+          )
+          .get('feed-rss-meta'),
+      ).toEqual({
+        title: 'Attributed RSS',
+        description: 'Existing description',
+        site_url: 'https://example.com/site',
+      });
+
+      const second = await ingestFeed({ feedId: 'feed-rss-meta' });
+      expect(second.success).toBe(true);
+      expect(second.articlesNew).toBe(1);
+      expect(
+        db
+          .prepare('SELECT title, description FROM feeds WHERE id = ?')
+          .get('feed-rss-meta'),
+      ).toEqual({
+        title: 'Nested Channel',
+        description: 'Channel line one. Channel line two.',
+      });
+
+      // Defense-in-depth: direct commitFetchedFeedResult call with uncoerced xml2js objects
+      const direct = commitFetchedFeedResult({
+        feedId: 'feed-rss-meta',
+        fetchResult: {
+          success: true,
+          title: { span: ['Direct', 'Title'] } as unknown as string,
+          description: { $: { 'xml:lang': 'en' } } as unknown as string,
+          items: [
+            {
+              guid: 'rss-meta-3',
+              url: 'https://example.com/posts/3',
+              title: 'Third RSS Item',
+              categories: [],
+            },
+          ],
+        },
+      });
+      expect(direct.success).toBe(true);
+      expect(direct.articlesNew).toBe(1);
+      expect(
+        db
+          .prepare('SELECT title, description FROM feeds WHERE id = ?')
+          .get('feed-rss-meta'),
+      ).toEqual({
+        title: 'Direct Title',
+        description: 'Channel line one. Channel line two.',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      dnsSpy.mockRestore();
+    }
+  });
+
   it('deduplicates entity-titled Reddit posts and comments across bidirectional .rss and .json fallback polls without losing triage state or Markdown', async () => {
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
     const { fetchFeed } = await import('./fetcher');
     const actualFetcher =
       await vi.importActual<typeof import('./fetcher')>('./fetcher');
@@ -1051,171 +1262,176 @@ describe('feed ingester identity and duplicate handling', () => {
       },
     };
 
-    // Direction 1: .rss succeeds first, user bookmarks post and hides comment, then .rss fails -> .json fallback
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response(atomXml, {
-          status: 200,
-          headers: { 'content-type': 'application/atom+xml' },
-        }),
-      ),
-    );
-    vi.mocked(fetchFeed).mockImplementationOnce((url, opts) =>
-      actualFetcher.fetchFeed(url, opts),
-    );
+    try {
+      // Direction 1: .rss succeeds first, user bookmarks post and hides comment, then .rss fails -> .json fallback
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(atomXml, {
+            status: 200,
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+      );
+      vi.mocked(fetchFeed).mockImplementationOnce((url, opts) =>
+        actualFetcher.fetchFeed(url, opts),
+      );
 
-    const rssFirst = await ingestFeed({ feedId: 'feed-reddit-fallback' });
-    expect(rssFirst).toMatchObject({
-      success: true,
-      articlesFound: 2,
-      articlesNew: 2,
-    });
+      const rssFirst = await ingestFeed({ feedId: 'feed-reddit-fallback' });
+      expect(rssFirst).toMatchObject({
+        success: true,
+        articlesFound: 2,
+        articlesNew: 2,
+      });
 
-    db.prepare(
-      "UPDATE articles SET saved = 1, read = 1, thumbs_up = 1 WHERE guid = 't3_post1'",
-    ).run();
-    db.prepare("UPDATE articles SET hidden = 1 WHERE guid = 't1_com1'").run();
+      db.prepare(
+        "UPDATE articles SET saved = 1, read = 1, thumbs_up = 1 WHERE guid = 't3_post1'",
+      ).run();
+      db.prepare("UPDATE articles SET hidden = 1 WHERE guid = 't1_com1'").run();
 
-    // Poll 2: .rss fails (503), falling back to .json
-    vi.mocked(fetchFeed).mockResolvedValueOnce({
-      success: false,
-      items: [],
-      httpStatus: 503,
-      error: 'HTTP error 503',
-    });
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response(JSON.stringify(jsonListingPayload), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        }),
-      ),
-    );
+      // Poll 2: .rss fails (503), falling back to .json
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: false,
+        items: [],
+        httpStatus: 503,
+        error: 'HTTP error 503',
+      });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify(jsonListingPayload), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        ),
+      );
 
-    const jsonFallback = await ingestFeed({ feedId: 'feed-reddit-fallback' });
-    expect(jsonFallback).toMatchObject({
-      success: true,
-      articlesFound: 2,
-      articlesNew: 0,
-    });
+      const jsonFallback = await ingestFeed({ feedId: 'feed-reddit-fallback' });
+      expect(jsonFallback).toMatchObject({
+        success: true,
+        articlesFound: 2,
+        articlesNew: 0,
+      });
 
-    const rowsAfterFallback = db
-      .prepare(
-        'SELECT guid, title, saved, read, hidden, thumbs_up FROM articles WHERE feed_id = ? ORDER BY guid',
-      )
-      .all('feed-reddit-fallback') as Array<{
-      guid: string;
-      title: string;
-      saved: number;
-      read: number;
-      hidden: number;
-      thumbs_up: number;
-    }>;
-    expect(rowsAfterFallback).toEqual([
-      {
-        guid: 't1_com1',
-        title: '/u/carol on Async & Await <2026>',
-        saved: 0,
-        read: 0,
-        hidden: 1,
-        thumbs_up: 0,
-      },
-      {
-        guid: 't3_post1',
-        title: 'Rust & TypeScript: Vec<T> — 2026',
-        saved: 1,
-        read: 1,
-        hidden: 0,
-        thumbs_up: 1,
-      },
-    ]);
-
-    // Direction 2: Fresh feed starts on .json fallback, then recovers to .rss
-    db.prepare(
-      'INSERT INTO feeds (id, url, source_type, source_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(
-      'feed-json-then-rss',
-      'https://www.reddit.com/r/typescript',
-      'reddit',
-      JSON.stringify({ originalUrl: 'https://www.reddit.com/r/typescript' }),
-      now,
-      now,
-    );
-
-    vi.mocked(fetchFeed).mockResolvedValueOnce({
-      success: false,
-      items: [],
-      httpStatus: 502,
-      error: 'HTTP error 502',
-    });
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response(JSON.stringify(jsonListingPayload), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        }),
-      ),
-    );
-
-    const jsonInitial = await ingestFeed({ feedId: 'feed-json-then-rss' });
-    expect(jsonInitial).toMatchObject({
-      success: true,
-      articlesFound: 2,
-      articlesNew: 2,
-    });
-
-    const jsonStoredPost = db
-      .prepare(
-        "SELECT content, categories FROM articles WHERE feed_id = 'feed-json-then-rss' AND guid = 't3_post1'",
-      )
-      .get() as { content: string; categories: string };
-    expect(JSON.parse(jsonStoredPost.categories)).toEqual([
-      'r/rust',
-      'Types & Lifetimes',
-    ]);
-    const renderedJsonBody = renderContent(
-      jsonStoredPost.content,
-      'https://www.reddit.com/r/rust/comments/post1/rust_typescript/',
-    );
-    expect(renderedJsonBody).toContain('href="https://example.com/spec"');
-    expect(renderedJsonBody).toContain(
-      '<code>Result&lt;Vec&lt;String&gt;, Error&gt;</code>',
-    );
-    expect(renderedJsonBody).toContain(
-      '&lt;script&gt;console.log(&quot;demo&quot;);&lt;/script&gt;',
-    );
-
-    // Recover to .rss on next poll: zero duplicate rows
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response(atomXml, {
-          status: 200,
-          headers: { 'content-type': 'application/atom+xml' },
-        }),
-      ),
-    );
-    vi.mocked(fetchFeed).mockImplementationOnce((url, opts) =>
-      actualFetcher.fetchFeed(url, opts),
-    );
-
-    const rssRecovery = await ingestFeed({ feedId: 'feed-json-then-rss' });
-    expect(rssRecovery).toMatchObject({
-      success: true,
-      articlesFound: 2,
-      articlesNew: 0,
-    });
-    expect(
-      db
+      const rowsAfterFallback = db
         .prepare(
-          "SELECT COUNT(*) FROM articles WHERE feed_id = 'feed-json-then-rss'",
+          'SELECT guid, title, saved, read, hidden, thumbs_up FROM articles WHERE feed_id = ? ORDER BY guid',
         )
-        .pluck()
-        .get(),
-    ).toBe(2);
+        .all('feed-reddit-fallback') as Array<{
+        guid: string;
+        title: string;
+        saved: number;
+        read: number;
+        hidden: number;
+        thumbs_up: number;
+      }>;
+      expect(rowsAfterFallback).toEqual([
+        {
+          guid: 't1_com1',
+          title: '/u/carol on Async & Await <2026>',
+          saved: 0,
+          read: 0,
+          hidden: 1,
+          thumbs_up: 0,
+        },
+        {
+          guid: 't3_post1',
+          title: 'Rust & TypeScript: Vec<T> — 2026',
+          saved: 1,
+          read: 1,
+          hidden: 0,
+          thumbs_up: 1,
+        },
+      ]);
+
+      // Direction 2: Fresh feed starts on .json fallback, then recovers to .rss
+      db.prepare(
+        'INSERT INTO feeds (id, url, source_type, source_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(
+        'feed-json-then-rss',
+        'https://www.reddit.com/r/typescript',
+        'reddit',
+        JSON.stringify({ originalUrl: 'https://www.reddit.com/r/typescript' }),
+        now,
+        now,
+      );
+
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: false,
+        items: [],
+        httpStatus: 502,
+        error: 'HTTP error 502',
+      });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify(jsonListingPayload), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        ),
+      );
+
+      const jsonInitial = await ingestFeed({ feedId: 'feed-json-then-rss' });
+      expect(jsonInitial).toMatchObject({
+        success: true,
+        articlesFound: 2,
+        articlesNew: 2,
+      });
+
+      const jsonStoredPost = db
+        .prepare(
+          "SELECT content, categories FROM articles WHERE feed_id = 'feed-json-then-rss' AND guid = 't3_post1'",
+        )
+        .get() as { content: string; categories: string };
+      expect(JSON.parse(jsonStoredPost.categories)).toEqual([
+        'r/rust',
+        'Types & Lifetimes',
+      ]);
+      const renderedJsonBody = renderContent(
+        jsonStoredPost.content,
+        'https://www.reddit.com/r/rust/comments/post1/rust_typescript/',
+      );
+      expect(renderedJsonBody).toContain('href="https://example.com/spec"');
+      expect(renderedJsonBody).toContain(
+        '<code>Result&lt;Vec&lt;String&gt;, Error&gt;</code>',
+      );
+      expect(renderedJsonBody).toContain(
+        '&lt;script&gt;console.log(&quot;demo&quot;);&lt;/script&gt;',
+      );
+
+      // Recover to .rss on next poll: zero duplicate rows
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(atomXml, {
+            status: 200,
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+      );
+      vi.mocked(fetchFeed).mockImplementationOnce((url, opts) =>
+        actualFetcher.fetchFeed(url, opts),
+      );
+
+      const rssRecovery = await ingestFeed({ feedId: 'feed-json-then-rss' });
+      expect(rssRecovery).toMatchObject({
+        success: true,
+        articlesFound: 2,
+        articlesNew: 0,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM articles WHERE feed_id = 'feed-json-then-rss'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+      dnsSpy.mockRestore();
+    }
   });
 
   it('reconciles standalone legacy reddit_ GUIDs in place, repairs truncated bookmarked bodies once, updates summaries, and preserves saved=1 lock afterward', async () => {
