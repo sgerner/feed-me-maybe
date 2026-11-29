@@ -235,7 +235,7 @@
       const result = await syncFeed(pageData.feedId);
       if (result === 'completed') {
         if (pageData.page > 1) {
-          await goto(`/feeds/${pageData.feedId}`, { replaceState: false });
+          await goto(`/feeds/${pageData.feedId}`, { replace: false });
         } else {
           await refreshAll();
         }

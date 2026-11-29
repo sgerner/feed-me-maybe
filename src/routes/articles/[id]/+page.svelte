@@ -77,7 +77,6 @@
   let { data: pageData } = $props<{
     data: {
       article: ArticleData;
-      proxyBaseUrl?: string | null;
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
       archiveFailed?: boolean;
@@ -1037,13 +1036,13 @@
     const key = event.key.toLowerCase();
     if (key === 'u' || (event.key === 'Escape' && !event.shiftKey)) {
       event.preventDefault();
-      void goto(returnPath, { replaceState: true });
+      void goto(returnPath, { replace: true });
       return;
     }
     const destination = key === 'j' ? nextId : key === 'k' ? previousId : null;
     if (destination) {
       event.preventDefault();
-      void goto(readerHref(destination), { replaceState: true });
+      void goto(readerHref(destination), { replace: true });
       return;
     }
     if (key === 'j' && !nextId && queueCanLoadMore(readerQueue)) {
@@ -1051,7 +1050,7 @@
       failedPrefetchKey = null;
       void prefetchNextQueuePage().then(() => {
         if (nextId) {
-          void goto(readerHref(nextId), { replaceState: true });
+          void goto(readerHref(nextId), { replace: true });
         }
       });
       return;
@@ -1866,7 +1865,6 @@
             <RedditComments
               permalink={article.url}
               useProxy={Boolean(article.feed_use_proxy)}
-              proxyBaseUrl={pageData.proxyBaseUrl}
             />
           {/key}
         {/if}
