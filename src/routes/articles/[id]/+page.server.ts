@@ -18,13 +18,8 @@ import { recordInteraction } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
-import { stripHtml } from '#lib/server/normalization.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
-
-function stripHtmlText(value: unknown): string {
-  if (typeof value !== 'string') return '';
-  return stripHtml(value);
-}
+import { stripHtmlToText } from '#lib/utils/format.ts';
 
 function refreshArticleUpgradeState(
   db: ReturnType<typeof getDb>,
@@ -97,8 +92,8 @@ function shouldExtractImmediatelyInAppMode(
     return false;
   }
 
-  const contentLength = stripHtmlText(article.content).length;
-  const summaryLength = stripHtmlText(article.summary).length;
+  const contentLength = stripHtmlToText(article.content).length;
+  const summaryLength = stripHtmlToText(article.summary).length;
   return contentLength <= summaryLength;
 }
 
@@ -214,10 +209,10 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
 
     if (archived && archived.content && !isGarbageContent(archived.content)) {
       const existingLength = Math.max(
-        stripHtmlText(article.content).length,
-        stripHtmlText(article.summary).length,
+        stripHtmlToText(article.content).length,
+        stripHtmlToText(article.summary).length,
       );
-      const archivedLength = stripHtmlText(archived.content).length;
+      const archivedLength = stripHtmlToText(archived.content).length;
       article.archive_url = archived.archiveUrl;
       article.image_url = archived.imageUrl || article.image_url;
 

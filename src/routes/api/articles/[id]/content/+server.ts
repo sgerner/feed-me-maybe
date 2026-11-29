@@ -1,65 +1,40 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
-import { fetchPublisherArticle } from '#lib/server/archive.ts';
-import { commitArticleContentUpgrade } from '#lib/server/feed/article-crawl.ts';
-import { stripHtml } from '#lib/server/normalization.ts';
-import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
+import {
+  commitArticleContentUpgrade,
+  fetchArticlePublisherContent,
+  getArticleCrawlRow,
+} from '#lib/server/feed/article-crawl.ts';
 import { wakePoller } from '#lib/server/poller.ts';
+import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
 
 export const POST: RequestHandler = async ({ locals, params }) => {
   if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
 
   const db = getDb();
-  const article = db
-    .prepare(
-      `
-    SELECT a.feed_id, a.url, a.external_url, a.content, a.summary, f.use_proxy, f.css_selector
-    FROM articles a JOIN feeds f ON f.id = a.feed_id
-    WHERE a.id = ?
-  `,
-    )
-    .get(params.id) as
-    | {
-        feed_id: string;
-        url: string;
-        external_url: string | null;
-        content: string | null;
-        summary: string | null;
-        use_proxy: number;
-        css_selector: string | null;
-      }
-    | undefined;
+  const article = getArticleCrawlRow(params.id, db);
   if (!article)
     return Response.json({ error: 'Article not found' }, { status: 404 });
 
-  const result = await fetchPublisherArticle(
-    article.external_url || article.url,
-    article.use_proxy ? getConfiguredProxyBaseUrl() : undefined,
-    article.css_selector || undefined,
-  );
-  if (!result?.content) {
+  const result = await fetchArticlePublisherContent(article);
+  if (!result) {
     return Response.json(
       { error: 'The publisher did not return readable article text.' },
       { status: 422 },
     );
   }
 
-  const plainText = (content: string | null | undefined) =>
-    stripHtml(content || '');
-  const textLength = (content: string | null | undefined) =>
-    plainText(content).length;
   const existingLength = Math.max(
-    textLength(article.content),
-    textLength(article.summary),
+    stripHtmlToText(article.content).length,
+    stripHtmlToText(article.summary).length,
   );
-  const nextLength = textLength(result.content);
-  const countUserContentIds = (html: string | null | undefined) =>
-    (html?.match(/\bid="user-content-/gi) ?? []).length;
-  const restoresMissingIds =
-    nextLength === existingLength &&
-    plainText(result.content) === plainText(article.content) &&
-    countUserContentIds(result.content) > countUserContentIds(article.content);
+  const nextLength = stripHtmlToText(result.content).length;
+  const restoresMissingIds = restoresUserContentIds(
+    result.content,
+    article.content,
+    existingLength,
+  );
   if (
     existingLength > 0 &&
     nextLength <= existingLength &&
