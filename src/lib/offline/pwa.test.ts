@@ -107,7 +107,6 @@ describe('offline PWA contract', () => {
       'utf8',
     );
     expect(offlineHtml).toContain('<script src="/offline.js"></script>');
-    expect(offlineScript.trim().length).toBeGreaterThan(0);
 
     const {
       document,

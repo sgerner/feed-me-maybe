@@ -21,13 +21,11 @@
     last_fetch_status?: string | null;
     last_fetch_at?: number | null;
     last_error?: string | null;
-    poll_interval_mins?: number | null;
     health_status?: string;
     health_stale?: boolean;
     unread_count: number;
     saved_count?: number;
     visible_count: number;
-    article_count: number;
     auth_username?: string | null;
     has_auth_password?: boolean;
     has_cookie_header?: boolean;
@@ -36,7 +34,7 @@
 
   type StatusFilter = 'all' | 'active' | 'paused' | 'errored';
 
-  let { data }: { data: { feeds: Feed[]; totalUnread?: number } } = $props();
+  let { data }: { data: { feeds: Feed[] } } = $props();
   let query = $state('');
   let statusFilter = $state<StatusFilter>('all');
   let selectedIds = $state<string[]>([]);
