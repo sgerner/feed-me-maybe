@@ -95,4 +95,152 @@ describe('offline PWA contract', () => {
     expect(offlineScript).toContain('heading.textContent = article.title');
     expect(offlineScript).toContain('queueOfflineAction');
   });
+
+  it('renders the cached AI briefing in static/offline.html even after 8 fallback or empty responses', async () => {
+    const { parseHTML } = await import('linkedom');
+    const offlineHtml = readFileSync(
+      resolve(root, 'static/offline.html'),
+      'utf8',
+    );
+    expect(offlineHtml).toContain('<script src="/offline.js"></script>');
+    const offlineScript = readFileSync(
+      resolve(root, 'static/offline.js'),
+      'utf8',
+    );
+
+    const {
+      document,
+      Element,
+      HTMLAnchorElement,
+      HTMLElement,
+      HTMLInputElement,
+      Node,
+      DOMParser,
+    } = parseHTML(offlineHtml);
+    const heading = document.getElementById('heading')!;
+    const results = document.getElementById('results')!;
+
+    // Simulate IndexedDB records produced by cacheDigest: 1 earlier AI briefing + 7 newer fallback records
+    const digests = [
+      ...Array.from({ length: 7 }, (_, i) => ({
+        key: `admin\u0000fb-${i + 1}`,
+        scope: 'admin',
+        cacheVersion: 'v1',
+        updatedAt: 999 - i,
+        payload: {
+          headline: `Fallback ${i + 1}`,
+          summary: 'Heuristic fallback',
+          aiGenerated: false,
+          synthesisStatus: 'fallback',
+          topStories: [
+            {
+              article: {
+                id: `fb-art-${i + 1}`,
+                title: `Fallback Story ${i + 1}`,
+              },
+            },
+          ],
+        },
+      })),
+      {
+        key: 'admin\u0000ai-1',
+        scope: 'admin',
+        cacheVersion: 'v1',
+        updatedAt: 1000,
+        payload: {
+          headline: 'Protected AI Briefing',
+          summary: 'Calm AI summary kept offline.',
+          aiGenerated: true,
+          synthesisStatus: 'ai',
+          briefing: {
+            headline: 'Protected AI Briefing',
+            summary: 'Calm AI summary kept offline.',
+          },
+          topStories: [{ article: { id: 'ai-art-1', title: 'AI Lead Story' } }],
+        },
+      },
+    ];
+
+    const fakeIndexedDB = {
+      open: () => {
+        const req: Record<string, unknown> = {
+          result: {
+            objectStoreNames: { contains: () => true },
+            transaction: () => {
+              const tx: Record<string, unknown> = {
+                objectStore: (name: string) => ({
+                  get: () => ({ result: { value: 'admin' } }),
+                  getAll: () => ({
+                    result: name === 'digests' ? digests : [],
+                  }),
+                }),
+              };
+              queueMicrotask(() => {
+                if (typeof tx.oncomplete === 'function') tx.oncomplete();
+              });
+              return tx;
+            },
+          },
+        };
+        queueMicrotask(() => {
+          if (typeof req.onsuccess === 'function') req.onsuccess();
+        });
+        return req;
+      },
+    };
+
+    const runScript = new Function(
+      'window',
+      'document',
+      'location',
+      'navigator',
+      'indexedDB',
+      'Element',
+      'HTMLAnchorElement',
+      'HTMLElement',
+      'HTMLInputElement',
+      'Node',
+      'DOMParser',
+      'URL',
+      'URLSearchParams',
+      offlineScript,
+    );
+    const fakeLocation = {
+      pathname: '/digest',
+      search: '',
+      origin: 'http://localhost:4173',
+      reload: () => undefined,
+    };
+    const SafeURL = class extends URL {
+      constructor(input: string | URL, base?: string | URL) {
+        super(input, base ?? 'http://localhost:4173');
+      }
+    };
+    const fakeWindow = {
+      location: fakeLocation,
+      addEventListener: () => undefined,
+    };
+    runScript(
+      fakeWindow,
+      document,
+      fakeLocation,
+      { onLine: false },
+      fakeIndexedDB,
+      Element,
+      HTMLAnchorElement,
+      HTMLElement,
+      HTMLInputElement,
+      Node,
+      DOMParser,
+      SafeURL,
+      URLSearchParams,
+    );
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(heading.textContent).toBe('Protected AI Briefing');
+    expect(results.textContent).toContain('Calm AI summary kept offline.');
+    expect(results.textContent).toContain('AI Lead Story');
+    expect(results.textContent).not.toContain('Fallback Story');
+  });
 });
