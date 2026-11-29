@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+  goto: vi.fn(async () => undefined),
   fetchWithCsrf: vi.fn(),
   addToast: vi.fn(),
   clearOfflinePrivateData: vi.fn(async () => undefined),
@@ -17,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   })),
 }));
 
+vi.mock('$app/navigation', () => ({ goto: mocks.goto }));
 vi.mock('#lib/client/csrf.ts', () => ({ fetchWithCsrf: mocks.fetchWithCsrf }));
 vi.mock('#lib/stores/toast.svelte.ts', () => ({ addToast: mocks.addToast }));
 vi.mock('#lib/offline/index.ts', () => ({

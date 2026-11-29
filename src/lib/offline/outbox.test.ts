@@ -1,8 +1,46 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const dbMemory = vi.hoisted(() => {
+  const outbox = new Map<string, OfflineMutation>();
+  const meta = new Map<string, string | number>();
+  return {
+    outbox,
+    meta,
+    reset() {
+      outbox.clear();
+      meta.clear();
+    },
+  };
+});
+
+vi.mock('./db', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./db')>();
+  return {
+    ...actual,
+    async getAllRecords(name: string) {
+      if (name === 'outbox') return [...dbMemory.outbox.values()];
+      return [];
+    },
+    async getMetaValue(key: string) {
+      return dbMemory.meta.get(key);
+    },
+    async putMetaValue(key: string, value: string | number) {
+      dbMemory.meta.set(key, value);
+    },
+    async settleOutboxReplay(updated: OfflineMutation[], removedIds: string[]) {
+      for (const id of removedIds) dbMemory.outbox.delete(id);
+      for (const item of updated) {
+        if (dbMemory.outbox.has(item.id)) dbMemory.outbox.set(item.id, item);
+      }
+    },
+  };
+});
+
 import {
   buildInteractionRequest,
   calculateRetryDelay,
   coalesceMutations,
+  replayOfflineMutations,
   requeueBlockedMutations,
   requeueUnauthorizedMutations,
   replayMutationBatch,
@@ -33,6 +71,45 @@ function mutation(
 }
 
 describe('offline mutation outbox', () => {
+  beforeEach(() => {
+    dbMemory.reset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('attaches a 15s AbortSignal.timeout when replaying scoped outbox mutations', async () => {
+    const queued = mutation(1, 'article-1', 'save');
+    dbMemory.outbox.set(queued.id, queued);
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      return new Response(null, { status: 200 });
+    });
+
+    const result = await replayOfflineMutations('test-user', {
+      fetchImpl,
+      now: 10,
+    });
+
+    expect(result).toMatchObject({
+      state: 'idle',
+      synced: 1,
+      remaining: 0,
+    });
+    expect(timeoutSpy).toHaveBeenCalledOnce();
+    expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+    expect(fetchImpl).toHaveBeenCalledWith(
+      '/api/interactions',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        signal: timeoutSpy.mock.results[0]?.value,
+      }),
+    );
+  });
+
   it('preserves FIFO order across articles', async () => {
     const sent: string[] = [];
     const result = await replayMutationBatch(

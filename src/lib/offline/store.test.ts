@@ -154,49 +154,60 @@ describe('offline article cache', () => {
   });
 
   it('refreshes private unread and saved bodies without cacheable requests', async () => {
-    const fetchImpl = vi.fn(
-      async (_input: RequestInfo | URL, init?: RequestInit) => {
-        expect(init).toMatchObject({
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      const fetchImpl = vi.fn(
+        async (_input: RequestInfo | URL, init?: RequestInit) => {
+          expect(init).toMatchObject({
+            credentials: 'include',
+            cache: 'no-store',
+          });
+          expect(init?.signal).toBeInstanceOf(AbortSignal);
+          return Response.json({
+            articles: [
+              {
+                id: 'unread-body',
+                url: 'https://example.com/unread-body',
+                title: 'Unread body',
+                content: 'Cached article text',
+                read: false,
+              },
+            ],
+            savedArticles: [
+              {
+                id: 'saved-body',
+                url: 'https://example.com/saved-body',
+                title: 'Saved body',
+                content: 'Saved article text',
+                saved: true,
+              },
+            ],
+          });
+        },
+      );
+
+      await expect(
+        refreshOfflineArticleBodies('reader', fetchImpl),
+      ).resolves.toBe(true);
+      expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+      expect(fetchImpl).toHaveBeenCalledWith(
+        '/api/offline/articles',
+        expect.objectContaining({
           credentials: 'include',
           cache: 'no-store',
-        });
-        return Response.json({
-          articles: [
-            {
-              id: 'unread-body',
-              url: 'https://example.com/unread-body',
-              title: 'Unread body',
-              content: 'Cached article text',
-              read: false,
-            },
-          ],
-          savedArticles: [
-            {
-              id: 'saved-body',
-              url: 'https://example.com/saved-body',
-              title: 'Saved body',
-              content: 'Saved article text',
-              saved: true,
-            },
-          ],
-        });
-      },
-    );
-
-    await expect(
-      refreshOfflineArticleBodies('reader', fetchImpl),
-    ).resolves.toBe(true);
-    expect(fetchImpl).toHaveBeenCalledWith(
-      '/api/offline/articles',
-      expect.objectContaining({ credentials: 'include', cache: 'no-store' }),
-    );
-    expect(await getCachedArticles('reader')).toMatchObject([
-      { id: 'saved-body', content: 'Saved article text', saved: true },
-      { id: 'unread-body', content: 'Cached article text', read: false },
-    ]);
-    expect(await getCachedSavedArticles('reader')).toMatchObject([
-      { id: 'saved-body', content: 'Saved article text' },
-    ]);
+          signal: timeoutSpy.mock.results[0]?.value,
+        }),
+      );
+      expect(await getCachedArticles('reader')).toMatchObject([
+        { id: 'saved-body', content: 'Saved article text', saved: true },
+        { id: 'unread-body', content: 'Cached article text', read: false },
+      ]);
+      expect(await getCachedSavedArticles('reader')).toMatchObject([
+        { id: 'saved-body', content: 'Saved article text' },
+      ]);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
   });
 
   it('keeps existing private bodies when the snapshot endpoint requires login', async () => {

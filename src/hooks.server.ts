@@ -9,8 +9,10 @@ import { rebuildArticleHeuristicScores } from '#lib/server/preferences.ts';
 import {
   validateSession,
   getSessionCookieName,
+  getSessionCookieOptions,
+  shouldUseSecureCookies,
 } from '#lib/server/auth/session.ts';
-import { safeReturnTo } from '#lib/server/auth/redirect.ts';
+import { buildLoginHref } from '#lib/server/auth/redirect.ts';
 import { startPolling, stopPolling } from '#lib/server/poller.ts';
 import { closeDb, getDb } from '#lib/server/db/index.ts';
 import { recordAppError } from '#lib/server/logging.ts';
@@ -83,14 +85,23 @@ function isPwaAssetPath(pathname: string): boolean {
     pathname === '/service-worker.js' ||
     pathname === '/offline' ||
     pathname === '/offline.html' ||
+    pathname === '/offline.js' ||
     /^\/workbox-[\w.-]+\.js$/.test(pathname)
   );
 }
 
 export const handle: Handle = async ({ event, resolve }) => {
-  const isSecure =
-    event.url.protocol === 'https:' || process.env.NODE_ENV === 'production';
+  const secureCookie = shouldUseSecureCookies(event);
   const stagedSetCookies: string[] = [];
+  const stageCookieHeader = (
+    name: string,
+    value: string,
+    options: Parameters<typeof event.cookies.serialize>[2],
+  ) => {
+    if (typeof event.cookies.serialize === 'function') {
+      stagedSetCookies.push(event.cookies.serialize(name, value, options));
+    }
+  };
 
   const existingCsrfCookie = event.cookies.get(CSRF_COOKIE_NAME);
   const csrfToken = existingCsrfCookie || createCsrfToken();
@@ -99,13 +110,11 @@ export const handle: Handle = async ({ event, resolve }) => {
       path: '/',
       httpOnly: false,
       sameSite: 'strict' as const,
-      secure: isSecure,
+      secure: secureCookie,
       maxAge: CSRF_MAX_AGE_SECONDS,
     };
     event.cookies.set(CSRF_COOKIE_NAME, csrfToken, csrfCookieOptions);
-    stagedSetCookies.push(
-      event.cookies.serialize(CSRF_COOKIE_NAME, csrfToken, csrfCookieOptions),
-    );
+    stageCookieHeader(CSRF_COOKIE_NAME, csrfToken, csrfCookieOptions);
   }
 
   // Session validation
@@ -115,20 +124,23 @@ export const handle: Handle = async ({ event, resolve }) => {
     const session = validateSession(sessionId);
     if (session) {
       event.locals.sessionId = session.id;
+      if (session.renewed && event.url.pathname !== '/api/logout') {
+        const sessionCookieOptions = getSessionCookieOptions(event);
+        event.cookies.set(sessionCookieName, session.id, sessionCookieOptions);
+        stageCookieHeader(sessionCookieName, session.id, sessionCookieOptions);
+      }
     } else {
       const clearSessionOptions = {
         path: '/',
         httpOnly: true,
         sameSite: 'lax' as const,
-        secure: isSecure,
+        secure: secureCookie,
       };
       event.cookies.delete(sessionCookieName, clearSessionOptions);
-      stagedSetCookies.push(
-        event.cookies.serialize(sessionCookieName, '', {
-          ...clearSessionOptions,
-          maxAge: 0,
-        }),
-      );
+      stageCookieHeader(sessionCookieName, '', {
+        ...clearSessionOptions,
+        maxAge: 0,
+      });
     }
   }
 
@@ -168,10 +180,10 @@ export const handle: Handle = async ({ event, resolve }) => {
     if (isApiRoute) {
       return buildAuthErrorResponse({ error: 'Unauthorized' }, 401);
     }
-    const returnTo = safeReturnTo(`${event.url.pathname}${event.url.search}`);
-    const loginUrl = new URL('/login', event.url);
-    loginUrl.searchParams.set('returnTo', returnTo);
-    throw redirect(302, `${loginUrl.pathname}${loginUrl.search}`);
+    throw redirect(
+      302,
+      buildLoginHref(`${event.url.pathname}${event.url.search}`),
+    );
   }
 
   // First-run detection: if logged in but setup not complete, redirect to onboarding

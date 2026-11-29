@@ -1,61 +1,24 @@
+import { goto } from '$app/navigation';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import {
   clearOfflinePrivateData,
   getOfflineMutations,
   replayOfflineMutations,
 } from '#lib/offline/index.ts';
+import { buildLoginHref, safeReturnTo } from '#lib/redirect.ts';
 import { addToast } from '#lib/stores/toast.svelte.ts';
-
-const INTERNAL_ORIGIN = 'http://feed-me-maybe.local';
-
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
 
 /** Sanitize a client route into a safe same-origin post-login return path. */
 export function sanitizeClientReturnTo(value: unknown): string {
-  if (
-    typeof value !== 'string' ||
-    !value.startsWith('/') ||
-    value.startsWith('//') ||
-    value.includes('\\') ||
-    hasControlChars(value)
-  ) {
-    return '/';
-  }
-
-  try {
-    const target = new URL(value, INTERNAL_ORIGIN);
-    if (
-      target.origin !== INTERNAL_ORIGIN ||
-      target.pathname.startsWith('//') ||
-      target.pathname.includes('\\')
-    ) {
-      return '/';
-    }
-    if (
-      target.pathname === '/login' ||
-      target.pathname.startsWith('/login/') ||
-      target.pathname === '/api' ||
-      target.pathname.startsWith('/api/')
-    ) {
-      return '/';
-    }
-    return `${target.pathname}${target.search}${target.hash}`;
-  } catch {
-    return '/';
-  }
+  return safeReturnTo(value);
 }
 
-export function buildSignInHref(pathname: string, search = ''): string {
-  const returnTo = sanitizeClientReturnTo(`${pathname}${search}`);
-  const params = new URLSearchParams();
-  params.set('returnTo', returnTo);
-  return `/login?${params.toString()}`;
+export function buildSignInHref(
+  pathname: string,
+  search = '',
+  hash = '',
+): string {
+  return buildLoginHref(`${pathname}${search}${hash}`);
 }
 
 export function isSignedInShellActive(
@@ -67,6 +30,59 @@ export function isSignedInShellActive(
     pathname !== '/login' &&
     !pathname.startsWith('/login/')
   );
+}
+
+export class UnauthorizedError extends Error {
+  readonly status = 401;
+
+  constructor(message = 'Session expired') {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
+
+export function isUnauthorizedError(
+  error: unknown,
+): error is UnauthorizedError {
+  return (
+    error instanceof UnauthorizedError ||
+    (error instanceof Error && error.name === 'UnauthorizedError')
+  );
+}
+
+export function currentReturnToPath(): string {
+  const loc =
+    (typeof window !== 'undefined' ? window.location : undefined) ??
+    (typeof location !== 'undefined' ? location : undefined);
+  if (loc && typeof loc.pathname === 'string') {
+    return safeReturnTo(`${loc.pathname}${loc.search ?? ''}${loc.hash ?? ''}`);
+  }
+  return '/';
+}
+
+let activeUnauthorizedRedirect: Promise<void> | null = null;
+
+export function redirectToLoginOnUnauthorized(
+  returnTo?: unknown,
+): Promise<void> {
+  if (activeUnauthorizedRedirect) {
+    return activeUnauthorizedRedirect;
+  }
+
+  const resolvedReturnTo =
+    returnTo !== undefined ? safeReturnTo(returnTo) : currentReturnToPath();
+  const target = buildLoginHref(resolvedReturnTo);
+
+  activeUnauthorizedRedirect = (async () => {
+    try {
+      addToast('Session expired — please sign in again', 'warning');
+      await goto(target, { replace: true });
+    } finally {
+      activeUnauthorizedRedirect = null;
+    }
+  })();
+
+  return activeUnauthorizedRedirect;
 }
 
 export interface PerformLogoutOptions {

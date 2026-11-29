@@ -20,6 +20,7 @@ export {
   OFFLINE_OUTBOX_CHANGED_EVENT,
   replayOfflineMutations,
   retryBlockedOfflineMutations,
+  retryUnauthorizedMutations,
 } from './outbox';
 export { applyMutationToArticle, matchesOfflineVisibility } from './state';
 export type {

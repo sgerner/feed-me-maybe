@@ -146,6 +146,71 @@ describe('normalizeRedditUrl', () => {
       normalizeRedditUrl('https://www.reddit.com/r/codex/Top?t=week').fetchUrl,
     ).toBe('https://www.reddit.com/r/codex/top.rss?t=week&limit=25');
   });
+
+  it('canonicalizes normalizedUrl across equivalent subreddit variants and collapses /new while keeping non-new listings distinct', () => {
+    const bareVariants = [
+      'https://reddit.com/r/selfhosted',
+      'https://www.reddit.com/r/selfhosted/',
+      'https://old.reddit.com/r/selfhosted.rss',
+      'https://www.reddit.com/r/selfhosted/new',
+      'https://sh.reddit.com/r/selfhosted/new.json/',
+      'https://np.reddit.com/r/SelfHosted/NEW',
+    ];
+    for (const variant of bareVariants) {
+      const normalized = normalizeRedditUrl(variant);
+      expect(normalized.normalizedUrl).toBe(
+        'https://www.reddit.com/r/selfhosted',
+      );
+      expect(normalized.fetchUrl.toLowerCase()).toBe(
+        'https://www.reddit.com/r/selfhosted/new.rss?limit=25',
+      );
+    }
+
+    expect(
+      normalizeRedditUrl('https://old.reddit.com/r/selfhosted/hot/'),
+    ).toMatchObject({
+      normalizedUrl: 'https://www.reddit.com/r/selfhosted/hot',
+      fetchUrl: 'https://www.reddit.com/r/selfhosted/hot.rss?limit=25',
+    });
+    expect(
+      normalizeRedditUrl('https://sh.reddit.com/r/selfhosted/Top.rss?t=week'),
+    ).toMatchObject({
+      normalizedUrl: 'https://www.reddit.com/r/selfhosted/top?t=week',
+      fetchUrl: 'https://www.reddit.com/r/selfhosted/top.rss?t=week&limit=25',
+    });
+    expect(
+      normalizeRedditUrl(
+        'https://old.reddit.com/r/selfhosted/search.rss/?q=caprover&restrict_sr=1',
+      ),
+    ).toMatchObject({
+      normalizedUrl:
+        'https://www.reddit.com/r/selfhosted/search?q=caprover&restrict_sr=1',
+      fetchUrl:
+        'https://www.reddit.com/r/selfhosted/search.rss?q=caprover&restrict_sr=1&limit=25',
+    });
+    expect(
+      normalizeRedditUrl('https://old.reddit.com/search.json/?q=openclaw'),
+    ).toMatchObject({
+      normalizedUrl: 'https://www.reddit.com/search?q=openclaw',
+      fetchUrl: 'https://www.reddit.com/search.rss?q=openclaw&limit=25',
+    });
+    expect(
+      normalizeRedditUrl('https://old.reddit.com/user/spez/submitted.rss/'),
+    ).toMatchObject({
+      normalizedUrl: 'https://www.reddit.com/user/spez/submitted',
+      fetchUrl: 'https://www.reddit.com/user/spez/submitted.rss?limit=25',
+    });
+    expect(
+      normalizeRedditUrl(
+        'https://old.reddit.com/r/codex/comments/abc123/example_post_title.rss/',
+      ),
+    ).toMatchObject({
+      normalizedUrl:
+        'https://www.reddit.com/r/codex/comments/abc123/example_post_title',
+      fetchUrl:
+        'https://www.reddit.com/r/codex/comments/abc123/example_post_title.rss',
+    });
+  });
 });
 
 describe('extractBestRedditImage', () => {

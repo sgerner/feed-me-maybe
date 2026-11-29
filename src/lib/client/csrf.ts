@@ -42,18 +42,11 @@ export async function fetchWithCsrf(
     typeof Request !== 'undefined' && input instanceof Request && !init.body
       ? input.clone()
       : input;
-  const createAttemptInit = (): RequestInit => {
-    const signal =
-      init.signal ??
-      (typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-        ? AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS)
-        : undefined);
-    return {
-      ...init,
-      headers: csrfHeaders(init.headers),
-      ...(signal ? { signal } : {}),
-    };
-  };
+  const createAttemptInit = (): RequestInit => ({
+    ...init,
+    headers: csrfHeaders(init.headers),
+    signal: init.signal ?? AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS),
+  });
 
   const response = await fetch(input, createAttemptInit());
   if (response.status !== 403 || init.signal?.aborted) {

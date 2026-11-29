@@ -333,6 +333,23 @@ export function requeueUnauthorizedMutations(
   );
 }
 
+export async function retryUnauthorizedMutations(
+  userScope: string,
+  now = Date.now(),
+): Promise<OfflineMutation[]> {
+  const scope = normalizeOfflineScope(userScope);
+  const mutations = await getOfflineMutations(scope);
+  const unauthorized = mutations.filter(
+    (mutation) =>
+      mutation.state === 'blocked' && mutation.blockedStatus === 401,
+  );
+  if (unauthorized.length === 0) return [];
+  const requeued = requeueUnauthorizedMutations(unauthorized, now);
+  await putRecords('outbox', requeued);
+  notifyOfflineOutboxChanged(scope);
+  return requeued;
+}
+
 function normalizeVisibleArticleIds(value: string[] | undefined): string[] {
   if (!value) return [];
   const ids: string[] = [];
@@ -493,6 +510,7 @@ export async function replayOfflineMutations(
     now?: number;
     maxMutations?: number;
     resumeUnauthorized?: boolean;
+    retryUnauthorized?: boolean;
   } = {},
 ): Promise<OfflineReplayResult> {
   const scope = normalizeOfflineScope(userScope);
@@ -510,12 +528,16 @@ async function replayScopedMutations(
     now?: number;
     maxMutations?: number;
     resumeUnauthorized?: boolean;
+    retryUnauthorized?: boolean;
   },
 ): Promise<OfflineReplayResult> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const all = await getOfflineMutations(scope);
   const currentTime = options.now ?? Date.now();
-  const candidates = options.resumeUnauthorized
+  const all = await getOfflineMutations(scope);
+  const shouldResumeUnauthorized = Boolean(
+    options.resumeUnauthorized || options.retryUnauthorized,
+  );
+  const candidates = shouldResumeUnauthorized
     ? requeueUnauthorizedMutations(all, currentTime)
     : all;
   const result = await replayMutationBatch(
@@ -525,9 +547,7 @@ async function replayScopedMutations(
         const requestInit = buildInteractionRequest(mutation);
         const response = await fetchImpl('/api/interactions', {
           ...requestInit,
-          ...(typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-            ? { signal: AbortSignal.timeout(15_000) }
-            : {}),
+          signal: AbortSignal.timeout(15_000),
         });
         return {
           ok: response.ok,

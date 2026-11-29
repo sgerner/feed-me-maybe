@@ -4,7 +4,7 @@ import { verifyPassword } from '#lib/server/auth/password.ts';
 import {
   createSession,
   getSessionCookieName,
-  SESSION_MAX_AGE_MS,
+  getSessionCookieOptions,
   validateSession,
 } from '#lib/server/auth/session.ts';
 import {
@@ -14,11 +14,21 @@ import {
 } from '#lib/server/auth/rate-limit.ts';
 import { safeReturnTo } from '#lib/server/auth/redirect.ts';
 
-export const load: PageServerLoad = async ({ cookies, url }) => {
+export const load: PageServerLoad = async ({ cookies, url, request }) => {
   const returnTo = safeReturnTo(url.searchParams.get('returnTo'));
   const sessionId = cookies.get(getSessionCookieName());
-  if (sessionId && validateSession(sessionId)) {
-    throw redirect(302, returnTo);
+  if (sessionId) {
+    const session = validateSession(sessionId);
+    if (session) {
+      if (session.renewed) {
+        cookies.set(
+          getSessionCookieName(),
+          session.id,
+          getSessionCookieOptions({ url, request }),
+        );
+      }
+      throw redirect(302, returnTo);
+    }
   }
   return { returnTo };
 };
@@ -48,20 +58,18 @@ export const actions: Actions = {
 
     const session = createSession();
     resetLoginAttempts(getSafeClientAddress(getClientAddress));
-    cookies.set(getSessionCookieName(), session.id, {
-      path: '/',
-      httpOnly: true,
-      sameSite: 'lax',
-      maxAge: SESSION_MAX_AGE_MS / 1000,
-      secure: process.env.NODE_ENV === 'production',
-    });
+    cookies.set(
+      getSessionCookieName(),
+      session.id,
+      getSessionCookieOptions({ url, request }),
+    );
 
     const formReturnTo = data.get('returnTo');
-    const rawReturnTo =
+    const returnTo = safeReturnTo(
       typeof formReturnTo === 'string' && formReturnTo.trim().length > 0
         ? formReturnTo
-        : url.searchParams.get('returnTo');
-    const returnTo = safeReturnTo(rawReturnTo);
+        : url.searchParams.get('returnTo'),
+    );
     throw redirect(303, returnTo);
   },
 };

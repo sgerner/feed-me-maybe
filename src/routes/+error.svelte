@@ -3,7 +3,7 @@
   import { buildSignInHref } from '#lib/client/auth.ts';
 
   const signInHref = $derived(
-    buildSignInHref(page.url.pathname, page.url.search),
+    buildSignInHref(page.url.pathname, page.url.search, page.url.hash),
   );
 </script>
 
