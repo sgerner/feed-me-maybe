@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildRankingPreferenceInput,
-  buildNamedPreferenceInputVariants,
   transformPreferenceInput,
 } from './preference-input';
 import type { DecisionState } from './decision-input';
@@ -74,34 +73,15 @@ describe('preference input experiments', () => {
     ).toEqual(input.reader_profile.positive_preferences);
   });
 
-  it('never drops dislikes or article text when limiting weak positive entries', () => {
-    const input = state();
-    const output = buildNamedPreferenceInputVariants(input).prefix_top12;
-    expect(output.reader_profile.positive_preferences).toHaveLength(12);
-    expect(output.reader_profile.negative_preferences).toHaveLength(1);
-    expect(output.reader_profile.avoided_sources).toEqual(
-      input.reader_profile.avoided_sources,
-    );
-    expect(output.candidate).toEqual(input.candidate);
-    expect(input.reader_profile.positive_preferences).toHaveLength(14);
-  });
-
-  it('keeps nonzero preferences in rounding and keeps every preference when omitting evidence counts', () => {
-    const variants = buildNamedPreferenceInputVariants(state());
-    const rounded = variants.prefix_stripped_round2.reader_profile
-      .positive_preferences as Record<string, unknown>[];
-    expect(rounded[13].strength).toBe(0.003);
-    expect(rounded[0].strength).toBe(0.84);
-    const withoutCounts = variants.prefix_stripped_no_evidence_count
-      .reader_profile.positive_preferences as Record<string, unknown>[];
-    expect(withoutCounts).toHaveLength(14);
-    expect(withoutCounts[0].strength).toBe(0.837);
-    expect(withoutCounts[0]).not.toHaveProperty('evidence_count');
-  });
-
   it('bounds production precision changes while retaining all preferences and their evidence', () => {
     const input = state();
     const output = buildRankingPreferenceInput(input);
+    const positiveRows = output.reader_profile.positive_preferences as Record<
+      string,
+      unknown
+    >[];
+    expect(positiveRows[0].strength).toBe(0.84);
+    expect(positiveRows[13].strength).toBe(0.003);
     for (const key of ['positive_preferences', 'negative_preferences']) {
       const oldRows = input.reader_profile[key] as Record<string, unknown>[];
       const newRows = output.reader_profile[key] as Record<string, unknown>[];
