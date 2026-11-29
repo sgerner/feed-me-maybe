@@ -2,7 +2,6 @@ import { DOMParser } from 'linkedom';
 import { validateCssSelector } from './archive';
 import { getDb } from './db';
 import { isRedditUrl, normalizeRedditUrl } from './sources/reddit';
-import { enqueueFeedFetch } from './feed/job-queue';
 import {
   extractFeedUrlCredentials,
   protectFeedSecret,
@@ -13,6 +12,12 @@ import {
   validateFeedUserAgent,
 } from './feed-auth';
 import {
+  cancelQueuedArticleWorkForFeeds,
+  cancelQueuedCrawlWorkForFeeds,
+  enqueueFeedFetch,
+} from './feed/job-queue';
+import {
+  findExistingRedditFeedId,
   normalizeFeedUrl,
   parseRedditSourceMetadata,
   serializeRedditSourceMetadata,
@@ -27,6 +32,7 @@ type OpmlExportFeedRow = {
   title: string | null;
   site_url: string | null;
   description: string | null;
+  icon_url: string | null;
   category: string | null;
   source_type: string | null;
   source_metadata: string | null;
@@ -40,6 +46,27 @@ type OpmlExportFeedRow = {
   custom_title: number | null;
 };
 
+type ExistingOpmlFeedRow = {
+  id: string;
+  url: string;
+  title: string | null;
+  custom_title: number | null;
+  description: string | null;
+  site_url: string | null;
+  icon_url: string | null;
+  category: string | null;
+  enabled: number | null;
+  use_proxy: number | null;
+  fetch_full_text: number | null;
+  css_selector: string | null;
+  auth_username: string | null;
+  auth_password: string | null;
+  cookie_header: string | null;
+  user_agent: string | null;
+  open_mode: string | null;
+  poll_interval_mins: number | null;
+};
+
 function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   const xmlUrl = getExportUrl(feed);
   const attrs: string[] = [
@@ -49,6 +76,12 @@ function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   ];
   if (feed.site_url) {
     attrs.push(`htmlUrl="${escapeXml(feed.site_url)}"`);
+  }
+  if (feed.description) {
+    attrs.push(`description="${escapeXml(feed.description)}"`);
+  }
+  if (feed.icon_url && safeHttpUrl(feed.icon_url)) {
+    attrs.push(`fmmIconUrl="${escapeXml(feed.icon_url.trim())}"`);
   }
   if (feed.enabled !== undefined && feed.enabled !== null) {
     attrs.push(`fmmEnabled="${Number(feed.enabled) ? 'true' : 'false'}"`);
@@ -90,7 +123,7 @@ export function exportOpml(): string {
   const db = getDb();
   const feeds = db
     .prepare(
-      `SELECT url, title, site_url, description, category, source_type,
+      `SELECT url, title, site_url, description, icon_url, category, source_type,
               source_metadata, enabled, use_proxy, fetch_full_text,
               css_selector, user_agent, open_mode, poll_interval_mins, custom_title
        FROM feeds
@@ -103,20 +136,24 @@ export function exportOpml(): string {
 <head><title>Feed Me Maybe Export</title></head>
 <body>\n`;
 
-  const categorized: Record<string, OpmlExportFeedRow[]> = {};
+  const categorized = new Map<string, OpmlExportFeedRow[]>();
   const uncategorized: OpmlExportFeedRow[] = [];
 
   for (const feed of feeds) {
     if (feed.category) {
-      if (!categorized[feed.category]) categorized[feed.category] = [];
-      categorized[feed.category].push(feed);
+      let catFeeds = categorized.get(feed.category);
+      if (!catFeeds) {
+        catFeeds = [];
+        categorized.set(feed.category, catFeeds);
+      }
+      catFeeds.push(feed);
     } else {
       uncategorized.push(feed);
     }
   }
 
   // Export categorized feeds in groups
-  for (const [cat, catFeeds] of Object.entries(categorized)) {
+  for (const [cat, catFeeds] of categorized) {
     xml += `  <outline text="${escapeXml(cat)}">\n`;
     for (const feed of catFeeds) {
       xml += `    <outline ${renderOutlineAttributes(feed)}/>\n`;
@@ -137,8 +174,10 @@ export interface OpmlOutline {
   text?: string;
   xmlUrl?: string;
   htmlUrl?: string;
+  description?: string;
   type?: string;
   category?: string;
+  fmmIconUrl?: string;
   fmmUseProxy?: string;
   fmmFetchFullText?: string;
   fmmCssSelector?: string;
@@ -177,6 +216,8 @@ export function parseOpml(xml: string): OpmlOutline[] {
       const text = getAttr(child, 'text') || getAttr(child, 'title');
       const category = getAttr(child, 'category') || inheritedCategory;
       if (xmlUrl) {
+        const description = getAttr(child, 'description');
+        const fmmIconUrl = getAttr(child, 'fmmIconUrl');
         const fmmUseProxy = getAttr(child, 'fmmUseProxy');
         const fmmFetchFullText = getAttr(child, 'fmmFetchFullText');
         const fmmCssSelector = getAttr(child, 'fmmCssSelector');
@@ -200,6 +241,8 @@ export function parseOpml(xml: string): OpmlOutline[] {
           htmlUrl: getAttr(child, 'htmlUrl'),
           type: getAttr(child, 'type'),
           category,
+          ...(description !== undefined ? { description } : {}),
+          ...(fmmIconUrl !== undefined ? { fmmIconUrl } : {}),
           ...(fmmUseProxy !== undefined ? { fmmUseProxy } : {}),
           ...(fmmFetchFullText !== undefined ? { fmmFetchFullText } : {}),
           ...(fmmCssSelector !== undefined ? { fmmCssSelector } : {}),
@@ -242,20 +285,32 @@ function parseOpmlPollInterval(value: string | undefined): number | null {
   return parsed;
 }
 
+function resolveUpdatedHttpUrl(
+  rawValue: string | undefined,
+  existingUrl: string,
+): string {
+  if (rawValue === undefined) return existingUrl;
+  const trimmed = rawValue.trim();
+  if (!trimmed) return '';
+  const safe = safeHttpUrl(trimmed);
+  if (!safe) return existingUrl;
+  return trimmed === existingUrl ? existingUrl : safe;
+}
+
 export function importOpml(xml: string): {
   imported: number;
   errors: string[];
 } {
   const db = getDb();
   const outlines = parseOpml(xml);
-  let imported = 0;
-  let importedEnabled = 0;
+  const changedFeedIds = new Set<string>();
+  let shouldWakePoller = false;
   const errors: string[] = [];
   const importTx = db.transaction(() => {
     for (const outline of outlines) {
       if (!outline.xmlUrl) continue;
       try {
-        const added = db.transaction(() => {
+        const outcome = db.transaction(() => {
           const extractedCredentials = extractFeedUrlCredentials(
             outline.xmlUrl!,
           );
@@ -276,17 +331,321 @@ export function importOpml(xml: string): {
             throw new Error(passwordValidation.error);
           }
 
+          const rawUserAgent = outline.fmmUserAgent ?? outline.frssUserAgent;
+          const validatedUserAgent =
+            rawUserAgent !== undefined
+              ? validateFeedUserAgent(rawUserAgent)
+              : null;
+          const validatedCookie =
+            outline.frssCookie !== undefined
+              ? validateFeedCookieHeader(outline.frssCookie)
+              : null;
+
           const redditSource = isRedditUrl(feedUrl)
             ? normalizeRedditUrl(feedUrl)
             : null;
           const storedUrl = redditSource?.normalizedUrl || feedUrl;
-          const existing = db
-            .prepare('SELECT id FROM feeds WHERE url = ?')
-            .get(storedUrl);
-          if (existing) return { added: false, enabled: 0 };
+          const existingId = redditSource
+            ? findExistingRedditFeedId(storedUrl, db)
+            : ((
+                db
+                  .prepare('SELECT id FROM feeds WHERE url = ?')
+                  .get(storedUrl) as { id: string } | undefined
+              )?.id ?? null);
+
+          const now = Date.now();
+          if (existingId) {
+            const existing = db
+              .prepare(
+                `SELECT id, url, title, custom_title, description, site_url, icon_url,
+                        category, enabled, use_proxy, fetch_full_text, css_selector,
+                        auth_username, auth_password, cookie_header, user_agent,
+                        open_mode, poll_interval_mins
+                 FROM feeds
+                 WHERE id = ?`,
+              )
+              .get(existingId) as ExistingOpmlFeedRow | undefined;
+            if (!existing) {
+              return { feedId: null, wakePoller: false };
+            }
+
+            const isFullFmmOutline =
+              outline.fmmEnabled !== undefined &&
+              outline.fmmUseProxy !== undefined &&
+              outline.fmmFetchFullText !== undefined &&
+              outline.fmmCustomTitle !== undefined;
+
+            const existingTitle = existing.title ?? '';
+            const existingCustomTitle = existing.custom_title ? 1 : 0;
+            let nextCustomTitle = existingCustomTitle;
+            let nextTitle = existingTitle;
+
+            if (outline.fmmCustomTitle !== undefined) {
+              nextCustomTitle =
+                parseOpmlBoolean(outline.fmmCustomTitle, false) &&
+                Boolean(outline.text?.trim())
+                  ? 1
+                  : 0;
+              if (
+                outline.text &&
+                !(
+                  existingTitle === '' &&
+                  outline.text === outline.xmlUrl &&
+                  !nextCustomTitle
+                )
+              ) {
+                nextTitle = outline.text;
+              }
+            } else if (!existingCustomTitle) {
+              nextCustomTitle = 0;
+              if (
+                outline.text &&
+                !(existingTitle === '' && outline.text === outline.xmlUrl)
+              ) {
+                nextTitle = outline.text;
+              }
+            }
+
+            const existingDescription = existing.description ?? '';
+            const nextDescription =
+              outline.description !== undefined
+                ? outline.description
+                : existingDescription;
+
+            const existingSiteUrl = existing.site_url ?? '';
+            const nextSiteUrl = resolveUpdatedHttpUrl(
+              outline.htmlUrl,
+              existingSiteUrl,
+            );
+
+            const existingIconUrl = existing.icon_url ?? '';
+            const nextIconUrl = resolveUpdatedHttpUrl(
+              outline.fmmIconUrl,
+              existingIconUrl,
+            );
+
+            const existingCategory = existing.category ?? '';
+            const nextCategory = outline.category || '';
+
+            const existingEnabled = existing.enabled ? 1 : 0;
+            const nextEnabled =
+              outline.fmmEnabled !== undefined
+                ? parseOpmlBoolean(outline.fmmEnabled, Boolean(existingEnabled))
+                : existingEnabled;
+
+            const existingUseProxy = existing.use_proxy ? 1 : 0;
+            const nextUseProxy =
+              outline.fmmUseProxy !== undefined
+                ? parseOpmlBoolean(
+                    outline.fmmUseProxy,
+                    Boolean(existingUseProxy),
+                  )
+                : existingUseProxy;
+
+            const existingFetchFullText = existing.fetch_full_text ? 1 : 0;
+            const nextFetchFullText =
+              outline.fmmFetchFullText !== undefined
+                ? parseOpmlBoolean(
+                    outline.fmmFetchFullText,
+                    Boolean(existingFetchFullText),
+                  )
+                : outline.crawler !== undefined
+                  ? parseOpmlBoolean(
+                      outline.crawler,
+                      Boolean(existingFetchFullText),
+                    )
+                  : existingFetchFullText;
+
+            const existingCssSelector = existing.css_selector ?? '';
+            const rawCssSelector =
+              outline.fmmCssSelector ?? outline.scraperRules;
+            let nextCssSelector = existingCssSelector;
+            if (rawCssSelector !== undefined) {
+              if (!rawCssSelector.trim()) {
+                nextCssSelector = '';
+              } else {
+                const validated = validateCssSelector(rawCssSelector);
+                if (validated.valid) {
+                  nextCssSelector = validated.normalized;
+                }
+              }
+            } else if (isFullFmmOutline) {
+              nextCssSelector = '';
+            }
+
+            const existingUserAgent = existing.user_agent ?? '';
+            let nextUserAgent = existingUserAgent;
+            if (rawUserAgent !== undefined) {
+              if (!rawUserAgent.trim()) {
+                nextUserAgent = '';
+              } else if (validatedUserAgent && validatedUserAgent.valid) {
+                nextUserAgent = validatedUserAgent.value;
+              }
+            } else if (isFullFmmOutline) {
+              nextUserAgent = '';
+            }
+
+            const existingAuthUsername = existing.auth_username ?? '';
+            const nextAuthUsername = extractedCredentials.hadEmbeddedCredentials
+              ? usernameValidation.value
+              : existingAuthUsername;
+
+            const existingOpenMode = existing.open_mode ?? null;
+            let nextOpenMode = existingOpenMode;
+            if (outline.fmmOpenMode !== undefined) {
+              const trimmedMode = outline.fmmOpenMode.trim();
+              if (!trimmedMode) {
+                nextOpenMode = null;
+              } else if (isArticleOpenMode(trimmedMode)) {
+                nextOpenMode = trimmedMode;
+              }
+            } else if (isFullFmmOutline) {
+              nextOpenMode = null;
+            }
+
+            const existingPollIntervalMins =
+              existing.poll_interval_mins ?? null;
+            let nextPollIntervalMins = existingPollIntervalMins;
+            if (outline.fmmPollIntervalMins !== undefined) {
+              if (!outline.fmmPollIntervalMins.trim()) {
+                nextPollIntervalMins = null;
+              } else {
+                const parsedInterval = parseOpmlPollInterval(
+                  outline.fmmPollIntervalMins,
+                );
+                if (parsedInterval !== null) {
+                  nextPollIntervalMins = parsedInterval;
+                }
+              }
+            } else if (isFullFmmOutline) {
+              nextPollIntervalMins = null;
+            }
+
+            const updates: string[] = [];
+            const values: Array<string | number | null> = [];
+
+            if (nextTitle !== existingTitle) {
+              updates.push('title = ?');
+              values.push(nextTitle);
+            }
+            if (nextCustomTitle !== existingCustomTitle) {
+              updates.push('custom_title = ?');
+              values.push(nextCustomTitle);
+            }
+            if (nextDescription !== existingDescription) {
+              updates.push('description = ?');
+              values.push(nextDescription);
+            }
+            if (nextSiteUrl !== existingSiteUrl) {
+              updates.push('site_url = ?');
+              values.push(nextSiteUrl);
+            }
+            if (nextIconUrl !== existingIconUrl) {
+              updates.push('icon_url = ?');
+              values.push(nextIconUrl);
+            }
+            if (nextCategory !== existingCategory) {
+              updates.push('category = ?');
+              values.push(nextCategory);
+            }
+            if (nextEnabled !== existingEnabled) {
+              updates.push('enabled = ?');
+              values.push(nextEnabled);
+            }
+            if (nextUseProxy !== existingUseProxy) {
+              updates.push('use_proxy = ?');
+              values.push(nextUseProxy);
+            }
+            if (nextFetchFullText !== existingFetchFullText) {
+              updates.push('fetch_full_text = ?');
+              values.push(nextFetchFullText);
+            }
+            if (nextCssSelector !== existingCssSelector) {
+              updates.push('css_selector = ?');
+              values.push(nextCssSelector);
+            }
+            let authOrHeadersChanged = false;
+            if (nextAuthUsername !== existingAuthUsername) {
+              authOrHeadersChanged = true;
+              updates.push('auth_username = ?');
+              values.push(nextAuthUsername);
+            }
+            if (
+              extractedCredentials.hadEmbeddedCredentials &&
+              passwordValidation.value
+            ) {
+              authOrHeadersChanged = true;
+              updates.push('auth_password = ?');
+              values.push(protectFeedSecret(passwordValidation.value));
+            }
+            if (
+              validatedCookie &&
+              validatedCookie.valid &&
+              validatedCookie.value
+            ) {
+              authOrHeadersChanged = true;
+              updates.push('cookie_header = ?');
+              values.push(protectFeedSecret(validatedCookie.value));
+            }
+            if (nextUserAgent !== existingUserAgent) {
+              authOrHeadersChanged = true;
+              updates.push('user_agent = ?');
+              values.push(nextUserAgent);
+            }
+            if (nextOpenMode !== existingOpenMode) {
+              updates.push('open_mode = ?');
+              values.push(nextOpenMode);
+            }
+            if (nextPollIntervalMins !== existingPollIntervalMins) {
+              updates.push('poll_interval_mins = ?');
+              values.push(nextPollIntervalMins);
+            }
+
+            if (updates.length === 0) {
+              return { feedId: null, wakePoller: false };
+            }
+
+            const reEnabled = !existingEnabled && Boolean(nextEnabled);
+            const disabledNow = Boolean(existingEnabled) && !nextEnabled;
+            const useProxyChanged = nextUseProxy !== existingUseProxy;
+            const fullTextDisabledNow =
+              Boolean(existingFetchFullText) && !nextFetchFullText;
+
+            if (useProxyChanged || reEnabled || authOrHeadersChanged) {
+              updates.push(
+                'error_count = 0',
+                'last_error = NULL',
+                "last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END",
+              );
+            }
+
+            updates.push('updated_at = ?');
+            values.push(now, existing.id);
+
+            const result = db
+              .prepare(`UPDATE feeds SET ${updates.join(', ')} WHERE id = ?`)
+              .run(...values);
+            if (!result.changes) {
+              return { feedId: null, wakePoller: false };
+            }
+
+            if (disabledNow) {
+              cancelQueuedArticleWorkForFeeds([existing.id], db);
+            } else if (fullTextDisabledNow) {
+              cancelQueuedCrawlWorkForFeeds([existing.id], db);
+            }
+
+            const needsPollerWake =
+              (useProxyChanged || reEnabled || authOrHeadersChanged) &&
+              Boolean(nextEnabled);
+            if (needsPollerWake) {
+              enqueueFeedFetch(existing.id, { force: true, now });
+            }
+
+            return { feedId: existing.id, wakePoller: needsPollerWake };
+          }
 
           const id = crypto.randomUUID();
-          const now = Date.now();
           const enabled = parseOpmlBoolean(outline.fmmEnabled, true);
           const useProxy = parseOpmlBoolean(outline.fmmUseProxy, false);
           const fetchFullText =
@@ -302,19 +661,10 @@ export function importOpml(xml: string): {
             validatedCssSelector && validatedCssSelector.valid
               ? validatedCssSelector.normalized
               : '';
-          const rawUserAgent = outline.fmmUserAgent ?? outline.frssUserAgent;
-          const validatedUserAgent =
-            rawUserAgent !== undefined
-              ? validateFeedUserAgent(rawUserAgent)
-              : null;
           const userAgent =
             validatedUserAgent && validatedUserAgent.valid
               ? validatedUserAgent.value
               : '';
-          const validatedCookie =
-            outline.frssCookie !== undefined
-              ? validateFeedCookieHeader(outline.frssCookie)
-              : null;
           const cookieHeader =
             validatedCookie && validatedCookie.valid && validatedCookie.value
               ? protectFeedSecret(validatedCookie.value)
@@ -338,16 +688,19 @@ export function importOpml(xml: string): {
 
           db.prepare(
             `INSERT INTO feeds (
-              id, url, title, site_url, category, source_type, source_metadata,
-              enabled, use_proxy, fetch_full_text, css_selector,
+              id, url, title, description, site_url, icon_url, category,
+              source_type, source_metadata, enabled, use_proxy,
+              fetch_full_text, css_selector,
               auth_username, auth_password, cookie_header, user_agent,
               open_mode, custom_title, poll_interval_mins, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           ).run(
             id,
             storedUrl,
             outline.text || '',
+            outline.description || '',
             safeHttpUrl(outline.htmlUrl) || '',
+            safeHttpUrl(outline.fmmIconUrl) || '',
             outline.category || '',
             redditSource ? 'reddit' : 'rss',
             redditSource
@@ -370,11 +723,11 @@ export function importOpml(xml: string): {
           if (enabled) {
             enqueueFeedFetch(id, { now });
           }
-          return { added: true, enabled };
+          return { feedId: id, wakePoller: Boolean(enabled) };
         })();
-        if (added.added) {
-          imported++;
-          if (added.enabled) importedEnabled++;
+        if (outcome.feedId) {
+          changedFeedIds.add(outcome.feedId);
+          if (outcome.wakePoller) shouldWakePoller = true;
         }
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : 'Unknown error';
@@ -385,9 +738,9 @@ export function importOpml(xml: string): {
     }
   });
   importTx();
-  if (importedEnabled > 0) wakePoller();
+  if (shouldWakePoller) wakePoller();
 
-  return { imported, errors };
+  return { imported: changedFeedIds.size, errors };
 }
 
 function safeHttpUrl(value: unknown): string | null {

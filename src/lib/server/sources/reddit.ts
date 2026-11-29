@@ -65,11 +65,22 @@ function ensureHttpsWww(input: string): URL {
   const url = new URL(input);
   url.protocol = 'https:';
   url.hostname = 'www.reddit.com';
+  url.port = '';
+  url.hash = '';
   return url;
 }
 
 function stripRedditSuffix(path: string): string {
-  return path.replace(/\.(json|rss)$/i, '');
+  return path
+    .replace(/\/+$/, '')
+    .replace(/\.(json|rss)$/i, '')
+    .replace(/\/+$/, '');
+}
+
+function buildNormalizedRedditUrl(url: URL, canonicalPath: string): string {
+  const normalized = new URL(url.href);
+  normalized.pathname = canonicalPath || '/';
+  return normalized.href;
 }
 
 function addLimitIfMissing(url: URL, defaultLimit = 25): void {
@@ -80,7 +91,7 @@ function addLimitIfMissing(url: URL, defaultLimit = 25): void {
 
 export function normalizeRedditUrl(input: string): RedditNormalizedSource {
   const url = ensureHttpsWww(input);
-  const path = stripRedditSuffix(url.pathname).replace(/\/$/, '');
+  const path = stripRedditSuffix(url.pathname);
   const parts = path.split('/').filter(Boolean);
 
   let redditKind: RedditKind = 'unknown';
@@ -98,9 +109,10 @@ export function normalizeRedditUrl(input: string): RedditNormalizedSource {
     redditKind = 'comments';
     subreddit = second;
     fetchUrl = `${url.origin}${path}.rss`;
+    const canonicalPath = `/r/${subreddit.toLowerCase()}/comments/${parts.slice(3).join('/')}`;
     return {
       originalUrl: input,
-      normalizedUrl: url.href,
+      normalizedUrl: buildNormalizedRedditUrl(url, canonicalPath),
       redditKind,
       fetchUrl,
       subreddit,
@@ -116,9 +128,10 @@ export function normalizeRedditUrl(input: string): RedditNormalizedSource {
     searchUrl.pathname = `${path}.rss`;
     addLimitIfMissing(searchUrl);
     fetchUrl = searchUrl.href;
+    const canonicalPath = `/r/${subreddit.toLowerCase()}/search`;
     return {
       originalUrl: input,
-      normalizedUrl: url.href,
+      normalizedUrl: buildNormalizedRedditUrl(url, canonicalPath),
       redditKind,
       fetchUrl,
       subreddit,
@@ -134,9 +147,11 @@ export function normalizeRedditUrl(input: string): RedditNormalizedSource {
     searchUrl.pathname = `${path}.rss`;
     addLimitIfMissing(searchUrl);
     fetchUrl = searchUrl.href;
+    const canonicalPath =
+      parts.length > 1 ? `/search/${parts.slice(1).join('/')}` : '/search';
     return {
       originalUrl: input,
-      normalizedUrl: url.href,
+      normalizedUrl: buildNormalizedRedditUrl(url, canonicalPath),
       redditKind,
       fetchUrl,
       query,
@@ -161,9 +176,17 @@ export function normalizeRedditUrl(input: string): RedditNormalizedSource {
     userUrl.pathname = `/${userPath}.rss`;
     addLimitIfMissing(userUrl);
     fetchUrl = userUrl.href;
+    const canonicalUserParts = userPath.split('/');
+    canonicalUserParts[0] = first;
+    if (canonicalUserParts[2]?.toLowerCase() === 'm') {
+      canonicalUserParts[2] = 'm';
+    }
     return {
       originalUrl: input,
-      normalizedUrl: url.href,
+      normalizedUrl: buildNormalizedRedditUrl(
+        url,
+        `/${canonicalUserParts.join('/')}`,
+      ),
       redditKind,
       fetchUrl,
       username,
@@ -173,12 +196,17 @@ export function normalizeRedditUrl(input: string): RedditNormalizedSource {
   // /r/subreddit/new, /hot, /top, /rising, /controversial, /best
   if (parts.length >= 2 && first === 'r') {
     subreddit = second;
+    let canonicalPath: string;
     if (parts.length >= 3 && third && SUBREDDIT_LISTINGS.has(third)) {
       redditKind = 'subreddit_listing';
       const listingUrl = new URL(url.href);
       listingUrl.pathname = `/r/${subreddit}/${third}.rss`;
       addLimitIfMissing(listingUrl);
       fetchUrl = listingUrl.href;
+      canonicalPath =
+        third === 'new'
+          ? `/r/${subreddit.toLowerCase()}`
+          : `/r/${subreddit.toLowerCase()}/${third}`;
     } else {
       // Default bare subreddit URLs to /new for a chronological feed
       redditKind = 'subreddit';
@@ -186,10 +214,14 @@ export function normalizeRedditUrl(input: string): RedditNormalizedSource {
       subUrl.pathname = `${path}/new.rss`;
       addLimitIfMissing(subUrl);
       fetchUrl = subUrl.href;
+      canonicalPath =
+        parts.length === 2
+          ? `/r/${subreddit.toLowerCase()}`
+          : `/r/${subreddit.toLowerCase()}/${parts.slice(2).join('/')}`;
     }
     return {
       originalUrl: input,
-      normalizedUrl: url.href,
+      normalizedUrl: buildNormalizedRedditUrl(url, canonicalPath),
       redditKind,
       fetchUrl,
       subreddit,
@@ -201,7 +233,12 @@ export function normalizeRedditUrl(input: string): RedditNormalizedSource {
   fallbackUrl.pathname = `${path}.rss`;
   addLimitIfMissing(fallbackUrl);
   fetchUrl = fallbackUrl.href;
-  return { originalUrl: input, normalizedUrl: url.href, redditKind, fetchUrl };
+  return {
+    originalUrl: input,
+    normalizedUrl: buildNormalizedRedditUrl(url, path),
+    redditKind,
+    fetchUrl,
+  };
 }
 
 export function extractBestRedditImage(post: any): string | undefined {

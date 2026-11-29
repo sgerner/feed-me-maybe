@@ -5,14 +5,14 @@ import {
   getSessionCookieName,
 } from '#lib/server/auth/session.ts';
 
-export const POST: RequestHandler = async ({ cookies }) => {
+export const POST: RequestHandler = async ({ cookies, url, request }) => {
   const sessionId = cookies.get(getSessionCookieName());
 
   if (sessionId) {
     destroySession(sessionId);
   }
 
-  const cookieHeader = clearSessionCookie();
+  const cookieHeader = clearSessionCookie({ url, request });
 
   return new Response(JSON.stringify({ success: true }), {
     status: 200,
