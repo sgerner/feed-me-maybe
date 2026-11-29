@@ -14,6 +14,7 @@ export {
   getOfflineSyncStatus,
   installOfflineSync,
   retryBlockedOfflineMutations,
+  retryUnauthorizedMutations,
 } from './outbox';
 export {
   applyMutationToArticle,
