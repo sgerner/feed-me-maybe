@@ -44,7 +44,16 @@ const UNROLED_ARIA_LABEL_SELECTOR = [
 
 export default [
   {
-    ignores: ['build/', '.svelte-kit/', 'dist/', '.wrangler/', '.opencode/'],
+    ignores: [
+      'build/',
+      '.svelte-kit/',
+      'dist/',
+      '.wrangler/',
+      '.opencode/',
+      '.venv/',
+      'data/',
+      'drizzle/',
+    ],
   },
   js.configs.recommended,
   ...tsPlugin.configs.recommended,
