@@ -3,6 +3,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   buildLatestHideInteractionSubquery,
   insertInteractionsBatch,
+  interactionMetadataFieldSql,
 } from '#lib/server/interaction-helpers.ts';
 import {
   getPreferenceFeatureKeysForArticles,
@@ -79,13 +80,7 @@ export function getLatestRankingFeedbackTimestamp(db = getDb()): number | null {
            'thumbs_up', 'unthumbs_up', 'thumbs_down', 'boost',
            'restore', 'unreject'
          )
-           AND COALESCE(
-             json_extract(
-               CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-               '$.auto'
-             ),
-             0
-           ) = 0
+           AND COALESCE(${interactionMetadataFieldSql('auto')}, 0) = 0
        )`,
     )
     .get(FEEDBACK_REVISION_SETTING) as
