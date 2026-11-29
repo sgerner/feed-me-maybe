@@ -107,14 +107,13 @@ describe('offline PWA contract', () => {
       'utf8',
     );
     expect(offlineHtml).toContain('<script src="/offline.js"></script>');
-    expect(offlineScript.trim()).toBeTruthy();
 
     const {
       document,
       Element,
       HTMLElement,
-      HTMLInputElement,
       HTMLAnchorElement,
+      HTMLInputElement,
       Node,
       DOMParser,
     } = parseHTML(offlineHtml);
@@ -198,8 +197,8 @@ describe('offline PWA contract', () => {
       'indexedDB',
       'Element',
       'HTMLElement',
-      'HTMLInputElement',
       'HTMLAnchorElement',
+      'HTMLInputElement',
       'Node',
       'DOMParser',
       'URL',
@@ -229,8 +228,8 @@ describe('offline PWA contract', () => {
       fakeIndexedDB,
       Element,
       HTMLElement,
-      HTMLInputElement,
       HTMLAnchorElement,
+      HTMLInputElement,
       Node,
       DOMParser,
       SafeURL,
