@@ -1,4 +1,9 @@
 import { marked } from 'marked';
+import {
+  hasShortcutModifiers,
+  isEditableTarget,
+  isModalTargetOrOpen,
+} from '#lib/utils/keyboard-shortcuts.ts';
 
 const ALLOWED_TAGS = new Set<string>([
   'a',
@@ -80,15 +85,26 @@ export const USER_CONTENT_ID_PREFIX = 'user-content-';
 
 const SAFE_ANCHOR_TOKEN_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]*$/u;
 const MAX_ANCHOR_TOKEN_LENGTH = 200;
+const MAX_RAW_ANCHOR_LENGTH = 2048;
+const MAX_RAW_FRAGMENT_HREF_LENGTH = 2048;
+const MAX_RAW_HEADERS_LENGTH = 4096;
+const MAX_HEADER_TOKENS = 64;
 
 export function normalizeUserContentId(
   raw: string | null | undefined,
 ): string | undefined {
-  if (!raw) return undefined;
-  let token = raw.trim();
-  while (token.toLowerCase().startsWith(USER_CONTENT_ID_PREFIX)) {
-    token = token.slice(USER_CONTENT_ID_PREFIX.length);
+  if (!raw || raw.length > MAX_RAW_ANCHOR_LENGTH) return undefined;
+  const trimmed = raw.trim();
+  const prefixLength = USER_CONTENT_ID_PREFIX.length;
+  let offset = 0;
+  while (
+    offset + prefixLength <= trimmed.length &&
+    trimmed.slice(offset, offset + prefixLength).toLowerCase() ===
+      USER_CONTENT_ID_PREFIX
+  ) {
+    offset += prefixLength;
   }
+  const token = offset > 0 ? trimmed.slice(offset) : trimmed;
   if (
     !token ||
     token.length > MAX_ANCHOR_TOKEN_LENGTH ||
@@ -103,17 +119,38 @@ export function extractSameDocumentFragment(
   rawHref: string | null | undefined,
   baseUrl?: string,
 ): string | null {
-  const trimmed = rawHref?.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith('#')) {
-    return trimmed.slice(1);
+  if (!rawHref) return null;
+  const hashPrefixMatch = /^\s*#/.exec(rawHref);
+  if (hashPrefixMatch) {
+    const fragmentStart = hashPrefixMatch[0].length;
+    if (rawHref.length - fragmentStart > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+      return '';
+    }
+    return rawHref.slice(fragmentStart).trim();
   }
-  if (!baseUrl || !trimmed.includes('#')) return null;
+  if (!baseUrl) return null;
+  const hashIndex = rawHref.indexOf('#');
+  if (hashIndex === -1 || hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+    return null;
+  }
   try {
     const base = new URL(baseUrl);
     if (base.protocol !== 'http:' && base.protocol !== 'https:') {
       return null;
     }
+    if (rawHref.length - hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+      const resolvedPrefix = new URL(rawHref.slice(0, hashIndex).trim(), base);
+      if (
+        resolvedPrefix.protocol === base.protocol &&
+        resolvedPrefix.host === base.host &&
+        resolvedPrefix.pathname === base.pathname &&
+        resolvedPrefix.search === base.search
+      ) {
+        return '';
+      }
+      return null;
+    }
+    const trimmed = rawHref.trim();
     const resolved = new URL(trimmed, base);
     if (
       resolved.protocol === base.protocol &&
@@ -121,10 +158,10 @@ export function extractSameDocumentFragment(
       resolved.pathname === base.pathname &&
       resolved.search === base.search
     ) {
-      const hashIndex = trimmed.indexOf('#');
+      const trimmedHashIndex = trimmed.indexOf('#');
       return resolved.hash
         ? resolved.hash.slice(1)
-        : trimmed.slice(hashIndex + 1);
+        : trimmed.slice(trimmedHashIndex + 1);
     }
   } catch {
     return null;
@@ -137,7 +174,9 @@ export function normalizeFragmentHref(
   baseUrl?: string,
 ): string | undefined {
   const rawFragment = extractSameDocumentFragment(rawHref, baseUrl);
-  if (!rawFragment) return undefined;
+  if (!rawFragment || rawFragment.length > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+    return undefined;
+  }
   let decoded = rawFragment;
   try {
     decoded = decodeURIComponent(rawFragment);
@@ -524,19 +563,26 @@ export function sanitizeHtml(
     }
 
     if ((tagName === 'td' || tagName === 'th') && 'headers' in attrs) {
-      const normalizedHeaders = attrs.headers
-        .split(/\s+/)
-        .map((token) => normalizeUserContentId(token))
-        .filter((token): token is string => Boolean(token));
-      if (normalizedHeaders.length > 0) {
-        attrs.headers = normalizedHeaders.join(' ');
-      } else {
+      if (attrs.headers.length > MAX_RAW_HEADERS_LENGTH) {
         delete attrs.headers;
+      } else {
+        const trimmedHeaders = attrs.headers.trim();
+        const normalizedHeaders = trimmedHeaders
+          ? trimmedHeaders
+              .split(/\s+/, MAX_HEADER_TOKENS)
+              .map((token) => normalizeUserContentId(token))
+              .filter((token): token is string => Boolean(token))
+          : [];
+        if (normalizedHeaders.length > 0) {
+          attrs.headers = normalizedHeaders.join(' ');
+        } else {
+          delete attrs.headers;
+        }
       }
     }
 
     if (tagName === 'a') {
-      const rawHref = attrs.href?.trim();
+      const rawHref = attrs.href;
       const isFragment = extractSameDocumentFragment(rawHref, baseUrl) !== null;
       if (isFragment) {
         const normalizedFragment = normalizeFragmentHref(rawHref, baseUrl);
@@ -793,9 +839,6 @@ export type ReaderOutlineShortcutContext = {
   hasOpenModal?: boolean;
 };
 
-const SHORTCUT_IGNORED_TARGET_SELECTOR =
-  'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="dialog"], dialog[open], [aria-modal="true"]';
-
 export function shouldToggleReaderOutline(
   event: Pick<
     KeyboardEvent,
@@ -813,9 +856,7 @@ export function shouldToggleReaderOutline(
     event.key !== '[' ||
     event.defaultPrevented ||
     event.repeat ||
-    event.altKey ||
-    event.ctrlKey ||
-    event.metaKey ||
+    hasShortcutModifiers(event) ||
     !context.singleKeyShortcutsEnabled ||
     context.lightboxOpen ||
     !context.isReaderMode ||
@@ -825,19 +866,7 @@ export function shouldToggleReaderOutline(
     return false;
   }
 
-  const target = event.target as
-    | (Partial<HTMLElement> & {
-        closest?: (selector: string) => Element | null;
-      })
-    | null;
-  if (!target) return true;
-  if (target.isContentEditable) return false;
-  if (
-    typeof target.closest === 'function' &&
-    target.closest(SHORTCUT_IGNORED_TARGET_SELECTOR)
-  ) {
-    return false;
-  }
-
-  return true;
+  return (
+    !isEditableTarget(event.target) && !isModalTargetOrOpen(event.target, null)
+  );
 }

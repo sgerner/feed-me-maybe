@@ -180,17 +180,26 @@
   const USER_CONTENT_ID_PREFIX = 'user-content-';
   const SAFE_ANCHOR_TOKEN_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]*$/u;
   const MAX_ANCHOR_TOKEN_LENGTH = 200;
+  const MAX_RAW_ANCHOR_LENGTH = 2048;
+  const MAX_RAW_FRAGMENT_HREF_LENGTH = 2048;
 
   /**
    * @param {string | null | undefined} raw
    * @returns {string | null}
    */
   function normalizeUserContentId(raw) {
-    if (!raw) return null;
-    let token = String(raw).trim();
-    while (token.toLowerCase().startsWith(USER_CONTENT_ID_PREFIX)) {
-      token = token.slice(USER_CONTENT_ID_PREFIX.length);
+    if (!raw || raw.length > MAX_RAW_ANCHOR_LENGTH) return null;
+    const trimmed = String(raw).trim();
+    const prefixLength = USER_CONTENT_ID_PREFIX.length;
+    let offset = 0;
+    while (
+      offset + prefixLength <= trimmed.length &&
+      trimmed.slice(offset, offset + prefixLength).toLowerCase() ===
+        USER_CONTENT_ID_PREFIX
+    ) {
+      offset += prefixLength;
     }
+    const token = offset > 0 ? trimmed.slice(offset) : trimmed;
     if (
       !token ||
       token.length > MAX_ANCHOR_TOKEN_LENGTH ||
@@ -207,17 +216,39 @@
    * @returns {string | null}
    */
   function extractSameDocumentFragment(rawHref, baseUrl) {
-    const trimmed = String(rawHref || '').trim();
-    if (!trimmed) return null;
-    if (trimmed.startsWith('#')) {
-      return trimmed.slice(1);
+    if (!rawHref) return null;
+    const rawStr = String(rawHref);
+    const hashPrefixMatch = /^\s*#/.exec(rawStr);
+    if (hashPrefixMatch) {
+      const fragmentStart = hashPrefixMatch[0].length;
+      if (rawStr.length - fragmentStart > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+        return '';
+      }
+      return rawStr.slice(fragmentStart).trim();
     }
-    if (!baseUrl || !trimmed.includes('#')) return null;
+    if (!baseUrl) return null;
+    const hashIndex = rawStr.indexOf('#');
+    if (hashIndex === -1 || hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+      return null;
+    }
     try {
       const base = new URL(baseUrl);
       if (base.protocol !== 'http:' && base.protocol !== 'https:') {
         return null;
       }
+      if (rawStr.length - hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+        const resolvedPrefix = new URL(rawStr.slice(0, hashIndex).trim(), base);
+        if (
+          resolvedPrefix.protocol === base.protocol &&
+          resolvedPrefix.host === base.host &&
+          resolvedPrefix.pathname === base.pathname &&
+          resolvedPrefix.search === base.search
+        ) {
+          return '';
+        }
+        return null;
+      }
+      const trimmed = rawStr.trim();
       const resolved = new URL(trimmed, base);
       if (
         resolved.protocol === base.protocol &&
@@ -225,10 +256,10 @@
         resolved.pathname === base.pathname &&
         resolved.search === base.search
       ) {
-        const hashIndex = trimmed.indexOf('#');
+        const trimmedHashIndex = trimmed.indexOf('#');
         return resolved.hash
           ? resolved.hash.slice(1)
-          : trimmed.slice(hashIndex + 1);
+          : trimmed.slice(trimmedHashIndex + 1);
       }
     } catch {
       return null;
@@ -243,7 +274,9 @@
    */
   function normalizeFragmentHref(rawHref, baseUrl) {
     const rawFragment = extractSameDocumentFragment(rawHref, baseUrl);
-    if (!rawFragment) return null;
+    if (!rawFragment || rawFragment.length > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+      return null;
+    }
     let decoded = rawFragment;
     try {
       decoded = decodeURIComponent(rawFragment);
