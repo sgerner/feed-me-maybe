@@ -237,6 +237,7 @@ describe('private environment configuration and guarded loader', () => {
         import { closeDb, getDb } from '#lib/server/db/index.ts';
         import { decrypt, encrypt } from '#lib/server/ai/crypto.ts';
         import { verifyPassword } from '#lib/server/auth/password.ts';
+        import { shouldUseSecureCookies } from '#lib/server/auth/session.ts';
         import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
         import { readPrivateEnv } from '#lib/server/env.ts';
         import { JEV_DECISION_QUESTIONS } from '#lib/server/ai/decision-input.ts';
@@ -250,6 +251,9 @@ describe('private environment configuration and guarded loader', () => {
           dbOpen: db.open,
           roundTrip,
           passwordOk: verifyPassword('cli-password'),
+          cookieSecureOverride: shouldUseSecureCookies({
+            url: 'http://127.0.0.1:3000/login',
+          }),
           proxyUrl: getConfiguredProxyBaseUrl(),
           redditUserAgent: readPrivateEnv('REDDIT_USER_AGENT'),
           hasWouldOpenQuestion: Boolean(JEV_DECISION_QUESTIONS.would_open),
@@ -265,6 +269,7 @@ describe('private environment configuration and guarded loader', () => {
         DATABASE_URL: dbPath,
         APP_SECRET: 'standalone-cli-secret-at-least-32-chars',
         APP_PASSWORD: 'cli-password',
+        COOKIE_SECURE: 'true',
         PROXY_BASE_URL: 'https://cli-proxy.example.workers.dev',
         REDDIT_USER_AGENT: 'cli:feed-me-maybe:v1.0',
       };
@@ -288,6 +293,7 @@ describe('private environment configuration and guarded loader', () => {
         dbOpen: true,
         roundTrip: 'standalone-secret-payload',
         passwordOk: true,
+        cookieSecureOverride: true,
         proxyUrl: 'https://cli-proxy.example.workers.dev/',
         redditUserAgent: 'cli:feed-me-maybe:v1.0',
         hasWouldOpenQuestion: true,
