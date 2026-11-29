@@ -11,14 +11,12 @@ import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
 vi.mock('node:dns/promises', () => ({
   default: {
-    lookup: vi
-      .fn()
-      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }]),
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
   },
 }));
 
 vi.mock('#lib/server/ai/models-dev.ts', () => ({
-  getProvider: vi.fn(async (id: string) =>
+  getProvider: async (id: string) =>
     id === 'test-openai'
       ? {
           id: 'test-openai',
@@ -31,11 +29,10 @@ vi.mock('#lib/server/ai/models-dev.ts', () => ({
           ],
         }
       : undefined,
-  ),
 }));
 
 vi.mock('#lib/server/webhooks.ts', () => ({
-  dispatchWebhookEvent: vi.fn().mockResolvedValue(undefined),
+  dispatchWebhookEvent: async () => undefined,
 }));
 
 describe('enrichment backfill convergence and SystemOne readiness gating', () => {
