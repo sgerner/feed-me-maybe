@@ -28,6 +28,7 @@ import ssl
 import sys
 import time
 import warnings
+from collections.abc import Callable
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
@@ -46,7 +47,7 @@ API_TIMEOUT_SECONDS = 30
 FORMAT_VERSION = 1
 IMAGE_QUESTION_NAMES = ("would_open", "evidence_quality", "hype_speculation")
 TEXT_ONLY_QUESTION_NAMES = ("evidence_quality", "hype_speculation")
-MAGIC_MIMES = {
+MAGIC_MIMES: dict[str, tuple[str, Callable[[bytes], bool]]] = {
     "png": ("image/png", lambda data: data.startswith(b"\x89PNG\r\n\x1a\n")),
     "jpeg": ("image/jpeg", lambda data: data.startswith(b"\xff\xd8\xff")),
     "webp": (
@@ -223,7 +224,7 @@ def identify_image(data: bytes) -> str:
 
 def verify_with_pillow(data: bytes, mime: str) -> None:
     try:
-        from PIL import Image  # type: ignore[import-not-found]
+        from PIL import Image
     except ImportError:
         return
 

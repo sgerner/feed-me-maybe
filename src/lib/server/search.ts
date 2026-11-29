@@ -9,6 +9,7 @@ import {
   type NormalizedFtsSearchQuery,
   type ParsedSearchQuery,
   type SearchFilters,
+  type SearchSort,
 } from '#lib/search-query.ts';
 
 export {
@@ -21,12 +22,11 @@ export {
   type NormalizedFtsSearchQuery,
   type ParsedSearchQuery,
   type SearchFilters,
+  type SearchSort,
 };
 
 export const DEFAULT_SEARCH_LIMIT = 25;
 export const MAX_SEARCH_LIMIT = 100;
-
-export type SearchSort = 'relevance' | 'recent';
 
 export type SearchArticle = {
   id: string;

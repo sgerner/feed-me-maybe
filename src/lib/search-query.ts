@@ -2,6 +2,25 @@ export const MAX_SEARCH_LENGTH = 500;
 export const EMPTY_SEARCH_QUERY_MESSAGE =
   'Enter a search word or supported filter.';
 
+export type SearchSort = 'relevance' | 'recent';
+
+export const SEARCH_STATE_FILTERS = [
+  { value: 'all', label: 'Everything', operator: '' },
+  { value: 'unread', label: 'Unread', operator: 'is:unread' },
+  { value: 'saved', label: 'Saved', operator: 'is:saved' },
+  { value: 'read', label: 'Read', operator: 'is:read' },
+  { value: 'hidden', label: 'Hidden', operator: 'is:hidden' },
+  { value: 'rejected', label: 'Rejected', operator: 'is:rejected' },
+] as const;
+
+export type SearchStateFilter = (typeof SEARCH_STATE_FILTERS)[number]['value'];
+
+export type SavedSearchQueryTarget = {
+  id: string;
+  query: string;
+  sort: SearchSort;
+};
+
 export type SearchFilters = {
   feed?: string;
   category?: string;
@@ -33,16 +52,38 @@ export class SearchQueryError extends Error {
   }
 }
 
-function unquote(value: string): string {
+const SINGLE_STATE_TOKEN_PATTERN = /^is:(unread|saved|read|hidden|rejected)$/i;
+const EXPLICIT_STATE_TOKEN_PATTERN =
+  /^is:(?:unread|saved|read|hidden|rejected)(?:,(?:unread|saved|read|hidden|rejected))*$/i;
+const SUPPORTED_FILTER_OPERATOR_PATTERN =
+  /^(?:feed|from|category|before|after|is)\s*:(.*)$/i;
+const KNOWN_OPERATORS = new Set([
+  'feed',
+  'from',
+  'category',
+  'before',
+  'after',
+  'is',
+]);
+
+function isQuotedToken(token: string): boolean {
+  return token.length >= 2 && token.startsWith('"') && token.endsWith('"');
+}
+
+function unquoteSearchValue(value: string): string {
   const trimmed = value.trim();
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+  if (isQuotedToken(trimmed)) {
     return trimmed.slice(1, -1).replace(/""/g, '"');
   }
   return trimmed;
 }
 
+export function tokenizeSearchInput(raw: string): string[] {
+  return raw.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+}
+
 function parseDate(value: string, operator: 'before' | 'after'): number {
-  const normalized = unquote(value);
+  const normalized = unquoteSearchValue(value);
   const isoDate = /^\d{4}-\d{2}-\d{2}$/.test(normalized)
     ? `${normalized}T00:00:00.000Z`
     : normalized;
@@ -53,12 +94,8 @@ function parseDate(value: string, operator: 'before' | 'after'): number {
   return timestamp;
 }
 
-function tokenize(value: string): string[] {
-  return value.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-}
-
 function normalizePhraseWords(raw: string): string[] {
-  return unquote(raw)
+  return unquoteSearchValue(raw)
     .replace(/[^\p{L}\p{N}_-]+/gu, ' ')
     .trim()
     .split(/\s+/)
@@ -143,7 +180,7 @@ export function normalizeFtsSearchQuery(
       `Search queries are limited to ${MAX_SEARCH_LENGTH} characters`,
     );
   }
-  const ftsQuery = makeFtsQuery(tokenize(query));
+  const ftsQuery = makeFtsQuery(tokenizeSearchInput(query));
   if (!ftsQuery) {
     return { ftsQuery: '', standaloneNegation: null, emptyMatch: true };
   }
@@ -153,15 +190,6 @@ export function normalizeFtsSearchQuery(
     emptyMatch: false,
   };
 }
-
-const KNOWN_OPERATORS = new Set([
-  'feed',
-  'from',
-  'category',
-  'before',
-  'after',
-  'is',
-]);
 
 export function parseSearchQuery(rawQuery: string): ParsedSearchQuery {
   const query = rawQuery.trim();
@@ -173,7 +201,7 @@ export function parseSearchQuery(rawQuery: string): ParsedSearchQuery {
 
   const filters: SearchFilters = {};
   const textTerms: string[] = [];
-  const tokens = tokenize(query);
+  const tokens = tokenizeSearchInput(query);
 
   for (const token of tokens) {
     const operator = token.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
@@ -183,7 +211,7 @@ export function parseSearchQuery(rawQuery: string): ParsedSearchQuery {
     }
 
     const name = operator[1].toLowerCase();
-    const value = unquote(operator[2]);
+    const value = unquoteSearchValue(operator[2]);
     if (!value) throw new SearchQueryError(`${name} requires a value`);
 
     switch (name) {
@@ -313,4 +341,250 @@ export function matchesOfflineTextQuery(
     if (!group.some(phraseMatches)) return false;
   }
   return true;
+}
+
+export function operatorForStateFilter(value: string): string {
+  return (
+    SEARCH_STATE_FILTERS.find((filter) => filter.value === value)?.operator ||
+    ''
+  );
+}
+
+export function hasExplicitStateFilter(rawQuery: string): boolean {
+  const tokens = tokenizeSearchInput(rawQuery);
+  return tokens.some(
+    (token) =>
+      !isQuotedToken(token) && EXPLICIT_STATE_TOKEN_PATTERN.test(token),
+  );
+}
+
+export function splitPrimaryStateFilter(rawQuery: string): {
+  textQuery: string;
+  primaryFilter: SearchStateFilter;
+} {
+  const tokens = tokenizeSearchInput(rawQuery);
+  const remaining: string[] = [];
+  let primaryFilter: SearchStateFilter | null = null;
+
+  for (const token of tokens) {
+    if (isQuotedToken(token)) {
+      remaining.push(token);
+      continue;
+    }
+    const match = token.match(SINGLE_STATE_TOKEN_PATTERN);
+    if (match) {
+      if (primaryFilter === null) {
+        primaryFilter = match[1].toLowerCase() as SearchStateFilter;
+      }
+      continue;
+    }
+    remaining.push(token);
+  }
+
+  return {
+    textQuery: remaining.join(' ').trim(),
+    primaryFilter: primaryFilter ?? 'all',
+  };
+}
+
+export function canonicalizeSearchQuery(rawQuery: string): string {
+  const parsed = splitPrimaryStateFilter(rawQuery);
+  const operator = operatorForStateFilter(parsed.primaryFilter);
+  return [parsed.textQuery, operator].filter(Boolean).join(' ').trim();
+}
+
+export function buildSearchQuery(
+  rawQuery: string,
+  activeFilter: SearchStateFilter = 'all',
+): string {
+  const operator = operatorForStateFilter(activeFilter);
+  if (!operator) {
+    return canonicalizeSearchQuery(rawQuery);
+  }
+  const { textQuery } = splitPrimaryStateFilter(rawQuery);
+  return [textQuery, operator].filter(Boolean).join(' ').trim();
+}
+
+export function buildPinnedSearchQuery(rawQuery: string): string {
+  if (!rawQuery.trim()) return '';
+  if (hasExplicitStateFilter(rawQuery)) {
+    return canonicalizeSearchQuery(rawQuery);
+  }
+  return buildSearchQuery(rawQuery, 'unread');
+}
+
+export function buildPinnedSearchHref(search: {
+  query: string;
+  sort: SearchSort;
+}): string {
+  const params = new URLSearchParams();
+  params.set('q', buildPinnedSearchQuery(search.query));
+  params.set('sort', search.sort);
+  return `/search?${params.toString()}`;
+}
+
+export function hasPositiveSearchTerms(rawQuery: string): boolean {
+  const tokens = tokenizeSearchInput(rawQuery);
+  const textTerms: string[] = [];
+
+  for (const token of tokens) {
+    if (!isQuotedToken(token)) {
+      const operatorMatch = token.match(SUPPORTED_FILTER_OPERATOR_PATTERN);
+      if (operatorMatch && unquoteSearchValue(operatorMatch[1])) {
+        continue;
+      }
+    }
+    textTerms.push(token);
+  }
+
+  for (let i = 0; i < textTerms.length; i += 1) {
+    const token = textTerms[i];
+    if (token === 'NOT' && i + 1 < textTerms.length) {
+      const next = textTerms[i + 1];
+      if (next !== 'OR' && next !== 'NOT') {
+        i += 1;
+      }
+      continue;
+    }
+    if (token.startsWith('-') && token.length > 1) {
+      continue;
+    }
+    if (token === 'OR') {
+      continue;
+    }
+    if (/[\p{L}\p{N}]/u.test(unquoteSearchValue(token))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function resolveClientSearchSort(
+  rawQuery: string,
+  rawSort?: string | null,
+): SearchSort {
+  if (!hasPositiveSearchTerms(rawQuery)) {
+    return 'recent';
+  }
+  return rawSort === 'recent' ? 'recent' : 'relevance';
+}
+
+export function findActiveSavedSearchId(
+  searches: readonly SavedSearchQueryTarget[],
+  current: { query: string; sort?: string | null },
+): string | null {
+  const rawQuery = current.query.trim();
+  if (!rawQuery) return null;
+
+  const currentCanonical = canonicalizeSearchQuery(rawQuery);
+  if (!currentCanonical) return null;
+
+  const currentSort = resolveClientSearchSort(rawQuery, current.sort);
+
+  const exactMatch = searches.find(
+    (search) =>
+      resolveClientSearchSort(search.query, search.sort) === currentSort &&
+      canonicalizeSearchQuery(search.query) === currentCanonical,
+  );
+  if (exactMatch) {
+    return exactMatch.id;
+  }
+
+  const unscopedFallbackMatch = searches.find((search) => {
+    if (hasExplicitStateFilter(search.query)) return false;
+    if (resolveClientSearchSort(search.query, search.sort) !== currentSort) {
+      return false;
+    }
+    const storedCanonical = canonicalizeSearchQuery(search.query);
+    const unreadCanonical = buildPinnedSearchQuery(search.query);
+    return (
+      currentCanonical === unreadCanonical ||
+      currentCanonical === storedCanonical
+    );
+  });
+
+  return unscopedFallbackMatch?.id ?? null;
+}
+
+export function isSavedSearchLoaded(
+  candidate: SavedSearchQueryTarget,
+  current: { query: string; sort?: string | null },
+  allSearches: readonly SavedSearchQueryTarget[] = [candidate],
+): boolean {
+  const candidates = allSearches.some((item) => item.id === candidate.id)
+    ? allSearches
+    : [candidate, ...allSearches];
+  return findActiveSavedSearchId(candidates, current) === candidate.id;
+}
+
+export function formatCategorySearchToken(
+  category: string | null | undefined,
+): string {
+  const trimmed = category?.trim() || '';
+  if (!trimmed) return '';
+  if (/[\s"]/.test(trimmed)) {
+    return `category:"${trimmed.replace(/"/g, '""')}"`;
+  }
+  return `category:${trimmed}`;
+}
+
+export function buildUnreadSearchQuery(category?: string | null): string {
+  const categoryToken = formatCategorySearchToken(category);
+  return buildSearchQuery(categoryToken, 'unread');
+}
+
+export function applyMatchCountDelta(
+  currentTotal: number,
+  delta: number,
+): number {
+  return Math.max(0, currentTotal + delta);
+}
+
+export function isUnreadOnlyStream(options: {
+  unreadOnly?: boolean;
+  savedOnly?: boolean;
+  feedbackMode?: 'standard' | 'boost';
+  pathname?: string;
+  loadMoreSearchParams?: Record<string, string>;
+}): boolean {
+  if (options.savedOnly || options.feedbackMode === 'boost') {
+    return false;
+  }
+  return Boolean(
+    options.unreadOnly ||
+    options.loadMoreSearchParams?.unread === '1' ||
+    options.pathname === '/inbox',
+  );
+}
+
+export function shouldRemoveArticleFromStream(
+  action: string,
+  options: { unreadOnly?: boolean; savedOnly?: boolean },
+): boolean {
+  if (options.savedOnly) {
+    return action === 'unsave';
+  }
+  return (
+    action === 'hide' ||
+    action === 'thumbs_down' ||
+    action === 'boost' ||
+    (action === 'read' && Boolean(options.unreadOnly))
+  );
+}
+
+export function shouldRemoveOfflineUpdatedArticle(
+  updated: {
+    read?: boolean | null;
+    saved?: boolean | null;
+    hidden?: boolean | null;
+    thumbs_down?: boolean | null;
+  },
+  options: { unreadOnly?: boolean; savedOnly?: boolean },
+): boolean {
+  return Boolean(
+    (!options.savedOnly && (updated.hidden || updated.thumbs_down)) ||
+    (options.savedOnly && !updated.saved) ||
+    (options.unreadOnly && !options.savedOnly && updated.read),
+  );
 }
