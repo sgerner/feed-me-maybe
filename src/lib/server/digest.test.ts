@@ -1,5 +1,31 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+
+const mocks = vi.hoisted(() => ({
+  getProvider: vi.fn(async (id: string) =>
+    id === 'openai'
+      ? {
+          id: 'openai',
+          name: 'OpenAI',
+          baseUrl: 'https://api.openai.com/v1',
+          requiredEnvVars: ['OPENAI_API_KEY'],
+          models: [{ id: 'gpt-4o-mini', temperature: true }],
+        }
+      : undefined,
+  ),
+}));
+
+vi.mock('#lib/server/ai/models-dev.ts', () => ({
+  getProvider: mocks.getProvider,
+}));
 
 describe('weekly digest', () => {
   let testDb: TestDbHandle;
@@ -9,10 +35,11 @@ describe('weekly digest', () => {
   });
 
   beforeEach(() => {
+    mocks.getProvider.mockClear();
     testDb.reset();
     testDb.db
       .prepare(
-        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key IN ('calm_daily_briefing_history', 'ai_enabled')",
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key IN ('calm_daily_briefing_history', 'ai_enabled', 'provider_cooldown_ai_process')",
       )
       .run();
   });
@@ -760,12 +787,47 @@ describe('weekly digest', () => {
       const result = await getWeeklyDigestArticles({ now, forceRefresh: true });
       expect(result.aiEnabled).toBe(true);
       expect(result.aiGenerated).toBe(false);
+      expect(mocks.getProvider).not.toHaveBeenCalled();
 
       const ac = new AbortController();
       ac.abort();
       await expect(
         getWeeklyDigestArticles({ now, signal: ac.signal }),
       ).rejects.toThrow(/abort/i);
+
+      // Clear cooldown and verify non-abort catalog errors fall back cleanly without throwing
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+      ).run();
+      mocks.getProvider.mockRejectedValueOnce(
+        new Error('Catalog lookup failed'),
+      );
+      const fallbackOnCatalogError = await getWeeklyDigestArticles({
+        now: now + 10_000,
+        forceRefresh: true,
+      });
+      expect(mocks.getProvider).toHaveBeenCalledWith('openai');
+      expect(fallbackOnCatalogError.aiEnabled).toBe(true);
+      expect(fallbackOnCatalogError.aiGenerated).toBe(false);
+      expect(fallbackOnCatalogError.totalArticles).toBe(1);
+
+      // Verify aborting while getConfiguredAiClient is pending rejects promptly with AbortError
+      let rejectPendingLookup!: (reason?: unknown) => void;
+      mocks.getProvider.mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectPendingLookup = reject;
+          }),
+      );
+      const inFlightAbort = new AbortController();
+      const pendingDigest = getWeeklyDigestArticles({
+        now: now + 20_000,
+        forceRefresh: true,
+        signal: inFlightAbort.signal,
+      });
+      inFlightAbort.abort();
+      rejectPendingLookup(new Error('Catalog lookup canceled'));
+      await expect(pendingDigest).rejects.toThrow(/abort/i);
     } finally {
       if (originalSecret === undefined) delete process.env.APP_SECRET;
       else process.env.APP_SECRET = originalSecret;
@@ -910,6 +972,421 @@ describe('weekly digest', () => {
     const empty = createEmptyDigest(now);
     expect(empty.aiEnabled).toBe(false);
     expect(empty.aiGenerated).toBe(false);
+    expect(empty.synthesisStatus).toBe('empty');
     expect(empty.inclusionCounts.eligibleArticles).toBe(0);
+  });
+
+  it('reuses AI cache across tail articles, duplicates, fetched_at, and read/save/score updates while rehydrating live stats, and invalidates on prompted content or model config changes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const clientModule = await import('#lib/server/ai/client.ts');
+    const modelsDevModule = await import('#lib/server/ai/models-dev.ts');
+    const networkModule = await import('#lib/server/network.ts');
+    const { POST: postAiConfig } =
+      await import('../../routes/api/ai/config/+server');
+    const { getWeeklyDigestArticles } = await import('./digest');
+
+    const db = getDb();
+    // Anchor around noon UTC so +10 minutes stays on the same formatted date label.
+    const now = Date.UTC(2026, 10, 28, 12, 0, 0);
+    const creds = encrypt(JSON.stringify({ apiKey: 'initial-key' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'cfg-1',
+      'openai',
+      'gpt-4o-mini',
+      creds.encrypted,
+      creds.nonce,
+      null,
+      now,
+      now,
+    );
+
+    for (let f = 1; f <= 25; f += 1) {
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        `feed-${f}`,
+        `https://example.com/f-${f}.xml`,
+        `Feed ${f}`,
+        now,
+        now,
+      );
+    }
+
+    // Seed 60 distinct top-ranked stories so the prompt sample is at its 60-article cap.
+    const wA = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot'];
+    const wB = [
+      'glacier',
+      'harbor',
+      'island',
+      'jungle',
+      'canyon',
+      'meadow',
+      'summit',
+      'valley',
+      'desert',
+      'tundra',
+    ];
+    const wC = [
+      'lantern',
+      'compass',
+      'telescope',
+      'chronicle',
+      'blueprint',
+      'catalyst',
+      'horizon',
+      'keystone',
+      'monolith',
+      'spectrum',
+      'vanguard',
+      'waypoint',
+    ];
+    for (let i = 0; i < 60; i += 1) {
+      const idx = i + 1;
+      const feedIndex = (i % 20) + 1;
+      const publishedAt = now - idx * 60_000;
+      const title = `${wA[Math.floor(i / 10)]} ${wB[i % 10]} ${wC[i % 12]} ${idx}`;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, read, saved, hidden,
+            published_at, fetched_at, heuristic_score, combined_score,
+            categories, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, '["tech"]', ?, ?)`,
+      ).run(
+        `top-${String(idx).padStart(2, '0')}`,
+        `feed-${feedIndex}`,
+        `https://example.com/top-${idx}`,
+        title,
+        `Summary for story ${idx}.`,
+        publishedAt,
+        publishedAt,
+        90 - idx * 0.5,
+        90 - idx * 0.5,
+        now,
+        now,
+      );
+    }
+
+    const completeChat = vi.fn(async () =>
+      JSON.stringify({
+        headline: 'Synthesized Briefing',
+        summary: 'Calm synthesis of the prompted sixty stories.',
+        takeaways: ['Key development one.', 'Key development two.'],
+        topSignal: [
+          {
+            articleId: 'top-01',
+            reason: 'Lead story across feeds.',
+            status: 'new',
+          },
+        ],
+        worthYourTime: [
+          {
+            articleId: 'top-02',
+            reason: 'Detailed analysis.',
+            status: 'ongoing',
+          },
+        ],
+        whatChanged: [
+          {
+            articleId: 'top-03',
+            reason: 'Fresh release.',
+            status: 'new',
+          },
+        ],
+        uncertainty: [],
+        themes: [
+          {
+            name: 'System Design',
+            summary: 'Two architectural notes.',
+            articleIds: ['top-01', 'top-02'],
+          },
+        ],
+      }),
+    );
+    const clientSpy = vi
+      .spyOn(clientModule, 'createAiClient')
+      .mockReturnValue({ completeChat } as never);
+    const providerSpy = vi
+      .spyOn(modelsDevModule, 'getProvider')
+      .mockImplementation(async (id: string) =>
+        id === 'openai' || id === 'anthropic'
+          ? ({
+              id,
+              name: id,
+              baseUrl: `https://api.${id}.example/v1`,
+              requiredEnvVars: ['OPENAI_API_KEY'],
+              models: [
+                { id: 'gpt-4o-mini', name: 'GPT-4o mini' },
+                { id: 'gpt-4.1-mini', name: 'GPT-4.1 mini' },
+              ],
+            } as never)
+          : undefined,
+      );
+    const netSpy = vi
+      .spyOn(networkModule, 'assertPublicNetworkUrl')
+      .mockImplementation(async (input: string | URL) => new URL(input));
+
+    try {
+      const initial = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(initial.cacheHit).toBe(false);
+      expect(initial.aiGenerated).toBe(true);
+      expect(initial.synthesisStatus).toBe('ai');
+      expect(initial.totalArticles).toBe(60);
+      expect(completeChat).toHaveBeenCalledTimes(1);
+
+      // 1. Add low-ranked tail article (outside top 60), lower-ranked duplicate of top-01 on feed-21,
+      //    update fetched_at on top-02, and change read/saved/score on top-03.
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, read, saved, hidden,
+            published_at, fetched_at, heuristic_score, combined_score,
+            categories, created_at, updated_at)
+         VALUES (?, 'feed-22', 'https://example.com/tail-61',
+                 'Low ranked peripheral tail item', 'Tail summary', 0, 0, 0,
+                 ?, ?, 5, 5, '["misc"]', ?, ?)`,
+      ).run('tail-61', now - 8 * 3600_000, now, now, now);
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, read, saved, hidden,
+            published_at, fetched_at, heuristic_score, combined_score,
+            categories, created_at, updated_at)
+         VALUES (?, 'feed-21', 'https://example.com/top-1?utm_source=syndicated',
+                 'Syndicated copy of top 1', 'Duplicate summary', 0, 0, 0,
+                 ?, ?, 15, 15, '["tech"]', ?, ?)`,
+      ).run('dup-01', now - 2 * 3600_000, now, now, now);
+      db.prepare('UPDATE articles SET fetched_at = ? WHERE id = ?').run(
+        now + 30_000,
+        'top-02',
+      );
+      db.prepare(
+        'UPDATE articles SET read = 1, saved = 1, heuristic_score = 88, combined_score = 88 WHERE id = ?',
+      ).run('top-03');
+
+      const afterPoll = await getWeeklyDigestArticles({
+        now: now + 60_000,
+        windowDays: 7,
+      });
+      expect(afterPoll.cacheHit).toBe(true);
+      expect(afterPoll.aiGenerated).toBe(true);
+      expect(afterPoll.synthesisStatus).toBe('ai');
+      expect(completeChat).toHaveBeenCalledTimes(1);
+      // Live rehydration checks
+      expect(afterPoll.totalArticles).toBe(62);
+      expect(afterPoll.allArticles).toHaveLength(62);
+      expect(afterPoll.inclusionCounts).toEqual(
+        expect.objectContaining({
+          eligibleArticles: 62,
+          read: 1,
+          saved: 1,
+          duplicateArticles: 1,
+          deduplicatedArticles: 61,
+        }),
+      );
+      expect(
+        afterPoll.activeFeeds.some((feed) => feed.title === 'Feed 21'),
+      ).toBe(true);
+      expect(
+        afterPoll.activeFeeds.some((feed) => feed.title === 'Feed 22'),
+      ).toBe(true);
+      expect(
+        afterPoll.clusters.find(
+          (cluster) => cluster.representativeId === 'top-01',
+        )?.articleIds,
+      ).toEqual(['top-01', 'dup-01']);
+
+      // 2. Rotate API key via POST /api/ai/config on the same provider, model, and base URL -> cache stays valid!
+      const rotateRes = await postAiConfig({
+        request: new Request('http://localhost/api/ai/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            providerId: 'openai',
+            modelId: 'gpt-4o-mini',
+            config: { OPENAI_API_KEY: 'rotated-secret-key-2' },
+          }),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as never);
+      expect(rotateRes.status).toBe(200);
+
+      const afterKeyRotation = await getWeeklyDigestArticles({
+        now: now + 120_000,
+        windowDays: 7,
+      });
+      expect(afterKeyRotation.cacheHit).toBe(true);
+      expect(afterKeyRotation.aiGenerated).toBe(true);
+      expect(afterKeyRotation.synthesisStatus).toBe('ai');
+      expect(completeChat).toHaveBeenCalledTimes(1);
+
+      // 3. Modifying title, summary, or categories on a prompted story invalidates the cache.
+      db.prepare('UPDATE articles SET title = ? WHERE id = ?').run(
+        'Revised headline for top story 1',
+        'top-01',
+      );
+      const afterTitleEdit = await getWeeklyDigestArticles({
+        now: now + 180_000,
+        windowDays: 7,
+      });
+      expect(afterTitleEdit.cacheHit).toBe(false);
+      expect(completeChat).toHaveBeenCalledTimes(2);
+
+      db.prepare('UPDATE articles SET summary = ? WHERE id = ?').run(
+        'Updated factual summary for story 2.',
+        'top-02',
+      );
+      const afterSummaryEdit = await getWeeklyDigestArticles({
+        now: now + 240_000,
+        windowDays: 7,
+      });
+      expect(afterSummaryEdit.cacheHit).toBe(false);
+      expect(completeChat).toHaveBeenCalledTimes(3);
+
+      // 4. Changing model_id, custom_base_url, provider_id, or ai_enabled invalidates the cache.
+      await postAiConfig({
+        request: new Request('http://localhost/api/ai/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            providerId: 'openai',
+            modelId: 'gpt-4.1-mini',
+            config: { OPENAI_API_KEY: 'rotated-secret-key-2' },
+          }),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as never);
+      const afterModelChange = await getWeeklyDigestArticles({
+        now: now + 300_000,
+        windowDays: 7,
+      });
+      expect(afterModelChange.cacheHit).toBe(false);
+      expect(completeChat).toHaveBeenCalledTimes(4);
+
+      await postAiConfig({
+        request: new Request('http://localhost/api/ai/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            providerId: 'openai',
+            modelId: 'gpt-4.1-mini',
+            customBaseUrl: 'https://gateway.example.com/v1',
+            config: { OPENAI_API_KEY: 'rotated-secret-key-2' },
+          }),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as never);
+      const afterBaseUrlChange = await getWeeklyDigestArticles({
+        now: now + 360_000,
+        windowDays: 7,
+      });
+      expect(afterBaseUrlChange.cacheHit).toBe(false);
+      expect(completeChat).toHaveBeenCalledTimes(5);
+
+      db.prepare(
+        'UPDATE provider_configs SET provider_id = ? WHERE enabled = 1',
+      ).run('anthropic');
+      const afterProviderChange = await getWeeklyDigestArticles({
+        now: now + 420_000,
+        windowDays: 7,
+      });
+      expect(afterProviderChange.cacheHit).toBe(false);
+      expect(completeChat).toHaveBeenCalledTimes(6);
+
+      await postAiConfig({
+        request: new Request('http://localhost/api/ai/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: false }),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as never);
+      const afterDisableAi = await getWeeklyDigestArticles({
+        now: now + 480_000,
+        windowDays: 7,
+      });
+      expect(afterDisableAi.cacheHit).toBe(false);
+      expect(afterDisableAi.aiEnabled).toBe(false);
+      expect(afterDisableAi.aiGenerated).toBe(false);
+      expect(afterDisableAi.synthesisStatus).toBe('heuristic');
+      expect(completeChat).toHaveBeenCalledTimes(6);
+    } finally {
+      clientSpy.mockRestore();
+      providerSpy.mockRestore();
+      netSpy.mockRestore();
+    }
+  });
+
+  it('skips credential decryption, getConfiguredAiClient, and 5-minute retry expiry on 0-article windows with AI enabled', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const cryptoModule = await import('#lib/server/ai/crypto.ts');
+    const credentialsModule = await import('#lib/server/ai/credentials.ts');
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+
+    const db = getDb();
+    const now = Date.UTC(2026, 10, 28, 12, 0, 0);
+    const creds = cryptoModule.encrypt(JSON.stringify({ apiKey: 'quiet-key' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'quiet-cfg',
+      'openai',
+      'gpt-4o-mini',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+
+    const decryptSpy = vi.spyOn(cryptoModule, 'decrypt');
+    const hasCredsSpy = vi.spyOn(credentialsModule, 'hasProviderCredentials');
+    const clientSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
+
+    try {
+      const first = await getWeeklyDigestArticles({ now, windowDays: 1 });
+      expect(first.totalArticles).toBe(0);
+      expect(first.cacheHit).toBe(false);
+      expect(first.aiEnabled).toBe(true);
+      expect(first.aiGenerated).toBe(false);
+      expect(first.synthesisStatus).toBe('empty');
+      expect(decryptSpy).not.toHaveBeenCalled();
+      expect(hasCredsSpy).not.toHaveBeenCalled();
+      expect(clientSpy).not.toHaveBeenCalled();
+
+      // Advance 10 minutes (> FALLBACK_CACHE_RETRY_MS = 5 min): empty cache must NOT expire or retry AI.
+      const tenMinutesLater = await getWeeklyDigestArticles({
+        now: now + 10 * 60 * 1000,
+        windowDays: 1,
+      });
+      expect(tenMinutesLater.cacheHit).toBe(true);
+      expect(tenMinutesLater.aiEnabled).toBe(true);
+      expect(tenMinutesLater.aiGenerated).toBe(false);
+      expect(tenMinutesLater.synthesisStatus).toBe('empty');
+      expect(decryptSpy).not.toHaveBeenCalled();
+      expect(hasCredsSpy).not.toHaveBeenCalled();
+      expect(clientSpy).not.toHaveBeenCalled();
+
+      // Explicit refresh on 0-article window also skips decryption and AI client initialization.
+      const refreshed = await getWeeklyDigestArticles({
+        now: now + 12 * 60 * 1000,
+        windowDays: 1,
+        forceRefresh: true,
+      });
+      expect(refreshed.cacheHit).toBe(false);
+      expect(refreshed.aiEnabled).toBe(true);
+      expect(refreshed.aiGenerated).toBe(false);
+      expect(refreshed.synthesisStatus).toBe('empty');
+      expect(decryptSpy).not.toHaveBeenCalled();
+      expect(hasCredsSpy).not.toHaveBeenCalled();
+      expect(clientSpy).not.toHaveBeenCalled();
+    } finally {
+      decryptSpy.mockRestore();
+      hasCredsSpy.mockRestore();
+      clientSpy.mockRestore();
+    }
   });
 });

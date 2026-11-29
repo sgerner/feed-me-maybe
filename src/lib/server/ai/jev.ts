@@ -7,6 +7,7 @@ import { ProviderHttpError, retryAtFromHeader } from './provider-error';
 import fs from 'node:fs';
 import { buildRankingPreferenceInput } from '#lib/server/ai/preference-input.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { readPrivateEnv } from '#lib/server/env.ts';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import {
@@ -18,16 +19,22 @@ import {
   type RankingProvider,
 } from '#lib/server/ranking-provider.ts';
 import {
+  getLatestRankingFeedbackTimestamp,
   getRankingFeedbackRevision,
   markArticleForRankingRefresh,
 } from '#lib/server/ranking-freshness.ts';
 
-const JEV_ENDPOINT =
-  process.env.TYPESAFE_API_URL ||
-  process.env.JEV_API_URL ||
-  'https://api.typesafe.ai/v1/systemone';
+const DEFAULT_JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 const JEV_MODEL = 'jev-latest';
 const SUBQ_ENDPOINT = 'https://api.subq.ai/v1/systemone';
+
+function getJevEndpoint(): string {
+  return (
+    readPrivateEnv('TYPESAFE_API_URL')?.trim() ||
+    readPrivateEnv('JEV_API_URL')?.trim() ||
+    DEFAULT_JEV_ENDPOINT
+  );
+}
 const SUBQ_MODEL = 'subq-snap-preview';
 const PREFERENCE_HALF_LIFE_DAYS = 45;
 const READER_PROFILE_CACHE_TTL_MS = 60_000;
@@ -42,8 +49,48 @@ type ReaderProfileCacheEntry = {
 
 let readerProfileCache: ReaderProfileCacheEntry | null = null;
 
+type ScoredFeedbackSnapshot = {
+  db: ReturnType<typeof getDb>;
+  scoredAt: number;
+  revision: number;
+  feedbackTimestamp: number;
+};
+
+const MAX_SCORED_SNAPSHOTS = 1000;
+const scoredFeedbackSnapshots = new Map<string, ScoredFeedbackSnapshot>();
+
 export function clearReaderProfileCache(): void {
   readerProfileCache = null;
+  scoredFeedbackSnapshots.clear();
+}
+
+export function wasArticleScoredAtFeedbackState(
+  articleId: string,
+  scoredAt: number,
+  revision: number,
+  feedbackTimestamp: number,
+  db = getDb(),
+): boolean {
+  const snapshot = scoredFeedbackSnapshots.get(articleId);
+  if (!snapshot) return false;
+  return (
+    snapshot.db === db &&
+    snapshot.scoredAt === scoredAt &&
+    snapshot.revision >= revision &&
+    snapshot.feedbackTimestamp >= feedbackTimestamp
+  );
+}
+
+export function getArticleScoredFeedbackState(
+  articleId: string,
+  db = getDb(),
+): { feedbackRevision: number; feedbackTimestamp: number } | null {
+  const snapshot = scoredFeedbackSnapshots.get(articleId);
+  if (!snapshot || snapshot.db !== db) return null;
+  return {
+    feedbackRevision: snapshot.revision,
+    feedbackTimestamp: snapshot.feedbackTimestamp,
+  };
 }
 
 type ArticleJevRow = {
@@ -84,19 +131,24 @@ function compactText(value: unknown, limit: number): string {
 function readApiKey(provider: RankingProvider): string {
   const direct =
     provider === 'jev'
-      ? (process.env.TYPESAFE_API_KEY || process.env.JEV_API_KEY || '').trim()
-      : (process.env.SUBQ_API_KEY || '').trim();
+      ? readPrivateEnv('TYPESAFE_API_KEY')?.trim() ||
+        readPrivateEnv('JEV_API_KEY')?.trim() ||
+        ''
+      : readPrivateEnv('SUBQ_API_KEY')?.trim() || '';
   if (direct) return direct;
 
   const paths = (
     provider === 'jev'
       ? [
-          process.env.TYPESAFE_API_KEY_FILE,
-          process.env.JEV_API_KEY_FILE,
+          readPrivateEnv('TYPESAFE_API_KEY_FILE')?.trim(),
+          readPrivateEnv('JEV_API_KEY_FILE')?.trim(),
           '/run/secrets/typesafe_api_key',
           '/run/secrets/jev_api_key',
         ]
-      : [process.env.SUBQ_API_KEY_FILE, '/run/secrets/subq_api_key']
+      : [
+          readPrivateEnv('SUBQ_API_KEY_FILE')?.trim(),
+          '/run/secrets/subq_api_key',
+        ]
   ).filter((value): value is string => Boolean(value));
 
   for (const filePath of paths) {
@@ -427,6 +479,8 @@ type RankingScoreResult = {
   score: number;
   model: string;
   usage?: Record<string, unknown>;
+  feedbackRevision?: number;
+  feedbackTimestamp?: number;
 };
 
 async function requestRankingScore(
@@ -434,7 +488,7 @@ async function requestRankingScore(
   state: Record<string, unknown>,
   apiKey: string,
 ): Promise<RankingScoreResult> {
-  const endpoint = provider === 'jev' ? JEV_ENDPOINT : SUBQ_ENDPOINT;
+  const endpoint = provider === 'jev' ? getJevEndpoint() : SUBQ_ENDPOINT;
   const model = provider === 'jev' ? JEV_MODEL : SUBQ_MODEL;
   const providerName = provider === 'jev' ? 'TypeSafe' : 'SubQ';
   const { response } = await fetchSafe(
@@ -507,6 +561,7 @@ async function scoreArticleWithJevInternal(
 
   const db = getDb();
   const profileRevision = getRankingFeedbackRevision();
+  const profileFeedbackTimestamp = getLatestRankingFeedbackTimestamp(db) ?? 0;
   const readAnalysisVersion = db
     .prepare(
       'SELECT processed_at FROM article_ai_metadata WHERE article_id = ?',
@@ -585,10 +640,29 @@ async function scoreArticleWithJevInternal(
           'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision <= ?',
         ).run(articleId, profileRevision);
         refreshCombinedScore(articleId);
+        if (scoredFeedbackSnapshots.size >= MAX_SCORED_SNAPSHOTS) {
+          const oldestKey = scoredFeedbackSnapshots.keys().next().value;
+          if (oldestKey !== undefined) {
+            scoredFeedbackSnapshots.delete(oldestKey);
+          }
+        }
+        scoredFeedbackSnapshots.delete(articleId);
+        scoredFeedbackSnapshots.set(articleId, {
+          db,
+          scoredAt: now,
+          revision: profileRevision,
+          feedbackTimestamp: profileFeedbackTimestamp,
+        });
         return true;
       })
       .immediate();
-    return stored ? outcome : null;
+    return stored
+      ? {
+          ...outcome,
+          feedbackRevision: profileRevision,
+          feedbackTimestamp: profileFeedbackTimestamp,
+        }
+      : null;
   } catch (error) {
     const message = truncateError(error);
     const recordError = db
