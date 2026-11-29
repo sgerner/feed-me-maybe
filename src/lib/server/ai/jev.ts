@@ -213,6 +213,7 @@ function getReaderProfile(): Record<string, unknown> {
 
   const preferences = resolveNetPreferences(rows, {
     now,
+    decayMissingFromEpoch: true,
     normalizeKey: (row) => {
       const type = compactText(row.type, 40);
       const label = compactText(row.label, 120);

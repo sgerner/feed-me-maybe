@@ -448,6 +448,10 @@ describe('settings API mutations', () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applySettingsMutation } = await import('#lib/server/settings.ts');
     const {
+      formatPreferenceLabel: sharedFormatPreferenceLabel,
+      formatPreferenceType: sharedFormatPreferenceType,
+    } = await import('#lib/utils/preference-format.ts');
+    const {
       _formatPreferenceLabel: formatPreferenceLabel,
       _formatPreferenceType: formatPreferenceType,
       load,
@@ -455,10 +459,27 @@ describe('settings API mutations', () => {
     const db = getDb();
     const now = Date.now();
 
+    expect(formatPreferenceLabel).toBe(sharedFormatPreferenceLabel);
+    expect(formatPreferenceType).toBe(sharedFormatPreferenceType);
+
     expect(formatPreferenceLabel('phrase:apps:fast:web', 'phrase')).toBe(
       'Apps · Fast · Web',
     );
+    expect(
+      formatPreferenceLabel('phrase:open-source:api-design', 'phrase'),
+    ).toBe('Open Source · API Design');
+    expect(
+      formatPreferenceLabel('phrase:c_plus_plus:c_sharp:f_sharp', 'phrase'),
+    ).toBe('C++ · C# · F#');
     expect(formatPreferenceLabel('topic:c_plus_plus', 'topic')).toBe('C++');
+    expect(formatPreferenceLabel('topic:c_sharp', 'topic')).toBe('C#');
+    expect(formatPreferenceLabel('topic:f_sharp', 'f_sharp')).toBe('F#');
+    expect(formatPreferenceLabel('entity:dotnet', 'entity')).toBe('.NET');
+    expect(formatPreferenceLabel('entity:nodejs', 'entity')).toBe('Node.js');
+    expect(formatPreferenceLabel('topic:llms_and_apis', 'topic')).toBe(
+      'LLMs And APIs',
+    );
+    expect(formatPreferenceLabel('   ', 'topic')).toBe('Unnamed preference');
     expect(
       formatPreferenceLabel('negative_filter:obituary', 'negative_filter'),
     ).toBe('Obituary');
@@ -469,7 +490,12 @@ describe('settings API mutations', () => {
     expect(formatPreferenceType('negative_filter', 'positive')).toBe(
       'Content Filter (Allowed)',
     );
+    expect(formatPreferenceType('negative_filter', 'negative')).toBe(
+      'Content Filter',
+    );
     expect(formatPreferenceType('phrase', 'negative')).toBe('Title Phrase');
+    expect(formatPreferenceType('custom_type-name')).toBe('Custom Type Name');
+    expect(formatPreferenceType('')).toBe('Preference');
 
     db.prepare(
       'INSERT OR REPLACE INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -484,6 +510,19 @@ describe('settings API mutations', () => {
       'Boosted from 3 saved articles',
       now,
     );
+    db.prepare(
+      'INSERT OR REPLACE INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'phrase-hyphen-test-pref',
+      'phrase:open-source:api-design',
+      'phrase',
+      'positive',
+      0.65,
+      2,
+      now,
+      'Boosted from saved titles',
+      now,
+    );
 
     const loaded = (await load({ locals: { sessionId: 's' } } as never)) as {
       preferences: Array<{
@@ -495,6 +534,11 @@ describe('settings API mutations', () => {
     const item = loaded.preferences.find((p) => p.id === 'archive-test-pref');
     expect(item?.displayLabel).toBe('Machine Learning');
     expect(item?.displayType).toBe('Topic');
+    const phraseItem = loaded.preferences.find(
+      (p) => p.id === 'phrase-hyphen-test-pref',
+    );
+    expect(phraseItem?.displayLabel).toBe('Open Source · API Design');
+    expect(phraseItem?.displayType).toBe('Title Phrase');
 
     applySettingsMutation('delete_pref_archive-test-pref', 'true');
     const archived = db

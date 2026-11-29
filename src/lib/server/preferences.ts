@@ -553,9 +553,18 @@ export type ResolvedNetPreference = {
 
 const NET_MASS_EPSILON = 1e-12;
 
-function getDecayMultiplier(lastReinforced: number, now = Date.now()): number {
-  if (!lastReinforced || !Number.isFinite(lastReinforced)) return 1;
-  const ageDays = Math.max(0, (now - lastReinforced) / (24 * 60 * 60 * 1000));
+function getDecayMultiplier(
+  lastReinforced: number,
+  now = Date.now(),
+  decayMissingFromEpoch = false,
+): number {
+  const missing = !lastReinforced || !Number.isFinite(lastReinforced);
+  if (missing && !decayMissingFromEpoch) return 1;
+  const effectiveLastReinforced = missing ? 0 : lastReinforced;
+  const ageDays = Math.max(
+    0,
+    (now - effectiveLastReinforced) / (24 * 60 * 60 * 1000),
+  );
   return Math.pow(0.5, ageDays / DECAY_HALF_LIFE_DAYS);
 }
 
@@ -579,18 +588,33 @@ function readStoredStrengthAndMass(
 export function getDecayedStrength(
   strength: number,
   lastReinforced: number,
-  now = Date.now(),
+  nowOrOptions?: number | { now?: number; decayMissingFromEpoch?: boolean },
 ): number {
+  const now =
+    typeof nowOrOptions === 'number'
+      ? nowOrOptions
+      : (nowOrOptions?.now ?? Date.now());
+  const decayMissingFromEpoch =
+    typeof nowOrOptions === 'object' && nowOrOptions !== null
+      ? Boolean(nowOrOptions.decayMissingFromEpoch)
+      : false;
   const clampedStrength = Math.max(
     0,
     Math.min(1, Number.isFinite(strength) ? strength : 0),
   );
-  if (!lastReinforced || !Number.isFinite(lastReinforced)) {
+  if (
+    !decayMissingFromEpoch &&
+    (!lastReinforced || !Number.isFinite(lastReinforced))
+  ) {
     return clampedStrength;
   }
   return Math.max(
     0,
-    Math.min(1, clampedStrength * getDecayMultiplier(lastReinforced, now)),
+    Math.min(
+      1,
+      clampedStrength *
+        getDecayMultiplier(lastReinforced, now, decayMissingFromEpoch),
+    ),
   );
 }
 
@@ -606,12 +630,14 @@ export function resolveNetPreferences(
   rows: Iterable<PreferenceMemoryInputRow>,
   options: {
     now?: number;
+    decayMissingFromEpoch?: boolean;
     normalizeKey?: (
       row: PreferenceMemoryInputRow,
     ) => { type: string; label: string } | null;
   } = {},
 ): ResolvedNetPreference[] {
   const now = options.now ?? Date.now();
+  const decayMissingFromEpoch = Boolean(options.decayMissingFromEpoch);
   const grouped = new Map<
     string,
     {
@@ -647,7 +673,11 @@ export function resolveNetPreferences(
     if (evidence <= 0) continue;
 
     const lastReinforced = Number(row.last_reinforced || 0);
-    const decayMultiplier = getDecayMultiplier(lastReinforced, now);
+    const decayMultiplier = getDecayMultiplier(
+      lastReinforced,
+      now,
+      decayMissingFromEpoch,
+    );
     const { storedStrength, storedMass } = readStoredStrengthAndMass(
       row.strength,
       row.raw_mass,
