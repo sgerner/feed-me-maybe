@@ -45,6 +45,7 @@ type PreferenceUpsertResult = {
 };
 
 const TITLE_PHRASE_LIMIT = 8;
+const MAX_AUTHOR_LENGTH = 512;
 const DECAY_HALF_LIFE_DAYS = 45;
 const SIGNAL_WEIGHTS: Record<string, number> = {
   official_announcement: 1.25,
@@ -159,17 +160,70 @@ function normalizeLabel(text: string): string {
   return normalizeToken(text);
 }
 
-function parseAuthors(rawAuthor: string): string[] {
-  const cleaned = rawAuthor
-    .replace(/<[^>]*@[^>]*>/g, ' ')
-    .replace(/\([^)]*@[^)]*\)/g, ' ')
+function stripDelimitedEmailSpans(
+  text: string,
+  open: string,
+  close: string,
+): string {
+  let out = '';
+  let cursor = 0;
+  let atPos = -1;
+
+  while (cursor < text.length) {
+    let openIdx = text.indexOf(open, cursor);
+    if (openIdx === -1) {
+      out += cursor === 0 ? text : text.slice(cursor);
+      break;
+    }
+
+    const closeIdx = text.indexOf(close, openIdx + 1);
+    if (closeIdx === -1) {
+      out += cursor === 0 ? text : text.slice(cursor);
+      break;
+    }
+
+    let nextOpen = text.indexOf(open, openIdx + 1);
+    while (nextOpen !== -1 && nextOpen < closeIdx) {
+      openIdx = nextOpen;
+      nextOpen = text.indexOf(open, openIdx + 1);
+    }
+
+    if (atPos <= openIdx) {
+      atPos = text.indexOf('@', openIdx + 1);
+    }
+
+    if (atPos !== -1 && atPos < closeIdx) {
+      out += text.slice(cursor, openIdx) + ' ';
+      cursor = closeIdx + 1;
+    } else if (atPos === -1) {
+      out += cursor === 0 ? text : text.slice(cursor);
+      break;
+    } else {
+      out += text.slice(cursor, closeIdx + 1);
+      cursor = closeIdx + 1;
+    }
+  }
+
+  return out;
+}
+
+export function parseAuthors(rawAuthor: string): string[] {
+  const bounded = rawAuthor.slice(0, MAX_AUTHOR_LENGTH);
+  const withoutAngleEmails = stripDelimitedEmailSpans(bounded, '<', '>');
+  const withoutParenEmails = stripDelimitedEmailSpans(
+    withoutAngleEmails,
+    '(',
+    ')',
+  );
+  const cleaned = withoutParenEmails
+    .replace(/\s+/g, ' ')
     .replace(/^\s*by\s+/i, '')
     .trim();
   if (!cleaned) return [];
 
   const authors: string[] = [];
   const seen = new Set<string>();
-  for (const part of cleaned.split(/\s*(?:,|;)\s*|\s+(?:&|and)\s+/i)) {
+  for (const part of cleaned.split(/[,;]| (?:&|and) /i)) {
     const normalized = normalizeLabel(part);
     if (!normalized || seen.has(normalized)) continue;
     seen.add(normalized);
@@ -392,7 +446,7 @@ function getArticleContext(articleId: string): ArticleContext | undefined {
     .prepare(
       `
     SELECT a.id, a.title, a.summary, substr(a.content, 1, 8000) AS content,
-           a.author, a.categories,
+           substr(a.author, 1, 512) AS author, a.categories,
            COALESCE(am.topics, '[]') as ai_topics,
            COALESCE(am.entities, '[]') as ai_entities,
            COALESCE(am.content_type, '') as ai_content_type,
@@ -425,7 +479,7 @@ function getArticleContexts(articleIds: string[]): Map<string, ArticleContext> {
       .prepare(
         `
         SELECT a.id, a.title, a.summary, substr(a.content, 1, 8000) AS content,
-               a.author, a.categories,
+               substr(a.author, 1, 512) AS author, a.categories,
                COALESCE(am.topics, '[]') AS ai_topics,
                COALESCE(am.entities, '[]') AS ai_entities,
                COALESCE(am.content_type, '') AS ai_content_type,
@@ -1555,7 +1609,7 @@ export function updateHeuristicScores(articleIds: string[]): void {
         `
         SELECT a.id, a.read, a.saved, a.thumbs_up, a.thumbs_down, a.jev_score,
                a.title, a.summary, substr(a.content, 1, 8000) AS content,
-               a.author, a.categories,
+               substr(a.author, 1, 512) AS author, a.categories,
                CASE WHEN am.analysis_status = 'ready' THEN 1 ELSE 0 END AS has_ai_analysis,
                COALESCE(am.ai_relevance_score, 0) AS ai_relevance_score,
                COALESCE(am.quality_score, 0) AS quality_score,
