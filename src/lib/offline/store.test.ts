@@ -385,6 +385,77 @@ describe('offline article cache', () => {
     });
   });
 
+  it('writes only the incoming digest record and deletes evicted keys beyond 8 briefings', async () => {
+    vi.useFakeTimers();
+    const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+    try {
+      vi.setSystemTime(1_000);
+      for (let i = 1; i <= 8; i += 1) {
+        vi.setSystemTime(1_000 + i * 10);
+        await cacheDigest('reader', {
+          id: `briefing-7-${i}`,
+          generatedAt: 1_000 + i * 10,
+          payload: { windowDays: 7, headline: `Briefing ${i}` },
+        });
+      }
+
+      expect(replaceSpy).toHaveBeenCalledTimes(8);
+      for (let callIndex = 0; callIndex < 8; callIndex += 1) {
+        expect(replaceSpy.mock.calls[callIndex][0]).toBe('digests');
+        expect(replaceSpy.mock.calls[callIndex][1]).toHaveLength(1);
+        expect(replaceSpy.mock.calls[callIndex][2]).toEqual([]);
+      }
+
+      vi.setSystemTime(2_000);
+      await cacheDigest('reader', {
+        id: 'briefing-30-9',
+        generatedAt: 2_000,
+        payload: { windowDays: 30, headline: 'Briefing 9' },
+      });
+
+      expect(replaceSpy).toHaveBeenCalledTimes(9);
+      expect(replaceSpy.mock.calls[8][1]).toHaveLength(1);
+      expect((replaceSpy.mock.calls[8][1][0] as { id: string }).id).toBe(
+        'briefing-30-9',
+      );
+      expect(replaceSpy.mock.calls[8][2]).toEqual(['reader\u0000briefing-7-1']);
+
+      const cached = await getCachedDigests('reader');
+      expect(cached.map((item) => item.id)).toEqual([
+        'briefing-30-9',
+        'briefing-7-8',
+        'briefing-7-7',
+        'briefing-7-6',
+        'briefing-7-5',
+        'briefing-7-4',
+        'briefing-7-3',
+        'briefing-7-2',
+      ]);
+
+      // Updating an existing briefing preserves cachedAt, writes 1 record, and deletes 0
+      const previousEighth = cached.find((item) => item.id === 'briefing-7-2')!;
+      vi.setSystemTime(3_000);
+      await cacheDigest('reader', {
+        id: 'briefing-7-2',
+        generatedAt: 3_000,
+        payload: { windowDays: 7, headline: 'Briefing 2 refreshed' },
+      });
+      expect(replaceSpy).toHaveBeenCalledTimes(10);
+      expect(replaceSpy.mock.calls[9][1]).toHaveLength(1);
+      expect(replaceSpy.mock.calls[9][2]).toEqual([]);
+
+      const afterRefresh = await getCachedDigests('reader');
+      expect(afterRefresh[0]).toMatchObject({
+        id: 'briefing-7-2',
+        cachedAt: previousEighth.cachedAt,
+        updatedAt: 3_000,
+      });
+    } finally {
+      replaceSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('ignores empty digests and preserves cached aiGenerated briefings intact and first across 8+ fallback and empty loads', async () => {
     const makeArticle = (id: string) => ({
       id,
