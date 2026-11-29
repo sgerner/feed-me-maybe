@@ -225,11 +225,42 @@ function parsePublicationDate(...candidates: unknown[]): Date | undefined {
   }
 }
 
-function escapeBareAmpersands(xml: string): string {
-  return xml.replace(
-    /(<!\[CDATA\[[\s\S]*?\]\]>)|&(?!#(?:\d+|x[0-9a-fA-F]+);|[a-zA-Z][\w.-]*;)/g,
-    (_match, cdata: string | undefined) => (cdata ? cdata : '&amp;'),
-  );
+const BARE_AMPERSAND_PATTERN =
+  /&(?!#(?:\d{1,8}|x[0-9a-fA-F]{1,6});|[a-zA-Z][\w.-]{0,63};)/g;
+
+export function escapeBareAmpersands(xml: string): string {
+  if (!xml.includes('&')) return xml;
+
+  const parts: string[] = [];
+  let cursor = 0;
+
+  while (cursor < xml.length) {
+    const cdataStart = xml.indexOf('<![CDATA[', cursor);
+    if (cdataStart === -1) {
+      const tail = xml.slice(cursor).replace(BARE_AMPERSAND_PATTERN, '&amp;');
+      if (cursor === 0) return tail;
+      parts.push(tail);
+      break;
+    }
+
+    const cdataEnd = xml.indexOf(']]>', cdataStart + 9);
+    if (cdataEnd === -1) {
+      const tail = xml.slice(cursor).replace(BARE_AMPERSAND_PATTERN, '&amp;');
+      if (cursor === 0) return tail;
+      parts.push(tail);
+      break;
+    }
+
+    if (cdataStart > cursor) {
+      parts.push(
+        xml.slice(cursor, cdataStart).replace(BARE_AMPERSAND_PATTERN, '&amp;'),
+      );
+    }
+    parts.push(xml.slice(cdataStart, cdataEnd + 3));
+    cursor = cdataEnd + 3;
+  }
+
+  return parts.join('');
 }
 
 async function parseRssXml(xml: string) {
@@ -391,8 +422,9 @@ function decodeFeed(bytes: Buffer, contentType: string): string {
   }
 }
 
-function isXmlWhitespace(code: number): boolean {
-  return (
+function isXmlWhitespace(xml: string, index: number): boolean {
+  const code = xml.charCodeAt(index);
+  if (
     code === 0x20 ||
     code === 0x09 ||
     code === 0x0a ||
@@ -400,6 +432,18 @@ function isXmlWhitespace(code: number): boolean {
     code === 0x0b ||
     code === 0x0c ||
     code === 0xfeff
+  ) {
+    return true;
+  }
+  return code > 0x7f && /\s/.test(xml[index]!);
+}
+
+function isAsciiWordChar(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x5f
   );
 }
 
@@ -422,72 +466,85 @@ function matchesIgnoreCase(
   return true;
 }
 
+function scanDoctypeEnd(xml: string, start: number): number {
+  let bracketDepth = 0;
+
+  for (let i = start; i < xml.length; i += 1) {
+    const code = xml.charCodeAt(i);
+
+    if (code === 0x22 || code === 0x27) {
+      const quoteEnd = xml.indexOf(code === 0x22 ? '"' : "'", i + 1);
+      if (quoteEnd === -1) return -1;
+      i = quoteEnd;
+      continue;
+    }
+
+    if (code === 0x3c) {
+      if (xml.startsWith('<!--', i)) {
+        const commentEnd = xml.indexOf('-->', i + 4);
+        if (commentEnd === -1) return -1;
+        i = commentEnd + 2;
+        continue;
+      }
+      if (bracketDepth > 0 && xml.charCodeAt(i + 1) === 0x3f) {
+        const piEnd = xml.indexOf('?>', i + 2);
+        if (piEnd === -1) return -1;
+        i = piEnd + 1;
+        continue;
+      }
+    }
+
+    if (code === 0x5b) {
+      bracketDepth += 1;
+    } else if (code === 0x5d) {
+      if (bracketDepth > 0) {
+        bracketDepth -= 1;
+      }
+    } else if (code === 0x3e && bracketDepth === 0) {
+      return i + 1;
+    }
+  }
+
+  return -1;
+}
+
 function skipXmlProlog(xml: string): number {
   const len = xml.length;
   let i = 0;
 
   while (i < len) {
-    while (i < len && isXmlWhitespace(xml.charCodeAt(i))) {
+    while (i < len && isXmlWhitespace(xml, i)) {
       i += 1;
     }
     if (i >= len || xml.charCodeAt(i) !== 0x3c /* < */) {
       return -1;
     }
-    if (xml.startsWith('<?', i)) {
+    const next = xml.charCodeAt(i + 1);
+    if (next === 0x3f /* ? */) {
       const end = xml.indexOf('?>', i + 2);
       if (end === -1) return -1;
       i = end + 2;
       continue;
     }
-    if (xml.startsWith('<!--', i)) {
-      const end = xml.indexOf('-->', i + 4);
-      if (end === -1) return -1;
-      i = end + 3;
-      continue;
-    }
-    if (
-      matchesIgnoreCase(xml, i, '<!doctype') &&
-      i + 9 < len &&
-      (isXmlWhitespace(xml.charCodeAt(i + 9)) ||
-        xml.charCodeAt(i + 9) === 0x5b /* [ */ ||
-        xml.charCodeAt(i + 9) === 0x3e) /* > */
-    ) {
-      let j = i + 9;
-      let quote: '"' | "'" | null = null;
-      let bracketDepth = 0;
-      let doctypeEnd = -1;
-      while (j < len) {
-        const ch = xml[j];
-        if (quote) {
-          if (ch === quote) quote = null;
-          j += 1;
-        } else if (xml.startsWith('<!--', j)) {
-          const commentEnd = xml.indexOf('-->', j + 4);
-          if (commentEnd === -1) return -1;
-          j = commentEnd + 3;
-        } else if (xml.startsWith('<?', j)) {
-          const piEnd = xml.indexOf('?>', j + 2);
-          if (piEnd === -1) return -1;
-          j = piEnd + 2;
-        } else if (ch === '"' || ch === "'") {
-          quote = ch;
-          j += 1;
-        } else if (ch === '[') {
-          bracketDepth += 1;
-          j += 1;
-        } else if (ch === ']') {
-          if (bracketDepth > 0) bracketDepth -= 1;
-          j += 1;
-        } else if (ch === '>' && bracketDepth === 0) {
-          doctypeEnd = j;
-          break;
-        } else {
-          j += 1;
-        }
+    if (next === 0x21 /* ! */) {
+      if (
+        xml.charCodeAt(i + 2) === 0x2d /* - */ &&
+        xml.charCodeAt(i + 3) === 0x2d /* - */
+      ) {
+        const end = xml.indexOf('-->', i + 4);
+        if (end === -1) return -1;
+        i = end + 3;
+        continue;
       }
-      if (doctypeEnd === -1) return -1;
-      i = doctypeEnd + 1;
-      continue;
+      if (
+        matchesIgnoreCase(xml, i, '<!doctype') &&
+        (i + 9 >= len || !isAsciiWordChar(xml.charCodeAt(i + 9)))
+      ) {
+        const doctypeEnd = scanDoctypeEnd(xml, i + 9);
+        if (doctypeEnd === -1) return -1;
+        i = doctypeEnd;
+        continue;
+      }
     }
     return i;
   }
@@ -510,12 +567,7 @@ function readAtomRootTag(
       break;
     }
     const isPrefixChar =
-      (code >= 0x41 && code <= 0x5a) ||
-      (code >= 0x61 && code <= 0x7a) ||
-      (code >= 0x30 && code <= 0x39) ||
-      code === 0x5f ||
-      code === 0x2e ||
-      code === 0x2d;
+      isAsciiWordChar(code) || code === 0x2e || code === 0x2d;
     if (!isPrefixChar) break;
     i += 1;
   }
@@ -526,8 +578,11 @@ function readAtomRootTag(
   const boundaryCode = xml.charCodeAt(boundaryIndex);
   if (
     boundaryCode !== 0x3e /* > */ &&
-    boundaryCode !== 0x2f /* / */ &&
-    !isXmlWhitespace(boundaryCode)
+    !(
+      boundaryCode === 0x2f /* / */ &&
+      xml.charCodeAt(boundaryIndex + 1) === 0x3e /* > */
+    ) &&
+    !isXmlWhitespace(xml, boundaryIndex)
   ) {
     return null;
   }
@@ -535,6 +590,10 @@ function readAtomRootTag(
     rootStart,
     tagName: xml.slice(rootStart + 1, boundaryIndex),
   };
+}
+
+export function hasAtomRootElement(xml: string): boolean {
+  return readAtomRootTag(xml) !== null;
 }
 
 function hasClosedRootElement(
@@ -551,24 +610,26 @@ function hasClosedRootElement(
   const boundaryCode = xml.charCodeAt(afterName);
   if (
     boundaryCode !== 0x3e /* > */ &&
-    boundaryCode !== 0x2f /* / */ &&
-    !isXmlWhitespace(boundaryCode)
+    !(
+      boundaryCode === 0x2f /* / */ &&
+      xml.charCodeAt(afterName + 1) === 0x3e /* > */
+    ) &&
+    !isXmlWhitespace(xml, afterName)
   ) {
     return false;
   }
 
-  let quote: '"' | "'" | null = null;
   let rootTagEnd = -1;
   for (let j = afterName; j < len; j += 1) {
-    const ch = xml[j];
-    if (quote) {
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '>') {
+    const code = xml.charCodeAt(j);
+    if (code === 0x22 /* " */ || code === 0x27 /* ' */) {
+      const quoteEnd = xml.indexOf(code === 0x22 ? '"' : "'", j + 1);
+      if (quoteEnd === -1) return false;
+      j = quoteEnd;
+    } else if (code === 0x3e /* > */) {
       rootTagEnd = j;
       break;
-    } else if (ch === '<') {
+    } else if (code === 0x3c /* < */) {
       return false;
     }
   }
@@ -610,7 +671,7 @@ function hasClosedRootElement(
       const closeEnd = closeStart + targetTag.length;
       if (closeEnd < len && matchesIgnoreCase(xml, closeStart, targetTag)) {
         let k = closeEnd;
-        while (k < len && isXmlWhitespace(xml.charCodeAt(k))) {
+        while (k < len && isXmlWhitespace(xml, k)) {
           k += 1;
         }
         if (k >= len) return false;
