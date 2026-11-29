@@ -1584,7 +1584,7 @@ export function calculateHeuristicScoresForArticles(
         .prepare(
           `SELECT a.id, a.read, a.saved, a.thumbs_up, a.thumbs_down,
                   a.title, a.summary, substr(a.content, 1, 8000) AS content,
-                  a.author, a.categories,
+                  substr(a.author, 1, 512) AS author, a.categories,
                   COALESCE(am.topics, '[]') AS ai_topics,
                   COALESCE(am.entities, '[]') AS ai_entities,
                   COALESCE(am.content_type, '') AS ai_content_type,
