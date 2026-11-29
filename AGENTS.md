@@ -2,24 +2,9 @@
 
 ## Overview
 
-Self-hosted AI-powered RSS reader built with SvelteKit 3, Svelte 5 (runes), SQLite (`better-sqlite3`), Workbox PWA (`@vite-pwa/sveltekit`), and an optional Cloudflare Worker proxy (`reddit-proxy/`).
+Self-hosted AI-powered RSS reader built with SvelteKit 3, Svelte 5 (runes), SQLite (`better-sqlite3`), Drizzle ORM schema definitions, Workbox PWA (`@vite-pwa/sveltekit`), an optional Cloudflare Worker proxy (`reddit-proxy/`), and TypeScript/Python evaluation utilities (`scripts/`).
 
 This repository runs two required GitHub Actions jobs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `verify` and `docker`. Run the matching checks locally before opening or updating a pull request.
-
-## Prerequisites
-
-- **Node.js** `>=22.19.0` (CI and `Dockerfile` use Node 26) and **npm**
-- **Python** `3.12+` with dev tools from `requirements-dev.txt` (`ruff`, `mypy`)
-- **Docker** (with `curl` on the host) for container smoke verification
-
-Install dependencies once per workspace:
-
-```bash
-npm ci
-python3 -m pip install -r requirements-dev.txt
-```
-
-If your system Python is externally managed, install `requirements-dev.txt` inside `.venv` (`python3 -m venv .venv && . .venv/bin/activate && python -m pip install -r requirements-dev.txt`).
 
 ## Runtime Isolation Boundaries
 
@@ -34,12 +19,33 @@ TypeScript type checking (`npm run check`) and ESLint (`npm run lint`) isolate g
 - **Cloudflare Worker (`tsconfig.worker.json`)**: Covers `reddit-proxy/index.js` with `"lib": ["ES2023", "WebWorker"]` and `"types": []` (no DOM or Node globals).
 - **Tests (`**/*.test.ts`)**: Vitest runs in Node and allows both `globals.node` and `globals.browser` so tests can read `process.env` and stub DOM/worker globals.
 
-## Local CI Parity: `jobs.verify`
+## Environment Setup
 
-Set `APP_SECRET` to a random value of at least 32 characters when running tests locally (`vitest.config.ts` isolates `.env` loading to `src/`, so a root `.env` file is not loaded during Vitest runs):
+- **Node.js**: `>=22.19.0` (CI and `Dockerfile` use Node 26). Install dependencies with `npm ci` (or `npm install`).
+- **Python 3.12+**: Used by evaluation scripts and unit tests in `scripts/`. Create a local virtual environment so `ruff` and `mypy` are on `PATH`:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+```
+
+`package.json` invokes `ruff` and `mypy` directly rather than `python3 -m ...` so standalone binaries, `.venv/bin`, and CI runners resolve tools consistently on `PATH`.
+
+- **Docker** (with `curl` on the host): Required for `jobs.docker` container smoke verification (`npm run test:container`).
+- **Test secret**: Set `APP_SECRET` to a random value of at least 32 characters when running tests locally (`vitest.config.ts` isolates `.env` loading to `src/`, so a root `.env` file is not loaded during Vitest runs):
 
 ```bash
 export APP_SECRET=ci-only-test-key-not-for-production
+```
+
+## Local CI Parity: `jobs.verify`
+
+Format both JavaScript/TypeScript/Svelte/Markdown and Python code before committing:
+
+```bash
+npm run format         # Runs prettier --write . && npm run format:python
+npm run format:python  # Runs ruff format scripts
 ```
 
 Run the same verification sequence as `jobs.verify` in `.github/workflows/ci.yml` before opening or updating a pull request:
@@ -48,11 +54,13 @@ Run the same verification sequence as `jobs.verify` in `.github/workflows/ci.yml
 # Audit production dependencies
 npm audit --omit=dev --audit-level=moderate
 
-# Check formatting and runtime-scoped ESLint rules
+# Check formatting and runtime-scoped ESLint rules (fails on warnings)
 npm run lint
+
+# Run Ruff formatter and lint checks (including E501) on scripts/
 npm run lint:python
 
-# Run SvelteKit/TypeScript (app, SW, scripts, worker) and Python static checks
+# Run SvelteKit/TypeScript (app, SW, scripts, worker; fails on warnings) and Python static checks
 npm run check
 npm run check:python
 
@@ -69,8 +77,8 @@ npm run build:worker
 
 ### Command Reference (`jobs.verify`)
 
-- `npm run lint` — Prettier formatting check (`prettier --check .`) and runtime-scoped ESLint (`eslint --max-warnings=0 .`, fails on warnings). Use `npm run format` to auto-format Markdown, YAML, JSON, Svelte, and TypeScript files.
-- `npm run lint:python` — Ruff lint checks on `scripts/`.
+- `npm run lint` — Prettier formatting check (`prettier --check .`) and runtime-scoped ESLint (`eslint --max-warnings=0 .`, fails on warnings). Use `npm run format` to auto-format Markdown, YAML, JSON, Svelte, TypeScript, and Python files (or `npm run format:python` for `scripts/` only).
+- `npm run lint:python` — Ruff formatter check (`ruff format --check scripts`) and lint checks (`ruff check scripts`, including `E501`) on `scripts/`.
 - `npm run check` — `svelte-kit sync`, `svelte-check --fail-on-warnings`, and `tsc` across `tsconfig.sw.json`, `tsconfig.scripts.json`, and `tsconfig.worker.json`.
 - `npm run check:python` — `mypy` static type checks on `scripts/`.
 - `npm run db:generate && npm run db:migrate` — Verifies Drizzle schema generation against the scratch database (`data/drizzle-scratch.db`).
@@ -102,16 +110,19 @@ Tip: If `feed-me-maybe:ci` has not been built yet, `npm run test:container` buil
   ```bash
   APP_SECRET=ci-only-test-key-not-for-production npx vitest run reddit-proxy/index.test.ts
   ```
-- Format modified files with Prettier:
+- Format modified files with Prettier and Ruff:
   ```bash
   npm run format
   ```
 - Clean untracked local build or migration scratch directories (`./dist`, `./.wrangler`, `./data`, `./drizzle`) before committing.
 
-## Guardrails
+## Guardrails & Conventions
 
-- Preserve the `verify` and `docker` job names and `permissions: contents: read` in `.github/workflows/ci.yml` for branch protection.
-- Do not use Drizzle CLI commands against the runtime SQLite database; runtime schema migrations live in `src/lib/server/db/migrate.ts` (executed at server startup), while `drizzle.config.ts` targets `./data/drizzle-scratch.db`.
-- Preserve the `buildSW` service worker source (`src/sw.ts`) and output filename (`service-worker.js`) in `vite.config.ts`, as well as `static/offline.html` and `static/offline.js`.
-- Keep `@typescript-eslint/no-explicit-any` set to `'off'` in `eslint.config.js`.
-- Never bake `APP_PASSWORD` or `APP_SECRET` into `Dockerfile` layers; pass secrets via runtime environment variables.
+- **CI workflow & branch protection**: Preserve the `verify` and `docker` job names and `permissions: contents: read` in `.github/workflows/ci.yml` for branch protection.
+- **Python formatting and line length (`scripts/`)**: `pyproject.toml` enforces `line-length = 100` with Ruff formatter checks and rule `E501`. `ruff format` wraps Python expressions automatically, but long comments, docstrings, and SQL or provenance strings must be wrapped manually. Use parenthesized string concatenation when wrapping SQL clauses or provenance strings so whitespace and serialized cohort outputs stay identical.
+- **Ignored local directories**: `.wrangler/`, `.venv/`, `data/`, and `drizzle/` are untracked in `.gitignore` and globally ignored in `eslint.config.js` (alongside `build/`, `.svelte-kit/`, `dist/`, and `.opencode/`). Do not commit files from these directories.
+- **Database migrations**: Do not use Drizzle CLI commands against the runtime SQLite database; runtime schema migrations live in `src/lib/server/db/migrate.ts` (executed at server startup), while `drizzle.config.ts` outputs generated files to `./drizzle` and targets `./data/drizzle-scratch.db`.
+- **Service Worker & offline fallback**: Preserve the `buildSW` service worker source (`src/sw.ts`) and output filename (`service-worker.js`) in `vite.config.ts`, as well as `static/offline.html` and `static/offline.js`.
+- **ESLint rules**: Keep `@typescript-eslint/no-explicit-any` set to `'off'` in `eslint.config.js`.
+- **Container secrets**: Never bake `APP_PASSWORD` or `APP_SECRET` into `Dockerfile` layers; pass secrets via runtime environment variables.
+- **No pre-commit hooks**: Do not add local Git hook tooling; formatting, linting, type checks, and tests are enforced via `npm` scripts and `.github/workflows/ci.yml`.

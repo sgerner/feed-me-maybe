@@ -289,8 +289,9 @@ feed-me-maybe/
 | `npm run check:python`   | Run mypy checks for Python scripts                                                               |
 | `npm run check:watch`    | SvelteKit type checking in watch mode                                                            |
 | `npm run lint`           | Run Prettier and runtime-scoped ESLint (fails on warnings)                                       |
-| `npm run lint:python`    | Run Ruff checks for Python scripts                                                               |
-| `npm run format`         | Auto-format code with Prettier                                                                   |
+| `npm run lint:python`    | Run Ruff format and lint checks for Python scripts                                               |
+| `npm run format`         | Auto-format code with Prettier and Ruff                                                          |
+| `npm run format:python`  | Auto-format Python scripts with Ruff                                                             |
 | `npm run test`           | Run Vitest and Python unit tests                                                                 |
 | `npm run test:container` | Build (if needed) and smoke-check the Docker container image                                     |
 | `npm run test:unit`      | Run JavaScript and TypeScript tests with Vitest                                                  |
@@ -298,6 +299,14 @@ feed-me-maybe/
 | `npm run test:watch`     | Run tests in watch mode                                                                          |
 | `npm run db:generate`    | Generate Drizzle migration files                                                                 |
 | `npm run db:migrate`     | Apply generated migrations to the Drizzle scratch database                                       |
+
+Install the Python check tools in a virtual environment (so `ruff` and `mypy` resolve on `PATH`):
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+```
 
 Run the full local verification suite matching `.github/workflows/ci.yml`:
 
@@ -311,14 +320,6 @@ APP_SECRET=ci-only-test-key-not-for-production npm test
 APP_SECRET=ci-only-test-key-not-for-production npm run build
 npm run build:worker
 docker build -t feed-me-maybe:ci . && npm run test:container
-```
-
-Install the Python check tools in a virtual environment:
-
-```bash
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements-dev.txt
 ```
 
 The running app uses its own ordered migrations in `src/lib/server/db/migrate.ts`.
