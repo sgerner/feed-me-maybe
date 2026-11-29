@@ -3,6 +3,7 @@ import { isLoopbackUrl } from '#lib/server/network.ts';
 import {
   decryptProviderCredentials,
   hasUsableProviderAuth,
+  resolveProviderApiKey,
 } from './credentials';
 import { createAiClient } from './client';
 import { getProvider } from './models-dev';
@@ -40,9 +41,6 @@ function getProviderConfig() {
     .get() as ProviderConfigRow | undefined;
 }
 
-const CREDENTIAL_KEY_PATTERN =
-  /(?:API[_-]?KEY|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|(?:^|[_-])(?:TOKEN|PAT|KEY|SECRET))$/i;
-
 export async function getConfiguredAiClient() {
   const config = getProviderConfig();
 
@@ -58,27 +56,26 @@ export async function getConfiguredAiClient() {
     return null;
   }
 
-  const providerInfo = await getProvider(config.provider_id);
-  if (!providerInfo && !customBaseUrl) return null;
+  let providerInfo;
+  try {
+    providerInfo = await getProvider(config.provider_id);
+  } catch {
+    providerInfo = undefined;
+  }
+
+  const baseUrl = customBaseUrl || providerInfo?.baseUrl || '';
+  if (!baseUrl) return null;
+
   const modelInfo = providerInfo?.models.find(
     (model) => model.id === config.model_id,
   );
-  const baseUrl = customBaseUrl || providerInfo?.baseUrl || '';
-
-  const keyVariable = [
-    ...(providerInfo?.requiredEnvVars ?? []).filter((name) =>
-      CREDENTIAL_KEY_PATTERN.test(name),
-    ),
-    ...Object.keys(decryptedConfig).filter((name) =>
-      CREDENTIAL_KEY_PATTERN.test(name),
-    ),
-  ].find((name) => decryptedConfig[name]?.trim());
-  const apiKey =
-    decryptedConfig.apiKey?.trim() ||
-    (keyVariable ? decryptedConfig[keyVariable].trim() : '');
+  const apiKey = resolveProviderApiKey(
+    decryptedConfig,
+    providerInfo?.requiredEnvVars,
+  );
 
   const allowLoopback = isLoopbackUrl(baseUrl);
-  if ((!apiKey && !allowLoopback) || !baseUrl) return null;
+  if (!apiKey && !allowLoopback) return null;
 
   return createAiClient({
     baseUrl,

@@ -3,6 +3,7 @@
   import { fly, fade } from 'svelte/transition';
   import type { AiProvider, AiModel } from '#lib/server/ai/types.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import LoadingState from '#lib/components/LoadingState.svelte';
 
   let providers = $state<AiProvider[]>([]);
   let searchQuery = $state('');
@@ -16,6 +17,7 @@
   let hasSavedConfig = $state(false);
   let savedProviderId = $state('');
   let hasSavedCredential = $state(false);
+  let logoLoadFailed = $state(false);
   let loading = $state(true);
   let message = $state('');
   let messageIsError = $state(false);
@@ -159,6 +161,7 @@
     hasSavedCredential = Boolean(cfg?.has_api_key);
     selectedProviderId = cfg?.provider_id ?? '';
     customBaseUrl = cfg?.custom_base_url ?? '';
+    logoLoadFailed = false;
     const savedModelId = cfg?.model_id ?? '';
     const currentProvider = providers.find(
       (provider) => provider.id === selectedProviderId,
@@ -168,7 +171,7 @@
       currentProvider?.models.some((model) => model.id === savedModelId),
     );
     selectedModelId = isCatalogModel ? savedModelId : '';
-    customModelId = !isCatalogModel && currentProvider ? savedModelId : '';
+    customModelId = !isCatalogModel ? savedModelId : '';
     envConfig = {};
   }
 
@@ -178,17 +181,35 @@
     applyConfigData(await response.json());
   }
 
-  const selectedProvider = $derived(
+  const catalogProvider = $derived(
     providers.find((p) => p.id === selectedProviderId),
   );
+  const selectedProvider = $derived<AiProvider | undefined>(
+    catalogProvider ??
+      (hasSavedConfig && selectedProviderId
+        ? {
+            id: selectedProviderId,
+            name: selectedProviderId,
+            baseUrl: customBaseUrl.trim() || '',
+            requiredEnvVars: [],
+            models: [],
+          }
+        : undefined),
+  );
   const selectedModel = $derived(
-    selectedProvider?.models.find((m) => m.id === selectedModelId),
+    catalogProvider?.models.find((m) => m.id === selectedModelId),
   );
   const effectiveModelId = $derived(
     customModelId.trim() ? customModelId.trim() : selectedModelId,
   );
   const hasUsableSelection = $derived(
-    Boolean(selectedProvider && (selectedModel || customModelId.trim())),
+    Boolean(
+      selectedProvider &&
+      (selectedModel ||
+        (catalogProvider && customModelId.trim()) ||
+        (customBaseUrl.trim() && effectiveModelId.trim()) ||
+        (registryError && effectiveModelId.trim())),
+    ),
   );
 
   async function loadProviders() {
@@ -329,6 +350,7 @@
     selectedProviderId = model.provider.id;
     selectedModelId = model.id;
     customModelId = '';
+    logoLoadFailed = false;
     searchQuery = '';
     activeModelIndex = -1;
     modelSuggestionsDismissed = false;
@@ -398,6 +420,7 @@
       selectedModelId = '';
       customModelId = '';
       customBaseUrl = '';
+      logoLoadFailed = false;
       envConfig = {};
       hasSavedCredential = false;
       return;
@@ -457,11 +480,11 @@
 {/if}
 
 {#if loading}
-  <div
+  <LoadingState
+    label="Loading AI settings"
+    announce={true}
     class="glass-card mt-4 h-64 animate-pulse p-5"
-    aria-busy="true"
-    aria-label="Loading AI settings"
-  ></div>
+  />
 {:else}
   <div class="space-y-6">
     <section
@@ -498,9 +521,11 @@
         >
           {savedConfigMissingCredentials
             ? 'The saved provider configuration needs credentials. Enter the API key below and save it to resume enrichment.'
-            : savedConfigModelUnavailable
-              ? 'The saved provider or model is no longer available in the compatible catalog. Choose a replacement or configure a custom endpoint below.'
-              : 'No AI provider is configured. Select a compatible model below to start enrichment.'}
+            : registryError && hasSavedConfig
+              ? 'The model registry is currently unreachable. Add a custom base URL below or retry once the registry is available.'
+              : savedConfigModelUnavailable
+                ? 'The saved provider or model is no longer available in the compatible catalog. Choose a replacement or configure a custom endpoint below.'
+                : 'No AI provider is configured. Select a compatible model below to start enrichment.'}
         </p>
       {/if}
       <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">
@@ -765,14 +790,23 @@
           <div
             class="flex h-16 w-16 items-center justify-center rounded-lg bg-white/5 p-3"
           >
-            <img
-              src="https://models.dev/logos/{selectedProviderId}.svg"
-              alt={selectedProvider?.name}
-              class="max-h-full max-w-full"
-              onerror={(e) =>
-                ((e.currentTarget as HTMLImageElement).src =
-                  'https://models.dev/logos/default.svg')}
-            />
+            {#if catalogProvider && !logoLoadFailed}
+              <img
+                src="https://models.dev/logos/{selectedProviderId}.svg"
+                alt={selectedProvider?.name}
+                class="max-h-full max-w-full"
+                onerror={() => {
+                  logoLoadFailed = true;
+                }}
+              />
+            {:else}
+              <span
+                class="text-lg font-bold uppercase text-white/80"
+                aria-hidden="true"
+              >
+                {selectedProvider.name.slice(0, 2)}
+              </span>
+            {/if}
           </div>
           <div class="flex-1">
             <h3 class="text-xl font-bold text-white">
@@ -887,7 +921,8 @@
                 class="input glass-input w-full"
                 type="url"
                 bind:value={customBaseUrl}
-                placeholder={selectedProvider?.baseUrl}
+                placeholder={selectedProvider?.baseUrl ||
+                  'https://api.example.com/v1'}
               />
             </label>
           </div>
