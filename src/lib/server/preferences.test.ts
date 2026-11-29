@@ -676,6 +676,7 @@ describe('preference learning model', () => {
       applyPreferenceModelToArticle,
       getPreferenceFeatureKeysForArticles,
       parseAuthors,
+      updateHeuristicScores,
       updatePreferenceMemoryFromInteraction,
     } = await import('./preferences');
     const { POST } = await import('../../routes/api/feeds/+server');
@@ -757,6 +758,19 @@ describe('preference learning model', () => {
     expect(
       featureMap.get('redos-paren-1200')?.has('author|author:alice_example'),
     ).toBe(true);
+
+    db.prepare(
+      `UPDATE articles SET heuristic_score = 50 WHERE id IN (${cases.map(() => '?').join(', ')})`,
+    ).run(...cases.map((entry) => entry.id));
+    const batchStart = performance.now();
+    updateHeuristicScores(cases.map((entry) => entry.id));
+    expect(performance.now() - batchStart).toBeLessThan(50);
+    for (const entry of cases) {
+      const rescored = db
+        .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+        .get(entry.id) as { heuristic_score: number };
+      expect(rescored.heuristic_score).toBeGreaterThan(50);
+    }
 
     // Also verify end-to-end via POST /api/feeds comparing 300 pairs vs 1200 pairs
     const escapeXml = (value: string) =>
