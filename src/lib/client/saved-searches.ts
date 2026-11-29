@@ -1,4 +1,6 @@
-export type SearchSort = 'relevance' | 'recent';
+import type { SearchSort } from '#lib/search-query.ts';
+
+export type { SearchSort };
 
 export type SavedSearchItem = {
   id: string;
@@ -64,8 +66,6 @@ export function createSavedSearchesLoader(options: {
 
     try {
       const signal =
-        typeof AbortSignal !== 'undefined' &&
-        'any' in AbortSignal &&
         timeoutMs > 0
           ? AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)])
           : controller.signal;
