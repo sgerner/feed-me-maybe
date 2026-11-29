@@ -267,25 +267,28 @@ export function requeueBlockedMutations(
   );
 }
 
-async function retryUnauthorizedMutations(userScope: string): Promise<void> {
-  const mutations = await getOfflineMutations(userScope);
+export async function retryUnauthorizedMutations(
+  userScope: string,
+  now = Date.now(),
+): Promise<OfflineMutation[]> {
+  const scope = normalizeOfflineScope(userScope);
+  const mutations = await getOfflineMutations(scope);
   const unauthorized = mutations.filter(
     (mutation) =>
       mutation.state === 'blocked' && mutation.blockedStatus === 401,
   );
-  if (unauthorized.length === 0) return;
-  await putRecords(
-    'outbox',
-    unauthorized.map((mutation) => ({
-      ...mutation,
-      attempts: 0,
-      nextAttemptAt: Date.now(),
-      state: 'pending',
-      processingAt: undefined,
-      lastError: undefined,
-      blockedStatus: undefined,
-    })),
-  );
+  if (unauthorized.length === 0) return [];
+  const requeued = unauthorized.map((mutation) => ({
+    ...mutation,
+    attempts: 0,
+    nextAttemptAt: now,
+    state: 'pending' as const,
+    processingAt: undefined,
+    lastError: undefined,
+    blockedStatus: undefined,
+  }));
+  await putRecords('outbox', requeued);
+  return requeued;
 }
 
 function normalizeVisibleArticleIds(value: string[] | undefined): string[] {
@@ -422,6 +425,7 @@ export async function replayOfflineMutations(
     fetchImpl?: typeof fetch;
     now?: number;
     maxMutations?: number;
+    retryUnauthorized?: boolean;
   } = {},
 ): Promise<OfflineReplayResult> {
   const scope = normalizeOfflineScope(userScope);
@@ -438,11 +442,15 @@ async function replayScopedMutations(
     fetchImpl?: typeof fetch;
     now?: number;
     maxMutations?: number;
+    retryUnauthorized?: boolean;
   },
 ): Promise<OfflineReplayResult> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const all = await getOfflineMutations(scope);
   const currentTime = options.now ?? Date.now();
+  if (options.retryUnauthorized) {
+    await retryUnauthorizedMutations(scope, currentTime);
+  }
+  const all = await getOfflineMutations(scope);
   const result = await replayMutationBatch(
     all,
     async (mutation) => {
@@ -684,6 +692,7 @@ export function installOfflineSync(
   let replaying = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let retryExpiredSession = true;
+  let sawBlockedReplay = false;
 
   const refreshSnapshot = (force = false) => {
     void refreshCachedSnapshot(normalizedScope, {
@@ -725,13 +734,13 @@ export function installOfflineSync(
     void (async () => {
       try {
         await snapshotRefreshState.get(normalizedScope)?.inFlight;
-        if (retryExpiredSession) {
-          retryExpiredSession = false;
-          await retryUnauthorizedMutations(normalizedScope);
-        }
+        const shouldRetryUnauthorized = retryExpiredSession;
+        retryExpiredSession = false;
         const result = await replayOfflineMutations(normalizedScope, {
           fetchImpl: options.fetchImpl,
+          retryUnauthorized: shouldRetryUnauthorized,
         });
+        sawBlockedReplay = result.blocked > 0;
         options.onReplay?.(result);
         scheduleRetry(result);
         const statusAfterReplay =
@@ -758,12 +767,18 @@ export function installOfflineSync(
   };
   const handleOnline = () => {
     clearRetryTimer();
+    if (sawBlockedReplay) {
+      retryExpiredSession = true;
+    }
     replay(true);
   };
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
       clearRetryTimer();
       return;
+    }
+    if (sawBlockedReplay) {
+      retryExpiredSession = true;
     }
     replay();
   };
