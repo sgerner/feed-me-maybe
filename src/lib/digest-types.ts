@@ -134,7 +134,7 @@ export type WeeklyDigestResult<TArticle = DigestArticle> = WeeklyDigestStats & {
   themes: Array<WeeklyDigestTheme<TArticle>>;
   topStories: Array<WeeklyDigestStory<TArticle>>;
   missedStories: Array<WeeklyDigestStory<TArticle>>;
-  activeFeeds: Array<{ feedId?: string; title: string; count: number }>;
+  activeFeeds: Array<{ feedId: string; title: string; count: number }>;
   allArticles: TArticle[];
   totalPages: number;
   limit: number;
