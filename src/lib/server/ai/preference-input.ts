@@ -8,17 +8,6 @@ export type PreferenceInputTransformOptions = {
   replaceUnderscoresWithSpaces?: boolean;
 };
 
-export const PREFERENCE_INPUT_VARIANT_NAMES = [
-  'prefix_stripped',
-  'prefix_stripped_round2',
-  'prefix_stripped_no_evidence_count',
-  'prefix_top12',
-  'prefix_top10',
-] as const;
-
-export type PreferenceInputVariantName =
-  (typeof PREFERENCE_INPUT_VARIANT_NAMES)[number];
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
@@ -108,33 +97,6 @@ export function transformPreferenceInput(
   }
 
   return transformed;
-}
-
-/** Build named, opt-in preference variants from the current safe full state. */
-export function buildNamedPreferenceInputVariants(
-  state: DecisionState,
-): Record<PreferenceInputVariantName, DecisionState> {
-  return {
-    prefix_stripped: transformPreferenceInput(state, {
-      stripTypePrefix: true,
-    }),
-    prefix_stripped_round2: transformPreferenceInput(state, {
-      stripTypePrefix: true,
-      roundStrength: true,
-    }),
-    prefix_stripped_no_evidence_count: transformPreferenceInput(state, {
-      stripTypePrefix: true,
-      omitEvidenceCount: true,
-    }),
-    prefix_top12: transformPreferenceInput(state, {
-      stripTypePrefix: true,
-      positivePreferenceLimit: 12,
-    }),
-    prefix_top10: transformPreferenceInput(state, {
-      stripTypePrefix: true,
-      positivePreferenceLimit: 10,
-    }),
-  };
 }
 
 /** Preserve every preference and evidence count; round only ordinary strengths. */
