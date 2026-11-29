@@ -413,6 +413,18 @@ function asObjectRecord(value: unknown): DigestPayloadRecord | null {
   return value as DigestPayloadRecord;
 }
 
+function cloneOfflineJsonValue(value: OfflineJsonValue): OfflineJsonValue {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneOfflineJsonValue(item));
+  }
+  const copy: DigestPayloadRecord = {};
+  for (const [key, entry] of Object.entries(value)) {
+    copy[key] = cloneOfflineJsonValue(entry);
+  }
+  return copy;
+}
+
 function clipDigestArticleSummary(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   const text = String(value).replace(/\s+/g, ' ').trim();
@@ -430,7 +442,7 @@ function boundDigestArticleRecord(
       next.summary = clipDigestArticleSummary(value);
       continue;
     }
-    next[key] = value;
+    next[key] = cloneOfflineJsonValue(value);
   }
   return next;
 }
@@ -548,9 +560,19 @@ function boundStoryArray(
   if (!Array.isArray(stories)) return undefined;
   return stories.map((entry) => {
     const story = asObjectRecord(entry);
-    if (!story) return entry as OfflineJsonValue;
+    if (!story) return cloneOfflineJsonValue(entry as OfflineJsonValue);
+    const nextStory: DigestPayloadRecord = {};
+    for (const [key, value] of Object.entries(story)) {
+      if (key === 'article') continue;
+      nextStory[key] = cloneOfflineJsonValue(value);
+    }
     const article = asObjectRecord(story.article);
-    if (!article) return { ...story };
+    if (!article) {
+      if ('article' in story) {
+        nextStory.article = cloneOfflineJsonValue(story.article);
+      }
+      return nextStory;
+    }
     const boundedArticle = boundDigestArticleRecord(article);
     if (typeof boundedArticle.id === 'string' && boundedArticle.id) {
       referencedIds.add(boundedArticle.id);
@@ -558,10 +580,8 @@ function boundStoryArray(
         referencedArticles.set(boundedArticle.id, boundedArticle);
       }
     }
-    return {
-      ...story,
-      article: boundedArticle,
-    };
+    nextStory.article = boundedArticle;
+    return nextStory;
   });
 }
 
@@ -573,8 +593,12 @@ function boundThemeArray(
   if (!Array.isArray(themes)) return undefined;
   return themes.map((entry) => {
     const theme = asObjectRecord(entry);
-    if (!theme) return entry as OfflineJsonValue;
-    const nextTheme: DigestPayloadRecord = { ...theme };
+    if (!theme) return cloneOfflineJsonValue(entry as OfflineJsonValue);
+    const nextTheme: DigestPayloadRecord = {};
+    for (const [key, value] of Object.entries(theme)) {
+      if (key === 'articles') continue;
+      nextTheme[key] = cloneOfflineJsonValue(value);
+    }
     if (Array.isArray(theme.articleIds)) {
       for (const rawId of theme.articleIds) {
         if (typeof rawId === 'string' && rawId) referencedIds.add(rawId);
@@ -583,7 +607,9 @@ function boundThemeArray(
     if (Array.isArray(theme.articles)) {
       nextTheme.articles = theme.articles.map((rawArticle) => {
         const article = asObjectRecord(rawArticle);
-        if (!article) return rawArticle as OfflineJsonValue;
+        if (!article) {
+          return cloneOfflineJsonValue(rawArticle as OfflineJsonValue);
+        }
         const boundedArticle = boundDigestArticleRecord(article);
         if (typeof boundedArticle.id === 'string' && boundedArticle.id) {
           referencedIds.add(boundedArticle.id);
@@ -601,30 +627,60 @@ function boundThemeArray(
 function boundOfflineDigestPayload(
   rawPayload: OfflineJsonValue,
 ): OfflineJsonValue {
-  const cloned = JSON.parse(JSON.stringify(rawPayload)) as OfflineJsonValue;
-  const record = asObjectRecord(cloned);
-  if (!record) return cloned;
+  const rawRecord = asObjectRecord(rawPayload);
+  if (!rawRecord) return cloneOfflineJsonValue(rawPayload);
+
+  const record: DigestPayloadRecord = {};
+  for (const [key, value] of Object.entries(rawRecord)) {
+    if (
+      key === 'topStories' ||
+      key === 'missedStories' ||
+      key === 'briefing' ||
+      key === 'themes' ||
+      key === 'allArticles'
+    ) {
+      continue;
+    }
+    record[key] = cloneOfflineJsonValue(value);
+  }
 
   const referencedIds = new Set<string>();
   const referencedArticles = new Map<string, DigestPayloadRecord>();
 
-  if (Array.isArray(record.topStories)) {
+  if (Array.isArray(rawRecord.topStories)) {
     record.topStories =
-      boundStoryArray(record.topStories, referencedIds, referencedArticles) ??
-      [];
-  }
-  if (Array.isArray(record.missedStories)) {
-    record.missedStories =
       boundStoryArray(
-        record.missedStories,
+        rawRecord.topStories,
         referencedIds,
         referencedArticles,
       ) ?? [];
+  } else if ('topStories' in rawRecord) {
+    record.topStories = cloneOfflineJsonValue(rawRecord.topStories);
+  }
+  if (Array.isArray(rawRecord.missedStories)) {
+    record.missedStories =
+      boundStoryArray(
+        rawRecord.missedStories,
+        referencedIds,
+        referencedArticles,
+      ) ?? [];
+  } else if ('missedStories' in rawRecord) {
+    record.missedStories = cloneOfflineJsonValue(rawRecord.missedStories);
   }
 
-  const briefing = asObjectRecord(record.briefing);
+  const briefing = asObjectRecord(rawRecord.briefing);
   if (briefing) {
-    const nextBriefing: DigestPayloadRecord = { ...briefing };
+    const nextBriefing: DigestPayloadRecord = {};
+    for (const [key, value] of Object.entries(briefing)) {
+      if (
+        key === 'topSignal' ||
+        key === 'worthYourTime' ||
+        key === 'whatChanged'
+      ) {
+        continue;
+      }
+      nextBriefing[key] = cloneOfflineJsonValue(value);
+    }
     for (const section of ['topSignal', 'worthYourTime', 'whatChanged']) {
       if (Array.isArray(briefing[section])) {
         nextBriefing[section] =
@@ -633,18 +689,25 @@ function boundOfflineDigestPayload(
             referencedIds,
             referencedArticles,
           ) ?? [];
+      } else if (section in briefing) {
+        nextBriefing[section] = cloneOfflineJsonValue(briefing[section]);
       }
     }
     record.briefing = nextBriefing;
+  } else if ('briefing' in rawRecord) {
+    record.briefing = cloneOfflineJsonValue(rawRecord.briefing);
   }
 
-  if (Array.isArray(record.themes)) {
+  if (Array.isArray(rawRecord.themes)) {
     record.themes =
-      boundThemeArray(record.themes, referencedIds, referencedArticles) ?? [];
+      boundThemeArray(rawRecord.themes, referencedIds, referencedArticles) ??
+      [];
+  } else if ('themes' in rawRecord) {
+    record.themes = cloneOfflineJsonValue(rawRecord.themes);
   }
 
-  if (Array.isArray(record.allArticles)) {
-    const indexed = record.allArticles
+  if (Array.isArray(rawRecord.allArticles)) {
+    const indexed = rawRecord.allArticles
       .map((item, index) => ({
         index,
         article: asObjectRecord(item),
@@ -689,6 +752,8 @@ function boundOfflineDigestPayload(
       }
     }
     record.allArticles = boundedAll;
+  } else if ('allArticles' in rawRecord) {
+    record.allArticles = cloneOfflineJsonValue(rawRecord.allArticles);
   }
 
   if (
@@ -736,6 +801,105 @@ function makeCachedDigest(
   };
 }
 
+function mergePreviousDigestArticleMetadata(
+  nextPayload: OfflineJsonValue,
+  previousPayload: OfflineJsonValue | undefined,
+): void {
+  const prevRecord = asObjectRecord(previousPayload);
+  const nextRecord = asObjectRecord(nextPayload);
+  if (!prevRecord || !nextRecord) return;
+
+  const metaById = new Map<
+    string,
+    { author?: OfflineJsonValue; summary?: string | null }
+  >();
+  const collectArticle = (raw: unknown) => {
+    const art = asObjectRecord(raw);
+    if (!art || typeof art.id !== 'string' || !art.id) return;
+    const hasAuthor = typeof art.author === 'string' && art.author.trim();
+    const clippedSummary = clipDigestArticleSummary(art.summary);
+    const hasSummary = Boolean(clippedSummary);
+    if (!hasAuthor && !hasSummary) return;
+    const existing = metaById.get(art.id) ?? {};
+    if (existing.author === undefined && hasAuthor) {
+      existing.author = art.author;
+    }
+    if (existing.summary === undefined && hasSummary) {
+      existing.summary = clippedSummary;
+    }
+    metaById.set(art.id, existing);
+  };
+  const collectStories = (stories: unknown) => {
+    if (!Array.isArray(stories)) return;
+    for (const entry of stories) {
+      const story = asObjectRecord(entry);
+      if (story) collectArticle(story.article);
+    }
+  };
+
+  if (Array.isArray(prevRecord.allArticles)) {
+    for (const item of prevRecord.allArticles) collectArticle(item);
+  }
+  collectStories(prevRecord.topStories);
+  collectStories(prevRecord.missedStories);
+  const prevBriefing = asObjectRecord(prevRecord.briefing);
+  if (prevBriefing) {
+    collectStories(prevBriefing.topSignal);
+    collectStories(prevBriefing.worthYourTime);
+    collectStories(prevBriefing.whatChanged);
+  }
+  if (Array.isArray(prevRecord.themes)) {
+    for (const rawTheme of prevRecord.themes) {
+      const theme = asObjectRecord(rawTheme);
+      if (Array.isArray(theme?.articles)) {
+        for (const item of theme.articles) collectArticle(item);
+      }
+    }
+  }
+
+  if (metaById.size === 0) return;
+
+  const applyArticle = (raw: unknown) => {
+    const art = asObjectRecord(raw);
+    if (!art || typeof art.id !== 'string' || !art.id) return;
+    const meta = metaById.get(art.id);
+    if (!meta) return;
+    if (art.author === undefined && meta.author !== undefined) {
+      art.author = meta.author;
+    }
+    if (art.summary === undefined && meta.summary !== undefined) {
+      art.summary = meta.summary;
+    }
+  };
+  const applyStories = (stories: unknown) => {
+    if (!Array.isArray(stories)) return;
+    for (const entry of stories) {
+      const story = asObjectRecord(entry);
+      if (story) applyArticle(story.article);
+    }
+  };
+
+  if (Array.isArray(nextRecord.allArticles)) {
+    for (const item of nextRecord.allArticles) applyArticle(item);
+  }
+  applyStories(nextRecord.topStories);
+  applyStories(nextRecord.missedStories);
+  const nextBriefing = asObjectRecord(nextRecord.briefing);
+  if (nextBriefing) {
+    applyStories(nextBriefing.topSignal);
+    applyStories(nextBriefing.worthYourTime);
+    applyStories(nextBriefing.whatChanged);
+  }
+  if (Array.isArray(nextRecord.themes)) {
+    for (const rawTheme of nextRecord.themes) {
+      const theme = asObjectRecord(rawTheme);
+      if (Array.isArray(theme?.articles)) {
+        for (const item of theme.articles) applyArticle(item);
+      }
+    }
+  }
+}
+
 export async function cacheDigest(
   userScope: string,
   digest: OfflineDigest,
@@ -772,7 +936,11 @@ export async function cacheDigest(
       return;
     }
 
+    const existingByKey = new Map(existing.map((item) => [item.key, item]));
     const targetKey = scopedKey(scope, digest.id);
+    const isCanonicalWindowKey =
+      incomingWindowDays !== null &&
+      digest.id === `briefing-${incomingWindowDays}`;
     const merged = new Map<string, CachedDigest>();
     let previous: CachedDigest | undefined;
 
@@ -782,7 +950,7 @@ export async function cacheDigest(
         continue;
       }
       if (
-        incomingWindowDays !== null &&
+        isCanonicalWindowKey &&
         getDigestWindowDays(item) === incomingWindowDays
       ) {
         if (!previous || item.updatedAt > previous.updatedAt) {
@@ -798,6 +966,10 @@ export async function cacheDigest(
       return;
     }
 
+    if (previous) {
+      mergePreviousDigestArticleMetadata(boundedPayload, previous.payload);
+    }
+
     const maxExistingUpdatedAt = existing.reduce(
       (max, item) => Math.max(max, item.updatedAt),
       0,
@@ -806,18 +978,16 @@ export async function cacheDigest(
       ? Math.max(now(), maxExistingUpdatedAt + 1)
       : now();
 
-    merged.set(
-      targetKey,
-      makeCachedDigest(
-        scope,
-        {
-          ...digest,
-          payload: boundedPayload,
-        },
-        timestamp,
-        previous,
-      ),
+    const nextRecord = makeCachedDigest(
+      scope,
+      {
+        ...digest,
+        payload: boundedPayload,
+      },
+      timestamp,
+      previous,
     );
+    merged.set(targetKey, nextRecord);
 
     const prioritized = [...merged.values()]
       .sort(sortCachedDigests)
@@ -847,7 +1017,10 @@ export async function cacheDigest(
     const deleteKeys = existing
       .filter((item) => !keptKeys.has(item.key))
       .map((item) => item.key);
-    await replaceRecords('digests', kept, deleteKeys);
+    const recordsToWrite = kept.filter(
+      (item) => existingByKey.get(item.key) !== item,
+    );
+    await replaceRecords('digests', recordsToWrite, deleteKeys);
   });
 }
 

@@ -1261,6 +1261,367 @@ describe('weekly digest', () => {
     expect(empty.aiGenerated).toBe(false);
     expect(empty.synthesisStatus).toBe('empty');
     expect(empty.inclusionCounts.eligibleArticles).toBe(0);
+    expect('clusters' in empty).toBe(false);
+  });
+
+  it('batches explicit-hide checks into at most one user_interactions query on warm 30-day requests', async () => {
+    const { vi } = await import('vitest');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const preferences = await import('#lib/server/preferences.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const { GET } = await import('../../routes/api/digest/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-batch',
+      'https://example.com/batch.xml',
+      'Batch Feed',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, read, hidden, thumbs_down, rejected,
+          published_at, fetched_at, heuristic_score, combined_score, categories,
+          created_at, updated_at)
+       VALUES (?, 'feed-batch', ?, ?, ?, ?, ?, ?, ?, ?, ?, 80, 80, '["news"]', ?, ?)`,
+    );
+    const insertInteraction = db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    );
+
+    const cases: Array<{
+      id: string;
+      read: number;
+      hidden: number;
+      thumbsDown?: number;
+      rejected?: number;
+      interactions?: Array<{
+        id: string;
+        type: string;
+        ts: number;
+        meta: string;
+      }>;
+    }> = [
+      { id: 'visible-unread', read: 0, hidden: 0 },
+      { id: 'hidden-unread', read: 0, hidden: 1 },
+      { id: 'thumbs-down-hidden-read', read: 1, hidden: 1, thumbsDown: 1 },
+      { id: 'rejected-hidden-read', read: 1, hidden: 1, rejected: 1 },
+      {
+        id: 'auto-hide-open',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          {
+            id: 'i-open',
+            type: 'hide',
+            ts: now - 500,
+            meta: '{"auto":true,"reason":"hide_on_open"}',
+          },
+        ],
+      },
+      {
+        id: 'manual-hide-active',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          { id: 'i-manual', type: 'hide', ts: now - 500, meta: '{}' },
+        ],
+      },
+      {
+        id: 'manual-hide-unhidden',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          { id: 'i-mh-1', type: 'hide', ts: now - 600, meta: '{}' },
+          { id: 'i-mh-2', type: 'unhide', ts: now - 400, meta: '{}' },
+        ],
+      },
+      {
+        id: 'manual-hide-restored-same-ts',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          { id: 'i-tie-1', type: 'hide', ts: now - 300, meta: '{}' },
+          { id: 'i-tie-2', type: 'restore', ts: now - 300, meta: '{}' },
+        ],
+      },
+      {
+        id: 'manual-hide-rehidden-same-ts',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          { id: 'i-tie-3', type: 'unhide', ts: now - 300, meta: '{}' },
+          { id: 'i-tie-4', type: 'hide', ts: now - 300, meta: 'not-json' },
+        ],
+      },
+      {
+        id: 'manual-hide-undone',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          {
+            id: 'i-undone',
+            type: 'hide',
+            ts: now - 200,
+            meta: JSON.stringify({ undone_at: now - 100 }),
+          },
+        ],
+      },
+    ];
+
+    for (let idx = 0; idx < 25; idx += 1) {
+      cases.push({
+        id: `bulk-open-${idx}`,
+        read: 1,
+        hidden: 1,
+        interactions: [
+          {
+            id: `i-bulk-${idx}`,
+            type: 'hide',
+            ts: now - 1000 - idx,
+            meta: '{"auto":true,"reason":"hide_on_open"}',
+          },
+        ],
+      });
+    }
+
+    for (const item of cases) {
+      insertArticle.run(
+        item.id,
+        `https://example.com/${item.id}`,
+        `Distinct story ${item.id.replace(/-/g, ' ')}`,
+        `Summary for ${item.id}`,
+        item.read,
+        item.hidden,
+        item.thumbsDown ?? 0,
+        item.rejected ?? 0,
+        now - 2_000,
+        now - 2_000,
+        now,
+        now,
+      );
+      for (const interaction of item.interactions ?? []) {
+        insertInteraction.run(
+          interaction.id,
+          item.id,
+          interaction.type,
+          interaction.ts,
+          interaction.meta,
+        );
+      }
+    }
+
+    const expectedEligibleIds = cases
+      .filter(
+        (item) =>
+          !item.thumbsDown &&
+          !item.rejected &&
+          (!item.hidden ||
+            (Boolean(item.read) && !preferences.hasExplicitHide(item.id))),
+      )
+      .map((item) => item.id)
+      .sort();
+
+    const explicitHideSpy = vi.spyOn(preferences, 'hasExplicitHide');
+    try {
+      const cold = await getWeeklyDigestArticles({
+        now,
+        windowDays: 30,
+        forceRefresh: true,
+      });
+      expect(explicitHideSpy).not.toHaveBeenCalled();
+      expect(cold.allArticles.map((a) => a.id).sort()).toEqual(
+        expectedEligibleIds,
+      );
+      expect(cold.inclusionCounts).toEqual(
+        expect.objectContaining({
+          windowArticles: cases.length,
+          eligibleArticles: expectedEligibleIds.length,
+          excludedThumbsDown: 1,
+          excludedRejected: 1,
+          excludedHiddenUnread: 3,
+        }),
+      );
+
+      let interactionQueries = 0;
+      const originalPrepare = db.prepare.bind(db);
+      const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+        sql: string,
+      ) => {
+        if (sql.includes('user_interactions')) {
+          interactionQueries += 1;
+        }
+        return originalPrepare(sql);
+      }) as typeof db.prepare);
+
+      try {
+        const url = new URL('http://localhost/api/digest?days=30');
+        const response = await GET({
+          locals: { sessionId: 'sess', userId: 'admin' },
+          url,
+          request: new Request(url),
+        } as never);
+        expect(response.status).toBe(200);
+        const body = await response.json();
+        expect(body.cacheHit).toBe(true);
+        expect(explicitHideSpy).not.toHaveBeenCalled();
+        expect(interactionQueries).toBeLessThanOrEqual(1);
+        expect(
+          body.allArticles.map((a: { id: string }) => a.id).sort(),
+        ).toEqual(expectedEligibleIds);
+      } finally {
+        prepareSpy.mockRestore();
+      }
+    } finally {
+      explicitHideSpy.mockRestore();
+    }
+  });
+
+  it('projects GET /api/digest articles to 10 UI fields, caps theme articles to 3, omits clusters, and shrinks payload bytes by >75%', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const { GET } = await import('../../routes/api/digest/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, open_mode, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-proj',
+      'https://feed.example.com/long-rss-feed-endpoint.xml',
+      'Projection Feed',
+      'app',
+      now,
+      now,
+    );
+
+    const longSummary =
+      `${'Detailed investigative paragraph covering climate grid storage policy and regional transmission upgrades. '.repeat(22)}`.trim();
+    const categories = JSON.stringify([
+      'climate-grid-storage',
+      'regional-transmission',
+      'energy-policy',
+      'infrastructure-planning',
+    ]);
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, author, summary, image_url, categories,
+          read, saved, hidden, published_at, fetched_at,
+          heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, 'feed-proj', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    const topicNouns = [
+      'summit',
+      'ledger',
+      'corridor',
+      'turbine',
+      'battery',
+      'reactor',
+      'harbor',
+      'valley',
+      'station',
+      'charter',
+    ];
+    const topicVerbs = [
+      'expands',
+      'revises',
+      'launches',
+      'audits',
+      'finances',
+      'permits',
+      'connects',
+      'upgrades',
+    ];
+    for (let i = 0; i < 80; i += 1) {
+      const score = 95 - (i % 40);
+      const noun = topicNouns[i % topicNouns.length];
+      const verb = topicVerbs[Math.floor(i / topicNouns.length)];
+      insertArticle.run(
+        `proj-${i}`,
+        `https://articles.example.com/2026/11/story-${i}`,
+        `Climate grid ${noun} ${verb} ${i}`,
+        'Staff Reporter With Extended Byline',
+        longSummary,
+        `https://cdn.example.com/images/high-res-hero-${i}.webp`,
+        categories,
+        i % 3 === 0 ? 1 : 0,
+        i % 7 === 0 ? 1 : 0,
+        now - i * 60_000,
+        now - i * 60_000,
+        score,
+        score,
+        now,
+        now,
+      );
+    }
+
+    const unprojected = await getWeeklyDigestArticles({
+      now,
+      windowDays: 30,
+      forceRefresh: true,
+    });
+    expect(
+      unprojected.themes.some((theme) => theme.articles.length === 4),
+    ).toBe(true);
+
+    const url = new URL('http://localhost/api/digest?days=30');
+    const response = await GET({
+      locals: { sessionId: 'sess', userId: 'admin' },
+      url,
+      request: new Request(url),
+    } as never);
+    expect(response.status).toBe(200);
+    const projectedText = await response.text();
+    const projected = JSON.parse(projectedText);
+
+    expect('clusters' in projected).toBe(false);
+    expect(projected.themes.length).toBeGreaterThan(0);
+    for (const theme of projected.themes) {
+      expect(theme.articles.length).toBeLessThanOrEqual(3);
+    }
+
+    const expectedKeys = [
+      'feed_id',
+      'feed_title',
+      'fetched_at',
+      'hidden',
+      'id',
+      'published_at',
+      'read',
+      'saved',
+      'title',
+      'url',
+    ];
+    const embeddedArticles = [
+      ...projected.allArticles,
+      ...projected.themes.flatMap((t: { articles: unknown[] }) => t.articles),
+      ...projected.topStories.map((s: { article: unknown }) => s.article),
+      ...projected.missedStories.map((s: { article: unknown }) => s.article),
+      ...projected.briefing.topSignal.map(
+        (s: { article: unknown }) => s.article,
+      ),
+      ...projected.briefing.worthYourTime.map(
+        (s: { article: unknown }) => s.article,
+      ),
+      ...projected.briefing.whatChanged.map(
+        (s: { article: unknown }) => s.article,
+      ),
+    ];
+    expect(embeddedArticles.length).toBeGreaterThan(80);
+    for (const article of embeddedArticles) {
+      expect(Object.keys(article as object).sort()).toEqual(expectedKeys);
+      expect((article as { feed_id: string }).feed_id).toBe('feed-proj');
+    }
+
+    const unprojectedBytes = Buffer.byteLength(JSON.stringify(unprojected));
+    const projectedBytes = Buffer.byteLength(projectedText);
+    expect(projectedBytes).toBeLessThan(unprojectedBytes * 0.25);
   });
 
   it('includes feedId in activeFeeds for untitled and duplicate-titled feeds and merges duplicate themes case-insensitively', async () => {
