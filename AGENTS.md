@@ -4,7 +4,7 @@ This guide documents local setup and verification commands matching `.github/wor
 
 ## Prerequisites
 
-- **Node.js** `>=22.12.0` (CI and the Docker image run on Node 26)
+- **Node.js** `>=22.19.0` (CI and the Docker image run on Node 26)
 - **Python** `3.12+` for script linting, type checks, and unit tests
 
 Set up the Python developer tools in a local virtual environment:
