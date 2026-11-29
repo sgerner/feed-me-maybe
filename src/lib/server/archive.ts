@@ -939,63 +939,93 @@ const MAX_CSS_SELECTOR_LENGTH = 500;
 export type CssSelectorValidationResult =
   { valid: true; normalized: string } | { valid: false; error: string };
 
-function splitTopLevelCommas(
-  input: string,
-): { parts: string[] } | { error: string } {
-  const parts: string[] = [];
-  let quote: '"' | "'" | null = null;
-  let bracketDepth = 0;
-  let parenDepth = 0;
-  let start = 0;
+function findClosingCssQuote(input: string, openQuoteIndex: number): number {
+  const quote = input[openQuoteIndex];
+  for (let i = openQuoteIndex + 1; i < input.length; i++) {
+    if (input[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (input[i] === quote) {
+      return i;
+    }
+  }
+  return -1;
+}
 
-  for (let i = 0; i < input.length; i++) {
+function scanCssUnquoted(
+  input: string,
+  startIndex: number,
+  onChar: (ch: string, index: number) => boolean | void,
+): { unclosedQuote: boolean } {
+  for (let i = startIndex; i < input.length; i++) {
     const ch = input[i];
     if (ch === '\\') {
       i++;
       continue;
     }
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
     if (ch === '"' || ch === "'") {
-      quote = ch;
+      const closeQuote = findClosingCssQuote(input, i);
+      if (closeQuote === -1) {
+        return { unclosedQuote: true };
+      }
+      i = closeQuote;
       continue;
     }
+    if (onChar(ch, i) === false) {
+      return { unclosedQuote: false };
+    }
+  }
+  return { unclosedQuote: false };
+}
+
+function splitTopLevelCommas(
+  input: string,
+): { parts: string[] } | { error: string } {
+  const parts: string[] = [];
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let start = 0;
+  let syntaxError: string | null = null;
+
+  const { unclosedQuote } = scanCssUnquoted(input, 0, (ch, i) => {
     if (ch === '[') {
       bracketDepth++;
-      continue;
+      return;
     }
     if (ch === ']') {
       bracketDepth--;
       if (bracketDepth < 0) {
-        return { error: 'Unbalanced square brackets in CSS selector' };
+        syntaxError = 'Unbalanced square brackets in CSS selector';
+        return false;
       }
-      continue;
+      return;
     }
     if (bracketDepth > 0) {
-      continue;
+      return;
     }
     if (ch === '(') {
       parenDepth++;
-      continue;
+      return;
     }
     if (ch === ')') {
       parenDepth--;
       if (parenDepth < 0) {
-        return { error: 'Unbalanced parentheses in CSS selector' };
+        syntaxError = 'Unbalanced parentheses in CSS selector';
+        return false;
       }
-      continue;
+      return;
     }
     if (ch === ',' && parenDepth === 0) {
       parts.push(input.slice(start, i));
       start = i + 1;
     }
-  }
+  });
 
-  if (quote) {
+  if (syntaxError) {
+    return { error: syntaxError };
+  }
+  if (unclosedQuote) {
     return { error: 'Unclosed string literal in CSS selector' };
   }
   if (bracketDepth !== 0) {
@@ -1053,67 +1083,45 @@ function consumeCssIdentifier(
 }
 
 function findMatchingBracket(input: string, openIndex: number): number {
-  let quote: '"' | "'" | null = null;
-  for (let i = openIndex + 1; i < input.length; i++) {
-    const ch = input[i];
-    if (ch === '\\') {
-      i++;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
+  let matchIndex = -1;
+  scanCssUnquoted(input, openIndex + 1, (ch, i) => {
     if (ch === ']') {
-      return i;
+      matchIndex = i;
+      return false;
     }
-  }
-  return -1;
+  });
+  return matchIndex;
 }
 
 function findMatchingParen(input: string, openIndex: number): number {
-  let quote: '"' | "'" | null = null;
   let bracketDepth = 0;
   let parenDepth = 1;
-  for (let i = openIndex + 1; i < input.length; i++) {
-    const ch = input[i];
-    if (ch === '\\') {
-      i++;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
+  let matchIndex = -1;
+  scanCssUnquoted(input, openIndex + 1, (ch, i) => {
     if (ch === '[') {
       bracketDepth++;
-      continue;
+      return;
     }
     if (ch === ']' && bracketDepth > 0) {
       bracketDepth--;
-      continue;
+      return;
     }
     if (bracketDepth > 0) {
-      continue;
+      return;
     }
     if (ch === '(') {
       parenDepth++;
-      continue;
+      return;
     }
     if (ch === ')') {
       parenDepth--;
-      if (parenDepth === 0) return i;
+      if (parenDepth === 0) {
+        matchIndex = i;
+        return false;
+      }
     }
-  }
-  return -1;
+  });
+  return matchIndex;
 }
 
 function validateAttributeSelector(inner: string): string | null {
@@ -1135,22 +1143,11 @@ function validateAttributeSelector(inner: string): string | null {
   if (i >= trimmed.length) return 'Missing attribute value in CSS selector';
 
   if (trimmed[i] === '"' || trimmed[i] === "'") {
-    const quote = trimmed[i];
-    i++;
-    let closed = false;
-    while (i < trimmed.length) {
-      if (trimmed[i] === '\\') {
-        i += 2;
-        continue;
-      }
-      if (trimmed[i] === quote) {
-        closed = true;
-        i++;
-        break;
-      }
-      i++;
+    const closeQuote = findClosingCssQuote(trimmed, i);
+    if (closeQuote === -1) {
+      return 'Unclosed attribute value quote in CSS selector';
     }
-    if (!closed) return 'Unclosed attribute value quote in CSS selector';
+    i = closeQuote + 1;
   } else {
     const valueStart = i;
     while (i < trimmed.length) {
@@ -1537,13 +1534,16 @@ export function isGarbageContent(content: string): boolean {
   return false;
 }
 
-async function extractFromSnapshotPage(
+function extractFromSnapshotPage(
   html: string,
   pageUrl: string,
   fallbackTitle: string,
-): Promise<ArchivedArticle | null> {
+  useHtmlTitleFallback = true,
+): ArchivedArticle | null {
   if (isCloudflareChallenge(html)) return null;
-  const title = extractTitleFromHtml(html, fallbackTitle);
+  const readabilityFallbackTitle = useHtmlTitleFallback
+    ? extractTitleFromHtml(html, fallbackTitle)
+    : fallbackTitle;
   const imageUrl = extractImageFromHtml(html, pageUrl);
 
   // Try Readability first for clean extraction
@@ -1551,7 +1551,7 @@ async function extractFromSnapshotPage(
   if (readability?.content && !isGarbageContent(readability.content)) {
     return {
       archiveUrl: pageUrl,
-      title: readability.title || title,
+      title: readability.title || readabilityFallbackTitle,
       content: readability.content,
       imageUrl,
     };
@@ -1585,7 +1585,7 @@ async function tryArchiveMirror(
 
   // If it's a direct snapshot page, extract content immediately
   if (isArchiveSnapshotPage(searchPage.html)) {
-    const result = await extractFromSnapshotPage(
+    const result = extractFromSnapshotPage(
       searchPage.html,
       searchPage.url,
       fallbackTitle,
@@ -1624,7 +1624,7 @@ async function tryArchiveMirror(
       }
 
       if (isArchiveSnapshotPage(snapshotPage.html)) {
-        const result = await extractFromSnapshotPage(
+        const result = extractFromSnapshotPage(
           snapshotPage.html,
           snapshotPage.url,
           fallbackTitle,
@@ -1760,32 +1760,13 @@ export async function fetchArchivedArticle(
 
   // 3. Last resort: fetch original directly with Readability
   const originalPage = await fetchPage(originalUrl, 8_000, proxyBaseUrl);
-  if (originalPage && !isCloudflareChallenge(originalPage.html)) {
-    const readability = extractWithReadability(
-      originalPage.html,
-      originalPage.url,
-    );
-    if (readability?.content && !isGarbageContent(readability.content)) {
-      return {
-        archiveUrl: originalPage.url,
-        title: readability.title || fallbackTitle,
-        content: readability.content,
-        imageUrl: extractImageFromHtml(originalPage.html, originalPage.url),
-      };
-    }
-    const fallback = extractWithFallback(
+  if (originalPage) {
+    return extractFromSnapshotPage(
       originalPage.html,
       originalPage.url,
       fallbackTitle,
+      false,
     );
-    if (fallback && !isGarbageContent(fallback.content)) {
-      return {
-        archiveUrl: originalPage.url,
-        title: fallback.title,
-        content: fallback.content,
-        imageUrl: fallback.imageUrl,
-      };
-    }
   }
 
   return null;

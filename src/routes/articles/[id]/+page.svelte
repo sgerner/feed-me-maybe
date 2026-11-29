@@ -12,12 +12,14 @@
     getSingleKeyShortcutsEnabled,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
+    countUserContentIds,
     extractArticleHeadings,
     formatContent,
     normalizeFragmentHref,
     normalizeUserContentId,
     renderContent,
     shouldToggleReaderOutline,
+    stripHtmlToText,
     type ReaderHeading,
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
@@ -199,17 +201,9 @@
   );
   const articleContent = $derived(fetchedContent ?? article.content);
 
-  function stripPlainText(value: string | null | undefined): string {
-    if (!value) return '';
-    return value
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-  }
-
   const canToggleSummaryAndFullText = $derived.by(() => {
-    const bodyText = stripPlainText(articleContent);
-    const summaryText = stripPlainText(article.summary);
+    const bodyText = stripHtmlToText(articleContent);
+    const summaryText = stripHtmlToText(article.summary);
     return (
       Boolean(bodyText && summaryText && bodyText !== summaryText) &&
       (Boolean(fetchedContent) ||
@@ -493,11 +487,11 @@
         fetchedContent || fullTextConfirmed,
       );
       if (existing?.content && !allowConfirmedReplacement) {
-        const existingPlainLen = stripPlainText(existing.content).length;
-        const candidatePlainLen = stripPlainText(candidateContent).length;
+        const existingPlainLen = stripHtmlToText(existing.content).length;
+        const candidatePlainLen = stripHtmlToText(candidateContent).length;
         const candidateHasMoreIds =
-          (candidateContent.match(/\bid="user-content-/gi) ?? []).length >
-          (existing.content.match(/\bid="user-content-/gi) ?? []).length;
+          countUserContentIds(candidateContent) >
+          countUserContentIds(existing.content);
         if (
           existingPlainLen > candidatePlainLen ||
           (existing.content.length > candidateContent.length &&
@@ -698,7 +692,7 @@
       return;
     }
 
-    const rawReadable = stripPlainText(
+    const rawReadable = stripHtmlToText(
       activeBodyContent || articleContent || article.summary,
     );
     const text = rawReadable
