@@ -10,6 +10,7 @@ import {
 } from '#lib/server/feed/fetcher.ts';
 
 const RAW_FETCHED_BODIES = Symbol.for('feed-me-maybe.raw-fetched-bodies');
+const MAX_AUTHOR_LENGTH = 512;
 
 function getRawFetchedItemBodies(
   item: FetchedItem,
@@ -703,10 +704,13 @@ export function commitFetchedFeedResult(options: {
         rankingInputChanged = true;
       }
 
-      if (!existing.author && item.author) {
+      const boundedAuthor = item.author
+        ? item.author.slice(0, MAX_AUTHOR_LENGTH)
+        : '';
+      if (!existing.author && boundedAuthor) {
         articleUpdates.push('author = ?');
-        params.push(item.author);
-        existing.author = item.author;
+        params.push(boundedAuthor);
+        existing.author = boundedAuthor;
         needsUpdate = true;
         rankingInputChanged = true;
       }
@@ -988,6 +992,9 @@ export function commitFetchedFeedResult(options: {
 
       const sanitizedSummary = item.summary || '';
       const sanitizedContent = item.content || '';
+      const boundedAuthor = item.author
+        ? item.author.slice(0, MAX_AUTHOR_LENGTH)
+        : '';
 
       const articleColumns = supportsExternalUrl
         ? 'id, feed_id, guid, url, title, author, summary, content, image_url, external_url, categories, published_at, fetched_at, created_at, updated_at'
@@ -999,7 +1006,7 @@ export function commitFetchedFeedResult(options: {
             guid,
             normalizedUrl,
             item.title,
-            item.author || '',
+            boundedAuthor,
             sanitizedSummary,
             sanitizedContent,
             item.imageUrl || '',
@@ -1016,7 +1023,7 @@ export function commitFetchedFeedResult(options: {
             guid,
             normalizedUrl,
             item.title,
-            item.author || '',
+            boundedAuthor,
             sanitizedSummary,
             sanitizedContent,
             item.imageUrl || '',
@@ -1076,7 +1083,7 @@ export function commitFetchedFeedResult(options: {
         hidden: visibility?.hidden ? 1 : 0,
         rejected: visibility?.rejected ? 1 : 0,
         thumbs_down: visibility?.thumbs_down ? 1 : 0,
-        author: item.author || null,
+        author: boundedAuthor || null,
         categories: item.categories.length
           ? JSON.stringify(item.categories)
           : '[]',
