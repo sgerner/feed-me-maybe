@@ -171,6 +171,293 @@ describe('weekly digest', () => {
     expect(changed.cacheHit).toBe(false);
   });
 
+  it('keys activeFeeds by feedId with deterministic tie-breaking for duplicate and blank feed titles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const db = getDb();
+    const now = Date.now();
+
+    const insertFeed = db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    );
+    insertFeed.run(
+      'feed-dup-b',
+      'https://b.example.com/rss',
+      'Engineering Blog',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-dup-a',
+      'https://a.example.com/rss',
+      'Engineering Blog',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-blank-z',
+      'https://z.example.com/rss',
+      '   ',
+      now,
+      now,
+    );
+    insertFeed.run('feed-blank-a', 'https://a2.example.com/rss', '', now, now);
+    insertFeed.run(
+      'feed-top',
+      'https://top.example.com/rss',
+      'Engineering Blog',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, published_at, fetched_at,
+          heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 80, 80, ?, ?)`,
+    );
+    insertArticle.run(
+      'top-1',
+      'feed-top',
+      'https://top.example.com/1',
+      'Top story one',
+      'Summary one.',
+      now - 1_000,
+      now - 1_000,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'top-2',
+      'feed-top',
+      'https://top.example.com/2',
+      'Top story two',
+      'Summary two.',
+      now - 2_000,
+      now - 2_000,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'dup-b-1',
+      'feed-dup-b',
+      'https://b.example.com/1',
+      'Duplicate title feed B story',
+      'Summary B.',
+      now - 3_000,
+      now - 3_000,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'dup-a-1',
+      'feed-dup-a',
+      'https://a.example.com/1',
+      'Duplicate title feed A story',
+      'Summary A.',
+      now - 4_000,
+      now - 4_000,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'blank-z-1',
+      'feed-blank-z',
+      'https://z.example.com/1',
+      'Whitespace feed story',
+      'Summary Z.',
+      now - 5_000,
+      now - 5_000,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'blank-a-1',
+      'feed-blank-a',
+      'https://a2.example.com/1',
+      'Empty title feed story',
+      'Summary blank A.',
+      now - 6_000,
+      now - 6_000,
+      now,
+      now,
+    );
+
+    const result = await getWeeklyDigestArticles({ now, forceRefresh: true });
+
+    expect(result.activeFeeds).toEqual([
+      { feedId: 'feed-top', title: 'Engineering Blog', count: 2 },
+      { feedId: 'feed-dup-a', title: 'Engineering Blog', count: 1 },
+      { feedId: 'feed-dup-b', title: 'Engineering Blog', count: 1 },
+      { feedId: 'feed-blank-a', title: 'Unknown Feed', count: 1 },
+      { feedId: 'feed-blank-z', title: 'Unknown Feed', count: 1 },
+    ]);
+  });
+
+  it('resolves missing summaries from ready AI metadata and stripped content excerpts, invalidates cache on upgrades, and hides raw HTML', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getWeeklyDigestArticles, getWeeklyDigestSelectionPreview } =
+      await import('./digest');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-summary',
+      'https://summary.example.com/rss',
+      'Summary Feed',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, read, published_at, fetched_at,
+          heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, 'feed-summary', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    // 1) Start with empty summary and empty content -> keeps deterministic fallback copy
+    insertArticle.run(
+      'crawl-upgrade',
+      'https://summary.example.com/crawl-upgrade',
+      'Full text story awaiting crawl',
+      '   ',
+      '',
+      0,
+      now - 1_000,
+      now - 1_000,
+      95,
+      95,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'html-summary',
+      'https://summary.example.com/html-summary',
+      'RSS HTML summary story',
+      '<p>Direct <b>RSS</b> summary &amp; notes.</p>',
+      '<article><p>Body text should not override direct RSS summary.</p></article>',
+      1,
+      now - 2_000,
+      now - 2_000,
+      80,
+      80,
+      now,
+      now,
+    );
+
+    const initial = await getWeeklyDigestArticles(now);
+    expect(initial.cacheHit).toBe(false);
+    expect(
+      initial.briefing.topSignal.find(
+        (story) => story.article.id === 'crawl-upgrade',
+      )?.reason,
+    ).toBe('Representative article from Summary Feed.');
+    expect(
+      initial.briefing.worthYourTime.find(
+        (story) => story.article.id === 'crawl-upgrade',
+      )?.reason,
+    ).toBe('Unread article worth a look.');
+    expect(
+      initial.missedStories.find(
+        (story) => story.article.id === 'crawl-upgrade',
+      )?.reason,
+    ).toBe('Unread article worth a look.');
+    expect(
+      initial.briefing.whatChanged.find(
+        (story) => story.article.id === 'crawl-upgrade',
+      )?.reason,
+    ).toContain('Full text story awaiting crawl');
+
+    // Direct RSS summary takes precedence over AI metadata and strips HTML
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES (?, 'html-summary', 'AI summary should not override direct summary', 'ready', ?, ?)`,
+    ).run('ai-html-summary', now, now);
+
+    // Non-ready AI metadata on crawl-upgrade must be ignored and must NOT invalidate cache
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, created_at)
+       VALUES (?, 'crawl-upgrade', 'Unverified pending AI summary', 'pending', ?)`,
+    ).run('ai-crawl-upgrade', now);
+
+    const stillCached = await getWeeklyDigestArticles(now + 500);
+    expect(stillCached.cacheHit).toBe(true);
+
+    // 2) Crawling full-text HTML into articles.content invalidates cache and populates stripped excerpt
+    db.prepare('UPDATE articles SET content = ? WHERE id = ?').run(
+      '<article><script>window.bad = 1;</script><p>Crawled <em>publisher</em> lead paragraph with key findings.</p></article>',
+      'crawl-upgrade',
+    );
+
+    const afterCrawl = await getWeeklyDigestArticles(now + 1_000);
+    expect(afterCrawl.cacheHit).toBe(false);
+    const crawledTop = afterCrawl.briefing.topSignal.find(
+      (story) => story.article.id === 'crawl-upgrade',
+    );
+    expect(crawledTop?.reason).toBe(
+      'Crawled publisher lead paragraph with key findings.',
+    );
+    expect(
+      afterCrawl.briefing.worthYourTime.find(
+        (story) => story.article.id === 'crawl-upgrade',
+      )?.reason,
+    ).toBe(
+      'Unread and worth a look: Crawled publisher lead paragraph with key findings.',
+    );
+    expect(
+      afterCrawl.briefing.whatChanged.find(
+        (story) => story.article.id === 'crawl-upgrade',
+      )?.reason,
+    ).toContain('Crawled publisher lead paragraph with key findings.');
+
+    const crawledArticle = afterCrawl.allArticles.find(
+      (article) => article.id === 'crawl-upgrade',
+    );
+    expect(crawledArticle?.summary).toBe(
+      'Crawled publisher lead paragraph with key findings.',
+    );
+    expect(crawledArticle).not.toHaveProperty('content');
+    expect(crawledArticle).not.toHaveProperty('content_excerpt');
+    expect(crawledArticle).not.toHaveProperty('ai_summary');
+
+    const rssHtmlArticle = afterCrawl.allArticles.find(
+      (article) => article.id === 'html-summary',
+    );
+    expect(rssHtmlArticle?.summary).toBe('Direct RSS summary & notes.');
+
+    // 3) Ready AI metadata overrides crawled content excerpt and invalidates cache
+    db.prepare(
+      `UPDATE article_ai_metadata
+       SET summary = ?, analysis_status = 'ready', processed_at = ?
+       WHERE article_id = 'crawl-upgrade'`,
+    ).run('Grounded AI metadata summary.', now + 2_000);
+
+    const afterReadyAi = await getWeeklyDigestArticles(now + 2_000);
+    expect(afterReadyAi.cacheHit).toBe(false);
+    expect(
+      afterReadyAi.briefing.topSignal.find(
+        (story) => story.article.id === 'crawl-upgrade',
+      )?.reason,
+    ).toBe('Grounded AI metadata summary.');
+    expect(
+      afterReadyAi.allArticles.find((article) => article.id === 'crawl-upgrade')
+        ?.summary,
+    ).toBe('Grounded AI metadata summary.');
+
+    const preview = getWeeklyDigestSelectionPreview(afterReadyAi.allArticles);
+    expect(preview.find((item) => item.id === 'crawl-upgrade')?.summary).toBe(
+      'Grounded AI metadata summary.',
+    );
+    expect(preview.find((item) => item.id === 'html-summary')?.summary).toBe(
+      'Direct RSS summary & notes.',
+    );
+  });
+
   it('keeps epoch milliseconds from overpowering digest relevance scores', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { getWeeklyDigestArticles } = await import('./digest');
