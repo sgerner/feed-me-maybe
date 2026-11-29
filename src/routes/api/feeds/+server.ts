@@ -2,13 +2,14 @@ import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
 import { wakePoller } from '#lib/server/poller.ts';
-import { isRedditUrl } from '#lib/server/sources/reddit.ts';
+import { isRedditUrl, normalizeRedditUrl } from '#lib/server/sources/reddit.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import { validateCssSelector } from '#lib/server/archive.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import {
   discoverAndValidateFeedSource,
+  findExistingRedditFeedId,
   getAllFeedHealth,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
@@ -138,14 +139,14 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const id = crypto.randomUUID();
   const proxyBaseUrl = getConfiguredProxyBaseUrl();
 
-  if (!isRedditUrl(url)) {
-    const existing = db.prepare('SELECT id FROM feeds WHERE url = ?').get(url);
-    if (existing) {
-      return Response.json(
-        { error: 'Feed URL already exists', field: 'url' },
-        { status: 409 },
-      );
-    }
+  const existing = isRedditUrl(url)
+    ? findExistingRedditFeedId(normalizeRedditUrl(url).normalizedUrl, db)
+    : db.prepare('SELECT id FROM feeds WHERE url = ?').get(url);
+  if (existing) {
+    return Response.json(
+      { error: 'Feed URL already exists', field: 'url' },
+      { status: 409 },
+    );
   }
 
   const discovered = await discoverAndValidateFeedSource({
