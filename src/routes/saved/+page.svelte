@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
   import { page } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
     cacheSavedArticles,
     getCachedSavedArticles,
@@ -103,12 +104,10 @@
 </svelte:head>
 
 <div class="mx-auto max-w-7xl">
-  <div class="mb-8">
-    <h1 class="section-title">Saved</h1>
-    <p class="section-subtitle">
-      {articles.length} saved {articles.length === 1 ? 'article' : 'articles'}
-    </p>
-  </div>
+  <StreamHeader
+    title="Saved"
+    subtitle={`${articles.length} saved ${articles.length === 1 ? 'article' : 'articles'}`}
+  />
   <ArticleList
     bind:articles
     totalPages={1}
