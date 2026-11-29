@@ -103,10 +103,7 @@ export async function syncFeed(
           `/api/feeds/${encodeURIComponent(feedId)}/refresh?jobId=${encodeURIComponent(jobId)}`,
           {
             cache: 'no-store',
-            signal:
-              typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-                ? AbortSignal.timeout(10_000)
-                : undefined,
+            signal: AbortSignal.timeout(10_000),
           },
         );
         if (!poll.ok) break;
