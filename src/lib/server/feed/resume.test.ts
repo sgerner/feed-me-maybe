@@ -952,4 +952,103 @@ describe('synchronous feed resume reconciliation', () => {
         .get(),
     ).toBe(0);
   });
+
+  it('gates resume crawl queueing on content_source provenance and skips read or saved bodies', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+    process.env.JEV_API_KEY = '';
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('prov-resume-feed', 'https://prov-resume.example/rss', 'Prov Resume Feed', 0, 1, ?, ?)`,
+    ).run(now, now);
+
+    const longTeaser = 'Long summary teaser text over 500 chars. '.repeat(20);
+    const ins = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, content, content_source, read, saved, fetched_at, created_at, updated_at)
+       VALUES (?, 'prov-resume-feed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    ins.run(
+      'art-long-summary',
+      'https://prov-resume.example/1',
+      'Long Summary Teaser',
+      longTeaser.slice(0, 500),
+      `<p>${longTeaser}</p>`,
+      'summary',
+      0,
+      0,
+      now - 40 * 24 * 60 * 60 * 1000,
+      now,
+      now,
+    );
+    ins.run(
+      'art-full-feed',
+      'https://prov-resume.example/2',
+      'Full Feed Body',
+      'Short summary',
+      '<p>Distinct full feed HTML body already present.</p>',
+      'feed',
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    ins.run(
+      'art-extracted-pruned',
+      'https://prov-resume.example/3',
+      'Extracted Pruned Job',
+      'Short summary',
+      '<p>Concise extracted note.</p>',
+      'extracted',
+      0,
+      0,
+      now - 40 * 24 * 60 * 60 * 1000,
+      now,
+      now,
+    );
+    ins.run(
+      'art-read-summary',
+      'https://prov-resume.example/4',
+      'Already Read Summary',
+      'Short summary',
+      '<p>Short summary</p>',
+      'summary',
+      1,
+      0,
+      now,
+      now,
+      now,
+    );
+    ins.run(
+      'art-saved-summary',
+      'https://prov-resume.example/5',
+      'Saved Summary With Body',
+      'Short summary',
+      '<p>Saved body text</p>',
+      'summary',
+      0,
+      1,
+      now,
+      now,
+      now,
+    );
+
+    const res = await PATCH(
+      feedPatchEvent('prov-resume-feed', { enabled: true }),
+    );
+    expect(res.status).toBe(200);
+
+    const queuedCrawls = (
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') AS id FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .all() as Array<{ id: string }>
+    ).map((r) => r.id);
+    expect(queuedCrawls).toEqual(['art-long-summary']);
+  });
 });

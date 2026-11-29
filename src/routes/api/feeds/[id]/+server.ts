@@ -338,20 +338,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else if (fullTextDisabledNow) {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
-        } else {
-          if (crawlSettingsEdited) {
-            clearNonUpgradedArticleCrawlJobsForFeeds([params.id], db, now);
-          }
-          if (
-            nextEnabled &&
-            nextFetchFullText &&
-            (crawlSettingsEdited || reEnabled)
-          ) {
-            queuedCrawlBackfill = enqueueArticleCrawlBackfillForFeed(
-              params.id,
-              { now },
-            );
-          }
+        } else if (crawlSettingsEdited) {
+          clearNonUpgradedArticleCrawlJobsForFeeds([params.id], db, now);
         }
 
         if (urlChanged) {
@@ -361,11 +349,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             WHERE type = ? AND status = 'queued' AND json_extract(payload, '$.feedId') = ?`,
           ).run(now, FEED_FETCH_JOB_TYPE, params.id);
           if (reEnabled && nextEnabled) {
-            reconcileResumedFeeds([params.id], {
+            const resumed = reconcileResumedFeeds([params.id], {
               now,
               db,
               enqueueFetch: false,
             });
+            queuedCrawlBackfill += resumed.crawlJobsQueued;
           }
           if (
             nextEnabled &&
@@ -378,9 +367,22 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             });
           }
         } else if (reEnabled && nextEnabled) {
-          reconcileResumedFeeds([params.id], { now, db });
+          const resumed = reconcileResumedFeeds([params.id], { now, db });
+          queuedCrawlBackfill += resumed.crawlJobsQueued;
         } else if (useProxyChanged && nextEnabled) {
           enqueueFeedFetch(params.id, { force: true, now });
+        }
+
+        if (
+          !disabledNow &&
+          !fullTextDisabledNow &&
+          nextEnabled &&
+          nextFetchFullText &&
+          (crawlSettingsEdited || reEnabled)
+        ) {
+          queuedCrawlBackfill += enqueueArticleCrawlBackfillForFeed(params.id, {
+            now,
+          });
         }
         return result.changes;
       })

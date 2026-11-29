@@ -70,6 +70,53 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
+const DOM_GLOBAL_KEYS = [
+  'window',
+  'document',
+  'navigator',
+  'Node',
+  'Element',
+  'HTMLElement',
+  'HTMLAudioElement',
+  'HTMLButtonElement',
+  'HTMLDivElement',
+  'HTMLFormElement',
+  'HTMLImageElement',
+  'HTMLInputElement',
+  'HTMLMediaElement',
+  'HTMLOptGroupElement',
+  'HTMLOptionElement',
+  'HTMLScriptElement',
+  'HTMLSelectElement',
+  'HTMLSourceElement',
+  'HTMLStyleElement',
+  'HTMLTemplateElement',
+  'HTMLTextAreaElement',
+  'HTMLVideoElement',
+  'SVGGElement',
+  'MutationObserver',
+  'Text',
+  'Comment',
+  'DocumentFragment',
+  'Event',
+  'CustomEvent',
+] as const;
+
+let domFallbackElements: Record<string, unknown> = {};
+
+function stubDomGlobals() {
+  const winRecord = domWindow as unknown as Record<string, unknown>;
+  for (const key of DOM_GLOBAL_KEYS) {
+    vi.stubGlobal(key, winRecord[key] ?? domFallbackElements[key]);
+  }
+  if (typeof globalThis.requestAnimationFrame !== 'function') {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    );
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+  }
+}
+
 beforeAll(async () => {
   const parsed = parseHTML(
     '<!doctype html><html><head></head><body></body></html>',
@@ -79,39 +126,13 @@ beforeAll(async () => {
 
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
-  for (const key of [
-    'window',
-    'document',
-    'navigator',
-    'Node',
-    'Element',
-    'HTMLElement',
-    'HTMLAudioElement',
-    'HTMLButtonElement',
-    'HTMLDivElement',
-    'HTMLFormElement',
-    'HTMLImageElement',
-    'HTMLInputElement',
-    'HTMLMediaElement',
-    'HTMLOptGroupElement',
-    'HTMLOptionElement',
-    'HTMLScriptElement',
-    'HTMLSelectElement',
-    'HTMLSourceElement',
-    'HTMLStyleElement',
-    'HTMLTemplateElement',
-    'HTMLTextAreaElement',
-    'HTMLVideoElement',
-    'SVGGElement',
-    'MutationObserver',
-    'Text',
-    'Comment',
-    'DocumentFragment',
-    'Event',
-    'CustomEvent',
-  ]) {
-    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
+  domFallbackElements = {};
+  for (const key of DOM_GLOBAL_KEYS) {
+    if (!winRecord[key]) {
+      domFallbackElements[key] = class extends BaseHtmlElement {};
+    }
   }
+  stubDomGlobals();
 
   // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
   // the registered EventTarget, breaking Svelte 5's `handle_event_propagation`.
@@ -154,13 +175,6 @@ beforeAll(async () => {
       (winRecord.Node as { prototype: object }).prototype,
     ) as EventTarget,
   );
-
-  if (typeof globalThis.requestAnimationFrame !== 'function') {
-    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
-      setTimeout(() => cb(Date.now()), 0),
-    );
-    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
-  }
 
   const nodeProto = (winRecord.Node as { prototype: object }).prototype;
   const findSubclassGetter = (instance: object, prop: string) => {
@@ -267,6 +281,8 @@ beforeAll(async () => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  stubDomGlobals();
+  mockRefreshAll.mockImplementation(async () => undefined);
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });

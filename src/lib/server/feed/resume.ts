@@ -11,6 +11,7 @@ import {
   AI_PROCESS_JOB_TYPE,
   ARTICLE_CRAWL_JOB_TYPE,
   DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
+  DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT,
   DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
   DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
   FEED_FETCH_JOB_TYPE,
@@ -19,7 +20,6 @@ import {
   type ArticleCrawlJobPayload,
   type FeedFetchJobPayload,
 } from '#lib/server/feed/job-queue.ts';
-import { stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
   updateHeuristicScore,
@@ -32,8 +32,6 @@ import {
 import { getRankingProviderSnapshot } from '#lib/server/ranking-provider.ts';
 
 const RECENT_RESUME_WINDOW_MS = 60 * 24 * 60 * 60 * 1000;
-const JOB_HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-const MIN_CRAWLED_PLAIN_TEXT_CHARS = 1200;
 const MIN_PER_FEED_RECENT_ARTICLES = 25;
 const MAX_PER_FEED_RECENT_ARTICLES = 100;
 export const MAX_RESUME_RECONCILE_ARTICLES = 500;
@@ -71,6 +69,7 @@ type ResumeArticleCandidateRow = {
   saved: number;
   summary: string | null;
   content: string | null;
+  content_source: string;
   jev_score: number | null;
   ranking_refreshed_at: number | null;
   fetched_at: number;
@@ -293,6 +292,7 @@ export function reconcileResumedFeeds(
                COALESCE(a.saved, 0) AS saved,
                a.summary,
                a.content,
+               COALESCE(NULLIF(a.content_source, ''), 'summary') AS content_source,
                a.jev_score,
                a.ranking_refreshed_at,
                a.fetched_at,
@@ -400,6 +400,7 @@ export function reconcileResumedFeeds(
   let refreshesQueued = 0;
   let crawlJobsQueued = 0;
   let aiJobsQueued = 0;
+  const crawlQueuedByFeed = new Map<string, number>();
 
   for (const row of candidates) {
     if (row.read === 0) {
@@ -426,33 +427,28 @@ export function reconcileResumedFeeds(
       updateHeuristicScore(row.id);
     }
 
-    if (row.fetch_full_text === 1 && row.has_any_crawl_job === 0) {
-      const olderThanJobRetention =
-        row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
-      const shouldCrawl = !olderThanJobRetention
-        ? true
-        : (() => {
-            const contentLen = stripHtml(row.content || '').length;
-            const summaryLen = stripHtml(row.summary || '').length;
-            return (
-              contentLen <= summaryLen ||
-              contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
-            );
-          })();
-      if (shouldCrawl) {
-        insertQueuedJob.run(
-          crypto.randomUUID(),
-          ARTICLE_CRAWL_JOB_TYPE,
-          JSON.stringify({
-            articleId: row.id,
-            feedId: row.feed_id,
-          } satisfies ArticleCrawlJobPayload),
-          DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
-          now,
-          now,
-        );
-        crawlJobsQueued += 1;
-      }
+    const feedCrawlsQueued = crawlQueuedByFeed.get(row.feed_id) ?? 0;
+    const shouldCrawl =
+      row.fetch_full_text === 1 &&
+      row.has_any_crawl_job === 0 &&
+      row.read === 0 &&
+      !(row.saved === 1 && Boolean(row.content?.trim())) &&
+      row.content_source === 'summary' &&
+      feedCrawlsQueued < DEFAULT_ARTICLE_CRAWL_BACKFILL_LIMIT;
+    if (shouldCrawl) {
+      insertQueuedJob.run(
+        crypto.randomUUID(),
+        ARTICLE_CRAWL_JOB_TYPE,
+        JSON.stringify({
+          articleId: row.id,
+          feedId: row.feed_id,
+        } satisfies ArticleCrawlJobPayload),
+        DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+        now,
+        now,
+      );
+      crawlQueuedByFeed.set(row.feed_id, feedCrawlsQueued + 1);
+      crawlJobsQueued += 1;
     }
 
     if (
