@@ -102,11 +102,11 @@ describe('offline PWA contract', () => {
       resolve(root, 'static/offline.html'),
       'utf8',
     );
-    expect(offlineHtml).toContain('<script src="/offline.js"></script>');
     const offlineScript = readFileSync(
       resolve(root, 'static/offline.js'),
       'utf8',
     );
+    expect(offlineHtml).toContain('<script src="/offline.js"></script>');
 
     const {
       document,
