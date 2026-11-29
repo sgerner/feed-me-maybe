@@ -40,12 +40,19 @@ const mockAddToast = vi.fn();
 
 let domDocument: Document;
 let domWindow: Window & typeof globalThis;
+let domGlobalStubs: Record<string, unknown> = {};
 let focusedElement: Element | null = null;
 let compiledWarnings: unknown[] = [];
 let svelteClient: SvelteClientApi;
 let svelteInternal: { proxy: <T>(value: T) => T };
 let WebhooksPage: unknown;
 let mountedInstance: Record<string, unknown> | null = null;
+
+function stubDomGlobals() {
+  for (const [key, value] of Object.entries(domGlobalStubs)) {
+    vi.stubGlobal(key, value);
+  }
+}
 
 function createFixtures(): WebhookFixture[] {
   return [
@@ -79,6 +86,7 @@ beforeAll(async () => {
 
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
+  domGlobalStubs = {};
   for (const key of [
     'window',
     'document',
@@ -110,8 +118,12 @@ beforeAll(async () => {
     'Event',
     'CustomEvent',
   ]) {
-    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
+    domGlobalStubs[key] = winRecord[key] ?? class extends BaseHtmlElement {};
   }
+  domGlobalStubs.requestAnimationFrame = (cb: FrameRequestCallback) =>
+    setTimeout(() => cb(Date.now()), 0);
+  domGlobalStubs.cancelAnimationFrame = (id: number) => clearTimeout(id);
+  stubDomGlobals();
 
   // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
   // the registered EventTarget, breaking Svelte 5's `handle_event_propagation`.
@@ -154,13 +166,6 @@ beforeAll(async () => {
       (winRecord.Node as { prototype: object }).prototype,
     ) as EventTarget,
   );
-
-  if (typeof globalThis.requestAnimationFrame !== 'function') {
-    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
-      setTimeout(() => cb(Date.now()), 0),
-    );
-    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
-  }
 
   const nodeProto = (winRecord.Node as { prototype: object }).prototype;
   const findSubclassGetter = (instance: object, prop: string) => {
@@ -266,13 +271,16 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  stubDomGlobals();
   vi.clearAllMocks();
+  mockRefreshAll.mockImplementation(async () => undefined);
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });
 
 afterEach(async () => {
   if (mountedInstance) {
+    stubDomGlobals();
     await svelteClient.unmount(mountedInstance);
     mountedInstance = null;
   }
