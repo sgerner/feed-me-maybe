@@ -1,8 +1,11 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
-import { fetchPublisherArticle } from '#lib/server/archive.ts';
-import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
+import {
+  fetchArticlePublisherContent,
+  getArticleCrawlRow,
+  updateArticleExtractedContent,
+} from '#lib/server/feed/article-crawl.ts';
 import {
   enqueueAiProcess,
   settleArticleCrawlJob,
@@ -10,6 +13,7 @@ import {
 import { refreshRankingAfterProfileMutation } from '#lib/server/ranking-freshness.ts';
 import { broadcast } from '#lib/server/realtime.ts';
 import { wakePoller } from '#lib/server/poller.ts';
+import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
 
 const MAX_SSE_ARTICLE_CONTENT_CHARS = 250_000;
 
@@ -18,61 +22,29 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
 
   const db = getDb();
-  const article = db
-    .prepare(
-      `
-    SELECT a.feed_id, a.url, a.external_url, a.content, a.summary, a.image_url, f.use_proxy, f.css_selector
-    FROM articles a JOIN feeds f ON f.id = a.feed_id
-    WHERE a.id = ?
-  `,
-    )
-    .get(params.id) as
-    | {
-        feed_id: string;
-        url: string;
-        external_url: string | null;
-        content: string | null;
-        summary: string | null;
-        image_url: string | null;
-        use_proxy: number;
-        css_selector: string | null;
-      }
-    | undefined;
+  const article = getArticleCrawlRow(params.id, db);
   if (!article)
     return Response.json({ error: 'Article not found' }, { status: 404 });
 
-  const plainText = (content: string | null | undefined) =>
-    (content || '')
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-  const textLength = (content: string | null | undefined) =>
-    plainText(content).length;
-  const countUserContentIds = (html: string | null | undefined) =>
-    (html?.match(/\bid="user-content-/gi) ?? []).length;
-
-  let result: Awaited<ReturnType<typeof fetchPublisherArticle>> = null;
+  let result: Awaited<ReturnType<typeof fetchArticlePublisherContent>> = null;
   try {
-    result = await fetchPublisherArticle(
-      article.external_url || article.url,
-      article.use_proxy ? getConfiguredProxyBaseUrl() : undefined,
-      article.css_selector || undefined,
-    );
+    result = await fetchArticlePublisherContent(article);
   } catch {
     result = null;
   }
 
-  if (!result?.content) {
-    const concurrent = db
-      .prepare('SELECT content, summary FROM articles WHERE id = ?')
-      .get(params.id) as
-      { content: string | null; summary: string | null } | undefined;
+  if (!result) {
+    const concurrent = getArticleCrawlRow(params.id, db);
     if (
       concurrent?.content &&
       concurrent.content !== article.content &&
-      textLength(concurrent.content) > textLength(concurrent.summary)
+      stripHtmlToText(concurrent.content).length >
+        stripHtmlToText(concurrent.summary).length
     ) {
-      return Response.json({ content: concurrent.content });
+      return Response.json({
+        content: concurrent.content,
+        ...(concurrent.image_url ? { imageUrl: concurrent.image_url } : {}),
+      });
     }
     return Response.json(
       { error: 'The publisher did not return readable article text.' },
@@ -80,34 +52,23 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
-  const nextLength = textLength(result.content);
+  const nextLength = stripHtmlToText(result.content).length;
   const txOutcome = db
     .transaction(() => {
-      const fresh = db
-        .prepare(
-          'SELECT feed_id, content, summary, image_url FROM articles WHERE id = ?',
-        )
-        .get(params.id) as
-        | {
-            feed_id: string;
-            content: string | null;
-            summary: string | null;
-            image_url: string | null;
-          }
-        | undefined;
+      const fresh = getArticleCrawlRow(params.id, db);
       if (!fresh) {
         return { status: 'not_found' as const };
       }
 
       const freshExistingLength = Math.max(
-        textLength(fresh.content),
-        textLength(fresh.summary),
+        stripHtmlToText(fresh.content).length,
+        stripHtmlToText(fresh.summary).length,
       );
-      const freshRestoresMissingIds =
-        nextLength === freshExistingLength &&
-        plainText(result.content) === plainText(fresh.content) &&
-        countUserContentIds(result.content) >
-          countUserContentIds(fresh.content);
+      const freshRestoresMissingIds = restoresUserContentIds(
+        result.content,
+        fresh.content,
+        freshExistingLength,
+      );
 
       if (
         freshExistingLength > 0 &&
@@ -117,7 +78,8 @@ export const POST: RequestHandler = async ({ locals, params }) => {
         const concurrentUpgraded =
           fresh.content !== article.content &&
           Boolean(fresh.content) &&
-          textLength(fresh.content) > textLength(fresh.summary);
+          stripHtmlToText(fresh.content).length >
+            stripHtmlToText(fresh.summary).length;
         if (concurrentUpgraded && fresh.content) {
           settleArticleCrawlJob(params.id, 'completed', {
             feedId: fresh.feed_id,
@@ -135,14 +97,15 @@ export const POST: RequestHandler = async ({ locals, params }) => {
 
       const nextImageUrl =
         fresh.image_url?.trim() || result.imageUrl?.trim() || '';
-      db.prepare(
-        "UPDATE articles SET content = ?, image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ?",
-      ).run(result.content, result.imageUrl ?? null, Date.now(), params.id);
-      db.prepare(
-        `UPDATE article_ai_metadata
-         SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-         WHERE article_id = ?`,
-      ).run(params.id);
+      updateArticleExtractedContent(
+        params.id,
+        {
+          content: result.content,
+          imageUrl: result.imageUrl,
+          resetAiMetadata: true,
+        },
+        db,
+      );
       settleArticleCrawlJob(params.id, 'completed', {
         feedId: fresh.feed_id,
         result: { upgraded: true, source: 'manual' },

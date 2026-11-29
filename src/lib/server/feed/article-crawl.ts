@@ -51,7 +51,7 @@ export type ArticleCrawlOutcome =
       retryAt?: number;
     };
 
-type ArticleCrawlRow = {
+export type ArticleCrawlRow = {
   id: string;
   feed_id: string;
   url: string;
@@ -71,14 +71,25 @@ type ArticleCrawlRow = {
   feed_css_selector: string | null;
 };
 
-function getStoredPlainTextLength(
-  content: string | null | undefined,
-  summary: string | null | undefined,
-): number {
-  return Math.max(
-    stripHtml(content || '').length,
-    stripHtml(summary || '').length,
-  );
+const ARTICLE_CRAWL_SELECT_SQL = `
+  SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
+         a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
+         a.cleared_at,
+         f.enabled AS feed_enabled,
+         f.use_proxy AS feed_use_proxy,
+         f.fetch_full_text AS feed_fetch_full_text,
+         f.css_selector AS feed_css_selector
+  FROM articles a
+  JOIN feeds f ON f.id = a.feed_id
+  WHERE a.id = ?
+`;
+
+export function getArticleCrawlRow(
+  articleId: string,
+  db = getDb(),
+): ArticleCrawlRow | undefined {
+  return db.prepare(ARTICLE_CRAWL_SELECT_SQL).get(articleId) as
+    ArticleCrawlRow | undefined;
 }
 
 function isBlockedByArticleHide(
@@ -89,6 +100,144 @@ function isBlockedByArticleHide(
   // An open article auto-hidden by `hide_on_open` (`read = 1` without explicit hide)
   // should still finish extracting full text for the active reader.
   return !row.read || hasExplicitHide(articleId);
+}
+
+function getCrawlSkipOutcome(
+  row: ArticleCrawlRow | undefined,
+  interactive?: boolean,
+): Extract<ArticleCrawlOutcome, { status: 'skipped' }> | null {
+  if (!row) {
+    return { status: 'skipped', upgraded: false, reason: 'article_not_found' };
+  }
+  if (!interactive) {
+    if (!row.feed_enabled || !row.feed_fetch_full_text) {
+      return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
+    }
+    if (
+      row.cleared_at != null ||
+      isBlockedByArticleHide(row.id, row) ||
+      row.rejected ||
+      row.thumbs_down
+    ) {
+      return { status: 'skipped', upgraded: false, reason: 'article_hidden' };
+    }
+  }
+  return null;
+}
+
+export function getArticlePublisherTargetUrl(
+  row: Pick<ArticleCrawlRow, 'url' | 'external_url'>,
+): string {
+  return (row.external_url || '').trim() || row.url;
+}
+
+export async function fetchArticlePublisherContent(
+  row: Pick<
+    ArticleCrawlRow,
+    'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
+  >,
+): Promise<{ title: string; content: string; imageUrl?: string } | null> {
+  const targetUrl = getArticlePublisherTargetUrl(row);
+  if (!targetUrl) return null;
+  const proxyBaseUrl = row.feed_use_proxy
+    ? getConfiguredProxyBaseUrl()
+    : undefined;
+  const cssSelector = row.feed_css_selector?.trim() || undefined;
+  const extracted = await fetchPublisherArticle(
+    targetUrl,
+    proxyBaseUrl,
+    cssSelector,
+  );
+  return extracted?.content?.trim() ? extracted : null;
+}
+
+export function updateArticleExtractedContent(
+  articleId: string,
+  options: {
+    content: string;
+    imageUrl?: string | null;
+    now?: number;
+    clearJev?: boolean;
+    expectedContent?: string | null;
+    resetAiMetadata?: boolean;
+  },
+  db = getDb(),
+): boolean {
+  const commitNow = options.now ?? Date.now();
+  const hasExpectedContent = 'expectedContent' in options;
+  const whereClause = hasExpectedContent
+    ? 'WHERE id = ? AND content IS ?'
+    : 'WHERE id = ?';
+  const params = hasExpectedContent
+    ? [
+        options.content,
+        options.imageUrl || null,
+        commitNow,
+        articleId,
+        options.expectedContent ?? null,
+      ]
+    : [options.content, options.imageUrl || null, commitNow, articleId];
+
+  const update = db
+    .prepare(
+      options.clearJev
+        ? `
+            UPDATE articles
+            SET content = ?,
+                image_url = COALESCE(NULLIF(image_url, ''), ?),
+                jev_score = NULL,
+                jev_processed_at = NULL,
+                jev_error = '',
+                updated_at = ?
+            ${whereClause}
+          `
+        : `
+            UPDATE articles
+            SET content = ?,
+                image_url = COALESCE(NULLIF(image_url, ''), ?),
+                updated_at = ?
+            ${whereClause}
+          `,
+    )
+    .run(...params);
+
+  if (!update.changes) return false;
+
+  if (options.clearJev) {
+    db.prepare(
+      `
+        DELETE FROM jobs
+        WHERE type = 'jev_process'
+          AND status IN ('completed', 'failed')
+          AND json_valid(payload) = 1
+          AND json_extract(payload, '$.articleId') = ?
+      `,
+    ).run(articleId);
+  }
+
+  if (options.resetAiMetadata) {
+    db.prepare(
+      `
+        UPDATE article_ai_metadata
+        SET analysis_status = 'pending',
+            analysis_error = '',
+            processed_at = NULL
+        WHERE article_id = ?
+      `,
+    ).run(articleId);
+  }
+
+  return true;
+}
+
+function getStoredPlainTextLength(
+  content: string | null | undefined,
+  summary: string | null | undefined,
+): number {
+  return Math.max(
+    stripHtml(content || '').length,
+    stripHtml(summary || '').length,
+  );
 }
 
 export async function crawlAndSaveArticleFullText(
@@ -102,43 +251,19 @@ export async function crawlAndSaveArticleFullText(
   } = {},
 ): Promise<ArticleCrawlOutcome> {
   const db = getDb();
-  const initial = db
-    .prepare(
-      `
-        SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
-               a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
-               a.cleared_at,
-               f.enabled AS feed_enabled,
-               f.use_proxy AS feed_use_proxy,
-               f.fetch_full_text AS feed_fetch_full_text,
-               f.css_selector AS feed_css_selector
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE a.id = ?
-      `,
-    )
-    .get(articleId) as ArticleCrawlRow | undefined;
-
-  if (!initial) {
-    return { status: 'skipped', upgraded: false, reason: 'article_not_found' };
+  const initial = getArticleCrawlRow(articleId, db);
+  const initialSkip = getCrawlSkipOutcome(initial, options.interactive);
+  if (initialSkip || !initial) {
+    return (
+      initialSkip ?? {
+        status: 'skipped',
+        upgraded: false,
+        reason: 'article_not_found',
+      }
+    );
   }
 
-  if (!options.interactive) {
-    if (!initial.feed_enabled || !initial.feed_fetch_full_text) {
-      return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
-    }
-    if (
-      initial.cleared_at != null ||
-      isBlockedByArticleHide(articleId, initial) ||
-      initial.rejected ||
-      initial.thumbs_down
-    ) {
-      return { status: 'skipped', upgraded: false, reason: 'article_hidden' };
-    }
-  }
-
-  const targetUrl = (initial.external_url || '').trim() || initial.url;
-  if (!targetUrl) {
+  if (!getArticlePublisherTargetUrl(initial)) {
     const error = 'Article has no publisher URL';
     broadcast('article_updated', {
       articleId,
@@ -155,19 +280,11 @@ export async function crawlAndSaveArticleFullText(
     };
   }
 
-  const proxyBaseUrl = initial.feed_use_proxy
-    ? getConfiguredProxyBaseUrl()
-    : undefined;
-  const cssSelector = initial.feed_css_selector?.trim() || undefined;
   const retriesRemaining = (options.attempt ?? 1) < (options.maxAttempts ?? 1);
 
-  let extracted: Awaited<ReturnType<typeof fetchPublisherArticle>>;
+  let extracted: Awaited<ReturnType<typeof fetchArticlePublisherContent>>;
   try {
-    extracted = await fetchPublisherArticle(
-      targetUrl,
-      proxyBaseUrl,
-      cssSelector,
-    );
+    extracted = await fetchArticlePublisherContent(initial);
   } catch (err) {
     if (err instanceof PublisherFetchError) {
       if (!err.retryable || !retriesRemaining) {
@@ -190,7 +307,7 @@ export async function crawlAndSaveArticleFullText(
     throw err;
   }
 
-  if (!extracted || !extracted.content?.trim()) {
+  if (!extracted) {
     const error = 'Failed to extract full text from publisher';
     broadcast('article_updated', {
       articleId,
@@ -213,66 +330,19 @@ export async function crawlAndSaveArticleFullText(
 
   const txResult = db
     .transaction(() => {
-      const fresh = db
-        .prepare(
-          `
-            SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
-                   a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
-                   a.cleared_at,
-                   f.enabled AS feed_enabled,
-                   f.use_proxy AS feed_use_proxy,
-                   f.fetch_full_text AS feed_fetch_full_text,
-                   f.css_selector AS feed_css_selector
-            FROM articles a
-            JOIN feeds f ON f.id = a.feed_id
-            WHERE a.id = ?
-          `,
-        )
-        .get(articleId) as ArticleCrawlRow | undefined;
-
-      if (!fresh) {
+      const fresh = getArticleCrawlRow(articleId, db);
+      const freshSkip = getCrawlSkipOutcome(fresh, options.interactive);
+      if (freshSkip || !fresh) {
         return {
-          outcome: {
+          outcome: (freshSkip ?? {
             status: 'skipped',
             upgraded: false,
             reason: 'article_not_found',
-          } satisfies ArticleCrawlOutcome,
+          }) satisfies ArticleCrawlOutcome,
           shouldQueueScoring: false,
-          feedId: initial.feed_id,
-          summary: null as string | null,
+          feedId: fresh?.feed_id ?? initial.feed_id,
+          summary: fresh?.summary ?? null,
         };
-      }
-
-      if (!options.interactive) {
-        if (!fresh.feed_enabled || !fresh.feed_fetch_full_text) {
-          return {
-            outcome: {
-              status: 'skipped',
-              upgraded: false,
-              reason: 'feed_inactive',
-            } satisfies ArticleCrawlOutcome,
-            shouldQueueScoring: false,
-            feedId: fresh.feed_id,
-            summary: fresh.summary,
-          };
-        }
-        if (
-          fresh.cleared_at != null ||
-          isBlockedByArticleHide(articleId, fresh) ||
-          fresh.rejected ||
-          fresh.thumbs_down
-        ) {
-          return {
-            outcome: {
-              status: 'skipped',
-              upgraded: false,
-              reason: 'article_hidden',
-            } satisfies ArticleCrawlOutcome,
-            shouldQueueScoring: false,
-            feedId: fresh.feed_id,
-            summary: fresh.summary,
-          };
-        }
       }
 
       const previousLength = getStoredPlainTextLength(
@@ -298,45 +368,17 @@ export async function crawlAndSaveArticleFullText(
       const nextImageUrl =
         fresh.image_url?.trim() || extracted.imageUrl?.trim() || '';
 
-      db.prepare(
-        `
-          UPDATE articles
-          SET content = ?,
-              image_url = COALESCE(NULLIF(image_url, ''), ?),
-              jev_score = NULL,
-              jev_processed_at = NULL,
-              jev_error = '',
-              updated_at = ?
-          WHERE id = ?
-        `,
-      ).run(
-        extracted.content,
-        extracted.imageUrl || null,
-        commitNow,
+      updateArticleExtractedContent(
         articleId,
+        {
+          content: extracted.content,
+          imageUrl: extracted.imageUrl,
+          now: commitNow,
+          clearJev: true,
+          resetAiMetadata: queueAi,
+        },
+        db,
       );
-
-      db.prepare(
-        `
-          DELETE FROM jobs
-          WHERE type = 'jev_process'
-            AND status IN ('completed', 'failed')
-            AND json_valid(payload) = 1
-            AND json_extract(payload, '$.articleId') = ?
-        `,
-      ).run(articleId);
-
-      if (queueAi) {
-        db.prepare(
-          `
-            UPDATE article_ai_metadata
-            SET analysis_status = 'pending',
-                analysis_error = '',
-                processed_at = NULL
-            WHERE article_id = ?
-          `,
-        ).run(articleId);
-      }
 
       let isVisible =
         Boolean(fresh.feed_enabled) &&

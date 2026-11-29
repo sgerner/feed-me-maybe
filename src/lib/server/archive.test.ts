@@ -328,6 +328,14 @@ describe('archive fetching safety and challenge detection', () => {
       valid: true,
       normalized: 'article:has(> .lead)',
     });
+    expect(
+      validateCssSelector(
+        `a[data-label="hello, \\"world\\" [1] (2)"], div:not([title='it\\'s (ok), [yes]'])`,
+      ),
+    ).toEqual({
+      valid: true,
+      normalized: `a[data-label="hello, \\"world\\" [1] (2)"], div:not([title='it\\'s (ok), [yes]'])`,
+    });
 
     for (const invalid of [
       'div[',
@@ -343,9 +351,79 @@ describe('archive fetching safety and challenge detection', () => {
       'div:nth-child(abc)',
       'div$foo',
       'body { color: red }',
+      'a[title="escaped\\"]',
+      'div:not([title="unclosed\\"])',
+      'a[data-x=foo\\]',
     ]) {
       expect(validateCssSelector(invalid).valid).toBe(false);
     }
+  });
+
+  it('uses HTML title fallback for archive snapshots while keeping fallbackTitle on direct publisher Readability extraction', async () => {
+    const richBody = `
+      <article>
+        <p>First long analytical paragraph detailing distributed consensus trade-offs across geographically replicated clusters and storage engines.</p>
+        <p>Second long analytical paragraph explaining quorum leases, clock skew bounds, and deterministic state machine replay during failover.</p>
+        <p>Third long analytical paragraph summarizing benchmark latency percentiles and operational lessons from production deployments.</p>
+      </article>`;
+
+    // Snapshot page where Readability has no document title falls back to extractTitleFromHtml
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('https://archive.is/')) {
+          return new Response(
+            `<html style="background-color:#EEEEEE"><head></head><body><svg><title>Snapshot Extracted Title</title></svg>${richBody}</body></html>`,
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            },
+          );
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }),
+    );
+
+    const snapshotResult = await fetchArchivedArticle(
+      'https://93.184.216.34/snapshot-story',
+      'Caller Fallback Title',
+    );
+    expect(snapshotResult?.title).toBe('Snapshot Extracted Title');
+    expect(snapshotResult?.content).toContain(
+      'distributed consensus trade-offs',
+    );
+
+    // Direct publisher fallback keeps readability.title || fallbackTitle when Readability title is empty
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === 'https://93.184.216.34/direct-story') {
+          return new Response(
+            `<html><head></head><body><svg><title>Inline Diagram Label</title></svg>${richBody}</body></html>`,
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            },
+          );
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }),
+    );
+
+    const directResult = await fetchArchivedArticle(
+      'https://93.184.216.34/direct-story',
+      'Caller Fallback Title',
+    );
+    expect(directResult?.title).toBe('Caller Fallback Title');
+    expect(directResult?.content).toContain('distributed consensus trade-offs');
   });
 
   it('evaluates CSS selector rules before Readability and falls back to Readability when selector misses', async () => {
@@ -494,6 +572,217 @@ describe('archive fetching safety and challenge detection', () => {
     await expect(
       fetchPublisherArticle('https://93.184.216.34/410'),
     ).resolves.toBeNull();
+  });
+
+  it('selects the longest closed <article> or <main> fallback block and strips HTML comments', async () => {
+    const snapshotHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head>
+          <!-- <title>Commented Out Title</title> -->
+          <title>Fallback &amp; Snapshot Title</title>
+        </head>
+        <body>
+          <div aria-hidden="true">
+            <!-- <article><p>${'Commented article padding '.repeat(30)}</p></article> -->
+            <articles><p>Non-matching tag prefix should be ignored.</p></articles>
+            <article class="short-card"><p>Short note.</p></article>
+            <main id="primary">
+              <p>Brief main block that is longer than short-card and closes cleanly.</p>
+            </main>
+          </div>
+        </body>
+      </html>`;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://archive.is/')) {
+        return new Response(snapshotHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response('Not found', {
+        status: 404,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const archived = await fetchArchivedArticle(
+      'https://93.184.216.34/short-post',
+      'Default Fallback Title',
+    );
+
+    expect(archived).not.toBeNull();
+    expect(archived?.content).not.toContain('readability-page-1');
+    expect(archived?.title).toBe('Fallback & Snapshot Title');
+    expect(archived?.content).toContain(
+      'Brief main block that is longer than short-card and closes cleanly.',
+    );
+    expect(archived?.content).not.toContain('Short note.');
+    expect(archived?.content).not.toContain('Non-matching tag prefix');
+    expect(archived?.content).not.toContain('Commented article padding');
+
+    const longerArticleHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head><title>İstanbul Article Wins</title></head>
+        <body>
+          <div aria-hidden="true">
+            <p>İstanbul</p>
+            <main><p>Tiny main.</p></main>
+            <ARTICLE class="featured">
+              <p>Longer closed uppercase article block wins over shorter main block.</p>
+            </ARTICLE>
+          </div>
+        </body>
+      </html>`;
+
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response(longerArticleHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+    );
+
+    const articleResult = await fetchArchivedArticle(
+      'https://93.184.216.34/featured-post',
+      'Default Fallback Title',
+    );
+    expect(articleResult?.content).not.toContain('readability-page-1');
+    expect(articleResult?.title).toBe('İstanbul Article Wins');
+    expect(articleResult?.content).toContain(
+      'Longer closed uppercase article block wins over shorter main block.',
+    );
+    expect(articleResult?.content).not.toContain('Tiny main.');
+
+    const unclosedBodyHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <body>
+          <div aria-hidden="true">
+            <article><p>Full HTML fallback when neither article nor body closes.</p>
+          </div>`;
+
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response(unclosedBodyHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+    );
+
+    const fullHtmlFallback = await fetchArchivedArticle(
+      'https://93.184.216.34/unclosed-body',
+      'Fallback Title Used',
+    );
+    expect(fullHtmlFallback?.content).not.toContain('readability-page-1');
+    expect(fullHtmlFallback?.title).toBe('Fallback Title Used');
+    expect(fullHtmlFallback?.content).toContain(
+      'Full HTML fallback when neither article nor body closes.',
+    );
+  });
+
+  it('scans 16,000 unclosed fallback tags in linear time without backtracking or stack overflow', async () => {
+    const buildHtml = (title: string, tagCount: number) =>
+      `<!doctype html><html><head><title>${title}</title></head><body><!-- ${'<article>'.repeat(tagCount)} --></body></html>`;
+
+    const buildUnclosedMarkupHtml = (tagCount: number) =>
+      `<!doctype html><html style="background-color:#EEEEEE"><head>${'<title>'.repeat(tagCount)}</head><body><div aria-hidden="true">${'<article>'.repeat(tagCount)}${'<main>'.repeat(tagCount)}<p>Recovered body text after unclosed tags.</p></div></body></html>`;
+
+    let currentHtml = buildHtml('Warmup', 100);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (
+        url === 'https://93.184.216.34/warmup' ||
+        url === 'https://93.184.216.34/base' ||
+        url === 'https://93.184.216.34/small' ||
+        url === 'https://93.184.216.34/large'
+      ) {
+        return new Response(currentHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      if (url.startsWith('https://archive.is/https://93.184.216.34/unclosed')) {
+        return new Response(currentHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response('Not found', {
+        status: 404,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Warm up JIT before timing
+    await fetchArchivedArticle('https://93.184.216.34/warmup', 'Warmup');
+    currentHtml = buildHtml('WarmupSmall', 4_000);
+    await fetchArchivedArticle('https://93.184.216.34/warmup', 'Warmup');
+
+    const measureMedianMs = async (
+      url: string,
+      title: string,
+      html: string,
+      runs = 5,
+    ): Promise<[number, Awaited<ReturnType<typeof fetchArchivedArticle>>]> => {
+      currentHtml = html;
+      const samples: number[] = [];
+      let lastResult: Awaited<ReturnType<typeof fetchArchivedArticle>> = null;
+      for (let i = 0; i < runs; i++) {
+        const start = performance.now();
+        lastResult = await fetchArchivedArticle(url, title);
+        samples.push(performance.now() - start);
+      }
+      samples.sort((a, b) => a - b);
+      return [samples[Math.floor(samples.length / 2)], lastResult];
+    };
+
+    const [baselineMs, baselineResult] = await measureMedianMs(
+      'https://93.184.216.34/base',
+      'Baseline',
+      buildHtml('Baseline', 0),
+    );
+    expect(baselineResult).toBeNull();
+
+    const [smallMs, smallResult] = await measureMedianMs(
+      'https://93.184.216.34/small',
+      'Small',
+      buildHtml('Small', 4_000),
+    );
+    expect(smallResult).toBeNull();
+
+    const [largeMs, largeResult] = await measureMedianMs(
+      'https://93.184.216.34/large',
+      'Large',
+      buildHtml('Large', 16_000),
+    );
+    expect(largeResult).toBeNull();
+
+    const netSmall = Math.max(1, smallMs - baselineMs);
+    const netLarge = Math.max(1, largeMs - baselineMs);
+    const ratio = netLarge / netSmall;
+
+    expect(largeMs).toBeLessThan(600);
+    expect(ratio).toBeLessThan(8.0);
+
+    // Also verify uncommented 16,000 unclosed <title>, <article>, and <main> tags fall back to <body> cleanly
+    currentHtml = buildUnclosedMarkupHtml(16_000);
+    const unclosedStart = performance.now();
+    const recovered = await fetchArchivedArticle(
+      'https://93.184.216.34/unclosed',
+      'Fallback When Title Unclosed',
+    );
+    const unclosedMs = performance.now() - unclosedStart;
+
+    expect(unclosedMs).toBeLessThan(600);
+    expect(recovered).not.toBeNull();
+    expect(recovered?.content).not.toContain('readability-page-1');
+    expect(recovered?.title).toBe('Fallback When Title Unclosed');
+    expect(recovered?.content).toContain(
+      'Recovered body text after unclosed tags.',
+    );
   });
 
   it('extracts case-insensitive <meta> and <title> metadata across attribute orderings and edge cases', async () => {

@@ -12,12 +12,14 @@
     getSingleKeyShortcutsEnabled,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
+    countUserContentIds,
     extractArticleHeadings,
     formatContent,
     normalizeFragmentHref,
     normalizeUserContentId,
     renderContent,
     shouldToggleReaderOutline,
+    stripHtmlToText,
     type ReaderHeading,
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
@@ -201,17 +203,9 @@
   const articleContent = $derived(fetchedContent ?? article.content);
   const heroImageUrl = $derived(crawledImageUrl || article.image_url);
 
-  function stripPlainText(value: string | null | undefined): string {
-    if (!value) return '';
-    return value
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-  }
-
   const canToggleSummaryAndFullText = $derived.by(() => {
-    const bodyText = stripPlainText(articleContent);
-    const summaryText = stripPlainText(article.summary);
+    const bodyText = stripHtmlToText(articleContent);
+    const summaryText = stripHtmlToText(article.summary);
     return (
       Boolean(bodyText && summaryText && bodyText !== summaryText) &&
       (Boolean(fetchedContent) ||
@@ -562,11 +556,11 @@
         (item) => item.id === targetId,
       );
       if (existing?.content) {
-        const existingPlainLen = stripPlainText(existing.content).length;
-        const candidatePlainLen = stripPlainText(candidateContent).length;
+        const existingPlainLen = stripHtmlToText(existing.content).length;
+        const candidatePlainLen = stripHtmlToText(candidateContent).length;
         const candidateHasMoreIds =
-          (candidateContent.match(/\bid="user-content-/gi) ?? []).length >
-          (existing.content.match(/\bid="user-content-/gi) ?? []).length;
+          countUserContentIds(candidateContent) >
+          countUserContentIds(existing.content);
         if (
           existingPlainLen > candidatePlainLen ||
           (existing.content.length > candidateContent.length &&
@@ -647,10 +641,10 @@
           typeof detail.content === 'string' &&
           detail.content.trim().length > 0
         ) {
-          const incomingLength = stripPlainText(detail.content).length;
+          const incomingLength = stripHtmlToText(detail.content).length;
           const currentLength = Math.max(
-            stripPlainText(articleContent).length,
-            stripPlainText(article.summary).length,
+            stripHtmlToText(articleContent).length,
+            stripHtmlToText(article.summary).length,
           );
           if (incomingLength > currentLength || !articleContent) {
             void applyUpgradedReaderContent(
@@ -690,8 +684,8 @@
             ].find((entry) => entry.id === targetId);
             if (
               matched?.content &&
-              stripPlainText(matched.content).length >
-                stripPlainText(articleContent).length
+              stripHtmlToText(matched.content).length >
+                stripHtmlToText(articleContent).length
             ) {
               await applyUpgradedReaderContent(
                 matched.content,
@@ -839,7 +833,7 @@
       return;
     }
 
-    const rawReadable = stripPlainText(
+    const rawReadable = stripHtmlToText(
       activeBodyContent || articleContent || article.summary,
     );
     const text = rawReadable
