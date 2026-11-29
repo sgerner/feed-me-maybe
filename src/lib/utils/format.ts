@@ -1,4 +1,9 @@
 import { marked } from 'marked';
+import {
+  hasShortcutModifiers,
+  isEditableTarget,
+  isModalTargetOrOpen,
+} from '#lib/utils/keyboard-shortcuts.ts';
 
 const ALLOWED_TAGS = new Set<string>([
   'a',
@@ -782,9 +787,6 @@ export type ReaderOutlineShortcutContext = {
   hasOpenModal?: boolean;
 };
 
-const SHORTCUT_IGNORED_TARGET_SELECTOR =
-  'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="dialog"], dialog[open], [aria-modal="true"]';
-
 export function shouldToggleReaderOutline(
   event: Pick<
     KeyboardEvent,
@@ -802,9 +804,7 @@ export function shouldToggleReaderOutline(
     event.key !== '[' ||
     event.defaultPrevented ||
     event.repeat ||
-    event.altKey ||
-    event.ctrlKey ||
-    event.metaKey ||
+    hasShortcutModifiers(event) ||
     !context.singleKeyShortcutsEnabled ||
     context.lightboxOpen ||
     !context.isReaderMode ||
@@ -814,19 +814,7 @@ export function shouldToggleReaderOutline(
     return false;
   }
 
-  const target = event.target as
-    | (Partial<HTMLElement> & {
-        closest?: (selector: string) => Element | null;
-      })
-    | null;
-  if (!target) return true;
-  if (target.isContentEditable) return false;
-  if (
-    typeof target.closest === 'function' &&
-    target.closest(SHORTCUT_IGNORED_TARGET_SELECTOR)
-  ) {
-    return false;
-  }
-
-  return true;
+  return (
+    !isEditableTarget(event.target) && !isModalTargetOrOpen(event.target, null)
+  );
 }
