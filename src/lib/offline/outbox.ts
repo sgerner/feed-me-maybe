@@ -524,7 +524,32 @@ const snapshotRefreshState = new Map<
   { lastRefreshedAt: number; inFlight?: Promise<boolean> }
 >();
 
-function refreshCachedSnapshot(
+export interface OutboxDismissedDetail {
+  scope: string;
+  dismissed: number;
+  refreshed: boolean;
+}
+
+const outboxDismissedListeners = new Set<
+  (detail: OutboxDismissedDetail) => void
+>();
+
+export function onOutboxDismissed(
+  listener: (detail: OutboxDismissedDetail) => void,
+): () => void {
+  outboxDismissedListeners.add(listener);
+  return () => {
+    outboxDismissedListeners.delete(listener);
+  };
+}
+
+export function getSnapshotRefreshInFlight(
+  userScope: string,
+): Promise<boolean> | undefined {
+  return snapshotRefreshState.get(normalizeOfflineScope(userScope))?.inFlight;
+}
+
+export function refreshCachedSnapshot(
   userScope: string,
   options: { force?: boolean; fetchImpl?: typeof fetch } = {},
 ): Promise<boolean> {
@@ -609,12 +634,10 @@ export async function dismissBlockedOfflineMutations(
           fetchImpl: options.fetchImpl,
         })
       : false;
-  if (dismissableIds.length > 0 && typeof window !== 'undefined') {
-    window.dispatchEvent(
-      new CustomEvent('feed-me-maybe:outbox-dismissed', {
-        detail: { scope, dismissed: dismissableIds.length, refreshed },
-      }),
-    );
+  if (dismissableIds.length > 0) {
+    for (const listener of outboxDismissedListeners) {
+      listener({ scope, dismissed: dismissableIds.length, refreshed });
+    }
   }
   const remaining = await getOfflineMutations(scope);
   return {
@@ -677,165 +700,4 @@ export async function requestOfflineBackgroundSync(
     return false;
   }
   return false;
-}
-
-export function installOfflineSync(
-  userScope: string,
-  options: {
-    onReplay?: (result: OfflineReplayResult) => void;
-    fetchImpl?: typeof fetch;
-  } = {},
-): () => void {
-  if (typeof window === 'undefined') return () => undefined;
-
-  const normalizedScope = normalizeOfflineScope(userScope);
-  let replaying = false;
-  let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  let retryExpiredSession = true;
-  let sawBlockedReplay = false;
-
-  const refreshSnapshot = (force = false) => {
-    void refreshCachedSnapshot(normalizedScope, {
-      force,
-      fetchImpl: options.fetchImpl,
-    });
-  };
-
-  const clearRetryTimer = () => {
-    if (retryTimer !== undefined) clearTimeout(retryTimer);
-    retryTimer = undefined;
-  };
-
-  const scheduleRetry = (result: OfflineReplayResult) => {
-    clearRetryTimer();
-    if (
-      !result.nextAttemptAt ||
-      navigator.onLine === false ||
-      document.visibilityState === 'hidden'
-    ) {
-      return;
-    }
-    retryTimer = setTimeout(
-      replay,
-      Math.max(0, result.nextAttemptAt - Date.now()),
-    );
-  };
-
-  const replay = (forceSnapshot = false) => {
-    if (
-      replaying ||
-      navigator.onLine === false ||
-      document.visibilityState === 'hidden'
-    ) {
-      return;
-    }
-    replaying = true;
-    clearRetryTimer();
-    void (async () => {
-      try {
-        await snapshotRefreshState.get(normalizedScope)?.inFlight;
-        const shouldRetryUnauthorized = retryExpiredSession;
-        retryExpiredSession = false;
-        const result = await replayOfflineMutations(normalizedScope, {
-          fetchImpl: options.fetchImpl,
-          retryUnauthorized: shouldRetryUnauthorized,
-        });
-        sawBlockedReplay = result.blocked > 0;
-        options.onReplay?.(result);
-        scheduleRetry(result);
-        const statusAfterReplay =
-          result.blocked > 0
-            ? await getOfflineSyncStatus(normalizedScope)
-            : null;
-        const hasNonAuthBlocked = Boolean(
-          statusAfterReplay &&
-          result.blocked > 0 &&
-          !statusAfterReplay.needsSignIn,
-        );
-        refreshSnapshot(
-          forceSnapshot ||
-            result.synced > 0 ||
-            result.conflicts > 0 ||
-            hasNonAuthBlocked,
-        );
-      } finally {
-        replaying = false;
-      }
-    })().catch(() => {
-      replaying = false;
-    });
-  };
-  const handleOnline = () => {
-    clearRetryTimer();
-    if (sawBlockedReplay) {
-      retryExpiredSession = true;
-    }
-    replay(true);
-  };
-  const handleVisibilityChange = () => {
-    if (document.visibilityState === 'hidden') {
-      clearRetryTimer();
-      return;
-    }
-    if (sawBlockedReplay) {
-      retryExpiredSession = true;
-    }
-    replay();
-  };
-  const handleDismissed = (event: Event) => {
-    const detail = (
-      event as CustomEvent<{ scope?: string; refreshed?: boolean }>
-    ).detail;
-    if (
-      !detail?.refreshed &&
-      (!detail?.scope || detail.scope === normalizedScope)
-    ) {
-      refreshSnapshot(true);
-    }
-  };
-  const handleWorkerMessage = (event: MessageEvent<unknown>) => {
-    const message = event.data as {
-      type?: string;
-      scope?: string;
-      result?: OfflineReplayResult;
-    } | null;
-    if (
-      message?.type === 'FEED_ME_MAYBE_OUTBOX_RESULT' &&
-      message.scope === userScope &&
-      message.result
-    ) {
-      options.onReplay?.(message.result);
-      if (message.result.synced > 0 || message.result.conflicts > 0) {
-        refreshSnapshot(true);
-      }
-      return;
-    }
-    if (
-      message?.type === 'FEED_ME_MAYBE_REPLAY_OUTBOX' &&
-      (!message.scope || message.scope === userScope)
-    ) {
-      replay();
-    }
-  };
-
-  window.addEventListener('online', handleOnline);
-  window.addEventListener('feed-me-maybe:outbox-dismissed', handleDismissed);
-  document.addEventListener('visibilitychange', handleVisibilityChange);
-  navigator.serviceWorker?.addEventListener('message', handleWorkerMessage);
-  replay(true);
-  void requestOfflineBackgroundSync(userScope);
-
-  return () => {
-    window.removeEventListener('online', handleOnline);
-    window.removeEventListener(
-      'feed-me-maybe:outbox-dismissed',
-      handleDismissed,
-    );
-    document.removeEventListener('visibilitychange', handleVisibilityChange);
-    clearRetryTimer();
-    navigator.serviceWorker?.removeEventListener(
-      'message',
-      handleWorkerMessage,
-    );
-  };
 }

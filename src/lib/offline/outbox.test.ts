@@ -68,12 +68,12 @@ import {
   enqueueOfflineMutation,
   getOfflineMutations,
   getOfflineSyncStatus,
-  installOfflineSync,
   replayOfflineMutations,
   requeueBlockedMutations,
   replayMutationBatch,
   retryBlockedOfflineMutations,
 } from './outbox';
+import { installOfflineSync } from './sync';
 import { cacheArticles, getCachedArticles } from './store';
 import { mutationDedupeKey } from './state';
 import type { OfflineMutation, OfflineMutationType } from './types';

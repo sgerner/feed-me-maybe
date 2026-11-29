@@ -158,8 +158,8 @@ describe('selected ranking provider', () => {
       closeResetDb = closeDb;
       const {
         isJevConfigured,
-        isRankingProviderConfigured,
         isSubqConfigured,
+        isRankingProviderConfigured,
         processJevArticle,
       } = await import('./jev');
 
