@@ -1,13 +1,25 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyMatchCountDelta,
+  buildPinnedSearchHref,
+  buildPinnedSearchQuery,
+  buildSearchQuery,
+  buildUnreadSearchQuery,
   canonicalizeSearchQuery,
+  findActiveSavedSearchId,
+  formatCategorySearchToken,
+  isSavedSearchLoaded,
+  isUnreadOnlyStream,
   MAX_SEARCH_LENGTH,
   parseSearchQuery,
   resolveSearchSort,
   searchCachedArticles,
   SearchQueryError,
+  shouldRemoveArticleFromStream,
+  shouldRemoveOfflineUpdatedArticle,
   splitPrimaryStateFilter,
   type CachedSearchableArticle,
+  type SavedSearchQueryTarget,
 } from './search-query';
 
 const SAMPLE_ARTICLES: CachedSearchableArticle[] = [
@@ -211,6 +223,19 @@ describe('searchCachedArticles offline evaluator', () => {
 
     expect(
       searchCachedArticles(SAMPLE_ARTICLES, {
+        query: buildUnreadSearchQuery('Deep "Tech" Briefs'),
+        feeds: [
+          {
+            id: 'feed-sec',
+            title: 'Security Dispatch',
+            category: 'Deep "Tech" Briefs',
+          },
+        ],
+      }).articles.map((a) => a.id),
+    ).toEqual(['art-3']);
+
+    expect(
+      searchCachedArticles(SAMPLE_ARTICLES, {
         query: 'after:2026-03-15 before:2026-03-24',
       }).articles.map((a) => a.id),
     ).toEqual(['art-2']);
@@ -257,9 +282,6 @@ describe('searchCachedArticles offline evaluator', () => {
   });
 
   it('sorts Newest by published_at ?? fetched_at descending and Relevance by field-weighted matches', () => {
-    // Both art-1 (title + content match) and art-2 (content-only match, newer date)
-    // contain "distributed systems". Relevance ranks title match art-1 first;
-    // Newest ranks newer art-2 first.
     expect(
       searchCachedArticles(SAMPLE_ARTICLES, {
         query: '"distributed systems"',
@@ -274,7 +296,6 @@ describe('searchCachedArticles offline evaluator', () => {
       }).articles.map((a) => a.id),
     ).toEqual(['art-2', 'art-1']);
 
-    // Empty/filter-only queries sort by Newest (art-3 uses fetched_at > art-2 > art-1)
     expect(
       searchCachedArticles(SAMPLE_ARTICLES, {
         query: '',
@@ -314,5 +335,314 @@ describe('searchCachedArticles offline evaluator', () => {
     expect(result.articles).toHaveLength(8);
     expect(result.articles[0].id).toBe('saved-7');
     expect(result.articles.at(-1)?.id).toBe('saved-0');
+  });
+});
+
+describe('unread and triage removal rules across streams', () => {
+  it('derives unread-only mode from unreadOnly prop, feed unread params, or /inbox while excluding mixed, saved, and boost views', () => {
+    expect(isUnreadOnlyStream({ pathname: '/inbox' })).toBe(true);
+    expect(
+      isUnreadOnlyStream({
+        pathname: '/feeds/feed-1',
+        loadMoreSearchParams: { unread: '1' },
+      }),
+    ).toBe(true);
+    expect(
+      isUnreadOnlyStream({
+        pathname: '/search',
+        unreadOnly: true,
+      }),
+    ).toBe(true);
+
+    expect(isUnreadOnlyStream({ pathname: '/' })).toBe(false);
+    expect(
+      isUnreadOnlyStream({
+        pathname: '/feeds/feed-1',
+        loadMoreSearchParams: {},
+      }),
+    ).toBe(false);
+    expect(
+      isUnreadOnlyStream({
+        pathname: '/saved',
+        savedOnly: true,
+        unreadOnly: true,
+      }),
+    ).toBe(false);
+    expect(
+      isUnreadOnlyStream({
+        pathname: '/feeds/feed-1',
+        unreadOnly: true,
+        loadMoreSearchParams: { unread: '1' },
+        feedbackMode: 'boost',
+      }),
+    ).toBe(false);
+  });
+
+  it('removes newly read, unsaved, and restored cards in matching scoped streams while preserving valid cards', () => {
+    expect(shouldRemoveArticleFromStream('read', { unreadOnly: true })).toBe(
+      true,
+    );
+    expect(shouldRemoveArticleFromStream('unread', { unreadOnly: true })).toBe(
+      false,
+    );
+    expect(shouldRemoveArticleFromStream('read', { unreadOnly: false })).toBe(
+      false,
+    );
+    expect(
+      shouldRemoveArticleFromStream('read', {
+        unreadOnly: true,
+        savedOnly: true,
+      }),
+    ).toBe(false);
+    expect(shouldRemoveArticleFromStream('unsave', { savedOnly: true })).toBe(
+      true,
+    );
+    expect(
+      shouldRemoveArticleFromStream('unsave', { removeOnUnsave: true }),
+    ).toBe(true);
+    expect(
+      shouldRemoveArticleFromStream('restore', { removeOnRestore: true }),
+    ).toBe(true);
+    expect(
+      shouldRemoveArticleFromStream('unhide', { removeOnRestore: true }),
+    ).toBe(true);
+    expect(
+      shouldRemoveArticleFromStream('hide', { keepHiddenCards: true }),
+    ).toBe(false);
+    expect(shouldRemoveArticleFromStream('hide', { unreadOnly: false })).toBe(
+      true,
+    );
+    expect(
+      shouldRemoveArticleFromStream('thumbs_down', { unreadOnly: false }),
+    ).toBe(true);
+  });
+
+  it('handles offline article update removal across unread, mixed, saved, and hidden/rejected views', () => {
+    expect(
+      shouldRemoveOfflineUpdatedArticle(
+        { read: true, saved: false, hidden: false, thumbs_down: false },
+        { unreadOnly: true, savedOnly: false },
+      ),
+    ).toBe(true);
+
+    expect(
+      shouldRemoveOfflineUpdatedArticle(
+        { read: true, saved: false, hidden: false, thumbs_down: false },
+        { unreadOnly: false, savedOnly: false },
+      ),
+    ).toBe(false);
+
+    expect(
+      shouldRemoveOfflineUpdatedArticle(
+        { read: true, saved: true, hidden: false, thumbs_down: false },
+        { unreadOnly: false, savedOnly: true },
+      ),
+    ).toBe(false);
+
+    expect(
+      shouldRemoveOfflineUpdatedArticle(
+        { read: true, saved: false, hidden: false, thumbs_down: false },
+        { unreadOnly: false, savedOnly: true },
+      ),
+    ).toBe(true);
+
+    expect(
+      shouldRemoveOfflineUpdatedArticle(
+        {
+          read: false,
+          saved: false,
+          hidden: false,
+          thumbs_down: false,
+          rejected: false,
+        },
+        {
+          removeOnRestore: true,
+          keepHiddenCards: true,
+          wasHiddenOrRejected: true,
+        },
+      ),
+    ).toBe(true);
+  });
+});
+
+describe('single is: state token handling', () => {
+  it('strips duplicate unquoted is: tokens while preserving quoted phrases', () => {
+    expect(splitPrimaryStateFilter('quantum is:unread is:read')).toEqual({
+      textQuery: 'quantum',
+      primaryFilter: 'unread',
+    });
+    expect(splitPrimaryStateFilter('is:SAVED quantum is:unread')).toEqual({
+      textQuery: 'quantum',
+      primaryFilter: 'saved',
+    });
+    expect(splitPrimaryStateFilter('quantum "is:unread"')).toEqual({
+      textQuery: 'quantum "is:unread"',
+      primaryFilter: 'all',
+    });
+
+    expect(canonicalizeSearchQuery('is:UNREAD quantum is:saved')).toBe(
+      'quantum is:unread',
+    );
+    expect(buildSearchQuery('quantum is:saved is:read', 'unread')).toBe(
+      'quantum is:unread',
+    );
+    expect(buildSearchQuery('quantum is:unread is:read', 'all')).toBe(
+      'quantum is:unread',
+    );
+    expect(buildSearchQuery('quantum "is:saved"', 'unread')).toBe(
+      'quantum "is:saved" is:unread',
+    );
+  });
+});
+
+describe('pinned saved search links and active search matching', () => {
+  it('builds is:unread links for unscoped pinned searches and preserves explicit state operators', () => {
+    expect(buildPinnedSearchQuery('quantum')).toBe('quantum is:unread');
+    expect(buildPinnedSearchHref({ query: 'quantum', sort: 'relevance' })).toBe(
+      '/search?q=quantum+is%3Aunread&sort=relevance',
+    );
+
+    expect(
+      buildPinnedSearchHref({ query: 'quantum is:unread', sort: 'recent' }),
+    ).toBe('/search?q=quantum+is%3Aunread&sort=recent');
+    expect(
+      buildPinnedSearchHref({ query: 'quantum is:saved', sort: 'relevance' }),
+    ).toBe('/search?q=quantum+is%3Asaved&sort=relevance');
+    expect(
+      buildPinnedSearchHref({ query: 'quantum is:read', sort: 'recent' }),
+    ).toBe('/search?q=quantum+is%3Aread&sort=recent');
+    expect(
+      buildPinnedSearchHref({ query: 'quantum is:hidden', sort: 'relevance' }),
+    ).toBe('/search?q=quantum+is%3Ahidden&sort=relevance');
+    expect(
+      buildPinnedSearchHref({
+        query: 'quantum is:rejected',
+        sort: 'relevance',
+      }),
+    ).toBe('/search?q=quantum+is%3Arejected&sort=relevance');
+    expect(buildPinnedSearchQuery('quantum "is:saved"')).toBe(
+      'quantum "is:saved" is:unread',
+    );
+    expect(buildPinnedSearchQuery('quantum is:unread,saved')).toBe(
+      'quantum is:unread,saved',
+    );
+  });
+
+  it('matches unscoped saved searches on both Unread and Everything while giving precedence to exact canonical matches', () => {
+    const unscoped: SavedSearchQueryTarget = {
+      id: 'search-all',
+      query: 'quantum',
+      sort: 'relevance',
+    };
+    const explicitUnread: SavedSearchQueryTarget = {
+      id: 'search-unread',
+      query: 'quantum is:unread',
+      sort: 'relevance',
+    };
+    const explicitSaved: SavedSearchQueryTarget = {
+      id: 'search-saved',
+      query: 'quantum is:saved',
+      sort: 'relevance',
+    };
+
+    expect(
+      findActiveSavedSearchId([unscoped], {
+        query: 'quantum is:unread',
+        sort: 'relevance',
+      }),
+    ).toBe('search-all');
+    expect(
+      findActiveSavedSearchId([unscoped], {
+        query: 'quantum',
+        sort: 'relevance',
+      }),
+    ).toBe('search-all');
+    expect(
+      findActiveSavedSearchId([unscoped], {
+        query: 'quantum is:saved',
+        sort: 'relevance',
+      }),
+    ).toBeNull();
+    expect(
+      isSavedSearchLoaded(unscoped, {
+        query: 'quantum is:unread',
+        sort: 'relevance',
+      }),
+    ).toBe(true);
+
+    const orderedUnscopedFirst = [unscoped, explicitUnread, explicitSaved];
+    const orderedExplicitFirst = [explicitUnread, unscoped, explicitSaved];
+
+    expect(
+      findActiveSavedSearchId(orderedUnscopedFirst, {
+        query: 'quantum is:unread',
+        sort: 'relevance',
+      }),
+    ).toBe('search-unread');
+    expect(
+      findActiveSavedSearchId(orderedExplicitFirst, {
+        query: 'quantum',
+        sort: 'relevance',
+      }),
+    ).toBe('search-all');
+    expect(
+      isSavedSearchLoaded(
+        unscoped,
+        { query: 'quantum is:unread', sort: 'relevance' },
+        orderedUnscopedFirst,
+      ),
+    ).toBe(false);
+    expect(
+      isSavedSearchLoaded(
+        explicitUnread,
+        { query: 'quantum is:unread', sort: 'relevance' },
+        orderedUnscopedFirst,
+      ),
+    ).toBe(true);
+
+    const categoryMonitor: SavedSearchQueryTarget = {
+      id: 'cat-science',
+      query: 'category:science',
+      sort: 'recent',
+    };
+    expect(
+      findActiveSavedSearchId([categoryMonitor], {
+        query: 'category:science is:unread',
+        sort: null,
+      }),
+    ).toBe('cat-science');
+  });
+});
+
+describe('category unread search scoping and match count deltas', () => {
+  it('formats category operators and escapes inner double quotes as ""', () => {
+    expect(formatCategorySearchToken('')).toBe('');
+    expect(formatCategorySearchToken('science')).toBe('category:science');
+    expect(formatCategorySearchToken('Machine Learning')).toBe(
+      'category:"Machine Learning"',
+    );
+    expect(formatCategorySearchToken('Sci "Fi" Lab')).toBe(
+      'category:"Sci ""Fi"" Lab"',
+    );
+
+    expect(buildUnreadSearchQuery('')).toBe('is:unread');
+    expect(buildUnreadSearchQuery('science')).toBe(
+      'category:science is:unread',
+    );
+    expect(buildUnreadSearchQuery('Sci "Fi" Lab')).toBe(
+      'category:"Sci ""Fi"" Lab" is:unread',
+    );
+  });
+
+  it('applies triage and undo count deltas without dropping below zero', () => {
+    let total = 3;
+    total = applyMatchCountDelta(total, -1);
+    expect(total).toBe(2);
+
+    total = applyMatchCountDelta(total, 1);
+    expect(total).toBe(3);
+
+    expect(applyMatchCountDelta(0, -1)).toBe(0);
+    expect(applyMatchCountDelta(1, -5)).toBe(0);
   });
 });

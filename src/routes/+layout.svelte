@@ -22,9 +22,12 @@
     canTriggerSingleKeyShortcut,
     createGChordTracker,
   } from '#lib/utils/keyboard-shortcuts.ts';
+  import {
+    buildPinnedSearchQuery,
+    findActiveSavedSearchId,
+  } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
-  import { canonicalizeSearchQuery } from '#lib/search-query.ts';
   import {
     activateOfflineUser,
     applyMutationToArticle,
@@ -570,24 +573,17 @@
     sort: 'relevance' | 'recent';
   }): string {
     const params = new SvelteURLSearchParams();
-    params.set('q', search.query);
+    params.set('q', buildPinnedSearchQuery(search.query));
     params.set('sort', search.sort);
     return `/search?${params.toString()}`;
   }
 
   const activePinnedSearchId = $derived.by(() => {
     if (page.url.pathname !== '/search') return null;
-    const rawQuery = (page.url.searchParams.get('q') || '').trim();
-    if (!rawQuery) return null;
-    const currentQuery = canonicalizeSearchQuery(rawQuery);
-    const currentSort =
-      page.url.searchParams.get('sort') === 'recent' ? 'recent' : 'relevance';
-    const matched = pinnedSearches.find(
-      (search) =>
-        search.sort === currentSort &&
-        canonicalizeSearchQuery(search.query) === currentQuery,
-    );
-    return matched?.id ?? null;
+    return findActiveSavedSearchId(pinnedSearches, {
+      query: page.url.searchParams.get('q') || '',
+      sort: page.url.searchParams.get('sort'),
+    });
   });
 
   function isCurrentNavItem(
