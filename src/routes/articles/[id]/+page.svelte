@@ -339,14 +339,9 @@
     let task: Promise<void> | null = null;
     task = (async () => {
       try {
-        const signal =
-          typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-            ? AbortSignal.timeout(12_000)
-            : undefined;
-        const response = await fetch(
-          requestUrl,
-          signal ? { signal } : undefined,
-        );
+        const response = await fetch(requestUrl, {
+          signal: AbortSignal.timeout(12_000),
+        });
         if (!response.ok) {
           failedPrefetchKey = attemptKey;
           return;
