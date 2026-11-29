@@ -145,13 +145,19 @@ function collectEligibleTextNodes(root: ParentNode): Text[] {
   return collected;
 }
 
+function resolveOwnerDocument(root: ParentNode): Document | null {
+  const node = root as Node;
+  if (node.nodeType === 9) {
+    return node as Document;
+  }
+  return node.ownerDocument ?? null;
+}
+
 export function clearDomSearchHighlights(
   root: ParentNode | null | undefined,
 ): void {
   if (!root || typeof root.querySelectorAll !== 'function') return;
-  const doc =
-    (root as Node).ownerDocument ??
-    (typeof document !== 'undefined' ? document : null);
+  const doc = resolveOwnerDocument(root);
   if (!doc) return;
 
   const marks = Array.from(
@@ -179,9 +185,7 @@ export function applyDomSearchHighlights(
   const regex = buildPhraseRegex(terms);
   if (!regex) return () => {};
 
-  const doc =
-    (root as Node).ownerDocument ??
-    (typeof document !== 'undefined' ? document : null);
+  const doc = resolveOwnerDocument(root);
   if (!doc) return () => {};
 
   const textNodes = collectEligibleTextNodes(root);
