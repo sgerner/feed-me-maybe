@@ -9,8 +9,10 @@ import { rebuildArticleHeuristicScores } from '#lib/server/preferences.ts';
 import {
   validateSession,
   getSessionCookieName,
+  getSessionCookieOptions,
+  shouldUseSecureCookies,
 } from '#lib/server/auth/session.ts';
-import { safeReturnTo } from '#lib/server/auth/redirect.ts';
+import { buildLoginHref } from '#lib/server/auth/redirect.ts';
 import { startPolling, stopPolling } from '#lib/server/poller.ts';
 import { closeDb, getDb } from '#lib/server/db/index.ts';
 import { recordAppError } from '#lib/server/logging.ts';
@@ -89,15 +91,14 @@ function isPwaAssetPath(pathname: string): boolean {
 }
 
 export const handle: Handle = async ({ event, resolve }) => {
+  const secureCookie = shouldUseSecureCookies(event);
   const csrfToken = event.cookies.get(CSRF_COOKIE_NAME) || createCsrfToken();
   if (!event.cookies.get(CSRF_COOKIE_NAME)) {
     event.cookies.set(CSRF_COOKIE_NAME, csrfToken, {
       path: '/',
       httpOnly: false,
       sameSite: 'strict',
-      secure:
-        event.url.protocol === 'https:' ||
-        process.env.NODE_ENV === 'production',
+      secure: secureCookie,
       maxAge: CSRF_MAX_AGE_SECONDS,
     });
   }
@@ -108,8 +109,20 @@ export const handle: Handle = async ({ event, resolve }) => {
     const session = validateSession(sessionId);
     if (session) {
       event.locals.sessionId = session.id;
+      if (session.renewed && event.url.pathname !== '/api/logout') {
+        event.cookies.set(
+          getSessionCookieName(),
+          session.id,
+          getSessionCookieOptions(event),
+        );
+      }
     } else {
-      event.cookies.delete(getSessionCookieName(), { path: '/' });
+      event.cookies.delete(getSessionCookieName(), {
+        path: '/',
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: secureCookie,
+      });
     }
   }
 
@@ -144,10 +157,10 @@ export const handle: Handle = async ({ event, resolve }) => {
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    const returnTo = safeReturnTo(`${event.url.pathname}${event.url.search}`);
-    const loginUrl = new URL('/login', event.url);
-    loginUrl.searchParams.set('returnTo', returnTo);
-    throw redirect(302, `${loginUrl.pathname}${loginUrl.search}`);
+    throw redirect(
+      302,
+      buildLoginHref(`${event.url.pathname}${event.url.search}`),
+    );
   }
 
   // First-run detection: if logged in but setup not complete, redirect to onboarding
