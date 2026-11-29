@@ -18,6 +18,8 @@
   import BrandMark from '#lib/components/BrandMark.svelte';
   import FeedSubscriptionForm from '#lib/components/FeedSubscriptionForm.svelte';
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
+  import ModalHeader from '#lib/components/ModalHeader.svelte';
+  import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
     canTriggerSingleKeyShortcut,
     createGChordTracker,
@@ -108,48 +110,17 @@
 
     const sidebar = sidebarEl;
     if (!sidebar) return;
-    const getFocusableElements = () =>
-      Array.from(
-        sidebar.querySelectorAll<HTMLElement>(
-          'a[href], button:not([disabled]), summary, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((element) => element.getClientRects().length > 0);
 
-    void tick().then(() => {
-      if (sidebarOpen && isMobileViewport) getFocusableElements()[0]?.focus();
+    return attachFocusTrap({
+      container: sidebar,
+      includeSummary: true,
+      initialFocus: 'first',
+      initialFocusTiming: 'tick',
+      wrapContainerBackward: false,
+      wrapContainerForward: false,
+      restoreFocus: false,
+      onEscape: () => closeSidebar(true),
     });
-
-    const handleSidebarKeydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        closeSidebar(true);
-        return;
-      }
-      if (event.key !== 'Tab') return;
-
-      const focusableElements = getFocusableElements();
-      if (!focusableElements.length) {
-        event.preventDefault();
-        sidebar.focus();
-        return;
-      }
-      const first = focusableElements[0];
-      const last = focusableElements[focusableElements.length - 1];
-      const active = document.activeElement;
-      if (!sidebar.contains(active)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      } else if (event.shiftKey && active === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-
-    document.addEventListener('keydown', handleSidebarKeydown);
-    return () => document.removeEventListener('keydown', handleSidebarKeydown);
   });
 
   afterNavigate(() => {
@@ -449,63 +420,18 @@
   $effect(() => {
     if (!showAddFeedModal) return;
 
-    if (!addFeedPreviouslyFocused) {
-      addFeedPreviouslyFocused = document.activeElement as HTMLElement | null;
-    }
-    requestAnimationFrame(() => addFeedDialogEl?.focus());
-    const handleKeydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
+    const opener = addFeedPreviouslyFocused;
+    addFeedPreviouslyFocused = null;
+    return attachFocusTrap({
+      container: () => addFeedDialogEl,
+      initialFocus: 'container',
+      initialFocusTiming: 'raf',
+      previouslyFocused: opener,
+      fallbackFocus: () => mainContentEl,
+      onEscape: () => {
         showAddFeedModal = false;
-        return;
-      }
-
-      if (event.key !== 'Tab' || !addFeedDialogEl) return;
-
-      const focusableElements = Array.from(
-        addFeedDialogEl.querySelectorAll<HTMLElement>(
-          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((element) => element.getClientRects().length > 0);
-
-      if (focusableElements.length === 0) {
-        event.preventDefault();
-        addFeedDialogEl.focus();
-        return;
-      }
-
-      const first = focusableElements[0];
-      const last = focusableElements[focusableElements.length - 1];
-      const activeElement = document.activeElement;
-
-      if (!addFeedDialogEl.contains(activeElement)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      } else if (
-        event.shiftKey &&
-        (activeElement === first || activeElement === addFeedDialogEl)
-      ) {
-        event.preventDefault();
-        last.focus();
-      } else if (
-        !event.shiftKey &&
-        (activeElement === last || activeElement === addFeedDialogEl)
-      ) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener('keydown', handleKeydown);
-
-    return () => {
-      document.removeEventListener('keydown', handleKeydown);
-      if (addFeedPreviouslyFocused?.isConnected) {
-        addFeedPreviouslyFocused.focus();
-      } else {
-        mainContentEl?.focus();
-      }
-      addFeedPreviouslyFocused = null;
-    };
+      },
+    });
   });
 
   const G_CHORD_ROUTES: Record<string, string> = {
@@ -1842,24 +1768,11 @@
           aria-labelledby="add-feed-title"
           tabindex="-1"
         >
-          <div class="mb-4 flex items-center justify-between">
-            <h3 id="add-feed-title" class="text-lg font-bold">Add New Feed</h3>
-            <button
-              class="btn-icon"
-              onclick={() => (showAddFeedModal = false)}
-              aria-label="Close"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="20"
-                height="20"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"><path d="M18 6 6 18M6 6l12 12" /></svg
-              >
-            </button>
-          </div>
+          <ModalHeader
+            id="add-feed-title"
+            title="Add New Feed"
+            onClose={() => (showAddFeedModal = false)}
+          />
 
           <FeedSubscriptionForm
             idPrefix="modal-feed"
