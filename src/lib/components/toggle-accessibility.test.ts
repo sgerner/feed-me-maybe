@@ -391,14 +391,22 @@ describe('ArticleList and Reader accessible toggle controls', () => {
       'button[aria-label="Pin saved search TypeScript"]',
     );
     expect(pinnedToggle).not.toBeNull();
+    expect(pinnedToggle?.id).toBe('saved-search-pin-ss-1');
+    expect(pinnedToggle?.getAttribute('data-saved-search-pin')).toBe('ss-1');
     expect(pinnedToggle?.getAttribute('aria-pressed')).toBe('true');
+    expect(pinnedToggle?.getAttribute('aria-busy')).toBe('false');
+    expect(pinnedToggle?.getAttribute('aria-disabled')).toBe('false');
     expect(pinnedToggle?.textContent?.trim()).toBe('Pin');
 
     const unpinnedToggle = searchDoc.querySelector(
       'button[aria-label="Pin saved search Rust"]',
     );
     expect(unpinnedToggle).not.toBeNull();
+    expect(unpinnedToggle?.id).toBe('saved-search-pin-ss-2');
+    expect(unpinnedToggle?.getAttribute('data-saved-search-pin')).toBe('ss-2');
     expect(unpinnedToggle?.getAttribute('aria-pressed')).toBe('false');
+    expect(unpinnedToggle?.getAttribute('aria-busy')).toBe('false');
+    expect(unpinnedToggle?.getAttribute('aria-disabled')).toBe('false');
     expect(unpinnedToggle?.textContent?.trim()).toBe('Pin');
 
     const baseFeedData = {

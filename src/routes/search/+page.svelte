@@ -4,10 +4,18 @@
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import PaginationControl from '#lib/components/PaginationControl.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    createFocusGuard,
+    findArticleCardAnchor,
+    findElementById,
+    isFocusWithin,
+    restorePaginationFocus,
+  } from '#lib/utils/focus.ts';
   import { canTriggerSingleKeyShortcut } from '#lib/utils/keyboard-shortcuts.ts';
   import { invalidateReaderCounts } from '#lib/client/triage.ts';
   import {
@@ -125,9 +133,12 @@
   let loadingMore = $state(false);
   let searched = $state(false);
   let errorMessage = $state('');
+  let loadMoreError = $state('');
   let statusAnnouncement = $state('');
   let savedSearches = $state<SavedSearchItem[]>(initialPinnedSearches);
   let showSaveSearch = $state(false);
+  let savingSearch = $state(false);
+  let pinningSavedSearchIds = $state<Record<string, boolean>>({});
   let showSavedSearchDetails = $state(initialPinnedSearches.length > 0);
   let autoExpandedSavedSearches = initialPinnedSearches.length > 0;
   let showFilters = $state(false);
@@ -138,6 +149,9 @@
   let editingSavedSearchId = $state<string | null>(null);
   let editingSavedSearchName = $state('');
   let searchInputEl = $state<HTMLInputElement | null>(null);
+  let saveSearchToggleEl = $state<HTMLButtonElement | null>(null);
+  let saveSearchFormEl = $state<HTMLFormElement | null>(null);
+  let loadMoreButtonEl = $state<HTMLButtonElement | null>(null);
   let editingSavedSearchQuery = $state('');
   let editingSavedSearchSort = $state<SearchSort>('relevance');
   let editingSavedSearchPinned = $state(false);
@@ -299,6 +313,7 @@
     searchController?.abort();
     loadMoreController?.abort();
     loadingMore = false;
+    loadMoreError = '';
     const controller = new AbortController();
     searchController = controller;
     loading = true;
@@ -416,13 +431,15 @@
     }
   }
 
-  async function loadMoreSearch() {
+  async function loadMoreSearch(trigger?: HTMLElement | null) {
     if (!nextCursor || loadingMore) return;
+    const focusGuard = createFocusGuard(trigger ?? loadMoreButtonEl);
     const sequence = searchSequence;
     const cursor = nextCursor;
     const controller = new AbortController();
     loadMoreController = controller;
     loadingMore = true;
+    loadMoreError = '';
     try {
       const params = new SvelteURLSearchParams({
         q: buildSearchQuery(),
@@ -445,19 +462,43 @@
       if (payload.sort === 'recent' || payload.sort === 'relevance') {
         sort = payload.sort;
       }
-      articles = [
-        ...articles,
-        ...(payload.articles || []).map((article) =>
-          toListArticle(article as unknown as Record<string, unknown>),
-        ),
-      ];
+      const existingIds = new Set(articles.map((item) => item.id));
+      const incoming = (payload.articles || []).map((article) =>
+        toListArticle(article as unknown as Record<string, unknown>),
+      );
+      const deduped = incoming.filter((item) => !existingIds.has(item.id));
+      const firstNewItemId = deduped[0]?.id ?? null;
+      articles = [...articles, ...deduped];
+      const lastItemId = articles[articles.length - 1]?.id ?? null;
       nextCursor = payload.nextCursor ?? null;
       statusAnnouncement = `Loaded more results. ${articles.length} articles shown.`;
+      loadMoreController = null;
+      loadingMore = false;
+      await tick();
+      restorePaginationFocus({
+        guard: focusGuard,
+        firstNewItemId,
+        lastItemId,
+        resolveItemAnchor: (id) => findArticleCardAnchor(id),
+        paginationButton: () => loadMoreButtonEl,
+        fallbackTarget: () => searchInputEl,
+      });
     } catch (error) {
       if (controller.signal.aborted || sequence !== searchSequence) return;
-      errorMessage =
+      loadMoreError =
         error instanceof Error ? error.message : 'Could not load more results.';
       statusAnnouncement = '';
+      loadMoreController = null;
+      loadingMore = false;
+      await tick();
+      restorePaginationFocus({
+        guard: focusGuard,
+        failed: true,
+        lastItemId: articles[articles.length - 1]?.id ?? null,
+        resolveItemAnchor: (id) => findArticleCardAnchor(id),
+        paginationButton: () => loadMoreButtonEl,
+        fallbackTarget: () => searchInputEl,
+      });
     } finally {
       if (sequence === searchSequence) {
         loadMoreController = null;
@@ -520,6 +561,7 @@
   async function saveCurrentSearch() {
     const name = saveSearchName.trim();
     const searchQuery = buildSearchQuery();
+    if (savingSearch) return;
     if (!name) {
       savedSearchError = 'Enter a name for this saved search.';
       savedSearchErrorId = null;
@@ -527,6 +569,8 @@
       return;
     }
     if (!searchQuery) return;
+    const focusGuard = createFocusGuard(saveSearchFormEl);
+    savingSearch = true;
     clearSavedSearchError();
     try {
       const response = await fetchWithCsrf('/api/searches', {
@@ -575,11 +619,16 @@
       clearSavedSearchError();
       statusAnnouncement = 'Search saved.';
       invalidateReaderCounts();
+      savingSearch = false;
+      await tick();
+      focusGuard.restore([() => saveSearchToggleEl, () => searchInputEl]);
     } catch (error) {
       savedSearchError =
         error instanceof Error ? error.message : 'Could not save this search.';
       savedSearchErrorId = null;
       savedSearchErrorField = 'form';
+    } finally {
+      savingSearch = false;
     }
   }
 
@@ -645,6 +694,37 @@
       statusAnnouncement = '';
       return null;
     }
+  }
+
+  async function toggleSavedSearchPin(
+    savedSearch: SavedSearchItem,
+    trigger: HTMLButtonElement,
+  ) {
+    if (
+      pinningSavedSearchIds[savedSearch.id] ||
+      trigger.getAttribute('aria-disabled') === 'true'
+    ) {
+      return;
+    }
+    const focusGuard = createFocusGuard(trigger);
+    pinningSavedSearchIds = {
+      ...pinningSavedSearchIds,
+      [savedSearch.id]: true,
+    };
+    try {
+      await updateSavedSearch(savedSearch.id, {
+        pinned: !savedSearch.pinned,
+      });
+    } finally {
+      const nextPinning = { ...pinningSavedSearchIds };
+      delete nextPinning[savedSearch.id];
+      pinningSavedSearchIds = nextPinning;
+    }
+    await tick();
+    focusGuard.restore([
+      () => findElementById(`saved-search-pin-${savedSearch.id}`),
+      () => searchInputEl,
+    ]);
   }
 
   async function saveEditedSavedSearch(
@@ -795,6 +875,7 @@
       nextCursor = null;
       searched = false;
       errorMessage = '';
+      loadMoreError = '';
       statusAnnouncement = '';
       return;
     }
@@ -825,13 +906,21 @@
     void loadSavedSearches();
   });
 
+  async function dismissSaveSearchForm(origin?: unknown) {
+    const focusGuard = createFocusGuard(origin ?? saveSearchFormEl);
+    showSaveSearch = false;
+    clearSavedSearchError();
+    await tick();
+    focusGuard.restore([() => saveSearchToggleEl, () => searchInputEl]);
+  }
+
   function toggleSaveSearchForm() {
-    const nextOpen = !showSaveSearch;
-    showSavedSearchDetails = true;
-    showSaveSearch = nextOpen;
-    if (!nextOpen) {
-      clearSavedSearchError();
+    if (showSaveSearch) {
+      void dismissSaveSearchForm(saveSearchToggleEl);
+      return;
     }
+    showSavedSearchDetails = true;
+    showSaveSearch = true;
   }
 
   $effect(() => {
@@ -842,6 +931,15 @@
   });
 
   function handleSearchKeydown(event: KeyboardEvent) {
+    if (
+      event.key === 'Escape' &&
+      showSaveSearch &&
+      isFocusWithin(saveSearchFormEl)
+    ) {
+      event.preventDefault();
+      void dismissSaveSearchForm(saveSearchFormEl);
+      return;
+    }
     if (event.key !== '/' || !canTriggerSingleKeyShortcut(event)) return;
     event.preventDefault();
     searchInputEl?.focus();
@@ -954,6 +1052,8 @@
         >
         {#if buildSearchQuery()}
           <button
+            id="save-search-toggle"
+            bind:this={saveSearchToggleEl}
             type="button"
             class="btn preset-tonal h-9 px-3 text-xs"
             aria-expanded={showSaveSearch}
@@ -1001,6 +1101,7 @@
       <div class="mt-3 flex flex-wrap items-center justify-between gap-3">
         <form
           id="save-search-form"
+          bind:this={saveSearchFormEl}
           class="flex w-full gap-2 sm:w-auto"
           hidden={!showSaveSearch}
           onsubmit={(event) => {
@@ -1032,8 +1133,18 @@
           />
           <button
             type="submit"
-            class="btn preset-filled-secondary-500 h-9"
-            disabled={!saveSearchName.trim()}>Save</button
+            class="btn preset-filled-secondary-500 h-9 {savingSearch
+              ? 'cursor-not-allowed'
+              : ''}"
+            disabled={!saveSearchName.trim()}
+            aria-busy={savingSearch}
+            aria-disabled={savingSearch || !saveSearchName.trim()}>Save</button
+          >
+          <button
+            type="button"
+            class="btn preset-tonal h-9"
+            onclick={(event) => void dismissSaveSearchForm(event.currentTarget)}
+            >Cancel</button
           >
         </form>
       </div>
@@ -1226,9 +1337,15 @@
                   </div>
                   <div class="flex flex-wrap items-center gap-2">
                     <ToggleButton
-                      class="btn h-8 px-3 text-xs"
+                      id="saved-search-pin-{savedSearch.id}"
+                      class="btn h-8 px-3 text-xs {pinningSavedSearchIds[
+                        savedSearch.id
+                      ]
+                        ? 'cursor-not-allowed'
+                        : ''}"
                       pressedClass="border border-primary-400/40 bg-primary-500/15 text-primary-200"
                       unpressedClass="preset-tonal"
+                      data-saved-search-pin={savedSearch.id}
                       pressed={savedSearch.pinned}
                       label="Pin"
                       accessibleLabel={`Pin saved search ${savedSearch.name}`}
@@ -1236,10 +1353,15 @@
                       title={savedSearch.pinned
                         ? 'Unpin saved search'
                         : 'Pin saved search'}
-                      onclick={() =>
-                        void updateSavedSearch(savedSearch.id, {
-                          pinned: !savedSearch.pinned,
-                        })}
+                      aria-busy={Boolean(pinningSavedSearchIds[savedSearch.id])}
+                      aria-disabled={Boolean(
+                        pinningSavedSearchIds[savedSearch.id],
+                      )}
+                      onclick={(event) =>
+                        void toggleSavedSearchPin(
+                          savedSearch,
+                          event.currentTarget,
+                        )}
                     />
                     <button
                       id="saved-search-edit-{savedSearch.id}"
@@ -1352,16 +1474,15 @@
       emptyCtaLabel="Return to the feed"
     />
     {#if nextCursor}
-      <div class="flex justify-center py-8">
-        <button
-          type="button"
-          class="btn preset-tonal"
-          onclick={() => void loadMoreSearch()}
-          disabled={loadingMore}
-        >
-          {loadingMore ? 'Loading…' : 'Load more results'}
-        </button>
-      </div>
+      <PaginationControl
+        bind:buttonEl={loadMoreButtonEl}
+        label="Load more results"
+        busyLabel="Loading…"
+        busyAnnouncement="Loading more search results."
+        busy={loadingMore}
+        error={loadMoreError}
+        onActivate={(button) => loadMoreSearch(button)}
+      />
     {/if}
   {/if}
 </div>
