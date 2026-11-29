@@ -1,32 +1,6 @@
-import { putRecords } from './db';
-import {
-  getOfflineMutations,
-  replayOfflineMutations,
-  requestOfflineBackgroundSync,
-} from './outbox';
+import { replayOfflineMutations, requestOfflineBackgroundSync } from './outbox';
 import { refreshOfflineArticleBodies } from './store';
 import type { OfflineReplayResult } from './types';
-
-async function retryUnauthorizedMutations(userScope: string): Promise<void> {
-  const mutations = await getOfflineMutations(userScope);
-  const unauthorized = mutations.filter(
-    (mutation) =>
-      mutation.state === 'blocked' && mutation.blockedStatus === 401,
-  );
-  if (unauthorized.length === 0) return;
-  await putRecords(
-    'outbox',
-    unauthorized.map((mutation) => ({
-      ...mutation,
-      attempts: 0,
-      nextAttemptAt: Date.now(),
-      state: 'pending',
-      processingAt: undefined,
-      lastError: undefined,
-      blockedStatus: undefined,
-    })),
-  );
-}
 
 export function installOfflineSync(
   userScope: string,
@@ -39,6 +13,7 @@ export function installOfflineSync(
   let lastSnapshotRefreshAt = 0;
   let snapshotRefresh: Promise<boolean> | undefined;
   let retryExpiredSession = true;
+  let sawBlockedReplay = false;
 
   const refreshSnapshot = (force = false) => {
     if (navigator.onLine === false || snapshotRefresh) return;
@@ -84,11 +59,12 @@ export function installOfflineSync(
     void (async () => {
       try {
         await snapshotRefresh;
-        if (retryExpiredSession) {
-          retryExpiredSession = false;
-          await retryUnauthorizedMutations(userScope);
-        }
-        const result = await replayOfflineMutations(userScope);
+        const shouldRetryUnauthorized = retryExpiredSession;
+        retryExpiredSession = false;
+        const result = await replayOfflineMutations(userScope, {
+          retryUnauthorized: shouldRetryUnauthorized,
+        });
+        sawBlockedReplay = result.blocked > 0;
         options.onReplay?.(result);
         scheduleRetry(result);
         refreshSnapshot(forceSnapshot || result.synced > 0);
@@ -101,12 +77,18 @@ export function installOfflineSync(
   };
   const handleOnline = () => {
     clearRetryTimer();
+    if (sawBlockedReplay) {
+      retryExpiredSession = true;
+    }
     replay(true);
   };
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
       clearRetryTimer();
       return;
+    }
+    if (sawBlockedReplay) {
+      retryExpiredSession = true;
     }
     replay();
   };

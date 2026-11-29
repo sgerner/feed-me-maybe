@@ -9,6 +9,7 @@
   "include": [
     "src/**/*.ts",
     "src/**/*.svelte",
+    "static/**/*.js",
     "reddit-proxy/**/*.ts",
     "vite.config.ts",
     "vitest.config.ts",

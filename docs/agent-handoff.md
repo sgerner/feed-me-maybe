@@ -105,6 +105,7 @@ npm run check:python   # Run mypy checks for Python scripts
 npm run db:generate && npm run db:migrate # Verify Drizzle scratch schema and migrations
 APP_SECRET=ci-only-test-key-not-for-production npm test  # Run Vitest and Python unit tests
 APP_SECRET=ci-only-test-key-not-for-production npm run build # Production build
+npm run build:worker   # Dry-run bundle Cloudflare Worker proxy
 
 # Docker
 docker build -t feed-me-maybe .

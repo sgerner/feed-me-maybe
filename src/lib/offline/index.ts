@@ -13,6 +13,7 @@ export {
   enqueueOfflineMutation,
   getOfflineSyncStatus,
   retryBlockedOfflineMutations,
+  retryUnauthorizedMutations,
 } from './outbox';
 export { installOfflineSync } from './sync';
 export { applyMutationToArticle, matchesOfflineVisibility } from './state';

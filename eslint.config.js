@@ -37,7 +37,9 @@ const NON_BROWSER_STORAGE_OVERRIDES = {
 };
 
 export default [
-  { ignores: ['build/', '.svelte-kit/', 'dist/', '.opencode/'] },
+  {
+    ignores: ['build/', '.svelte-kit/', 'dist/', '.wrangler/', '.opencode/'],
+  },
   js.configs.recommended,
   ...tsPlugin.configs.recommended,
   ...svelte.configs.recommended,
@@ -91,6 +93,7 @@ export default [
       '**/*.svelte',
       '**/*.svelte.ts',
       '**/*.svelte.js',
+      'static/**/*.js',
       'src/lib/client/**/*.ts',
       'src/lib/client/**/*.js',
       'src/lib/components/**/*.ts',
@@ -98,6 +101,7 @@ export default [
       'src/lib/stores/**/*.ts',
       'src/lib/stores/**/*.js',
       'src/lib/feeds.ts',
+      'src/lib/utils/disclosure-menu.ts',
       'src/lib/utils/keyboard-shortcuts.ts',
       'src/lib/offline/sync.ts',
       'src/lib/offline/index.ts',
