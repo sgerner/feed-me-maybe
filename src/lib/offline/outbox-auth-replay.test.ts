@@ -57,10 +57,10 @@ import {
   enqueueOfflineMutation,
   getOfflineMutations,
   getOfflineSyncStatus,
-  installOfflineSync,
   replayOfflineMutations,
   retryUnauthorizedMutations,
 } from './outbox';
+import { installOfflineSync } from './sync';
 
 describe('offline outbox 401 re-authentication replay', () => {
   beforeEach(() => {
