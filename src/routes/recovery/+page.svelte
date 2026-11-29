@@ -4,6 +4,7 @@
   import { goto, invalidate } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
   import {
@@ -275,7 +276,7 @@
     if (target !== current) {
       try {
         await goto(target, {
-          replaceState: true,
+          replace: true,
           reset: false,
         });
       } catch {
@@ -408,13 +409,11 @@
       if (appliedQuery.trim()) params.set('q', appliedQuery.trim());
       if (append && nextCursor) params.set('cursor', nextCursor);
 
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
-          : controller.signal;
-
       const response = await fetch(`/api/article-state/recovery?${params}`, {
-        signal,
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(12_000),
+        ]),
       });
       if (!response.ok) {
         const message = await responseErrorMessage(
@@ -716,6 +715,10 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ operationId }),
       });
+      if (undoRes.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
       if (!undoRes.ok) {
         throw new Error('Could not undo this restore.');
       }
@@ -859,6 +862,10 @@
           action: 'restore',
         }),
       });
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
       if (!response.ok) {
         const message = await responseErrorMessage(
           response,
