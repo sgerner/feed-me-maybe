@@ -370,20 +370,6 @@
           fetchFullText = Boolean(data.feed.fetch_full_text);
           cssSelector = String(data.feed.css_selector ?? '');
         }
-        await reconcileCachedFeed(
-          String(pageStore.data.userId || 'admin'),
-          pageData.feedId,
-          {
-            type: 'update',
-            enabled,
-            title,
-            openMode: openMode || null,
-          },
-        ).catch(() => undefined);
-        await refreshAll();
-        setTimeout(() => {
-          saveSuccess = false;
-        }, 2000);
       } else {
         const result = await res.json().catch(() => null);
         throw new Error(result?.error || 'Failed to save settings');
@@ -396,6 +382,7 @@
         saveError =
           error instanceof Error ? error.message : 'Failed to save settings';
       }
+      return;
     } finally {
       clearTimeout(timeoutId);
       if (activeSaveController === controller) {
@@ -405,6 +392,25 @@
         saving = false;
       }
     }
+
+    await reconcileCachedFeed(
+      String(pageStore.data.userId || 'admin'),
+      pageData.feedId,
+      {
+        type: 'update',
+        enabled,
+        title,
+        openMode: openMode || null,
+      },
+    ).catch(() => undefined);
+    try {
+      await refreshAll();
+    } catch {
+      addToast('Settings saved, but failed to refresh the view.', 'warning');
+    }
+    setTimeout(() => {
+      saveSuccess = false;
+    }, 2000);
   }
 
   async function deleteFeed() {

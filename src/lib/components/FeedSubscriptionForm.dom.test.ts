@@ -5,6 +5,7 @@ import {
   setupDomTestEnv,
   type DomTestEnv,
 } from '#lib/test-utils/dom.ts';
+import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 
 const csrfMocks = vi.hoisted(() => ({
   fetchWithCsrf: vi.fn(),
@@ -24,6 +25,9 @@ describe('FeedSubscriptionForm DOM behavior', () => {
 
   beforeEach(() => {
     csrfMocks.fetchWithCsrf.mockReset();
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
     env = setupDomTestEnv();
   });
 
@@ -31,6 +35,9 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     if (mounted) {
       await unmount(mounted);
       mounted = null;
+    }
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
     }
     env.cleanup();
   });
@@ -223,5 +230,193 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     );
     expect(changeUrlBtn).toBeTruthy();
     expect(env.document.activeElement).toBe(changeUrlBtn);
+  });
+
+  it('handles a rejecting onSuccess callback separately after candidate subscription without showing an add-failure state or retrying POST', async () => {
+    const busyStates: boolean[] = [];
+    const onSuccess = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Failed to refresh parent view'));
+
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          candidates: [
+            {
+              url: 'https://blog.example.com/posts.xml',
+              title: 'Main Posts',
+              type: 'rss',
+              alreadySubscribed: true,
+            },
+            {
+              url: 'https://blog.example.com/notes.atom',
+              title: 'Short Notes',
+              type: 'atom',
+              alreadySubscribed: false,
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            feed: {
+              id: 'feed-42',
+              url: 'https://blog.example.com/notes.atom',
+              title: 'Short Notes',
+              category: 'Tech',
+            },
+          },
+          { status: 201 },
+        ),
+      );
+
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: {
+        idPrefix: 'modal-feed',
+        onBusyChange: (busy: boolean) => busyStates.push(busy),
+        onSuccess,
+      },
+    });
+    flushSync();
+
+    const input = env.document.getElementById(
+      'modal-feed-url',
+    ) as HTMLInputElement;
+    const titleInput = env.document.getElementById(
+      'modal-feed-title',
+    ) as HTMLInputElement;
+    const categoryInput = env.document.getElementById(
+      'modal-feed-category',
+    ) as HTMLInputElement;
+    setInputValue(input, 'blog.example.com');
+    setInputValue(titleInput, 'Custom Notes');
+    setInputValue(categoryInput, 'Tech');
+    flushSync();
+
+    const form = env.container.querySelector('form') as HTMLFormElement;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.container.querySelectorAll('input[type="radio"]'),
+      ).toHaveLength(2);
+    });
+    await tick();
+    flushSync();
+
+    // Submit the selected unsubscribed candidate
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(onSuccess).toHaveBeenCalledTimes(1);
+      expect(
+        env.document.getElementById('modal-feed-post-save-status'),
+      ).toBeTruthy();
+    });
+    await tick();
+    flushSync();
+
+    expect(onSuccess).toHaveBeenCalledWith({
+      id: 'feed-42',
+      url: 'https://blog.example.com/notes.atom',
+      title: 'Short Notes',
+      category: 'Tech',
+    });
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+    expect(busyStates).toEqual([true, false, true, false]);
+
+    // Saved feed remains a success: candidate selection and form inputs are cleared, no add-failure alert
+    expect(env.container.querySelectorAll('input[type="radio"]')).toHaveLength(
+      0,
+    );
+    expect(env.document.getElementById('modal-feed-error')).toBeNull();
+    expect(env.container.querySelector('[role="alert"]')).toBeNull();
+    expect(env.container.textContent).not.toContain('Failed to add feed');
+
+    const resetUrlInput = env.document.getElementById(
+      'modal-feed-url',
+    ) as HTMLInputElement;
+    expect(resetUrlInput).toBeTruthy();
+    expect(resetUrlInput.value).toBe('');
+    expect(resetUrlInput.getAttribute('aria-invalid')).toBeNull();
+    expect(titleInput.value).toBe('');
+    expect(categoryInput.value).toBe('');
+    expect(env.document.activeElement).toBe(resetUrlInput);
+
+    // Refresh/UI failure is reported independently
+    const statusBanner = env.document.getElementById(
+      'modal-feed-post-save-status',
+    ) as HTMLElement;
+    expect(statusBanner.getAttribute('role')).toBe('status');
+    expect(statusBanner.textContent).toContain(
+      'Feed added, but failed to refresh the view.',
+    );
+    expect(getToasts()).toEqual([
+      expect.objectContaining({
+        message: 'Feed added, but failed to refresh the view.',
+        type: 'warning',
+      }),
+    ]);
+
+    // Submit button is disabled and resubmitting does not retry the POST
+    const submitBtn = env.container.querySelector(
+      'button[type="submit"]',
+    ) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+    submitBtn.click();
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    flushSync();
+    await tick();
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+
+    // Typing a new URL clears the post-save refresh status banner, and a direct single-feed submit handles a synchronous onSuccess throw without add-failure or retry
+    onSuccess.mockImplementationOnce(() => {
+      throw new Error('Synchronous consumer error');
+    });
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          feed: {
+            id: 'feed-43',
+            url: 'https://another.example.com/rss.xml',
+            title: 'Another Feed',
+            category: '',
+          },
+        },
+        { status: 201 },
+      ),
+    );
+    setInputValue(resetUrlInput, 'another.example.com');
+    flushSync();
+    expect(
+      env.document.getElementById('modal-feed-post-save-status'),
+    ).toBeNull();
+
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(onSuccess).toHaveBeenCalledTimes(2);
+      expect(
+        env.document.getElementById('modal-feed-post-save-status'),
+      ).toBeTruthy();
+    });
+    await tick();
+    flushSync();
+
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(3);
+    expect(resetUrlInput.value).toBe('');
+    expect(env.document.getElementById('modal-feed-error')).toBeNull();
+    expect(env.container.textContent).not.toContain('Failed to add feed');
   });
 });

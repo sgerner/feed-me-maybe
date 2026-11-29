@@ -6,6 +6,7 @@
     fetchWithCsrf,
   } from '#lib/client/csrf.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
+  import { addToast } from '#lib/stores/toast.svelte.ts';
 
   export type DiscoveredCandidateOption = {
     url: string;
@@ -43,6 +44,7 @@
   let feedCategory = $state('');
   let loading = $state(false);
   let feedError = $state('');
+  let postSaveError = $state('');
   let feedUrlInvalid = $state(false);
   let candidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
@@ -100,6 +102,7 @@
     selectedCandidateUrl = '';
     submittedSiteUrl = '';
     feedError = '';
+    postSaveError = '';
     feedUrlInvalid = false;
     await tick();
     urlInputEl?.focus();
@@ -125,7 +128,10 @@
 
     setBusy(true);
     feedError = '';
+    postSaveError = '';
     feedUrlInvalid = false;
+
+    let savedFeed: Record<string, unknown>;
 
     try {
       const response = await fetchWithCsrf('/api/feeds', {
@@ -187,6 +193,7 @@
         return;
       }
 
+      savedFeed = payload?.feed ?? {};
       feedUrl = '';
       feedTitle = '';
       feedCategory = '';
@@ -194,13 +201,6 @@
       selectedCandidateUrl = '';
       submittedSiteUrl = '';
       setBusy(false);
-      await onSuccess?.(payload?.feed ?? {});
-      if (!unmounted) {
-        await tick();
-        if (urlInputEl?.isConnected) {
-          urlInputEl.focus();
-        }
-      }
     } catch {
       if (unmounted) return;
       if (timedOut) {
@@ -208,12 +208,29 @@
       } else if (!controller.signal.aborted) {
         feedError = 'Failed to add feed. Check your connection and try again.';
       }
+      return;
     } finally {
       clearTimeout(timeoutId);
       if (activeController === controller) {
         activeController = null;
       }
       if (!unmounted && loading) setBusy(false);
+    }
+
+    try {
+      await onSuccess?.(savedFeed);
+    } catch {
+      const refreshErrorMessage = 'Feed added, but failed to refresh the view.';
+      addToast(refreshErrorMessage, 'warning');
+      if (!unmounted) {
+        postSaveError = refreshErrorMessage;
+      }
+    }
+    if (!unmounted) {
+      await tick();
+      if (urlInputEl?.isConnected) {
+        urlInputEl.focus();
+      }
     }
   }
 </script>
@@ -222,7 +239,9 @@
   class="space-y-4"
   aria-describedby={feedError && !feedUrlInvalid
     ? `${idPrefix}-error`
-    : undefined}
+    : postSaveError
+      ? `${idPrefix}-post-save-status`
+      : undefined}
   onsubmit={handleSubmit}
 >
   {#if isSelectingCandidate}
@@ -332,6 +351,7 @@
         bind:value={feedUrl}
         oninput={() => {
           feedError = '';
+          postSaveError = '';
           feedUrlInvalid = false;
         }}
         placeholder="https://example.com/feed.xml"
@@ -393,6 +413,16 @@
       <option value={category}></option>
     {/each}
   </datalist>
+
+  {#if postSaveError}
+    <p
+      id="{idPrefix}-post-save-status"
+      class="rounded-sm border border-warning-500/25 bg-warning-500/10 px-3 py-2 text-xs text-warning-200"
+      role="status"
+    >
+      {postSaveError}
+    </p>
+  {/if}
 
   {#if feedError}
     <div

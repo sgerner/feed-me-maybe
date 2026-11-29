@@ -12,6 +12,7 @@ import {
   setupDomTestEnv,
   type DomTestEnv,
 } from '#lib/test-utils/dom.ts';
+import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 
 const navMocks = vi.hoisted(() => ({
   afterNavigate: vi.fn(),
@@ -89,7 +90,11 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
   beforeEach(() => {
     csrfMocks.fetchWithCsrf.mockReset();
     navMocks.goto.mockClear();
-    navMocks.refreshAll.mockClear();
+    navMocks.refreshAll.mockReset();
+    navMocks.refreshAll.mockResolvedValue(undefined);
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
     pageState.page.url = new URL('http://localhost/');
     pageState.page.data = { userId: 'admin', feedCategories: ['Tech'] };
     env = setupDomTestEnv();
@@ -99,6 +104,9 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     if (mounted) {
       await unmount(mounted);
       mounted = null;
+    }
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
     }
     env.cleanup();
   });
@@ -480,5 +488,90 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(JSON.parse(String(secondInit.body))).toMatchObject({
       url: 'https://site.example.com/engineering.atom',
     });
+  });
+
+  it('keeps the saved feed as a success and reports refresh failure independently when refreshAll rejects in Add Feed modal', async () => {
+    let openAddFeed: (() => void) | undefined;
+    const children = createRawSnippet(() => ({
+      render: () => '<button id="page-trigger" type="button">Trigger</button>',
+      setup: () => {
+        openAddFeed = getContext<() => void>('openAddFeed');
+      },
+    }));
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          feed: {
+            id: 'f-99',
+            url: 'https://example.com/rss.xml',
+            title: 'Example Feed',
+            category: 'Tech',
+          },
+        },
+        { status: 201 },
+      ),
+    );
+    navMocks.refreshAll.mockRejectedValueOnce(new Error('Refresh failed'));
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: {
+          sessionId: 'sess-1',
+          userId: 'admin',
+          feeds: [],
+          pinnedSearches: [],
+          totalFeeds: 0,
+          pausedFeeds: 0,
+          feedCategories: ['Tech'],
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: false,
+          },
+        },
+      },
+    });
+    flushSync();
+
+    openAddFeed!();
+    flushSync();
+    env.flushRaf();
+
+    const activeInput = env.document.getElementById(
+      'modal-feed-url',
+    ) as HTMLInputElement;
+    setInputValue(activeInput, 'example.com');
+    flushSync();
+
+    const dialog = env.container.querySelector(
+      '[role="dialog"]',
+    ) as HTMLDivElement;
+    const form = dialog.querySelector('form') as HTMLFormElement;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(navMocks.refreshAll).toHaveBeenCalledTimes(1);
+      expect(getToasts()).toHaveLength(2);
+    });
+    await tick();
+    flushSync();
+
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+    expect(env.container.querySelector('[role="dialog"]')).toBeNull();
+    expect(env.container.textContent).not.toContain('Failed to add feed');
+    expect(
+      getToasts().map((t) => ({ message: t.message, type: t.type })),
+    ).toEqual([
+      { message: 'Feed added successfully', type: 'success' },
+      {
+        message: 'Feed added, but failed to refresh the view.',
+        type: 'warning',
+      },
+    ]);
   });
 });
