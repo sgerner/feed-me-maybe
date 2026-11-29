@@ -58,14 +58,11 @@ export function buildWeeklyDigestPromptResult(
   windowStartLabel: string,
   windowEndLabel: string,
   articles: WeeklyDigestArticleContext[],
-  eligibleArticleCount = articles.length,
+  _eligibleArticleCount = articles.length,
 ): { prompt: string; includedArticleIds: Set<string> } {
-  const eligibleCount = Number.isFinite(eligibleArticleCount)
-    ? Math.max(0, Math.floor(eligibleArticleCount))
-    : articles.length;
+  void _eligibleArticleCount;
   const headerLines = (includedCount: number) => [
     `Window: ${windowStartLabel} to ${windowEndLabel}`,
-    `Eligible articles in window: ${eligibleCount}`,
     `Articles included below: ${includedCount}`,
     '',
     `Article list. Use only these ${includedCount} IDs when selecting themes and stories:`,
