@@ -3,6 +3,7 @@
   import { fly, fade } from 'svelte/transition';
   import type { AiProvider, AiModel } from '#lib/server/ai/types.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import LoadingState from '#lib/components/LoadingState.svelte';
 
   let providers = $state<AiProvider[]>([]);
   let searchQuery = $state('');
@@ -444,11 +445,11 @@
 {/if}
 
 {#if loading}
-  <div
+  <LoadingState
+    label="Loading AI settings"
+    announce={true}
     class="glass-card mt-4 h-64 animate-pulse p-5"
-    aria-busy="true"
-    aria-label="Loading AI settings"
-  ></div>
+  />
 {:else}
   <div class="space-y-6">
     <section
