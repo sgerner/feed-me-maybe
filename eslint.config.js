@@ -56,6 +56,9 @@ export default [
     },
   },
   {
+    linterOptions: {
+      reportUnusedDisableDirectives: 'error',
+    },
     rules: {
       'no-unused-vars': 'off',
       '@typescript-eslint/no-unused-vars': [
@@ -67,6 +70,8 @@ export default [
         },
       ],
       '@typescript-eslint/no-explicit-any': 'off',
+      'svelte/no-at-debug-tags': 'error',
+      'svelte/no-inspect': 'error',
     },
   },
   // Shared modules (isomorphic across runtimes unless overridden below)
