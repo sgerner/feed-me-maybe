@@ -1054,6 +1054,62 @@ describe('Feed Fetcher', () => {
     expect(json.items[1].contentSource).toBe('feed');
   });
 
+  it('caps extracted item authors to 512 characters across RSS, Atom, and JSON Feed', async () => {
+    const oversized = `Alice Example ${'x'.repeat(700)}`;
+    const expected = oversized.slice(0, 512);
+    const { fetchFeed } = await import('./fetcher');
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            `<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>RSS</title><item><title>One</title><link>https://example.com/rss-1</link><dc:creator>${oversized}</dc:creator></item></channel></rss>`,
+            { headers: { 'content-type': 'application/rss+xml' } },
+          ),
+        ),
+    );
+    const rssResult = await fetchFeed('https://example.com/rss.xml');
+    expect(rssResult.items[0]?.author).toBe(expected);
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title><author><name>${oversized}</name></author><entry><id>atom-cap</id><title>Two</title><link href="https://example.com/atom-1"/><author><name>${oversized}</name></author></entry><entry><id>atom-feed-fallback-cap</id><title>Two B</title><link href="https://example.com/atom-2"/></entry></feed>`,
+            { headers: { 'content-type': 'application/atom+xml' } },
+          ),
+        ),
+    );
+    const atomResult = await fetchFeed('https://example.com/atom.xml');
+    expect(atomResult.items[0]?.author).toBe(expected);
+    expect(atomResult.items[1]?.author).toBe(expected);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        Response.json({
+          version: 'https://jsonfeed.org/version/1.1',
+          title: 'JSON',
+          items: [
+            {
+              id: 'json-cap',
+              url: 'https://example.com/json-1',
+              title: 'Three',
+              authors: [{ name: oversized }],
+              content_text: 'Body',
+            },
+          ],
+        }),
+      ),
+    );
+    const jsonResult = await fetchFeed('https://example.com/feed.json');
+    expect(jsonResult.items[0]?.author).toBe(expected);
+  });
+
   it('detects Atom root elements across XML prologs, DOCTYPE quotes/subsets, namespaces, and unclosed tokens', async () => {
     const { fetchFeed, hasAtomRootElement } = await import('./fetcher');
 
