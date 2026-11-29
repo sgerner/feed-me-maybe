@@ -175,6 +175,57 @@ export function settlePendingAiMetadataAsSkipped(
   return result.changes > 0;
 }
 
+const BATCH_CHUNK_SIZE = 400;
+
+/**
+ * For a batch of articles, transition any `'pending'` `article_ai_metadata` row
+ * to `'skipped'` when the article is ineligible and has no active `ai_process` job.
+ */
+export function settlePendingAiMetadataIfIneligibleForArticles(
+  articleIds: readonly string[],
+  now = Date.now(),
+): number {
+  const uniqueIds = [
+    ...new Set(articleIds.map((id) => id.trim()).filter(Boolean)),
+  ];
+  if (!uniqueIds.length) return 0;
+
+  const db = getDb();
+  let settled = 0;
+  for (let offset = 0; offset < uniqueIds.length; offset += BATCH_CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(offset, offset + BATCH_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const result = db
+      .prepare(
+        `
+          UPDATE article_ai_metadata
+          SET analysis_status = 'skipped',
+              analysis_error = '',
+              processed_at = COALESCE(processed_at, ?)
+          WHERE analysis_status = 'pending'
+            AND article_id IN (${placeholders})
+            AND EXISTS (
+              SELECT 1
+              FROM articles a
+              JOIN feeds f ON f.id = a.feed_id
+              WHERE a.id = article_ai_metadata.article_id
+                AND NOT (${AI_ELIGIBLE_VISIBILITY_SQL})
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM jobs active_ai
+              WHERE active_ai.type = 'ai_process'
+                AND active_ai.status IN ('queued', 'processing')
+                AND CASE WHEN json_valid(active_ai.payload) = 1
+                         THEN json_extract(active_ai.payload, '$.articleId') END = article_ai_metadata.article_id
+            )
+        `,
+      )
+      .run(now, ...chunk);
+    settled += result.changes;
+  }
+  return settled;
+}
+
 /**
  * If an article is ineligible and has no active `ai_process` job, transition any
  * stranded `'pending'` metadata row to `'skipped'`.
@@ -183,22 +234,7 @@ export function settlePendingAiMetadataIfIneligible(
   articleId: string,
   now = Date.now(),
 ): boolean {
-  if (!shouldBlockAiEnrichmentForExistingArticle(articleId)) return false;
-  const db = getDb();
-  const hasActiveAiJob = db
-    .prepare(
-      `
-        SELECT 1 FROM jobs
-        WHERE type = 'ai_process'
-          AND status IN ('queued', 'processing')
-          AND CASE WHEN json_valid(payload) = 1
-                   THEN json_extract(payload, '$.articleId') END = ?
-        LIMIT 1
-      `,
-    )
-    .get(articleId);
-  if (hasActiveAiJob) return false;
-  return settlePendingAiMetadataAsSkipped(articleId, now);
+  return settlePendingAiMetadataIfIneligibleForArticles([articleId], now) > 0;
 }
 
 /**
@@ -209,43 +245,69 @@ export function recoverIncompleteAiEnrichmentForArticles(
   articleIds: readonly string[],
   now = Date.now(),
 ): number {
-  if (!articleIds.length || !isAiProcessingConfigured()) return 0;
+  const uniqueIds = [
+    ...new Set(articleIds.map((id) => id.trim()).filter(Boolean)),
+  ];
+  if (!uniqueIds.length || !isAiProcessingConfigured()) return 0;
+
   const db = getDb();
   let queued = 0;
+  const resetToPendingIds: string[] = [];
 
-  for (const rawId of articleIds) {
-    const articleId = rawId.trim();
-    if (!articleId) continue;
-    const row = readEligibilityRow(articleId);
-    if (!row || !evaluateRowEligibility(articleId, row)) continue;
-    if (!hasArticleAnalysisText(row.summary, row.content)) continue;
-
-    const meta = db
+  for (let offset = 0; offset < uniqueIds.length; offset += BATCH_CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(offset, offset + BATCH_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const candidates = db
       .prepare(
-        'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
-      )
-      .get(articleId) as { analysis_status: string } | undefined;
-    if (meta?.analysis_status === 'ready') continue;
-
-    const job = enqueueAiProcess(articleId, { feedId: row.feed_id, now });
-    if (!job) continue;
-
-    if (
-      meta &&
-      (meta.analysis_status === 'failed' || meta.analysis_status === 'skipped')
-    ) {
-      db.prepare(
         `
-          UPDATE article_ai_metadata
-          SET analysis_status = 'pending',
-              analysis_error = '',
-              processed_at = NULL
-          WHERE article_id = ?
-            AND analysis_status IN ('failed', 'skipped')
+          SELECT a.id, a.feed_id, a.summary, a.content, am.analysis_status
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+          WHERE a.id IN (${placeholders})
+            AND ${AI_ELIGIBLE_VISIBILITY_SQL}
+            AND (am.article_id IS NULL OR am.analysis_status != 'ready')
         `,
-      ).run(articleId);
+      )
+      .all(...chunk) as Array<{
+      id: string;
+      feed_id: string;
+      summary: string | null;
+      content: string | null;
+      analysis_status: string | null;
+    }>;
+
+    for (const row of candidates) {
+      if (!hasArticleAnalysisText(row.summary, row.content)) continue;
+      const job = enqueueAiProcess(row.id, { feedId: row.feed_id, now });
+      if (!job) continue;
+      if (
+        row.analysis_status === 'failed' ||
+        row.analysis_status === 'skipped'
+      ) {
+        resetToPendingIds.push(row.id);
+      }
+      queued += 1;
     }
-    queued += 1;
+  }
+
+  for (
+    let offset = 0;
+    offset < resetToPendingIds.length;
+    offset += BATCH_CHUNK_SIZE
+  ) {
+    const chunk = resetToPendingIds.slice(offset, offset + BATCH_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    db.prepare(
+      `
+        UPDATE article_ai_metadata
+        SET analysis_status = 'pending',
+            analysis_error = '',
+            processed_at = NULL
+        WHERE article_id IN (${placeholders})
+          AND analysis_status IN ('failed', 'skipped')
+      `,
+    ).run(...chunk);
   }
 
   if (queued > 0) wakePoller();

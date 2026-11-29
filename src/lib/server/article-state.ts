@@ -19,7 +19,7 @@ import {
 } from '#lib/server/search.ts';
 import {
   recoverIncompleteAiEnrichmentForArticles,
-  settlePendingAiMetadataIfIneligible,
+  settlePendingAiMetadataIfIneligibleForArticles,
 } from '#lib/server/ai/eligibility.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
@@ -1410,9 +1410,7 @@ export function applyArticleState(
     ) {
       recoverIncompleteAiEnrichmentForArticles(changedIds, now);
     } else if (input.action === 'hide' || input.action === 'reject') {
-      for (const id of changedIds) {
-        settlePendingAiMetadataIfIneligible(id, now);
-      }
+      settlePendingAiMetadataIfIneligibleForArticles(changedIds, now);
     } else if (input.action === 'state_change') {
       const recoveredPatchIds = changes
         .filter(
@@ -1426,10 +1424,14 @@ export function applyArticleState(
       if (recoveredPatchIds.length > 0) {
         recoverIncompleteAiEnrichmentForArticles(recoveredPatchIds, now);
       }
-      for (const change of changes) {
-        if (change.changed && (change.after.hidden || change.after.rejected)) {
-          settlePendingAiMetadataIfIneligible(change.articleId, now);
-        }
+      const settledPatchIds = changes
+        .filter(
+          (change) =>
+            change.changed && (change.after.hidden || change.after.rejected),
+        )
+        .map((change) => change.articleId);
+      if (settledPatchIds.length > 0) {
+        settlePendingAiMetadataIfIneligibleForArticles(settledPatchIds, now);
       }
     }
   }
@@ -1746,9 +1748,7 @@ export function undoArticleState(
 
   if (restoredArticleIds.length > 0) {
     recoverIncompleteAiEnrichmentForArticles(restoredArticleIds, now);
-    for (const id of restoredArticleIds) {
-      settlePendingAiMetadataIfIneligible(id, now);
-    }
+    settlePendingAiMetadataIfIneligibleForArticles(restoredArticleIds, now);
   }
 
   return {

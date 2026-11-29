@@ -59,8 +59,9 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
   beforeEach(async () => {
     testDb.reset();
     process.env.TYPESAFE_API_KEY = 'test-jev-api-key';
-    const { clearReaderProfileCache } = await import('#lib/server/ai/jev.ts');
-    clearReaderProfileCache();
+    const { refreshRankingAfterGlobalProfileMutation } =
+      await import('#lib/server/ranking-freshness.ts');
+    refreshRankingAfterGlobalProfileMutation();
 
     const { fetchPublisherArticle, fetchArchivedArticle } =
       await import('#lib/server/archive.ts');
@@ -295,7 +296,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
     const { fetchSafe } = await import('#lib/server/network.ts');
-    const { scoreArticleWithJev } = await import('#lib/server/ai/jev.ts');
+    const { processJevArticle } = await import('#lib/server/ai/jev.ts');
     const { getRankingFeedbackRevision } =
       await import('#lib/server/ranking-freshness.ts');
     const { recordInteraction } = await import('#lib/server/interactions.ts');
@@ -379,7 +380,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       });
     });
 
-    const inFlightPromises = concurrentIds.map((id) => scoreArticleWithJev(id));
+    const inFlightPromises = concurrentIds.map((id) => processJevArticle(id));
     await vi.waitFor(() => {
       expect(systemOneInFlight).toBe(4);
     });
@@ -403,7 +404,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     // Release all 4 concurrent SystemOne calls and assert ZERO were discarded
     for (const release of releaseBarrier) release();
     const jevOutcomes = await Promise.all(inFlightPromises);
-    expect(jevOutcomes).toHaveLength(4);
+    expect(jevOutcomes).toEqual(Array(4).fill({ model: 'jev-latest' }));
     for (const id of concurrentIds) {
       const row = db
         .prepare('SELECT jev_score FROM articles WHERE id = ?')
