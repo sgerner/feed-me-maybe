@@ -1,3 +1,4 @@
+import { buildPinnedSearchHref } from '#lib/search-query.ts';
 import {
   buildCategoryStreamHref,
   getActiveArticleSort,
@@ -102,10 +103,7 @@ function buildSavedSearchHref(search: {
   query: string;
   sort: 'relevance' | 'recent';
 }): string {
-  const params = new URLSearchParams();
-  params.set('q', search.query);
-  params.set('sort', search.sort);
-  return `/search?${params.toString()}`;
+  return buildPinnedSearchHref(search);
 }
 
 export function buildQuickJumpItems(options: {

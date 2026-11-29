@@ -39,6 +39,10 @@
     toggleSidebarCategoryOpen,
     withPreservedArticleSort,
   } from '#lib/utils/sidebar-state.ts';
+  import {
+    buildPinnedSearchQuery,
+    findActiveSavedSearchId,
+  } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
   import {
@@ -675,50 +679,22 @@
 
   const pinnedSearches = $derived(data.pinnedSearches || []);
 
-  function canonicalizeSearchQuery(raw: string): string {
-    const tokens = raw.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-    const remaining: string[] = [];
-    let primaryFilter: string | null = null;
-    for (const token of tokens) {
-      if (token.startsWith('"') && token.endsWith('"')) {
-        remaining.push(token);
-        continue;
-      }
-      const match = token.match(/^is:(unread|saved|read|hidden|rejected)$/i);
-      if (match && primaryFilter === null) {
-        primaryFilter = `is:${match[1].toLowerCase()}`;
-        continue;
-      }
-      remaining.push(token);
-    }
-    return [...remaining, ...(primaryFilter ? [primaryFilter] : [])]
-      .join(' ')
-      .trim();
-  }
-
   function savedSearchHref(search: {
     query: string;
     sort: 'relevance' | 'recent';
   }): string {
     const params = new SvelteURLSearchParams();
-    params.set('q', search.query);
+    params.set('q', buildPinnedSearchQuery(search.query));
     params.set('sort', search.sort);
     return `/search?${params.toString()}`;
   }
 
   const activePinnedSearchId = $derived.by(() => {
     if (page.url.pathname !== '/search') return null;
-    const rawQuery = (page.url.searchParams.get('q') || '').trim();
-    if (!rawQuery) return null;
-    const currentQuery = canonicalizeSearchQuery(rawQuery);
-    const currentSort =
-      page.url.searchParams.get('sort') === 'recent' ? 'recent' : 'relevance';
-    const matched = pinnedSearches.find(
-      (search) =>
-        search.sort === currentSort &&
-        canonicalizeSearchQuery(search.query) === currentQuery,
-    );
-    return matched?.id ?? null;
+    return findActiveSavedSearchId(pinnedSearches, {
+      query: page.url.searchParams.get('q') || '',
+      sort: page.url.searchParams.get('sort'),
+    });
   });
 
   function isCurrentNavItem(
