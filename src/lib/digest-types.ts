@@ -1,5 +1,6 @@
 export type DigestArticle = {
   id: string;
+  feed_id: string;
   url: string;
   title: string;
   feed_title: string | null;
@@ -118,7 +119,7 @@ export type WeeklyDigestResult<TArticle = DigestArticle> = WeeklyDigestStats & {
   themes: Array<WeeklyDigestTheme<TArticle>>;
   topStories: Array<WeeklyDigestStory<TArticle>>;
   missedStories: Array<WeeklyDigestStory<TArticle>>;
-  activeFeeds: Array<{ title: string; count: number }>;
+  activeFeeds: Array<{ feedId: string; title: string; count: number }>;
   allArticles: TArticle[];
   totalPages: number;
   limit: number;
