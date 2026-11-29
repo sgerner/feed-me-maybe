@@ -41,6 +41,10 @@
 
 <script lang="ts">
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import {
+    closeDisclosureMenu,
+    disclosureMenu,
+  } from '#lib/utils/disclosure-menu.ts';
   import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
   import { getContext, onMount, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
@@ -76,6 +80,11 @@
     validateStreamOrigin,
     type ReaderQueuePagination,
   } from '#lib/reader-queue.ts';
+  import {
+    isUnreadOnlyStream,
+    shouldRemoveArticleFromStream,
+    shouldRemoveOfflineUpdatedArticle,
+  } from '#lib/search-query.ts';
 
   type InteractionType = TriageAction;
   type ReactionType = 'thumbs_up' | 'unthumbs_up' | 'thumbs_down' | 'boost';
@@ -120,6 +129,7 @@
     onLiveArticlesAdded,
     onLiveArticleVisibilityChanged,
     onSnapshotCountDelta,
+    unreadOnly = false,
     savedOnly = false,
     feedbackMode = 'standard',
     emptyTitle,
@@ -144,6 +154,7 @@
       visible: boolean,
     ) => void;
     onSnapshotCountDelta?: (delta: number) => void;
+    unreadOnly?: boolean;
     savedOnly?: boolean;
     feedbackMode?: 'standard' | 'boost';
     emptyTitle?: string;
@@ -156,6 +167,15 @@
   const openCachedArticle =
     getContext<(article: OfflineArticle) => Promise<void>>('openCachedArticle');
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
+  const isUnreadOnlyView = $derived(
+    isUnreadOnlyStream({
+      unreadOnly,
+      savedOnly,
+      feedbackMode,
+      pathname: pageStore.url.pathname,
+      loadMoreSearchParams,
+    }),
+  );
 
   const totalFeedsCount = $derived(
     Number(pageStore.data.totalFeeds ?? (pageStore.data.feeds?.length || 0)),
@@ -266,10 +286,7 @@
     next: { read: boolean; hidden: boolean },
   ): boolean {
     if (savedOnly || isBoostReview) return false;
-    const unreadOnly =
-      loadMoreSearchParams.unread === '1' ||
-      pageStore.url.pathname === '/inbox';
-    if (unreadOnly && next.read && !target.read) return true;
+    if (isUnreadOnlyView && next.read && !target.read) return true;
     if (next.hidden && !target.hidden) return true;
     return false;
   }
@@ -290,9 +307,25 @@
             articleId: article.id,
             type: 'read',
           });
-          articles = articles.map((item: Article) =>
-            item.id === article.id ? { ...item, read: true } : item,
-          );
+          if (isUnreadOnlyView) {
+            const wasPresent = articles.some(
+              (item: Article) => item.id === article.id,
+            );
+            articles = articles.filter(
+              (item: Article) => item.id !== article.id,
+            );
+            if (wasPresent) {
+              if (liveOnlyArticleIds.has(article.id)) {
+                onLiveArticleVisibilityChanged?.(article.id, false);
+              } else {
+                onSnapshotCountDelta?.(-1);
+              }
+            }
+          } else {
+            articles = articles.map((item: Article) =>
+              item.id === article.id ? { ...item, read: true } : item,
+            );
+          }
         }
       } catch {
         addToast('Could not queue this article as read', 'error');
@@ -777,11 +810,10 @@
     const visibleArticleIds = needsVisibilityContext
       ? getVisibleArticleContext(articleId)
       : undefined;
-    const shouldRemove =
-      (type === 'unsave' && savedOnly) ||
-      (!savedOnly &&
-        (type === 'hide' || type === 'thumbs_down' || type === 'boost')) ||
-      (type === 'read' && pageStore.url.pathname === '/inbox');
+    const shouldRemove = shouldRemoveArticleFromStream(type, {
+      unreadOnly: isUnreadOnlyView,
+      savedOnly,
+    });
     const previousRead = previousArticle?.read;
     const previousReaction = previousArticle
       ? {
@@ -1019,17 +1051,6 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && !e.defaultPrevented) {
-      const openMenu = document.querySelector<HTMLDetailsElement>(
-        '[data-article-overflow][open]',
-      );
-      if (openMenu) {
-        e.preventDefault();
-        openMenu.open = false;
-        return;
-      }
-    }
-
     const key = e.key.toLowerCase();
     if (
       !canTriggerSingleKeyShortcut(e, {
@@ -1233,7 +1254,6 @@
         limit: 150,
         savedOnly,
       });
-      const unreadOnly = loadMoreSearchParams.unread === '1';
       const seen = new SvelteSet(
         articles.map((article: Article) => article.id),
       );
@@ -1241,7 +1261,7 @@
         if (seen.has(article.id)) return false;
         if (!savedOnly && !matchesOfflineVisibility(article)) return false;
         if (feedId && article.feed_id !== feedId) return false;
-        if (unreadOnly && article.read === true) return false;
+        if (isUnreadOnlyView && article.read === true) return false;
         seen.add(article.id);
         return true;
       });
@@ -1269,11 +1289,9 @@
         excludeIds: existingIds,
       });
 
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-          ? AbortSignal.timeout(12_000)
-          : undefined;
-      const res = await fetch(url.toString(), signal ? { signal } : undefined);
+      const res = await fetch(url.toString(), {
+        signal: AbortSignal.timeout(12_000),
+      });
       if (res.ok) {
         const data = await res.json();
         if (data.articles.length === 0) {
@@ -1362,11 +1380,12 @@
       }
       for (const id of ids) url.searchParams.append('id', id);
 
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
-          : controller.signal;
-      const response = await fetch(url.toString(), { signal });
+      const response = await fetch(url.toString(), {
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(12_000),
+        ]),
+      });
       if (liveUpdatesDisposed || requestPaginationKey !== buildPaginationKey())
         return;
       if (!response.ok)
@@ -1475,13 +1494,23 @@
     const handleOfflineArticleUpdated = (event: Event) => {
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
       if (!updated?.id) return;
-      const isInbox = pageStore.url.pathname === '/inbox';
       if (
-        (!savedOnly && (updated.hidden || updated.thumbs_down)) ||
-        (savedOnly && !updated.saved) ||
-        (isInbox && updated.read)
+        shouldRemoveOfflineUpdatedArticle(updated, {
+          unreadOnly: isUnreadOnlyView,
+          savedOnly,
+        })
       ) {
+        const wasPresent = articles.some(
+          (item: Article) => item.id === updated.id,
+        );
         articles = articles.filter((item: Article) => item.id !== updated.id);
+        if (wasPresent) {
+          if (liveOnlyArticleIds.has(updated.id)) {
+            onLiveArticleVisibilityChanged?.(updated.id, false);
+          } else {
+            onSnapshotCountDelta?.(-1);
+          }
+        }
       } else {
         articles = articles.map((item: Article) =>
           item.id === updated.id
@@ -1515,15 +1544,6 @@
       syncShortcutPreference,
     );
     window.addEventListener('keydown', handleKeydown);
-    const onDocumentPointerDown = (event: PointerEvent) => {
-      const target = event.target as Element | null;
-      if (!target?.closest('[data-article-overflow]')) {
-        document
-          .querySelectorAll<HTMLDetailsElement>('[data-article-overflow]')
-          .forEach((menu) => (menu.open = false));
-      }
-    };
-    document.addEventListener('pointerdown', onDocumentPointerDown);
     scrollContainerEl = document.querySelector('main');
 
     const isOfflineFallback =
@@ -1595,15 +1615,10 @@
             limit: fetchLimit,
             excludeIds: articles.map((article: Article) => article.id),
           });
-          const signal =
-            typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-              ? AbortSignal.timeout(12_000)
-              : undefined;
           try {
-            const res = await fetch(
-              url.toString(),
-              signal ? { signal } : undefined,
-            );
+            const res = await fetch(url.toString(), {
+              signal: AbortSignal.timeout(12_000),
+            });
             if (res.ok) {
               const data = await res.json();
               const seen = new SvelteSet(
@@ -1664,7 +1679,6 @@
         syncShortcutPreference,
       );
       window.removeEventListener('keydown', handleKeydown);
-      document.removeEventListener('pointerdown', onDocumentPointerDown);
       if (scrollContainerEl) {
         scrollContainerEl.removeEventListener('scroll', onScroll);
       }
@@ -2289,6 +2303,9 @@
                 <details
                   class="pointer-events-auto relative"
                   data-article-overflow
+                  use:disclosureMenu={{
+                    groupSelector: '[data-article-overflow]',
+                  }}
                 >
                   <summary
                     class="card-action-btn list-none"
@@ -2320,9 +2337,7 @@
                       aria-label="Hide {article.title}"
                       disabled={isPending}
                       onclick={(e) => {
-                        (e.currentTarget as HTMLElement)
-                          .closest('details')
-                          ?.removeAttribute('open');
+                        closeDisclosureMenu(e.currentTarget);
                         interact(article.id, 'hide');
                       }}
                     >
@@ -2348,9 +2363,7 @@
                       class="article-menu-item"
                       aria-label="Share {article.title}"
                       onclick={(e) => {
-                        (e.currentTarget as HTMLElement)
-                          .closest('details')
-                          ?.removeAttribute('open');
+                        closeDisclosureMenu(e.currentTarget);
                         void shareArticle(article);
                       }}
                     >
@@ -2386,9 +2399,7 @@
                         : 'Mark as read (m)'}
                       disabled={isPending}
                       onclick={(e) => {
-                        (e.currentTarget as HTMLElement)
-                          .closest('details')
-                          ?.removeAttribute('open');
+                        closeDisclosureMenu(e.currentTarget);
                         interact(article.id, article.read ? 'unread' : 'read');
                       }}
                     >

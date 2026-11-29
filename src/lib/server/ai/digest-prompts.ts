@@ -126,17 +126,3 @@ export function buildWeeklyDigestPromptResult(
     includedArticleIds,
   };
 }
-
-export function buildWeeklyDigestPrompt(
-  windowStartLabel: string,
-  windowEndLabel: string,
-  articles: WeeklyDigestArticleContext[],
-  eligibleArticleCount = articles.length,
-): string {
-  return buildWeeklyDigestPromptResult(
-    windowStartLabel,
-    windowEndLabel,
-    articles,
-    eligibleArticleCount,
-  ).prompt;
-}
