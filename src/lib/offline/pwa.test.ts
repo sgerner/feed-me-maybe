@@ -66,32 +66,54 @@ describe('offline PWA contract', () => {
       resolve(root, 'static/offline.html'),
       'utf8',
     );
+    const offlineScript = readFileSync(
+      resolve(root, 'static/offline.js'),
+      'utf8',
+    );
+    const hooksServer = readFileSync(
+      resolve(root, 'src/hooks.server.ts'),
+      'utf8',
+    );
+    const tsconfig = JSON.parse(
+      readFileSync(resolve(root, 'tsconfig.json'), 'utf8'),
+    ) as { include?: string[] };
     const appHtml = readFileSync(resolve(root, 'src/app.html'), 'utf8');
 
     expect(appHtml).toContain('%sveltekit.assets%/registerSW.js');
-    expect(offlinePage).toContain("'feed-me-maybe-offline'");
-    expect(offlinePage).toContain("get('active-scope')");
-    expect(offlinePage).toContain('item.scope === scope');
-    expect(offlinePage).toContain('heading.textContent = article.title');
+    expect(offlinePage).toContain('<script src="/offline.js"></script>');
+    expect(offlinePage).not.toContain('openDatabase');
     expect(offlinePage).toContain('<a href="/">All</a>');
     expect(offlinePage).toContain('<a href="/inbox">Unread</a>');
     expect(offlinePage).toContain('<a href="/search">Search</a>');
     expect(offlinePage).toContain('<a href="/saved">Saved</a>');
     expect(offlinePage).toContain('<a href="/digest">Briefing</a>');
-    expect(offlinePage).toContain('queueOfflineAction');
+
+    expect(hooksServer).toContain("pathname === '/offline.js'");
+    expect(tsconfig.include).toContain('static/**/*.js');
+
+    expect(offlineScript).toContain("'feed-me-maybe-offline'");
+    expect(offlineScript).toContain("get('active-scope')");
+    expect(offlineScript).toContain('item.scope === scope');
+    expect(offlineScript).toContain('heading.textContent = article.title');
+    expect(offlineScript).toContain('queueOfflineAction');
   });
 
-  it('guards worker replay while offline and wires automatic reconnect sync in offline.html', () => {
+  it('guards worker replay while offline and wires automatic reconnect sync in offline.js', () => {
     const serviceWorker = readFileSync(resolve(root, 'src/sw.ts'), 'utf8');
     const offlinePage = readFileSync(
       resolve(root, 'static/offline.html'),
       'utf8',
     );
+    const offlineScript = readFileSync(
+      resolve(root, 'static/offline.js'),
+      'utf8',
+    );
 
     expect(serviceWorker).toContain('self.navigator.onLine === false');
-    expect(offlinePage).toContain('feed-me-maybe-outbox-v1');
-    expect(offlinePage).toContain('FEED_ME_MAYBE_REPLAY_OUTBOX');
-    expect(offlinePage).toContain('FEED_ME_MAYBE_OUTBOX_RESULT');
+    expect(offlinePage).toContain('<script src="/offline.js"></script>');
+    expect(offlineScript).toContain('feed-me-maybe-outbox-v1');
+    expect(offlineScript).toContain('FEED_ME_MAYBE_REPLAY_OUTBOX');
+    expect(offlineScript).toContain('FEED_ME_MAYBE_OUTBOX_RESULT');
   });
 
   it('queues an action in offline.html while disconnected and replays outbox automatically on online', async () => {
@@ -99,12 +121,18 @@ describe('offline PWA contract', () => {
       resolve(root, 'static/offline.html'),
       'utf8',
     );
+    const scriptContent = readFileSync(
+      resolve(root, 'static/offline.js'),
+      'utf8',
+    );
     const { window, document } = parseHTML(offlineHtml);
     for (const link of document.querySelectorAll('a[href]')) {
       const raw = link.getAttribute('href') || '/';
       link.setAttribute('href', new URL(raw, 'http://localhost').toString());
     }
-    const scriptContent = document.querySelector('script')?.textContent ?? '';
+    expect(document.querySelector('script')?.getAttribute('src')).toBe(
+      '/offline.js',
+    );
     expect(scriptContent.length).toBeGreaterThan(0);
 
     // Lightweight IndexedDB v1 shim for offline.html
@@ -314,8 +342,12 @@ describe('offline PWA contract', () => {
       URL,
       URLSearchParams,
       DOMParser: window.DOMParser,
+      Element: window.Element,
       HTMLElement: window.HTMLElement,
+      HTMLAnchorElement: window.HTMLAnchorElement,
+      HTMLInputElement: window.HTMLInputElement,
       Node: window.Node,
+      AbortSignal,
       fetch: vi.fn(),
       setTimeout,
       clearTimeout,
