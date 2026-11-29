@@ -1,4 +1,5 @@
 import type { RequestHandler } from './$types';
+import { readPrivateEnv } from '#lib/server/env.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import {
@@ -40,7 +41,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
   const proxyBaseUrl = getConfiguredProxyBaseUrl();
   const userAgent =
-    process.env.REDDIT_USER_AGENT || 'web:feed-me-maybe:v1.0 (by /u/sgerner)';
+    readPrivateEnv('REDDIT_USER_AGENT')?.trim() ||
+    'web:feed-me-maybe:v1.0 (by /u/sgerner)';
 
   // Always use proxy for Reddit if available, regardless of what the client said,
   // because we know Reddit blocks most server IPs.
