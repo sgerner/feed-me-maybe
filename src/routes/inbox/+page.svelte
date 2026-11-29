@@ -5,6 +5,8 @@
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
+  import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import type { ArticleSort } from '#lib/constants/article-sort.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import { getCachedArticles } from '#lib/offline/index.ts';
@@ -165,32 +167,23 @@
 </svelte:head>
 
 <PullToRefresh onSync={handleSync} {syncing} mobileOnly>
-  <div
-    class="mb-3 flex flex-col gap-2 md:mb-6 md:flex-row md:items-end md:justify-between"
-  >
-    <div>
-      <p class="eyebrow text-primary-300">Unread</p>
-      <h1 class="section-title">
-        {data.category ? `${data.category} inbox` : 'Inbox'}
-      </h1>
-      <p class="section-subtitle">
-        {unreadCount} unread {unreadCount === 1 ? 'story' : 'stories'}.
-      </p>
-    </div>
-    <div
-      class="-mx-3 flex flex-wrap items-center justify-between gap-2 border-b px-3 md:mx-0 md:border-0 md:px-0"
-      style="border-color: color-mix(in oklch, var(--color-surface-100) 8%, transparent);"
-    >
-      <ArticleSortPills
-        sort={currentSort}
-        ariaLabel="Sort unread stories"
-        replace
-      />
+  <StreamHeader
+    eyebrow="Unread"
+    title={data.category ? `${data.category} inbox` : 'Inbox'}
+    subtitle={`${unreadCount} unread ${unreadCount === 1 ? 'story' : 'stories'}.`}
+  />
+  <FeedToolbar>
+    <ArticleSortPills
+      sort={currentSort}
+      ariaLabel="Sort unread stories"
+      replace
+    />
+    {#snippet actions()}
       <a href={unreadSearchHref} class="btn preset-tonal no-underline"
         >Search unread</a
       >
-    </div>
-  </div>
+    {/snippet}
+  </FeedToolbar>
 
   {#key `${data.category}:${currentSort}`}
     <ArticleList

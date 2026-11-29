@@ -21,11 +21,14 @@
   } from '#lib/reader-queue.ts';
   import {
     EMPTY_DIGEST,
+    EMPTY_DIGEST_INCLUSION_COUNTS,
     inferDigestSynthesisStatus,
     type DigestArticle,
     type WeeklyDigestResult as WeeklyDigest,
     type WeeklyDigestStory as DigestStory,
   } from '#lib/digest-types.ts';
+
+  const INCLUDED_PAGE_SIZE = 60;
 
   type RankedStory = DigestStory & {
     section: string;
@@ -41,10 +44,13 @@
   let selectedDays = $state(7);
   let showAll = $state(false);
   let allQuery = $state('');
+  let activeFeedId = $state<string | null>(null);
+  let activeFeedTitle = $state('');
   let activeClusterFilter = $state<{
     title: string;
     articleIds: string[];
   } | null>(null);
+  let includedPagination = $state({ key: '', pages: 1 });
   let requestId = 0;
   let abortController: AbortController | null = null;
   let usingCachedFallback = $state(false);
@@ -87,6 +93,7 @@
     event: MouseEvent,
     article: {
       id: string;
+      feed_id?: string | null;
       url: string;
       title: string;
       feed_title?: string | null;
@@ -118,6 +125,7 @@
       await openCachedArticle(
         found ?? {
           id: article.id,
+          ...(article.feed_id ? { feed_id: article.feed_id } : {}),
           url: article.url,
           title: article.title,
           feed_title: article.feed_title ?? null,
@@ -178,8 +186,26 @@
     rankedStories.map((story) => story.article.id),
   );
 
+  function formatFeedTitle(
+    value: string | null | undefined,
+    fallback = 'Unknown feed',
+  ): string {
+    return value?.trim() || fallback;
+  }
+
+  const activeFeedLabel = $derived.by(() => {
+    if (!activeFeedId) return '';
+    const matched = digest.activeFeeds.find(
+      (feed) => feed.feedId === activeFeedId,
+    );
+    return formatFeedTitle(matched?.title || activeFeedTitle);
+  });
+
   const isAllListVisible = $derived(
-    showAll || allQuery.trim().length > 0 || activeClusterFilter !== null,
+    showAll ||
+      allQuery.trim().length > 0 ||
+      activeClusterFilter !== null ||
+      activeFeedId !== null,
   );
 
   const filteredAllArticles = $derived.by(() => {
@@ -190,6 +216,9 @@
 
     return digest.allArticles.filter((article) => {
       if (clusterIds && !clusterIds.has(article.id)) return false;
+      if (activeFeedId !== null && article.feed_id !== activeFeedId) {
+        return false;
+      }
       if (!query) return true;
       return `${article.title} ${article.feed_title || ''}`
         .toLowerCase()
@@ -200,6 +229,39 @@
   const filteredAllArticleIds = $derived(
     filteredAllArticles.map((article) => article.id),
   );
+
+  const includedSliceKey = $derived(
+    `${selectedDays}\u0000${isAllListVisible ? '1' : '0'}\u0000${allQuery}\u0000${activeFeedId ?? ''}\u0000${activeClusterFilter ? `${activeClusterFilter.title}:${activeClusterFilter.articleIds.join(',')}` : ''}`,
+  );
+
+  const visibleIncludedLimit = $derived(
+    (includedPagination.key === includedSliceKey
+      ? includedPagination.pages
+      : 1) * INCLUDED_PAGE_SIZE,
+  );
+
+  const visibleAllArticles = $derived(
+    filteredAllArticles.slice(0, visibleIncludedLimit),
+  );
+
+  const remainingIncludedCount = $derived(
+    Math.max(0, filteredAllArticles.length - visibleAllArticles.length),
+  );
+
+  function resetIncludedPagination() {
+    includedPagination = { key: '', pages: 1 };
+  }
+
+  function showMoreIncludedArticles() {
+    const currentPages =
+      includedPagination.key === includedSliceKey
+        ? includedPagination.pages
+        : 1;
+    includedPagination = {
+      key: includedSliceKey,
+      pages: currentPages + 1,
+    };
+  }
 
   function isTrue(value: boolean | number | undefined): boolean {
     return value === true || value === 1;
@@ -230,10 +292,19 @@
   }
 
   function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
+    const activeFeeds = (data.activeFeeds || []).map((feed, index) => ({
+      ...feed,
+      title: formatFeedTitle(feed.title, 'Unknown Feed'),
+      feedId:
+        typeof feed.feedId === 'string' && feed.feedId.trim().length > 0
+          ? feed.feedId
+          : `${feed.title}-${index}`,
+    }));
     const synthesisStatus = inferDigestSynthesisStatus(data);
     if (data.briefing) {
       return {
         ...data,
+        activeFeeds,
         aiEnabled: Boolean(data.aiEnabled),
         aiGenerated: Boolean(data.aiGenerated),
         synthesisStatus,
@@ -241,6 +312,7 @@
     }
     return {
       ...data,
+      activeFeeds,
       aiEnabled: Boolean(data.aiEnabled),
       aiGenerated: Boolean(data.aiGenerated),
       synthesisStatus,
@@ -252,15 +324,19 @@
         whatChanged: [],
         uncertainty: [],
       },
-      inclusionCounts: data.inclusionCounts || EMPTY_DIGEST.inclusionCounts,
+      inclusionCounts: data.inclusionCounts || {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+      },
       allArticles: data.allArticles || [],
       history: data.history || [],
-      clusters: data.clusters || [],
       deduplicatedArticles: data.deduplicatedArticles || data.totalArticles,
     };
   }
 
   function filterByCluster(story: DigestStory) {
+    resetIncludedPagination();
+    activeFeedId = null;
+    activeFeedTitle = '';
     activeClusterFilter = {
       title: story.article.title,
       articleIds:
@@ -274,17 +350,37 @@
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
-  function filterBySource(feedTitle: string) {
+  function filterBySource(
+    feedId: string | null | undefined,
+    feedTitle = 'Unknown feed',
+  ) {
+    resetIncludedPagination();
     activeClusterFilter = null;
-    allQuery = feedTitle;
+    if (typeof feedId === 'string' && feedId.trim().length > 0) {
+      activeFeedId = feedId;
+      activeFeedTitle = formatFeedTitle(feedTitle);
+    } else {
+      activeFeedId = null;
+      activeFeedTitle = '';
+      allQuery = formatFeedTitle(feedTitle);
+    }
     showAll = true;
     document
       .getElementById('all-included')
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
+  function clearSourceFilter() {
+    resetIncludedPagination();
+    activeFeedId = null;
+    activeFeedTitle = '';
+  }
+
   function clearIncludedFilters() {
+    resetIncludedPagination();
     activeClusterFilter = null;
+    activeFeedId = null;
+    activeFeedTitle = '';
     allQuery = '';
   }
 
@@ -315,9 +411,18 @@
         );
       const data = briefingFromLegacy((await res.json()) as WeeklyDigest);
       if (currentRequest !== requestId) return;
+      const nextDays = data.windowDays || selectedDays;
+      if (data.synthesisStatus !== 'empty' && data.totalArticles > 0) {
+        void cacheDigest(offlineScope(), {
+          id: `briefing-${nextDays}-${data.generatedAt}`,
+          generatedAt: data.generatedAt,
+          payload: data as unknown as OfflineJsonValue,
+        }).catch(() => undefined);
+      }
       usingCachedFallback = false;
+      resetIncludedPagination();
       digest = data;
-      selectedDays = data.windowDays || selectedDays;
+      selectedDays = nextDays;
       hasLoaded = true;
       if (data.synthesisStatus === 'empty' || data.totalArticles === 0) {
         statusAnnouncement =
@@ -334,13 +439,6 @@
         statusAnnouncement = `AI briefing ready. ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
       } else {
         statusAnnouncement = `Heuristic briefing ready (AI disabled). ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
-      }
-      if (data.synthesisStatus !== 'empty' && data.totalArticles > 0) {
-        void cacheDigest(offlineScope(), {
-          id: `briefing-${data.windowDays || selectedDays}-${data.generatedAt}`,
-          generatedAt: data.generatedAt,
-          payload: JSON.parse(JSON.stringify(data)) as OfflineJsonValue,
-        }).catch(() => undefined);
       }
     } catch (err) {
       if (abortController?.signal.aborted) return;
@@ -360,6 +458,7 @@
         }) ??
         cached[0];
       if (cachedBriefing) {
+        resetIncludedPagination();
         digest = briefingFromLegacy(
           cachedBriefing.payload as unknown as WeeklyDigest,
         );
@@ -389,6 +488,7 @@
     void loadDigest({ force: true });
   }
   function handleWindowChange(event: Event) {
+    resetIncludedPagination();
     selectedDays =
       Number((event.currentTarget as HTMLSelectElement).value) || 7;
     void loadDigest();
@@ -707,13 +807,15 @@
                         ><span>·</span><button
                           type="button"
                           class="inline-flex min-h-6 items-center rounded px-1.5 py-0.5 text-left transition hover:bg-surface-200/10 hover:text-primary-200"
-                          aria-label="Filter included stories by source {story
-                            .article.feed_title || 'Unknown feed'}"
+                          aria-label="Filter included stories by source {formatFeedTitle(
+                            story.article.feed_title,
+                          )}"
                           onclick={() =>
                             filterBySource(
-                              story.article.feed_title || 'Unknown feed',
+                              story.article.feed_id,
+                              formatFeedTitle(story.article.feed_title),
                             )}
-                          >{story.article.feed_title || 'Unknown feed'}</button
+                          >{formatFeedTitle(story.article.feed_title)}</button
                         ><span>·</span><span
                           >{timeAgo(articleDate(story.article))}</span
                         ><span
@@ -852,14 +954,21 @@
               >
             </summary>
             <div class="mt-4 max-h-72 space-y-1.5 overflow-y-auto pr-1">
-              {#each digest.activeFeeds as feed (feed.title)}
+              {#each digest.activeFeeds as feed (feed.feedId)}
                 <button
                   type="button"
-                  class="flex min-h-7 w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-sm transition hover:bg-surface-200/10"
+                  class="flex min-h-7 w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-sm transition hover:bg-surface-200/10 {activeFeedId ===
+                  feed.feedId
+                    ? 'bg-primary-500/15 text-primary-200'
+                    : ''}"
+                  aria-pressed={activeFeedId === feed.feedId}
                   aria-label="Filter included stories by source {feed.title} ({feed.count} stories)"
-                  onclick={() => filterBySource(feed.title)}
+                  onclick={() => filterBySource(feed.feedId, feed.title)}
                 >
-                  <span class="truncate text-surface-200">{feed.title}</span
+                  <span
+                    class="truncate {activeFeedId === feed.feedId
+                      ? 'font-medium text-primary-200'
+                      : 'text-surface-200'}">{feed.title}</span
                   ><span
                     class="flex-none rounded-full bg-surface-200/10 px-2 py-0.5 text-xs text-surface-300"
                     >{feed.count}</span
@@ -935,12 +1044,14 @@
               placeholder="Filter stories"
               bind:value={allQuery}
               oninput={() => {
+                resetIncludedPagination();
                 if (allQuery.trim().length > 0) showAll = true;
               }}
             /><button
               type="button"
               class="btn preset-outlined-surface-300-700"
               onclick={() => {
+                resetIncludedPagination();
                 if (isAllListVisible) {
                   showAll = false;
                   clearIncludedFilters();
@@ -954,7 +1065,7 @@
             >
           </div>
         </div>
-        {#if activeClusterFilter || allQuery.trim()}
+        {#if activeClusterFilter || activeFeedId || allQuery.trim()}
           <div
             class="mt-4 flex flex-wrap items-center gap-2 text-xs text-surface-300"
           >
@@ -965,6 +1076,17 @@
                 Cluster: {activeClusterFilter.title} ({activeClusterFilter
                   .articleIds.length})
               </span>
+            {/if}
+            {#if activeFeedId}
+              <button
+                type="button"
+                class="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-secondary-500/15 px-3 py-1 text-secondary-300 transition hover:bg-secondary-500/25"
+                aria-label="Remove source filter {activeFeedLabel}"
+                onclick={clearSourceFilter}
+              >
+                <span>Source: {activeFeedLabel}</span>
+                <span aria-hidden="true">×</span>
+              </button>
             {/if}
             {#if allQuery.trim()}
               <span
@@ -983,7 +1105,7 @@
           </div>
         {/if}
         {#if isAllListVisible}<div class="mt-5 grid gap-2 md:grid-cols-2">
-            {#each filteredAllArticles as article (article.id)}<article
+            {#each visibleAllArticles as article (article.id)}<article
                 class="flex items-start gap-3 rounded-xl border border-surface-200/10 bg-surface-900/20 p-3"
               >
                 <div class="min-w-0 flex-1">
@@ -1002,7 +1124,7 @@
                   <div
                     class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-surface-500"
                   >
-                    <span>{article.feed_title || 'Unknown feed'}</span><span
+                    <span>{formatFeedTitle(article.feed_title)}</span><span
                       >·</span
                     ><span>{timeAgo(articleDate(article))}</span
                     >{#if isTrue(article.read)}<span class="text-surface-300"
@@ -1023,6 +1145,21 @@
                 >
               </article>{/each}
           </div>
+          {#if remainingIncludedCount > 0}<div
+              class="mt-5 flex flex-col items-center justify-between gap-3 rounded-xl border border-surface-200/10 bg-surface-900/20 px-4 py-3 sm:flex-row"
+            >
+              <p class="text-xs text-surface-300">
+                Showing {visibleAllArticles.length} of {filteredAllArticles.length}
+                stories
+              </p>
+              <button
+                type="button"
+                class="btn preset-outlined-surface-300-700"
+                onclick={showMoreIncludedArticles}
+              >
+                Show {Math.min(INCLUDED_PAGE_SIZE, remainingIncludedCount)} more
+              </button>
+            </div>{/if}
           {#if filteredAllArticles.length === 0}<p
               class="mt-5 rounded-xl border border-dashed border-surface-200/15 p-5 text-sm text-surface-300"
             >
