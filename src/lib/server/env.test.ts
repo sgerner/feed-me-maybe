@@ -11,6 +11,7 @@ const REPO_ROOT = resolve(import.meta.dirname, '../../..');
 const ALL_PRIVATE_KEYS: PrivateEnvKey[] = [
   'APP_PASSWORD',
   'APP_SECRET',
+  'COOKIE_SECURE',
   'DATABASE_URL',
   'JEV_API_KEY',
   'JEV_API_KEY_FILE',
@@ -114,8 +115,9 @@ describe('private environment configuration and guarded loader', () => {
     expect(readPrivateEnv('JEV_API_KEY')).toBe('');
   });
 
-  it('applies runtime mutations immediately in password, proxy, and Reddit modules', async () => {
+  it('applies runtime mutations immediately in password, session, proxy, and Reddit modules', async () => {
     touchEnv('APP_PASSWORD', undefined);
+    touchEnv('COOKIE_SECURE', undefined);
     touchEnv('PROXY_BASE_URL', undefined);
     touchEnv('REDDIT_BASE_URL', undefined);
     touchEnv('REDDIT_USER_AGENT', undefined);
@@ -123,6 +125,7 @@ describe('private environment configuration and guarded loader', () => {
     vi.resetModules();
     vi.doMock('$app/env/private', () => ({
       APP_PASSWORD: 'dotenv-password',
+      COOKIE_SECURE: 'true',
       PROXY_BASE_URL: 'https://dotenv-proxy.example.workers.dev',
       REDDIT_BASE_URL: '',
       REDDIT_USER_AGENT: 'dotenv-agent/2.0',
@@ -130,13 +133,27 @@ describe('private environment configuration and guarded loader', () => {
 
     const { isPasswordSet, verifyPassword } =
       await import('./auth/password.ts');
+    const { shouldUseSecureCookies } = await import('./auth/session.ts');
     const { getConfiguredProxyBaseUrl } = await import('./proxy.ts');
 
     expect(isPasswordSet()).toBe(true);
     expect(verifyPassword('dotenv-password')).toBe(true);
+    expect(
+      shouldUseSecureCookies({ url: 'http://192.168.1.50:3000/login' }),
+    ).toBe(true);
     expect(getConfiguredProxyBaseUrl()).toBe(
       'https://dotenv-proxy.example.workers.dev/',
     );
+
+    touchEnv('COOKIE_SECURE', 'false');
+    expect(
+      shouldUseSecureCookies({ url: 'https://feed.example.com/login' }),
+    ).toBe(false);
+
+    touchEnv('COOKIE_SECURE', '');
+    expect(
+      shouldUseSecureCookies({ url: 'http://192.168.1.50:3000/login' }),
+    ).toBe(false);
 
     touchEnv('APP_PASSWORD', 'rotated-runtime-password');
     expect(verifyPassword('dotenv-password')).toBe(false);
@@ -236,6 +253,7 @@ describe('private environment configuration and guarded loader', () => {
         import { closeDb, getDb } from '#lib/server/db/index.ts';
         import { decrypt, encrypt } from '#lib/server/ai/crypto.ts';
         import { verifyPassword } from '#lib/server/auth/password.ts';
+        import { shouldUseSecureCookies } from '#lib/server/auth/session.ts';
         import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
         import { readPrivateEnv } from '#lib/server/env.ts';
         import { JEV_DECISION_QUESTIONS } from '#lib/server/ai/decision-input.ts';
@@ -249,6 +267,7 @@ describe('private environment configuration and guarded loader', () => {
           dbOpen: db.open,
           roundTrip,
           passwordOk: verifyPassword('cli-password'),
+          cookieSecure: shouldUseSecureCookies({ url: 'http://192.168.1.50:3000/login' }),
           proxyUrl: getConfiguredProxyBaseUrl(),
           redditUserAgent: readPrivateEnv('REDDIT_USER_AGENT'),
           hasWouldOpenQuestion: Boolean(JEV_DECISION_QUESTIONS.would_open),
@@ -264,6 +283,7 @@ describe('private environment configuration and guarded loader', () => {
         DATABASE_URL: dbPath,
         APP_SECRET: 'standalone-cli-secret-at-least-32-chars',
         APP_PASSWORD: 'cli-password',
+        COOKIE_SECURE: 'true',
         PROXY_BASE_URL: 'https://cli-proxy.example.workers.dev',
         REDDIT_USER_AGENT: 'cli:feed-me-maybe:v1.0',
       };
@@ -287,6 +307,7 @@ describe('private environment configuration and guarded loader', () => {
         dbOpen: true,
         roundTrip: 'standalone-secret-payload',
         passwordOk: true,
+        cookieSecure: true,
         proxyUrl: 'https://cli-proxy.example.workers.dev/',
         redditUserAgent: 'cli:feed-me-maybe:v1.0',
         hasWouldOpenQuestion: true,
