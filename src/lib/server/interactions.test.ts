@@ -548,21 +548,24 @@ describe('interaction side effects', () => {
         article: {
           hidden: number;
           ai_summary: string | null;
-          topics: string | null;
         };
       };
 
-      // Even after extraction and hide_on_open (hidden = 1), SSR keeps ready summary & topics
+      // Even after extraction and hide_on_open (hidden = 1), SSR keeps ready summary & DB keeps topics
       expect(loaded.article.hidden).toBe(1);
       expect(loaded.article.ai_summary).toBe('Preserved SSR summary');
-      expect(loaded.article.topics).toBe('["distributed","sqlite"]');
       expect(
         db
           .prepare(
-            'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+            'SELECT summary, topics, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
           )
           .get('art-ssr-ready'),
-      ).toEqual({ analysis_status: 'ready', processed_at: null });
+      ).toEqual({
+        summary: 'Preserved SSR summary',
+        topics: '["distributed","sqlite"]',
+        analysis_status: 'ready',
+        processed_at: null,
+      });
 
       // Reloading SSR again still shows the preserved ready metadata while ai_process is queued
       const reloaded = (await load({
@@ -572,11 +575,9 @@ describe('interaction side effects', () => {
       } as never)) as {
         article: {
           ai_summary: string | null;
-          topics: string | null;
         };
       };
       expect(reloaded.article.ai_summary).toBe('Preserved SSR summary');
-      expect(reloaded.article.topics).toBe('["distributed","sqlite"]');
 
       // recordInteraction save & unhide also queue ai_process
       recordInteraction('art-int-save', 'save');
