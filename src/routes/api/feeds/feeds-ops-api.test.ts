@@ -514,6 +514,44 @@ describe('feed settings, refresh, and batch APIs', () => {
         )
         .all(),
     ).toEqual([]);
+
+    // Re-enabling via PATCH and batch enable restores refresh entries when prior backfill completed
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+       VALUES ('done-bf-d1', 'jev_process', 'completed', ?, 1, 4, ?, ?),
+              ('done-bf-d2', 'jev_process', 'completed', ?, 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-d1', backfill: true }),
+      now,
+      now,
+      JSON.stringify({ articleId: 'art-d2', backfill: true }),
+      now,
+      now,
+    );
+
+    const reEnableOne = await PATCH(
+      requestEvent('PATCH', { enabled: true }, { id: 'disable-one' }),
+    );
+    expect(reEnableOne.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT article_id FROM ranking_refresh_queue WHERE article_id = 'art-d1'",
+        )
+        .all(),
+    ).toEqual([{ article_id: 'art-d1' }]);
+
+    const reEnableTwo = await batchPost(
+      requestEvent('POST', { feedIds: ['disable-two'], action: 'enable' }),
+    );
+    expect(reEnableTwo.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT article_id FROM ranking_refresh_queue WHERE article_id = 'art-d2'",
+        )
+        .all(),
+    ).toEqual([{ article_id: 'art-d2' }]);
   });
 
   it('validates and saves fetch_full_text and css_selector in PATCH /api/feeds/[id] and cancels queued crawl jobs on disable, clear, or delete', async () => {
@@ -1344,6 +1382,61 @@ describe('feed settings, refresh, and batch APIs', () => {
         css_selector: 'article.story-body',
         use_proxy: 1,
       },
+    ]);
+
+    // Pausing and resuming without selector skips full/crawled provenance, while resuming with a new selector re-crawls under the new settings
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
+       VALUES ('feed-resume-origin', 'https://resume-origin.example/rss', 'Resume Origin', 0, 1, '', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+       VALUES
+         ('resume-stub', 'feed-resume-origin', 'https://resume-origin.example/1', 'Resume Stub', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?),
+         ('resume-full', 'feed-resume-origin', 'https://resume-origin.example/2', 'Resume Full', 'Short', '<p>Full inline body</p>', 'full', 0, ?, ?, ?),
+         ('resume-crawled', 'feed-resume-origin', 'https://resume-origin.example/3', 'Resume Crawled', 'Short', '<p>Already crawled body</p>', 'crawled', 0, ?, ?, ?)`,
+    ).run(now, now, now, now - 1, now - 1, now - 1, now - 2, now - 2, now - 2);
+
+    const resumeNoSelector = await PATCH(
+      requestEvent('PATCH', { enabled: true }, { id: 'feed-resume-origin' }),
+    );
+    expect(resumeNoSelector.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id
+           FROM jobs
+           WHERE type = 'article_crawl' AND status = 'queued'
+             AND json_extract(payload, '$.feedId') = 'feed-resume-origin'`,
+        )
+        .all(),
+    ).toEqual([{ article_id: 'resume-stub' }]);
+
+    await PATCH(
+      requestEvent('PATCH', { enabled: false }, { id: 'feed-resume-origin' }),
+    );
+    const resumeWithSelector = await PATCH(
+      requestEvent(
+        'PATCH',
+        { enabled: true, css_selector: 'main.article-content' },
+        { id: 'feed-resume-origin' },
+      ),
+    );
+    expect(resumeWithSelector.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id,
+                  json_extract(payload, '$.cssSelector') AS css_selector
+           FROM jobs
+           WHERE type = 'article_crawl' AND status = 'queued'
+             AND json_extract(payload, '$.feedId') = 'feed-resume-origin'
+           ORDER BY article_id ASC`,
+        )
+        .all(),
+    ).toEqual([
+      { article_id: 'resume-full', css_selector: 'main.article-content' },
+      { article_id: 'resume-stub', css_selector: 'main.article-content' },
     ]);
   });
 });

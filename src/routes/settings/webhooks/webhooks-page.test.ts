@@ -1,0 +1,694 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseHTML } from 'linkedom';
+import { compile } from 'svelte/compiler';
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+
+interface WebhookFixture {
+  id: string;
+  name: string;
+  url: string;
+  has_secret: boolean;
+  events: string[];
+  enabled: boolean;
+  last_error: string | null;
+}
+
+interface SvelteClientApi {
+  mount: (
+    component: unknown,
+    options: { target: Element; props?: Record<string, unknown> },
+  ) => Record<string, unknown>;
+  unmount: (component: Record<string, unknown>) => Promise<void> | void;
+  flushSync: (fn?: () => void) => void;
+  tick: () => Promise<void>;
+  settled: () => Promise<void>;
+}
+
+const mockFetchWithCsrf = vi.fn();
+const mockRefreshAll = vi.fn(async () => undefined);
+const mockAddToast = vi.fn();
+
+let domDocument: Document;
+let domWindow: Window & typeof globalThis;
+let focusedElement: Element | null = null;
+let compiledWarnings: unknown[] = [];
+let svelteClient: SvelteClientApi;
+let svelteInternal: { proxy: <T>(value: T) => T };
+let WebhooksPage: unknown;
+let mountedInstance: Record<string, unknown> | null = null;
+
+function stubDomGlobals() {
+  const winRecord = domWindow as unknown as Record<string, unknown>;
+  const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
+  for (const key of [
+    'window',
+    'document',
+    'navigator',
+    'Node',
+    'Element',
+    'HTMLElement',
+    'HTMLAudioElement',
+    'HTMLButtonElement',
+    'HTMLDivElement',
+    'HTMLFormElement',
+    'HTMLImageElement',
+    'HTMLInputElement',
+    'HTMLMediaElement',
+    'HTMLOptGroupElement',
+    'HTMLOptionElement',
+    'HTMLScriptElement',
+    'HTMLSelectElement',
+    'HTMLSourceElement',
+    'HTMLStyleElement',
+    'HTMLTemplateElement',
+    'HTMLTextAreaElement',
+    'HTMLVideoElement',
+    'SVGGElement',
+    'MutationObserver',
+    'Text',
+    'Comment',
+    'DocumentFragment',
+    'Event',
+    'CustomEvent',
+  ]) {
+    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
+  }
+
+  if (typeof globalThis.requestAnimationFrame !== 'function') {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    );
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+  }
+}
+
+function createFixtures(): WebhookFixture[] {
+  return [
+    {
+      id: 'hook-1',
+      name: 'Research Sync',
+      url: 'https://example.com/webhooks/research',
+      has_secret: true,
+      events: ['article.saved'],
+      enabled: true,
+      last_error: null,
+    },
+    {
+      id: 'hook-2',
+      name: 'Read Tracker',
+      url: 'https://example.com/webhooks/read',
+      has_secret: false,
+      events: ['article.read', 'article.thumbs_up'],
+      enabled: true,
+      last_error: null,
+    },
+  ];
+}
+
+beforeAll(async () => {
+  const parsed = parseHTML(
+    '<!doctype html><html><head></head><body></body></html>',
+  );
+  domWindow = parsed.window as unknown as Window & typeof globalThis;
+  domDocument = parsed.document as unknown as Document;
+
+  const winRecord = domWindow as unknown as Record<string, unknown>;
+  stubDomGlobals();
+
+  // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
+  // the registered EventTarget, breaking Svelte 5's `handle_event_propagation`.
+  const patchEventTarget = (proto: EventTarget) => {
+    const origAdd = proto.addEventListener;
+    const origRemove = proto.removeEventListener;
+    const perTargetListeners = new WeakMap<
+      EventTarget,
+      WeakMap<EventListenerOrEventListenerObject, EventListener>
+    >();
+    proto.addEventListener = function (type, listener, options) {
+      if (!listener) return;
+      let targetMap = perTargetListeners.get(this);
+      if (!targetMap) {
+        targetMap = new WeakMap();
+        perTargetListeners.set(this, targetMap);
+      }
+      let wrapped = targetMap.get(listener);
+      if (!wrapped) {
+        wrapped = (ev: Event) => {
+          if (typeof listener === 'function') {
+            return listener.call(this, ev);
+          }
+          return listener.handleEvent.call(listener, ev);
+        };
+        targetMap.set(listener, wrapped);
+      }
+      return origAdd.call(this, type, wrapped, options);
+    };
+    proto.removeEventListener = function (type, listener, options) {
+      if (!listener) return;
+      const wrapped =
+        perTargetListeners.get(this)?.get(listener) ??
+        (listener as EventListener);
+      return origRemove.call(this, type, wrapped, options);
+    };
+  };
+  patchEventTarget(
+    Object.getPrototypeOf(
+      (winRecord.Node as { prototype: object }).prototype,
+    ) as EventTarget,
+  );
+
+  const nodeProto = (winRecord.Node as { prototype: object }).prototype;
+  const findSubclassGetter = (instance: object, prop: string) => {
+    let proto = Object.getPrototypeOf(instance);
+    while (proto && proto !== nodeProto) {
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      if (desc?.get) return desc.get;
+      proto = Object.getPrototypeOf(proto);
+    }
+    return null;
+  };
+  for (const prop of ['firstChild', 'nextSibling'] as const) {
+    const baseGetter = Object.getOwnPropertyDescriptor(nodeProto, prop)?.get;
+    if (baseGetter) {
+      Object.defineProperty(nodeProto, prop, {
+        configurable: true,
+        get() {
+          const getter = findSubclassGetter(this, prop);
+          return getter ? getter.call(this) : baseGetter.call(this);
+        },
+      });
+    }
+  }
+
+  const htmlProto = (
+    winRecord.HTMLElement as {
+      prototype: { focus?: () => void; blur?: () => void };
+    }
+  ).prototype;
+  const setFocusedElement = (element: Element | null) => {
+    focusedElement = element;
+  };
+  htmlProto.focus = function (this: Element) {
+    if (!domDocument.contains(this)) return;
+    if ((this as HTMLButtonElement).disabled) return;
+    setFocusedElement(this);
+  };
+  htmlProto.blur = function (this: Element) {
+    if (focusedElement === this) {
+      focusedElement = null;
+    }
+  };
+  Object.defineProperty(domDocument, 'activeElement', {
+    configurable: true,
+    get() {
+      if (focusedElement && domDocument.contains(focusedElement)) {
+        return focusedElement;
+      }
+      return domDocument.body;
+    },
+  });
+
+  const initOpsPkg = 'svelte/internal/init-operations';
+  const disclosePkg = 'svelte/internal/disclose-version';
+  const internalClientPkg = 'svelte/internal/client';
+  await import(/* @vite-ignore */ initOpsPkg);
+  await import(/* @vite-ignore */ disclosePkg);
+  svelteInternal = (await import(
+    /* @vite-ignore */ internalClientPkg
+  )) as unknown as { proxy: <T>(value: T) => T };
+  svelteClient = (await import(
+    /* @vite-ignore */ pathToFileURL(
+      path.resolve('node_modules/svelte/src/index-client.js'),
+    ).href
+  )) as unknown as SvelteClientApi;
+
+  const source = fs.readFileSync(
+    new URL('./+page.svelte', import.meta.url),
+    'utf8',
+  );
+  const compiled = compile(source, {
+    generate: 'client',
+    filename: '+page.svelte',
+    css: 'external',
+  });
+  compiledWarnings = compiled.warnings;
+
+  const fnMatch = compiled.js.code.match(
+    /export default function\s+([A-Za-z0-9_$]+)/,
+  );
+  const fnName = fnMatch?.[1] ?? '_page';
+  const executableBody = `${compiled.js.code
+    .replace(/^import\s+[^;]+;\s*$/gm, '')
+    .replace(/export default function\s+/, 'function ')}\nreturn ${fnName};`;
+
+  const factory = new Function(
+    '$',
+    'refreshAll',
+    'tick',
+    'addToast',
+    'fly',
+    'fetchWithCsrf',
+    executableBody,
+  );
+  WebhooksPage = factory(
+    svelteInternal,
+    mockRefreshAll,
+    svelteClient.tick,
+    mockAddToast,
+    () => ({ duration: 0 }),
+    mockFetchWithCsrf,
+  );
+});
+
+beforeEach(() => {
+  stubDomGlobals();
+  vi.clearAllMocks();
+  mockRefreshAll.mockImplementation(async () => undefined);
+  focusedElement = null;
+  domDocument.body.innerHTML = '';
+});
+
+afterEach(async () => {
+  if (mountedInstance) {
+    await svelteClient.unmount(mountedInstance);
+    mountedInstance = null;
+  }
+  focusedElement = null;
+  domDocument.body.innerHTML = '';
+});
+
+function renderPage(webhooks: WebhookFixture[] = createFixtures()) {
+  const target = domDocument.createElement('div');
+  domDocument.body.appendChild(target);
+  const props = svelteInternal.proxy({
+    data: { webhooks },
+  });
+  mountedInstance = svelteClient.mount(WebhooksPage, { target, props });
+  svelteClient.flushSync();
+  return { target, props };
+}
+
+async function flushUi() {
+  svelteClient.flushSync();
+  await svelteClient.tick();
+  await svelteClient.settled();
+  svelteClient.flushSync();
+}
+
+function clickElement(element: Element) {
+  element.dispatchEvent(
+    new domWindow.Event('click', { bubbles: true, cancelable: true }),
+  );
+  svelteClient.flushSync();
+}
+
+function setInputValue(input: HTMLInputElement, value: string) {
+  input.value = value;
+  input.dispatchEvent(new domWindow.Event('input', { bubbles: true }));
+  input.dispatchEvent(new domWindow.Event('change', { bubbles: true }));
+  svelteClient.flushSync();
+}
+
+function toggleCheckbox(checkbox: HTMLInputElement, checked: boolean) {
+  checkbox.checked = checked;
+  checkbox.dispatchEvent(new domWindow.Event('change', { bubbles: true }));
+  svelteClient.flushSync();
+}
+
+function pressEscape(target: EventTarget) {
+  const event = Object.assign(
+    new domWindow.Event('keydown', { bubbles: true, cancelable: true }),
+    { key: 'Escape' },
+  );
+  target.dispatchEvent(event);
+  return event;
+}
+
+function getEditFormInputs(form: HTMLElement) {
+  const nameInput = form.querySelector(
+    'input[type="text"]',
+  ) as HTMLInputElement;
+  const urlInput = form.querySelector('input[type="url"]') as HTMLInputElement;
+  const secretInput = form.querySelector(
+    'input[type="password"]',
+  ) as HTMLInputElement;
+  const checkboxes = Array.from(
+    form.querySelectorAll('input[type="checkbox"]'),
+  ) as HTMLInputElement[];
+  return { nameInput, urlInput, secretInput, checkboxes };
+}
+
+describe('settings webhooks page disclosure and focus management', () => {
+  it('compiles cleanly and wires aria-expanded, aria-controls, form region label, and name input id', async () => {
+    expect(compiledWarnings).toEqual([]);
+    renderPage();
+
+    const trigger1 = domDocument.getElementById(
+      'webhook-edit-trigger-hook-1',
+    ) as HTMLButtonElement;
+    const trigger2 = domDocument.getElementById(
+      'webhook-edit-trigger-hook-2',
+    ) as HTMLButtonElement;
+
+    expect(trigger1).toBeTruthy();
+    expect(trigger1.getAttribute('aria-expanded')).toBe('false');
+    expect(trigger1.getAttribute('aria-controls')).toBe(
+      'webhook-edit-form-hook-1',
+    );
+    expect(trigger1.getAttribute('aria-label')).toBe(
+      'Edit webhook Research Sync',
+    );
+    expect(trigger2.getAttribute('aria-expanded')).toBe('false');
+    expect(trigger2.getAttribute('aria-controls')).toBe(
+      'webhook-edit-form-hook-2',
+    );
+    expect(domDocument.getElementById('webhook-edit-form-hook-1')).toBeNull();
+
+    trigger1.focus();
+    clickElement(trigger1);
+    await flushUi();
+
+    expect(trigger1.getAttribute('aria-expanded')).toBe('true');
+    expect(trigger2.getAttribute('aria-expanded')).toBe('false');
+
+    const form1 = domDocument.getElementById(
+      'webhook-edit-form-hook-1',
+    ) as HTMLFormElement;
+    expect(form1).toBeTruthy();
+    expect(form1.getAttribute('aria-label')).toBe('Edit webhook Research Sync');
+
+    const nameInput = domDocument.getElementById(
+      'edit-hook-name-hook-1',
+    ) as HTMLInputElement;
+    expect(nameInput).toBeTruthy();
+    expect(domDocument.activeElement).toBe(nameInput);
+  });
+
+  it('toggles collapse via Edit while preserving all four edited draft fields', async () => {
+    renderPage();
+
+    const trigger1 = domDocument.getElementById(
+      'webhook-edit-trigger-hook-1',
+    ) as HTMLButtonElement;
+    trigger1.focus();
+    clickElement(trigger1);
+    await flushUi();
+
+    const form1 = domDocument.getElementById(
+      'webhook-edit-form-hook-1',
+    ) as HTMLElement;
+    const { nameInput, urlInput, secretInput, checkboxes } =
+      getEditFormInputs(form1);
+
+    setInputValue(nameInput, 'Draft Research Hook');
+    setInputValue(urlInput, 'https://draft.example.com/hook-1');
+    setInputValue(secretInput, 'rotated-secret-123');
+    const ingestedCheckbox = checkboxes.find(
+      (cb) => cb.value === 'article.ingested',
+    )!;
+    toggleCheckbox(ingestedCheckbox, true);
+
+    // Re-clicking Edit collapses the disclosure and returns focus to trigger
+    clickElement(trigger1);
+    await flushUi();
+
+    expect(trigger1.getAttribute('aria-expanded')).toBe('false');
+    expect(domDocument.getElementById('webhook-edit-form-hook-1')).toBeNull();
+    expect(domDocument.activeElement).toBe(trigger1);
+
+    // Re-opening Edit restores all four edited draft fields and focuses Name
+    clickElement(trigger1);
+    await flushUi();
+
+    expect(trigger1.getAttribute('aria-expanded')).toBe('true');
+    const reopenedForm = domDocument.getElementById(
+      'webhook-edit-form-hook-1',
+    ) as HTMLElement;
+    const reopened = getEditFormInputs(reopenedForm);
+
+    expect(domDocument.activeElement).toBe(reopened.nameInput);
+    expect(reopened.nameInput.value).toBe('Draft Research Hook');
+    expect(reopened.urlInput.value).toBe('https://draft.example.com/hook-1');
+    expect(reopened.secretInput.value).toBe('rotated-secret-123');
+    expect(
+      reopened.checkboxes.filter((cb) => cb.checked).map((cb) => cb.value),
+    ).toEqual(['article.saved', 'article.ingested']);
+  });
+
+  it('caches drafts per row across switches and resets only the cancelled row on Cancel', async () => {
+    renderPage();
+
+    const trigger1 = domDocument.getElementById(
+      'webhook-edit-trigger-hook-1',
+    ) as HTMLButtonElement;
+    const trigger2 = domDocument.getElementById(
+      'webhook-edit-trigger-hook-2',
+    ) as HTMLButtonElement;
+
+    // Edit hook-1
+    clickElement(trigger1);
+    await flushUi();
+    const inputs1 = getEditFormInputs(
+      domDocument.getElementById('webhook-edit-form-hook-1')!,
+    );
+    setInputValue(inputs1.nameInput, 'Unsaved Hook 1');
+    setInputValue(inputs1.urlInput, 'https://example.com/unsaved-1');
+    setInputValue(inputs1.secretInput, 'secret-one');
+
+    // Switch directly to hook-2
+    clickElement(trigger2);
+    await flushUi();
+
+    expect(trigger1.getAttribute('aria-expanded')).toBe('false');
+    expect(trigger2.getAttribute('aria-expanded')).toBe('true');
+    expect(domDocument.getElementById('webhook-edit-form-hook-1')).toBeNull();
+
+    const form2 = domDocument.getElementById('webhook-edit-form-hook-2')!;
+    const inputs2 = getEditFormInputs(form2);
+    expect(domDocument.activeElement).toBe(inputs2.nameInput);
+    expect(inputs2.nameInput.value).toBe('Read Tracker');
+
+    setInputValue(inputs2.nameInput, 'Unsaved Hook 2');
+
+    // Switch back to hook-1: hook-1 draft is intact
+    clickElement(trigger1);
+    await flushUi();
+    const restored1 = getEditFormInputs(
+      domDocument.getElementById('webhook-edit-form-hook-1')!,
+    );
+    expect(domDocument.activeElement).toBe(restored1.nameInput);
+    expect(restored1.nameInput.value).toBe('Unsaved Hook 1');
+    expect(restored1.urlInput.value).toBe('https://example.com/unsaved-1');
+    expect(restored1.secretInput.value).toBe('secret-one');
+
+    // Click Cancel on hook-1: clears hook-1 draft and focuses hook-1 Edit trigger
+    const cancelButton = Array.from(
+      domDocument
+        .getElementById('webhook-edit-form-hook-1')!
+        .querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Cancel') as HTMLButtonElement;
+    cancelButton.focus();
+    clickElement(cancelButton);
+    await flushUi();
+
+    expect(trigger1.getAttribute('aria-expanded')).toBe('false');
+    expect(domDocument.getElementById('webhook-edit-form-hook-1')).toBeNull();
+    expect(domDocument.activeElement).toBe(trigger1);
+
+    // Reopen hook-1: reset to server values
+    clickElement(trigger1);
+    await flushUi();
+    const reset1 = getEditFormInputs(
+      domDocument.getElementById('webhook-edit-form-hook-1')!,
+    );
+    expect(reset1.nameInput.value).toBe('Research Sync');
+    expect(reset1.urlInput.value).toBe('https://example.com/webhooks/research');
+    expect(reset1.secretInput.value).toBe('');
+
+    // Switch to hook-2: hook-2's draft is still cached
+    clickElement(trigger2);
+    await flushUi();
+    const restored2 = getEditFormInputs(
+      domDocument.getElementById('webhook-edit-form-hook-2')!,
+    );
+    expect(restored2.nameInput.value).toBe('Unsaved Hook 2');
+  });
+
+  it('closes on Escape with focus restored and draft preserved, but stays open while editSaving is true', async () => {
+    renderPage();
+
+    const trigger1 = domDocument.getElementById(
+      'webhook-edit-trigger-hook-1',
+    ) as HTMLButtonElement;
+    clickElement(trigger1);
+    await flushUi();
+
+    const form1 = domDocument.getElementById(
+      'webhook-edit-form-hook-1',
+    ) as HTMLFormElement;
+    const inputs1 = getEditFormInputs(form1);
+    setInputValue(inputs1.nameInput, 'Escaped Draft');
+
+    // Escape closes form, moves focus to trigger, and keeps draft
+    pressEscape(inputs1.nameInput);
+    await flushUi();
+
+    expect(trigger1.getAttribute('aria-expanded')).toBe('false');
+    expect(domDocument.getElementById('webhook-edit-form-hook-1')).toBeNull();
+    expect(domDocument.activeElement).toBe(trigger1);
+
+    // Reopen to verify draft persisted, then submit a slow PATCH
+    clickElement(trigger1);
+    await flushUi();
+    const reopenedForm = domDocument.getElementById(
+      'webhook-edit-form-hook-1',
+    ) as HTMLFormElement;
+    const reopenedInputs = getEditFormInputs(reopenedForm);
+    expect(reopenedInputs.nameInput.value).toBe('Escaped Draft');
+
+    let resolvePatch!: (res: Response) => void;
+    mockFetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvePatch = resolve;
+        }),
+    );
+
+    reopenedForm.dispatchEvent(
+      new domWindow.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+
+    // Pressing Escape while editSaving is true keeps form open
+    pressEscape(reopenedInputs.nameInput);
+    await flushUi();
+
+    expect(trigger1.getAttribute('aria-expanded')).toBe('true');
+    expect(domDocument.getElementById('webhook-edit-form-hook-1')).toBeTruthy();
+
+    // Finish PATCH request: closes form, clears draft, and focuses trigger
+    resolvePatch(Response.json({ ok: true }));
+    await flushUi();
+
+    expect(mockFetchWithCsrf).toHaveBeenCalledWith(
+      '/api/webhooks/hook-1',
+      expect.objectContaining({ method: 'PATCH' }),
+    );
+    expect(mockRefreshAll).toHaveBeenCalledOnce();
+    expect(trigger1.getAttribute('aria-expanded')).toBe('false');
+    expect(domDocument.getElementById('webhook-edit-form-hook-1')).toBeNull();
+    expect(domDocument.activeElement).toBe(trigger1);
+
+    // Reopening after Save changes loadshook values (draft cleared)
+    clickElement(trigger1);
+    await flushUi();
+    const afterSaveInputs = getEditFormInputs(
+      domDocument.getElementById('webhook-edit-form-hook-1')!,
+    );
+    expect(afterSaveInputs.nameInput.value).toBe('Research Sync');
+  });
+
+  it('collapses open editor while keeping draft on promptDelete and deletes stale drafts on confirmDelete', async () => {
+    const { props } = renderPage();
+
+    const trigger1 = domDocument.getElementById(
+      'webhook-edit-trigger-hook-1',
+    ) as HTMLButtonElement;
+    clickElement(trigger1);
+    await flushUi();
+
+    const inputs1 = getEditFormInputs(
+      domDocument.getElementById('webhook-edit-form-hook-1')!,
+    );
+    setInputValue(inputs1.nameInput, 'Draft Before Delete Prompt');
+
+    const deleteTrigger1 = domDocument.querySelector(
+      '[data-webhook-delete="hook-1"]',
+    ) as HTMLButtonElement;
+    clickElement(deleteTrigger1);
+    await flushUi();
+
+    // Editor collapsed and focus moved to Confirm delete button
+    expect(trigger1.getAttribute('aria-expanded')).toBe('false');
+    expect(domDocument.getElementById('webhook-edit-form-hook-1')).toBeNull();
+    const confirmDeleteBtn = domDocument.querySelector(
+      '[data-webhook-confirm-delete="hook-1"]',
+    ) as HTMLButtonElement;
+    expect(confirmDeleteBtn).toBeTruthy();
+    expect(domDocument.activeElement).toBe(confirmDeleteBtn);
+
+    // Cancel delete and reopen Edit: draft is still preserved
+    const cancelDeleteBtn = domDocument.querySelector(
+      'button[aria-label="Cancel delete webhook Research Sync"]',
+    ) as HTMLButtonElement;
+    clickElement(cancelDeleteBtn);
+    await flushUi();
+
+    clickElement(trigger1);
+    await flushUi();
+    expect(
+      getEditFormInputs(domDocument.getElementById('webhook-edit-form-hook-1')!)
+        .nameInput.value,
+    ).toBe('Draft Before Delete Prompt');
+
+    // Prompt delete again and confirm deletion: deletes stale draft
+    const deleteTriggerAgain = domDocument.querySelector(
+      '[data-webhook-delete="hook-1"]',
+    ) as HTMLButtonElement;
+    clickElement(deleteTriggerAgain);
+    await flushUi();
+
+    mockFetchWithCsrf.mockResolvedValueOnce(Response.json({ ok: true }));
+    mockRefreshAll.mockImplementationOnce(async () => {
+      props.data.webhooks = props.data.webhooks.filter(
+        (h) => h.id !== 'hook-1',
+      );
+    });
+
+    const confirmDeleteAgain = domDocument.querySelector(
+      '[data-webhook-confirm-delete="hook-1"]',
+    ) as HTMLButtonElement;
+    clickElement(confirmDeleteAgain);
+    await flushUi();
+
+    expect(mockFetchWithCsrf).toHaveBeenCalledWith('/api/webhooks/hook-1', {
+      method: 'DELETE',
+    });
+
+    // Re-add a webhook with id hook-1 to verify stale draft was cleared
+    props.data.webhooks = [
+      {
+        id: 'hook-1',
+        name: 'Fresh Server Name',
+        url: 'https://example.com/fresh',
+        has_secret: false,
+        events: ['article.saved'],
+        enabled: true,
+        last_error: null,
+      },
+      ...props.data.webhooks,
+    ];
+    await flushUi();
+
+    const freshTrigger1 = domDocument.getElementById(
+      'webhook-edit-trigger-hook-1',
+    ) as HTMLButtonElement;
+    clickElement(freshTrigger1);
+    await flushUi();
+
+    const freshInputs = getEditFormInputs(
+      domDocument.getElementById('webhook-edit-form-hook-1')!,
+    );
+    expect(freshInputs.nameInput.value).toBe('Fresh Server Name');
+  });
+});

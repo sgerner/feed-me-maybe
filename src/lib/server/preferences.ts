@@ -1518,11 +1518,18 @@ export function updateHeuristicScore(articleId: string): void {
 }
 
 /** Batch-recompute heuristic_score and combined_score for a set of articles. */
-export function updateHeuristicScores(articleIds: string[]): void {
+export function updateHeuristicScores(
+  articleIds: string[],
+  options: { applyAutoHide?: boolean } = {},
+): void {
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return;
   if (uniqueIds.length === 1) {
-    updateHeuristicScore(uniqueIds[0]);
+    if (options.applyAutoHide) {
+      applyPreferenceModelToArticle(uniqueIds[0]);
+    } else {
+      updateHeuristicScore(uniqueIds[0]);
+    }
     return;
   }
 
@@ -1617,6 +1624,7 @@ export function updateHeuristicScores(articleIds: string[]): void {
     heuristicScore: number;
     combinedScore: number | null;
   }> = [];
+  const autoHideCandidateIds: string[] = [];
   for (const row of rows) {
     const features = featuresByArticle.get(row.id) || [];
     const preferenceState = computePreferenceStateFromFeatures(
@@ -1651,6 +1659,12 @@ export function updateHeuristicScores(articleIds: string[]): void {
       hasAiAnalysis: row.has_ai_analysis === 1,
     });
     updates.push({ id: row.id, heuristicScore, combinedScore });
+    if (
+      options.applyAutoHide &&
+      shouldAutoHideFromPreferenceState(preferenceState)
+    ) {
+      autoHideCandidateIds.push(row.id);
+    }
   }
 
   for (let offset = 0; offset < updates.length; offset += 200) {
@@ -1672,6 +1686,32 @@ export function updateHeuristicScores(articleIds: string[]): void {
        WHERE articles.id = scores.id`,
     ).run(...params);
   }
+
+  if (autoHideCandidateIds.length > 0) {
+    const markAutoHidden = db.prepare(
+      'UPDATE articles SET hidden = 1, hidden_at = COALESCE(hidden_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0',
+    );
+    const insertAutoHideInteraction = db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    );
+    for (const candidateId of autoHideCandidateIds) {
+      if (isArticleExemptFromAutoHide(candidateId)) continue;
+      const updated = markAutoHidden.run(now, now, candidateId);
+      if (updated.changes > 0) {
+        insertAutoHideInteraction.run(
+          crypto.randomUUID(),
+          candidateId,
+          'hide',
+          now,
+          '{"auto":true,"reason":"preference_model"}',
+        );
+      }
+    }
+  }
+}
+
+export function applyPreferenceModelToArticles(articleIds: string[]): void {
+  updateHeuristicScores(articleIds, { applyAutoHide: true });
 }
 
 export function rebuildArticleHeuristicScores(): number {
