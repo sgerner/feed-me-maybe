@@ -11,6 +11,10 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     throw error(401, 'Unauthorized');
   }
 
+  if (!url) {
+    return {};
+  }
+
   try {
     const query = parseDigestQuery(url);
     return getInitialDigestPageData(query);

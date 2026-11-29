@@ -57,7 +57,7 @@
     signature: string | null;
   };
 
-  let { data }: { data: WeeklyDigest } = $props();
+  let { data }: { data: Partial<WeeklyDigest> } = $props();
 
   const STANDARD_WINDOWS = [1, 3, 7, 14, 30];
 
@@ -133,9 +133,19 @@
     const days = data?.windowDays || query.days;
     const category = data?.category ?? query.category;
     const feedId = data?.feedId ?? query.feedId;
-    const signature = hasSnapshot ? data.signature : query.signature;
+    const signature =
+      hasSnapshot && data.signature ? data.signature : query.signature;
     return {
-      digest: data ? briefingFromLegacy(data) : EMPTY_DIGEST,
+      digest:
+        hasSnapshot && data?.headline !== undefined
+          ? briefingFromLegacy(data as WeeklyDigest)
+          : {
+              ...EMPTY_DIGEST,
+              windowDays: days,
+              category,
+              feedId,
+              signature: signature ?? '',
+            },
       hasSnapshot,
       days,
       category,
@@ -267,9 +277,7 @@
     const target = buildDigestHref(params);
     const current = `${pageStore.url.pathname}${pageStore.url.search}`;
     if (target !== current) {
-      void goto(target, { replaceState: true, reset: false }).catch(
-        () => undefined,
-      );
+      void goto(target, { replace: true, reset: false }).catch(() => undefined);
     }
   }
 
