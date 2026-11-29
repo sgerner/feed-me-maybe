@@ -106,4 +106,23 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
     );
     expect(messages).toHaveLength(0);
   });
+
+  it('scopes src/lib/utils/focus-trap.ts as a browser module allowing document and blocking Node globals', async () => {
+    const [fileResult] = await eslint.lintFiles([
+      'src/lib/utils/focus-trap.ts',
+    ]);
+    expect(fileResult.messages).toHaveLength(0);
+
+    const [nodeViolation] = await eslint.lintText(
+      'export const env = process.env.NODE_ENV;\n',
+      { filePath: 'src/lib/utils/focus-trap.ts' },
+    );
+    expect(
+      nodeViolation.messages.some(
+        (msg) =>
+          msg.ruleId === 'no-restricted-globals' &&
+          msg.message.includes("'process'"),
+      ),
+    ).toBe(true);
+  });
 });
