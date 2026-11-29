@@ -2000,7 +2000,7 @@
 
           <div
             use:bindCardBody={article}
-            class="article-card-body relative z-10 flex flex-1 cursor-pointer flex-col px-4 pt-3.5 md:px-5 md:pt-5"
+            class="article-card-body relative z-10 flex flex-1 cursor-pointer flex-col px-[var(--fmm-mobile-gutter)] pt-3.5 md:px-5 md:pt-5"
           >
             <div
               class="mb-2 flex flex-wrap items-center gap-2 text-xs"
@@ -2106,7 +2106,7 @@
           </div>
 
           <div
-            class="relative z-20 mt-auto flex items-center justify-end gap-0.5 px-4 pt-2 pb-2 md:gap-1 md:px-5 md:pt-4 md:pb-3.5"
+            class="relative z-20 mt-auto flex items-center justify-end gap-0.5 px-[var(--fmm-mobile-gutter)] pt-2 pb-2 md:gap-1 md:px-5 md:pt-4 md:pb-3.5"
           >
             {#if isBoostReview}
               <button
