@@ -86,8 +86,25 @@ async function fetchPage(
 
 const MAX_ROOT_HTML_TAG_LENGTH = 4096;
 
-function isHtmlWhitespace(ch: string): boolean {
-  return ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\f';
+function isHtmlWhitespace(ch: string): boolean;
+function isHtmlWhitespace(code: number): boolean;
+function isHtmlWhitespace(value: string | number): boolean {
+  if (typeof value === 'number') {
+    return (
+      value === 0x20 ||
+      value === 0x09 ||
+      value === 0x0a ||
+      value === 0x0c ||
+      value === 0x0d
+    );
+  }
+  return (
+    value === ' ' ||
+    value === '\n' ||
+    value === '\r' ||
+    value === '\t' ||
+    value === '\f'
+  );
 }
 
 function findRootHtmlTagStart(html: string): number {
@@ -408,16 +425,6 @@ function toAsciiLowerCase(value: string): string {
   }
   return value.replace(/[A-Z]/g, (ch) =>
     String.fromCharCode(ch.charCodeAt(0) + 32),
-  );
-}
-
-function isHtmlWhitespace(code: number): boolean {
-  return (
-    code === 0x20 ||
-    code === 0x09 ||
-    code === 0x0a ||
-    code === 0x0c ||
-    code === 0x0d
   );
 }
 
