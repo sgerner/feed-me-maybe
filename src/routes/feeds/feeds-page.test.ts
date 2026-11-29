@@ -43,6 +43,7 @@ type TestFeed = {
 type FeedsPageMocks = {
   refreshAll: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
+  importOpmlWithToasts: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   openAddFeed: ReturnType<typeof vi.fn>;
   hasShortcutModifiers: typeof hasShortcutModifiers;
@@ -367,6 +368,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const fly = () => ({ duration: 0 });',
         'export const refreshAll = (...args) => globalThis.__feedsPageTestMocks.refreshAll(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
+        'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
         'export const addToast = (...args) => globalThis.__feedsPageTestMocks.addToast(...args);',
         'export const hasShortcutModifiers = (...args) => globalThis.__feedsPageTestMocks.hasShortcutModifiers(...args);',
         'export const isModalTargetOrOpen = (...args) => globalThis.__feedsPageTestMocks.isModalTargetOrOpen(...args);',
@@ -423,6 +425,10 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         `from ${JSON.stringify(stubsUrl)}`,
       )
       .replace(
+        /from\s+['"]#lib\/feeds\.ts['"]/g,
+        `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
         /from\s+['"]#lib\/stores\/toast\.svelte\.ts['"]/g,
         `from ${JSON.stringify(stubsUrl)}`,
       )
@@ -458,6 +464,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         ok: true,
         json: async () => ({ updated: 1 }),
       }),
+      importOpmlWithToasts: vi.fn(),
       addToast: vi.fn(),
       openAddFeed: vi.fn(),
       hasShortcutModifiers,
