@@ -13,6 +13,7 @@
   import {
     canTriggerSingleKeyShortcut,
     getSingleKeyShortcutsEnabled,
+    isModalTargetOrOpen,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     countUserContentIds,
@@ -111,6 +112,7 @@
   let lightboxBackdropEl = $state<HTMLDivElement | null>(null);
   let lightboxPreviouslyFocused: HTMLElement | null = null;
   let readerMoreOpen = $state(false);
+  let readerMoreSummaryEl = $state<HTMLElement | null>(null);
   let readingProgress = $state(0);
   let fetchedContent = $state<string | null>(null);
   let fetchingContent = $state(false);
@@ -166,20 +168,6 @@
       programmaticScrollTarget = null;
       programmaticScrollTimer = null;
     }, timeoutMs);
-  }
-
-  function closeReaderMoreMenu(options: { focusSummary?: boolean } = {}): void {
-    readerMoreOpen = false;
-    if (typeof document !== 'undefined') {
-      const openMenu = document.querySelector<HTMLDetailsElement>(
-        '[data-reader-more][open]',
-      );
-      if (openMenu) {
-        closeDisclosureMenu(openMenu, {
-          focusSummary: options.focusSummary ?? true,
-        });
-      }
-    }
   }
 
   let readerQueue = $state<ReaderQueue | null>(null);
@@ -1017,7 +1005,7 @@
   }
 
   async function jumpToReaderOutline(): Promise<void> {
-    closeReaderMoreMenu({ focusSummary: false });
+    closeReaderMore({ focusSummary: false });
     if (!outlineOpen) {
       outlineOpen = true;
       await tick();
@@ -1219,6 +1207,19 @@
       return;
     }
 
+    const openMenu = document.querySelector<HTMLDetailsElement>(
+      '[data-reader-more][open]',
+    );
+    if (
+      event.key === 'Escape' &&
+      openMenu &&
+      !isModalTargetOrOpen(event.target)
+    ) {
+      event.preventDefault();
+      closeReaderMore();
+      return;
+    }
+
     if (!canTriggerSingleKeyShortcut(event)) return;
 
     if (
@@ -1283,6 +1284,20 @@
     }
   }
 
+  function closeReaderMore(options: { focusSummary?: boolean } = {}): void {
+    const target =
+      readerMoreSummaryEl ??
+      (typeof document !== 'undefined'
+        ? document.querySelector<HTMLDetailsElement>('[data-reader-more]')
+        : null);
+    closeDisclosureMenu(target, {
+      focusSummary: options.focusSummary,
+      onOpenChange: (open) => {
+        readerMoreOpen = open;
+      },
+    });
+    readerMoreOpen = false;
+  }
   async function interact(type: InteractionType) {
     if (pendingAction) return;
 
@@ -2417,6 +2432,7 @@
       }}
     >
       <summary
+        bind:this={readerMoreSummaryEl}
         class="reader-bar-btn"
         class:reader-bar-btn-open={readerMoreOpen}
         aria-label="More reader actions"
@@ -2446,10 +2462,7 @@
         aria-label="Additional reader controls"
         style="max-height: max(5rem, min(28rem, calc(100dvh - 6rem - env(safe-area-inset-top) - env(safe-area-inset-bottom)))); background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
       >
-        <div
-          class="flex items-center gap-1 border-r pr-1.5 mr-0.5"
-          style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
-        >
+        <div class="flex w-full items-center gap-1">
           <button
             type="button"
             class="action-btn min-h-11 flex-1 rounded-full px-3 {liked
@@ -2457,7 +2470,7 @@
               : ''}"
             disabled={Boolean(pendingAction) || reactionsLocked}
             onclick={() => {
-              closeReaderMoreMenu();
+              closeReaderMore();
               void interact('thumbs_up');
             }}
             aria-label={liked ? 'Remove like' : 'Like article'}
@@ -2486,7 +2499,7 @@
               : ''}"
             disabled={Boolean(pendingAction) || reactionsLocked}
             onclick={() => {
-              closeReaderMoreMenu();
+              closeReaderMore();
               void interact('thumbs_down');
             }}
             aria-label="Dislike and hide article"
@@ -2511,7 +2524,7 @@
         </div>
 
         {#if isReaderMode}
-          <div class="flex items-center gap-1 border-r border-white/10 pr-1.5">
+          <div class="flex w-full items-center gap-1">
             <button
               type="button"
               class="action-btn min-h-11 flex-1 rounded-full px-3"
@@ -2531,7 +2544,7 @@
           {#if hasOutline}
             <button
               type="button"
-              class="action-btn min-h-11 px-3 rounded-full"
+              class="action-btn min-h-11 w-full rounded-full px-3"
               onclick={() => void jumpToReaderOutline()}
               aria-controls="reader-outline-list"
               aria-label="Jump to outline"
@@ -2562,9 +2575,9 @@
 
           <button
             type="button"
-            class="action-btn min-h-11 px-3 rounded-full"
+            class="action-btn min-h-11 w-full rounded-full px-3"
             onclick={() => {
-              closeReaderMoreMenu();
+              closeReaderMore();
               speakArticle();
             }}
             aria-pressed={isSpeaking}
@@ -2596,8 +2609,8 @@
           href={sourceHref}
           target="_blank"
           rel="noopener noreferrer"
-          onclick={() => closeReaderMoreMenu()}
-          class="action-btn min-h-11 px-3 rounded-full no-underline hover:!text-primary-300"
+          class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
+          onclick={() => closeReaderMore()}
           aria-label={mode === 'archive'
             ? 'Open archived source'
             : 'Open original source'}
@@ -2628,12 +2641,12 @@
 
         <button
           type="button"
-          class="action-btn min-h-11 px-3 rounded-full !inline-flex {canRestore
+          class="action-btn min-h-11 w-full rounded-full px-3 !inline-flex {canRestore
             ? '!text-success-400 hover:!text-success-300'
             : 'hover:!text-error-400'}"
           disabled={Boolean(pendingAction)}
           onclick={() => {
-            closeReaderMoreMenu();
+            closeReaderMore();
             void interact('hide');
           }}
           aria-label={canRestore ? 'Restore article' : 'Hide article'}

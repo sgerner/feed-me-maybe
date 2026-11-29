@@ -22,6 +22,7 @@
   --fmm-mobile-gutter: 1rem;
   --fmm-reader-bar-height: 2.75rem;
   --fmm-reader-more-offset: 20.5rem;
+  --fmm-sidebar-width: 14rem;
   --fmm-focus-ring: color-mix(
     in oklch,
     var(--color-primary-300) 88%,
@@ -592,6 +593,10 @@ body {
   cursor: pointer;
 }
 
+.action-btn.rounded-full {
+  border-radius: 9999px;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .action-btn:hover {
     background: color-mix(in oklch, var(--color-primary-500) 14%, transparent);
@@ -749,21 +754,6 @@ body:has([data-reader-return-pill]) .app-toasts-reader {
   );
 }
 
-body:has([data-reader-more][open]) .app-toasts {
-  bottom: calc(
-    var(--fmm-reader-bar-height) + var(--fmm-reader-more-offset, 20.5rem) +
-      0.75rem + env(safe-area-inset-bottom)
-  );
-  max-height: max(
-    4rem,
-    calc(
-      100dvh - var(--fmm-reader-bar-height) -
-        var(--fmm-reader-more-offset, 20.5rem) - 1.5rem -
-        env(safe-area-inset-top) - env(safe-area-inset-bottom)
-    )
-  );
-}
-
 @media (hover: hover) and (pointer: fine) {
   .reader-bar-btn:hover:not(:disabled) {
     background: color-mix(in oklch, var(--color-surface-100) 10%, transparent);
@@ -803,6 +793,19 @@ body:has([data-reader-more][open]) .app-toasts {
     box-shadow: 0 12px 32px -8px rgb(0 0 0 / 55%);
   }
 
+  body:has(#app-sidebar) .reader-action-bar {
+    left: calc(50% + (var(--fmm-sidebar-width) / 2));
+    max-width: calc(100vw - var(--fmm-sidebar-width) - 2rem);
+  }
+
+  #reader-more-actions {
+    max-width: calc(100vw - 2rem);
+  }
+
+  body:has(#app-sidebar) #reader-more-actions {
+    max-width: calc(100vw - var(--fmm-sidebar-width) - 2rem);
+  }
+
   .reader-bar-divider {
     display: block;
     width: 1px;
@@ -833,22 +836,13 @@ body:has([data-reader-more][open]) .app-toasts {
     bottom: calc(var(--fmm-reader-bar-height) + 1.75rem);
   }
 
-  body:has([data-reader-return-pill]) .app-toasts-reader {
-    bottom: 1.25rem;
+  body:has(#app-sidebar) .reader-return-pill {
+    left: calc(50% + (var(--fmm-sidebar-width) / 2));
+    max-width: calc(100vw - var(--fmm-sidebar-width) - 2rem);
   }
 
-  body:has([data-reader-more][open]) .app-toasts {
-    bottom: calc(
-      var(--fmm-reader-bar-height) + var(--fmm-reader-more-offset, 20.5rem) +
-        1.75rem
-    );
-    max-height: max(
-      4rem,
-      calc(
-        100dvh - var(--fmm-reader-bar-height) -
-          var(--fmm-reader-more-offset, 20.5rem) - 2.5rem
-      )
-    );
+  body:has([data-reader-return-pill]) .app-toasts-reader {
+    bottom: 1.25rem;
   }
 }
 
@@ -1491,10 +1485,35 @@ main::-webkit-scrollbar-thumb,
   }
 }
 
+body:has([data-reader-more][open]) .app-toasts {
+  top: max(0.75rem, env(safe-area-inset-top));
+  bottom: auto;
+  max-height: max(
+    4rem,
+    calc(
+      100dvh - var(--fmm-reader-bar-height) -
+        var(--fmm-reader-more-offset, 20.5rem) - 1.5rem -
+        env(safe-area-inset-top) - env(safe-area-inset-bottom)
+    )
+  );
+}
+
 @media (min-width: 768px) {
   main {
     padding-top: max(2rem, env(safe-area-inset-top));
     padding-inline: 2rem;
+    padding-bottom: 2rem;
+  }
+
+  body:has([data-reader-more][open]) .app-toasts {
+    top: max(1.25rem, env(safe-area-inset-top));
+    max-height: max(
+      4rem,
+      calc(
+        100dvh - var(--fmm-reader-bar-height) -
+          var(--fmm-reader-more-offset, 20.5rem) - 2.5rem
+      )
+    );
   }
 }
 
