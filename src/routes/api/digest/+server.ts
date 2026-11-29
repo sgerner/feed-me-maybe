@@ -2,6 +2,7 @@ import type { RequestHandler } from './$types';
 import {
   getWeeklyDigestArticles,
   parseDigestQuery,
+  projectDigestResponse,
 } from '#lib/server/digest.ts';
 
 export const GET: RequestHandler = async ({ locals, url, request }) => {
@@ -15,7 +16,7 @@ export const GET: RequestHandler = async ({ locals, url, request }) => {
       ...query,
       signal: request.signal,
     });
-    return Response.json(digest);
+    return Response.json(projectDigestResponse(digest));
   } catch (err) {
     if (err instanceof Error && err.message.startsWith('days must be')) {
       return Response.json({ error: err.message }, { status: 400 });
