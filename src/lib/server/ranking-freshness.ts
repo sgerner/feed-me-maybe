@@ -39,6 +39,46 @@ export function getRankingFeedbackRevision(): number {
   return parseRevision(row?.value);
 }
 
+export function getLatestRankingFeedbackTimestamp(db = getDb()): number | null {
+  const row = db
+    .prepare(
+      `SELECT MAX(ts) AS latest_feedback_at FROM (
+         SELECT CASE
+           WHEN CAST(COALESCE(value, '0') AS INTEGER) > 0 THEN updated_at
+           ELSE NULL
+         END AS ts
+         FROM app_settings
+         WHERE key = ?
+         UNION ALL
+         SELECT MAX(last_reinforced) AS ts
+         FROM user_preference_memory
+         WHERE evidence_count > 0
+         UNION ALL
+         SELECT MAX(archived_at) AS ts
+         FROM user_preference_memory_archive
+         UNION ALL
+         SELECT MAX(timestamp) AS ts
+         FROM user_interactions
+         WHERE interaction_type IN (
+           'open', 'read', 'save', 'unsave', 'hide', 'unhide',
+           'thumbs_up', 'unthumbs_up', 'thumbs_down', 'boost',
+           'restore', 'unreject'
+         )
+           AND COALESCE(
+             json_extract(
+               CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+               '$.auto'
+             ),
+             0
+           ) = 0
+       )`,
+    )
+    .get(FEEDBACK_REVISION_SETTING) as
+    { latest_feedback_at: number | null } | undefined;
+  const ts = row?.latest_feedback_at;
+  return typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? ts : null;
+}
+
 function advanceRankingFeedbackRevision(now: number): number {
   const db = getDb();
   const row = db

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import type { PreferenceMemoryDelta } from './preferences';
 
@@ -643,6 +643,208 @@ describe('preference learning model', () => {
     expect(
       getDecayedStrength(remaining!.strength, remaining!.last_reinforced),
     ).toBeCloseTo(0.45 * 1.1, 3);
+  });
+
+  it('preserves text after unclosed delimiters and caps normalized authors at 4', async () => {
+    const { parseAuthors } = await import('./preferences');
+
+    expect(
+      parseAuthors(
+        'By Alice <alice@ex.com>, Bob (bob@ex.com) & Carol and Dave; Eve',
+      ),
+    ).toEqual(['alice', 'bob', 'carol', 'dave']);
+    expect(
+      parseAuthors('By <unclosed Alice, Bob & Carol and Dave; Eve'),
+    ).toEqual(['unclosed_alice', 'bob', 'carol', 'dave']);
+    expect(
+      parseAuthors(
+        'By (Editorial, Alice <alice@ex.com>, Bob (bob@ex.com) & Carol; Dave',
+      ),
+    ).toEqual(['editorial', 'alice', 'bob', 'carol']);
+    expect(
+      parseAuthors('By Alice (Staff Writer) <alice@ex.com>, Bob, and Carol'),
+    ).toEqual(['alice_staff_writer', 'bob', 'carol']);
+    expect(parseAuthors('By <alice@ex.com>')).toEqual([]);
+    expect(parseAuthors(`By Alice, ${'b'.repeat(600)}, Carol`)).not.toContain(
+      'carol',
+    );
+  });
+
+  it('parses adversarial (@, <@, and whitespace author runs in linear time via applyPreferenceModelToArticle and POST /api/feeds', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyPreferenceModelToArticle,
+      getPreferenceFeatureKeysForArticles,
+      parseAuthors,
+      updateHeuristicScores,
+      updatePreferenceMemoryFromInteraction,
+    } = await import('./preferences');
+    const { POST } = await import('../../routes/api/feeds/+server');
+
+    const db = getDb();
+    db.prepare('DELETE FROM user_preference_memory').run();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-redos', 'https://example.com/redos.xml', 'ReDoS', now, now);
+
+    db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, author, heuristic_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 50, ?, ?, ?)',
+    ).run(
+      'redos-seed',
+      'feed-redos',
+      'https://example.com/redos-seed',
+      'Seed article',
+      'Alice Example',
+      now,
+      now,
+      now,
+    );
+    updatePreferenceMemoryFromInteraction('redos-seed', 'boost');
+
+    const buildParenAuthor = (pairs: number) =>
+      `Alice Example, ${'(@'.repeat(pairs)}`;
+    const buildAngleAuthor = (pairs: number) =>
+      `Alice Example, ${'<@'.repeat(pairs)}`;
+    const buildSpaceAuthor = (spaces: number) =>
+      `Alice Example, ${' '.repeat(spaces)}Trailing`;
+
+    const cases = [
+      { id: 'redos-paren-300', author: buildParenAuthor(300) },
+      { id: 'redos-paren-1200', author: buildParenAuthor(1200) },
+      { id: 'redos-angle-300', author: buildAngleAuthor(300) },
+      { id: 'redos-angle-1200', author: buildAngleAuthor(1200) },
+      { id: 'redos-space-480', author: buildSpaceAuthor(480) },
+      { id: 'redos-space-2400', author: buildSpaceAuthor(2400) },
+    ];
+
+    for (const entry of cases) {
+      // Seed oversized authors directly in SQLite to also exercise substr(a.author, 1, 512)
+      db.prepare(
+        'INSERT OR REPLACE INTO articles (id, feed_id, url, title, author, heuristic_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 50, ?, ?, ?)',
+      ).run(
+        entry.id,
+        'feed-redos',
+        `https://example.com/${entry.id}`,
+        `Story ${entry.id}`,
+        entry.author,
+        now,
+        now,
+        now,
+      );
+
+      const start = performance.now();
+      expect(parseAuthors(entry.author)[0]).toContain('alice_example');
+      applyPreferenceModelToArticle(entry.id);
+      const elapsedMs = performance.now() - start;
+
+      expect(elapsedMs).toBeLessThan(50);
+
+      const scored = db
+        .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+        .get(entry.id) as { heuristic_score: number };
+      expect(scored.heuristic_score).toBeGreaterThan(50);
+    }
+
+    const featureStart = performance.now();
+    const featureMap = getPreferenceFeatureKeysForArticles(
+      cases.map((entry) => entry.id),
+    );
+    expect(performance.now() - featureStart).toBeLessThan(50);
+    expect(
+      featureMap.get('redos-paren-300')?.has('author|author:alice_example'),
+    ).toBe(true);
+    expect(
+      featureMap.get('redos-paren-1200')?.has('author|author:alice_example'),
+    ).toBe(true);
+
+    db.prepare(
+      `UPDATE articles SET heuristic_score = 50 WHERE id IN (${cases.map(() => '?').join(', ')})`,
+    ).run(...cases.map((entry) => entry.id));
+    const batchStart = performance.now();
+    updateHeuristicScores(cases.map((entry) => entry.id));
+    expect(performance.now() - batchStart).toBeLessThan(50);
+    for (const entry of cases) {
+      const rescored = db
+        .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+        .get(entry.id) as { heuristic_score: number };
+      expect(rescored.heuristic_score).toBeGreaterThan(50);
+    }
+
+    // Also verify end-to-end via POST /api/feeds comparing 300 pairs vs 1200 pairs
+    const escapeXml = (value: string) =>
+      value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const makeRss = (pairs: number) => `<?xml version="1.0"?>
+      <rss version="2.0">
+        <channel>
+          <title>Timing Feed ${pairs}</title>
+          <item>
+            <guid>item-${pairs}</guid>
+            <title>Timing Item ${pairs}</title>
+            <link>https://1.1.1.1/articles/${pairs}</link>
+            <author>${escapeXml(buildParenAuthor(pairs))}</author>
+          </item>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        const pairs = target.includes('1200')
+          ? 1200
+          : target.includes('300')
+            ? 300
+            : 1;
+        return new Response(makeRss(pairs), {
+          headers: { 'content-type': 'application/rss+xml' },
+        });
+      }),
+    );
+
+    try {
+      // Warm up RSS parser and feed creation path before timing 300 vs 1200 pairs
+      const warmupRes = await POST({
+        locals: { sessionId: 'sess-redos' },
+        request: new Request('http://localhost/api/feeds', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url: 'https://1.1.1.1/feed-warmup.xml' }),
+        }),
+      } as Parameters<typeof POST>[0]);
+      expect(warmupRes.status).toBe(201);
+
+      for (const pairs of [300, 1200]) {
+        const feedUrl = `https://1.1.1.1/feed-${pairs}.xml`;
+        const start = performance.now();
+        const res = await POST({
+          locals: { sessionId: 'sess-redos' },
+          request: new Request('http://localhost/api/feeds', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ url: feedUrl }),
+          }),
+        } as Parameters<typeof POST>[0]);
+        const elapsedMs = performance.now() - start;
+
+        expect(res.status).toBe(201);
+        expect(elapsedMs).toBeLessThan(100);
+
+        const ingested = db
+          .prepare(
+            'SELECT author, heuristic_score FROM articles WHERE guid = ?',
+          )
+          .get(`item-${pairs}`) as {
+          author: string;
+          heuristic_score: number;
+        };
+        expect(ingested.author).toHaveLength(512);
+        expect(ingested.heuristic_score).toBeGreaterThan(50);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('exempts read and cleared articles from new auto-hides and guards cleared, hide_on_open, and remaining auto-hides during reconciliation', async () => {
