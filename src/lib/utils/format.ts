@@ -83,6 +83,42 @@ const GLOBAL_ATTRIBUTES = new Set<string>(['dir', 'id', 'lang', 'title']);
 
 export const USER_CONTENT_ID_PREFIX = 'user-content-';
 
+const USER_CONTENT_ID_ATTR_RE = new RegExp(
+  `\\bid="${USER_CONTENT_ID_PREFIX}`,
+  'gi',
+);
+
+export function stripHtmlToText(value: unknown): string {
+  if (typeof value !== 'string' || !value) return '';
+  return value
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function countUserContentIds(html: unknown): number {
+  if (typeof html !== 'string' || !html) return 0;
+  return (html.match(USER_CONTENT_ID_ATTR_RE) ?? []).length;
+}
+
+export function restoresUserContentIds(
+  nextHtml: unknown,
+  previousHtml: unknown,
+  expectedTextLength?: number,
+): boolean {
+  const nextText = stripHtmlToText(nextHtml);
+  if (
+    expectedTextLength !== undefined &&
+    nextText.length !== expectedTextLength
+  ) {
+    return false;
+  }
+  return (
+    nextText === stripHtmlToText(previousHtml) &&
+    countUserContentIds(nextHtml) > countUserContentIds(previousHtml)
+  );
+}
+
 const SAFE_ANCHOR_TOKEN_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]*$/u;
 const MAX_ANCHOR_TOKEN_LENGTH = 200;
 const MAX_RAW_ANCHOR_LENGTH = 2048;
