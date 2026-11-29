@@ -22,6 +22,7 @@
   import {
     EMPTY_DIGEST,
     EMPTY_DIGEST_INCLUSION_COUNTS,
+    inferDigestSynthesisStatus,
     type DigestArticle,
     type WeeklyDigestResult as WeeklyDigest,
     type WeeklyDigestStory as DigestStory,
@@ -266,17 +267,20 @@
   }
 
   function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
+    const synthesisStatus = inferDigestSynthesisStatus(data);
     if (data.briefing) {
       return {
         ...data,
         aiEnabled: Boolean(data.aiEnabled),
         aiGenerated: Boolean(data.aiGenerated),
+        synthesisStatus,
       };
     }
     return {
       ...data,
       aiEnabled: Boolean(data.aiEnabled),
       aiGenerated: Boolean(data.aiGenerated),
+      synthesisStatus,
       briefing: {
         headline: data.headline,
         summary: data.summary,
@@ -339,16 +343,12 @@
       if (options.sync) await syncFeeds({ silent: true });
       const params = new SvelteURLSearchParams({ days: String(selectedDays) });
       if (options.force) params.set('refresh', '1');
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([
-              abortController.signal,
-              AbortSignal.timeout(15_000),
-            ])
-          : abortController.signal;
       const res = await fetch(`/api/digest?${params.toString()}`, {
         headers: { Accept: 'application/json' },
-        signal,
+        signal: AbortSignal.any([
+          abortController.signal,
+          AbortSignal.timeout(15_000),
+        ]),
       });
       if (!res.ok)
         throw new Error(
@@ -357,17 +357,22 @@
       const data = briefingFromLegacy((await res.json()) as WeeklyDigest);
       if (currentRequest !== requestId) return;
       const nextDays = data.windowDays || selectedDays;
-      void cacheDigest(offlineScope(), {
-        id: `briefing-${nextDays}-${data.generatedAt}`,
-        generatedAt: data.generatedAt,
-        payload: data as unknown as OfflineJsonValue,
-      }).catch(() => undefined);
+      if (data.synthesisStatus !== 'empty' && data.totalArticles > 0) {
+        void cacheDigest(offlineScope(), {
+          id: `briefing-${nextDays}-${data.generatedAt}`,
+          generatedAt: data.generatedAt,
+          payload: data as unknown as OfflineJsonValue,
+        }).catch(() => undefined);
+      }
       usingCachedFallback = false;
       resetIncludedPagination();
       digest = data;
       selectedDays = nextDays;
       hasLoaded = true;
-      if (data.aiEnabled && !data.aiGenerated) {
+      if (data.synthesisStatus === 'empty' || data.totalArticles === 0) {
+        statusAnnouncement =
+          'No eligible stories arrived in the selected window.';
+      } else if (data.synthesisStatus === 'fallback') {
         statusAnnouncement = `AI synthesis unavailable; showing heuristic fallback briefing for ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
         if (options.force) {
           addToast(
@@ -375,10 +380,10 @@
             'warning',
           );
         }
-      } else if (!data.aiEnabled) {
-        statusAnnouncement = `Heuristic briefing ready (AI disabled). ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
-      } else {
+      } else if (data.synthesisStatus === 'ai' && data.aiGenerated) {
         statusAnnouncement = `AI briefing ready. ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
+      } else {
+        statusAnnouncement = `Heuristic briefing ready (AI disabled). ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
       }
     } catch (err) {
       if (abortController?.signal.aborted) return;
@@ -387,8 +392,16 @@
       const cachedBriefing =
         cached.find((item) => {
           const payload = item.payload as Partial<WeeklyDigest>;
+          return (
+            payload.windowDays === selectedDays &&
+            (payload.aiGenerated === true || payload.synthesisStatus === 'ai')
+          );
+        }) ??
+        cached.find((item) => {
+          const payload = item.payload as Partial<WeeklyDigest>;
           return payload.windowDays === selectedDays;
-        }) ?? cached[0];
+        }) ??
+        cached[0];
       if (cachedBriefing) {
         resetIncludedPagination();
         digest = briefingFromLegacy(
@@ -520,7 +533,7 @@
       </div>
     </header>
 
-    {#if !digest.aiGenerated}
+    {#if digest.totalArticles > 0 && (digest.synthesisStatus === 'fallback' || digest.synthesisStatus === 'heuristic')}
       <div
         class="mb-6 flex flex-col gap-2 rounded-2xl border border-warning-400/25 bg-warning-500/10 p-4 text-sm text-surface-100 sm:flex-row sm:items-center sm:justify-between"
         role="status"
@@ -529,10 +542,12 @@
           <span
             class="mt-0.5 inline-flex flex-none items-center rounded-full bg-warning-500/20 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-warning-300"
           >
-            {digest.aiEnabled ? 'Heuristic fallback' : 'Heuristic mode'}
+            {digest.synthesisStatus === 'fallback'
+              ? 'Heuristic fallback'
+              : 'Heuristic mode'}
           </span>
           <p class="leading-relaxed text-surface-200">
-            {#if digest.aiEnabled}
+            {#if digest.synthesisStatus === 'fallback'}
               AI synthesis was unavailable or rate-limited for this window.
               Showing a deterministic briefing grouped by ranking score and
               topic overlap.
@@ -542,7 +557,7 @@
             {/if}
           </p>
         </div>
-        {#if !digest.aiEnabled}
+        {#if digest.synthesisStatus === 'heuristic'}
           <a
             href="/settings/ai"
             class="inline-flex min-h-7 flex-none items-center text-xs font-semibold text-primary-300 underline underline-offset-4 hover:text-primary-200"
@@ -620,13 +635,17 @@
         <span
           class="rounded-full px-3 py-1.5 {digest.aiGenerated
             ? 'bg-primary-500/15 text-primary-300'
-            : 'bg-warning-500/15 text-warning-300'}"
+            : digest.synthesisStatus === 'fallback' && digest.totalArticles > 0
+              ? 'bg-warning-500/15 text-warning-300'
+              : 'bg-surface-200/10 text-surface-300'}"
         >
           {digest.aiGenerated
             ? 'AI synthesized'
-            : digest.aiEnabled
-              ? 'Heuristic fallback'
-              : 'Heuristic briefing'}
+            : digest.synthesisStatus === 'empty' || digest.totalArticles === 0
+              ? 'Quiet window'
+              : digest.synthesisStatus === 'fallback'
+                ? 'Heuristic fallback'
+                : 'Heuristic briefing'}
         </span><span
           class="rounded-full bg-success-500/10 px-3 py-1.5 text-success-300"
           >Read + unread processed</span

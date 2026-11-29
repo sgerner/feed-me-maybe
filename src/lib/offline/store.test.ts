@@ -52,13 +52,14 @@ import {
   cacheArticles,
   cacheDigest,
   cacheSavedArticles,
+  clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
   getCachedSavedArticles,
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
 } from './store';
-import type { CachedArticle, OfflineMutation } from './types';
+import type { CachedArticle, OfflineJsonValue, OfflineMutation } from './types';
 
 function cachedArticle(id: string, updatedAt: number): CachedArticle {
   return {
@@ -155,49 +156,60 @@ describe('offline article cache', () => {
   });
 
   it('refreshes private unread and saved bodies without cacheable requests', async () => {
-    const fetchImpl = vi.fn(
-      async (_input: RequestInfo | URL, init?: RequestInit) => {
-        expect(init).toMatchObject({
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      const fetchImpl = vi.fn(
+        async (_input: RequestInfo | URL, init?: RequestInit) => {
+          expect(init).toMatchObject({
+            credentials: 'include',
+            cache: 'no-store',
+          });
+          expect(init?.signal).toBeInstanceOf(AbortSignal);
+          return Response.json({
+            articles: [
+              {
+                id: 'unread-body',
+                url: 'https://example.com/unread-body',
+                title: 'Unread body',
+                content: 'Cached article text',
+                read: false,
+              },
+            ],
+            savedArticles: [
+              {
+                id: 'saved-body',
+                url: 'https://example.com/saved-body',
+                title: 'Saved body',
+                content: 'Saved article text',
+                saved: true,
+              },
+            ],
+          });
+        },
+      );
+
+      await expect(
+        refreshOfflineArticleBodies('reader', fetchImpl),
+      ).resolves.toBe(true);
+      expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+      expect(fetchImpl).toHaveBeenCalledWith(
+        '/api/offline/articles',
+        expect.objectContaining({
           credentials: 'include',
           cache: 'no-store',
-        });
-        return Response.json({
-          articles: [
-            {
-              id: 'unread-body',
-              url: 'https://example.com/unread-body',
-              title: 'Unread body',
-              content: 'Cached article text',
-              read: false,
-            },
-          ],
-          savedArticles: [
-            {
-              id: 'saved-body',
-              url: 'https://example.com/saved-body',
-              title: 'Saved body',
-              content: 'Saved article text',
-              saved: true,
-            },
-          ],
-        });
-      },
-    );
-
-    await expect(
-      refreshOfflineArticleBodies('reader', fetchImpl),
-    ).resolves.toBe(true);
-    expect(fetchImpl).toHaveBeenCalledWith(
-      '/api/offline/articles',
-      expect.objectContaining({ credentials: 'include', cache: 'no-store' }),
-    );
-    expect(await getCachedArticles('reader')).toMatchObject([
-      { id: 'saved-body', content: 'Saved article text', saved: true },
-      { id: 'unread-body', content: 'Cached article text', read: false },
-    ]);
-    expect(await getCachedSavedArticles('reader')).toMatchObject([
-      { id: 'saved-body', content: 'Saved article text' },
-    ]);
+          signal: timeoutSpy.mock.results[0]?.value,
+        }),
+      );
+      expect(await getCachedArticles('reader')).toMatchObject([
+        { id: 'saved-body', content: 'Saved article text', saved: true },
+        { id: 'unread-body', content: 'Cached article text', read: false },
+      ]);
+      expect(await getCachedSavedArticles('reader')).toMatchObject([
+        { id: 'saved-body', content: 'Saved article text' },
+      ]);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
   });
 
   it('keeps existing private bodies when the snapshot endpoint requires login', async () => {
@@ -392,5 +404,233 @@ describe('offline article cache', () => {
       replaceSpy.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  it('ignores empty digests and preserves cached aiGenerated briefings intact and first across 8+ fallback and empty loads', async () => {
+    const makeArticle = (id: string) => ({
+      id,
+      url: `https://example.com/${id}`,
+      title: `Title ${id}`,
+      summary: `Summary ${id}`,
+    });
+
+    await cacheDigest('reader', {
+      id: 'briefing-7-1000',
+      generatedAt: 1000,
+      payload: {
+        headline: 'AI Weekly Briefing',
+        summary: 'Grounded synthesis.',
+        windowDays: 7,
+        totalArticles: 12,
+        aiEnabled: true,
+        aiGenerated: true,
+        synthesisStatus: 'ai',
+        topStories: [
+          {
+            article: makeArticle('ai-lead'),
+            reason: 'Important lead story.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['ai-lead'],
+          },
+        ],
+        allArticles: [makeArticle('ai-lead')],
+      } as OfflineJsonValue,
+    });
+
+    // Attempt to cache 8 empty responses across windows
+    for (let i = 1; i <= 8; i += 1) {
+      await cacheDigest('reader', {
+        id: `briefing-1-${2000 + i}`,
+        generatedAt: 2000 + i,
+        payload: {
+          headline: 'A calm look at your reading',
+          summary: 'No eligible articles arrived in the last 1 day.',
+          windowDays: 1,
+          totalArticles: 0,
+          aiEnabled: true,
+          aiGenerated: false,
+          synthesisStatus: 'empty',
+          topStories: [],
+          allArticles: [],
+        } as OfflineJsonValue,
+      });
+    }
+
+    expect((await getCachedDigests('reader')).map((item) => item.id)).toEqual([
+      'briefing-7-1000',
+    ]);
+
+    // Attempt to cache same-window fallback + 8 distinct-window fallback responses
+    await cacheDigest('reader', {
+      id: 'briefing-7-3000',
+      generatedAt: 3000,
+      payload: {
+        headline: 'Fallback 7d',
+        summary: 'Fallback summary',
+        windowDays: 7,
+        totalArticles: 5,
+        aiEnabled: true,
+        aiGenerated: false,
+        synthesisStatus: 'fallback',
+        topStories: [{ article: makeArticle('fb-7') }],
+        allArticles: [makeArticle('fb-7')],
+      } as OfflineJsonValue,
+    });
+
+    for (let i = 1; i <= 8; i += 1) {
+      await cacheDigest('reader', {
+        id: `briefing-${i + 10}-${4000 + i}`,
+        generatedAt: 4000 + i,
+        payload: {
+          headline: `Fallback window ${i}`,
+          summary: 'Rate-limited fallback',
+          windowDays: i + 10,
+          totalArticles: 4,
+          aiEnabled: true,
+          aiGenerated: false,
+          synthesisStatus: 'fallback',
+          topStories: [{ article: makeArticle(`fb-${i}`) }],
+          allArticles: [makeArticle(`fb-${i}`)],
+        } as OfflineJsonValue,
+      });
+    }
+
+    const digests = await getCachedDigests('reader');
+    expect(digests).toHaveLength(8);
+    expect(digests[0]?.id).toBe('briefing-7-1000');
+    expect((digests[0]?.payload as Record<string, unknown>).aiGenerated).toBe(
+      true,
+    );
+    // Same-window fallback was not stored over the 7-day AI briefing
+    expect(digests.map((item) => item.id)).not.toContain('briefing-7-3000');
+
+    // Verify raw IndexedDB updatedAt order (used directly by static/offline.html) also places the AI briefing first
+    const rawRecords = [
+      ...(memory.stores.get('digests')!.values() as Iterable<{
+        id: string;
+        updatedAt: number;
+      }>),
+    ].sort((left, right) => right.updatedAt - left.updatedAt);
+    expect(rawRecords).toHaveLength(8);
+    expect(rawRecords[0]?.id).toBe('briefing-7-1000');
+
+    // Sign-out clears all private cached digests
+    await clearOfflinePrivateData();
+    expect(await getCachedDigests('reader')).toEqual([]);
+  });
+
+  it('caps IndexedDB digest payload.allArticles to 60 ranked items plus story and theme IDs with clipped summaries without mutating online payload', async () => {
+    const longSummary = 'Detailed paragraph content. '.repeat(40);
+    const onlineArticles = Array.from({ length: 95 }, (_, index) => ({
+      id: `art-${index + 1}`,
+      url: `https://example.com/art-${index + 1}`,
+      title: `Article ${index + 1}`,
+      summary: longSummary,
+      content: '<p>Large full body that should not bloat digest store</p>',
+      rank_score: 100 - index,
+      heuristic_score: 100 - index,
+      combined_score: 100 - index,
+    }));
+
+    const onlinePayload = {
+      headline: 'Bounded Offline Payload Briefing',
+      summary: 'Concise summary.',
+      windowDays: 7,
+      totalArticles: 95,
+      aiEnabled: true,
+      aiGenerated: true,
+      synthesisStatus: 'ai',
+      topStories: [
+        {
+          article: onlineArticles[80], // art-81 (outside top 60)
+          reason: 'Referenced in topStories.',
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: ['art-81', 'art-90'],
+        },
+      ],
+      missedStories: [],
+      briefing: {
+        headline: 'Bounded Offline Payload Briefing',
+        summary: 'Concise summary.',
+        topSignal: [
+          {
+            article: onlineArticles[80],
+            reason: 'Referenced in topSignal.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-81'],
+          },
+        ],
+        worthYourTime: [
+          {
+            article: onlineArticles[85], // art-86 (outside top 60)
+            reason: 'Referenced in worthYourTime.',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-86'],
+          },
+        ],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      themes: [
+        {
+          name: 'Deep Coverage',
+          summary: 'Theme spanning tail article.',
+          articles: [onlineArticles[0], onlineArticles[92]], // art-93 (outside top 60)
+        },
+      ],
+      allArticles: onlineArticles,
+    };
+
+    await cacheDigest('reader', {
+      id: 'briefing-7-bounded',
+      generatedAt: 5000,
+      payload: onlinePayload as unknown as OfflineJsonValue,
+    });
+
+    // Online object stays completely untouched
+    expect(onlinePayload.allArticles).toHaveLength(95);
+    expect(onlinePayload.allArticles[0]?.summary).toBe(longSummary);
+
+    const [cached] = await getCachedDigests('reader');
+    const storedPayload = cached.payload as {
+      allArticles: Array<{
+        id: string;
+        summary: string | null;
+        content?: string;
+      }>;
+      topStories: Array<{
+        article: { summary: string | null; content?: string };
+      }>;
+      themes: Array<{
+        articles: Array<{ summary: string | null; content?: string }>;
+      }>;
+    };
+
+    // 60 top ranked (art-1..art-60) + 3 referenced outside top 60 (art-81, art-86, art-93) = 63
+    expect(storedPayload.allArticles).toHaveLength(63);
+    const storedIds = new Set(storedPayload.allArticles.map((item) => item.id));
+    expect(storedIds.has('art-1')).toBe(true);
+    expect(storedIds.has('art-60')).toBe(true);
+    expect(storedIds.has('art-61')).toBe(false);
+    expect(storedIds.has('art-90')).toBe(false); // unreferenced relatedArticleId stays excluded
+    expect(storedIds.has('art-81')).toBe(true);
+    expect(storedIds.has('art-86')).toBe(true);
+    expect(storedIds.has('art-93')).toBe(true);
+
+    for (const item of storedPayload.allArticles) {
+      expect((item.summary ?? '').length).toBeLessThanOrEqual(300);
+      expect(item.content).toBeUndefined();
+    }
+    expect(
+      (storedPayload.topStories[0]?.article.summary ?? '').length,
+    ).toBeLessThanOrEqual(300);
+    expect(storedPayload.topStories[0]?.article.content).toBeUndefined();
+    expect(
+      (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
+    ).toBeLessThanOrEqual(300);
   });
 });
