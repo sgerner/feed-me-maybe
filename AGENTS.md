@@ -1,6 +1,6 @@
 # Agent Guide
 
-This guide documents local setup and verification commands matching `.github/workflows/ci.yml` and `README.md`.
+This guide documents local setup, targeted checks, and CI-parity verification commands matching `.github/workflows/ci.yml` and `README.md`.
 
 ## Prerequisites
 
@@ -23,31 +23,36 @@ npm ci --ignore-scripts --no-audit --no-fund
 
 ## Development Commands
 
-| Command                | Description                                                |
-| ---------------------- | ---------------------------------------------------------- |
-| `npm run dev`          | Start development server with hot reload                   |
-| `npm run build`        | Build for production                                       |
-| `npm run preview`      | Preview the production build locally                       |
-| `npm run check`        | Run TypeScript and Svelte type checking                    |
-| `npm run check:python` | Run mypy checks for Python scripts                         |
-| `npm run check:watch`  | TypeScript type checking in watch mode                     |
-| `npm run lint`         | Run Prettier and ESLint                                    |
-| `npm run lint:python`  | Run Ruff checks for Python scripts                         |
-| `npm run format`       | Auto-format code with Prettier                             |
-| `npm run test`         | Run Vitest and Python unit tests                           |
-| `npm run test:unit`    | Run JavaScript and TypeScript tests with Vitest            |
-| `npm run test:python`  | Run Python unit tests                                      |
-| `npm run test:watch`   | Run tests in watch mode                                    |
-| `npm run db:generate`  | Generate Drizzle migration files                           |
-| `npm run db:migrate`   | Apply generated migrations to the Drizzle scratch database |
+| Command                | Description                                                     |
+| ---------------------- | --------------------------------------------------------------- |
+| `npm run dev`          | Start development server with hot reload                        |
+| `npm run build`        | Build SvelteKit application for production                      |
+| `npm run build:worker` | Dry-run bundle the Cloudflare Worker (`reddit-proxy`)           |
+| `npm run preview`      | Preview the production build locally                            |
+| `npm run check`        | Run TypeScript and Svelte type checking                         |
+| `npm run check:python` | Run mypy checks for Python scripts                              |
+| `npm run check:watch`  | TypeScript type checking in watch mode                          |
+| `npm run lint`         | Run Prettier and ESLint                                         |
+| `npm run lint:python`  | Run Ruff checks for Python scripts                              |
+| `npm run format`       | Auto-format code with Prettier                                  |
+| `npm run test`         | Run Vitest (including `reddit-proxy` in `workerd`) and unittest |
+| `npm run test:unit`    | Run JavaScript and TypeScript tests with Vitest                 |
+| `npm run test:python`  | Run Python unit tests                                           |
+| `npm run test:watch`   | Run tests in watch mode                                         |
+| `npm run db:generate`  | Generate Drizzle migration files                                |
+| `npm run db:migrate`   | Apply generated migrations to the Drizzle scratch database      |
 
-## Local CI Verification
+## Local Verification
+
+Set `APP_SECRET` to a value of at least 32 characters when running crypto, webhook, and ingester tests locally (`vitest.config.ts` isolates `.env` loading to `src/`, so a root `.env` file is not loaded during Vitest runs):
+
+```bash
+export APP_SECRET=ci-only-test-key-not-for-production
+```
 
 Run the full verification pipeline matching `jobs.verify` and `jobs.docker` in `.github/workflows/ci.yml`:
 
 ```bash
-export APP_SECRET=ci-only-test-key-not-for-production
-
 npm ci --ignore-scripts --no-audit --no-fund
 npm audit --omit=dev --audit-level=moderate
 npm run lint
@@ -55,12 +60,20 @@ npm run lint:python
 npm run check
 npm run check:python
 npm run db:generate && npm run db:migrate
-npm test
+APP_SECRET=ci-only-test-key-not-for-production npm test
 npm run build
+npm run build:worker
 docker build .
 ```
 
-## Notes
+## Targeted Checks & Notes
 
-- `APP_SECRET` must be at least 32 characters when running crypto, webhook, and ingester unit tests (`ci-only-test-key-not-for-production` matches CI).
-- The running app applies ordered SQLite migrations from `src/lib/server/db/migrate.ts`. `npm run db:generate` and `npm run db:migrate` write scratch artifacts to `./drizzle` and `./data/drizzle-scratch.db`; remove untracked `./drizzle` and `./data` artifacts (`rm -rf ./drizzle ./data`) before committing unless intentionally committing generated files.
+- Run a single Vitest file:
+  ```bash
+  APP_SECRET=ci-only-test-key-not-for-production npx vitest run reddit-proxy/index.test.ts
+  ```
+- Format modified files with Prettier:
+  ```bash
+  npm run format
+  ```
+- The running app applies ordered SQLite migrations from `src/lib/server/db/migrate.ts`. Local Drizzle and Wrangler checks write scratch artifacts to `./drizzle`, `./data/drizzle-scratch.db`, `./dist`, and `./.wrangler`; clean untracked scratch directories (`rm -rf ./dist ./.wrangler ./data ./drizzle`) before committing unless intentionally committing generated files.

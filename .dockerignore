@@ -11,6 +11,8 @@ data/
 .tmp/
 .vscode/
 build/
+dist/
+.wrangler/
 .github/
 .svelte-kit/
 pyproject.toml
