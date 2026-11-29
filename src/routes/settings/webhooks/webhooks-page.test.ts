@@ -47,52 +47,6 @@ let svelteInternal: { proxy: <T>(value: T) => T };
 let WebhooksPage: unknown;
 let mountedInstance: Record<string, unknown> | null = null;
 
-const DOM_GLOBAL_KEYS = [
-  'window',
-  'document',
-  'navigator',
-  'Node',
-  'Element',
-  'HTMLElement',
-  'HTMLAudioElement',
-  'HTMLButtonElement',
-  'HTMLDivElement',
-  'HTMLFormElement',
-  'HTMLImageElement',
-  'HTMLInputElement',
-  'HTMLMediaElement',
-  'HTMLOptGroupElement',
-  'HTMLOptionElement',
-  'HTMLScriptElement',
-  'HTMLSelectElement',
-  'HTMLSourceElement',
-  'HTMLStyleElement',
-  'HTMLTemplateElement',
-  'HTMLTextAreaElement',
-  'HTMLVideoElement',
-  'SVGGElement',
-  'MutationObserver',
-  'Text',
-  'Comment',
-  'DocumentFragment',
-  'Event',
-  'CustomEvent',
-] as const;
-
-function stubDomGlobals() {
-  const winRecord = domWindow as unknown as Record<string, unknown>;
-  const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
-  for (const key of DOM_GLOBAL_KEYS) {
-    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
-  }
-  if (typeof globalThis.requestAnimationFrame !== 'function') {
-    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
-      setTimeout(() => cb(Date.now()), 0),
-    );
-    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
-  }
-}
-
 function createFixtures(): WebhookFixture[] {
   return [
     {
@@ -114,6 +68,50 @@ function createFixtures(): WebhookFixture[] {
       last_error: null,
     },
   ];
+}
+
+function stubDomGlobals(): void {
+  const winRecord = domWindow as unknown as Record<string, unknown>;
+  const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
+  for (const key of [
+    'window',
+    'document',
+    'navigator',
+    'Node',
+    'Element',
+    'HTMLElement',
+    'HTMLAudioElement',
+    'HTMLButtonElement',
+    'HTMLDivElement',
+    'HTMLFormElement',
+    'HTMLImageElement',
+    'HTMLInputElement',
+    'HTMLMediaElement',
+    'HTMLOptGroupElement',
+    'HTMLOptionElement',
+    'HTMLScriptElement',
+    'HTMLSelectElement',
+    'HTMLSourceElement',
+    'HTMLStyleElement',
+    'HTMLTemplateElement',
+    'HTMLTextAreaElement',
+    'HTMLVideoElement',
+    'SVGGElement',
+    'MutationObserver',
+    'Text',
+    'Comment',
+    'DocumentFragment',
+    'Event',
+    'CustomEvent',
+  ]) {
+    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
+  }
+  if (typeof globalThis.requestAnimationFrame !== 'function') {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    );
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+  }
 }
 
 beforeAll(async () => {
@@ -280,7 +278,6 @@ beforeEach(() => {
 
 afterEach(async () => {
   if (mountedInstance) {
-    stubDomGlobals();
     await svelteClient.unmount(mountedInstance);
     mountedInstance = null;
   }

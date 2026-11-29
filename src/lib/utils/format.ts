@@ -80,15 +80,26 @@ export const USER_CONTENT_ID_PREFIX = 'user-content-';
 
 const SAFE_ANCHOR_TOKEN_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]*$/u;
 const MAX_ANCHOR_TOKEN_LENGTH = 200;
+const MAX_RAW_ANCHOR_LENGTH = 2048;
+const MAX_RAW_FRAGMENT_HREF_LENGTH = 2048;
+const MAX_RAW_HEADERS_LENGTH = 4096;
+const MAX_HEADER_TOKENS = 64;
 
 export function normalizeUserContentId(
   raw: string | null | undefined,
 ): string | undefined {
-  if (!raw) return undefined;
-  let token = raw.trim();
-  while (token.toLowerCase().startsWith(USER_CONTENT_ID_PREFIX)) {
-    token = token.slice(USER_CONTENT_ID_PREFIX.length);
+  if (!raw || raw.length > MAX_RAW_ANCHOR_LENGTH) return undefined;
+  const trimmed = raw.trim();
+  const prefixLength = USER_CONTENT_ID_PREFIX.length;
+  let offset = 0;
+  while (
+    offset + prefixLength <= trimmed.length &&
+    trimmed.slice(offset, offset + prefixLength).toLowerCase() ===
+      USER_CONTENT_ID_PREFIX
+  ) {
+    offset += prefixLength;
   }
+  const token = offset > 0 ? trimmed.slice(offset) : trimmed;
   if (
     !token ||
     token.length > MAX_ANCHOR_TOKEN_LENGTH ||
@@ -102,7 +113,10 @@ export function normalizeUserContentId(
 export function normalizeFragmentHref(
   rawHref: string | null | undefined,
 ): string | undefined {
-  const trimmed = rawHref?.trim();
+  if (!rawHref || rawHref.length > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+    return undefined;
+  }
+  const trimmed = rawHref.trim();
   if (!trimmed || !trimmed.startsWith('#')) return undefined;
   const rawFragment = trimmed.slice(1);
   if (!rawFragment) return undefined;
@@ -492,20 +506,27 @@ export function sanitizeHtml(
     }
 
     if ((tagName === 'td' || tagName === 'th') && 'headers' in attrs) {
-      const normalizedHeaders = attrs.headers
-        .split(/\s+/)
-        .map((token) => normalizeUserContentId(token))
-        .filter((token): token is string => Boolean(token));
-      if (normalizedHeaders.length > 0) {
-        attrs.headers = normalizedHeaders.join(' ');
-      } else {
+      if (attrs.headers.length > MAX_RAW_HEADERS_LENGTH) {
         delete attrs.headers;
+      } else {
+        const trimmedHeaders = attrs.headers.trim();
+        const normalizedHeaders = trimmedHeaders
+          ? trimmedHeaders
+              .split(/\s+/, MAX_HEADER_TOKENS)
+              .map((token) => normalizeUserContentId(token))
+              .filter((token): token is string => Boolean(token))
+          : [];
+        if (normalizedHeaders.length > 0) {
+          attrs.headers = normalizedHeaders.join(' ');
+        } else {
+          delete attrs.headers;
+        }
       }
     }
 
     if (tagName === 'a') {
-      const rawHref = attrs.href?.trim();
-      const isFragment = Boolean(rawHref && rawHref.startsWith('#'));
+      const rawHref = attrs.href;
+      const isFragment = Boolean(rawHref && /^\s*#/.test(rawHref));
       if (isFragment) {
         const normalizedFragment = normalizeFragmentHref(rawHref);
         if (normalizedFragment) {
@@ -630,7 +651,7 @@ export function formatContent(
     const renderedText = this.parser
       ? this.parser.parseInline(tokens)
       : linkText;
-    const isFragment = Boolean(href?.trim().startsWith('#'));
+    const isFragment = Boolean(href && /^\s*#/.test(href));
     if (isFragment) {
       const normalizedFragment = normalizeFragmentHref(href);
       const hrefAttr = normalizedFragment
