@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+  goto: vi.fn(async () => undefined),
   invalidate: vi.fn(),
   fetchWithCsrf: vi.fn(),
   addToast: vi.fn(),
@@ -9,7 +10,10 @@ const mocks = vi.hoisted(() => ({
   cacheArticles: vi.fn(async () => undefined),
 }));
 
-vi.mock('$app/navigation', () => ({ invalidate: mocks.invalidate }));
+vi.mock('$app/navigation', () => ({
+  goto: mocks.goto,
+  invalidate: mocks.invalidate,
+}));
 vi.mock('#lib/client/csrf.ts', () => ({ fetchWithCsrf: mocks.fetchWithCsrf }));
 vi.mock('#lib/stores/toast.svelte.ts', () => ({ addToast: mocks.addToast }));
 vi.mock('#lib/offline/index.ts', () => ({
@@ -144,5 +148,63 @@ describe('shared client triage helper', () => {
       'Removed from Saved',
       'success',
     );
+  });
+
+  it('toasts once and redirects with sanitized returnTo on online 401 triage and undo responses', async () => {
+    vi.stubGlobal('window', {
+      location: { pathname: '/saved', search: '?page=2', hash: '' },
+    });
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
+    );
+
+    await expect(
+      executeArticleTriage({
+        articleId: 'a-401',
+        action: 'save',
+        scope: 'user-1',
+      }),
+    ).rejects.toMatchObject({ name: 'UnauthorizedError' });
+
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.goto).toHaveBeenCalledWith(
+      '/login?returnTo=%2Fsaved%3Fpage%3D2',
+      { replace: true },
+    );
+
+    vi.clearAllMocks();
+    const onUndo = vi.fn();
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-401',
+          changes: [{ changed: true, after: { saved: true } }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401,
+        }),
+      );
+
+    await executeArticleTriage({
+      articleId: 'a-401',
+      action: 'save',
+      scope: 'user-1',
+      onUndo,
+    });
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    mocks.addToast.mockClear();
+
+    await undoAction.run();
+    expect(onUndo).not.toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.goto).toHaveBeenCalledWith(
+      '/login?returnTo=%2Fsaved%3Fpage%3D2',
+      { replace: true },
+    );
+    vi.unstubAllGlobals();
   });
 });
