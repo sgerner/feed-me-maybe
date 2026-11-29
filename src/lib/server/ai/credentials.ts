@@ -38,6 +38,6 @@ export function hasUsableProviderAuth(
   customBaseUrl?: string | null,
 ): boolean {
   return (
-    hasProviderCredentials(encrypted, nonce) || isLoopbackUrl(customBaseUrl)
+    isLoopbackUrl(customBaseUrl) || hasProviderCredentials(encrypted, nonce)
   );
 }

@@ -169,7 +169,7 @@ describe('AI runtime configuration', () => {
     const keylessClient = await getConfiguredAiClient();
     expect(keylessClient).not.toBeNull();
     await expect(
-      keylessClient?.summarizeArticle('Local article body'),
+      keylessClient?.completeChat('System.', 'Local article body'),
     ).resolves.toBe('Loopback summary.');
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
@@ -194,7 +194,7 @@ describe('AI runtime configuration', () => {
 
     const keyedClient = await getConfiguredAiClient();
     await expect(
-      keyedClient?.summarizeArticle('Local article body'),
+      keyedClient?.completeChat('System.', 'Local article body'),
     ).resolves.toBe('Loopback summary.');
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[1]?.[0]).toBe(
