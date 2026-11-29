@@ -73,6 +73,7 @@ export const articles = sqliteTable(
     guid: text('guid').default(''),
     url: text('url').notNull(),
     title: text('title').notNull().default('Untitled'),
+    normalizedTitle: text('normalized_title').notNull().default(''),
     author: text('author').default(''),
     summary: text('summary').default(''),
     content: text('content').default(''),
@@ -133,9 +134,7 @@ export const articles = sqliteTable(
         .where(sql`${table.guid} IS NULL OR ${table.guid} = ''`),
       index('idx_articles_feed_url_lookup').on(table.feedId, table.url),
       index('idx_articles_url').on(table.url),
-      index('idx_articles_normalized_title').on(
-        sql`LOWER(TRIM(${table.title}))`,
-      ),
+      index('idx_articles_normalized_title').on(table.normalizedTitle),
       index('idx_articles_jev_backfill')
         .on(table.fetchedAt, table.id)
         .where(sql`${table.jevScore} IS NULL`),

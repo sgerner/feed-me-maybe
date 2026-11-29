@@ -756,11 +756,38 @@ const migrations: Migration[] = [
     version: 14,
     name: 'ai_cache_lookup_and_status_indexes',
     apply: (db) => {
+      ensureColumn(
+        db,
+        'articles',
+        'normalized_title',
+        "TEXT NOT NULL DEFAULT ''",
+      );
       db.exec(`
+        UPDATE articles
+        SET normalized_title = LOWER(SUBSTR(strip_html(COALESCE(title, '')), 1, 239));
+
+        CREATE TRIGGER IF NOT EXISTS articles_normalized_title_after_insert
+        AFTER INSERT ON articles
+        BEGIN
+          UPDATE articles
+          SET normalized_title = LOWER(SUBSTR(strip_html(COALESCE(NEW.title, '')), 1, 239))
+          WHERE rowid = NEW.rowid;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS articles_normalized_title_after_update
+        AFTER UPDATE OF title ON articles
+        WHEN OLD.title IS NOT NEW.title
+        BEGIN
+          UPDATE articles
+          SET normalized_title = LOWER(SUBSTR(strip_html(COALESCE(NEW.title, '')), 1, 239))
+          WHERE rowid = NEW.rowid;
+        END;
+
+        DROP INDEX IF EXISTS idx_articles_normalized_title;
         CREATE INDEX IF NOT EXISTS idx_articles_url
           ON articles(url);
         CREATE INDEX IF NOT EXISTS idx_articles_normalized_title
-          ON articles(LOWER(TRIM(title)));
+          ON articles(normalized_title);
         CREATE INDEX IF NOT EXISTS idx_article_ai_metadata_status_recency
           ON article_ai_metadata(analysis_status, COALESCE(processed_at, created_at) DESC);
       `);
@@ -928,7 +955,7 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_articles_url ON articles(url)',
   ).run();
   db.prepare(
-    'CREATE INDEX IF NOT EXISTS idx_articles_normalized_title ON articles(LOWER(TRIM(title)))',
+    'CREATE INDEX IF NOT EXISTS idx_articles_normalized_title ON articles(normalized_title)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_article_ai_metadata_status_recency ON article_ai_metadata(analysis_status, COALESCE(processed_at, created_at) DESC)',

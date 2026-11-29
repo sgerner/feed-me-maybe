@@ -2,8 +2,12 @@ import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import { getConfiguredAiClient, isAiProcessingConfigured } from './runtime';
 import type { ArticleScore } from './types';
-import { hasArticleAnalysisText } from './prompts';
-import { parseJsonTextArray } from '#lib/server/normalization.ts';
+import {
+  hasArticleAnalysisText,
+  normalizeArticleAnalysisText,
+  type NormalizedArticleAnalysisText,
+} from './prompts';
+import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
   updateHeuristicScore,
@@ -14,6 +18,8 @@ import { isRankingProviderConfigured } from './jev';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 type ArticleAnalysisRow = {
+  feed_id: string;
+  guid: string | null;
   title: string;
   url: string;
   summary: string | null;
@@ -42,6 +48,12 @@ function shouldSkipArticleAnalysis(
 }
 
 type CachedAiMetadataRow = {
+  article_id: string;
+  feed_id: string;
+  guid: string | null;
+  article_title: string | null;
+  article_summary: string | null;
+  article_content: string | null;
   summary: string | null;
   topics: string | null;
   entities: string | null;
@@ -139,36 +151,72 @@ function parseCachedStringArray(raw: string | null | undefined): string[] {
   return parseJsonTextArray(raw);
 }
 
-const REUSABLE_METADATA_COLUMNS = `
-  am.summary, am.topics, am.entities, am.content_type,
-  am.ai_relevance_score, am.novelty_score, am.quality_score,
-  am.likely_user_interest, am.signals, am.explanation
+const REUSABLE_CANDIDATE_COLUMNS = `
+  a.id AS article_id,
+  a.feed_id,
+  a.guid,
+  a.title AS article_title,
+  a.summary AS article_summary,
+  a.content AS article_content,
+  am.summary,
+  am.topics,
+  am.entities,
+  am.content_type,
+  am.ai_relevance_score,
+  am.novelty_score,
+  am.quality_score,
+  am.likely_user_interest,
+  am.signals,
+  am.explanation
 `;
 
 export function buildReusableAnalysisQuery(
   articleId: string,
   article: Pick<ArticleAnalysisRow, 'url' | 'title' | 'content'>,
 ): { sql: string; params: string[] } {
-  const hasContentMatch = (article.content || '').trim().length > 100;
-  if (!hasContentMatch) {
+  const strippedTitle = stripHtml(article.title || '');
+  const strippedContent = stripHtml(article.content || '');
+  const hasContentMatch = strippedContent.length > 100;
+  const articleUrl = article.url || '';
+  const hasUrlMatch = articleUrl !== '';
+
+  if (!hasUrlMatch && !hasContentMatch) {
+    return { sql: '', params: [] };
+  }
+
+  if (hasUrlMatch && !hasContentMatch) {
     return {
       sql: `
-        SELECT ${REUSABLE_METADATA_COLUMNS}
+        SELECT ${REUSABLE_CANDIDATE_COLUMNS}
         FROM articles a
         JOIN article_ai_metadata am ON am.article_id = a.id
         WHERE a.url = ?
           AND a.id != ?
           AND am.analysis_status = 'ready'
         ORDER BY am.processed_at DESC, am.created_at DESC
-        LIMIT 1
       `,
-      params: [article.url, articleId],
+      params: [articleUrl, articleId],
+    };
+  }
+
+  if (!hasUrlMatch && hasContentMatch) {
+    return {
+      sql: `
+        SELECT ${REUSABLE_CANDIDATE_COLUMNS}
+        FROM articles a
+        JOIN article_ai_metadata am ON am.article_id = a.id
+        WHERE a.normalized_title = LOWER(SUBSTR(?, 1, 239))
+          AND a.id != ?
+          AND am.analysis_status = 'ready'
+        ORDER BY am.processed_at DESC, am.created_at DESC
+      `,
+      params: [strippedTitle, articleId],
     };
   }
 
   return {
     sql: `
-      SELECT ${REUSABLE_METADATA_COLUMNS},
+      SELECT ${REUSABLE_CANDIDATE_COLUMNS},
              am.processed_at AS cached_processed_at,
              am.created_at AS cached_created_at
       FROM articles a
@@ -177,26 +225,39 @@ export function buildReusableAnalysisQuery(
         AND a.id != ?
         AND am.analysis_status = 'ready'
       UNION ALL
-      SELECT ${REUSABLE_METADATA_COLUMNS},
+      SELECT ${REUSABLE_CANDIDATE_COLUMNS},
              am.processed_at AS cached_processed_at,
              am.created_at AS cached_created_at
       FROM articles a
       JOIN article_ai_metadata am ON am.article_id = a.id
-      WHERE LOWER(TRIM(a.title)) = LOWER(TRIM(?))
-        AND a.content = ?
+      WHERE a.normalized_title = LOWER(SUBSTR(?, 1, 239))
         AND a.id != ?
         AND am.analysis_status = 'ready'
       ORDER BY cached_processed_at DESC, cached_created_at DESC
-      LIMIT 1
     `,
-    params: [
-      article.url,
-      articleId,
-      article.title || '',
-      article.content || '',
-      articleId,
-    ],
+    params: [articleUrl, articleId, strippedTitle, articleId],
   };
+}
+
+function hasConflictingSameFeedGuid(
+  article: Pick<ArticleAnalysisRow, 'feed_id' | 'guid'>,
+  candidate: Pick<CachedAiMetadataRow, 'feed_id' | 'guid'>,
+): boolean {
+  if (article.feed_id !== candidate.feed_id) return false;
+  const articleGuid = (article.guid || '').trim();
+  const candidateGuid = (candidate.guid || '').trim();
+  return Boolean(articleGuid && candidateGuid && articleGuid !== candidateGuid);
+}
+
+function isEquivalentAnalysisText(
+  left: NormalizedArticleAnalysisText,
+  right: NormalizedArticleAnalysisText,
+): boolean {
+  return (
+    left.title === right.title &&
+    left.summary === right.summary &&
+    left.content === right.content
+  );
 }
 
 function findReusableAnalysis(
@@ -205,22 +266,41 @@ function findReusableAnalysis(
 ): Partial<ArticleScore> | null {
   const db = getDb();
   const { sql, params } = buildReusableAnalysisQuery(articleId, article);
-  const cached = db.prepare(sql).get(...params) as
-    CachedAiMetadataRow | undefined;
-  if (!cached) return null;
+  if (!sql) return null;
 
-  return {
-    summary: cached.summary || '',
-    topics: parseCachedStringArray(cached.topics),
-    entities: parseCachedStringArray(cached.entities),
-    contentType: cached.content_type || '',
-    relevanceScore: clampScore(cached.ai_relevance_score),
-    noveltyScore: clampScore(cached.novelty_score),
-    qualityScore: clampScore(cached.quality_score),
-    likelyUserInterest: cached.likely_user_interest || '',
-    signals: parseCachedStringArray(cached.signals),
-    explanation: cached.explanation || '',
-  };
+  const targetText = normalizeArticleAnalysisText(article);
+  const candidates = db.prepare(sql).all(...params) as CachedAiMetadataRow[];
+  const seenCandidateIds = new Set<string>();
+
+  for (const cached of candidates) {
+    if (seenCandidateIds.has(cached.article_id)) continue;
+    seenCandidateIds.add(cached.article_id);
+    if (hasConflictingSameFeedGuid(article, cached)) continue;
+    const candidateText = normalizeArticleAnalysisText({
+      title: cached.article_title,
+      summary: cached.article_summary,
+      content: cached.article_content,
+    });
+    if (!isEquivalentAnalysisText(targetText, candidateText)) continue;
+
+    const reusable: Partial<ArticleScore> = {
+      summary: cached.summary || '',
+      topics: parseCachedStringArray(cached.topics),
+      entities: parseCachedStringArray(cached.entities),
+      contentType: cached.content_type || '',
+      relevanceScore: clampScore(cached.ai_relevance_score),
+      noveltyScore: clampScore(cached.novelty_score),
+      qualityScore: clampScore(cached.quality_score),
+      likelyUserInterest: cached.likely_user_interest || '',
+      signals: parseCachedStringArray(cached.signals),
+      explanation: cached.explanation || '',
+    };
+    if (hasMeaningfulAnalysis(reusable)) {
+      return reusable;
+    }
+  }
+
+  return null;
 }
 
 export async function processArticle(
@@ -232,8 +312,8 @@ export async function processArticle(
 
   const selectArticle = db.prepare(
     `
-    SELECT a.title, a.url, a.summary, a.content, a.author, a.categories,
-           a.published_at, a.hidden, a.rejected, a.thumbs_down,
+    SELECT a.feed_id, a.guid, a.title, a.url, a.summary, a.content, a.author,
+           a.categories, a.published_at, a.hidden, a.rejected, a.thumbs_down,
            a.cleared_at, f.enabled AS feed_enabled
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
