@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
@@ -16,6 +17,24 @@ export type HideInteractionManualFilter = 'non_auto' | 'auto_is_null' | 'any';
 
 export type ArticleInteractionWebhookType =
   'article.read' | 'article.saved' | 'article.thumbs_up';
+
+export type InteractionInsertItem = {
+  id?: string;
+  articleId: string;
+  interactionType: string;
+  timestamp: number;
+  metadata: string;
+};
+
+const SELECT_IN_CHUNK_SIZE = 500;
+const UPDATE_IN_CHUNK_SIZE = 400;
+const INTERACTION_INSERT_CHUNK_SIZE = 150;
+const ALLOWED_WEBHOOK_EVENTS = new Set([
+  'article.saved',
+  'article.read',
+  'article.thumbs_up',
+  'article.ingested',
+]);
 
 export function parseInteractionMetadata(
   value: string | null,
@@ -106,6 +125,80 @@ export function buildActiveNonModelHidePredicateSql(tableAlias = 'ui'): string {
     )`;
 }
 
+export function forEachChunk<T>(
+  items: readonly T[],
+  chunkSize: number,
+  fn: (chunk: T[]) => void,
+): void {
+  for (let offset = 0; offset < items.length; offset += chunkSize) {
+    fn(items.slice(offset, offset + chunkSize));
+  }
+}
+
+export function selectByIdsInChunks<Row>(
+  ids: readonly string[],
+  buildSql: (placeholders: string) => string,
+  extraParams: readonly unknown[] = [],
+  chunkSize = SELECT_IN_CHUNK_SIZE,
+): Row[] {
+  const uniqueIds = [...new Set(ids)].filter(Boolean);
+  if (!uniqueIds.length) return [];
+  const db = getDb();
+  const results: Row[] = [];
+  forEachChunk(uniqueIds, chunkSize, (chunk) => {
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = db
+      .prepare(buildSql(placeholders))
+      .all(...chunk, ...extraParams) as Row[];
+    results.push(...rows);
+  });
+  return results;
+}
+
+export function insertInteractionsBatch(
+  rows: readonly InteractionInsertItem[],
+): void {
+  if (!rows.length) return;
+  const db = getDb();
+  forEachChunk(rows, INTERACTION_INSERT_CHUNK_SIZE, (chunk) => {
+    const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?)').join(', ');
+    const params = chunk.flatMap((row) => [
+      row.id ?? crypto.randomUUID(),
+      row.articleId,
+      row.interactionType,
+      row.timestamp,
+      row.metadata,
+    ]);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ${valuesSql}`,
+    ).run(...params);
+  });
+}
+
+export function markInteractionsUndone(
+  interactionIds: readonly string[],
+  now: number,
+  undoOperationId?: string,
+): void {
+  if (!interactionIds.length) return;
+  const db = getDb();
+  const hasUndoOp = undoOperationId !== undefined;
+  const setMetadataExpr = interactionSetMetadataSql(
+    hasUndoOp ? ['undone_at', 'undo_operation_id'] : ['undone_at'],
+  );
+  forEachChunk(interactionIds, UPDATE_IN_CHUNK_SIZE, (chunk) => {
+    const params: Array<string | number> = hasUndoOp
+      ? [now, undoOperationId, ...chunk]
+      : [now, ...chunk];
+    db.prepare(
+      `UPDATE user_interactions
+       SET metadata = ${setMetadataExpr}
+       WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+    ).run(...params);
+  });
+}
+
 export function articleWebhookEventForAction(
   action: string,
 ): ArticleInteractionWebhookType | null {
@@ -123,15 +216,48 @@ export function articleWebhookEventForAction(
   }
 }
 
+function hasEnabledWebhookForEvent(eventType: string): boolean {
+  const rows = getDb()
+    .prepare('SELECT events FROM webhooks WHERE enabled = 1')
+    .all() as Array<{ events: string }>;
+  return rows.some((row) => {
+    try {
+      const parsed: unknown = JSON.parse(row.events);
+      return (
+        Array.isArray(parsed) &&
+        parsed.length > 0 &&
+        parsed.every(
+          (event) =>
+            typeof event === 'string' && ALLOWED_WEBHOOK_EVENTS.has(event),
+        ) &&
+        parsed.includes(eventType)
+      );
+    } catch {
+      return false;
+    }
+  });
+}
+
 export function dispatchArticleWebhooks(
   articleIds: readonly string[],
   type: ArticleInteractionWebhookType | null,
   timestamp: number,
 ): void {
-  if (!type || !articleIds.length) return;
-  const selectArticle = getDb().prepare('SELECT * FROM articles WHERE id = ?');
+  if (!type || !articleIds.length || !hasEnabledWebhookForEvent(type)) return;
+  const rows = selectByIdsInChunks<Record<string, unknown>>(
+    articleIds,
+    (placeholders) => `SELECT * FROM articles WHERE id IN (${placeholders})`,
+    [],
+    SELECT_IN_CHUNK_SIZE,
+  );
+  const articlesById = new Map<string, Record<string, unknown>>();
+  for (const row of rows) {
+    if (typeof row.id === 'string') {
+      articlesById.set(row.id, row);
+    }
+  }
   for (const articleId of articleIds) {
-    const article = selectArticle.get(articleId);
+    const article = articlesById.get(articleId);
     if (article) {
       void dispatchWebhookEvent({
         type,

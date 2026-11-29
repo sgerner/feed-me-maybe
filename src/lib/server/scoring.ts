@@ -63,6 +63,33 @@ export function calculateCombinedScore(signals: ScoreSignals): number | null {
   );
 }
 
+export type CombinedScoreRow = {
+  jev_score: number | null;
+  has_ai_analysis: number;
+  ai_relevance_score: number;
+  quality_score: number;
+  novelty_score: number;
+};
+
+export function computeCombinedScoreFromRow(
+  heuristic: number,
+  row: CombinedScoreRow,
+): number | null {
+  const aiComposite =
+    Number(row.ai_relevance_score || 0) * AI_RELEVANCE_SCORE_WEIGHT +
+    Number(row.quality_score || 0) * AI_QUALITY_SCORE_WEIGHT +
+    Number(row.novelty_score || 0) * AI_NOVELTY_SCORE_WEIGHT;
+  return calculateCombinedScore({
+    heuristic,
+    aiComposite,
+    jevScore:
+      row.jev_score == null || !Number.isFinite(Number(row.jev_score))
+        ? null
+        : Number(row.jev_score),
+    hasAiAnalysis: row.has_ai_analysis === 1,
+  });
+}
+
 /** Recompute the active ranking score after either model or user-state data changes. */
 export function refreshCombinedScore(articleId: string): number | null {
   const db = getDb();
@@ -80,31 +107,17 @@ export function refreshCombinedScore(articleId: string): number | null {
       `,
     )
     .get(articleId) as
-    | {
+    | ({
         heuristic_score: number | null;
-        jev_score: number | null;
-        has_ai_analysis: number;
-        ai_relevance_score: number;
-        quality_score: number;
-        novelty_score: number;
-      }
+      } & CombinedScoreRow)
     | undefined;
 
   if (!row) return null;
 
-  const aiComposite =
-    Number(row.ai_relevance_score || 0) * AI_RELEVANCE_SCORE_WEIGHT +
-    Number(row.quality_score || 0) * AI_QUALITY_SCORE_WEIGHT +
-    Number(row.novelty_score || 0) * AI_NOVELTY_SCORE_WEIGHT;
-  const combined = calculateCombinedScore({
-    heuristic: Number(row.heuristic_score ?? DEFAULT_HEURISTIC_SCORE),
-    aiComposite,
-    jevScore:
-      row.jev_score == null || !Number.isFinite(Number(row.jev_score))
-        ? null
-        : Number(row.jev_score),
-    hasAiAnalysis: row.has_ai_analysis === 1,
-  });
+  const combined = computeCombinedScoreFromRow(
+    Number(row.heuristic_score ?? DEFAULT_HEURISTIC_SCORE),
+    row,
+  );
 
   db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
     combined,
