@@ -174,12 +174,20 @@ describe('audit-prod manifest validation and shipped package resolution', () => 
       const loaded = loadBundledPackagesManifest(manifestPath);
       const result = buildProductionAuditSet(pkg, lock, loaded);
 
-      expect(result.externalizedLockfileKeys).toHaveLength(51);
+      const expectedExternalizedKeys = Object.entries(lock.packages ?? {})
+        .filter(([key, entry]) => key !== '' && entry.dev !== true)
+        .map(([key]) => key)
+        .sort();
+
+      expect(expectedExternalizedKeys.length).toBeGreaterThan(0);
+      expect(result.externalizedLockfileKeys).toEqual(expectedExternalizedKeys);
       expect(result.bundledLockfileKeys).toHaveLength(12);
       expect(result.bundledDevLockfileKeys).toHaveLength(11);
-      expect(result.shippedLockfileKeys).toHaveLength(62);
+      expect(result.shippedLockfileKeys).toHaveLength(
+        expectedExternalizedKeys.length + 11,
+      );
 
-      // Bundled packages across all four outputs are included and promoted
+      // Bundled packages across all four outputs and externalized runtime packages are included and promoted
       for (const expectedKey of [
         'node_modules/@sveltejs/kit',
         'node_modules/@sveltejs/adapter-node',
@@ -189,7 +197,10 @@ describe('audit-prod manifest validation and shipped package resolution', () => 
         'node_modules/@skeletonlabs/skeleton',
         'node_modules/tailwindcss',
         'node_modules/better-sqlite3',
-        'node_modules/drizzle-orm',
+        'node_modules/linkedom',
+        'node_modules/marked',
+        'node_modules/rss-parser',
+        'node_modules/undici',
       ]) {
         expect(result.shippedLockfileKeys).toContain(expectedKey);
         expect(
@@ -200,6 +211,7 @@ describe('audit-prod manifest validation and shipped package resolution', () => 
       // Unbundled CLI-only dev tools and nested CLI subdependencies are excluded
       for (const excludedKey of [
         'node_modules/drizzle-kit',
+        'node_modules/drizzle-orm',
         'node_modules/esbuild',
         'node_modules/eslint',
         'node_modules/vitest',

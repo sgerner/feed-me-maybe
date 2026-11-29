@@ -29,7 +29,7 @@ publisher full-text retrieval require a connection.
 
 ## Prerequisites
 
-- **Node.js** 22.12.0 or later (CI and the Docker image use Node 26)
+- **Node.js** 22.19.0 or later (CI and the Docker image use Node 26)
 - **npm** (or any compatible package manager)
 - **Git**
 
@@ -188,6 +188,7 @@ CSRF protection to work correctly.
 | `APP_PASSWORD`      | Yes                             | -                                                                         | Password for application access                                                                                                                     |
 | `APP_SECRET`        | Required for AI/webhook secrets | -                                                                         | Random secret used to encrypt provider and webhook credentials; generate with `openssl rand -hex 32`. There is no fallback key.                     |
 | `ORIGIN`            | Recommended                     | -                                                                         | Public URL (e.g. `https://feed.example.com`). Required for CSRF protection when behind a reverse proxy                                              |
+| `COOKIE_SECURE`     | No                              | Request protocol (`true` on `https:`, `false` on `http:`)                 | Explicit `true` or `false` override for the `Secure` attribute on session and CSRF cookies                                                          |
 | `DATABASE_URL`      | No                              | `./data/feed-me-maybe.db` locally, `/app/data/feed-me-maybe.db` in Docker | Path to the SQLite database file. Already set in the Docker image; do not override unless you need a different location                             |
 | `HOST`              | No                              | `0.0.0.0`                                                                 | Server bind address                                                                                                                                 |
 | `PORT`              | No                              | `3000`                                                                    | Server port                                                                                                                                         |
