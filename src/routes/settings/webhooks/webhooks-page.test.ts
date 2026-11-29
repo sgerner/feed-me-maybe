@@ -70,7 +70,7 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-function stubDomGlobals() {
+function stubDomGlobals(): void {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
   for (const key of [
@@ -106,7 +106,6 @@ function stubDomGlobals() {
   ]) {
     vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
   }
-
   if (typeof globalThis.requestAnimationFrame !== 'function') {
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
       setTimeout(() => cb(Date.now()), 0),
@@ -273,7 +272,6 @@ beforeAll(async () => {
 beforeEach(() => {
   stubDomGlobals();
   vi.clearAllMocks();
-  mockRefreshAll.mockImplementation(async () => undefined);
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });
@@ -285,7 +283,6 @@ afterEach(async () => {
   }
   focusedElement = null;
   domDocument.body.innerHTML = '';
-  vi.unstubAllGlobals();
 });
 
 function renderPage(webhooks: WebhookFixture[] = createFixtures()) {
