@@ -763,6 +763,7 @@
       initialHasMore={pageData.initialHasMore}
       initialNextCursor={pageData.nextCursor}
       feedId={pageData.feedId}
+      unreadOnly={currentUnreadOnly}
       liveUpdates={!pageData.showHiddenContent}
       {loadMoreSearchParams}
       showInfiniteScroll={!pageData.showHiddenContent}
