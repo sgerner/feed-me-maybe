@@ -47,7 +47,30 @@ let svelteInternal: { proxy: <T>(value: T) => T };
 let WebhooksPage: unknown;
 let mountedInstance: Record<string, unknown> | null = null;
 
-function stubDomGlobals() {
+function createFixtures(): WebhookFixture[] {
+  return [
+    {
+      id: 'hook-1',
+      name: 'Research Sync',
+      url: 'https://example.com/webhooks/research',
+      has_secret: true,
+      events: ['article.saved'],
+      enabled: true,
+      last_error: null,
+    },
+    {
+      id: 'hook-2',
+      name: 'Read Tracker',
+      url: 'https://example.com/webhooks/read',
+      has_secret: false,
+      events: ['article.read', 'article.thumbs_up'],
+      enabled: true,
+      last_error: null,
+    },
+  ];
+}
+
+function stubDomGlobals(): void {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
   for (const key of [
@@ -89,29 +112,6 @@ function stubDomGlobals() {
     );
     vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
   }
-}
-
-function createFixtures(): WebhookFixture[] {
-  return [
-    {
-      id: 'hook-1',
-      name: 'Research Sync',
-      url: 'https://example.com/webhooks/research',
-      has_secret: true,
-      events: ['article.saved'],
-      enabled: true,
-      last_error: null,
-    },
-    {
-      id: 'hook-2',
-      name: 'Read Tracker',
-      url: 'https://example.com/webhooks/read',
-      has_secret: false,
-      events: ['article.read', 'article.thumbs_up'],
-      enabled: true,
-      last_error: null,
-    },
-  ];
 }
 
 beforeAll(async () => {
@@ -278,13 +278,11 @@ beforeEach(() => {
 
 afterEach(async () => {
   if (mountedInstance) {
-    stubDomGlobals();
     await svelteClient.unmount(mountedInstance);
     mountedInstance = null;
   }
   focusedElement = null;
   domDocument.body.innerHTML = '';
-  vi.unstubAllGlobals();
 });
 
 function renderPage(webhooks: WebhookFixture[] = createFixtures()) {
