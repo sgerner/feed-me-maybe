@@ -337,7 +337,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             nextEnabled &&
             (!validatedUrlResult || validatedUrlResult.items.length === 0)
           ) {
-            enqueueFeedFetch(params.id, { force: true, now });
+            enqueueFeedFetch(params.id, {
+              force: true,
+              supersedeProcessing: true,
+              now,
+            });
           }
         } else if ((useProxyChanged || reEnabled) && nextEnabled) {
           enqueueFeedFetch(params.id, { force: true, now });
