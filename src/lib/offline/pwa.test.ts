@@ -111,6 +111,7 @@ describe('offline PWA contract', () => {
 
     const {
       document,
+      Element,
       HTMLElement,
       HTMLAnchorElement,
       HTMLInputElement,
@@ -195,6 +196,7 @@ describe('offline PWA contract', () => {
       'location',
       'navigator',
       'indexedDB',
+      'Element',
       'HTMLElement',
       'HTMLAnchorElement',
       'HTMLInputElement',
@@ -225,6 +227,7 @@ describe('offline PWA contract', () => {
       fakeLocation,
       { onLine: false },
       fakeIndexedDB,
+      Element,
       HTMLElement,
       HTMLAnchorElement,
       HTMLInputElement,
