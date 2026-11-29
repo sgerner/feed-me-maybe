@@ -1,10 +1,7 @@
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
 import {
-  decodeHtmlEntities as decodeFormatEntities,
-  extractSameDocumentFragment,
   formatContent,
-  normalizeFragmentHref,
   sanitizeHtml as sanitizeContent,
 } from '../utils/format';
 import {
@@ -573,23 +570,12 @@ function extractMetaContentFromLower(
   return undefined;
 }
 
-function extractMetaContent(
+function extractImageFromLower(
   html: string,
-  property: string,
-): string | undefined {
-  const cleaned = stripHtmlComments(html);
-  return extractMetaContentFromLower(
-    cleaned,
-    toAsciiLowerCase(cleaned),
-    property,
-  );
-}
-
-function extractImageFromHtml(
-  html: string,
+  lowerHtml: string,
   pageUrl: string,
 ): string | undefined {
-  const image = extractMetaContent(html, 'og:image');
+  const image = extractMetaContentFromLower(html, lowerHtml, 'og:image');
   if (!image) return undefined;
   try {
     const parsed = new URL(image, pageUrl);
@@ -599,6 +585,14 @@ function extractImageFromHtml(
   } catch {
     return undefined;
   }
+}
+
+function extractImageFromHtml(
+  html: string,
+  pageUrl: string,
+): string | undefined {
+  const cleaned = stripHtmlComments(html);
+  return extractImageFromLower(cleaned, toAsciiLowerCase(cleaned), pageUrl);
 }
 
 function decodeHtmlEntities(value: string): string {
@@ -774,20 +768,18 @@ function extractLongestClosedTagOuterHtml(
   return bestEnd > bestStart ? html.slice(bestStart, bestEnd) : '';
 }
 
-function extractTitleFromHtml(html: string, fallback: string): string {
-  const cleaned = stripHtmlComments(html);
-  const lowerCleaned = toAsciiLowerCase(cleaned);
-  const ogTitle = extractMetaContentFromLower(
-    cleaned,
-    lowerCleaned,
-    'og:title',
-  );
+function extractTitleFromLower(
+  html: string,
+  lowerHtml: string,
+  fallback: string,
+): string {
+  const ogTitle = extractMetaContentFromLower(html, lowerHtml, 'og:title');
   if (ogTitle) return decodeHtmlEntities(ogTitle);
 
-  const titleRange = findFirstClosedTagInnerRange(lowerCleaned, 'title');
+  const titleRange = findFirstClosedTagInnerRange(lowerHtml, 'title');
   if (titleRange && titleRange.end > titleRange.start) {
     const parsedTitle = decodeHtmlEntities(
-      stripTags(cleaned.slice(titleRange.start, titleRange.end)),
+      stripTags(html.slice(titleRange.start, titleRange.end)),
     ).trim();
     return parsedTitle || fallback;
   }
@@ -795,54 +787,9 @@ function extractTitleFromHtml(html: string, fallback: string): string {
   return fallback;
 }
 
-function absolutizeUrls(
-  html: string,
-  baseUrl: string,
-  originalUrl?: string,
-): string {
-  const attrRegex = /\b(href|src|poster)=("([^"]*)"|'([^']*)')/gi;
-  return html.replace(
-    attrRegex,
-    (_match, attrName, _value, doubleQuoted, singleQuoted) => {
-      const raw = (doubleQuoted || singleQuoted || '').trim();
-      if (!raw) {
-        return `${attrName}="${raw}"`;
-      }
-
-      if (String(attrName).toLowerCase() === 'href') {
-        const decoded = decodeFormatEntities(raw);
-        if (
-          extractSameDocumentFragment(decoded, baseUrl) !== null ||
-          (originalUrl &&
-            extractSameDocumentFragment(decoded, originalUrl) !== null)
-        ) {
-          const normalized =
-            normalizeFragmentHref(decoded, baseUrl) ??
-            (originalUrl
-              ? normalizeFragmentHref(decoded, originalUrl)
-              : undefined);
-          return `${attrName}="${normalized ?? '#'}"`;
-        }
-      }
-
-      if (
-        raw.startsWith('#') ||
-        raw.startsWith('mailto:') ||
-        raw.startsWith('tel:') ||
-        raw.startsWith('data:') ||
-        raw.startsWith('javascript:')
-      ) {
-        return `${attrName}="${raw}"`;
-      }
-
-      try {
-        const resolved = new URL(raw, baseUrl).toString();
-        return `${attrName}="${resolved}"`;
-      } catch {
-        return `${attrName}="${raw}"`;
-      }
-    },
-  );
+function extractTitleFromHtml(html: string, fallback: string): string {
+  const cleaned = stripHtmlComments(html);
+  return extractTitleFromLower(cleaned, toAsciiLowerCase(cleaned), fallback);
 }
 
 function extractCandidateHtml(html: string): string {
@@ -1232,7 +1179,13 @@ function validateSelectorList(
   return null;
 }
 
-export function validateCssSelector(
+type ParsedDocument = ReturnType<typeof parseHTML>['document'];
+
+const SELECTOR_PROBE_DOCUMENT: ParsedDocument = parseHTML(
+  '<div><article><p class="probe">ok</p></article></div>',
+).document;
+
+function normalizeCssSelectorSyntax(
   selector: string,
 ): CssSelectorValidationResult {
   const normalized = selector.trim().replace(/\s+/g, ' ');
@@ -1258,16 +1211,24 @@ export function validateCssSelector(
     return { valid: false, error: syntaxError };
   }
 
+  return { valid: true, normalized };
+}
+
+export function validateCssSelector(
+  selector: string,
+): CssSelectorValidationResult {
+  const syntaxResult = normalizeCssSelectorSyntax(selector);
+  if (!syntaxResult.valid || !syntaxResult.normalized) {
+    return syntaxResult;
+  }
+
   try {
-    const { document } = parseHTML(
-      '<div><article><p class="probe">ok</p></article></div>',
-    );
-    document.querySelectorAll(normalized);
+    SELECTOR_PROBE_DOCUMENT.querySelectorAll(syntaxResult.normalized);
   } catch {
     return { valid: false, error: 'Invalid CSS selector syntax' };
   }
 
-  return { valid: true, normalized };
+  return syntaxResult;
 }
 
 function normalizeContent(
@@ -1275,24 +1236,38 @@ function normalizeContent(
   baseUrl: string,
   originalUrl?: string,
 ): string {
-  return sanitizeContent(
-    absolutizeUrls(html, baseUrl, originalUrl),
-    originalUrl ?? baseUrl,
-  );
+  return sanitizeContent(html, baseUrl, originalUrl);
 }
 
-export function extractWithCssSelector(
-  html: string,
+function filterTopLevelMatches<T extends { parentNode: unknown }>(
+  matches: T[],
+): T[] {
+  if (matches.length <= 1) return matches;
+  const matchSet = new Set<unknown>(matches);
+  return matches.filter((candidate) => {
+    let ancestor = candidate.parentNode;
+    while (ancestor) {
+      if (matchSet.has(ancestor)) {
+        return false;
+      }
+      ancestor = (ancestor as { parentNode?: unknown }).parentNode ?? null;
+    }
+    return true;
+  });
+}
+
+function extractFromDocumentWithCssSelector(
+  document: ParsedDocument,
   pageUrl: string,
   cssSelector: string,
+  resolveTitle: () => string,
 ): { title: string; content: string } | null {
-  const validation = validateCssSelector(cssSelector);
+  const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
     return null;
   }
 
   try {
-    const { document } = parseHTML(html);
     const matches = Array.from(
       document.querySelectorAll(validation.normalized),
     );
@@ -1300,16 +1275,7 @@ export function extractWithCssSelector(
       return null;
     }
 
-    const topLevelMatches = matches.filter(
-      (candidate, index) =>
-        !matches.some(
-          (other, otherIndex) =>
-            otherIndex !== index &&
-            typeof other.contains === 'function' &&
-            other.contains(candidate),
-        ),
-    );
-
+    const topLevelMatches = filterTopLevelMatches(matches);
     const combinedHtml = topLevelMatches
       .map((element) => element.outerHTML || element.innerHTML || '')
       .filter(Boolean)
@@ -1319,17 +1285,54 @@ export function extractWithCssSelector(
     }
 
     const content = normalizeContent(combinedHtml, pageUrl);
-    if (
-      !content.trim() ||
-      isCloudflareChallenge(content) ||
-      isGarbageContent(content)
-    ) {
+    if (!content.trim() || isGarbageContent(content)) {
       return null;
     }
 
     return {
-      title: extractTitleFromHtml(html, ''),
+      title: resolveTitle(),
       content,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function extractWithCssSelector(
+  html: string,
+  pageUrl: string,
+  cssSelector: string,
+): { title: string; content: string } | null {
+  const validation = normalizeCssSelectorSyntax(cssSelector);
+  if (!validation.valid || !validation.normalized) {
+    return null;
+  }
+
+  try {
+    const { document } = parseHTML(html);
+    return extractFromDocumentWithCssSelector(
+      document,
+      pageUrl,
+      validation.normalized,
+      () => extractTitleFromHtml(html, ''),
+    );
+  } catch {
+    return null;
+  }
+}
+
+function extractFromDocumentWithReadability(
+  document: ParsedDocument,
+  pageUrl: string,
+  originalUrl?: string,
+): { title: string; content: string } | null {
+  try {
+    const reader = new Readability(document);
+    const article = reader.parse();
+    if (!article || !article.content) return null;
+    return {
+      title: article.title || '',
+      content: normalizeContent(article.content, pageUrl, originalUrl),
     };
   } catch {
     return null;
@@ -1343,13 +1346,7 @@ function extractWithReadability(
 ): { title: string; content: string } | null {
   try {
     const { document } = parseHTML(html);
-    const reader = new Readability(document);
-    const article = reader.parse();
-    if (!article || !article.content) return null;
-    return {
-      title: article.title || '',
-      content: normalizeContent(article.content, pageUrl, originalUrl),
-    };
+    return extractFromDocumentWithReadability(document, pageUrl, originalUrl);
   } catch {
     return null;
   }
@@ -1362,19 +1359,43 @@ export async function fetchPublisherArticle(
 ) {
   const page = await fetchPage(url, 12000, proxyBaseUrl);
   if (!page || isCloudflareChallenge(page.html)) return null;
+
+  let document: ParsedDocument;
+  try {
+    ({ document } = parseHTML(page.html));
+  } catch {
+    return null;
+  }
+
+  const cleanedHtml = stripHtmlComments(page.html);
+  const lowerHtml = toAsciiLowerCase(cleanedHtml);
+  const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, page.url);
   const trimmedSelector = cssSelector?.trim() || '';
   const selectorParsed = trimmedSelector
-    ? extractWithCssSelector(page.html, page.url, trimmedSelector)
+    ? extractFromDocumentWithCssSelector(
+        document,
+        page.url,
+        trimmedSelector,
+        () => extractTitleFromLower(cleanedHtml, lowerHtml, ''),
+      )
     : null;
-  const parsed = selectorParsed ?? extractWithReadability(page.html, page.url);
+  if (selectorParsed) {
+    return { ...selectorParsed, imageUrl };
+  }
+
+  const readabilityParsed = extractFromDocumentWithReadability(
+    document,
+    page.url,
+  );
   if (
-    !parsed ||
-    isCloudflareChallenge(parsed.content) ||
-    isGarbageContent(parsed.content)
+    !readabilityParsed ||
+    !readabilityParsed.content.trim() ||
+    isGarbageContent(readabilityParsed.content)
   ) {
     return null;
   }
-  return { ...parsed, imageUrl: extractImageFromHtml(page.html, page.url) };
+
+  return { ...readabilityParsed, imageUrl };
 }
 
 function extractWithFallback(

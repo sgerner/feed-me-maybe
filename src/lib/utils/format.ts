@@ -450,6 +450,7 @@ export const MAX_OPEN_TAG_DEPTH = 256;
 export function sanitizeHtml(
   html: string | null | undefined,
   baseUrl?: string,
+  alternateSameDocUrl?: string,
 ): string {
   if (!html) return '';
 
@@ -619,9 +620,21 @@ export function sanitizeHtml(
 
     if (tagName === 'a') {
       const rawHref = attrs.href;
-      const isFragment = extractSameDocumentFragment(rawHref, baseUrl) !== null;
+      const matchedSameDocBase =
+        extractSameDocumentFragment(rawHref, baseUrl) !== null
+          ? baseUrl
+          : alternateSameDocUrl &&
+              extractSameDocumentFragment(rawHref, alternateSameDocUrl) !== null
+            ? alternateSameDocUrl
+            : undefined;
+      const isFragment =
+        matchedSameDocBase !== undefined ||
+        extractSameDocumentFragment(rawHref) !== null;
       if (isFragment) {
-        const normalizedFragment = normalizeFragmentHref(rawHref, baseUrl);
+        const normalizedFragment = normalizeFragmentHref(
+          rawHref,
+          matchedSameDocBase,
+        );
         if (normalizedFragment) {
           attrs.href = normalizedFragment;
         } else {
