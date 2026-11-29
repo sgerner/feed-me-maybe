@@ -22,11 +22,15 @@
   } from '#lib/reader-queue.ts';
   import {
     EMPTY_DIGEST,
+    EMPTY_DIGEST_INCLUSION_COUNTS,
     inferDigestSynthesisStatus,
     type DigestArticle,
+    type DigestCluster,
     type WeeklyDigestResult as WeeklyDigest,
     type WeeklyDigestStory as DigestStory,
   } from '#lib/digest-types.ts';
+
+  const INCLUDED_PAGE_SIZE = 60;
 
   type RankedStory = DigestStory & {
     section: string;
@@ -52,6 +56,7 @@
   let pendingClusterId = $state('');
   let lastAppliedUrlSearch = $state<string | null>(null);
   let querySyncTimer: ReturnType<typeof setTimeout> | null = null;
+  let includedPagination = $state({ key: '', pages: 1 });
   let requestId = 0;
   let abortController: AbortController | null = null;
   let usingCachedFallback = $state(false);
@@ -142,7 +147,7 @@
   }
 
   function resolveClusterFilterFromDigest(
-    data: WeeklyDigest,
+    data: WeeklyDigest & { clusters?: DigestCluster[] },
     clusterId: string,
   ): { representativeId: string; title: string; articleIds: string[] } | null {
     const trimmed = clusterId.trim();
@@ -164,9 +169,13 @@
         cluster.representativeId === trimmed ||
         cluster.articleIds.includes(trimmed),
     );
-    if (!matchedStory && !matchedCluster) return null;
+    const matchedArticle = data.allArticles.find((item) => item.id === trimmed);
+    if (!matchedStory && !matchedCluster && !matchedArticle) return null;
     const representativeId =
-      matchedCluster?.representativeId || matchedStory?.article.id || trimmed;
+      matchedCluster?.representativeId ||
+      matchedStory?.article.id ||
+      matchedArticle?.id ||
+      trimmed;
     const articleIds =
       matchedCluster && matchedCluster.articleIds.length > 0
         ? matchedCluster.articleIds
@@ -176,6 +185,7 @@
     const title =
       matchedStory?.article.title ||
       data.allArticles.find((item) => item.id === representativeId)?.title ||
+      matchedArticle?.title ||
       'Selected cluster';
     return {
       representativeId,
@@ -253,6 +263,7 @@
     event: MouseEvent,
     article: {
       id: string;
+      feed_id?: string | null;
       url: string;
       title: string;
       feed_title?: string | null;
@@ -284,6 +295,7 @@
       await openCachedArticle(
         found ?? {
           id: article.id,
+          ...(article.feed_id ? { feed_id: article.feed_id } : {}),
           url: article.url,
           title: article.title,
           feed_title: article.feed_title ?? null,
@@ -388,6 +400,39 @@
     filteredAllArticles.map((article) => article.id),
   );
 
+  const includedSliceKey = $derived(
+    `${selectedDays}\u0000${isAllListVisible ? '1' : '0'}\u0000${allQuery}\u0000${activeFeedId ?? ''}\u0000${activeClusterFilter ? `${activeClusterFilter.title}:${activeClusterFilter.articleIds.join(',')}` : ''}`,
+  );
+
+  const visibleIncludedLimit = $derived(
+    (includedPagination.key === includedSliceKey
+      ? includedPagination.pages
+      : 1) * INCLUDED_PAGE_SIZE,
+  );
+
+  const visibleAllArticles = $derived(
+    filteredAllArticles.slice(0, visibleIncludedLimit),
+  );
+
+  const remainingIncludedCount = $derived(
+    Math.max(0, filteredAllArticles.length - visibleAllArticles.length),
+  );
+
+  function resetIncludedPagination() {
+    includedPagination = { key: '', pages: 1 };
+  }
+
+  function showMoreIncludedArticles() {
+    const currentPages =
+      includedPagination.key === includedSliceKey
+        ? includedPagination.pages
+        : 1;
+    includedPagination = {
+      key: includedSliceKey,
+      pages: currentPages + 1,
+    };
+  }
+
   function isTrue(value: boolean | number | undefined): boolean {
     return value === true || value === 1;
   }
@@ -449,15 +494,17 @@
         whatChanged: [],
         uncertainty: [],
       },
-      inclusionCounts: data.inclusionCounts || EMPTY_DIGEST.inclusionCounts,
+      inclusionCounts: data.inclusionCounts || {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+      },
       allArticles: data.allArticles || [],
       history: data.history || [],
-      clusters: data.clusters || [],
       deduplicatedArticles: data.deduplicatedArticles || data.totalArticles,
     };
   }
 
   function filterByCluster(story: DigestStory) {
+    resetIncludedPagination();
     pendingClusterId = story.article.id;
     activeFeedId = null;
     activeFeedTitle = '';
@@ -476,11 +523,21 @@
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
-  function filterBySource(feedId: string, feedTitle = 'Unknown feed') {
+  function filterBySource(
+    feedId: string | null | undefined,
+    feedTitle = 'Unknown feed',
+  ) {
+    resetIncludedPagination();
     pendingClusterId = '';
     activeClusterFilter = null;
-    activeFeedId = feedId;
-    activeFeedTitle = formatFeedTitle(feedTitle);
+    if (typeof feedId === 'string' && feedId.trim().length > 0) {
+      activeFeedId = feedId;
+      activeFeedTitle = formatFeedTitle(feedTitle);
+    } else {
+      activeFeedId = null;
+      activeFeedTitle = '';
+      allQuery = formatFeedTitle(feedTitle);
+    }
     showAll = true;
     void syncDigestUrl();
     document
@@ -489,12 +546,14 @@
   }
 
   function clearSourceFilter() {
+    resetIncludedPagination();
     activeFeedId = null;
     activeFeedTitle = '';
     void syncDigestUrl();
   }
 
   function clearIncludedFilters() {
+    resetIncludedPagination();
     pendingClusterId = '';
     activeClusterFilter = null;
     activeFeedId = null;
@@ -530,9 +589,18 @@
         );
       const data = briefingFromLegacy((await res.json()) as WeeklyDigest);
       if (currentRequest !== requestId) return;
+      const nextDays = data.windowDays || selectedDays;
+      if (data.synthesisStatus !== 'empty' && data.totalArticles > 0) {
+        void cacheDigest(offlineScope(), {
+          id: `briefing-${nextDays}-${data.generatedAt}`,
+          generatedAt: data.generatedAt,
+          payload: data as unknown as OfflineJsonValue,
+        }).catch(() => undefined);
+      }
       usingCachedFallback = false;
+      resetIncludedPagination();
       digest = data;
-      selectedDays = data.windowDays || selectedDays;
+      selectedDays = nextDays;
       if (pendingClusterId) {
         activeClusterFilter = resolveClusterFilterFromDigest(
           data,
@@ -559,13 +627,6 @@
       } else {
         statusAnnouncement = `Heuristic briefing ready (AI disabled). ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
       }
-      if (data.synthesisStatus !== 'empty' && data.totalArticles > 0) {
-        void cacheDigest(offlineScope(), {
-          id: `briefing-${data.windowDays || selectedDays}-${data.generatedAt}`,
-          generatedAt: data.generatedAt,
-          payload: JSON.parse(JSON.stringify(data)) as OfflineJsonValue,
-        }).catch(() => undefined);
-      }
     } catch (err) {
       if (abortController?.signal.aborted) return;
       if (currentRequest !== requestId) return;
@@ -584,6 +645,7 @@
         }) ??
         cached[0];
       if (cachedBriefing) {
+        resetIncludedPagination();
         digest = briefingFromLegacy(
           cachedBriefing.payload as unknown as WeeklyDigest,
         );
@@ -645,6 +707,7 @@
     void loadDigest({ force: true });
   }
   function handleWindowChange(event: Event) {
+    resetIncludedPagination();
     selectedDays = parseWindowDays(
       (event.currentTarget as HTMLSelectElement).value,
     );
@@ -1205,6 +1268,7 @@
               placeholder="Filter stories"
               bind:value={allQuery}
               oninput={() => {
+                resetIncludedPagination();
                 if (allQuery.trim().length > 0) showAll = true;
                 scheduleDigestUrlSync();
               }}
@@ -1212,6 +1276,7 @@
               type="button"
               class="btn preset-outlined-surface-300-700"
               onclick={() => {
+                resetIncludedPagination();
                 if (isAllListVisible) {
                   showAll = false;
                   clearIncludedFilters();
@@ -1266,7 +1331,7 @@
           </div>
         {/if}
         {#if isAllListVisible}<div class="mt-5 grid gap-2 md:grid-cols-2">
-            {#each filteredAllArticles as article (article.id)}<article
+            {#each visibleAllArticles as article (article.id)}<article
                 class="flex items-start gap-3 rounded-xl border border-surface-200/10 bg-surface-900/20 p-3"
               >
                 <div class="min-w-0 flex-1">
@@ -1306,6 +1371,21 @@
                 >
               </article>{/each}
           </div>
+          {#if remainingIncludedCount > 0}<div
+              class="mt-5 flex flex-col items-center justify-between gap-3 rounded-xl border border-surface-200/10 bg-surface-900/20 px-4 py-3 sm:flex-row"
+            >
+              <p class="text-xs text-surface-300">
+                Showing {visibleAllArticles.length} of {filteredAllArticles.length}
+                stories
+              </p>
+              <button
+                type="button"
+                class="btn preset-outlined-surface-300-700"
+                onclick={showMoreIncludedArticles}
+              >
+                Show {Math.min(INCLUDED_PAGE_SIZE, remainingIncludedCount)} more
+              </button>
+            </div>{/if}
           {#if filteredAllArticles.length === 0}<p
               class="mt-5 rounded-xl border border-dashed border-surface-200/15 p-5 text-sm text-surface-300"
             >
