@@ -538,26 +538,43 @@
   }
 
   /**
+   * @param {CachedDigest} entry
+   * @returns {boolean}
+   */
+  function isAiDigestEntry(entry) {
+    const payload = entry.payload;
+    return (
+      payload !== null &&
+      typeof payload === 'object' &&
+      !Array.isArray(payload) &&
+      (payload.aiGenerated === true || payload.synthesisStatus === 'ai')
+    );
+  }
+
+  /**
    * @param {CachedDigest[]} digests
    */
   function renderDigest(digests) {
     const sorted = digests.sort(
-      (left, right) => right.updatedAt - left.updatedAt,
+      (left, right) =>
+        Number(isAiDigestEntry(right)) - Number(isAiDigestEntry(left)) ||
+        right.updatedAt - left.updatedAt,
     );
     const rawDays = new URLSearchParams(location.search).get('days');
     const requestedDays =
       rawDays && /^\d+$/.test(rawDays) ? Number(rawDays) : 7;
+    const windowMatches = sorted.filter((entry) => {
+      if (entry.id === 'briefing-' + requestedDays) return true;
+      const payload = entry.payload;
+      return (
+        payload !== null &&
+        typeof payload === 'object' &&
+        !Array.isArray(payload) &&
+        payload.windowDays === requestedDays
+      );
+    });
     const matched =
-      sorted.find((entry) => {
-        if (entry.id === 'briefing-' + requestedDays) return true;
-        const payload = entry.payload;
-        return (
-          payload !== null &&
-          typeof payload === 'object' &&
-          !Array.isArray(payload) &&
-          payload.windowDays === requestedDays
-        );
-      }) || sorted[0];
+      windowMatches.find(isAiDigestEntry) || windowMatches[0] || sorted[0];
     const rawPayload = matched?.payload;
     const digest =
       rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)

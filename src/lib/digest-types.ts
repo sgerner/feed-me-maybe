@@ -77,8 +77,12 @@ export type DigestHistoryEntry = {
   totalArticles: number;
   deduplicatedArticles: number;
   signature: string;
-  source?: 'ai' | 'fallback';
+  source?: 'ai' | 'empty' | 'fallback';
 };
+
+export const WEEKLY_DIGEST_LIMIT = 60;
+
+export type DigestSynthesisStatus = 'ai' | 'empty' | 'heuristic' | 'fallback';
 
 export type WeeklyDigestStats = {
   totalArticles: number;
@@ -91,8 +95,37 @@ export type WeeklyDigestStats = {
   cacheHit: boolean;
   aiEnabled: boolean;
   aiGenerated: boolean;
+  synthesisStatus: DigestSynthesisStatus;
   windowDays: number;
 };
+
+export function inferDigestSynthesisStatus(data: {
+  synthesisStatus?: unknown;
+  totalArticles?: number | null;
+  allArticles?: readonly unknown[] | null;
+  aiGenerated?: boolean | null;
+  aiEnabled?: boolean | null;
+}): DigestSynthesisStatus {
+  if (
+    data.synthesisStatus === 'ai' ||
+    data.synthesisStatus === 'empty' ||
+    data.synthesisStatus === 'heuristic' ||
+    data.synthesisStatus === 'fallback'
+  ) {
+    return data.synthesisStatus;
+  }
+  const hasCount =
+    typeof data.totalArticles === 'number' || Array.isArray(data.allArticles);
+  const count =
+    typeof data.totalArticles === 'number'
+      ? data.totalArticles
+      : Array.isArray(data.allArticles)
+        ? data.allArticles.length
+        : 0;
+  if (hasCount && count <= 0) return 'empty';
+  if (data.aiGenerated) return 'ai';
+  return data.aiEnabled ? 'fallback' : 'heuristic';
+}
 
 export type WeeklyDigestResult<TArticle = DigestArticle> = WeeklyDigestStats & {
   headline: string;
@@ -147,9 +180,10 @@ export function createEmptyDigest(now = Date.now()): WeeklyDigestResult {
     cacheHit: false,
     aiEnabled: false,
     aiGenerated: false,
+    synthesisStatus: 'empty',
     windowDays: 7,
     totalPages: 1,
-    limit: 60,
+    limit: WEEKLY_DIGEST_LIMIT,
     briefing: {
       headline: 'Calm Daily Briefing',
       summary: '',

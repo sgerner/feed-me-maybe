@@ -27,23 +27,27 @@ import {
   type OfflineDigest,
   type OfflineJsonValue,
 } from '#lib/offline/types.ts';
-import type {
-  CalmDailyBriefing as SharedCalmDailyBriefing,
-  DigestArticle,
-  DigestCluster,
-  DigestHistoryEntry,
-  DigestInclusionCounts,
-  WeeklyDigestResult as SharedWeeklyDigestResult,
-  WeeklyDigestStats,
-  WeeklyDigestStory as SharedWeeklyDigestStory,
-  WeeklyDigestTheme as SharedWeeklyDigestTheme,
+import {
+  WEEKLY_DIGEST_LIMIT,
+  type CalmDailyBriefing as SharedCalmDailyBriefing,
+  type DigestArticle,
+  type DigestCluster,
+  type DigestHistoryEntry,
+  type DigestInclusionCounts,
+  type DigestSynthesisStatus,
+  type WeeklyDigestResult as SharedWeeklyDigestResult,
+  type WeeklyDigestStats,
+  type WeeklyDigestStory as SharedWeeklyDigestStory,
+  type WeeklyDigestTheme as SharedWeeklyDigestTheme,
 } from '#lib/digest-types.ts';
 
+export { WEEKLY_DIGEST_LIMIT };
 export type {
   DigestArticle,
   DigestCluster,
   DigestHistoryEntry,
   DigestInclusionCounts,
+  DigestSynthesisStatus,
   WeeklyDigestStats,
 };
 export type WeeklyDigestTheme = SharedWeeklyDigestTheme<FeedArticleRow>;
@@ -51,7 +55,6 @@ export type WeeklyDigestStory = SharedWeeklyDigestStory<FeedArticleRow>;
 export type CalmDailyBriefing = SharedCalmDailyBriefing<FeedArticleRow>;
 export type WeeklyDigestResult = SharedWeeklyDigestResult<FeedArticleRow>;
 
-export const WEEKLY_DIGEST_LIMIT = 60;
 export const WEEKLY_DIGEST_WINDOW_DAYS = 7;
 export const CALM_BRIEFING_MIN_DAYS = 1;
 export const CALM_BRIEFING_MAX_DAYS = 30;
@@ -134,7 +137,7 @@ type DigestCachePayload = {
   generatedAt: number;
   windowDays: number;
   raw: WeeklyDigestRaw;
-  source?: 'ai' | 'fallback';
+  source?: 'ai' | 'empty' | 'fallback';
 };
 
 function buildFeedArticleSelect(): string {
@@ -431,12 +434,11 @@ function hashArticles(
       id: article.id,
       feedId: article.feed_id,
       url: article.url,
-      title: article.title,
-      summary: article.summary,
-      categories: article.categories,
-      feedTitle: article.feed_title,
+      title: article.title ?? '',
+      summary: article.summary ?? '',
+      categories: article.categories ?? '',
+      feedTitle: article.feed_title ?? '',
       publishedAt: article.published_at ?? '',
-      fetchedAt: article.fetched_at ?? '',
     }));
 
   return crypto
@@ -453,7 +455,10 @@ function hashArticles(
     .digest('hex');
 }
 
-function getAiCacheState(db: ReturnType<typeof getDb>): {
+function getAiCacheState(
+  db: ReturnType<typeof getDb>,
+  options: { skipCredentialDecryption?: boolean } = {},
+): {
   enabled: boolean;
   signature: string;
 } {
@@ -462,7 +467,7 @@ function getAiCacheState(db: ReturnType<typeof getDb>): {
     .get() as { value: string } | undefined;
   const config = db
     .prepare(
-      'SELECT provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, updated_at FROM provider_configs WHERE enabled = 1 ORDER BY updated_at DESC, id DESC LIMIT 1',
+      'SELECT provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce FROM provider_configs WHERE enabled = 1 ORDER BY updated_at DESC, id DESC LIMIT 1',
     )
     .get() as
     | {
@@ -471,20 +476,31 @@ function getAiCacheState(db: ReturnType<typeof getDb>): {
         custom_base_url: string | null;
         api_key_encrypted: string | null;
         api_key_nonce: string | null;
-        updated_at: number;
       }
     | undefined;
 
+  const aiEnabledSetting = setting?.value !== 'false';
+  const hasStoredEncryptedCredentials = Boolean(
+    config?.api_key_encrypted?.trim() && config?.api_key_nonce?.trim(),
+  );
+  const enabled =
+    aiEnabledSetting &&
+    (options.skipCredentialDecryption
+      ? hasStoredEncryptedCredentials
+      : hasProviderCredentials(
+          config?.api_key_encrypted,
+          config?.api_key_nonce,
+        ));
+
   return {
-    enabled:
-      setting?.value !== 'false' &&
-      hasProviderCredentials(config?.api_key_encrypted, config?.api_key_nonce),
+    enabled,
     signature: JSON.stringify({
-      setting: setting?.value ?? '',
-      provider: config?.provider_id ?? '',
-      model: config?.model_id ?? '',
-      baseUrl: config?.custom_base_url ?? '',
-      updatedAt: config?.updated_at ?? 0,
+      ai_enabled: aiEnabledSetting,
+      provider_id: config?.provider_id ?? '',
+      model_id: config?.model_id ?? '',
+      custom_base_url: (config?.custom_base_url ?? '')
+        .trim()
+        .replace(/\/+$/, ''),
     }),
   };
 }
@@ -509,7 +525,7 @@ function loadCache(
 function isPreservedAiCachePayload(cache: DigestCachePayload | null): boolean {
   if (!cache?.raw) return false;
   if (cache.source === 'ai') return true;
-  if (cache.source === 'fallback') return false;
+  if (cache.source === 'fallback' || cache.source === 'empty') return false;
   const headline = toText(cache.raw.headline);
   return (
     Boolean(headline) &&
@@ -520,7 +536,7 @@ function isPreservedAiCachePayload(cache: DigestCachePayload | null): boolean {
 
 function isPreservedAiHistoryEntry(entry: DigestHistoryEntry): boolean {
   if (entry.source === 'ai') return true;
-  if (entry.source === 'fallback') return false;
+  if (entry.source === 'fallback' || entry.source === 'empty') return false;
   const headline = toText(entry.headline);
   return (
     Boolean(headline) &&
@@ -595,7 +611,9 @@ function loadHistory(db: ReturnType<typeof getDb>): DigestHistoryEntry[] {
         Number(item.deduplicatedArticles) || 0,
       );
       const source =
-        item.source === 'ai' || item.source === 'fallback'
+        item.source === 'ai' ||
+        item.source === 'empty' ||
+        item.source === 'fallback'
           ? item.source
           : undefined;
       const rawSignature =
@@ -641,7 +659,7 @@ function saveHistory(
   const existing = loadHistory(db);
   const normalizedSignature =
     entry.signature.trim() || fallbackHistorySignature(entry);
-  if (entry.source === 'fallback') {
+  if (entry.source === 'fallback' || entry.source === 'empty') {
     const matching = existing.find(
       (item) => item.signature === normalizedSignature,
     );
@@ -904,6 +922,7 @@ function pickDigestSelection(articles: FeedArticleRow[]): FeedArticleRow[] {
 function buildArticleContext(
   article: FeedArticleRow,
   clusters: Map<string, DigestCluster>,
+  referenceNow = Date.now(),
 ): WeeklyDigestArticleContext {
   const cluster = clusters.get(article.id);
   return {
@@ -915,11 +934,58 @@ function buildArticleContext(
     categories: parseJsonArray(article.categories),
     read: Boolean(article.read),
     saved: Boolean(article.saved),
-    publishedAtLabel: formatWindowLabel(getArticleTime(article) || Date.now()),
+    publishedAtLabel: formatWindowLabel(
+      getArticleTime(article) || referenceNow,
+    ),
     score: scoreArticle(article),
     clusterId: cluster?.id || article.id,
     clusterSize: cluster?.articleIds.length || 1,
     relatedArticleIds: cluster?.articleIds || [article.id],
+  };
+}
+
+function sanitizePromptArticleId(id: string): string {
+  return id
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\s*\|\s*/g, '');
+}
+
+type DigestPromptCandidate = {
+  prompt: string;
+  includedArticleIds: Set<string>;
+  corpus: WeeklyDigestArticleContext[];
+  includedArticles: FeedArticleRow[];
+};
+
+function buildDigestPromptCandidate(
+  representatives: FeedArticleRow[],
+  clusters: DigestCluster[],
+  windowStartLabel: string,
+  windowEndLabel: string,
+  referenceNow: number,
+): DigestPromptCandidate {
+  const clusterMap = clusterLookup(clusters);
+  const promptArticles = pickDigestSelection(representatives).slice(
+    0,
+    WEEKLY_DIGEST_PROMPT_MAX_ARTICLES,
+  );
+  const corpus = promptArticles.map((article) =>
+    buildArticleContext(article, clusterMap, referenceNow),
+  );
+  const { prompt, includedArticleIds } = buildWeeklyDigestPromptResult(
+    windowStartLabel,
+    windowEndLabel,
+    corpus,
+  );
+  const includedArticles = promptArticles.filter((article) =>
+    includedArticleIds.has(sanitizePromptArticleId(article.id)),
+  );
+  return {
+    prompt,
+    includedArticleIds,
+    corpus,
+    includedArticles,
   };
 }
 
@@ -1283,20 +1349,18 @@ async function buildWeeklyDigestRaw(
   now: number,
   windowDays: number,
   clusters: DigestCluster[],
+  promptCandidate: DigestPromptCandidate,
   digestClient: Awaited<ReturnType<typeof getConfiguredAiClient>>,
   signal?: AbortSignal,
-): Promise<{ raw: WeeklyDigestRaw; source: 'ai' | 'fallback' }> {
-  const clusterMap = clusterLookup(clusters);
-  // The AI receives a bounded, ranked sample; all eligible articles still
-  // remain in the result and in deterministic fallback selection.
-  const promptArticles = pickDigestSelection(
-    deduplicateDigestArticles(articles).representatives,
-  ).slice(0, WEEKLY_DIGEST_PROMPT_MAX_ARTICLES);
-  const corpus = promptArticles.map((article) =>
-    buildArticleContext(article, clusterMap),
-  );
-  const windowStartLabel = formatWindowLabel(now - windowDays * DAY_MS);
-  const windowEndLabel = formatWindowLabel(now);
+): Promise<{ raw: WeeklyDigestRaw; source: 'ai' | 'empty' | 'fallback' }> {
+  if (articles.length === 0) {
+    return {
+      raw: buildDeterministicBriefing(articles, now, clusters, windowDays),
+      source: 'empty',
+    };
+  }
+
+  const { prompt, includedArticleIds, corpus } = promptCandidate;
 
   if (
     digestClient &&
@@ -1304,15 +1368,9 @@ async function buildWeeklyDigestRaw(
     getProviderCooldown(AI_PROCESS_JOB_TYPE) <= now
   ) {
     try {
-      const { prompt, includedArticleIds } = buildWeeklyDigestPromptResult(
-        windowStartLabel,
-        windowEndLabel,
-        corpus,
-        articles.length,
-      );
       const promptedArticleIds = new Set(includedArticleIds);
       for (const item of corpus) {
-        if (!includedArticleIds.has(item.id)) continue;
+        if (!includedArticleIds.has(sanitizePromptArticleId(item.id))) continue;
         promptedArticleIds.add(item.clusterId);
       }
       const response = await digestClient.completeChat(
@@ -1659,6 +1717,16 @@ function buildDigestResult(
     now,
   );
 
+  const isEmptyWindow = allArticles.length === 0;
+  const effectiveAiGenerated = !isEmptyWindow && Boolean(aiGenerated);
+  const synthesisStatus: DigestSynthesisStatus = isEmptyWindow
+    ? 'empty'
+    : effectiveAiGenerated
+      ? 'ai'
+      : aiEnabled
+        ? 'fallback'
+        : 'heuristic';
+
   return {
     totalArticles: allArticles.length,
     totalFeeds: new Set(allArticles.map((article) => article.feed_id)).size,
@@ -1670,7 +1738,8 @@ function buildDigestResult(
     generatedAt,
     cacheHit,
     aiEnabled,
-    aiGenerated,
+    aiGenerated: effectiveAiGenerated,
+    synthesisStatus,
     windowDays,
     headline: raw.headline || briefing.headline,
     summary: raw.summary || briefing.summary,
@@ -1723,12 +1792,24 @@ export async function getWeeklyDigestArticles(
     allArticles,
     representatives.length,
   );
-  const aiState = getAiCacheState(db);
+  const isEmptyWindow = allArticles.length === 0;
+  const windowStartLabel = formatWindowLabel(windowStart);
+  const windowEndLabel = formatWindowLabel(windowEnd);
+  const promptCandidate = buildDigestPromptCandidate(
+    representatives,
+    clusters,
+    windowStartLabel,
+    windowEndLabel,
+    now,
+  );
+  const aiState = getAiCacheState(db, {
+    skipCredentialDecryption: isEmptyWindow,
+  });
   const signature = hashArticles(
-    allArticles,
+    promptCandidate.includedArticles,
     windowDays,
-    formatWindowLabel(windowStart),
-    formatWindowLabel(windowEnd),
+    windowStartLabel,
+    windowEndLabel,
     aiState.signature,
   );
   const cacheEntry = forceRefresh ? null : loadCache(db, cacheKey(windowDays));
@@ -1739,7 +1820,9 @@ export async function getWeeklyDigestArticles(
   );
   const cached =
     matchingCache &&
-    (isPreservedAiCachePayload(matchingCache) ||
+    (isEmptyWindow ||
+      matchingCache.source === 'empty' ||
+      isPreservedAiCachePayload(matchingCache) ||
       !aiState.enabled ||
       cachedFallbackIsFresh)
       ? matchingCache
@@ -1757,7 +1840,7 @@ export async function getWeeklyDigestArticles(
       true,
       cached.generatedAt,
       aiState.enabled,
-      isPreservedAiCachePayload(cached),
+      !isEmptyWindow && isPreservedAiCachePayload(cached),
       inclusionCounts,
       clusters,
       history,
@@ -1768,12 +1851,14 @@ export async function getWeeklyDigestArticles(
   const runGeneration = async (
     flightController: AbortController,
   ): Promise<WeeklyDigestResult> => {
-    const digestClient = aiState.enabled ? await getConfiguredAiClient() : null;
+    const digestClient =
+      !isEmptyWindow && aiState.enabled ? await getConfiguredAiClient() : null;
     const { raw, source } = await buildWeeklyDigestRaw(
       allArticles,
       now,
       windowDays,
       clusters,
+      promptCandidate,
       digestClient,
       flightController.signal,
     );
@@ -2001,6 +2086,7 @@ export function getCachedOfflineDigests(
     try {
       const parsed = JSON.parse(row.value) as DigestCachePayload;
       if (!parsed?.raw || typeof parsed.raw !== 'object') continue;
+      if (parsed.source === 'empty') continue;
       const existing = byWindow.get(windowDays);
       if (!existing) {
         byWindow.set(windowDays, parsed);
@@ -2016,7 +2102,7 @@ export function getCachedOfflineDigests(
   }
 
   if (byWindow.size === 0) return [];
-  const aiState = getAiCacheState(db);
+  const aiState = getAiCacheState(db, { skipCredentialDecryption: true });
   const history = loadHistory(db);
   const digests: OfflineDigest[] = [];
 
@@ -2029,6 +2115,9 @@ export function getCachedOfflineDigests(
       aiState.enabled,
       history,
     );
+    if (hydrated.totalArticles === 0 || hydrated.synthesisStatus === 'empty') {
+      continue;
+    }
     digests.push({
       id: `briefing-${windowDays}`,
       generatedAt: hydrated.generatedAt,

@@ -10,17 +10,21 @@ import {
 } from './db';
 import { applyMutationToArticle, matchesOfflineVisibility } from './state';
 import {
+  inferDigestSynthesisStatus,
+  WEEKLY_DIGEST_LIMIT,
+} from '#lib/digest-types.ts';
+import {
   DEFAULT_OFFLINE_LIMITS,
   OFFLINE_CACHE_VERSION,
   type CachedArticle,
   type CachedDigest,
   type OfflineArticle,
   type OfflineDigest,
+  type OfflineJsonValue,
   type OfflineMutation,
   type OfflineMutationType,
   type OfflineLibrarySnapshot,
   type OfflineStorageLimits,
-  type OfflineJsonValue,
 } from './types';
 
 const ACTIVE_SCOPE_KEY = 'active-scope';
@@ -400,52 +404,98 @@ export async function getCachedSavedArticles(
   return getCachedArticles(userScope, { savedOnly: true, limit });
 }
 
-function getDigestWindowDays(digest: OfflineDigest): number | null {
+const OFFLINE_DIGEST_SUMMARY_MAX_CHARS = 300;
+
+type DigestPayloadRecord = Record<string, OfflineJsonValue>;
+
+function asObjectRecord(value: unknown): DigestPayloadRecord | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return value as DigestPayloadRecord;
+}
+
+function clipDigestArticleSummary(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  const text = String(value).replace(/\s+/g, ' ').trim();
+  if (text.length <= OFFLINE_DIGEST_SUMMARY_MAX_CHARS) return text;
+  return `${text.slice(0, OFFLINE_DIGEST_SUMMARY_MAX_CHARS - 1).trimEnd()}…`;
+}
+
+function boundDigestArticleRecord(
+  article: DigestPayloadRecord,
+): DigestPayloadRecord {
+  const next: DigestPayloadRecord = {};
+  for (const [key, value] of Object.entries(article)) {
+    if (key === 'content') continue;
+    if (key === 'summary') {
+      next.summary = clipDigestArticleSummary(value);
+      continue;
+    }
+    next[key] = value;
+  }
+  return next;
+}
+
+function getDigestArticleScore(article: DigestPayloadRecord): number {
+  for (const key of ['rank_score', 'offline_rank_score']) {
+    const raw = article[key];
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  }
+  const combined = article.combined_score;
   if (
-    digest.payload &&
-    typeof digest.payload === 'object' &&
-    !Array.isArray(digest.payload)
+    typeof combined === 'number' &&
+    Number.isFinite(combined) &&
+    combined > 0
   ) {
-    const rawDays = (digest.payload as Record<string, unknown>).windowDays;
-    if (
-      typeof rawDays === 'number' &&
-      Number.isInteger(rawDays) &&
-      rawDays >= 1 &&
-      rawDays <= 30
-    ) {
-      return rawDays;
-    }
+    return combined;
   }
-  const match = /^briefing-(\d+)(?:-\d+)?$/.exec(digest.id);
-  if (match) {
-    const parsed = Number(match[1]);
-    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 30) {
-      return parsed;
-    }
+  const heuristic = article.heuristic_score;
+  if (typeof heuristic === 'number' && Number.isFinite(heuristic)) {
+    return heuristic;
   }
-  return null;
+  return -Infinity;
 }
 
-function canonicalDigestId(digest: OfflineDigest): string {
-  const windowDays = getDigestWindowDays(digest);
-  return windowDays !== null ? `briefing-${windowDays}` : digest.id;
+function isDigestPayloadEmpty(payload: OfflineJsonValue): boolean {
+  const record = asObjectRecord(payload);
+  if (!record) return true;
+  if (record.synthesisStatus === 'empty') return true;
+  if (typeof record.totalArticles === 'number' && record.totalArticles <= 0) {
+    return true;
+  }
+  if (Array.isArray(record.allArticles) && record.allArticles.length === 0) {
+    const topStories = Array.isArray(record.topStories)
+      ? record.topStories
+      : [];
+    const briefing = asObjectRecord(record.briefing);
+    const topSignal = Array.isArray(briefing?.topSignal)
+      ? briefing.topSignal
+      : [];
+    if (topStories.length === 0 && topSignal.length === 0) return true;
+  }
+  return false;
 }
 
-function isAiDigestPayload(payload: unknown): boolean {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+function isAiDigestPayload(payload: OfflineJsonValue): boolean {
+  const record = asObjectRecord(payload);
+  if (!record) return false;
+  if (
+    record.aiGenerated === true ||
+    record.synthesisStatus === 'ai' ||
+    record.source === 'ai'
+  ) {
+    return true;
+  }
+  if (
+    record.aiGenerated === false ||
+    record.synthesisStatus === 'fallback' ||
+    record.synthesisStatus === 'heuristic' ||
+    record.synthesisStatus === 'empty' ||
+    record.source === 'fallback' ||
+    record.source === 'empty'
+  ) {
     return false;
   }
-  const record = payload as Record<string, unknown>;
-  if (record.aiGenerated === true || record.source === 'ai') return true;
-  if (record.aiGenerated === false || record.source === 'fallback') {
-    return false;
-  }
-  const briefing =
-    record.briefing &&
-    typeof record.briefing === 'object' &&
-    !Array.isArray(record.briefing)
-      ? (record.briefing as Record<string, unknown>)
-      : null;
+  const briefing = asObjectRecord(record.briefing);
   const headline =
     typeof briefing?.headline === 'string' && briefing.headline.trim()
       ? briefing.headline.trim()
@@ -459,27 +509,230 @@ function isAiDigestPayload(payload: unknown): boolean {
   );
 }
 
-function isFallbackDigestPayload(payload: unknown): boolean {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return false;
+function isAiDigestRecord(item: Pick<CachedDigest, 'payload'>): boolean {
+  return isAiDigestPayload(item.payload);
+}
+
+function getDigestWindowDays(
+  digestOrPayload: Pick<OfflineDigest, 'id' | 'payload'> | OfflineJsonValue,
+): number | null {
+  const maybeDigest = asObjectRecord(digestOrPayload);
+  const payload =
+    maybeDigest &&
+    'payload' in maybeDigest &&
+    typeof maybeDigest.id === 'string'
+      ? maybeDigest.payload
+      : digestOrPayload;
+  const record = asObjectRecord(payload);
+  const days = record?.windowDays;
+  if (typeof days === 'number' && Number.isFinite(days) && days >= 1) {
+    return days;
   }
-  const record = payload as Record<string, unknown>;
-  return record.aiGenerated === false || record.source === 'fallback';
+  if (maybeDigest && typeof maybeDigest.id === 'string') {
+    const match = /^briefing-(\d+)(?:-\d+)?$/.exec(maybeDigest.id);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isInteger(parsed) && parsed >= 1) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+function boundStoryArray(
+  stories: unknown,
+  referencedIds: Set<string>,
+  referencedArticles: Map<string, DigestPayloadRecord>,
+): OfflineJsonValue[] | undefined {
+  if (!Array.isArray(stories)) return undefined;
+  return stories.map((entry) => {
+    const story = asObjectRecord(entry);
+    if (!story) return entry as OfflineJsonValue;
+    const article = asObjectRecord(story.article);
+    if (!article) return { ...story };
+    const boundedArticle = boundDigestArticleRecord(article);
+    if (typeof boundedArticle.id === 'string' && boundedArticle.id) {
+      referencedIds.add(boundedArticle.id);
+      if (!referencedArticles.has(boundedArticle.id)) {
+        referencedArticles.set(boundedArticle.id, boundedArticle);
+      }
+    }
+    return {
+      ...story,
+      article: boundedArticle,
+    };
+  });
+}
+
+function boundThemeArray(
+  themes: unknown,
+  referencedIds: Set<string>,
+  referencedArticles: Map<string, DigestPayloadRecord>,
+): OfflineJsonValue[] | undefined {
+  if (!Array.isArray(themes)) return undefined;
+  return themes.map((entry) => {
+    const theme = asObjectRecord(entry);
+    if (!theme) return entry as OfflineJsonValue;
+    const nextTheme: DigestPayloadRecord = { ...theme };
+    if (Array.isArray(theme.articleIds)) {
+      for (const rawId of theme.articleIds) {
+        if (typeof rawId === 'string' && rawId) referencedIds.add(rawId);
+      }
+    }
+    if (Array.isArray(theme.articles)) {
+      nextTheme.articles = theme.articles.map((rawArticle) => {
+        const article = asObjectRecord(rawArticle);
+        if (!article) return rawArticle as OfflineJsonValue;
+        const boundedArticle = boundDigestArticleRecord(article);
+        if (typeof boundedArticle.id === 'string' && boundedArticle.id) {
+          referencedIds.add(boundedArticle.id);
+          if (!referencedArticles.has(boundedArticle.id)) {
+            referencedArticles.set(boundedArticle.id, boundedArticle);
+          }
+        }
+        return boundedArticle;
+      });
+    }
+    return nextTheme;
+  });
+}
+
+function boundOfflineDigestPayload(
+  rawPayload: OfflineJsonValue,
+): OfflineJsonValue {
+  const cloned = JSON.parse(JSON.stringify(rawPayload)) as OfflineJsonValue;
+  const record = asObjectRecord(cloned);
+  if (!record) return cloned;
+
+  const referencedIds = new Set<string>();
+  const referencedArticles = new Map<string, DigestPayloadRecord>();
+
+  if (Array.isArray(record.topStories)) {
+    record.topStories =
+      boundStoryArray(record.topStories, referencedIds, referencedArticles) ??
+      [];
+  }
+  if (Array.isArray(record.missedStories)) {
+    record.missedStories =
+      boundStoryArray(
+        record.missedStories,
+        referencedIds,
+        referencedArticles,
+      ) ?? [];
+  }
+
+  const briefing = asObjectRecord(record.briefing);
+  if (briefing) {
+    const nextBriefing: DigestPayloadRecord = { ...briefing };
+    for (const section of ['topSignal', 'worthYourTime', 'whatChanged']) {
+      if (Array.isArray(briefing[section])) {
+        nextBriefing[section] =
+          boundStoryArray(
+            briefing[section],
+            referencedIds,
+            referencedArticles,
+          ) ?? [];
+      }
+    }
+    record.briefing = nextBriefing;
+  }
+
+  if (Array.isArray(record.themes)) {
+    record.themes =
+      boundThemeArray(record.themes, referencedIds, referencedArticles) ?? [];
+  }
+
+  if (Array.isArray(record.allArticles)) {
+    const indexed = record.allArticles
+      .map((item, index) => ({
+        index,
+        article: asObjectRecord(item),
+      }))
+      .filter(
+        (entry): entry is { index: number; article: DigestPayloadRecord } =>
+          entry.article !== null,
+      );
+
+    const ranked = [...indexed].sort((a, b) => {
+      const scoreDiff =
+        getDigestArticleScore(b.article) - getDigestArticleScore(a.article);
+      return scoreDiff !== 0 ? scoreDiff : a.index - b.index;
+    });
+
+    const keptIds = new Set<string>();
+    for (const entry of ranked.slice(0, WEEKLY_DIGEST_LIMIT)) {
+      if (typeof entry.article.id === 'string' && entry.article.id) {
+        keptIds.add(entry.article.id);
+      }
+    }
+    for (const id of referencedIds) {
+      keptIds.add(id);
+    }
+
+    const boundedAll: OfflineJsonValue[] = [];
+    const seenIds = new Set<string>();
+    for (const entry of ranked) {
+      const id = typeof entry.article.id === 'string' ? entry.article.id : null;
+      if (id) {
+        if (!keptIds.has(id) || seenIds.has(id)) continue;
+        seenIds.add(id);
+      } else if (boundedAll.length >= WEEKLY_DIGEST_LIMIT) {
+        continue;
+      }
+      boundedAll.push(boundDigestArticleRecord(entry.article));
+    }
+    for (const [id, article] of referencedArticles) {
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        boundedAll.push(article);
+      }
+    }
+    record.allArticles = boundedAll;
+  }
+
+  if (
+    'aiGenerated' in record ||
+    'aiEnabled' in record ||
+    'totalArticles' in record ||
+    'synthesisStatus' in record
+  ) {
+    record.synthesisStatus = inferDigestSynthesisStatus({
+      synthesisStatus: record.synthesisStatus,
+      totalArticles:
+        typeof record.totalArticles === 'number' ? record.totalArticles : null,
+      allArticles: Array.isArray(record.allArticles)
+        ? record.allArticles
+        : null,
+      aiGenerated:
+        typeof record.aiGenerated === 'boolean' ? record.aiGenerated : null,
+      aiEnabled:
+        typeof record.aiEnabled === 'boolean' ? record.aiEnabled : null,
+    });
+  }
+
+  return record;
+}
+
+function sortCachedDigests(a: CachedDigest, b: CachedDigest): number {
+  const aiDiff = Number(isAiDigestRecord(b)) - Number(isAiDigestRecord(a));
+  if (aiDiff !== 0) return aiDiff;
+  return b.updatedAt - a.updatedAt || a.key.localeCompare(b.key);
 }
 
 function makeCachedDigest(
   scope: string,
   digest: OfflineDigest,
+  updatedAt = now(),
   previous?: CachedDigest,
 ): CachedDigest {
-  const timestamp = now();
   return {
     ...digest,
     cacheVersion: OFFLINE_CACHE_VERSION,
     scope,
     key: scopedKey(scope, digest.id),
-    cachedAt: previous?.cachedAt ?? timestamp,
-    updatedAt: timestamp,
+    cachedAt: previous?.cachedAt ?? updatedAt,
+    updatedAt,
   };
 }
 
@@ -490,64 +743,106 @@ export async function cacheDigest(
 ): Promise<void> {
   return serialize(async () => {
     const scope = await activateOfflineUserInternal(userScope);
+    if (isDigestPayloadEmpty(digest.payload)) {
+      return;
+    }
+
+    const digestLimit = normalizeLimits(limits).digests;
     const existing = (await getAllRecords<CachedDigest>('digests')).filter(
       (item) =>
         item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
     );
-    const windowDays = getDigestWindowDays(digest);
-    const normalizedId = canonicalDigestId(digest);
-    const targetKey = scopedKey(scope, normalizedId);
+    const boundedPayload = boundOfflineDigestPayload(digest.payload);
+    const incomingIsAi = isAiDigestPayload(boundedPayload);
+    const incomingWindowDays = getDigestWindowDays({
+      id: digest.id,
+      payload: boundedPayload,
+    });
 
+    // Do not let a non-AI fallback response shadow an existing AI briefing for the same window.
+    if (
+      !incomingIsAi &&
+      incomingWindowDays !== null &&
+      existing.some(
+        (item) =>
+          isAiDigestRecord(item) &&
+          getDigestWindowDays(item) === incomingWindowDays,
+      )
+    ) {
+      return;
+    }
+
+    const targetKey = scopedKey(scope, digest.id);
     const merged = new Map<string, CachedDigest>();
-    let bestExistingForWindow: CachedDigest | undefined;
+    let previous: CachedDigest | undefined;
 
     for (const item of existing) {
-      const matchesTarget =
-        item.key === targetKey ||
-        (windowDays !== null && getDigestWindowDays(item) === windowDays);
-      if (!matchesTarget) {
-        merged.set(item.key, item);
+      if (item.key === targetKey) {
+        previous = item;
         continue;
       }
-      if (!bestExistingForWindow) {
-        bestExistingForWindow = item;
-      } else {
-        const currentIsAi = isAiDigestPayload(bestExistingForWindow.payload);
-        const candidateIsAi = isAiDigestPayload(item.payload);
-        if (
-          (!currentIsAi && candidateIsAi) ||
-          (currentIsAi === candidateIsAi &&
-            item.updatedAt > bestExistingForWindow.updatedAt)
-        ) {
-          bestExistingForWindow = item;
+      if (
+        incomingWindowDays !== null &&
+        getDigestWindowDays(item) === incomingWindowDays
+      ) {
+        if (!previous || item.updatedAt > previous.updatedAt) {
+          previous = item;
         }
+        continue;
+      }
+      merged.set(item.key, item);
+    }
+
+    // Prevent overwriting an existing AI briefing at the same key with a non-AI payload.
+    if (previous && isAiDigestRecord(previous) && !incomingIsAi) {
+      return;
+    }
+
+    const maxExistingUpdatedAt = existing.reduce(
+      (max, item) => Math.max(max, item.updatedAt),
+      0,
+    );
+    const timestamp = incomingIsAi
+      ? Math.max(now(), maxExistingUpdatedAt + 1)
+      : now();
+
+    merged.set(
+      targetKey,
+      makeCachedDigest(
+        scope,
+        {
+          ...digest,
+          payload: boundedPayload,
+        },
+        timestamp,
+        previous,
+      ),
+    );
+
+    const prioritized = [...merged.values()]
+      .sort(sortCachedDigests)
+      .slice(0, digestLimit);
+
+    const aiKept = prioritized.filter(isAiDigestRecord);
+    const nonAiKept = prioritized.filter((item) => !isAiDigestRecord(item));
+    if (aiKept.length > 0 && nonAiKept.length > 0) {
+      const minAiUpdatedAt = aiKept.reduce(
+        (min, item) => Math.min(min, item.updatedAt),
+        Infinity,
+      );
+      let ceiling = minAiUpdatedAt - 1;
+      for (let i = 0; i < nonAiKept.length; i += 1) {
+        if (nonAiKept[i].updatedAt > ceiling) {
+          nonAiKept[i] = {
+            ...nonAiKept[i],
+            updatedAt: ceiling,
+          };
+        }
+        ceiling = nonAiKept[i].updatedAt - 1;
       }
     }
 
-    if (
-      bestExistingForWindow &&
-      isAiDigestPayload(bestExistingForWindow.payload) &&
-      isFallbackDigestPayload(digest.payload)
-    ) {
-      merged.set(targetKey, {
-        ...bestExistingForWindow,
-        id: normalizedId,
-        key: targetKey,
-      });
-    } else {
-      merged.set(
-        targetKey,
-        makeCachedDigest(
-          scope,
-          { ...digest, id: normalizedId },
-          bestExistingForWindow,
-        ),
-      );
-    }
-
-    const kept = [...merged.values()]
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, normalizeLimits(limits).digests);
+    const kept = [...aiKept, ...nonAiKept];
     const keptKeys = new Set(kept.map((item) => item.key));
     const deleteKeys = existing
       .filter((item) => !keptKeys.has(item.key))
@@ -566,7 +861,7 @@ export async function getCachedDigests(
       (item) =>
         item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
     )
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+    .sort(sortCachedDigests);
   return limit === undefined ? digests : digests.slice(0, Math.max(0, limit));
 }
 
@@ -1165,7 +1460,7 @@ export async function reconcileCachedFeed(
       updatedDigests.push({
         ...digest,
         payload: reconciled.payload,
-        updatedAt: now(),
+        updatedAt: digest.updatedAt,
       });
     }
     if (updatedDigests.length > 0 || deletedDigestKeys.length > 0) {
