@@ -1,10 +1,7 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { MIN_EXTRACTED_ARTICLE_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
-import {
-  capturePublisherFetchFailure,
-  fetchPublisherArticle,
-} from '#lib/server/archive.ts';
+import * as archiveModule from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   enqueueAiProcess,
@@ -175,12 +172,17 @@ export async function crawlAndSaveArticleFullText(
     : undefined;
   const cssSelector = initial.feed_css_selector?.trim() || undefined;
   const { value: extracted, failure } =
-    typeof capturePublisherFetchFailure === 'function'
-      ? await capturePublisherFetchFailure(() =>
-          fetchPublisherArticle(targetUrl, proxyBaseUrl, cssSelector),
+    'capturePublisherFetchFailure' in archiveModule &&
+    typeof archiveModule.capturePublisherFetchFailure === 'function'
+      ? await archiveModule.capturePublisherFetchFailure(() =>
+          archiveModule.fetchPublisherArticle(
+            targetUrl,
+            proxyBaseUrl,
+            cssSelector,
+          ),
         )
       : {
-          value: await fetchPublisherArticle(
+          value: await archiveModule.fetchPublisherArticle(
             targetUrl,
             proxyBaseUrl,
             cssSelector,

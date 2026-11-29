@@ -20,6 +20,7 @@ import {
   FEED_FETCH_JOB_TYPE,
   requeueUnreadArticleCrawlsForFeed,
 } from '#lib/server/feed/job-queue.ts';
+import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { scheduleNextPoll, wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -323,7 +324,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const shouldBackfillCrawls =
     nextEnabled &&
     nextFetchFullText &&
-    (fullTextEnabledNow || cssSelectorChanged || useProxyChanged || reEnabled);
+    (fullTextEnabledNow || cssSelectorChanged || useProxyChanged);
   updates.push('updated_at = ?');
   values.push(now);
   values.push(params.id);
@@ -342,12 +343,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else if (fullTextDisabledNow) {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
-        } else if (shouldBackfillCrawls) {
-          requeueUnreadArticleCrawlsForFeed(params.id, {
-            now,
-            limit: DEFAULT_FEED_CRAWL_BACKFILL_LIMIT,
-            db,
-          });
         }
 
         if (urlChanged) {
@@ -356,6 +351,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             `UPDATE jobs SET status = 'completed', completed_at = ?
             WHERE type = ? AND status = 'queued' AND json_extract(payload, '$.feedId') = ?`,
           ).run(now, FEED_FETCH_JOB_TYPE, params.id);
+          if (reEnabled && nextEnabled) {
+            reconcileResumedFeeds([params.id], {
+              now,
+              db,
+              enqueueFetch: false,
+              enqueueCrawl: !shouldBackfillCrawls,
+            });
+          }
           if (
             nextEnabled &&
             (!validatedUrlResult || validatedUrlResult.items.length === 0)
@@ -366,8 +369,22 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               now,
             });
           }
-        } else if ((useProxyChanged || reEnabled) && nextEnabled) {
+        } else if (reEnabled && nextEnabled) {
+          reconcileResumedFeeds([params.id], {
+            now,
+            db,
+            enqueueCrawl: !shouldBackfillCrawls,
+          });
+        } else if (useProxyChanged && nextEnabled) {
           enqueueFeedFetch(params.id, { force: true, now });
+        }
+
+        if (!disabledNow && !fullTextDisabledNow && shouldBackfillCrawls) {
+          requeueUnreadArticleCrawlsForFeed(params.id, {
+            now,
+            limit: DEFAULT_FEED_CRAWL_BACKFILL_LIMIT,
+            db,
+          });
         }
         return result.changes;
       })
