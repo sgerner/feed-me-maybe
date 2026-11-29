@@ -1,6 +1,6 @@
 /**
- * Full-information cleanup is used by the active ranking scorer. Compact,
- * minimal, and packed variants remain opt-in inputs for offline evaluation.
+ * Full-information cleanup is used by the active ranking scorer. Compact and
+ * minimal variants remain opt-in inputs for offline evaluation.
  */
 
 export type DecisionState = {
@@ -170,14 +170,6 @@ export type DecisionInputVariants = {
   compact: DecisionState;
   minimal: DecisionState;
 };
-
-export type PackedPreferenceTuple = [
-  type: string,
-  value: string,
-  strength: number,
-  evidence_count: number,
-];
-export type PackedSourceTuple = [source: string, interactions: number];
 
 export type DecisionQuestion = {
   type: 'noul';
@@ -447,69 +439,4 @@ export function buildDecisionInputVariants(
     compact: makeVariant(state, COMPACT, false),
     minimal: makeVariant(state, MINIMAL, true),
   };
-}
-
-/** JSON character count, useful as a tokenizer-independent input-cost proxy. */
-export function decisionInputJsonLength(state: DecisionState): number {
-  return JSON.stringify(state).length;
-}
-
-function packTuples<T extends readonly string[]>(
-  values: unknown,
-  fields: T,
-): unknown {
-  if (!Array.isArray(values)) return values;
-  return values.map((value) => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      return structuredClone(value);
-    }
-    const record = value as Record<string, unknown>;
-    return fields.map((field) => record[field]);
-  });
-}
-
-function omitEmptyCandidateFields(candidate: Record<string, unknown>): void {
-  for (const [key, value] of Object.entries(candidate)) {
-    if (
-      value === null ||
-      (typeof value === 'string' && value.trim().length === 0) ||
-      (Array.isArray(value) && value.length === 0)
-    ) {
-      delete candidate[key];
-    }
-  }
-}
-
-/**
- * Pack the compact state without dropping any of its surviving profile data.
- * Preference/source schemas appear once, while each row contains only tuples.
- */
-export function buildPackedDecisionInput(state: DecisionState): DecisionState {
-  const packed = makeVariant(state, COMPACT, false);
-  const profile = packed.reader_profile;
-  const preferenceFields = [
-    'type',
-    'value',
-    'strength',
-    'evidence_count',
-  ] as const;
-  const sourceFields = ['source', 'interactions'] as const;
-
-  profile.preference_fields = [...preferenceFields];
-  profile.positive_preferences = packTuples(
-    profile.positive_preferences,
-    preferenceFields,
-  );
-  profile.negative_preferences = packTuples(
-    profile.negative_preferences,
-    preferenceFields,
-  );
-  profile.source_fields = [...sourceFields];
-  profile.preferred_sources = packTuples(
-    profile.preferred_sources,
-    sourceFields,
-  );
-  profile.avoided_sources = packTuples(profile.avoided_sources, sourceFields);
-  omitEmptyCandidateFields(packed.candidate);
-  return packed;
 }
