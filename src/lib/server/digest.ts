@@ -22,23 +22,27 @@ import {
   rankingOrderExpression,
   rankingScoreExpression,
 } from '#lib/server/ranking.ts';
-import type {
-  CalmDailyBriefing as SharedCalmDailyBriefing,
-  DigestArticle,
-  DigestCluster,
-  DigestHistoryEntry,
-  DigestInclusionCounts,
-  WeeklyDigestResult as SharedWeeklyDigestResult,
-  WeeklyDigestStats,
-  WeeklyDigestStory as SharedWeeklyDigestStory,
-  WeeklyDigestTheme as SharedWeeklyDigestTheme,
+import {
+  WEEKLY_DIGEST_LIMIT,
+  type CalmDailyBriefing as SharedCalmDailyBriefing,
+  type DigestArticle,
+  type DigestCluster,
+  type DigestHistoryEntry,
+  type DigestInclusionCounts,
+  type DigestSynthesisStatus,
+  type WeeklyDigestResult as SharedWeeklyDigestResult,
+  type WeeklyDigestStats,
+  type WeeklyDigestStory as SharedWeeklyDigestStory,
+  type WeeklyDigestTheme as SharedWeeklyDigestTheme,
 } from '#lib/digest-types.ts';
 
+export { WEEKLY_DIGEST_LIMIT };
 export type {
   DigestArticle,
   DigestCluster,
   DigestHistoryEntry,
   DigestInclusionCounts,
+  DigestSynthesisStatus,
   WeeklyDigestStats,
 };
 export type WeeklyDigestTheme = SharedWeeklyDigestTheme<FeedArticleRow>;
@@ -46,7 +50,6 @@ export type WeeklyDigestStory = SharedWeeklyDigestStory<FeedArticleRow>;
 export type CalmDailyBriefing = SharedCalmDailyBriefing<FeedArticleRow>;
 export type WeeklyDigestResult = SharedWeeklyDigestResult<FeedArticleRow>;
 
-export const WEEKLY_DIGEST_LIMIT = 60;
 export const WEEKLY_DIGEST_WINDOW_DAYS = 7;
 export const CALM_BRIEFING_MIN_DAYS = 1;
 export const CALM_BRIEFING_MAX_DAYS = 30;
@@ -98,6 +101,18 @@ type DigestArticleRow = FeedArticleRow & {
   rank_score?: number;
 };
 
+type DigestQueryArticleRow = DigestArticleRow & {
+  ai_summary?: string | null;
+  content_excerpt?: string | null;
+};
+
+type ArticleSummaryCandidate = {
+  summary?: string | null;
+  ai_summary?: string | null;
+  content_excerpt?: string | null;
+  content?: string | null;
+};
+
 type WeeklyDigestRawTheme = {
   name: string;
   summary: string;
@@ -129,12 +144,18 @@ type DigestCachePayload = {
   generatedAt: number;
   windowDays: number;
   raw: WeeklyDigestRaw;
-  source?: 'ai' | 'fallback';
+  source?: 'ai' | 'empty' | 'fallback';
 };
+
+const DIGEST_CONTENT_EXCERPT_SQL_CHARS = 8000;
+const DIGEST_SUMMARY_FALLBACK_MAX_CHARS = 320;
 
 function buildFeedArticleSelect(): string {
   return `
-    SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url, a.categories,
+    SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary,
+           am.summary AS ai_summary,
+           substr(a.content, 1, ${DIGEST_CONTENT_EXCERPT_SQL_CHARS}) AS content_excerpt,
+           a.image_url, a.categories,
            a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
            a.rejected, a.cleared_at,
            a.heuristic_score, a.combined_score,
@@ -142,6 +163,7 @@ function buildFeedArticleSelect(): string {
            f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
+    LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
   `;
 }
 
@@ -234,6 +256,45 @@ function toText(value: unknown): string {
 function clipText(value: unknown, limit: number): string {
   const text = stripHtml(toText(value));
   return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
+}
+
+function resolveArticleSummary(article: ArticleSummaryCandidate): string {
+  const directSummary = stripHtml(toText(article.summary));
+  if (directSummary) return directSummary;
+
+  const aiSummary = stripHtml(toText(article.ai_summary));
+  if (aiSummary) return aiSummary;
+
+  return clipText(
+    article.content_excerpt ?? article.content ?? '',
+    DIGEST_SUMMARY_FALLBACK_MAX_CHARS,
+  );
+}
+
+function normalizeDigestArticleRow(
+  row: DigestQueryArticleRow,
+): DigestArticleRow {
+  const {
+    ai_summary: _aiSummary,
+    content_excerpt: _contentExcerpt,
+    ...article
+  } = row;
+  return {
+    ...article,
+    summary: resolveArticleSummary(row),
+  };
+}
+
+function queryWindowDigestArticles(
+  db: ReturnType<typeof getDb>,
+  windowStart: number,
+  windowEnd: number,
+): DigestArticleRow[] {
+  const select = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND a.cleared_at IS NULL AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ? ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC`;
+  const rows = db
+    .prepare(select)
+    .all(windowStart, windowEnd) as DigestQueryArticleRow[];
+  return rows.map(normalizeDigestArticleRow);
 }
 
 const DEDUPE_STOP_WORDS = new Set([
@@ -426,12 +487,11 @@ function hashArticles(
       id: article.id,
       feedId: article.feed_id,
       url: article.url,
-      title: article.title,
-      summary: article.summary,
-      categories: article.categories,
-      feedTitle: article.feed_title,
+      title: article.title ?? '',
+      summary: resolveArticleSummary(article),
+      categories: article.categories ?? '',
+      feedTitle: article.feed_title ?? '',
       publishedAt: article.published_at ?? '',
-      fetchedAt: article.fetched_at ?? '',
     }));
 
   return crypto
@@ -448,7 +508,10 @@ function hashArticles(
     .digest('hex');
 }
 
-function getAiCacheState(db: ReturnType<typeof getDb>): {
+function getAiCacheState(
+  db: ReturnType<typeof getDb>,
+  options: { skipCredentialDecryption?: boolean } = {},
+): {
   enabled: boolean;
   signature: string;
 } {
@@ -457,7 +520,7 @@ function getAiCacheState(db: ReturnType<typeof getDb>): {
     .get() as { value: string } | undefined;
   const config = db
     .prepare(
-      'SELECT provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, updated_at FROM provider_configs WHERE enabled = 1 ORDER BY updated_at DESC, id DESC LIMIT 1',
+      'SELECT provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce FROM provider_configs WHERE enabled = 1 ORDER BY updated_at DESC, id DESC LIMIT 1',
     )
     .get() as
     | {
@@ -466,20 +529,31 @@ function getAiCacheState(db: ReturnType<typeof getDb>): {
         custom_base_url: string | null;
         api_key_encrypted: string | null;
         api_key_nonce: string | null;
-        updated_at: number;
       }
     | undefined;
 
+  const aiEnabledSetting = setting?.value !== 'false';
+  const hasStoredEncryptedCredentials = Boolean(
+    config?.api_key_encrypted?.trim() && config?.api_key_nonce?.trim(),
+  );
+  const enabled =
+    aiEnabledSetting &&
+    (options.skipCredentialDecryption
+      ? hasStoredEncryptedCredentials
+      : hasProviderCredentials(
+          config?.api_key_encrypted,
+          config?.api_key_nonce,
+        ));
+
   return {
-    enabled:
-      setting?.value !== 'false' &&
-      hasProviderCredentials(config?.api_key_encrypted, config?.api_key_nonce),
+    enabled,
     signature: JSON.stringify({
-      setting: setting?.value ?? '',
-      provider: config?.provider_id ?? '',
-      model: config?.model_id ?? '',
-      baseUrl: config?.custom_base_url ?? '',
-      updatedAt: config?.updated_at ?? 0,
+      ai_enabled: aiEnabledSetting,
+      provider_id: config?.provider_id ?? '',
+      model_id: config?.model_id ?? '',
+      custom_base_url: (config?.custom_base_url ?? '')
+        .trim()
+        .replace(/\/+$/, ''),
     }),
   };
 }
@@ -784,22 +858,71 @@ function pickDigestSelection(articles: FeedArticleRow[]): FeedArticleRow[] {
 function buildArticleContext(
   article: FeedArticleRow,
   clusters: Map<string, DigestCluster>,
+  referenceNow = Date.now(),
 ): WeeklyDigestArticleContext {
   const cluster = clusters.get(article.id);
+  const summary = resolveArticleSummary(article);
   return {
     id: article.id,
     title: clipText(article.title, 180),
-    feedTitle: clipText(article.feed_title || 'Unknown Feed', 80),
+    feedTitle: clipText(article.feed_title?.trim() || 'Unknown Feed', 80),
     sourceUrl: clipText(article.url, 240),
-    summary: clipText(article.summary || '', 240),
+    summary: clipText(summary, 240),
     categories: parseJsonArray(article.categories),
     read: Boolean(article.read),
     saved: Boolean(article.saved),
-    publishedAtLabel: formatWindowLabel(getArticleTime(article) || Date.now()),
+    publishedAtLabel: formatWindowLabel(
+      getArticleTime(article) || referenceNow,
+    ),
     score: scoreArticle(article),
     clusterId: cluster?.id || article.id,
     clusterSize: cluster?.articleIds.length || 1,
     relatedArticleIds: cluster?.articleIds || [article.id],
+  };
+}
+
+function sanitizePromptArticleId(id: string): string {
+  return id
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\s*\|\s*/g, '');
+}
+
+type DigestPromptCandidate = {
+  prompt: string;
+  includedArticleIds: Set<string>;
+  corpus: WeeklyDigestArticleContext[];
+  includedArticles: FeedArticleRow[];
+};
+
+function buildDigestPromptCandidate(
+  representatives: FeedArticleRow[],
+  clusters: DigestCluster[],
+  windowStartLabel: string,
+  windowEndLabel: string,
+  referenceNow: number,
+): DigestPromptCandidate {
+  const clusterMap = clusterLookup(clusters);
+  const promptArticles = pickDigestSelection(representatives).slice(
+    0,
+    WEEKLY_DIGEST_PROMPT_MAX_ARTICLES,
+  );
+  const corpus = promptArticles.map((article) =>
+    buildArticleContext(article, clusterMap, referenceNow),
+  );
+  const { prompt, includedArticleIds } = buildWeeklyDigestPromptResult(
+    windowStartLabel,
+    windowEndLabel,
+    corpus,
+  );
+  const includedArticles = promptArticles.filter((article) =>
+    includedArticleIds.has(sanitizePromptArticleId(article.id)),
+  );
+  return {
+    prompt,
+    includedArticleIds,
+    corpus,
+    includedArticles,
   };
 }
 
@@ -1100,12 +1223,16 @@ function resolveThemes(
 
 function deriveActiveFeeds(
   articles: FeedArticleRow[],
-): Array<{ title: string; count: number }> {
-  const counts = new Map<string, { title: string; count: number }>();
+): Array<{ feedId: string; title: string; count: number }> {
+  const counts = new Map<
+    string,
+    { feedId: string; title: string; count: number }
+  >();
 
   for (const article of articles) {
     const current = counts.get(article.feed_id) || {
-      title: article.feed_title || 'Unknown Feed',
+      feedId: article.feed_id,
+      title: article.feed_title?.trim() || 'Unknown Feed',
       count: 0,
     };
     current.count += 1;
@@ -1113,7 +1240,10 @@ function deriveActiveFeeds(
   }
 
   return [...counts.values()].sort(
-    (a, b) => b.count - a.count || a.title.localeCompare(b.title),
+    (a, b) =>
+      b.count - a.count ||
+      a.title.localeCompare(b.title) ||
+      a.feedId.localeCompare(b.feedId),
   );
 }
 
@@ -1130,20 +1260,18 @@ async function buildWeeklyDigestRaw(
   now: number,
   windowDays: number,
   clusters: DigestCluster[],
+  promptCandidate: DigestPromptCandidate,
   digestClient: Awaited<ReturnType<typeof getConfiguredAiClient>>,
   signal?: AbortSignal,
-): Promise<{ raw: WeeklyDigestRaw; source: 'ai' | 'fallback' }> {
-  const clusterMap = clusterLookup(clusters);
-  // The AI receives a bounded, ranked sample; all eligible articles still
-  // remain in the result and in deterministic fallback selection.
-  const promptArticles = pickDigestSelection(
-    deduplicateDigestArticles(articles).representatives,
-  ).slice(0, WEEKLY_DIGEST_PROMPT_MAX_ARTICLES);
-  const corpus = promptArticles.map((article) =>
-    buildArticleContext(article, clusterMap),
-  );
-  const windowStartLabel = formatWindowLabel(now - windowDays * DAY_MS);
-  const windowEndLabel = formatWindowLabel(now);
+): Promise<{ raw: WeeklyDigestRaw; source: 'ai' | 'empty' | 'fallback' }> {
+  if (articles.length === 0) {
+    return {
+      raw: buildDeterministicBriefing(articles, now, clusters, windowDays),
+      source: 'empty',
+    };
+  }
+
+  const { prompt, includedArticleIds, corpus } = promptCandidate;
 
   if (
     digestClient &&
@@ -1151,15 +1279,9 @@ async function buildWeeklyDigestRaw(
     getProviderCooldown(AI_PROCESS_JOB_TYPE) <= now
   ) {
     try {
-      const { prompt, includedArticleIds } = buildWeeklyDigestPromptResult(
-        windowStartLabel,
-        windowEndLabel,
-        corpus,
-        articles.length,
-      );
       const promptedArticleIds = new Set(includedArticleIds);
       for (const item of corpus) {
-        if (!includedArticleIds.has(item.id)) continue;
+        if (!includedArticleIds.has(sanitizePromptArticleId(item.id))) continue;
         promptedArticleIds.add(item.clusterId);
       }
       const response = await digestClient.completeChat(
@@ -1219,31 +1341,40 @@ export function buildDeterministicBriefing(
   });
   const heuristics = deriveHeuristicThemes(representatives);
   const topSignal = selectHeuristicTopStories(representatives).map(
-    (article) => ({
-      articleId: article.id,
-      status: getStoryStatus(article, clusterMap.get(article.id), now),
-      reason: article.summary?.trim()
-        ? clipText(article.summary, 160)
-        : `Representative article from ${article.feed_title || 'this feed'}.`,
-    }),
+    (article) => {
+      const summary = resolveArticleSummary(article);
+      return {
+        articleId: article.id,
+        status: getStoryStatus(article, clusterMap.get(article.id), now),
+        reason: summary
+          ? clipText(summary, 160)
+          : `Representative article from ${article.feed_title?.trim() || 'this feed'}.`,
+      };
+    },
   );
   const worthYourTime = selectHeuristicWorthStories(representatives).map(
-    (article) => ({
-      articleId: article.id,
-      status: getStoryStatus(article, clusterMap.get(article.id), now),
-      reason: article.summary?.trim()
-        ? `${article.read ? 'Worth revisiting' : 'Unread and worth a look'}: ${clipText(article.summary, 130)}`
-        : article.read
-          ? 'A useful story to revisit.'
-          : 'Unread article worth a look.',
-    }),
+    (article) => {
+      const summary = resolveArticleSummary(article);
+      return {
+        articleId: article.id,
+        status: getStoryStatus(article, clusterMap.get(article.id), now),
+        reason: summary
+          ? `${article.read ? 'Worth revisiting' : 'Unread and worth a look'}: ${clipText(summary, 130)}`
+          : article.read
+            ? 'A useful story to revisit.'
+            : 'Unread article worth a look.',
+      };
+    },
   );
   const whatChanged = selectHeuristicWhatChanged(representatives, now).map(
-    (article) => ({
-      articleId: article.id,
-      status: getStoryStatus(article, clusterMap.get(article.id), now),
-      reason: `Published ${formatWindowLabel(getArticleTime(article))}; ${clipText(article.summary || article.title, 140)}.`,
-    }),
+    (article) => {
+      const summary = resolveArticleSummary(article);
+      return {
+        articleId: article.id,
+        status: getStoryStatus(article, clusterMap.get(article.id), now),
+        reason: `Published ${formatWindowLabel(getArticleTime(article))}; ${clipText(summary || article.title, 140)}.`,
+      };
+    },
   );
   const uncertainty = clusters.some((cluster) => cluster.feedIds.length > 1)
     ? [
@@ -1251,13 +1382,16 @@ export function buildDeterministicBriefing(
       ]
     : [];
   const missedStories = selectHeuristicMissedStories(representatives).map(
-    (article) => ({
-      articleId: article.id,
-      status: getStoryStatus(article, clusterMap.get(article.id), now),
-      reason: article.summary?.trim()
-        ? `Unread but notable: ${clipText(article.summary, 140)}`
-        : 'Unread article worth a look.',
-    }),
+    (article) => {
+      const summary = resolveArticleSummary(article);
+      return {
+        articleId: article.id,
+        status: getStoryStatus(article, clusterMap.get(article.id), now),
+        reason: summary
+          ? `Unread but notable: ${clipText(summary, 140)}`
+          : 'Unread article worth a look.',
+      };
+    },
   );
 
   return {
@@ -1506,6 +1640,16 @@ function buildDigestResult(
     now,
   );
 
+  const isEmptyWindow = allArticles.length === 0;
+  const effectiveAiGenerated = !isEmptyWindow && Boolean(aiGenerated);
+  const synthesisStatus: DigestSynthesisStatus = isEmptyWindow
+    ? 'empty'
+    : effectiveAiGenerated
+      ? 'ai'
+      : aiEnabled
+        ? 'fallback'
+        : 'heuristic';
+
   return {
     totalArticles: allArticles.length,
     totalFeeds: new Set(allArticles.map((article) => article.feed_id)).size,
@@ -1517,7 +1661,8 @@ function buildDigestResult(
     generatedAt,
     cacheHit,
     aiEnabled,
-    aiGenerated,
+    aiGenerated: effectiveAiGenerated,
+    synthesisStatus,
     windowDays,
     headline: raw.headline || briefing.headline,
     summary: raw.summary || briefing.summary,
@@ -1552,10 +1697,7 @@ export async function getWeeklyDigestArticles(
   const db = getDb();
   const windowStart = now - windowDays * DAY_MS;
   const windowEnd = now;
-  const select = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND a.cleared_at IS NULL AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ? ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC`;
-  const windowArticles = db
-    .prepare(select)
-    .all(windowStart, windowEnd) as DigestArticleRow[];
+  const windowArticles = queryWindowDigestArticles(db, windowStart, windowEnd);
   const allArticles = windowArticles.filter(
     (article) =>
       !article.cleared_at &&
@@ -1570,12 +1712,24 @@ export async function getWeeklyDigestArticles(
     allArticles,
     representatives.length,
   );
-  const aiState = getAiCacheState(db);
+  const isEmptyWindow = allArticles.length === 0;
+  const windowStartLabel = formatWindowLabel(windowStart);
+  const windowEndLabel = formatWindowLabel(windowEnd);
+  const promptCandidate = buildDigestPromptCandidate(
+    representatives,
+    clusters,
+    windowStartLabel,
+    windowEndLabel,
+    now,
+  );
+  const aiState = getAiCacheState(db, {
+    skipCredentialDecryption: isEmptyWindow,
+  });
   const signature = hashArticles(
-    allArticles,
+    promptCandidate.includedArticles,
     windowDays,
-    formatWindowLabel(windowStart),
-    formatWindowLabel(windowEnd),
+    windowStartLabel,
+    windowEndLabel,
     aiState.signature,
   );
   const cacheEntry = forceRefresh ? null : loadCache(db, cacheKey(windowDays));
@@ -1586,7 +1740,11 @@ export async function getWeeklyDigestArticles(
   );
   const cached =
     matchingCache &&
-    (matchingCache.source === 'ai' || !aiState.enabled || cachedFallbackIsFresh)
+    (isEmptyWindow ||
+      matchingCache.source === 'empty' ||
+      matchingCache.source === 'ai' ||
+      !aiState.enabled ||
+      cachedFallbackIsFresh)
       ? matchingCache
       : null;
   const history = loadHistory(db);
@@ -1602,7 +1760,7 @@ export async function getWeeklyDigestArticles(
       true,
       cached.generatedAt,
       aiState.enabled,
-      cached.source === 'ai',
+      !isEmptyWindow && cached.source === 'ai',
       inclusionCounts,
       clusters,
       history,
@@ -1613,12 +1771,40 @@ export async function getWeeklyDigestArticles(
   const runGeneration = async (
     flightController: AbortController,
   ): Promise<WeeklyDigestResult> => {
-    const digestClient = aiState.enabled ? await getConfiguredAiClient() : null;
+    let digestClient: Awaited<ReturnType<typeof getConfiguredAiClient>> = null;
+    if (
+      !isEmptyWindow &&
+      aiState.enabled &&
+      getProviderCooldown(AI_PROCESS_JOB_TYPE, db) <= now
+    ) {
+      try {
+        digestClient = await getConfiguredAiClient();
+      } catch (error) {
+        if (flightController.signal.aborted) {
+          throw flightController.signal.reason instanceof Error
+            ? flightController.signal.reason
+            : new DOMException('Aborted', 'AbortError');
+        }
+        if (error instanceof Error && error.name === 'AbortError') {
+          throw error;
+        }
+        console.warn(
+          '[digest] AI client lookup failed; using deterministic fallback',
+          error,
+        );
+      }
+      if (flightController.signal.aborted) {
+        throw flightController.signal.reason instanceof Error
+          ? flightController.signal.reason
+          : new DOMException('Aborted', 'AbortError');
+      }
+    }
     const { raw, source } = await buildWeeklyDigestRaw(
       allArticles,
       now,
       windowDays,
       clusters,
+      promptCandidate,
       digestClient,
       flightController.signal,
     );
@@ -1785,10 +1971,11 @@ export function getCachedDigestNeighbors(
       ? cached.generatedAt
       : Date.now();
     const windowStart = windowEnd - windowDays * DAY_MS;
-    const select = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND a.cleared_at IS NULL AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ? ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC`;
-    const windowArticles = db
-      .prepare(select)
-      .all(windowStart, windowEnd) as DigestArticleRow[];
+    const windowArticles = queryWindowDigestArticles(
+      db,
+      windowStart,
+      windowEnd,
+    );
     const allArticles = windowArticles.filter(
       (article) =>
         !article.cleared_at &&

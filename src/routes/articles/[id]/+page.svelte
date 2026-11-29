@@ -2,6 +2,11 @@
   import { fade, fly } from 'svelte/transition';
   import { onMount, tick, untrack } from 'svelte';
   import { goto } from '$app/navigation';
+  import { disclosureMenu } from '#lib/utils/disclosure-menu.ts';
+  import {
+    attachFocusTrap,
+    handleFocusTrapKeydown,
+  } from '#lib/utils/focus-trap.ts';
   import {
     canTriggerSingleKeyShortcut,
     getSingleKeyShortcutsEnabled,
@@ -17,6 +22,7 @@
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     executeArticleTriage,
@@ -73,7 +79,6 @@
   let { data: pageData } = $props<{
     data: {
       article: ArticleData;
-      proxyBaseUrl?: string | null;
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
       archiveFailed?: boolean;
@@ -339,14 +344,9 @@
     let task: Promise<void> | null = null;
     task = (async () => {
       try {
-        const signal =
-          typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-            ? AbortSignal.timeout(12_000)
-            : undefined;
-        const response = await fetch(
-          requestUrl,
-          signal ? { signal } : undefined,
-        );
+        const response = await fetch(requestUrl, {
+          signal: AbortSignal.timeout(12_000),
+        });
         if (!response.ok) {
           failedPrefetchKey = attemptKey;
           return;
@@ -695,12 +695,15 @@
   $effect(() => {
     if (!lightboxOpen) return;
 
-    requestAnimationFrame(() => lightboxBackdropEl?.focus());
-
-    return () => {
-      lightboxPreviouslyFocused?.focus?.();
-      lightboxPreviouslyFocused = null;
-    };
+    const opener = lightboxPreviouslyFocused;
+    lightboxPreviouslyFocused = null;
+    return attachFocusTrap({
+      container: () => lightboxBackdropEl,
+      initialFocus: 'container',
+      initialFocusTiming: 'raf',
+      previouslyFocused: opener,
+      listenKeydown: false,
+    });
   });
 
   $effect(() => {
@@ -968,62 +971,25 @@
     if (event.defaultPrevented) return;
 
     if (lightboxOpen) {
-      if (event.key === 'Tab' && lightboxBackdropEl) {
-        const focusableElements = Array.from(
-          lightboxBackdropEl.querySelectorAll<HTMLElement>(
-            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-          ),
-        ).filter((element) => element.getClientRects().length > 0);
-
-        if (focusableElements.length === 0) {
+      if (
+        !handleFocusTrapKeydown(event, {
+          container: lightboxBackdropEl,
+          onEscape: closeLightbox,
+          wrapContainerBackward: true,
+          wrapContainerForward: false,
+        })
+      ) {
+        if (event.key === 'ArrowLeft') {
           event.preventDefault();
-          lightboxBackdropEl.focus();
-          return;
+          goToLightboxImage(-1);
+        } else if (event.key === 'ArrowRight') {
+          event.preventDefault();
+          goToLightboxImage(1);
         }
-
-        const first = focusableElements[0];
-        const last = focusableElements[focusableElements.length - 1];
-        const activeElement = document.activeElement;
-
-        if (!lightboxBackdropEl.contains(activeElement)) {
-          event.preventDefault();
-          (event.shiftKey ? last : first).focus();
-        } else if (
-          event.shiftKey &&
-          (activeElement === first || activeElement === lightboxBackdropEl)
-        ) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && activeElement === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      } else if (event.key === 'Escape') {
-        event.preventDefault();
-        closeLightbox();
-      } else if (event.key === 'ArrowLeft') {
-        event.preventDefault();
-        goToLightboxImage(-1);
-      } else if (event.key === 'ArrowRight') {
-        event.preventDefault();
-        goToLightboxImage(1);
       }
       return;
     }
 
-    const openMenu = document.querySelector<HTMLDetailsElement>(
-      '[data-reader-more][open]',
-    );
-    if (event.key === 'Escape' && openMenu) {
-      event.preventDefault();
-      openMenu.open = false;
-      readerMoreOpen = false;
-      return;
-    }
-
-    const hasOpenModal = Boolean(
-      document.querySelector('dialog[open], [aria-modal="true"]'),
-    );
     if (!canTriggerSingleKeyShortcut(event)) return;
 
     if (
@@ -1032,7 +998,6 @@
         lightboxOpen,
         isReaderMode,
         headingCount: outlineHeadings.length,
-        hasOpenModal,
       })
     ) {
       event.preventDefault();
@@ -1043,13 +1008,13 @@
     const key = event.key.toLowerCase();
     if (key === 'u' || (event.key === 'Escape' && !event.shiftKey)) {
       event.preventDefault();
-      void goto(returnPath, { replaceState: true });
+      void goto(returnPath, { replace: true });
       return;
     }
     const destination = key === 'j' ? nextId : key === 'k' ? previousId : null;
     if (destination) {
       event.preventDefault();
-      void goto(readerHref(destination), { replaceState: true });
+      void goto(readerHref(destination), { replace: true });
       return;
     }
     if (key === 'j' && !nextId && queueCanLoadMore(readerQueue)) {
@@ -1057,7 +1022,7 @@
       failedPrefetchKey = null;
       void prefetchNextQueuePage().then(() => {
         if (nextId) {
-          void goto(readerHref(nextId), { replaceState: true });
+          void goto(readerHref(nextId), { replace: true });
         }
       });
       return;
@@ -1087,12 +1052,6 @@
       event.preventDefault();
       void interact(key === 'l' ? 'thumbs_up' : 'thumbs_down');
     }
-  }
-
-  function handleReaderWindowPointerDown(event: PointerEvent): void {
-    const target = event.target as Element | null;
-    if (target?.closest('[data-reader-more]')) return;
-    readerMoreOpen = false;
   }
 
   async function interact(type: InteractionType) {
@@ -1229,7 +1188,7 @@
         }
         void cacheReaderState(state, targetArticleId);
       }
-    } catch {
+    } catch (err) {
       // Revert on failure
       if (article.id === targetArticleId) {
         liked = prevLiked;
@@ -1240,7 +1199,9 @@
         read = prevRead;
       }
       markQueueArticleDismissed(targetArticleId, prevHidden || prevDisliked);
-      addToast('Action failed', 'error');
+      if (!isUnauthorizedError(err)) {
+        addToast('Action failed', 'error');
+      }
     } finally {
       pendingAction = null;
     }
@@ -1285,16 +1246,18 @@
       ) {
         read = result.after.read;
       }
-    } catch {
+    } catch (err) {
       if (article.id === targetArticleId) {
         read = prevRead;
       }
-      addToast(
-        prevRead
-          ? 'Could not mark article as unread'
-          : 'Could not mark article as read',
-        'error',
-      );
+      if (!isUnauthorizedError(err)) {
+        addToast(
+          prevRead
+            ? 'Could not mark article as unread'
+            : 'Could not mark article as read',
+          'error',
+        );
+      }
     } finally {
       pendingAction = null;
     }
@@ -1464,10 +1427,7 @@
   <title>{article.title} · Feed Me Maybe</title>
 </svelte:head>
 
-<svelte:window
-  onkeydown={handleLightboxKeydown}
-  onpointerdown={handleReaderWindowPointerDown}
-/>
+<svelte:window onkeydown={handleLightboxKeydown} />
 
 <div
   class={isEmbeddedMode
@@ -1860,7 +1820,6 @@
             <RedditComments
               permalink={article.url}
               useProxy={Boolean(article.feed_use_proxy)}
-              proxyBaseUrl={pageData.proxyBaseUrl}
             />
           {/key}
         {/if}
@@ -2192,6 +2151,11 @@
       class="reader-bar-more"
       data-reader-more
       bind:open={readerMoreOpen}
+      use:disclosureMenu={{
+        onOpenChange: (open) => {
+          readerMoreOpen = open;
+        },
+      }}
     >
       <summary
         class="reader-bar-btn"

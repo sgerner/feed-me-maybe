@@ -21,6 +21,7 @@
   } from '#lib/reader-queue.ts';
   import {
     EMPTY_DIGEST,
+    inferDigestSynthesisStatus,
     type DigestArticle,
     type WeeklyDigestResult as WeeklyDigest,
     type WeeklyDigestStory as DigestStory,
@@ -40,6 +41,8 @@
   let selectedDays = $state(7);
   let showAll = $state(false);
   let allQuery = $state('');
+  let activeFeedId = $state<string | null>(null);
+  let activeFeedTitle = $state('');
   let activeClusterFilter = $state<{
     title: string;
     articleIds: string[];
@@ -177,8 +180,26 @@
     rankedStories.map((story) => story.article.id),
   );
 
+  function formatFeedTitle(
+    value: string | null | undefined,
+    fallback = 'Unknown feed',
+  ): string {
+    return value?.trim() || fallback;
+  }
+
+  const activeFeedLabel = $derived.by(() => {
+    if (!activeFeedId) return '';
+    const matched = digest.activeFeeds.find(
+      (feed) => feed.feedId === activeFeedId,
+    );
+    return formatFeedTitle(matched?.title || activeFeedTitle);
+  });
+
   const isAllListVisible = $derived(
-    showAll || allQuery.trim().length > 0 || activeClusterFilter !== null,
+    showAll ||
+      allQuery.trim().length > 0 ||
+      activeClusterFilter !== null ||
+      activeFeedId !== null,
   );
 
   const filteredAllArticles = $derived.by(() => {
@@ -189,6 +210,9 @@
 
     return digest.allArticles.filter((article) => {
       if (clusterIds && !clusterIds.has(article.id)) return false;
+      if (activeFeedId !== null && article.feed_id !== activeFeedId) {
+        return false;
+      }
       if (!query) return true;
       return `${article.title} ${article.feed_title || ''}`
         .toLowerCase()
@@ -229,17 +253,30 @@
   }
 
   function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
+    const activeFeeds = (data.activeFeeds || []).map((feed, index) => ({
+      ...feed,
+      title: formatFeedTitle(feed.title, 'Unknown Feed'),
+      feedId:
+        typeof feed.feedId === 'string' && feed.feedId.trim().length > 0
+          ? feed.feedId
+          : `${feed.title}-${index}`,
+    }));
+    const synthesisStatus = inferDigestSynthesisStatus(data);
     if (data.briefing) {
       return {
         ...data,
+        activeFeeds,
         aiEnabled: Boolean(data.aiEnabled),
         aiGenerated: Boolean(data.aiGenerated),
+        synthesisStatus,
       };
     }
     return {
       ...data,
+      activeFeeds,
       aiEnabled: Boolean(data.aiEnabled),
       aiGenerated: Boolean(data.aiGenerated),
+      synthesisStatus,
       briefing: {
         headline: data.headline,
         summary: data.summary,
@@ -257,6 +294,8 @@
   }
 
   function filterByCluster(story: DigestStory) {
+    activeFeedId = null;
+    activeFeedTitle = '';
     activeClusterFilter = {
       title: story.article.title,
       articleIds:
@@ -270,17 +309,25 @@
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
-  function filterBySource(feedTitle: string) {
+  function filterBySource(feedId: string, feedTitle = 'Unknown feed') {
     activeClusterFilter = null;
-    allQuery = feedTitle;
+    activeFeedId = feedId;
+    activeFeedTitle = formatFeedTitle(feedTitle);
     showAll = true;
     document
       .getElementById('all-included')
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
+  function clearSourceFilter() {
+    activeFeedId = null;
+    activeFeedTitle = '';
+  }
+
   function clearIncludedFilters() {
     activeClusterFilter = null;
+    activeFeedId = null;
+    activeFeedTitle = '';
     allQuery = '';
   }
 
@@ -298,16 +345,12 @@
       if (options.sync) await syncFeeds({ silent: true });
       const params = new SvelteURLSearchParams({ days: String(selectedDays) });
       if (options.force) params.set('refresh', '1');
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([
-              abortController.signal,
-              AbortSignal.timeout(15_000),
-            ])
-          : abortController.signal;
       const res = await fetch(`/api/digest?${params.toString()}`, {
         headers: { Accept: 'application/json' },
-        signal,
+        signal: AbortSignal.any([
+          abortController.signal,
+          AbortSignal.timeout(15_000),
+        ]),
       });
       if (!res.ok)
         throw new Error(
@@ -319,7 +362,10 @@
       digest = data;
       selectedDays = data.windowDays || selectedDays;
       hasLoaded = true;
-      if (data.aiEnabled && !data.aiGenerated) {
+      if (data.synthesisStatus === 'empty' || data.totalArticles === 0) {
+        statusAnnouncement =
+          'No eligible stories arrived in the selected window.';
+      } else if (data.synthesisStatus === 'fallback') {
         statusAnnouncement = `AI synthesis unavailable; showing heuristic fallback briefing for ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
         if (options.force) {
           addToast(
@@ -327,16 +373,18 @@
             'warning',
           );
         }
-      } else if (!data.aiEnabled) {
-        statusAnnouncement = `Heuristic briefing ready (AI disabled). ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
-      } else {
+      } else if (data.synthesisStatus === 'ai' && data.aiGenerated) {
         statusAnnouncement = `AI briefing ready. ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
+      } else {
+        statusAnnouncement = `Heuristic briefing ready (AI disabled). ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
       }
-      void cacheDigest(offlineScope(), {
-        id: `briefing-${data.windowDays || selectedDays}-${data.generatedAt}`,
-        generatedAt: data.generatedAt,
-        payload: JSON.parse(JSON.stringify(data)) as OfflineJsonValue,
-      }).catch(() => undefined);
+      if (data.synthesisStatus !== 'empty' && data.totalArticles > 0) {
+        void cacheDigest(offlineScope(), {
+          id: `briefing-${data.windowDays || selectedDays}-${data.generatedAt}`,
+          generatedAt: data.generatedAt,
+          payload: JSON.parse(JSON.stringify(data)) as OfflineJsonValue,
+        }).catch(() => undefined);
+      }
     } catch (err) {
       if (abortController?.signal.aborted) return;
       if (currentRequest !== requestId) return;
@@ -344,8 +392,16 @@
       const cachedBriefing =
         cached.find((item) => {
           const payload = item.payload as Partial<WeeklyDigest>;
+          return (
+            payload.windowDays === selectedDays &&
+            (payload.aiGenerated === true || payload.synthesisStatus === 'ai')
+          );
+        }) ??
+        cached.find((item) => {
+          const payload = item.payload as Partial<WeeklyDigest>;
           return payload.windowDays === selectedDays;
-        }) ?? cached[0];
+        }) ??
+        cached[0];
       if (cachedBriefing) {
         digest = briefingFromLegacy(
           cachedBriefing.payload as unknown as WeeklyDigest,
@@ -475,7 +531,7 @@
       </div>
     </header>
 
-    {#if !digest.aiGenerated}
+    {#if digest.totalArticles > 0 && (digest.synthesisStatus === 'fallback' || digest.synthesisStatus === 'heuristic')}
       <div
         class="mb-6 flex flex-col gap-2 rounded-2xl border border-warning-400/25 bg-warning-500/10 p-4 text-sm text-surface-100 sm:flex-row sm:items-center sm:justify-between"
         role="status"
@@ -484,10 +540,12 @@
           <span
             class="mt-0.5 inline-flex flex-none items-center rounded-full bg-warning-500/20 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-warning-300"
           >
-            {digest.aiEnabled ? 'Heuristic fallback' : 'Heuristic mode'}
+            {digest.synthesisStatus === 'fallback'
+              ? 'Heuristic fallback'
+              : 'Heuristic mode'}
           </span>
           <p class="leading-relaxed text-surface-200">
-            {#if digest.aiEnabled}
+            {#if digest.synthesisStatus === 'fallback'}
               AI synthesis was unavailable or rate-limited for this window.
               Showing a deterministic briefing grouped by ranking score and
               topic overlap.
@@ -497,7 +555,7 @@
             {/if}
           </p>
         </div>
-        {#if !digest.aiEnabled}
+        {#if digest.synthesisStatus === 'heuristic'}
           <a
             href="/settings/ai"
             class="inline-flex min-h-7 flex-none items-center text-xs font-semibold text-primary-300 underline underline-offset-4 hover:text-primary-200"
@@ -575,13 +633,17 @@
         <span
           class="rounded-full px-3 py-1.5 {digest.aiGenerated
             ? 'bg-primary-500/15 text-primary-300'
-            : 'bg-warning-500/15 text-warning-300'}"
+            : digest.synthesisStatus === 'fallback' && digest.totalArticles > 0
+              ? 'bg-warning-500/15 text-warning-300'
+              : 'bg-surface-200/10 text-surface-300'}"
         >
           {digest.aiGenerated
             ? 'AI synthesized'
-            : digest.aiEnabled
-              ? 'Heuristic fallback'
-              : 'Heuristic briefing'}
+            : digest.synthesisStatus === 'empty' || digest.totalArticles === 0
+              ? 'Quiet window'
+              : digest.synthesisStatus === 'fallback'
+                ? 'Heuristic fallback'
+                : 'Heuristic briefing'}
         </span><span
           class="rounded-full bg-success-500/10 px-3 py-1.5 text-success-300"
           >Read + unread processed</span
@@ -688,13 +750,15 @@
                         ><span>·</span><button
                           type="button"
                           class="inline-flex min-h-6 items-center rounded px-1.5 py-0.5 text-left transition hover:bg-surface-200/10 hover:text-primary-200"
-                          aria-label="Filter included stories by source {story
-                            .article.feed_title || 'Unknown feed'}"
+                          aria-label="Filter included stories by source {formatFeedTitle(
+                            story.article.feed_title,
+                          )}"
                           onclick={() =>
                             filterBySource(
-                              story.article.feed_title || 'Unknown feed',
+                              story.article.feed_id,
+                              formatFeedTitle(story.article.feed_title),
                             )}
-                          >{story.article.feed_title || 'Unknown feed'}</button
+                          >{formatFeedTitle(story.article.feed_title)}</button
                         ><span>·</span><span
                           >{timeAgo(articleDate(story.article))}</span
                         ><span
@@ -833,14 +897,21 @@
               >
             </summary>
             <div class="mt-4 max-h-72 space-y-1.5 overflow-y-auto pr-1">
-              {#each digest.activeFeeds as feed (feed.title)}
+              {#each digest.activeFeeds as feed (feed.feedId)}
                 <button
                   type="button"
-                  class="flex min-h-7 w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-sm transition hover:bg-surface-200/10"
+                  class="flex min-h-7 w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-sm transition hover:bg-surface-200/10 {activeFeedId ===
+                  feed.feedId
+                    ? 'bg-primary-500/15 text-primary-200'
+                    : ''}"
+                  aria-pressed={activeFeedId === feed.feedId}
                   aria-label="Filter included stories by source {feed.title} ({feed.count} stories)"
-                  onclick={() => filterBySource(feed.title)}
+                  onclick={() => filterBySource(feed.feedId, feed.title)}
                 >
-                  <span class="truncate text-surface-200">{feed.title}</span
+                  <span
+                    class="truncate {activeFeedId === feed.feedId
+                      ? 'font-medium text-primary-200'
+                      : 'text-surface-200'}">{feed.title}</span
                   ><span
                     class="flex-none rounded-full bg-surface-200/10 px-2 py-0.5 text-xs text-surface-300"
                     >{feed.count}</span
@@ -935,7 +1006,7 @@
             >
           </div>
         </div>
-        {#if activeClusterFilter || allQuery.trim()}
+        {#if activeClusterFilter || activeFeedId || allQuery.trim()}
           <div
             class="mt-4 flex flex-wrap items-center gap-2 text-xs text-surface-300"
           >
@@ -946,6 +1017,17 @@
                 Cluster: {activeClusterFilter.title} ({activeClusterFilter
                   .articleIds.length})
               </span>
+            {/if}
+            {#if activeFeedId}
+              <button
+                type="button"
+                class="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-secondary-500/15 px-3 py-1 text-secondary-300 transition hover:bg-secondary-500/25"
+                aria-label="Remove source filter {activeFeedLabel}"
+                onclick={clearSourceFilter}
+              >
+                <span>Source: {activeFeedLabel}</span>
+                <span aria-hidden="true">×</span>
+              </button>
             {/if}
             {#if allQuery.trim()}
               <span
@@ -983,7 +1065,7 @@
                   <div
                     class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-surface-500"
                   >
-                    <span>{article.feed_title || 'Unknown feed'}</span><span
+                    <span>{formatFeedTitle(article.feed_title)}</span><span
                       >·</span
                     ><span>{timeAgo(articleDate(article))}</span
                     >{#if isTrue(article.read)}<span class="text-surface-300"

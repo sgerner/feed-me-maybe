@@ -354,6 +354,235 @@ describe('Feed Fetcher', () => {
     );
   });
 
+  it('prefers the first non-empty entry author name and falls back to the first non-empty feed author', async () => {
+    const xml = `<?xml version="1.0"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Author Fallback Feed</title>
+        <author><name>   </name></author>
+        <author><name>Fallback Feed Author</name></author>
+        <author><name>Secondary Feed Author</name></author>
+        <entry>
+          <id>urn:author:1</id>
+          <title>Entry With Second Valid Author</title>
+          <link href="https://example.com/1"/>
+          <author><email>noreply@example.com</email></author>
+          <author><name>  Alice Writer  </name></author>
+          <author><name>Bob Coauthor</name></author>
+        </entry>
+        <entry>
+          <id>urn:author:2</id>
+          <title>Entry With Blank And Missing Author Names</title>
+          <link href="https://example.com/2"/>
+          <author><name>   </name></author>
+          <author><uri>https://example.com/profile</uri></author>
+        </entry>
+        <entry>
+          <id>urn:author:3</id>
+          <title>Entry Without Author Tag</title>
+          <link href="https://example.com/3"/>
+        </entry>
+      </feed>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(xml, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      ),
+    );
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://example.com/atom.xml');
+    expect(result.success).toBe(true);
+    expect(result.items.map((item) => item.author)).toEqual([
+      'Alice Writer',
+      'Fallback Feed Author',
+      'Fallback Feed Author',
+    ]);
+  });
+
+  it('supports prefixed atom: and media:* tags and nested xml:base without media tags shadowing Atom fields', async () => {
+    const xml = `<?xml version="1.0"?>
+      <atom:feed
+        xmlns:atom="http://www.w3.org/2005/Atom"
+        xmlns:media="http://search.yahoo.com/mrss/"
+        xml:base="https://example.com/root/"
+      >
+        <atom:title>Prefixed Feed</atom:title>
+        <atom:subtitle>Prefixed Subtitle</atom:subtitle>
+        <atom:link href="hub/" rel="hub"/>
+        <atom:link href="blog/" rel="alternate"/>
+        <atom:icon>brand/favicon.png</atom:icon>
+        <atom:author><atom:name>Prefixed Feed Author</atom:name></atom:author>
+        <atom:entry xml:base="posts/2026/">
+          <atom:id>urn:prefixed:1</atom:id>
+          <media:title>Media Title Must Not Shadow</media:title>
+          <media:description xml:base="media-desc/">Media Description Must Not Shadow</media:description>
+          <atom:title>Atom Entry Title</atom:title>
+          <atom:link href="item-1.atom" rel="self"/>
+          <atom:link href="item-1" rel="alternate"/>
+          <atom:category term="releases"/>
+          <atom:summary type="html" xml:base="summaries/">&lt;p&gt;&lt;a href="notes.html"&gt;Notes&lt;/a&gt;&lt;/p&gt;</atom:summary>
+          <atom:content type="html" xml:base="body/">&lt;p&gt;&lt;img src="chart.png"&gt;&lt;/p&gt;</atom:content>
+          <media:group xml:base="gallery/">
+            <media:content url="teaser.mp4" type="video/mp4" medium="video"/>
+            <media:thumbnail xml:base="thumbs/" url="hero.jpg"/>
+          </media:group>
+        </atom:entry>
+        <atom:entry xml:base="posts/2026/">
+          <atom:id>urn:prefixed:2</atom:id>
+          <atom:title>Media Fallback Entry</atom:title>
+          <atom:link href="item-2"/>
+          <media:group xml:base="media-group/">
+            <media:description xml:base="desc/">Fallback &lt;media&gt; description</media:description>
+          </media:group>
+        </atom:entry>
+      </atom:feed>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(xml, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      ),
+    );
+    const { fetchFeed, getRawFetchedItemBodies } = await import('./fetcher');
+    const result = await fetchFeed('https://example.com/feed.atom');
+    expect(result).toMatchObject({
+      success: true,
+      format: 'atom',
+      title: 'Prefixed Feed',
+      description: 'Prefixed Subtitle',
+      link: 'https://example.com/root/blog/',
+      imageUrl: 'https://example.com/root/brand/favicon.png',
+    });
+    expect(result.items[0]).toMatchObject({
+      guid: 'urn:prefixed:1',
+      title: 'Atom Entry Title',
+      url: 'https://example.com/root/posts/2026/item-1',
+      author: 'Prefixed Feed Author',
+      categories: ['releases'],
+      imageUrl: 'https://example.com/root/posts/2026/gallery/thumbs/hero.jpg',
+    });
+    expect(result.items[0]?.summary).toContain(
+      'href="https://example.com/root/posts/2026/summaries/notes.html"',
+    );
+    expect(result.items[0]?.content).toContain(
+      'src="https://example.com/root/posts/2026/body/chart.png"',
+    );
+    expect(result.items[1]).toMatchObject({
+      guid: 'urn:prefixed:2',
+      url: 'https://example.com/root/posts/2026/item-2',
+      author: 'Prefixed Feed Author',
+      summary: 'Fallback &lt;media&gt; description',
+    });
+    expect(getRawFetchedItemBodies(result.items[1]!)?.summaryBase).toBe(
+      'https://example.com/root/posts/2026/media-group/desc/',
+    );
+  });
+
+  it('traverses Atom feed and entry children linearly without rebuilding node.children arrays', async () => {
+    const { DOMParser } = await import('linkedom');
+    const sampleDoc = new DOMParser().parseFromString(
+      '<feed xmlns="http://www.w3.org/2005/Atom"><entry/></feed>',
+      'text/xml',
+    );
+    const elementProto = Object.getPrototypeOf(
+      sampleDoc.documentElement,
+    ) as object;
+    const parentNodeProto = Object.getPrototypeOf(elementProto) as object;
+
+    const buildAtomFeed = (entryCount: number) => {
+      const entries = Array.from(
+        { length: entryCount },
+        (_, idx) => `
+          <entry>
+            <id>urn:linear:${idx}</id>
+            <title>Entry ${idx}</title>
+            <link href="https://example.com/items/${idx}" rel="alternate"/>
+            <published>2026-03-01T00:00:00Z</published>
+            <updated>2026-03-01T01:00:00Z</updated>
+            <category term="perf"/>
+            <summary type="html">&lt;p&gt;Summary ${idx}&lt;/p&gt;</summary>
+            <content type="html">&lt;p&gt;Content ${idx}&lt;/p&gt;</content>
+            <media:group>
+              <media:thumbnail url="https://example.com/thumbs/${idx}.jpg"/>
+            </media:group>
+          </entry>`,
+      ).join('');
+      return `<?xml version="1.0"?>
+        <feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+          <title>Linear Scaling Feed</title>
+          <subtitle>Single-pass indexing</subtitle>
+          <link href="https://example.com/" rel="alternate"/>
+          <author><name>Feed Level Author</name></author>
+          ${entries}
+        </feed>`;
+    };
+
+    const { fetchFeed } = await import('./fetcher');
+    const measureTraversal = async (entryCount: number) => {
+      const xml = buildAtomFeed(entryCount);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(xml, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+      );
+      const childrenSpy = vi.spyOn(
+        parentNodeProto as { children: unknown },
+        'children',
+        'get',
+      );
+      const firstChildSpy = vi.spyOn(
+        parentNodeProto as { firstElementChild: unknown },
+        'firstElementChild',
+        'get',
+      );
+      const nextSiblingSpy = vi.spyOn(
+        elementProto as { nextElementSibling: unknown },
+        'nextElementSibling',
+        'get',
+      );
+      try {
+        const result = await fetchFeed('https://example.com/linear.atom');
+        expect(result.success).toBe(true);
+        expect(result.items).toHaveLength(entryCount);
+        expect(result.items[0]?.author).toBe('Feed Level Author');
+        expect(result.items[entryCount - 1]?.imageUrl).toBe(
+          `https://example.com/thumbs/${entryCount - 1}.jpg`,
+        );
+        const feedRootScans = firstChildSpy.mock.instances.filter(
+          (node) => (node as { localName?: string }).localName === 'feed',
+        ).length;
+        return {
+          childrenReads: childrenSpy.mock.calls.length,
+          feedRootScans,
+          firstChildReads: firstChildSpy.mock.calls.length,
+          nextSiblingReads: nextSiblingSpy.mock.calls.length,
+        };
+      } finally {
+        childrenSpy.mockRestore();
+        firstChildSpy.mockRestore();
+        nextSiblingSpy.mockRestore();
+      }
+    };
+
+    const small = await measureTraversal(50);
+    const large = await measureTraversal(200);
+
+    expect(small.childrenReads).toBe(0);
+    expect(large.childrenReads).toBe(0);
+    expect(small.feedRootScans).toBe(1);
+    expect(large.feedRootScans).toBe(1);
+    // 1 Document.documentElement + 1 <feed> + 1 feed <author> + 2 per entry (<entry> + <media:group>)
+    expect(small.firstChildReads).toBe(3 + 50 * 2);
+    expect(large.firstChildReads).toBe(3 + 200 * 2);
+    // 200 entries is 4x 50 entries; linear traversal stays ~4x rather than ~16x
+    expect(large.nextSiblingReads / small.nextSiblingReads).toBeLessThan(4.1);
+  });
+
   it('parses RSS bare ampersands, image over audio media, empty guid objects, dc:date, and regional timezones', async () => {
     const rss = `<?xml version="1.0"?>
       <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/" xmlns:dc="http://purl.org/dc/elements/1.1/">
@@ -398,6 +627,135 @@ describe('Feed Fetcher', () => {
     expect(result.items[1]?.guid).toBeUndefined();
     expect(result.items[1]?.publishedAt?.toISOString()).toBe(
       '2026-02-02T09:00:00.000Z',
+    );
+  });
+
+  it('parses parenthesized and native RSS timezones and skips oversized or malformed date candidates', async () => {
+    const rss = `<?xml version="1.0"?>
+      <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel>
+          <title>TZ Edge Cases</title>
+          <item>
+            <title>Parenthesized CET</title>
+            <link>https://example.com/p-cet</link>
+            <pubDate>Mon, 02 Feb 2026 10:00:00 (CET)</pubDate>
+          </item>
+          <item>
+            <title>Collapsed Whitespace Lowercase Zone</title>
+            <link>https://example.com/ws-cet</link>
+            <pubDate>Mon,   02
+              Feb   2026   10:00:00   (cet)</pubDate>
+          </item>
+          <item>
+            <title>Native GMT</title>
+            <link>https://example.com/gmt</link>
+            <pubDate>Mon, 02 Feb 2026 10:00:00 GMT</pubDate>
+          </item>
+          <item>
+            <title>Native UTC</title>
+            <link>https://example.com/utc</link>
+            <pubDate>Mon, 02 Feb 2026 10:00:00 UTC</pubDate>
+          </item>
+          <item>
+            <title>Oversized pubDate Fallback</title>
+            <link>https://example.com/oversized</link>
+            <pubDate>${'x'.repeat(129)}</pubDate>
+            <dc:date>2026-02-03T15:30:00Z</dc:date>
+          </item>
+          <item>
+            <title>Malformed pubDate Fallback</title>
+            <link>https://example.com/malformed</link>
+            <pubDate>not-a-valid-date</pubDate>
+            <dc:date>Tue, 03 Feb 2026 16:30:00 (JST)</dc:date>
+          </item>
+        </channel>
+      </rss>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(rss, {
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      ),
+    );
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://example.com/rss');
+    expect(result.success).toBe(true);
+    expect(result.items.map((item) => item.publishedAt?.toISOString())).toEqual(
+      [
+        '2026-02-02T09:00:00.000Z',
+        '2026-02-02T09:00:00.000Z',
+        '2026-02-02T10:00:00.000Z',
+        '2026-02-02T10:00:00.000Z',
+        '2026-02-03T15:30:00.000Z',
+        '2026-02-03T07:30:00.000Z',
+      ],
+    );
+  });
+
+  it('bounds RSS date parsing in linear time on long interior-whitespace pubDate and dc:date strings', async () => {
+    const smallDate = 'a' + ' '.repeat(10000) + '!';
+    const largeDate = 'b' + ' '.repeat(40000) + '!';
+    const polledSlowDate = 'c' + ' '.repeat(40000) + '!';
+    const rss = `<?xml version="1.0"?>
+      <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel>
+          <title>Untrusted Dates</title>
+          <item>
+            <title>Small</title>
+            <link>https://example.com/small</link>
+            <pubDate>${smallDate}</pubDate>
+          </item>
+          <item>
+            <title>Large pubDate</title>
+            <link>https://example.com/large</link>
+            <pubDate>${largeDate}</pubDate>
+          </item>
+          <item>
+            <title>Polled Slow dc:date</title>
+            <link>https://example.com/polled</link>
+            <dc:date>${polledSlowDate}</dc:date>
+          </item>
+          <item>
+            <title>Large pubDate With Valid Fallback</title>
+            <link>https://example.com/fallback</link>
+            <pubDate>${largeDate}</pubDate>
+            <dc:date>2026-02-04T00:00:00Z</dc:date>
+          </item>
+        </channel>
+      </rss>`;
+
+    const { fetchFeed } = await import('./fetcher');
+    // Warm up XML parser before timing the untrusted date payload.
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(
+            '<rss version="2.0"><channel><title>Warmup</title></channel></rss>',
+            { headers: { 'content-type': 'application/rss+xml' } },
+          ),
+        ),
+    );
+    await fetchFeed('https://example.com/warmup');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(rss, {
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      ),
+    );
+    const start = performance.now();
+    const result = await fetchFeed('https://example.com/untrusted');
+    const elapsedMs = performance.now() - start;
+
+    expect(result.success).toBe(true);
+    expect(elapsedMs).toBeLessThan(100);
+    expect(result.items.map((item) => item.publishedAt?.toISOString())).toEqual(
+      [undefined, undefined, undefined, '2026-02-04T00:00:00.000Z'],
     );
   });
 
@@ -587,5 +945,214 @@ describe('Feed Fetcher', () => {
     expect(result.discoveredFeeds).toHaveLength(9);
     expect(maxInFlight).toBeLessThanOrEqual(4);
     expect(maxInFlight).toBeGreaterThan(1);
+  });
+
+  it('caps extracted item authors to 512 characters across RSS, Atom, and JSON Feed', async () => {
+    const oversized = `Alice Example ${'x'.repeat(700)}`;
+    const expected = oversized.slice(0, 512);
+    const { fetchFeed } = await import('./fetcher');
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            `<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>RSS</title><item><title>One</title><link>https://example.com/rss-1</link><dc:creator>${oversized}</dc:creator></item></channel></rss>`,
+            { headers: { 'content-type': 'application/rss+xml' } },
+          ),
+        ),
+    );
+    const rssResult = await fetchFeed('https://example.com/rss.xml');
+    expect(rssResult.items[0]?.author).toBe(expected);
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title><author><name>${oversized}</name></author><entry><id>atom-cap</id><title>Two</title><link href="https://example.com/atom-1"/><author><name>${oversized}</name></author></entry><entry><id>atom-feed-fallback-cap</id><title>Two B</title><link href="https://example.com/atom-2"/></entry></feed>`,
+            { headers: { 'content-type': 'application/atom+xml' } },
+          ),
+        ),
+    );
+    const atomResult = await fetchFeed('https://example.com/atom.xml');
+    expect(atomResult.items[0]?.author).toBe(expected);
+    expect(atomResult.items[1]?.author).toBe(expected);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        Response.json({
+          version: 'https://jsonfeed.org/version/1.1',
+          title: 'JSON',
+          items: [
+            {
+              id: 'json-cap',
+              url: 'https://example.com/json-1',
+              title: 'Three',
+              authors: [{ name: oversized }],
+              content_text: 'Body',
+            },
+          ],
+        }),
+      ),
+    );
+    const jsonResult = await fetchFeed('https://example.com/feed.json');
+    expect(jsonResult.items[0]?.author).toBe(expected);
+  });
+
+  it('detects Atom root elements across XML prologs, DOCTYPE quotes/subsets, namespaces, and unclosed tokens', async () => {
+    const { fetchFeed, hasAtomRootElement } = await import('./fetcher');
+
+    expect(
+      hasAtomRootElement(
+        '\uFEFF  <?xml version="1.0"?><?xml-stylesheet href="a.xsl"?><!-- pre -->' +
+          '<!DOCTYPE atom:feed PUBLIC "-//Example//DTD//" "https://example.com/a>b]c.dtd" [' +
+          "  <!ENTITY note 'ignore ] and > inside quotes'>" +
+          '  <!-- comment with ] and > and " -->' +
+          ']>\n<atom:feed xmlns:atom="http://www.w3.org/2005/Atom"></atom:feed>',
+      ),
+    ).toBe(true);
+
+    expect(
+      hasAtomRootElement(
+        '<my-ns.1:FEED\nxmlns:my-ns.1="http://www.w3.org/2005/Atom"/>',
+      ),
+    ).toBe(true);
+
+    // Non-Atom root tags and lookalikes
+    expect(hasAtomRootElement('<rss version="2.0"></rss>')).toBe(false);
+    expect(hasAtomRootElement('<feedback></feedback>')).toBe(false);
+    expect(hasAtomRootElement('<atom:feedback></atom:feedback>')).toBe(false);
+    expect(hasAtomRootElement('   plain text   ')).toBe(false);
+
+    // Unclosed prolog tokens must return false
+    expect(hasAtomRootElement('<?xml version="1.0"<feed>')).toBe(false);
+    expect(hasAtomRootElement('<!-- unclosed comment <feed>')).toBe(false);
+    expect(hasAtomRootElement('<!DOCTYPE feed <feed>')).toBe(false);
+    expect(
+      hasAtomRootElement('<!DOCTYPE feed [ <!ELEMENT feed ANY> <feed>'),
+    ).toBe(false);
+    expect(
+      hasAtomRootElement('<!DOCTYPE feed SYSTEM "unclosed.dtd><feed></feed>'),
+    ).toBe(false);
+    expect(
+      hasAtomRootElement("<!DOCTYPE feed SYSTEM 'unclosed.dtd><feed></feed>"),
+    ).toBe(false);
+    expect(
+      hasAtomRootElement('<!DOCTYPE feed [ <!-- unclosed ]><feed></feed>'),
+    ).toBe(false);
+
+    // End-to-end fetchFeed with namespaced <atom:feed> and quoted > / ] in DOCTYPE
+    const namespacedAtom =
+      '<!DOCTYPE atom:feed SYSTEM "https://example.com/dtd?x=1>2]3" [<!ENTITY tag \'a]b>c\'>]>' +
+      '<atom:feed xmlns:atom="http://www.w3.org/2005/Atom">' +
+      '<atom:title>Namespaced Atom</atom:title>' +
+      '<atom:entry><atom:id>ns-1</atom:id><atom:title>Entry</atom:title>' +
+      '<atom:link href="https://example.com/ns-1"/></atom:entry>' +
+      '</atom:feed>';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(namespacedAtom, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      ),
+    );
+    const result = await fetchFeed('https://example.com/atom.xml');
+    expect(result).toMatchObject({
+      success: true,
+      format: 'atom',
+      title: 'Namespaced Atom',
+    });
+    expect(result.items).toHaveLength(1);
+  });
+
+  it('escapes bare ampersands while preserving valid entities and closed CDATA blocks', async () => {
+    const { escapeBareAmpersands } = await import('./fetcher');
+
+    const input =
+      '<title>R&D &amp; &lt; &gt; &quot; &apos; &nbsp; &my.entity-1_a; ' +
+      '&#38; &#038; &#128512; &#x26; &#x1F600; &; &#; &#x; &trailing</title>' +
+      '<description><![CDATA[Raw & unescaped &; in CDATA 1]]></description>' +
+      '<link>https://example.com/?a=1&b=2</link>' +
+      '<content:encoded><![CDATA[Raw & unescaped in CDATA 2]]></content:encoded>' +
+      '<comments><!-- unclosed <![CDATA[ with A & B and &amp; --></comments>';
+
+    expect(escapeBareAmpersands(input)).toBe(
+      '<title>R&amp;D &amp; &lt; &gt; &quot; &apos; &nbsp; &my.entity-1_a; ' +
+        '&#38; &#038; &#128512; &#x26; &#x1F600; &amp;; &amp;#; &amp;#x; &amp;trailing</title>' +
+        '<description><![CDATA[Raw & unescaped &; in CDATA 1]]></description>' +
+        '<link>https://example.com/?a=1&amp;b=2</link>' +
+        '<content:encoded><![CDATA[Raw & unescaped in CDATA 2]]></content:encoded>' +
+        '<comments><!-- unclosed <![CDATA[ with A &amp; B and &amp; --></comments>',
+    );
+  });
+
+  it('processes pathological DOCTYPE subsets, comment prologs, and unclosed CDATA payloads under 50ms', async () => {
+    const { escapeBareAmpersands, fetchFeed, hasAtomRootElement } =
+      await import('./fetcher');
+
+    const doctypePayload =
+      `<!DOCTYPE rss ${'[]'.repeat(24)}>` +
+      `<rss version="2.0"><channel><title>Subscribed Blog</title></channel></rss>`;
+    const commentPayload =
+      `<?xml version="1.0"?>${'<!--c-->'.repeat(24)}` +
+      `<rss version="2.0"><channel><title>Comment Prolog</title></channel></rss>`;
+    const cdataPayload =
+      `<?xml version="1.0"?><!-- ${'<![CDATA['.repeat(21000)} -->` +
+      `<rss version="2.0"><channel><title>Amp & Fallback</title></channel></rss>`;
+
+    // Warm up V8 JIT for the scanners and rss-parser comment path before timing
+    hasAtomRootElement('<feed>');
+    escapeBareAmpersands('a & b');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(cdataPayload, {
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      ),
+    );
+    await fetchFeed('https://example.com/rss.xml');
+
+    const scannerStart = performance.now();
+    expect(hasAtomRootElement(doctypePayload)).toBe(false);
+    expect(hasAtomRootElement(commentPayload)).toBe(false);
+    expect(hasAtomRootElement(cdataPayload)).toBe(false);
+    const escapedCdata = escapeBareAmpersands(cdataPayload);
+    const scannerElapsedMs = performance.now() - scannerStart;
+    expect(escapedCdata).toContain('<title>Amp &amp; Fallback</title>');
+    expect(scannerElapsedMs).toBeLessThan(50);
+
+    for (const [payload, expectedTitle] of [
+      [doctypePayload, 'Subscribed Blog'],
+      [commentPayload, 'Comment Prolog'],
+      [cdataPayload, 'Amp & Fallback'],
+    ] as const) {
+      let minElapsedMs = Number.POSITIVE_INFINITY;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        vi.stubGlobal(
+          'fetch',
+          vi.fn().mockResolvedValue(
+            new Response(payload, {
+              headers: { 'content-type': 'application/rss+xml' },
+            }),
+          ),
+        );
+        const start = performance.now();
+        const result = await fetchFeed('https://example.com/rss.xml');
+        minElapsedMs = Math.min(minElapsedMs, performance.now() - start);
+
+        expect(result).toMatchObject({
+          success: true,
+          format: 'rss',
+          title: expectedTitle,
+        });
+      }
+      expect(minElapsedMs).toBeLessThan(50);
+    }
   });
 });

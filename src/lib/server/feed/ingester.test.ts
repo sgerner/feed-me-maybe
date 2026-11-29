@@ -1188,6 +1188,65 @@ describe('feed ingester identity and duplicate handling', () => {
       external_url: 'https://fixed.example.org/post',
       categories: '["compilers","history"]',
     });
+
+    // Poll 4 & 5: oversized author edit on populated GUID match is capped to 512 chars and idempotent on repolls
+    const oversizedEditedAuthor = `Margaret Hamilton ${'x'.repeat(600)}`;
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        attachLazySanitizedBodies(
+          {
+            guid: 'json-item-1',
+            url: 'https://example.com/notes/1',
+            title: 'Linkblog Note (Updated)',
+            author: oversizedEditedAuthor,
+            categories: ['compilers', 'history'],
+          },
+          {
+            rawSummary: 'Updated JSON summary',
+            summaryBase: 'https://example.com/notes/1',
+            rawContent: '<p>Updated JSON body.</p>',
+            contentBase: 'https://example.com/notes/1',
+          },
+        ),
+      ],
+    });
+    await ingestFeed({ feedId: 'feed-json-edits' });
+    const afterOversizedPoll = db
+      .prepare('SELECT author, updated_at FROM articles WHERE id = ?')
+      .get(updated.id) as { author: string; updated_at: number };
+    expect(afterOversizedPoll.author).toBe(oversizedEditedAuthor.slice(0, 512));
+
+    db.prepare('UPDATE articles SET updated_at = 12345 WHERE id = ?').run(
+      updated.id,
+    );
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        attachLazySanitizedBodies(
+          {
+            guid: 'json-item-1',
+            url: 'https://example.com/notes/1',
+            title: 'Linkblog Note (Updated)',
+            author: oversizedEditedAuthor,
+            categories: ['compilers', 'history'],
+          },
+          {
+            rawSummary: 'Updated JSON summary',
+            summaryBase: 'https://example.com/notes/1',
+            rawContent: '<p>Updated JSON body.</p>',
+            contentBase: 'https://example.com/notes/1',
+          },
+        ),
+      ],
+    });
+    await ingestFeed({ feedId: 'feed-json-edits' });
+    expect(
+      db
+        .prepare('SELECT updated_at FROM articles WHERE id = ?')
+        .pluck()
+        .get(updated.id),
+    ).toBe(12345);
   });
 
   it('runs auto-hide preference checks on GUID metadata and body edits before queueing crawl, AI, or Jev jobs', async () => {
@@ -1603,5 +1662,73 @@ describe('feed ingester identity and duplicate handling', () => {
     } finally {
       fetchPubSpy.mockRestore();
     }
+  });
+
+  it('caps articles.author to 512 characters on insert and author reconciliation', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const oversizedAuthor = `Author ${'z'.repeat(800)}`;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('feed-author-cap', 'https://example.com/cap.xml', now, now);
+
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, guid, url, title, author, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'existing-no-author',
+      'feed-author-cap',
+      'guid-existing-cap',
+      'https://example.com/existing-cap',
+      'Existing Story',
+      '',
+      now,
+      now,
+      now,
+    );
+
+    const result = commitFetchedFeedResult({
+      feedId: 'feed-author-cap',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'guid-new-cap',
+            url: 'https://example.com/new-cap',
+            title: 'New Story',
+            author: oversizedAuthor,
+            categories: [],
+          },
+          {
+            guid: 'guid-existing-cap',
+            url: 'https://example.com/existing-cap',
+            title: 'Existing Story',
+            author: oversizedAuthor,
+            categories: [],
+          },
+        ],
+      },
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.articlesNew).toBe(1);
+
+    const rows = db
+      .prepare(
+        'SELECT guid, author FROM articles WHERE feed_id = ? ORDER BY guid ASC',
+      )
+      .all('feed-author-cap') as Array<{ guid: string; author: string }>;
+    expect(rows).toEqual([
+      {
+        guid: 'guid-existing-cap',
+        author: oversizedAuthor.slice(0, 512),
+      },
+      {
+        guid: 'guid-new-cap',
+        author: oversizedAuthor.slice(0, 512),
+      },
+    ]);
   });
 });

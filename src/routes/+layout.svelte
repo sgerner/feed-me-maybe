@@ -18,12 +18,19 @@
   import BrandMark from '#lib/components/BrandMark.svelte';
   import FeedSubscriptionForm from '#lib/components/FeedSubscriptionForm.svelte';
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
+  import ModalHeader from '#lib/components/ModalHeader.svelte';
+  import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
     canTriggerSingleKeyShortcut,
     createGChordTracker,
   } from '#lib/utils/keyboard-shortcuts.ts';
+  import {
+    buildPinnedSearchQuery,
+    findActiveSavedSearchId,
+  } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
+  import { buildLoginHref } from '#lib/redirect.ts';
   import {
     activateOfflineUser,
     applyMutationToArticle,
@@ -51,6 +58,7 @@
   let queuedActions = $state(0);
   let syncNeedsAttention = $state(false);
   let syncNeedsSignIn = $state(false);
+  let liveStreamNeedsSignIn = $state(false);
   let showAddFeedModal = $state(false);
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
@@ -77,6 +85,9 @@
   let { children, data } = $props();
   const sessionId = $derived(data.sessionId);
   const userId = $derived(String(data.userId || 'admin'));
+  const signInHref = $derived(
+    buildLoginHref(`${page.url.pathname}${page.url.search}${page.url.hash}`),
+  );
 
   let cachedReader = $state<HTMLDialogElement>();
   let cachedArticle = $state<OfflineArticle | null>(null);
@@ -98,48 +109,17 @@
 
     const sidebar = sidebarEl;
     if (!sidebar) return;
-    const getFocusableElements = () =>
-      Array.from(
-        sidebar.querySelectorAll<HTMLElement>(
-          'a[href], button:not([disabled]), summary, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((element) => element.getClientRects().length > 0);
 
-    void tick().then(() => {
-      if (sidebarOpen && isMobileViewport) getFocusableElements()[0]?.focus();
+    return attachFocusTrap({
+      container: sidebar,
+      includeSummary: true,
+      initialFocus: 'first',
+      initialFocusTiming: 'tick',
+      wrapContainerBackward: false,
+      wrapContainerForward: false,
+      restoreFocus: false,
+      onEscape: () => closeSidebar(true),
     });
-
-    const handleSidebarKeydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        closeSidebar(true);
-        return;
-      }
-      if (event.key !== 'Tab') return;
-
-      const focusableElements = getFocusableElements();
-      if (!focusableElements.length) {
-        event.preventDefault();
-        sidebar.focus();
-        return;
-      }
-      const first = focusableElements[0];
-      const last = focusableElements[focusableElements.length - 1];
-      const active = document.activeElement;
-      if (!sidebar.contains(active)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      } else if (event.shiftKey && active === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-
-    document.addEventListener('keydown', handleSidebarKeydown);
-    return () => document.removeEventListener('keydown', handleSidebarKeydown);
   });
 
   afterNavigate(() => {
@@ -243,10 +223,14 @@
 
     try {
       const status = await getOfflineSyncStatus(scope);
-      syncNeedsSignIn = status.needsSignIn;
-      applyOfflineStatus(status.pendingCount, status.state === 'blocked');
+      syncNeedsSignIn = status.needsSignIn || liveStreamNeedsSignIn;
+      applyOfflineStatus(
+        status.pendingCount,
+        status.state === 'blocked' || liveStreamNeedsSignIn,
+      );
     } catch {
-      applyOfflineStatus(0);
+      syncNeedsSignIn = liveStreamNeedsSignIn;
+      applyOfflineStatus(0, liveStreamNeedsSignIn);
     }
   }
 
@@ -356,6 +340,7 @@
               result.blocked > 0 || result.conflicts > 0,
             );
             if (result.synced > 0) {
+              void refreshOfflineStatus(scope);
               void refreshAll();
               addToast(
                 `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
@@ -405,63 +390,18 @@
   $effect(() => {
     if (!showAddFeedModal) return;
 
-    if (!addFeedPreviouslyFocused) {
-      addFeedPreviouslyFocused = document.activeElement as HTMLElement | null;
-    }
-    requestAnimationFrame(() => addFeedDialogEl?.focus());
-    const handleKeydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
+    const opener = addFeedPreviouslyFocused;
+    addFeedPreviouslyFocused = null;
+    return attachFocusTrap({
+      container: () => addFeedDialogEl,
+      initialFocus: 'container',
+      initialFocusTiming: 'raf',
+      previouslyFocused: opener,
+      fallbackFocus: () => mainContentEl,
+      onEscape: () => {
         showAddFeedModal = false;
-        return;
-      }
-
-      if (event.key !== 'Tab' || !addFeedDialogEl) return;
-
-      const focusableElements = Array.from(
-        addFeedDialogEl.querySelectorAll<HTMLElement>(
-          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((element) => element.getClientRects().length > 0);
-
-      if (focusableElements.length === 0) {
-        event.preventDefault();
-        addFeedDialogEl.focus();
-        return;
-      }
-
-      const first = focusableElements[0];
-      const last = focusableElements[focusableElements.length - 1];
-      const activeElement = document.activeElement;
-
-      if (!addFeedDialogEl.contains(activeElement)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      } else if (
-        event.shiftKey &&
-        (activeElement === first || activeElement === addFeedDialogEl)
-      ) {
-        event.preventDefault();
-        last.focus();
-      } else if (
-        !event.shiftKey &&
-        (activeElement === last || activeElement === addFeedDialogEl)
-      ) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener('keydown', handleKeydown);
-
-    return () => {
-      document.removeEventListener('keydown', handleKeydown);
-      if (addFeedPreviouslyFocused?.isConnected) {
-        addFeedPreviouslyFocused.focus();
-      } else {
-        mainContentEl?.focus();
-      }
-      addFeedPreviouslyFocused = null;
-    };
+      },
+    });
   });
 
   const G_CHORD_ROUTES: Record<string, string> = {
@@ -564,50 +504,22 @@
 
   const pinnedSearches = $derived(data.pinnedSearches || []);
 
-  function canonicalizeSearchQuery(raw: string): string {
-    const tokens = raw.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-    const remaining: string[] = [];
-    let primaryFilter: string | null = null;
-    for (const token of tokens) {
-      if (token.startsWith('"') && token.endsWith('"')) {
-        remaining.push(token);
-        continue;
-      }
-      const match = token.match(/^is:(unread|saved|read|hidden|rejected)$/i);
-      if (match && primaryFilter === null) {
-        primaryFilter = `is:${match[1].toLowerCase()}`;
-        continue;
-      }
-      remaining.push(token);
-    }
-    return [...remaining, ...(primaryFilter ? [primaryFilter] : [])]
-      .join(' ')
-      .trim();
-  }
-
   function savedSearchHref(search: {
     query: string;
     sort: 'relevance' | 'recent';
   }): string {
     const params = new SvelteURLSearchParams();
-    params.set('q', search.query);
+    params.set('q', buildPinnedSearchQuery(search.query));
     params.set('sort', search.sort);
     return `/search?${params.toString()}`;
   }
 
   const activePinnedSearchId = $derived.by(() => {
     if (page.url.pathname !== '/search') return null;
-    const rawQuery = (page.url.searchParams.get('q') || '').trim();
-    if (!rawQuery) return null;
-    const currentQuery = canonicalizeSearchQuery(rawQuery);
-    const currentSort =
-      page.url.searchParams.get('sort') === 'recent' ? 'recent' : 'relevance';
-    const matched = pinnedSearches.find(
-      (search) =>
-        search.sort === currentSort &&
-        canonicalizeSearchQuery(search.query) === currentQuery,
-    );
-    return matched?.id ?? null;
+    return findActiveSavedSearchId(pinnedSearches, {
+      query: page.url.searchParams.get('q') || '',
+      sort: page.url.searchParams.get('sort'),
+    });
   });
 
   function isCurrentNavItem(
@@ -668,14 +580,18 @@
 
     let eventSource: EventSource | null = null;
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+    let probeController: AbortController | null = null;
     let reconnectAttempt = 0;
+    let authBlocked = false;
     let disposed = false;
     const reconnectBaseMs = 5000;
     const reconnectMaxMs = 60_000;
+    liveStreamNeedsSignIn = false;
 
     function canUseLiveUpdates() {
       const connection = (navigator as NavigatorWithConnection).connection;
       return (
+        !authBlocked &&
         document.visibilityState === 'visible' &&
         navigator.onLine !== false &&
         connection?.saveData !== true
@@ -689,8 +605,16 @@
       }
     }
 
+    function abortProbe() {
+      if (probeController) {
+        probeController.abort();
+        probeController = null;
+      }
+    }
+
     function closeConnection() {
       clearReconnect();
+      abortProbe();
       eventSource?.close();
       eventSource = null;
     }
@@ -710,6 +634,49 @@
       }, exponentialDelay + jitter);
     }
 
+    async function probeAuthOrReconnect() {
+      if (disposed || !canUseLiveUpdates()) return;
+      abortProbe();
+      const controller = new AbortController();
+      probeController = controller;
+      try {
+        const res = await fetch('/api/events', {
+          method: 'GET',
+          headers: { Accept: 'text/event-stream' },
+          cache: 'no-store',
+          credentials: 'same-origin',
+          signal: controller.signal,
+        });
+        if (probeController === controller) {
+          probeController = null;
+        }
+        controller.abort();
+        if (disposed) return;
+
+        if (res.status === 401) {
+          authBlocked = true;
+          closeConnection();
+          if (!liveStreamNeedsSignIn) {
+            liveStreamNeedsSignIn = true;
+            syncNeedsSignIn = true;
+            applyOfflineStatus(queuedActions, true);
+            addToast(
+              'Session expired — sign in to resume live updates',
+              'warning',
+            );
+          }
+          return;
+        }
+      } catch {
+        if (probeController === controller) {
+          probeController = null;
+        }
+        if (disposed) return;
+      }
+
+      scheduleReconnect();
+    }
+
     function connect() {
       if (disposed || eventSource || !canUseLiveUpdates()) return;
 
@@ -717,6 +684,10 @@
 
       eventSource.onopen = () => {
         reconnectAttempt = 0;
+        if (liveStreamNeedsSignIn) {
+          liveStreamNeedsSignIn = false;
+          void refreshOfflineStatus(userId);
+        }
       };
 
       eventSource.addEventListener('new_articles', (event) => {
@@ -749,9 +720,9 @@
       });
 
       eventSource.onerror = (err) => {
-        console.error('[sse] EventSource error, reconnecting...', err);
+        console.error('[sse] EventSource error, probing auth...', err);
         closeConnection();
-        scheduleReconnect();
+        void probeAuthOrReconnect();
       };
     }
 
@@ -1419,7 +1390,7 @@
               {#if offlineState === 'blocked' && syncNeedsSignIn}
                 <a
                   class="ml-2 text-xs underline underline-offset-2"
-                  href="/login">Sign in</a
+                  href={signInHref}>Sign in</a
                 >
               {:else if offlineState === 'blocked'}
                 <button
@@ -1458,7 +1429,7 @@
         {#if offlineState === 'blocked'}
           <span>Sync needs attention</span>
           {#if syncNeedsSignIn}
-            <a class="ml-2 underline underline-offset-2" href="/login"
+            <a class="ml-2 underline underline-offset-2" href={signInHref}
               >Sign in</a
             >
           {:else}
@@ -1745,24 +1716,11 @@
           aria-labelledby="add-feed-title"
           tabindex="-1"
         >
-          <div class="mb-4 flex items-center justify-between">
-            <h3 id="add-feed-title" class="text-lg font-bold">Add New Feed</h3>
-            <button
-              class="btn-icon"
-              onclick={() => (showAddFeedModal = false)}
-              aria-label="Close"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="20"
-                height="20"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"><path d="M18 6 6 18M6 6l12 12" /></svg
-              >
-            </button>
-          </div>
+          <ModalHeader
+            id="add-feed-title"
+            title="Add New Feed"
+            onClose={() => (showAddFeedModal = false)}
+          />
 
           <FeedSubscriptionForm
             idPrefix="modal-feed"
