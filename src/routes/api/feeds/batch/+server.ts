@@ -3,9 +3,9 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   deleteJobsForFeeds,
-  enqueueFeedFetch,
   FEED_FETCH_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
+import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
@@ -98,8 +98,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           `,
           )
           .run(now, ...feedIds);
-        if (disabledRows.length > 0) {
-          const disabledPlaceholders = disabledRows.map(() => '?').join(', ');
+        const resumedFeedIds = disabledRows.map((row) => row.id);
+        if (resumedFeedIds.length > 0) {
           db.prepare(
             `UPDATE jobs
              SET status = 'completed',
@@ -114,13 +114,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
              WHERE type = ?
                AND status = 'queued'
                AND json_valid(payload) = 1
-               AND json_extract(payload, '$.feedId') IN (${disabledPlaceholders})`,
-          ).run(now, FEED_FETCH_JOB_TYPE, ...disabledRows.map((row) => row.id));
+               AND json_extract(payload, '$.feedId') IN (SELECT value FROM json_each(?))`,
+          ).run(now, FEED_FETCH_JOB_TYPE, JSON.stringify(resumedFeedIds));
         }
-        for (const row of disabledRows) {
-          enqueueFeedFetch(row.id, { force: true, now });
-        }
-        shouldWakePoller = disabledRows.length > 0;
+        reconcileResumedFeeds(resumedFeedIds, { now, db });
+        shouldWakePoller = resumedFeedIds.length > 0;
         return result.changes;
       }
 
