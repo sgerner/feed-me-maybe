@@ -70,13 +70,7 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-beforeAll(async () => {
-  const parsed = parseHTML(
-    '<!doctype html><html><head></head><body></body></html>',
-  );
-  domWindow = parsed.window as unknown as Window & typeof globalThis;
-  domDocument = parsed.document as unknown as Document;
-
+function stubDomGlobals() {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
   for (const key of [
@@ -112,6 +106,23 @@ beforeAll(async () => {
   ]) {
     vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
   }
+  if (typeof globalThis.requestAnimationFrame !== 'function') {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    );
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+  }
+}
+
+beforeAll(async () => {
+  const parsed = parseHTML(
+    '<!doctype html><html><head></head><body></body></html>',
+  );
+  domWindow = parsed.window as unknown as Window & typeof globalThis;
+  domDocument = parsed.document as unknown as Document;
+
+  const winRecord = domWindow as unknown as Record<string, unknown>;
+  stubDomGlobals();
 
   // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
   // the registered EventTarget, breaking Svelte 5's `handle_event_propagation`.
@@ -154,13 +165,6 @@ beforeAll(async () => {
       (winRecord.Node as { prototype: object }).prototype,
     ) as EventTarget,
   );
-
-  if (typeof globalThis.requestAnimationFrame !== 'function') {
-    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
-      setTimeout(() => cb(Date.now()), 0),
-    );
-    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
-  }
 
   const nodeProto = (winRecord.Node as { prototype: object }).prototype;
   const findSubclassGetter = (instance: object, prop: string) => {
@@ -266,6 +270,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  stubDomGlobals();
   vi.clearAllMocks();
   focusedElement = null;
   domDocument.body.innerHTML = '';
