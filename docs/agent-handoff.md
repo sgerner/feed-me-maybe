@@ -94,14 +94,18 @@ Self-hosted AI-powered RSS reader. SvelteKit + Svelte 5 + SQLite + Docker.
 ## Commands
 
 ```bash
-npm run dev      # Development server
-npm run build    # Production build
-npm run check    # Sync SvelteKit and type-check app, scripts, worker, and configs
-npm run check:python   # Run mypy checks for Python scripts
-npm test               # Run Vitest and Python unit tests
-npm run lint           # Prettier and ESLint
-npm run lint:python    # Run Ruff checks for Python scripts
+npm run dev            # Development server
 npm run format         # Prettier format
+
+# Local verification (matches .github/workflows/ci.yml)
+npm run lint           # Prettier and runtime-scoped ESLint
+npm run lint:python    # Run Ruff checks for Python scripts
+npm run check          # Sync SvelteKit and type-check app, service worker, scripts, and Cloudflare worker
+npm run check:python   # Run mypy checks for Python scripts
+npm run db:generate && npm run db:migrate # Verify Drizzle scratch schema and migrations
+APP_SECRET=ci-only-test-key-not-for-production npm test  # Run Vitest and Python unit tests
+APP_SECRET=ci-only-test-key-not-for-production npm run build # Production build
+npm run build:worker   # Dry-run bundle Cloudflare Worker proxy
 
 # Docker
 docker build -t feed-me-maybe .
