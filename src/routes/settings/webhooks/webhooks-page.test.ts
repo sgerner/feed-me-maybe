@@ -70,7 +70,7 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-function stubDomGlobals() {
+function stubDomGlobals(): void {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
   for (const key of [
@@ -106,7 +106,6 @@ function stubDomGlobals() {
   ]) {
     vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
   }
-
   if (typeof globalThis.requestAnimationFrame !== 'function') {
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
       setTimeout(() => cb(Date.now()), 0),
@@ -272,20 +271,16 @@ beforeAll(async () => {
 
 beforeEach(() => {
   stubDomGlobals();
-  mockFetchWithCsrf.mockReset();
-  mockRefreshAll.mockReset().mockResolvedValue(undefined);
-  mockAddToast.mockReset();
+  vi.clearAllMocks();
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });
 
 afterEach(async () => {
   if (mountedInstance) {
-    stubDomGlobals();
     await svelteClient.unmount(mountedInstance);
     mountedInstance = null;
   }
-  vi.unstubAllGlobals();
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });
