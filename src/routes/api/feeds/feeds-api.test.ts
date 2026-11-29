@@ -121,6 +121,105 @@ describe('POST /api/feeds discovery timeout budgets', () => {
     expect(fetchRedditSource).toHaveBeenCalledTimes(2);
   });
 
+  it('rejects duplicate canonical and legacy Reddit URLs with 409 before discovery while allowing distinct listings', async () => {
+    const { fetchRedditSource } = await import('#lib/server/sources/reddit.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    vi.mocked(fetchRedditSource).mockResolvedValueOnce({
+      success: true,
+      items: [],
+      title: 'r/selfhosted',
+    });
+
+    const createRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: 'https://old.reddit.com/r/selfhosted/' }),
+      }),
+    } as Parameters<typeof POST>[0]);
+
+    expect(createRes.status).toBe(201);
+    const createdBody = (await createRes.json()) as {
+      feed: { url: string; source_type: string };
+    };
+    expect(createdBody.feed).toMatchObject({
+      url: 'https://www.reddit.com/r/selfhosted',
+      source_type: 'reddit',
+    });
+    expect(fetchRedditSource).toHaveBeenCalledTimes(1);
+
+    vi.mocked(fetchRedditSource).mockClear();
+    for (const duplicateVariant of [
+      'https://reddit.com/r/selfhosted',
+      'https://www.reddit.com/r/selfhosted.rss',
+      'https://www.reddit.com/r/selfhosted/new',
+      'https://sh.reddit.com/r/selfhosted/new.json',
+    ]) {
+      const dupRes = await POST({
+        locals: { sessionId: 'sess-1' },
+        request: new Request('http://localhost/api/feeds', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url: duplicateVariant }),
+        }),
+      } as Parameters<typeof POST>[0]);
+      expect(dupRes.status).toBe(409);
+      expect(await dupRes.json()).toEqual({
+        error: 'Feed URL already exists',
+        field: 'url',
+      });
+    }
+    expect(fetchRedditSource).not.toHaveBeenCalled();
+
+    // Distinct non-new listing succeeds
+    vi.mocked(fetchRedditSource).mockResolvedValueOnce({
+      success: true,
+      items: [],
+      title: 'r/selfhosted top',
+    });
+    const topRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://www.reddit.com/r/selfhosted/top?t=week',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(topRes.status).toBe(201);
+
+    // Also matches legacy uncanonicalized source_type = 'reddit' rows without startup mutation
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, source_type, source_metadata, created_at, updated_at
+      ) VALUES (?, ?, ?, 'reddit', ?, ?, ?)`,
+    ).run(
+      'legacy-linux-row',
+      'https://www.reddit.com/r/linux/new.rss',
+      'r/linux',
+      '{}',
+      now,
+      now,
+    );
+    vi.mocked(fetchRedditSource).mockClear();
+
+    const legacyDupRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: 'https://reddit.com/r/linux' }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(legacyDupRes.status).toBe(409);
+    expect(fetchRedditSource).not.toHaveBeenCalled();
+  });
+
   it('persists validated items, ETag, and Last-Modified on POST /api/feeds without queueing a duplicate fetch job and reports grouped counts in GET /api/feeds', async () => {
     const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
