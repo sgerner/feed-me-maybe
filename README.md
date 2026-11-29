@@ -29,7 +29,7 @@ publisher full-text retrieval require a connection.
 
 ## Prerequisites
 
-- **Node.js** 22.12.0 or later (CI and the Docker image use Node 26)
+- **Node.js** 22.19.0 or later (CI and the Docker image use Node 26)
 - **npm** (or any compatible package manager)
 - **Git**
 

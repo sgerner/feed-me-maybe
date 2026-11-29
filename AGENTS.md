@@ -4,7 +4,7 @@ This repository runs two required GitHub Actions jobs in [`.github/workflows/ci.
 
 ## Prerequisites
 
-- **Node.js** `>=22.12.0` (CI and `Dockerfile` use Node 26) and **npm**
+- **Node.js** `>=22.19.0` (CI and `Dockerfile` use Node 26) and **npm**
 - **Python** `3.12+` with dev tools from `requirements-dev.txt` (`ruff`, `mypy`)
 - **Docker** (with `curl` on the host) for container smoke verification
 
@@ -19,19 +19,24 @@ If your system Python is externally managed, install `requirements-dev.txt` insi
 
 ## Local CI Parity: `jobs.verify`
 
-Run every static check, database parity check, unit test suite, and production build in the same order as `jobs.verify`:
+Set `APP_SECRET` to a random value of at least 32 characters when running tests locally (`vitest.config.ts` isolates `.env` loading to `src/`, so a root `.env` file is not loaded during Vitest runs):
 
 ```bash
 export APP_SECRET=ci-only-test-key-not-for-production
+```
 
+Run every static check, database parity check, unit test suite, production build, and Cloudflare Worker dry-run bundle in the same order as `jobs.verify`:
+
+```bash
 npm audit --omit=dev --audit-level=moderate
 npm run lint
 npm run lint:python
 npm run check
 npm run check:python
 npm run db:generate && npm run db:migrate
-npm test
+APP_SECRET=ci-only-test-key-not-for-production npm test
 npm run build
+npm run build:worker
 ```
 
 ### Command Reference (`jobs.verify`)
@@ -41,8 +46,9 @@ npm run build
 - `npm run check` — `svelte-kit sync` and `svelte-check` TypeScript/Svelte type checking.
 - `npm run check:python` — `mypy` static type checks on `scripts/`.
 - `npm run db:generate && npm run db:migrate` — Verifies Drizzle schema generation against the scratch database (`data/drizzle-scratch.db`).
-- `npm test` — Runs Vitest (`npm run test:unit`) and Python `unittest` (`npm run test:python`).
+- `npm test` — Runs Vitest (`npm run test:unit`, including `reddit-proxy` in `workerd`) and Python `unittest` (`npm run test:python`).
 - `npm run build` — Runs `vite build` (`@sveltejs/adapter-node` + `@vite-pwa/sveltekit` `service-worker.js` bundle).
+- `npm run build:worker` — Dry-run bundles the Cloudflare Worker (`reddit-proxy/wrangler.toml`) into `dist/reddit-proxy`.
 
 ## Local CI Parity: `jobs.docker`
 
@@ -61,6 +67,18 @@ npm run test:container
 4. Stops the container cleanly with `docker stop -t 5` and removes temporary resources (or dumps health state and `docker logs` to `stderr` and exits `1` on failure).
 
 Tip: If `feed-me-maybe:ci` has not been built yet, `npm run test:container` builds it automatically. After local edits, run `BUILD_IMAGE=1 npm run test:container` (or `docker build -t feed-me-maybe:ci . && npm run test:container`) so you test the latest image.
+
+## Targeted Checks
+
+- Run a single Vitest file:
+  ```bash
+  APP_SECRET=ci-only-test-key-not-for-production npx vitest run reddit-proxy/index.test.ts
+  ```
+- Format modified files with Prettier:
+  ```bash
+  npm run format
+  ```
+- Clean untracked local build or migration scratch directories (`./dist`, `./.wrangler`, `./data`, `./drizzle`) before committing.
 
 ## Repository Guardrails
 

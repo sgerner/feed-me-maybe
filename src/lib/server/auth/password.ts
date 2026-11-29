@@ -1,9 +1,12 @@
 import crypto from 'node:crypto';
-import { APP_PASSWORD } from '$app/env/private';
+import { readPrivateEnv } from '#lib/server/env.ts';
 
-const appAuthSecret = process.env.APP_PASSWORD || APP_PASSWORD;
+function getAppPassword(): string | undefined {
+  return readPrivateEnv('APP_PASSWORD');
+}
 
 export function verifyPassword(input: string): boolean {
+  const appAuthSecret = getAppPassword();
   if (!appAuthSecret) {
     console.error(
       '[auth] APP_PASSWORD environment variable is not set. All login attempts will be rejected.',
@@ -25,5 +28,5 @@ function timingSafeEqual(a: string, b: string): boolean {
 }
 
 export function isPasswordSet(): boolean {
-  return !!(process.env.APP_PASSWORD || APP_PASSWORD);
+  return Boolean(getAppPassword());
 }
