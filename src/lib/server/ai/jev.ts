@@ -42,10 +42,6 @@ type ReaderProfileCacheEntry = {
 
 let readerProfileCache: ReaderProfileCacheEntry | null = null;
 
-export function clearReaderProfileCache(): void {
-  readerProfileCache = null;
-}
-
 type ArticleJevRow = {
   title: string | null;
   summary: string | null;
@@ -617,13 +613,6 @@ async function scoreArticleWithJevInternal(
       { cause: error },
     );
   }
-}
-
-export async function scoreArticleWithJev(
-  articleId: string,
-): Promise<number | null> {
-  const result = await scoreArticleWithJevInternal(articleId);
-  return result ? result.score : null;
 }
 
 export async function processJevArticle(
