@@ -16,19 +16,21 @@ export const DEFAULT_MAX_REDIRECTS = 4;
 const HTTP_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const BLOCKED_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.test'];
 
+type SafeFetchErrorCode =
+  | 'invalid_url'
+  | 'private_network'
+  | 'dns_failure'
+  | 'too_many_redirects'
+  | 'unsafe_redirect'
+  | 'response_too_large'
+  | 'unsupported_content_type';
+
 export class SafeFetchError extends Error {
-  constructor(
-    message: string,
-    readonly code:
-      | 'invalid_url'
-      | 'private_network'
-      | 'dns_failure'
-      | 'too_many_redirects'
-      | 'unsafe_redirect'
-      | 'response_too_large'
-      | 'unsupported_content_type',
-  ) {
+  readonly code: SafeFetchErrorCode;
+
+  constructor(message: string, code: SafeFetchErrorCode) {
     super(message);
+    this.code = code;
     this.name = 'SafeFetchError';
   }
 }
