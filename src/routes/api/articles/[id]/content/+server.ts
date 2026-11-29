@@ -97,12 +97,15 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
-  if (!restoresMissingIds && nextLength < MIN_EXTRACTED_ARTICLE_TEXT_LENGTH) {
+  if (
+    hasCustomSelector &&
+    !restoresMissingIds &&
+    nextLength < MIN_EXTRACTED_ARTICLE_TEXT_LENGTH
+  ) {
     return Response.json(
       {
-        error: hasCustomSelector
-          ? 'The configured CSS selector matched too little article text. Check the selector or try again.'
-          : 'The publisher did not return enough readable article text. Try again or open the original page.',
+        error:
+          'The configured CSS selector matched too little article text. Check the selector or try again.',
         alreadyFullText: false,
       },
       { status: 422 },
