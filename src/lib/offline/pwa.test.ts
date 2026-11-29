@@ -59,6 +59,23 @@ describe('offline PWA contract', () => {
     expect(serviceWorker).not.toContain('startsWith(PRIVATE_CACHE_PREFIX)');
   });
 
+  it('isolates browser sync listeners from worker-imported offline modules', () => {
+    const outbox = readFileSync(
+      resolve(root, 'src/lib/offline/outbox.ts'),
+      'utf8',
+    );
+    const sync = readFileSync(resolve(root, 'src/lib/offline/sync.ts'), 'utf8');
+    const index = readFileSync(
+      resolve(root, 'src/lib/offline/index.ts'),
+      'utf8',
+    );
+
+    expect(outbox).not.toMatch(/\b(window|document)\b/);
+    expect(outbox).not.toContain('installOfflineSync');
+    expect(sync).toContain('export function installOfflineSync');
+    expect(index).toContain("export { installOfflineSync } from './sync'");
+  });
+
   it('uses a static fallback that reads only the active account from IndexedDB', () => {
     const offlinePage = readFileSync(
       resolve(root, 'static/offline.html'),
@@ -102,10 +119,21 @@ describe('offline PWA contract', () => {
       resolve(root, 'static/offline.html'),
       'utf8',
     );
-    const scriptMatch = offlineHtml.match(/<script>([\s\S]*?)<\/script>/);
-    expect(scriptMatch).toBeTruthy();
+    const offlineScript = readFileSync(
+      resolve(root, 'static/offline.js'),
+      'utf8',
+    );
+    expect(offlineHtml).toContain('<script src="/offline.js"></script>');
 
-    const { document, HTMLElement, Node, DOMParser } = parseHTML(offlineHtml);
+    const {
+      document,
+      Element,
+      HTMLElement,
+      HTMLAnchorElement,
+      HTMLInputElement,
+      Node,
+      DOMParser,
+    } = parseHTML(offlineHtml);
     const heading = document.getElementById('heading')!;
     const results = document.getElementById('results')!;
 
@@ -184,12 +212,15 @@ describe('offline PWA contract', () => {
       'location',
       'navigator',
       'indexedDB',
+      'Element',
       'HTMLElement',
+      'HTMLAnchorElement',
+      'HTMLInputElement',
       'Node',
       'DOMParser',
       'URL',
       'URLSearchParams',
-      scriptMatch![1],
+      offlineScript,
     );
     const fakeLocation = {
       pathname: '/digest',
@@ -212,7 +243,10 @@ describe('offline PWA contract', () => {
       fakeLocation,
       { onLine: false },
       fakeIndexedDB,
+      Element,
       HTMLElement,
+      HTMLAnchorElement,
+      HTMLInputElement,
       Node,
       DOMParser,
       SafeURL,
