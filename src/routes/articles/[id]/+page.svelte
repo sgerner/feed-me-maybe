@@ -7,6 +7,10 @@
     disclosureMenu,
   } from '#lib/utils/disclosure-menu.ts';
   import {
+    attachFocusTrap,
+    handleFocusTrapKeydown,
+  } from '#lib/utils/focus-trap.ts';
+  import {
     canTriggerSingleKeyShortcut,
     getSingleKeyShortcutsEnabled,
     SHORTCUT_SHELL_CONTEXT_KEY,
@@ -723,13 +727,20 @@
   $effect(() => {
     if (!lightboxOpen) return;
 
-    requestAnimationFrame(() => lightboxBackdropEl?.focus());
+    const opener = lightboxPreviouslyFocused;
+    lightboxPreviouslyFocused = null;
+    const disposeTrap = attachFocusTrap({
+      container: () => lightboxBackdropEl,
+      initialFocus: 'container',
+      initialFocusTiming: 'raf',
+      previouslyFocused: opener,
+      listenKeydown: false,
+    });
     document.addEventListener('keydown', handleLightboxKeydown);
 
     return () => {
       document.removeEventListener('keydown', handleLightboxKeydown);
-      lightboxPreviouslyFocused?.focus?.();
-      lightboxPreviouslyFocused = null;
+      disposeTrap();
     };
   });
 
@@ -997,61 +1008,33 @@
   function handleLightboxKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || !lightboxOpen) return;
 
-    if (event.key === 'Tab' && lightboxBackdropEl) {
-      const focusableElements = Array.from(
-        lightboxBackdropEl.querySelectorAll<HTMLElement>(
-          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((element) => element.getClientRects().length > 0);
-
-      if (focusableElements.length === 0) {
+    if (
+      !handleFocusTrapKeydown(event, {
+        container: lightboxBackdropEl,
+        onEscape: closeLightbox,
+        wrapContainerBackward: true,
+        wrapContainerForward: false,
+      })
+    ) {
+      if (event.key === 'ArrowLeft') {
         event.preventDefault();
-        lightboxBackdropEl.focus();
-        return;
+        goToLightboxImage(-1);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        goToLightboxImage(1);
       }
-
-      const first = focusableElements[0];
-      const last = focusableElements[focusableElements.length - 1];
-      const activeElement = document.activeElement;
-
-      if (!lightboxBackdropEl.contains(activeElement)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      } else if (
-        event.shiftKey &&
-        (activeElement === first || activeElement === lightboxBackdropEl)
-      ) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      closeLightbox();
-    } else if (event.key === 'ArrowLeft') {
-      event.preventDefault();
-      goToLightboxImage(-1);
-    } else if (event.key === 'ArrowRight') {
-      event.preventDefault();
-      goToLightboxImage(1);
     }
   }
 
   function handleReaderShortcut(event: ShortcutKeyEvent): boolean {
     if (!canTriggerSingleKeyShortcut(event)) return false;
-    const hasOpenModal = Boolean(
-      typeof document !== 'undefined' &&
-      document.querySelector('dialog[open], [aria-modal="true"]'),
-    );
+
     if (
       shouldToggleReaderOutline(event as KeyboardEvent, {
         singleKeyShortcutsEnabled: getSingleKeyShortcutsEnabled(),
         lightboxOpen,
         isReaderMode,
         headingCount: outlineHeadings.length,
-        hasOpenModal,
       })
     ) {
       event.preventDefault();
