@@ -152,14 +152,16 @@ describe('selected ranking provider', () => {
       DATABASE_URL: process.env.DATABASE_URL,
     }));
 
+    let closeResetDb: (() => void) | undefined;
     try {
+      const { getDb, closeDb } = await import('#lib/server/db/index.ts');
+      closeResetDb = closeDb;
       const {
         isJevConfigured,
         isRankingProviderConfigured,
         isSubqConfigured,
         processJevArticle,
       } = await import('./jev');
-      const { getDb } = await import('#lib/server/db/index.ts');
 
       expect(isJevConfigured()).toBe(true);
       expect(isSubqConfigured()).toBe(true);
@@ -181,9 +183,8 @@ describe('selected ranking provider', () => {
       expect(
         getDb()
           .prepare('SELECT jev_score FROM articles WHERE id = ?')
-          .pluck()
           .get('dotenv-jev-score'),
-      ).toBe(0.91);
+      ).toEqual({ jev_score: 0.91 });
       expect(fetchSpy).toHaveBeenCalledTimes(1);
       expect(fetchSpy.mock.calls[0][0]).toBe(
         'https://dotenv.typesafe.example/v1/systemone',
@@ -199,6 +200,11 @@ describe('selected ranking provider', () => {
       expect(await processJevArticle('runtime-endpoint-score')).toEqual({
         model: 'jev-latest',
       });
+      expect(
+        getDb()
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .get('runtime-endpoint-score'),
+      ).toEqual({ jev_score: 0.91 });
       expect(fetchSpy.mock.calls[1][0]).toBe(
         'https://runtime.typesafe.example/v1/systemone',
       );
@@ -209,6 +215,7 @@ describe('selected ranking provider', () => {
       expect(isJevConfigured()).toBe(false);
       expect(isSubqConfigured()).toBe(false);
     } finally {
+      closeResetDb?.();
       vi.doUnmock('$app/env/private');
       vi.resetModules();
     }
