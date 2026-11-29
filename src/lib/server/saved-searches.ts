@@ -31,13 +31,18 @@ export type SavedSearchInput = {
   pinned?: boolean;
 };
 
+export type SavedSearchField =
+  'name' | 'query' | 'description' | 'sort' | 'pinned';
+
 export class SavedSearchError extends Error {
   status: number;
+  field?: SavedSearchField;
 
-  constructor(message: string, status = 400) {
+  constructor(message: string, status = 400, field?: SavedSearchField) {
     super(message);
     this.name = 'SavedSearchError';
     this.status = status;
+    this.field = field;
   }
 }
 
@@ -155,7 +160,11 @@ function mapSingleSavedSearchWithParsed(
 function normalizeName(name: string): string {
   const normalized = name.trim();
   if (!normalized || normalized.length > 120) {
-    throw new SavedSearchError('name must be between 1 and 120 characters');
+    throw new SavedSearchError(
+      'name must be between 1 and 120 characters',
+      400,
+      'name',
+    );
   }
   return normalized;
 }
@@ -165,18 +174,26 @@ function normalizeQuery(query: string): {
   parsed: ParsedSearchQuery;
 } {
   if (query.length > 2000) {
-    throw new SavedSearchError('query must be at most 2000 characters');
+    throw new SavedSearchError(
+      'query must be at most 2000 characters',
+      400,
+      'query',
+    );
   }
   const trimmed = query.trim();
   if (!trimmed) {
-    throw new SavedSearchError('Enter a search word or supported filter.');
+    throw new SavedSearchError(
+      'Enter a search word or supported filter.',
+      400,
+      'query',
+    );
   }
   try {
     const parsed = parseSearchQuery(trimmed);
     return { query: trimmed, parsed };
   } catch (caught) {
     if (caught instanceof SearchQueryError) {
-      throw new SavedSearchError(caught.message);
+      throw new SavedSearchError(caught.message, 400, 'query');
     }
     throw caught;
   }
@@ -185,7 +202,11 @@ function normalizeQuery(query: string): {
 function normalizeDescription(description: string | undefined): string {
   const normalized = description?.trim() || '';
   if (normalized.length > 500) {
-    throw new SavedSearchError('description must be at most 500 characters');
+    throw new SavedSearchError(
+      'description must be at most 500 characters',
+      400,
+      'description',
+    );
   }
   return normalized;
 }
@@ -196,14 +217,14 @@ function normalizeSort(
   fallback?: SearchSort,
 ): SearchSort {
   if (sort !== undefined && sort !== 'recent' && sort !== 'relevance') {
-    throw new SavedSearchError('sort must be recent or relevance');
+    throw new SavedSearchError('sort must be recent or relevance', 400, 'sort');
   }
   const requested = (sort as SearchSort | undefined) ?? fallback;
   try {
     return resolveSearchSort(parsed, requested);
   } catch (caught) {
     if (caught instanceof SearchQueryError) {
-      throw new SavedSearchError(caught.message);
+      throw new SavedSearchError(caught.message, 400, 'sort');
     }
     throw caught;
   }
