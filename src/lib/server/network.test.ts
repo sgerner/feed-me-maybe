@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import dns from 'node:dns/promises';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import {
   assertPublicNetworkUrl,
   createPinnedLookup,
+  fetchPinned,
   fetchSafe,
   isLoopbackUrl,
   isPrivateIpAddress,
@@ -10,10 +13,33 @@ import {
   validatePublicUrl,
 } from './network';
 
+async function startLocalServer(
+  handler: http.RequestListener,
+): Promise<{ port: number; close: () => Promise<void> }> {
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const { port } = server.address() as AddressInfo;
+  return {
+    port,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      }),
+  };
+}
+
 describe('safe server-side networking', () => {
-  afterEach(() => {
+  const activeServers: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    while (activeServers.length > 0) {
+      const close = activeServers.pop();
+      if (close) await close();
+    }
   });
 
   it('recognizes private, loopback, link-local, and mapped addresses', () => {
@@ -104,6 +130,142 @@ describe('safe server-side networking', () => {
     ]);
 
     await response.body?.cancel();
+  });
+
+  it('streams 200 responses through the real Undici dispatcher using pinned addresses', async () => {
+    let observedHost: string | undefined;
+    const server = await startLocalServer((req, res) => {
+      observedHost = req.headers.host;
+      res.writeHead(200, {
+        'content-type': 'application/rss+xml; charset=utf-8',
+        'x-test-header': 'pinned-ok',
+      });
+      res.write('<rss><channel>');
+      setTimeout(() => {
+        res.end('<title>Pinned</title></channel></rss>');
+      }, 5);
+    });
+    activeServers.push(server.close);
+
+    const response = await fetchPinned(
+      new URL(`http://pinned.example:${server.port}/feed.xml`),
+      { headers: { accept: 'application/rss+xml' } },
+      [{ address: '127.0.0.1', family: 4 }],
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-test-header')).toBe('pinned-ok');
+    expect(observedHost).toBe(`pinned.example:${server.port}`);
+    await expect(readResponseText(response, 1024)).resolves.toBe(
+      '<rss><channel><title>Pinned</title></channel></rss>',
+    );
+  });
+
+  it('returns manual 302 redirects and empty 204 responses as global Response instances', async () => {
+    let requests = 0;
+    const server = await startLocalServer((req, res) => {
+      requests += 1;
+      if (req.url === '/empty') {
+        res.writeHead(204, { 'x-empty': 'true' });
+        res.end();
+        return;
+      }
+      res.writeHead(302, {
+        location: `http://pinned.example:${server.port}/target`,
+      });
+      res.end();
+    });
+    activeServers.push(server.close);
+
+    const redirectResponse = await fetchPinned(
+      new URL(`http://pinned.example:${server.port}/start`),
+      {},
+      [{ address: '127.0.0.1', family: 4 }],
+    );
+    expect(redirectResponse).toBeInstanceOf(Response);
+    expect(redirectResponse.status).toBe(302);
+    expect(redirectResponse.headers.get('location')).toBe(
+      `http://pinned.example:${server.port}/target`,
+    );
+    await redirectResponse.body?.cancel();
+    expect(requests).toBe(1);
+
+    const emptyResponse = await fetchPinned(
+      new URL(`http://pinned.example:${server.port}/empty`),
+      {},
+      [{ address: '127.0.0.1', family: 4 }],
+    );
+    expect(emptyResponse).toBeInstanceOf(Response);
+    expect(emptyResponse.status).toBe(204);
+    expect(emptyResponse.body).toBeNull();
+    expect(emptyResponse.headers.get('x-empty')).toBe('true');
+  });
+
+  it('uses globalThis.fetch when spied with vi.spyOn and resumes Undici fetch after restore', async () => {
+    const server = await startLocalServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('live-socket');
+    });
+    activeServers.push(server.close);
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response('spied-response', { status: 200 }));
+
+    const mocked = await fetchPinned(
+      new URL(`http://pinned.example:${server.port}/spied`),
+      {},
+      [{ address: '127.0.0.1', family: 4 }],
+    );
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(fetchSpy.mock.calls[0][1]).toMatchObject({ redirect: 'manual' });
+    expect(fetchSpy.mock.calls[0][1]).toHaveProperty('dispatcher');
+    expect(mocked).toBeInstanceOf(Response);
+    await expect(mocked.text()).resolves.toBe('spied-response');
+
+    fetchSpy.mockRestore();
+
+    const live = await fetchPinned(
+      new URL(`http://pinned.example:${server.port}/live`),
+      {},
+      [{ address: '127.0.0.1', family: 4 }],
+    );
+    expect(live).toBeInstanceOf(Response);
+    await expect(live.text()).resolves.toBe('live-socket');
+  });
+
+  it('keeps unmocked Undici requests working even if globalThis.fetch was stubbed before module import', async () => {
+    const server = await startLocalServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('after-unstub');
+    });
+    activeServers.push(server.close);
+
+    vi.resetModules();
+    const earlyMock = vi
+      .fn()
+      .mockResolvedValue(new Response('early-stub', { status: 200 }));
+    vi.stubGlobal('fetch', earlyMock);
+
+    const freshNetwork = await import('./network');
+    const stubbed = await freshNetwork.fetchPinned(
+      new URL(`http://pinned.example:${server.port}/early`),
+      {},
+      [{ address: '127.0.0.1', family: 4 }],
+    );
+    expect(earlyMock).toHaveBeenCalledOnce();
+    await expect(stubbed.text()).resolves.toBe('early-stub');
+
+    vi.unstubAllGlobals();
+
+    const unmocked = await freshNetwork.fetchPinned(
+      new URL(`http://pinned.example:${server.port}/after`),
+      {},
+      [{ address: '127.0.0.1', family: 4 }],
+    );
+    expect(unmocked).toBeInstanceOf(Response);
+    await expect(unmocked.text()).resolves.toBe('after-unstub');
   });
 
   it('limits streamed response bodies', async () => {
