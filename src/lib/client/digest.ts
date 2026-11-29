@@ -1,5 +1,5 @@
 import {
-  EMPTY_DIGEST,
+  EMPTY_DIGEST_INCLUSION_COUNTS,
   inferDigestSynthesisStatus,
   type WeeklyDigestResult as WeeklyDigest,
 } from '#lib/digest-types.ts';
@@ -75,10 +75,11 @@ export function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
       whatChanged: [],
       uncertainty: [],
     },
-    inclusionCounts: data.inclusionCounts || EMPTY_DIGEST.inclusionCounts,
+    inclusionCounts: data.inclusionCounts || {
+      ...EMPTY_DIGEST_INCLUSION_COUNTS,
+    },
     allArticles: data.allArticles || [],
     history: data.history || [],
-    clusters: data.clusters || [],
     deduplicatedArticles: data.deduplicatedArticles || data.totalArticles,
   };
 }
