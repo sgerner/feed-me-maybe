@@ -12,6 +12,13 @@ import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 vi.mock('#lib/server/webhooks.ts', () => ({
   dispatchWebhookEvent: vi.fn().mockResolvedValue(undefined),
 }));
+vi.mock('#lib/server/poller.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/server/poller.ts')>();
+  return {
+    ...actual,
+    wakePoller: vi.fn(actual.wakePoller),
+  };
+});
 
 describe('article state foundation', () => {
   let testDb: TestDbHandle;
@@ -1081,7 +1088,31 @@ describe('article state foundation', () => {
     } as never);
     expect(tooManyRes.status).toBe(400);
 
-    // Restores 500 articles atomically
+    // Restores 500 articles atomically with a single revision bump and post-commit wakePoller
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const { wakePoller } = await import('#lib/server/poller.ts');
+    vi.mocked(wakePoller).mockClear();
+    const revBeforeRestore = getRankingFeedbackRevision();
+    let restoreStatements = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              restoreStatements += 1;
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
     const restoreRes = await postArticleState({
       request: new Request('http://localhost/api/article-state', {
         method: 'POST',
@@ -1093,15 +1124,41 @@ describe('article state foundation', () => {
       }),
       locals: { sessionId: 'sess' },
     } as never);
+    prepareSpy.mockRestore();
+
     expect(restoreRes.status).toBe(200);
     const restoreData = (await restoreRes.json()) as {
       operationId: string;
       changes: Array<{ changed: boolean }>;
     };
     expect(restoreData.changes).toHaveLength(500);
+    expect(getRankingFeedbackRevision()).toBe(revBeforeRestore + 1);
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+    expect(restoreStatements).toBeLessThan(80);
     expect(listRecoveryArticles({ reason: 'all' }).reasonCounts.all).toBe(0);
 
-    // Single undo reverts all 500 articles and preserves their hideReasons
+    // Single undo reverts all 500 articles, bumps revision once, and preserves their hideReasons
+    vi.mocked(wakePoller).mockClear();
+    const revBeforeUndo = getRankingFeedbackRevision();
+    let undoStatements = 0;
+    const undoPrepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              undoStatements += 1;
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
     const undoRes = await postUndoState({
       request: new Request('http://localhost/api/article-state/undo', {
         method: 'POST',
@@ -1110,6 +1167,8 @@ describe('article state foundation', () => {
       }),
       locals: { sessionId: 'sess' },
     } as never);
+    undoPrepareSpy.mockRestore();
+
     expect(undoRes.status).toBe(200);
     const undoData = (await undoRes.json()) as {
       restoredArticleIds: string[];
@@ -1117,9 +1176,241 @@ describe('article state foundation', () => {
     };
     expect(undoData.restoredArticleIds).toHaveLength(500);
     expect(undoData.conflicts).toEqual([]);
+    expect(getRankingFeedbackRevision()).toBe(revBeforeUndo + 1);
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+    expect(undoStatements).toBeLessThan(80);
     expect(listRecoveryArticles({ reason: 'all' }).reasonCounts).toEqual(
       beforeCounts,
     );
+  });
+
+  it('batches 500-item read and undo mutations, skips unmatched webhooks, and respects paused feeds and triggers', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, undoArticleState } =
+      await import('./article-state');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+    const { wakePoller } = await import('#lib/server/poller.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+    ).run(
+      'feed-paused-batch',
+      'https://paused.example.com/batch.xml',
+      'Paused Batch Feed',
+      now,
+      now,
+    );
+
+    // Seed an enabled webhook for a DIFFERENT event + a disabled webhook for article.read
+    db.prepare(
+      'INSERT INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'wh-saved-only',
+      'https://hooks.example.com/saved',
+      'Saved Only',
+      null,
+      JSON.stringify(['article.saved']),
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)',
+    ).run(
+      'wh-read-disabled',
+      'https://hooks.example.com/read-disabled',
+      'Read Disabled',
+      null,
+      JSON.stringify(['article.read']),
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, categories, saved, saved_at, jev_score,
+         fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0.75, ?, ?, ?)`,
+    );
+    const readIds: string[] = [];
+    const pausedIds: string[] = [];
+    db.transaction(() => {
+      for (let i = 0; i < 500; i += 1) {
+        const id = `read-batch-${i.toString().padStart(3, '0')}`;
+        readIds.push(id);
+        insertArticle.run(
+          id,
+          'feed-state',
+          `https://example.com/${id}`,
+          `Systems Release ${i}`,
+          `Author ${i % 10}`,
+          '["systems"]',
+          i < 5 ? 1 : 0,
+          now - i,
+          now,
+          now,
+        );
+      }
+      // Clear saved_at populated by insert/default so compatibility trigger fills it on state update
+      db.prepare(
+        "UPDATE articles SET saved_at = NULL WHERE id LIKE 'read-batch-00%' AND saved = 1",
+      ).run();
+
+      for (let i = 0; i < 10; i += 1) {
+        const id = `paused-batch-${i}`;
+        pausedIds.push(id);
+        insertArticle.run(
+          id,
+          'feed-paused-batch',
+          `https://paused.example.com/${id}`,
+          `Paused Story ${i}`,
+          'Paused Author',
+          '["archive"]',
+          0,
+          now - i,
+          now,
+          now,
+        );
+      }
+    })();
+
+    vi.mocked(dispatchWebhookEvent).mockClear();
+    vi.mocked(wakePoller).mockClear();
+    const revStart = getRankingFeedbackRevision();
+
+    const executedSql: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              executedSql.push(sql);
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    const readResult = applyArticleState({
+      articleIds: readIds,
+      action: 'read',
+      idempotencyKey: 'bulk-read-500',
+    });
+    prepareSpy.mockRestore();
+
+    expect(readResult.changes).toHaveLength(500);
+    expect(readResult.changes.every((c) => c.changed)).toBe(true);
+    expect(getRankingFeedbackRevision()).toBe(revStart + 1);
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+    expect(dispatchWebhookEvent).not.toHaveBeenCalled();
+    expect(
+      executedSql.some((sql) => sql.includes('SELECT * FROM articles')),
+    ).toBe(false);
+    expect(executedSql.length).toBeLessThan(80);
+    expect(
+      (
+        db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get() as {
+          c: number;
+        }
+      ).c,
+    ).toBe(500);
+
+    // Trigger-populated saved_at on legacy saved rows matches stored after_state
+    expect(readResult.changes[0].after.savedAt).toBeTypeOf('number');
+    expect(readResult.changes[0].after).toEqual(getArticleState(readIds[0]));
+
+    // No-op repeat with a fresh idempotencyKey neither bumps revision nor wakes poller
+    vi.mocked(wakePoller).mockClear();
+    const revAfterRead = getRankingFeedbackRevision();
+    const noopRead = applyArticleState({
+      articleIds: readIds,
+      action: 'read',
+      idempotencyKey: 'bulk-read-500-noop',
+    });
+    expect(noopRead.changes.every((c) => !c.changed)).toBe(true);
+    expect(getRankingFeedbackRevision()).toBe(revAfterRead);
+    expect(wakePoller).not.toHaveBeenCalled();
+
+    // Undo of no-op + undo of 500-item read reverts all 500 cleanly (including trigger-updated rows)
+    undoArticleState({ operationId: noopRead.operationId });
+    vi.mocked(wakePoller).mockClear();
+    const revBeforeUndo = getRankingFeedbackRevision();
+    const undoneRead = undoArticleState({
+      operationId: readResult.operationId,
+    });
+    expect(undoneRead.restoredArticleIds).toHaveLength(500);
+    expect(undoneRead.conflicts).toEqual([]);
+    expect(getRankingFeedbackRevision()).toBe(revBeforeUndo + 1);
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+    expect(getArticleState(readIds[0])?.read).toBe(false);
+
+    // Paused-feed batch skips ranking_refresh_queue and wakePoller
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    vi.mocked(wakePoller).mockClear();
+    const revBeforePaused = getRankingFeedbackRevision();
+    applyArticleState({
+      articleIds: pausedIds,
+      action: 'read',
+      idempotencyKey: 'paused-read-batch',
+    });
+    expect(getRankingFeedbackRevision()).toBe(revBeforePaused + 1);
+    expect(wakePoller).not.toHaveBeenCalled();
+    expect(
+      db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get(),
+    ).toEqual({ c: 0 });
+
+    // Enabling the article.read webhook loads articles in a single batched SELECT * query
+    db.prepare(
+      "UPDATE webhooks SET enabled = 1 WHERE id = 'wh-read-disabled'",
+    ).run();
+    vi.mocked(dispatchWebhookEvent).mockClear();
+    const webhookSql: string[] = [];
+    const webhookPrepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              webhookSql.push(sql);
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    applyArticleState({
+      articleIds: readIds,
+      action: 'read',
+      idempotencyKey: 'bulk-read-500-with-webhook',
+    });
+    webhookPrepareSpy.mockRestore();
+
+    expect(
+      webhookSql.filter((sql) => sql.includes('SELECT * FROM articles')),
+    ).toHaveLength(1);
+    expect(dispatchWebhookEvent).toHaveBeenCalledTimes(500);
+    expect(vi.mocked(dispatchWebhookEvent).mock.calls[0]?.[0]).toMatchObject({
+      type: 'article.read',
+      payload: { article: expect.objectContaining({ id: readIds[0] }) },
+    });
+    expect(vi.mocked(dispatchWebhookEvent).mock.calls[499]?.[0]).toMatchObject({
+      type: 'article.read',
+      payload: { article: expect.objectContaining({ id: readIds[499] }) },
+    });
   });
 
   it('retracts preference_model markers on restore and reactivates them on undo without adding preference evidence', async () => {
@@ -1271,47 +1562,51 @@ describe('article state foundation', () => {
       '{"auto":true,"reason":"preference_model"}',
     );
 
-    // Scenario A: restore auto-hidden item -> clear feed -> delete_pref_*
-    applyArticleState({ articleIds: ['ah-cleared'], action: 'restore' });
-    expect(clearFeedArticles('clear-guard-feed').cleared).toBe(1);
+    try {
+      // Scenario A: restore auto-hidden item -> clear feed -> delete_pref_*
+      applyArticleState({ articleIds: ['ah-cleared'], action: 'restore' });
+      expect(clearFeedArticles('clear-guard-feed').cleared).toBe(1);
 
-    // Scenario B: restore auto-hidden item -> open with hide_on_open -> delete_pref_*
-    applyArticleState({ articleIds: ['ah-opened'], action: 'restore' });
-    db.prepare(
-      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
-    ).run('hide_on_open', 'true', now);
-    recordInteraction('ah-opened', 'open');
+      // Scenario B: restore auto-hidden item -> open with hide_on_open -> delete_pref_*
+      applyArticleState({ articleIds: ['ah-opened'], action: 'restore' });
+      db.prepare(
+        'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+      ).run('hide_on_open', 'true', now);
+      recordInteraction('ah-opened', 'open');
 
-    // Delete preference rule
-    expect(
-      applySettingsMutation('delete_pref_pref-clear-guard', 'true').success,
-    ).toBe(true);
+      // Delete preference rule
+      expect(
+        applySettingsMutation('delete_pref_pref-clear-guard', 'true').success,
+      ).toBe(true);
 
-    const hiddenStreamIds = getFeedArticles({
-      feedId: 'clear-guard-feed',
-      showHiddenContent: true,
-    }).articles.map((a) => a.id);
-    const visibleStreamIds = getFeedArticles({
-      feedId: 'clear-guard-feed',
-      showHiddenContent: false,
-    }).articles.map((a) => a.id);
-    expect(hiddenStreamIds).not.toContain('ah-cleared');
-    expect(visibleStreamIds).not.toContain('ah-cleared');
+      const hiddenStreamIds = getFeedArticles({
+        feedId: 'clear-guard-feed',
+        showHiddenContent: true,
+      }).articles.map((a) => a.id);
+      const visibleStreamIds = getFeedArticles({
+        feedId: 'clear-guard-feed',
+        showHiddenContent: false,
+      }).articles.map((a) => a.id);
+      expect(hiddenStreamIds).not.toContain('ah-cleared');
+      expect(visibleStreamIds).not.toContain('ah-cleared');
 
-    const clearedRow = db
-      .prepare('SELECT hidden, cleared_at FROM articles WHERE id = ?')
-      .get('ah-cleared') as { hidden: number; cleared_at: number | null };
-    expect(clearedRow.hidden).toBe(1);
-    expect(clearedRow.cleared_at).toEqual(expect.any(Number));
+      const clearedRow = db
+        .prepare('SELECT hidden, cleared_at FROM articles WHERE id = ?')
+        .get('ah-cleared') as { hidden: number; cleared_at: number | null };
+      expect(clearedRow.hidden).toBe(1);
+      expect(clearedRow.cleared_at).toEqual(expect.any(Number));
 
-    const openedRow = db
-      .prepare('SELECT hidden, read FROM articles WHERE id = ?')
-      .get('ah-opened') as { hidden: number; read: number };
-    expect(openedRow).toEqual({ hidden: 1, read: 1 });
-    const recoveryOpened = listRecoveryArticles({
-      reason: 'all',
-    }).articles.find((item) => item.id === 'ah-opened');
-    expect(recoveryOpened?.hideReason).toBe('hide_on_open');
+      const openedRow = db
+        .prepare('SELECT hidden, read FROM articles WHERE id = ?')
+        .get('ah-opened') as { hidden: number; read: number };
+      expect(openedRow).toEqual({ hidden: 1, read: 1 });
+      const recoveryOpened = listRecoveryArticles({
+        reason: 'all',
+      }).articles.find((item) => item.id === 'ah-opened');
+      expect(recoveryOpened?.hideReason).toBe('hide_on_open');
+    } finally {
+      db.prepare("DELETE FROM app_settings WHERE key = 'hide_on_open'").run();
+    }
   });
 
   it('unhides preference_model siblings when reversing rejections drops negative evidence to zero rules, and unhides rejected items on thumbs_up unless manually hidden', async () => {
