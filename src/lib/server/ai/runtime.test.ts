@@ -1,5 +1,7 @@
+import dns from 'node:dns/promises';
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -65,6 +67,14 @@ describe('AI runtime configuration', () => {
     testDb.db
       .prepare("DELETE FROM app_settings WHERE key = 'ai_enabled'")
       .run();
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   afterAll(() => {
@@ -124,5 +134,130 @@ describe('AI runtime configuration', () => {
       );
       expect(await getConfiguredAiClient()).not.toBeNull();
     }
+  });
+
+  it('prefers named provider credentials over legacy apiKey values while keeping restored plaintext backups working', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('./crypto');
+    const { getConfiguredAiClient } = await import('./runtime');
+    const db = getDb();
+    const now = Date.now();
+
+    const authHeaders: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: unknown, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        authHeaders.push(headers.get('authorization') ?? '');
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+        });
+      }),
+    );
+
+    const mixedCreds = encrypt(
+      JSON.stringify({
+        apiKey: 'sk-stale-legacy-key',
+        OPENAI_API_KEY: 'sk-fresh-named-key',
+      }),
+    );
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?)',
+    ).run(
+      'cfg-mixed',
+      'openai',
+      'gpt-active',
+      mixedCreds.encrypted,
+      mixedCreds.nonce,
+      now,
+      now,
+    );
+
+    const mixedClient = await getConfiguredAiClient();
+    expect(mixedClient).not.toBeNull();
+    await mixedClient!.completeChat('sys', 'user');
+    expect(authHeaders).toEqual(['Bearer sk-fresh-named-key']);
+
+    // Legacy plain-text backup row still authenticates when no named key exists
+    db.prepare('DELETE FROM provider_configs').run();
+    const legacyPlainCreds = encrypt('sk-restored-backup-key');
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?)',
+    ).run(
+      'cfg-legacy',
+      'openai',
+      'gpt-active',
+      legacyPlainCreds.encrypted,
+      legacyPlainCreds.nonce,
+      now,
+      now,
+    );
+
+    const legacyClient = await getConfiguredAiClient();
+    expect(legacyClient).not.toBeNull();
+    await legacyClient!.completeChat('sys', 'user');
+    expect(authHeaders[1]).toBe('Bearer sk-restored-backup-key');
+  });
+
+  it('falls back to custom_base_url when models.dev throws on a cold cache and returns null without one', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('./crypto');
+    const { getProvider } = await import('./models-dev');
+    const { getConfiguredAiClient } = await import('./runtime');
+    const db = getDb();
+    const now = Date.now();
+
+    vi.mocked(getProvider).mockRejectedValue(
+      new Error('Failed to fetch models.dev: Service Unavailable'),
+    );
+
+    const creds = encrypt(
+      JSON.stringify({
+        apiKey: 'sk-stale',
+        OPENAI_API_KEY: 'sk-custom-endpoint-key',
+      }),
+    );
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?)',
+    ).run(
+      'cfg-no-custom-url',
+      'openai',
+      'gpt-active',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+
+    await expect(getConfiguredAiClient()).resolves.toBeNull();
+
+    db.prepare(
+      'UPDATE provider_configs SET custom_base_url = ?, model_id = ? WHERE id = ?',
+    ).run(
+      'https://proxy.example.com/v1',
+      'local-llama:8b',
+      'cfg-no-custom-url',
+    );
+
+    const requestedUrls: string[] = [];
+    const authHeaders: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: unknown, init?: RequestInit) => {
+        requestedUrls.push(String(input));
+        authHeaders.push(new Headers(init?.headers).get('authorization') ?? '');
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+        });
+      }),
+    );
+
+    const fallbackClient = await getConfiguredAiClient();
+    expect(fallbackClient).not.toBeNull();
+    await fallbackClient!.completeChat('sys', 'user');
+    expect(requestedUrls).toEqual([
+      'https://proxy.example.com/v1/chat/completions',
+    ]);
+    expect(authHeaders).toEqual(['Bearer sk-custom-endpoint-key']);
   });
 });

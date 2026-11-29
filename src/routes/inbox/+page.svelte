@@ -4,6 +4,8 @@
   import { page as pageStore } from '$app/state';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
+  import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { syncFeeds } from '#lib/feeds.ts';
   import { getCachedArticles } from '#lib/offline/index.ts';
   import {
@@ -194,58 +196,49 @@
 </svelte:head>
 
 <PullToRefresh onSync={handleSync} {syncing} mobileOnly>
-  <div
-    class="mb-3 flex flex-col gap-2 md:mb-6 md:flex-row md:items-end md:justify-between"
-  >
-    <div>
-      <p class="eyebrow text-primary-300">Unread</p>
-      <h1 class="section-title">
-        {data.category ? `${data.category} inbox` : 'Inbox'}
-      </h1>
-      <p class="section-subtitle">
-        {unreadCount} unread {unreadCount === 1 ? 'story' : 'stories'}.
-      </p>
-    </div>
-    <div
-      class="-mx-3 flex flex-wrap items-center justify-between gap-2 border-b px-3 md:mx-0 md:border-0 md:px-0"
-      style="border-color: color-mix(in oklch, var(--color-surface-100) 8%, transparent);"
-    >
-      {#if data.category}
-        <div
-          class="feed-sort-tabs"
-          role="group"
-          aria-label="Filter category stories"
+  <StreamHeader
+    eyebrow="Unread"
+    title={data.category ? `${data.category} inbox` : 'Inbox'}
+    subtitle={`${unreadCount} unread ${unreadCount === 1 ? 'story' : 'stories'}.`}
+  />
+  <FeedToolbar>
+    {#if data.category}
+      <div
+        class="feed-sort-tabs"
+        role="group"
+        aria-label="Filter category stories"
+      >
+        <button
+          type="button"
+          class="feed-sort-tab"
+          aria-pressed={false}
+          onclick={() => setCategoryUnreadMode(false)}>All</button
         >
-          <button
-            type="button"
-            class="feed-sort-tab"
-            aria-pressed={false}
-            onclick={() => setCategoryUnreadMode(false)}>All</button
-          >
-          <button
-            type="button"
-            class="feed-sort-tab feed-sort-tab-active"
-            aria-pressed={true}
-            onclick={() => setCategoryUnreadMode(true)}>Unread</button
-          >
-        </div>
-      {/if}
-      <div class="feed-sort-tabs" role="group" aria-label="Sort unread stories">
-        {#each SORT_OPTIONS as option (option.value)}
-          <button
-            type="button"
-            class="feed-sort-tab"
-            class:feed-sort-tab-active={currentSort === option.value}
-            aria-pressed={currentSort === option.value}
-            onclick={() => setSort(option.value)}>{option.label}</button
-          >
-        {/each}
+        <button
+          type="button"
+          class="feed-sort-tab feed-sort-tab-active"
+          aria-pressed={true}
+          onclick={() => setCategoryUnreadMode(true)}>Unread</button
+        >
       </div>
+    {/if}
+    <div class="feed-sort-tabs" role="group" aria-label="Sort unread stories">
+      {#each SORT_OPTIONS as option (option.value)}
+        <button
+          type="button"
+          class="feed-sort-tab"
+          class:feed-sort-tab-active={currentSort === option.value}
+          aria-pressed={currentSort === option.value}
+          onclick={() => setSort(option.value)}>{option.label}</button
+        >
+      {/each}
+    </div>
+    {#snippet actions()}
       <a href={searchUnreadHref} class="btn preset-tonal no-underline"
         >Search unread</a
       >
-    </div>
-  </div>
+    {/snippet}
+  </FeedToolbar>
 
   {#key `${data.category}:${currentSort}`}
     <ArticleList

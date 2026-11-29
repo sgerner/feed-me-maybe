@@ -1,6 +1,8 @@
 <script lang="ts">
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
+  import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { syncFeeds } from '#lib/feeds.ts';
@@ -96,19 +98,13 @@
   <title>{pageData.category || 'All Articles'} · Feed Me Maybe</title>
 </svelte:head>
 
-{#if !pageData.category}<h1 class="sr-only">All Articles</h1>{/if}
-
 <PullToRefresh onSync={handleSync} {syncing} mobileOnly>
-  {#if pageData.category}
-    <div class="mb-3 md:mb-4">
-      <p class="eyebrow text-primary-300">Category</p>
-      <h1 class="section-title">{pageData.category}</h1>
-    </div>
-  {/if}
-  <div
-    class="-mx-3 -mt-2 mb-0 flex flex-wrap items-center justify-between gap-2 border-b px-3 md:mx-0 md:mt-0 md:mb-5 md:px-0"
-    style="border-color: color-mix(in oklch, var(--color-surface-100) 8%, transparent);"
-  >
+  <StreamHeader
+    eyebrow={pageData.category ? 'Category' : undefined}
+    title={pageData.category || 'All Articles'}
+    srOnly={!pageData.category}
+  />
+  <FeedToolbar>
     {#if pageData.category}
       <div
         class="feed-sort-tabs"
@@ -140,7 +136,7 @@
         >
       {/each}
     </div>
-  </div>
+  </FeedToolbar>
   {#key `${pageData.category || ''}:${currentSort}`}
     <ArticleList
       bind:articles
