@@ -1206,9 +1206,7 @@ export async function refreshOfflineArticleBodies(
   const response = await fetchImpl('/api/offline/articles', {
     credentials: 'include',
     cache: 'no-store',
-    ...(typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-      ? { signal: AbortSignal.timeout(15_000) }
-      : {}),
+    signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) return false;
 

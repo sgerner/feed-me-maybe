@@ -466,16 +466,12 @@
       if (options.sync) await syncFeeds({ silent: true });
       const params = new SvelteURLSearchParams({ days: String(selectedDays) });
       if (options.force) params.set('refresh', '1');
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([
-              abortController.signal,
-              AbortSignal.timeout(15_000),
-            ])
-          : abortController.signal;
       const res = await fetch(`/api/digest?${params.toString()}`, {
         headers: { Accept: 'application/json' },
-        signal,
+        signal: AbortSignal.any([
+          abortController.signal,
+          AbortSignal.timeout(15_000),
+        ]),
       });
       if (!res.ok)
         throw new Error(
