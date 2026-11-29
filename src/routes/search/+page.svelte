@@ -16,6 +16,16 @@
     matchesOfflineVisibility,
   } from '#lib/offline/index.ts';
   import type { ReaderQueuePagination } from '#lib/reader-queue.ts';
+  import {
+    applyMatchCountDelta,
+    buildSearchQuery as composeSearchQuery,
+    findActiveSavedSearchId,
+    isSavedSearchLoaded,
+    SEARCH_STATE_FILTERS,
+    splitPrimaryStateFilter,
+    type SearchSort,
+    type SearchStateFilter,
+  } from '#lib/search-query.ts';
 
   type Article = {
     id: string;
@@ -41,8 +51,6 @@
     rejected?: boolean | null;
   };
 
-  type SearchSort = 'relevance' | 'recent';
-
   type SavedSearchItem = {
     id: string;
     name: string;
@@ -62,14 +70,7 @@
     sort?: SearchSort;
   };
 
-  const FILTERS = [
-    { value: 'all', label: 'Everything', operator: '' },
-    { value: 'unread', label: 'Unread', operator: 'is:unread' },
-    { value: 'saved', label: 'Saved', operator: 'is:saved' },
-    { value: 'read', label: 'Read', operator: 'is:read' },
-    { value: 'hidden', label: 'Hidden', operator: 'is:hidden' },
-    { value: 'rejected', label: 'Rejected', operator: 'is:rejected' },
-  ] as const;
+  const FILTERS = SEARCH_STATE_FILTERS;
 
   const SORT_OPTIONS: Array<{ value: SearchSort; label: string }> = [
     { value: 'relevance', label: 'Relevance' },
@@ -112,7 +113,7 @@
   );
 
   let query = $state('');
-  let activeFilter = $state<(typeof FILTERS)[number]['value']>('all');
+  let activeFilter = $state<SearchStateFilter>('all');
   let sort = $state<SearchSort>('relevance');
   let activeSearchQuery = $state('');
   let activeSearchSort = $state<SearchSort>('relevance');
@@ -120,7 +121,7 @@
   let articles = $state<Article[]>([]);
   let baseTotal = $state(0);
   let snapshotCountDelta = $state(0);
-  const total = $derived(Math.max(0, baseTotal + snapshotCountDelta));
+  const total = $derived(applyMatchCountDelta(baseTotal, snapshotCountDelta));
   let nextCursor = $state<string | null>(null);
   let loading = $state(false);
   let loadingMore = $state(false);
@@ -242,7 +243,7 @@
   );
 
   function applySnapshotCountDelta(delta: number): void {
-    snapshotCountDelta += delta;
+    snapshotCountDelta = Math.max(-baseTotal, snapshotCountDelta + delta);
   }
 
   function matchesActiveSearchArticle(article: Article): boolean {
@@ -260,55 +261,8 @@
       : null,
   );
 
-  function tokenizeSearchInput(raw: string): string[] {
-    return raw.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-  }
-
-  function splitPrimaryStateFilter(rawQuery: string): {
-    textQuery: string;
-    primaryFilter: (typeof FILTERS)[number]['value'];
-  } {
-    const tokens = tokenizeSearchInput(rawQuery);
-    const remaining: string[] = [];
-    let primaryFilter: (typeof FILTERS)[number]['value'] | null = null;
-
-    for (const token of tokens) {
-      if (token.startsWith('"') && token.endsWith('"')) {
-        remaining.push(token);
-        continue;
-      }
-      const match = token.match(/^is:(unread|saved|read|hidden|rejected)$/i);
-      if (match && primaryFilter === null) {
-        primaryFilter =
-          match[1].toLowerCase() as (typeof FILTERS)[number]['value'];
-        continue;
-      }
-      remaining.push(token);
-    }
-
-    return {
-      textQuery: remaining.join(' ').trim(),
-      primaryFilter: primaryFilter ?? 'all',
-    };
-  }
-
-  function operatorForFilter(value: string): string {
-    return FILTERS.find((filter) => filter.value === value)?.operator || '';
-  }
-
   function buildSearchQuery(): string {
-    const operator = operatorForFilter(activeFilter);
-    const trimmed = query.trim();
-    if (!operator) return trimmed;
-    const tokens = tokenizeSearchInput(trimmed);
-    const alreadyPresent = tokens.some(
-      (token) =>
-        !(token.startsWith('"') && token.endsWith('"')) &&
-        token.toLowerCase() === operator.toLowerCase(),
-    );
-    return alreadyPresent
-      ? trimmed
-      : [trimmed, operator].filter(Boolean).join(' ').trim();
+    return composeSearchQuery(query, activeFilter);
   }
 
   async function responseError(
@@ -337,9 +291,12 @@
     errorMessage = '';
     statusAnnouncement = 'Searching your library.';
 
-    const searchText = query.trim();
-    const searchFilter = activeFilter;
     const searchQuery = buildSearchQuery();
+    const parsedSearch = splitPrimaryStateFilter(searchQuery);
+    const searchText = parsedSearch.textQuery;
+    const searchFilter = parsedSearch.primaryFilter;
+    query = searchText;
+    activeFilter = searchFilter;
     const requestedSort = preferredSort;
     const params = new SvelteURLSearchParams();
     if (searchQuery) params.set('q', searchQuery);
@@ -347,13 +304,12 @@
 
     let httpErrorMessage: string | null = null;
     try {
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
-          : controller.signal;
       const response = await fetch(`/api/search?${params.toString()}`, {
         headers: { Accept: 'application/json' },
-        signal,
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(12_000),
+        ]),
       });
       if (!response.ok) {
         httpErrorMessage = await responseError(
@@ -386,7 +342,7 @@
         const current = `${pageStore.url.pathname}${pageStore.url.search}`;
         if (target !== current) {
           lastAppliedUrlSearch = params.toString() ? `?${params}` : '';
-          await goto(target, { reset: false });
+          await goto(target, { replaceState: true, reset: false });
         }
       }
     } catch {
@@ -462,11 +418,12 @@
         cursor,
         sort,
       });
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
-          : controller.signal;
-      const response = await fetch(`/api/search?${params}`, { signal });
+      const response = await fetch(`/api/search?${params}`, {
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(12_000),
+        ]),
+      });
       if (!response.ok) {
         throw new Error(
           await responseError(response, 'Could not load more results.'),
@@ -498,20 +455,33 @@
     }
   }
 
-  function canonicalizeQuery(rawQuery: string): string {
-    const parsed = splitPrimaryStateFilter(rawQuery);
-    const operator = operatorForFilter(parsed.primaryFilter);
-    return [parsed.textQuery, operator].filter(Boolean).join(' ').trim();
-  }
+  const loadedSavedSearchId = $derived(
+    searched
+      ? findActiveSavedSearchId(savedSearches, {
+          query: activeSearchQuery,
+          sort,
+        })
+      : null,
+  );
 
   function isSavedSearchCurrentlyLoaded(
-    candidate: Pick<SavedSearchItem, 'query' | 'sort'>,
+    candidate: Pick<SavedSearchItem, 'query' | 'sort'> & { id?: string },
   ): boolean {
     if (!searched) return false;
-    return (
-      sort === candidate.sort &&
-      canonicalizeQuery(buildSearchQuery()) ===
-        canonicalizeQuery(candidate.query)
+    if (
+      candidate.id &&
+      savedSearches.some((item) => item.id === candidate.id)
+    ) {
+      return loadedSavedSearchId === candidate.id;
+    }
+    return isSavedSearchLoaded(
+      {
+        id: candidate.id || '__candidate__',
+        query: candidate.query,
+        sort: candidate.sort,
+      },
+      { query: activeSearchQuery, sort },
+      savedSearches,
     );
   }
 
@@ -740,7 +710,8 @@
     void runSearch();
   }
 
-  function applyFilter(value: (typeof FILTERS)[number]['value']) {
+  function applyFilter(value: SearchStateFilter) {
+    query = splitPrimaryStateFilter(query).textQuery;
     activeFilter = value;
     showFilters = true;
     void runSearch();
@@ -781,6 +752,8 @@
       activeFilter = 'all';
       preferredSort = urlSort;
       sort = urlSort;
+      activeSearchQuery = '';
+      activeSearchSort = urlSort;
       articles = [];
       baseTotal = 0;
       snapshotCountDelta = 0;
@@ -1257,6 +1230,9 @@
       bind:articles
       totalPages={1}
       showInfiniteScroll={false}
+      unreadOnly={Boolean(
+        activeSearchStateFilters.unread && !isSavedSearchView,
+      )}
       savedOnly={isSavedSearchView}
       matchesArticleFilter={matchesActiveSearchArticle}
       onSnapshotCountDelta={applySnapshotCountDelta}

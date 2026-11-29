@@ -76,7 +76,7 @@ mark {
   color: var(--fmm-mark-badge-fg);
 }
 
-:where(a, button, input, select, textarea, [tabindex]):focus-visible {
+:where(a, button, summary, input, select, textarea, [tabindex]):focus-visible {
   outline: 2px solid var(--fmm-focus-ring);
   outline-offset: 3px;
 }
