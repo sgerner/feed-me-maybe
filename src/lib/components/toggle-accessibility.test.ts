@@ -306,7 +306,7 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     }
   });
 
-  it('reuses ToggleButton with constant visible labels on search pins and feed show-hidden controls', () => {
+  it('reuses ToggleButton with constant visible labels on search pins and feed show-hidden controls alongside StreamHeader and FeedToolbar', () => {
     mockPage.url = new URL('http://localhost/search');
     mockPage.data = {
       ...mockPage.data,
@@ -320,36 +320,96 @@ describe('ArticleList and Reader accessible toggle controls', () => {
           unreadCount: 2,
           totalCount: 5,
         },
+        {
+          id: 'ss-2',
+          name: 'Rust',
+          query: 'rust',
+          sort: 'recent',
+          pinned: false,
+          unreadCount: 0,
+          totalCount: 3,
+        },
       ],
     };
 
     const searchDoc = renderDom(SearchPage, {});
     assertAllVisibleLabelsMatchAccessibleNames(searchDoc);
 
-    const pinToggle = searchDoc.querySelector(
+    const searchHeader = searchDoc.querySelector('header');
+    expect(searchHeader?.className).toContain('lg:flex-row');
+    expect(
+      searchDoc.querySelector('[aria-label="Sort search results"]'),
+    ).not.toBeNull();
+
+    const pinnedToggle = searchDoc.querySelector(
       'button[aria-label="Pin saved search TypeScript"]',
     );
-    expect(pinToggle).not.toBeNull();
-    expect(pinToggle?.getAttribute('aria-pressed')).toBe('true');
-    expect(pinToggle?.textContent?.trim()).toBe('Pin');
+    expect(pinnedToggle).not.toBeNull();
+    expect(pinnedToggle?.getAttribute('aria-pressed')).toBe('true');
+    expect(pinnedToggle?.textContent?.trim()).toBe('Pin');
+
+    const unpinnedToggle = searchDoc.querySelector(
+      'button[aria-label="Pin saved search Rust"]',
+    );
+    expect(unpinnedToggle).not.toBeNull();
+    expect(unpinnedToggle?.getAttribute('aria-pressed')).toBe('false');
+    expect(unpinnedToggle?.textContent?.trim()).toBe('Pin');
+
+    const baseFeedData = {
+      feed: {
+        id: 'f1',
+        title: 'Systems Feed',
+        url: 'https://example.com/rss',
+        enabled: true,
+        error_count: 0,
+      },
+      articles: [],
+      totalPages: 1,
+      currentPage: 1,
+      unreadOnly: false,
+      sort: 'recent',
+      proxyConfigured: false,
+    };
+
+    mockPage.url = new URL('http://localhost/feeds/f1');
+    const normalFeedDoc = renderDom(FeedDetailPage, {
+      data: {
+        ...baseFeedData,
+        showHiddenContent: false,
+      },
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(normalFeedDoc);
+
+    const normalHeader = normalFeedDoc.querySelector('header');
+    expect(normalHeader?.className).toContain('lg:flex-row');
+    expect(
+      normalFeedDoc.querySelector('[aria-label="Filter feed articles"]'),
+    ).not.toBeNull();
+    expect(
+      normalFeedDoc.querySelector('[aria-label="Sort feed articles"]'),
+    ).not.toBeNull();
+
+    const unpressedHiddenToggle = normalFeedDoc.querySelector(
+      'button[aria-label="Show hidden articles"]',
+    );
+    expect(unpressedHiddenToggle).not.toBeNull();
+    expect(unpressedHiddenToggle?.getAttribute('aria-pressed')).toBe('false');
+    expect(unpressedHiddenToggle?.textContent?.trim()).toBe('Show hidden');
+    expect(unpressedHiddenToggle?.className).toContain('h-10');
+    expect(unpressedHiddenToggle?.className).toContain('w-10');
+    expect(unpressedHiddenToggle?.className).toContain('lg:w-auto');
+    expect(unpressedHiddenToggle?.className).toContain('lg:gap-2');
+    expect(unpressedHiddenToggle?.className).toContain('lg:px-3.5');
+    expect(
+      unpressedHiddenToggle?.querySelector('span.hidden.lg\\:inline')
+        ?.textContent,
+    ).toBe('Show hidden');
 
     mockPage.url = new URL('http://localhost/feeds/f1?showHidden=1');
     const feedDoc = renderDom(FeedDetailPage, {
       data: {
-        feed: {
-          id: 'f1',
-          title: 'Systems Feed',
-          url: 'https://example.com/rss',
-          enabled: true,
-          error_count: 0,
-        },
-        articles: [],
-        totalPages: 1,
-        currentPage: 1,
-        unreadOnly: false,
-        sort: 'recent',
+        ...baseFeedData,
         showHiddenContent: true,
-        proxyConfigured: false,
       },
     });
     assertAllVisibleLabelsMatchAccessibleNames(feedDoc);
@@ -360,5 +420,8 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(showHiddenToggle).not.toBeNull();
     expect(showHiddenToggle?.getAttribute('aria-pressed')).toBe('true');
     expect(showHiddenToggle?.textContent?.trim()).toBe('Show hidden');
+    expect(
+      showHiddenToggle?.querySelector('span.hidden.lg\\:inline')?.textContent,
+    ).toBe('Show hidden');
   });
 });
