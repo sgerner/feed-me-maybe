@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import { POST } from './+server';
 
@@ -516,112 +516,120 @@ describe('settings API mutations', () => {
     db.prepare('DELETE FROM user_preference_memory').run();
     db.prepare('DELETE FROM user_preference_memory_archive').run();
     const now = Date.now();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
 
-    // Asymmetric feature: 8 boosts (pos) vs 3 rejects (neg) -> 1 positive net card
-    db.prepare(
-      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(
-      'net-ai-pos',
-      'topic:ai',
-      'topic',
-      'positive',
-      1.0,
-      5.4,
-      8,
-      now,
-      'Positive AI history',
-      now,
-    );
-    db.prepare(
-      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(
-      'net-ai-neg',
-      'topic:ai',
-      'topic',
-      'negative',
-      1.0,
-      1.35,
-      3,
-      now,
-      'Negative AI history',
-      now,
-    );
+      // Asymmetric feature: 8 boosts (pos) vs 3 rejects (neg) -> 1 positive net card
+      db.prepare(
+        'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        'net-ai-pos',
+        'topic:ai',
+        'topic',
+        'positive',
+        1.0,
+        5.4,
+        8,
+        now,
+        'Positive AI history',
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        'net-ai-neg',
+        'topic:ai',
+        'topic',
+        'negative',
+        1.0,
+        1.35,
+        3,
+        now,
+        'Negative AI history',
+        now,
+      );
 
-    // Cancelled feature: equal positive and negative mass -> 0 cards
-    db.prepare(
-      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(
-      'tie-pos',
-      'topic:crypto',
-      'topic',
-      'positive',
-      0.9,
-      0.9,
-      2,
-      now,
-      '',
-      now,
-    );
-    db.prepare(
-      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(
-      'tie-neg',
-      'topic:crypto',
-      'topic',
-      'negative',
-      0.9,
-      0.9,
-      2,
-      now,
-      '',
-      now,
-    );
+      // Cancelled feature: equal positive and negative mass -> 0 cards
+      db.prepare(
+        'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        'tie-pos',
+        'topic:crypto',
+        'topic',
+        'positive',
+        0.9,
+        0.9,
+        2,
+        now,
+        '',
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        'tie-neg',
+        'topic:crypto',
+        'topic',
+        'negative',
+        0.9,
+        0.9,
+        2,
+        now,
+        '',
+        now,
+      );
 
-    const loaded = (await load({ locals: { sessionId: 's' } } as never)) as {
-      preferences: Array<{
-        id: string;
-        label: string;
-        polarity: string;
-        strength: number;
-        evidence_count: number;
-        opposing_evidence_count: number;
-      }>;
-    };
+      const loaded = (await load({ locals: { sessionId: 's' } } as never)) as {
+        preferences: Array<{
+          id: string;
+          label: string;
+          polarity: string;
+          strength: number;
+          evidence_count: number;
+          opposing_evidence_count: number;
+        }>;
+      };
 
-    expect(loaded.preferences).toHaveLength(1);
-    expect(loaded.preferences[0]).toMatchObject({
-      id: 'net-ai-pos',
-      label: 'topic:ai',
-      polarity: 'positive',
-      strength: 1,
-      evidence_count: 8,
-      opposing_evidence_count: 3,
-    });
-
-    const deleted = applySettingsMutation('delete_pref_net-ai-pos', 'true');
-    expect(deleted.success).toBe(true);
-
-    const remainingAi = db
-      .prepare("SELECT id FROM user_preference_memory WHERE label = 'topic:ai'")
-      .all();
-    expect(remainingAi).toEqual([]);
-
-    const archivedAi = db
-      .prepare(
-        "SELECT original_id, polarity, archive_reason FROM user_preference_memory_archive WHERE label = 'topic:ai' ORDER BY original_id",
-      )
-      .all();
-    expect(archivedAi).toEqual([
-      {
-        original_id: 'net-ai-neg',
-        polarity: 'negative',
-        archive_reason: 'user_deleted',
-      },
-      {
-        original_id: 'net-ai-pos',
+      expect(loaded.preferences).toHaveLength(1);
+      expect(loaded.preferences[0]).toMatchObject({
+        id: 'net-ai-pos',
+        label: 'topic:ai',
         polarity: 'positive',
-        archive_reason: 'user_deleted',
-      },
-    ]);
+        strength: 1,
+        evidence_count: 8,
+        opposing_evidence_count: 3,
+      });
+
+      const deleted = applySettingsMutation('delete_pref_net-ai-pos', 'true');
+      expect(deleted.success).toBe(true);
+
+      const remainingAi = db
+        .prepare(
+          "SELECT id FROM user_preference_memory WHERE label = 'topic:ai'",
+        )
+        .all();
+      expect(remainingAi).toEqual([]);
+
+      const archivedAi = db
+        .prepare(
+          "SELECT original_id, polarity, archive_reason FROM user_preference_memory_archive WHERE label = 'topic:ai' ORDER BY original_id",
+        )
+        .all();
+      expect(archivedAi).toEqual([
+        {
+          original_id: 'net-ai-neg',
+          polarity: 'negative',
+          archive_reason: 'user_deleted',
+        },
+        {
+          original_id: 'net-ai-pos',
+          polarity: 'positive',
+          archive_reason: 'user_deleted',
+        },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
