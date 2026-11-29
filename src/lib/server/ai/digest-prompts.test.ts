@@ -41,7 +41,7 @@ describe('calm daily briefing prompt', () => {
       },
     ]);
 
-    expect(prompt).toContain('Eligible articles in window: 2');
+    expect(prompt).not.toContain('Eligible articles in window:');
     expect(prompt).toContain('Articles included below: 2');
     expect(prompt).toContain('ID: read-hidden');
     expect(prompt).toContain('ID: unread');
@@ -82,8 +82,16 @@ describe('calm daily briefing prompt', () => {
     expect(articleRows.length).toBeLessThanOrEqual(
       WEEKLY_DIGEST_PROMPT_MAX_ARTICLES,
     );
-    expect(prompt).toContain('Eligible articles in window: 1500');
+    expect(prompt).not.toContain('Eligible articles in window:');
     expect(prompt).toContain(`Articles included below: ${articleRows.length}`);
+
+    const promptWithLargerEligibleCount = buildWeeklyDigestPromptResult(
+      'Nov 11',
+      'Nov 18',
+      articles,
+      2_500,
+    ).prompt;
+    expect(promptWithLargerEligibleCount).toBe(prompt);
   });
 
   it('strips embedded newlines from RSS metadata and returns exact includedArticleIds', () => {

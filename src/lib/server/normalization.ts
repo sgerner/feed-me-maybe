@@ -70,6 +70,7 @@ const NAMED_HTML_ENTITIES: Record<string, string> = {
 };
 
 export function decodeHtmlEntities(value: string): string {
+  if (!value.includes('&')) return value;
   return value.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (match, entity: string) => {
     const lower = entity.toLowerCase();
     if (lower in NAMED_HTML_ENTITIES) return NAMED_HTML_ENTITIES[lower];
@@ -89,103 +90,257 @@ export function decodeHtmlEntities(value: string): string {
   });
 }
 
-function findTagEnd(html: string, startIndex: number): number {
-  let quote: '"' | "'" | null = null;
-  for (let i = startIndex; i < html.length; i++) {
-    const ch = html[i];
-    if (quote) {
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '>') {
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+function isTagNameContinuation(code: number): boolean {
+  return (
+    isAsciiAlpha(code) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x2d ||
+    code === 0x5f ||
+    code === 0x3a
+  );
+}
+
+function isAsciiWhitespace(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0c ||
+    code === 0x0d
+  );
+}
+
+function matchesAsciiWord(
+  source: string,
+  offset: number,
+  lowerWord: string,
+): boolean {
+  if (offset + lowerWord.length > source.length) return false;
+  for (let i = 0; i < lowerWord.length; i++) {
+    if ((source.charCodeAt(offset + i) | 32) !== lowerWord.charCodeAt(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function findTagEnd(source: string, startIndex: number): number {
+  let quote = 0;
+  for (let i = startIndex; i < source.length; i++) {
+    const code = source.charCodeAt(i);
+    if (quote !== 0) {
+      if (code === quote) quote = 0;
+    } else if (code === 0x22 || code === 0x27) {
+      quote = code;
+    } else if (code === 0x3e) {
       return i;
     }
   }
   return -1;
 }
 
-function stripRawHtmlMarkup(value: string): string {
-  const source = value.replace(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, '$1');
-  const out: string[] = [];
-  let cursor = 0;
+function findRawTextCloseEnd(
+  source: string,
+  searchFrom: number,
+  tagName: 'script' | 'style',
+): number {
+  let pos = searchFrom;
+  while (pos < source.length) {
+    const closeIdx = source.indexOf('</', pos);
+    if (closeIdx === -1) return -1;
+    const nameStart = closeIdx + 2;
+    if (!matchesAsciiWord(source, nameStart, tagName)) {
+      pos = nameStart;
+      continue;
+    }
+    const afterName = nameStart + tagName.length;
+    if (
+      afterName < source.length &&
+      isTagNameContinuation(source.charCodeAt(afterName))
+    ) {
+      pos = afterName;
+      continue;
+    }
+    const closeEnd = findTagEnd(source, afterName);
+    return closeEnd === -1 ? -1 : closeEnd + 1;
+  }
+  return -1;
+}
 
-  while (cursor < source.length) {
-    const lt = source.indexOf('<', cursor);
-    if (lt === -1) {
-      out.push(source.slice(cursor));
+function isSelfClosingOpenTag(
+  source: string,
+  attrStart: number,
+  openEnd: number,
+): boolean {
+  let pos = openEnd - 1;
+  while (pos >= attrStart && isAsciiWhitespace(source.charCodeAt(pos))) {
+    pos--;
+  }
+  if (pos < attrStart || source.charCodeAt(pos) !== 0x2f) return false;
+  if (pos === attrStart) return true;
+  const prev = source.charCodeAt(pos - 1);
+  return isAsciiWhitespace(prev) || prev === 0x22 || prev === 0x27;
+}
+
+function unwrapCdataLinear(value: string): string {
+  let cdataStart = value.indexOf('<![CDATA[');
+  if (cdataStart === -1) return value;
+
+  const parts: string[] = [];
+  let cursor = 0;
+  while (cdataStart !== -1) {
+    if (cdataStart > cursor) parts.push(value.slice(cursor, cdataStart));
+    const contentStart = cdataStart + 9;
+    const cdataEnd = value.indexOf(']]>', contentStart);
+    if (cdataEnd === -1) {
+      parts.push(value.slice(contentStart));
+      cursor = value.length;
       break;
     }
+    parts.push(value.slice(contentStart, cdataEnd));
+    cursor = cdataEnd + 3;
+    cdataStart = value.indexOf('<![CDATA[', cursor);
+  }
+  if (cursor < value.length) parts.push(value.slice(cursor));
+  return parts.join('');
+}
 
-    if (lt > cursor) {
-      out.push(source.slice(cursor, lt));
-    }
+function stripRawHtmlMarkup(value: string): string {
+  const source = unwrapCdataLinear(value);
+  let firstLt = source.indexOf('<');
+  if (firstLt === -1) return source;
+
+  const chunks: string[] = [];
+  let textStart = 0;
+  let scanPos = firstLt;
+
+  while (scanPos < source.length) {
+    const lt = firstLt !== -1 ? firstLt : source.indexOf('<', scanPos);
+    firstLt = -1;
+    if (lt === -1 || lt + 1 >= source.length) break;
 
     if (source.startsWith('<!--', lt)) {
+      if (lt > textStart) chunks.push(source.slice(textStart, lt));
+      chunks.push(' ');
+      if (source.charCodeAt(lt + 4) === 0x3e) {
+        textStart = lt + 5;
+        scanPos = textStart;
+        continue;
+      }
+      if (
+        source.charCodeAt(lt + 4) === 0x2d &&
+        source.charCodeAt(lt + 5) === 0x3e
+      ) {
+        textStart = lt + 6;
+        scanPos = textStart;
+        continue;
+      }
       const commentEnd = source.indexOf('-->', lt + 4);
-      if (commentEnd !== -1) {
-        out.push(' ');
-        cursor = commentEnd + 3;
-        continue;
+      if (commentEnd === -1) {
+        textStart = source.length;
+        break;
       }
-      out.push('<');
-      cursor = lt + 1;
+      textStart = commentEnd + 3;
+      scanPos = textStart;
       continue;
     }
 
-    if (source.startsWith('<?', lt)) {
+    if (source.charCodeAt(lt + 1) === 0x3f) {
+      if (lt > textStart) chunks.push(source.slice(textStart, lt));
+      chunks.push(' ');
       const piEnd = source.indexOf('?>', lt + 2);
-      if (piEnd !== -1) {
-        out.push(' ');
-        cursor = piEnd + 2;
-        continue;
+      if (piEnd === -1) {
+        textStart = source.length;
+        break;
       }
-    }
-
-    const rawTextMatch = source.slice(lt).match(/^<(script|style)(?=[\s/>])/i);
-    if (rawTextMatch) {
-      const tagName = rawTextMatch[1].toLowerCase();
-      const attrStart = lt + rawTextMatch[0].length;
-      const openEnd = findTagEnd(source, attrStart);
-      if (openEnd === -1) {
-        out.push('<');
-        cursor = lt + 1;
-        continue;
-      }
-      out.push(' ');
-      if (/\/\s*$/.test(source.slice(attrStart, openEnd))) {
-        cursor = openEnd + 1;
-        continue;
-      }
-      const closeRe =
-        tagName === 'script' ? /<\/script(?=[\s/>])/gi : /<\/style(?=[\s/>])/gi;
-      closeRe.lastIndex = openEnd + 1;
-      const closeMatch = closeRe.exec(source);
-      if (closeMatch) {
-        const closeEnd = findTagEnd(
-          source,
-          closeMatch.index + closeMatch[0].length,
-        );
-        cursor = closeEnd === -1 ? source.length : closeEnd + 1;
-      } else {
-        cursor = source.length;
-      }
+      textStart = piEnd + 2;
+      scanPos = textStart;
       continue;
     }
 
-    if (/^<\/?[a-z!]/i.test(source.slice(lt, lt + 3))) {
-      const tagEnd = findTagEnd(source, lt + 1);
-      if (tagEnd !== -1) {
-        out.push(' ');
-        cursor = tagEnd + 1;
+    if (
+      matchesAsciiWord(source, lt + 1, 'script') &&
+      (lt + 7 >= source.length ||
+        !isTagNameContinuation(source.charCodeAt(lt + 7)))
+    ) {
+      if (lt > textStart) chunks.push(source.slice(textStart, lt));
+      chunks.push(' ');
+      const openEnd = findTagEnd(source, lt + 7);
+      if (openEnd === -1) {
+        textStart = source.length;
+        break;
+      }
+      if (isSelfClosingOpenTag(source, lt + 7, openEnd)) {
+        textStart = openEnd + 1;
+        scanPos = textStart;
         continue;
       }
+      const closeEnd = findRawTextCloseEnd(source, openEnd + 1, 'script');
+      if (closeEnd === -1) {
+        textStart = source.length;
+        break;
+      }
+      textStart = closeEnd;
+      scanPos = textStart;
+      continue;
     }
 
-    out.push('<');
-    cursor = lt + 1;
+    if (
+      matchesAsciiWord(source, lt + 1, 'style') &&
+      (lt + 6 >= source.length ||
+        !isTagNameContinuation(source.charCodeAt(lt + 6)))
+    ) {
+      if (lt > textStart) chunks.push(source.slice(textStart, lt));
+      chunks.push(' ');
+      const openEnd = findTagEnd(source, lt + 6);
+      if (openEnd === -1) {
+        textStart = source.length;
+        break;
+      }
+      if (isSelfClosingOpenTag(source, lt + 6, openEnd)) {
+        textStart = openEnd + 1;
+        scanPos = textStart;
+        continue;
+      }
+      const closeEnd = findRawTextCloseEnd(source, openEnd + 1, 'style');
+      if (closeEnd === -1) {
+        textStart = source.length;
+        break;
+      }
+      textStart = closeEnd;
+      scanPos = textStart;
+      continue;
+    }
+
+    const c1 = source.charCodeAt(lt + 1);
+    const isStartOrDecl = isAsciiAlpha(c1) || c1 === 0x21;
+    const isCloseTag = c1 === 0x2f && isAsciiAlpha(source.charCodeAt(lt + 2));
+    if (isStartOrDecl || isCloseTag) {
+      if (lt > textStart) chunks.push(source.slice(textStart, lt));
+      chunks.push(' ');
+      const gtSearchStart = isCloseTag ? lt + 3 : lt + 2;
+      const tagEnd = findTagEnd(source, gtSearchStart);
+      if (tagEnd === -1) {
+        textStart = source.length;
+        break;
+      }
+      textStart = tagEnd + 1;
+      scanPos = textStart;
+      continue;
+    }
+
+    scanPos = lt + 1;
   }
 
-  return out.join('');
+  if (textStart < source.length) {
+    chunks.push(source.slice(textStart));
+  }
+
+  return chunks.length === 1 ? chunks[0] : chunks.join('');
 }
 
 export function stripHtml(value: string): string {
