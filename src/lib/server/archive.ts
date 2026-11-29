@@ -33,14 +33,21 @@ export type ArchivedArticle = {
 };
 
 export class PublisherFetchError extends Error {
+  readonly retryable: boolean;
+  readonly status?: number;
+  readonly retryAt?: number;
+
   constructor(
     message: string,
-    readonly retryable: boolean,
-    readonly status?: number,
-    readonly retryAt?: number,
+    retryable: boolean,
+    status?: number,
+    retryAt?: number,
   ) {
     super(message);
     this.name = 'PublisherFetchError';
+    this.retryable = retryable;
+    this.status = status;
+    this.retryAt = retryAt;
   }
 }
 
