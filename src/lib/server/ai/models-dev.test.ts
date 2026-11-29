@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getModel, getProviders } from './models-dev';
+import { getProvider, getProviders } from './models-dev';
 
 describe('models.dev catalog compatibility', () => {
   afterEach(() => {
@@ -115,8 +115,12 @@ describe('models.dev catalog compatibility', () => {
       models: [{ id: 'gpt-compatible', temperature: false }],
     });
     expect(providers[1].baseUrl).toBe('https://api.deepseek.com/v1');
-    await expect(getModel('anthropic', 'claude')).resolves.toBeUndefined();
-    await expect(getModel('openai', 'embedding')).resolves.toBeUndefined();
-    await expect(getModel('openai', 'malformedLimit')).resolves.toBeUndefined();
+    await expect(getProvider('anthropic')).resolves.toBeUndefined();
+    const openai = await getProvider('openai');
+    expect(openai?.models.map((model) => model.id)).toEqual(['gpt-compatible']);
+    expect(openai?.models.find((m) => m.id === 'embedding')).toBeUndefined();
+    expect(
+      openai?.models.find((m) => m.id === 'malformedLimit'),
+    ).toBeUndefined();
   });
 });

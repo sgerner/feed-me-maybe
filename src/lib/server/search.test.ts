@@ -150,6 +150,78 @@ describe('personal search engine', () => {
     );
   });
 
+  it('filters unread matches by quoted category operators including spaces and escaped quotes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { buildUnreadSearchQuery } = await import('#lib/search-query.ts');
+    const { parseSearchQuery, searchArticles } = await import('./search');
+    const db = getDb();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-quoted-cat',
+      'https://example.com/quoted-cat.xml',
+      'Quoted Category Feed',
+      'Deep "Tech" Briefs',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, content, published_at, fetched_at,
+         read, saved, hidden, thumbs_down, heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'article-quoted-unread',
+      'feed-quoted-cat',
+      'https://example.com/quoted-unread',
+      'Unread deep tech story',
+      'Unread summary.',
+      'Unread content.',
+      now - 500,
+      now - 500,
+      0,
+      0,
+      0,
+      0,
+      75,
+      75,
+      now,
+      now,
+      'article-quoted-read',
+      'feed-quoted-cat',
+      'https://example.com/quoted-read',
+      'Read deep tech story',
+      'Read summary.',
+      'Read content.',
+      now - 600,
+      now - 600,
+      1,
+      0,
+      0,
+      0,
+      75,
+      75,
+      now,
+      now,
+    );
+
+    const query = buildUnreadSearchQuery('Deep "Tech" Briefs');
+    expect(query).toBe('category:"Deep ""Tech"" Briefs" is:unread');
+    expect(parseSearchQuery(query).filters).toEqual({
+      category: 'Deep "Tech" Briefs',
+      unread: true,
+    });
+
+    const result = searchArticles({ query, sort: 'relevance' });
+    expect(result.sort).toBe('relevance');
+    expect(result.total).toBe(1);
+    expect(result.articles.map((article) => article.id)).toEqual([
+      'article-quoted-unread',
+    ]);
+  });
+
   it('exposes hidden and rejected articles only through explicit state filters', async () => {
     const { searchArticles } = await import('./search');
     const hidden = searchArticles({
