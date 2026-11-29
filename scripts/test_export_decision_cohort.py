@@ -669,6 +669,75 @@ class TemporalExportTests(unittest.TestCase):
         self.assertNotIn("Boosted Source", cur_avoided)
         self.assertIn("Undone Boost Source", cur_avoided)
 
+    def test_training_reset_provenance_markers_respect_profile_snapshot(self) -> None:
+        self.connection.execute(
+            "INSERT INTO feeds (id, title, url, category) VALUES (?, ?, ?, ?)",
+            ("pre-reset-feed", "Pre Reset Source", "https://prereset.test/rss", "tech"),
+        )
+        self.connection.execute(
+            "INSERT INTO feeds (id, title, url, category) VALUES (?, ?, ?, ?)",
+            ("post-reset-feed", "Post Reset Source", "https://postreset.test/rss", "tech"),
+        )
+        hide_ts = self.cutoff - 5_000
+        self.connection.execute(
+            """INSERT INTO articles
+               (id, feed_id, url, title, author, summary, content, categories,
+                published_at, fetched_at, hidden)
+               VALUES ('reset-before-cutoff', 'pre-reset-feed', 'https://prereset.test/1',
+                       'Reset before cutoff', 'Writer', 's', 'c', '[]', ?, ?, 1)""",
+            (hide_ts - 1_000, hide_ts - 500),
+        )
+        self.connection.execute(
+            """INSERT INTO articles
+               (id, feed_id, url, title, author, summary, content, categories,
+                published_at, fetched_at, hidden)
+               VALUES ('reset-after-cutoff', 'post-reset-feed', 'https://postreset.test/1',
+                       'Reset after cutoff', 'Writer', 's', 'c', '[]', ?, ?, 1)""",
+            (hide_ts - 1_000, hide_ts - 500),
+        )
+        self.connection.execute(
+            "INSERT INTO user_interactions VALUES (?, ?, 'hide', ?, ?)",
+            (
+                "hide-reset-before",
+                "reset-before-cutoff",
+                hide_ts,
+                json.dumps({"training_reset_at": self.cutoff - 1_000}),
+            ),
+        )
+        self.connection.execute(
+            "INSERT INTO user_interactions VALUES (?, ?, 'hide', ?, ?)",
+            (
+                "hide-reset-after",
+                "reset-after-cutoff",
+                hide_ts,
+                json.dumps({"training_reset_at": self.cutoff + 50_000}),
+            ),
+        )
+        self._article("cur-unlabeled-after-reset", self.as_of - 1_000, "Fresh unlabeled card")
+        self.connection.commit()
+
+        temporal = self._export()
+        row = next(r for r in temporal["rows"] if r["id"] == "new-open")
+        temporal_avoided = {s["source"] for s in row["state"]["reader_profile"]["avoided_sources"]}
+        self.assertNotIn("Pre Reset Source", temporal_avoided)
+        self.assertIn("Post Reset Source", temporal_avoided)
+
+        current = exporter.export_cohort(
+            Namespace(
+                input=str(self.db_path),
+                profile="current",
+                cutoff="2026-09-22T00:00:00Z",
+                as_of=exporter.iso_timestamp(self.as_of),
+                max_per_label=40,
+                current_limit=80,
+            )
+        )
+        cur_avoided = {
+            s["source"] for s in current["rows"][0]["state"]["reader_profile"]["avoided_sources"]
+        }
+        self.assertNotIn("Pre Reset Source", cur_avoided)
+        self.assertNotIn("Post Reset Source", cur_avoided)
+
 
 class EvaluatorMetricTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for evaluator summary test")

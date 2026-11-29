@@ -414,6 +414,16 @@ def active_interaction_sql(alias: str, timestamp_ms: int) -> str:
         '$.undone_at') AS INTEGER) > {int(timestamp_ms)}, 1)"""
 
 
+def active_profile_interaction_sql(alias: str, timestamp_ms: int) -> str:
+    metadata = f"{alias}.metadata" if alias else "metadata"
+    safe_meta = f"CASE WHEN json_valid({metadata}) THEN {metadata} ELSE '{{}}' END"
+    return (
+        f"{active_interaction_sql(alias, timestamp_ms)} AND "
+        f"COALESCE(NULLIF(CAST(json_extract({safe_meta}, '$.training_reset_at') AS INTEGER), 0)"
+        f" > {int(timestamp_ms)}, 1)"
+    )
+
+
 def source_counts(
     connection: sqlite3.Connection,
     before_ms: int,
@@ -441,13 +451,13 @@ def source_counts(
             WHERE ui.interaction_type IN ('open', 'read', 'thumbs_up', 'boost', 'save')
               AND ui.timestamp {comparator} ?
               {current_pos_guard}
-              AND {active_interaction_sql("ui", before_ms)}
+              AND {active_profile_interaction_sql("ui", before_ms)}
               AND NOT EXISTS (
                 SELECT 1 FROM user_interactions ui_neg
                 WHERE ui_neg.article_id = a.id
                   AND ui_neg.interaction_type IN ('thumbs_down', 'hide')
                   AND ui_neg.timestamp {comparator} ?
-                  AND {active_interaction_sql("ui_neg", before_ms)}
+                  AND {active_profile_interaction_sql("ui_neg", before_ms)}
                   AND (ui_neg.interaction_type = 'thumbs_down' OR COALESCE(json_extract(
                        CASE WHEN json_valid(ui_neg.metadata) THEN ui_neg.metadata ELSE '{{}}' END,
                        '$.auto'), 0) = 0)
@@ -462,7 +472,7 @@ def source_counts(
             JOIN feeds f ON f.id = a.feed_id
             WHERE ui.interaction_type IN ('thumbs_down', 'hide') AND ui.timestamp {comparator} ?
               {current_neg_guard}
-              AND {active_interaction_sql("ui", before_ms)}
+              AND {active_profile_interaction_sql("ui", before_ms)}
               AND (ui.interaction_type = 'thumbs_down' OR COALESCE(json_extract(
                    CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{{}}' END,
                    '$.auto'), 0) = 0)
@@ -471,7 +481,7 @@ def source_counts(
                 WHERE ui_pos.article_id = a.id
                   AND ui_pos.interaction_type IN ('thumbs_up', 'boost')
                   AND ui_pos.timestamp {comparator} ?
-                  AND {active_interaction_sql("ui_pos", before_ms)}
+                  AND {active_profile_interaction_sql("ui_pos", before_ms)}
               )
             GROUP BY f.id ORDER BY interaction_count DESC, source ASC LIMIT 5""",
         (before_ms, before_ms),
@@ -559,7 +569,7 @@ def interaction_features(
               JOIN feeds f ON f.id = a.feed_id
               {ai_join}
               WHERE ui.timestamp < ?
-                AND {active_interaction_sql("ui", cutoff_ms)}
+                AND {active_profile_interaction_sql("ui", cutoff_ms)}
               ORDER BY ui.timestamp ASC, ui.rowid ASC"""
     params = (cutoff_ms, cutoff_ms) if ai_join else (cutoff_ms,)
     return connection.execute(sql, params).fetchall()
