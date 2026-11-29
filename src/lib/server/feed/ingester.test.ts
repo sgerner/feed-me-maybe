@@ -992,4 +992,211 @@ describe('feed ingester identity and duplicate handling', () => {
       },
     ]);
   });
+
+  it('deduplicates Atom entries whose href attributes contain XML-escaped utm_* parameters', async () => {
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const actualFetcher =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-atom-utm', 'https://example.com/atom.xml', 'rss', now, now);
+
+    const pollOneXml = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Atom Dedup</title>
+        <entry>
+          <id>urn:entry:poll-1</id>
+          <title>Shared Story</title>
+          <link href="https://example.com/story?id=7&amp;utm_source=atom&amp;utm_medium=feed&amp;lang=en"/>
+          <summary type="text/html">&lt;p&gt;Initial summary&lt;/p&gt;</summary>
+        </entry>
+      </feed>`;
+    const pollTwoXml = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Atom Dedup</title>
+        <entry>
+          <id>urn:entry:poll-2</id>
+          <title>Shared Story</title>
+          <link href="https://example.com/story?lang=en&amp;id=7&amp;utm_campaign=repost"/>
+          <summary type="application/xhtml+xml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Initial summary</p></div></summary>
+        </entry>
+      </feed>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(pollOneXml, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(pollTwoXml, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+    );
+    vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
+
+    try {
+      const first = await ingestFeed({ feedId: 'feed-atom-utm' });
+      expect(first.success).toBe(true);
+      expect(first.articlesNew).toBe(1);
+
+      const second = await ingestFeed({ feedId: 'feed-atom-utm' });
+      expect(second.success).toBe(true);
+      expect(second.articlesNew).toBe(0);
+
+      const rows = db
+        .prepare('SELECT url, summary FROM articles WHERE feed_id = ?')
+        .all('feed-atom-utm') as Array<{ url: string; summary: string }>;
+      expect(rows).toEqual([
+        {
+          url: 'https://example.com/story?id=7&lang=en',
+          summary: '<p>Initial summary</p>',
+        },
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+      dnsSpy.mockRestore();
+    }
+  });
+
+  it('commits RSS feeds with attributed or nested channel metadata without SQLite RangeError', async () => {
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const actualFetcher =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { fetchFeed } = await import('./fetcher');
+    const { commitFetchedFeedResult, ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, description, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-rss-meta',
+      'https://example.com/rss-meta.xml',
+      'Existing description',
+      'rss',
+      now,
+      now,
+    );
+
+    const attributedEmptyDescRss = `<?xml version="1.0" encoding="utf-8"?>
+      <rss version="2.0">
+        <channel>
+          <title xml:lang="en">Attributed RSS</title>
+          <description xml:lang="en"/>
+          <link href="https://example.com/site"/>
+          <item>
+            <guid>rss-meta-1</guid>
+            <title>First RSS Item</title>
+            <link>https://example.com/posts/1</link>
+          </item>
+        </channel>
+      </rss>`;
+    const nestedDescRss = `<?xml version="1.0" encoding="utf-8"?>
+      <rss version="2.0">
+        <channel>
+          <title><span>Nested</span> <b>Channel</b></title>
+          <description><p>Channel line one.</p><p>Channel line two.</p></description>
+          <item>
+            <guid>rss-meta-2</guid>
+            <title>Second RSS Item</title>
+            <link>https://example.com/posts/2</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(attributedEmptyDescRss, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(nestedDescRss, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        ),
+    );
+    vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
+
+    try {
+      const first = await ingestFeed({ feedId: 'feed-rss-meta' });
+      expect(first.success).toBe(true);
+      expect(first.articlesNew).toBe(1);
+      expect(
+        db
+          .prepare(
+            'SELECT title, description, site_url FROM feeds WHERE id = ?',
+          )
+          .get('feed-rss-meta'),
+      ).toEqual({
+        title: 'Attributed RSS',
+        description: 'Existing description',
+        site_url: 'https://example.com/site',
+      });
+
+      const second = await ingestFeed({ feedId: 'feed-rss-meta' });
+      expect(second.success).toBe(true);
+      expect(second.articlesNew).toBe(1);
+      expect(
+        db
+          .prepare('SELECT title, description FROM feeds WHERE id = ?')
+          .get('feed-rss-meta'),
+      ).toEqual({
+        title: 'Nested Channel',
+        description: 'Channel line one. Channel line two.',
+      });
+
+      // Defense-in-depth: direct commitFetchedFeedResult call with uncoerced xml2js objects
+      const direct = commitFetchedFeedResult({
+        feedId: 'feed-rss-meta',
+        fetchResult: {
+          success: true,
+          title: { span: ['Direct', 'Title'] } as unknown as string,
+          description: { $: { 'xml:lang': 'en' } } as unknown as string,
+          items: [
+            {
+              guid: 'rss-meta-3',
+              url: 'https://example.com/posts/3',
+              title: 'Third RSS Item',
+              categories: [],
+            },
+          ],
+        },
+      });
+      expect(direct.success).toBe(true);
+      expect(direct.articlesNew).toBe(1);
+      expect(
+        db
+          .prepare('SELECT title, description FROM feeds WHERE id = ?')
+          .get('feed-rss-meta'),
+      ).toEqual({
+        title: 'Direct Title',
+        description: 'Channel line one. Channel line two.',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      dnsSpy.mockRestore();
+    }
+  });
 });
