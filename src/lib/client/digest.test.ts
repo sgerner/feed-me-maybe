@@ -159,4 +159,22 @@ describe('client digest helpers', () => {
     tracker.abortAll();
     expect(thirtyDay.controller.signal.aborted).toBe(true);
   });
+
+  it('normalizes legacy cached activeFeeds entries with fallback feedIds and trimmed titles', () => {
+    const legacy = {
+      ...createEmptyDigest(1000),
+      activeFeeds: [
+        { feedId: 'feed-a', title: '  Engineering Blog  ', count: 2 },
+        { feedId: '', title: 'Engineering Blog', count: 1 },
+        { feedId: '   ', title: '   ', count: 1 },
+      ],
+    } as WeeklyDigestResult;
+
+    const normalized = briefingFromLegacy(legacy);
+    expect(normalized.activeFeeds).toEqual([
+      { feedId: 'feed-a', title: 'Engineering Blog', count: 2 },
+      { feedId: 'Engineering Blog-1', title: 'Engineering Blog', count: 1 },
+      { feedId: '   -2', title: 'Unknown Feed', count: 1 },
+    ]);
+  });
 });

@@ -35,11 +35,27 @@ export function createBriefingRequestSignal(
   };
 }
 
+export function formatFeedTitle(
+  value: string | null | undefined,
+  fallback = 'Unknown feed',
+): string {
+  return value?.trim() || fallback;
+}
+
 export function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
+  const activeFeeds = (data.activeFeeds || []).map((feed, index) => ({
+    ...feed,
+    title: formatFeedTitle(feed.title, 'Unknown Feed'),
+    feedId:
+      typeof feed.feedId === 'string' && feed.feedId.trim().length > 0
+        ? feed.feedId
+        : `${feed.title}-${index}`,
+  }));
   const synthesisStatus = inferDigestSynthesisStatus(data);
   if (data.briefing) {
     return {
       ...data,
+      activeFeeds,
       aiEnabled: Boolean(data.aiEnabled),
       aiGenerated: Boolean(data.aiGenerated),
       synthesisStatus,
@@ -47,6 +63,7 @@ export function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
   }
   return {
     ...data,
+    activeFeeds,
     aiEnabled: Boolean(data.aiEnabled),
     aiGenerated: Boolean(data.aiGenerated),
     synthesisStatus,
