@@ -538,11 +538,25 @@
   }
 
   /**
+   * @param {CachedDigest} item
+   * @returns {boolean}
+   */
+  function isAiDigestRecord(item) {
+    const payload = item && item.payload;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return false;
+    }
+    return payload.aiGenerated === true || payload.synthesisStatus === 'ai';
+  }
+
+  /**
    * @param {CachedDigest[]} digests
    */
   function renderDigest(digests) {
-    const rawPayload = digests.sort(
-      (left, right) => right.updatedAt - left.updatedAt,
+    const rawPayload = [...digests].sort(
+      (left, right) =>
+        Number(isAiDigestRecord(right)) - Number(isAiDigestRecord(left)) ||
+        right.updatedAt - left.updatedAt,
     )[0]?.payload;
     const digest =
       rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
