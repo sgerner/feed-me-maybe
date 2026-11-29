@@ -3,6 +3,10 @@
   import { getContext, onMount, tick, untrack } from 'svelte';
   import { goto, refreshAll } from '$app/navigation';
   import {
+    closeDisclosureMenu,
+    disclosureMenu,
+  } from '#lib/utils/disclosure-menu.ts';
+  import {
     canTriggerSingleKeyShortcut,
     getSingleKeyShortcutsEnabled,
     SHORTCUT_SHELL_CONTEXT_KEY,
@@ -20,6 +24,7 @@
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     executeArticleTriage,
@@ -345,14 +350,9 @@
     let task: Promise<void> | null = null;
     task = (async () => {
       try {
-        const signal =
-          typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-            ? AbortSignal.timeout(12_000)
-            : undefined;
-        const response = await fetch(
-          requestUrl,
-          signal ? { signal } : undefined,
-        );
+        const response = await fetch(requestUrl, {
+          signal: AbortSignal.timeout(12_000),
+        });
         if (!response.ok) {
           failedPrefetchKey = attemptKey;
           return;
@@ -563,11 +563,14 @@
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onCloseMenu: (menu) => {
         readerMoreOpen = false;
-        if (
+        const focusWasInside =
           typeof document !== 'undefined' &&
           menu instanceof Element &&
-          menu.contains(document.activeElement)
-        ) {
+          menu.contains(document.activeElement);
+        if (menu instanceof Element) {
+          closeDisclosureMenu(menu, { focusSummary: false });
+        }
+        if (focusWasInside) {
           shortcutShell?.focusMainContent();
         }
       },
@@ -1039,7 +1042,6 @@
 
   function handleReaderShortcut(event: ShortcutKeyEvent): boolean {
     if (!canTriggerSingleKeyShortcut(event)) return false;
-
     const hasOpenModal = Boolean(
       typeof document !== 'undefined' &&
       document.querySelector('dialog[open], [aria-modal="true"]'),
@@ -1119,12 +1121,6 @@
       return true;
     }
     return false;
-  }
-
-  function handleReaderWindowPointerDown(event: PointerEvent): void {
-    const target = event.target as Element | null;
-    if (target?.closest('[data-reader-more]')) return;
-    readerMoreOpen = false;
   }
 
   async function interact(type: InteractionType) {
@@ -1307,7 +1303,7 @@
           () => undefined,
         );
       }
-    } catch {
+    } catch (err) {
       // Revert on failure
       if (article.id === targetArticleId) {
         liked = prevLiked;
@@ -1318,7 +1314,9 @@
         read = prevRead;
       }
       markQueueArticleDismissed(targetArticleId, prevHidden || prevDisliked);
-      addToast('Action failed', 'error');
+      if (!isUnauthorizedError(err)) {
+        addToast('Action failed', 'error');
+      }
     } finally {
       pendingAction = null;
     }
@@ -1363,16 +1361,18 @@
       ) {
         read = result.after.read;
       }
-    } catch {
+    } catch (err) {
       if (article.id === targetArticleId) {
         read = prevRead;
       }
-      addToast(
-        prevRead
-          ? 'Could not mark article as unread'
-          : 'Could not mark article as read',
-        'error',
-      );
+      if (!isUnauthorizedError(err)) {
+        addToast(
+          prevRead
+            ? 'Could not mark article as unread'
+            : 'Could not mark article as read',
+          'error',
+        );
+      }
     } finally {
       pendingAction = null;
     }
@@ -1541,8 +1541,6 @@
 <svelte:head>
   <title>{article.title} · Feed Me Maybe</title>
 </svelte:head>
-
-<svelte:window onpointerdown={handleReaderWindowPointerDown} />
 
 <div
   class={isEmbeddedMode
@@ -2267,6 +2265,11 @@
       class="reader-bar-more"
       data-reader-more
       bind:open={readerMoreOpen}
+      use:disclosureMenu={{
+        onOpenChange: (open) => {
+          readerMoreOpen = open;
+        },
+      }}
     >
       <summary
         class="reader-bar-btn"

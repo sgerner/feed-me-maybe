@@ -458,26 +458,43 @@ describe('keyboard-shortcuts utilities', () => {
       expect(onCloseMenu).toHaveBeenCalledWith(openMenuEl);
       expect(onEscape).not.toHaveBeenCalled();
 
-      // 4. Target inside closed menu container still enforces menu guard on Escape
-      const closedMenuTarget = {
-        tagName: 'SUMMARY',
+      // 4. Target inside an open menu container still enforces menu guard on Escape
+      const openMenuTarget = {
+        tagName: 'BUTTON',
         closest: (selector: string) =>
           selector.includes('[data-reader-more]')
-            ? { tagName: 'DETAILS' }
+            ? { tagName: 'DETAILS', open: true }
             : null,
       };
       expect(
         dispatcher.handleKeydown(
-          createKeyEvent('Escape', { target: closedMenuTarget }),
+          createKeyEvent('Escape', { target: openMenuTarget }),
         ),
       ).toBe(false);
       expect(onEscape).not.toHaveBeenCalled();
 
-      // 5. With no modal or menu open, Escape exits reader even with shortcuts disabled
+      // 5. Summary inside a closed disclosure menu (open: false) allows second Escape to exit reader
+      const closedSummaryTarget = {
+        tagName: 'SUMMARY',
+        closest: (selector: string) =>
+          selector.includes('[data-reader-more]')
+            ? { tagName: 'DETAILS', open: false, getAttribute: () => null }
+            : null,
+      };
+      activeElement = closedSummaryTarget;
+      const exitFromSummaryEsc = createKeyEvent('Escape', {
+        target: closedSummaryTarget,
+      });
+      expect(dispatcher.handleKeydown(exitFromSummaryEsc)).toBe(true);
+      expect(exitFromSummaryEsc.preventDefault).toHaveBeenCalledOnce();
+      expect(onEscape).toHaveBeenCalledOnce();
+
+      // 6. With focus on main and no modal or menu open, Escape also exits reader with shortcuts disabled
+      activeElement = { tagName: 'MAIN' };
       const exitEsc = createKeyEvent('Escape');
       expect(dispatcher.handleKeydown(exitEsc)).toBe(true);
       expect(exitEsc.preventDefault).toHaveBeenCalledOnce();
-      expect(onEscape).toHaveBeenCalledOnce();
+      expect(onEscape).toHaveBeenCalledTimes(2);
     });
 
     it('maintains active view handler across overlapping mount and unmount lifecycles', () => {

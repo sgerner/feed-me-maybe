@@ -173,27 +173,35 @@ export function isModalTargetOrOpen(
   return false;
 }
 
+function isOpenOrMockMenuElement(value: unknown): boolean {
+  const menu = asElementLike(value);
+  if (!menu) return false;
+  if (menu.open === true) return true;
+  if (typeof menu.getAttribute === 'function') {
+    return menu.getAttribute('open') !== null;
+  }
+  return menu.open !== false;
+}
+
 function isMenuTargetOrOpen(
   target: unknown,
   doc: DocumentLike | null | undefined,
 ): boolean {
   const node = asElementLike(target);
-  if (
-    node &&
-    typeof node.closest === 'function' &&
-    node.closest(MENU_SELECTOR)
-  ) {
-    return true;
+  if (node && typeof node.closest === 'function') {
+    const targetMenu = node.closest(MENU_SELECTOR);
+    if (isOpenOrMockMenuElement(targetMenu)) {
+      return true;
+    }
   }
   if (!doc) return false;
 
   const activeElement = asElementLike(doc.activeElement);
-  if (
-    activeElement &&
-    typeof activeElement.closest === 'function' &&
-    activeElement.closest(MENU_SELECTOR)
-  ) {
-    return true;
+  if (activeElement && typeof activeElement.closest === 'function') {
+    const activeMenu = activeElement.closest(MENU_SELECTOR);
+    if (isOpenOrMockMenuElement(activeMenu)) {
+      return true;
+    }
   }
 
   return Boolean(
