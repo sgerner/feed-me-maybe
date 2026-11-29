@@ -43,11 +43,3 @@ export interface ArticleScore {
   signals: string[];
   explanation: string;
 }
-
-export interface MemoryUpdate {
-  addPositivePreferences: string[];
-  addNegativePreferences: string[];
-  strengthenExisting: string[];
-  weakenExisting: string[];
-  notes: string;
-}

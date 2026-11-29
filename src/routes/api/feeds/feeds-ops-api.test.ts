@@ -952,4 +952,338 @@ describe('feed settings, refresh, and batch APIs', () => {
       });
     }
   });
+
+  it('counts in-flight forced refreshes under alreadyActive and reuses active forced jobs across refresh endpoints', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: refreshOne, GET: getRefreshStatus } =
+      await import('./[id]/refresh/+server');
+    const { POST: refreshAllFeeds } = await import('./refresh/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?), (?, ?, 1, ?, ?)',
+    ).run(
+      'feed-active-force',
+      'https://active-force.example/rss',
+      now,
+      now,
+      'feed-idle-force',
+      'https://idle-force.example/rss',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+       VALUES ('active-forced-job', 'feed_fetch', 'processing', ?, 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-active-force', force: true }),
+      now - 1_000,
+      now - 1_000,
+    );
+
+    fetcherMocks.fetchFeed.mockResolvedValue({
+      success: true,
+      items: [],
+    });
+
+    const singleRes = await refreshOne(
+      requestEvent('POST', { force: true }, { id: 'feed-active-force' }),
+    );
+    expect(singleRes.status).toBe(202);
+    const singleBody = await singleRes.json();
+    expect(singleBody.queued).toBe(false);
+    expect(singleBody.job.id).toBe('active-forced-job');
+    expect(singleBody.job.status).toBe('processing');
+    expect(singleBody.health.activeJob.id).toBe('active-forced-job');
+
+    const allRes = await refreshAllFeeds(requestEvent('POST', { force: true }));
+    expect(allRes.status).toBe(200);
+    const allBody = await allRes.json();
+    expect(allBody).toMatchObject({
+      success: true,
+      queued: 1,
+      alreadyActive: 1,
+    });
+
+    // Wait for background runDueJobs on feed-idle-force to settle cleanly
+    await vi.waitFor(() => {
+      const idleJob = db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'feed_fetch' AND json_extract(payload, '$.feedId') = 'feed-idle-force'",
+        )
+        .get() as { status: string } | undefined;
+      expect(idleJob?.status).toBe('completed');
+    });
+
+    // GET /api/feeds/[id]/refresh matches health.activeJob even if a newer queued or completed row exists
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('newer-queued-job', 'feed_fetch', 'queued', ?, 0, 4, ?),
+              ('newest-completed-job', 'feed_fetch', 'completed', ?, 1, 4, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-active-force', force: true }),
+      now,
+      JSON.stringify({ feedId: 'feed-active-force', force: true }),
+      now + 1_000,
+    );
+
+    const statusRes = await getRefreshStatus({
+      locals: { sessionId: 'session-1' },
+      params: { id: 'feed-active-force' },
+      url: new URL('http://localhost/api/feeds/feed-active-force/refresh'),
+    } as never);
+    expect(statusRes.status).toBe(200);
+    const statusBody = await statusRes.json();
+    expect(statusBody.job.id).toBe('active-forced-job');
+    expect(statusBody.health.activeJob.id).toBe('active-forced-job');
+
+    // Explicit ?jobId= lookup still returns the requested job and 404s on unknown IDs
+    const byIdRes = await getRefreshStatus({
+      locals: { sessionId: 'session-1' },
+      params: { id: 'feed-active-force' },
+      url: new URL(
+        'http://localhost/api/feeds/feed-active-force/refresh?jobId=newer-queued-job',
+      ),
+    } as never);
+    expect(byIdRes.status).toBe(200);
+    expect((await byIdRes.json()).job.id).toBe('newer-queued-job');
+
+    const missingIdRes = await getRefreshStatus({
+      locals: { sessionId: 'session-1' },
+      params: { id: 'feed-active-force' },
+      url: new URL(
+        'http://localhost/api/feeds/feed-active-force/refresh?jobId=missing-job',
+      ),
+    } as never);
+    expect(missingIdRes.status).toBe(404);
+  });
+
+  it('supersedes active forced fetches on URL edit while reusing active forced fetches and updating retry proxy on use_proxy edit', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { GET: getRefreshStatus } = await import('./[id]/refresh/+server');
+    const { enqueueFeedFetch, getJob, getRetryDelayMs, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // 1. URL edit during an active forced fetch queues a supersedeProcessing successor
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-patch-forced-url',
+      'https://old-forced.example/rss',
+      'Old Forced',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+       VALUES ('forced-url-inflight', 'feed_fetch', 'processing', ?, 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-patch-forced-url', force: true }),
+      now,
+      now,
+    );
+
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://new-forced.example/rss',
+      title: 'New Forced',
+      items: [],
+    });
+
+    const urlPatchRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'https://new-forced.example/rss' },
+        { id: 'feed-patch-forced-url' },
+      ),
+    );
+    expect(urlPatchRes.status).toBe(200);
+
+    const urlQueued = db
+      .prepare(
+        "SELECT id, payload FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'feed-patch-forced-url'",
+      )
+      .all() as Array<{ id: string; payload: string }>;
+    expect(urlQueued).toHaveLength(1);
+    expect(JSON.parse(urlQueued[0].payload)).toMatchObject({
+      feedId: 'feed-patch-forced-url',
+      force: true,
+      supersedeProcessing: true,
+    });
+
+    // 2. use_proxy edit during an active forced fetch reuses the active job, and retry uses updated use_proxy
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue(
+      'https://proxy.example',
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, use_proxy, created_at, updated_at) VALUES (?, ?, ?, 1, 0, ?, ?)',
+    ).run(
+      'feed-patch-proxy',
+      'https://proxy-toggle.example/rss',
+      'Proxy Toggle',
+      now,
+      now,
+    );
+
+    let releaseProxyFetch!: () => void;
+    const proxyGate = new Promise<void>((resolve) => {
+      releaseProxyFetch = resolve;
+    });
+    const observedProxies: Array<string | undefined> = [];
+    fetcherMocks.fetchFeed
+      .mockImplementationOnce(async (_url, opts) => {
+        observedProxies.push(opts?.proxyBaseUrl);
+        await proxyGate;
+        return {
+          success: false,
+          items: [],
+          httpStatus: 503,
+          error: 'Direct fetch blocked',
+        };
+      })
+      .mockImplementationOnce(async (_url, opts) => {
+        observedProxies.push(opts?.proxyBaseUrl);
+        return {
+          success: true,
+          items: [],
+        };
+      });
+
+    const activeForced = enqueueFeedFetch('feed-patch-proxy', {
+      force: true,
+      now,
+    });
+    const initialRun = runDueJobs({ now, maxJobs: 1 });
+    await vi.waitFor(() => expect(observedProxies).toEqual([undefined]));
+
+    const proxyPatchRes = await PATCH(
+      requestEvent('PATCH', { use_proxy: true }, { id: 'feed-patch-proxy' }),
+    );
+    expect(proxyPatchRes.status).toBe(200);
+
+    // No duplicate queued job created while forced fetch is processing
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'feed-patch-proxy'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    releaseProxyFetch();
+    await initialRun;
+
+    expect(getJob(activeForced.id)).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+    });
+
+    // GET /api/feeds/[id]/refresh reports the same active retried job
+    const refreshCheck = await getRefreshStatus({
+      locals: { sessionId: 'session-1' },
+      params: { id: 'feed-patch-proxy' },
+      url: new URL('http://localhost/api/feeds/feed-patch-proxy/refresh'),
+    } as never);
+    const refreshCheckBody = await refreshCheck.json();
+    expect(refreshCheckBody.job.id).toBe(activeForced.id);
+    expect(refreshCheckBody.health.activeJob.id).toBe(activeForced.id);
+
+    // Retry reads updated use_proxy = 1
+    await runDueJobs({
+      now: Date.now() + getRetryDelayMs(1) + 5_000,
+      maxJobs: 1,
+    });
+    expect(observedProxies).toEqual([undefined, 'https://proxy.example']);
+    expect(getJob(activeForced.id)?.status).toBe('completed');
+  });
+
+  it('merges failed unforced poll 429 Retry-After onto POST /api/feeds/[id]/refresh successor and returns matching GET status', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: refreshOne, GET: getRefreshStatus } =
+      await import('./[id]/refresh/+server');
+    const { enqueueFeedFetch, getJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+    const retryAt = now + 600_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, error_count, created_at, updated_at) VALUES (?, ?, ?, 1, 0, ?, ?)',
+    ).run('feed-api-429', 'https://api429.example/rss', 'API 429', now, now);
+
+    let releasePoll!: () => void;
+    const pollGate = new Promise<void>((resolve) => {
+      releasePoll = resolve;
+    });
+    fetcherMocks.fetchFeed.mockImplementationOnce(async () => {
+      await pollGate;
+      return {
+        success: false,
+        items: [],
+        httpStatus: 429,
+        error: 'HTTP 429 Too Many Requests',
+        retryAt,
+      };
+    });
+
+    const bgPoll = enqueueFeedFetch('feed-api-429', { now });
+    const workerRun = runDueJobs({ now, maxJobs: 2 });
+    await vi.waitFor(() =>
+      expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1),
+    );
+
+    const postRes = await refreshOne(
+      requestEvent('POST', { force: true }, { id: 'feed-api-429' }),
+    );
+    expect(postRes.status).toBe(202);
+    const postBody = await postRes.json();
+    expect(postBody.queued).toBe(true);
+    const successorId = postBody.job.id as string;
+    expect(successorId).not.toBe(bgPoll.id);
+
+    releasePoll();
+    await workerRun;
+
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
+    expect(getJob(bgPoll.id)?.status).toBe('completed');
+
+    // Client syncFeed polling ?jobId=<successorId> observes the merged Retry-After schedule
+    const polledById = await getRefreshStatus({
+      locals: { sessionId: 'session-1' },
+      params: { id: 'feed-api-429' },
+      url: new URL(
+        `http://localhost/api/feeds/feed-api-429/refresh?jobId=${encodeURIComponent(successorId)}`,
+      ),
+    } as never);
+    expect(polledById.status).toBe(200);
+    const polledByIdBody = await polledById.json();
+    expect(polledByIdBody.job).toMatchObject({
+      id: successorId,
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: retryAt,
+      result: { retryAt },
+    });
+
+    // Unparameterized GET /api/feeds/[id]/refresh matches health.activeJob
+    const defaultGet = await getRefreshStatus({
+      locals: { sessionId: 'session-1' },
+      params: { id: 'feed-api-429' },
+      url: new URL('http://localhost/api/feeds/feed-api-429/refresh'),
+    } as never);
+    expect(defaultGet.status).toBe(200);
+    const defaultGetBody = await defaultGet.json();
+    expect(defaultGetBody.job.id).toBe(successorId);
+    expect(defaultGetBody.health.activeJob).toMatchObject({
+      id: successorId,
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: retryAt,
+    });
+  });
 });
