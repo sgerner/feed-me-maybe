@@ -1,13 +1,14 @@
 import {
   EMPTY_DIGEST,
+  inferDigestSynthesisStatus,
   type WeeklyDigestResult as WeeklyDigest,
 } from '#lib/digest-types.ts';
 
 /**
  * Upstream AI synthesis in `src/lib/server/ai/client.ts` enforces a 30-second
- * timeout (`AbortSignal.timeout(30_000)`). Give the client 45 seconds so
- * 15–30s completions and >30s server-side deterministic fallbacks both settle
- * cleanly before any client-side timeout fires.
+ * timeout. Give the client 45 seconds so 15–30s completions and >30s
+ * server-side deterministic fallbacks both settle cleanly before any
+ * client-side timeout fires.
  */
 export const BRIEFING_SERVER_SYNTHESIS_TIMEOUT_MS = 30_000;
 export const BRIEFING_CLIENT_TIMEOUT_MS = 45_000;
@@ -26,10 +27,7 @@ export function createBriefingRequestSignal(
     );
   }, timeoutMs);
 
-  const signal =
-    typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-      ? AbortSignal.any([controllerSignal, timeoutController.signal])
-      : controllerSignal;
+  const signal = AbortSignal.any([controllerSignal, timeoutController.signal]);
 
   return {
     signal,
@@ -38,17 +36,20 @@ export function createBriefingRequestSignal(
 }
 
 export function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
+  const synthesisStatus = inferDigestSynthesisStatus(data);
   if (data.briefing) {
     return {
       ...data,
       aiEnabled: Boolean(data.aiEnabled),
       aiGenerated: Boolean(data.aiGenerated),
+      synthesisStatus,
     };
   }
   return {
     ...data,
     aiEnabled: Boolean(data.aiEnabled),
     aiGenerated: Boolean(data.aiGenerated),
+    synthesisStatus,
     briefing: {
       headline: data.headline,
       summary: data.summary,
@@ -69,11 +70,21 @@ export function findMatchingCachedBriefing<T extends { payload: unknown }>(
   cached: readonly T[],
   selectedDays: number,
 ): T | undefined {
-  return cached.find((item) => {
-    if (!item?.payload || typeof item.payload !== 'object') return false;
-    const payload = item.payload as Partial<WeeklyDigest>;
-    return payload.windowDays === selectedDays;
-  });
+  return (
+    cached.find((item) => {
+      if (!item?.payload || typeof item.payload !== 'object') return false;
+      const payload = item.payload as Partial<WeeklyDigest>;
+      return (
+        payload.windowDays === selectedDays &&
+        (payload.aiGenerated === true || payload.synthesisStatus === 'ai')
+      );
+    }) ??
+    cached.find((item) => {
+      if (!item?.payload || typeof item.payload !== 'object') return false;
+      const payload = item.payload as Partial<WeeklyDigest>;
+      return payload.windowDays === selectedDays;
+    })
+  );
 }
 
 export type BriefingRequestTracker = {

@@ -48,12 +48,27 @@ describe('client digest helpers', () => {
         headline: 'Seven day cached briefing',
       } satisfies WeeklyDigestResult,
     };
-    const cachedThirtyDay = {
+    const cachedThirtyDayHeuristic = {
+      id: 'briefing-30-1500',
+      generatedAt: 1500,
+      payload: {
+        ...createEmptyDigest(1500),
+        windowDays: 30,
+        totalArticles: 3,
+        synthesisStatus: 'heuristic',
+        headline: 'Thirty day heuristic briefing',
+      } satisfies WeeklyDigestResult,
+    };
+    const cachedThirtyDayAi = {
       id: 'briefing-30-2000',
       generatedAt: 2000,
       payload: {
         ...createEmptyDigest(2000),
         windowDays: 30,
+        totalArticles: 3,
+        aiEnabled: true,
+        aiGenerated: true,
+        synthesisStatus: 'ai',
         headline: 'Thirty day cached briefing',
       } satisfies WeeklyDigestResult,
     };
@@ -61,10 +76,19 @@ describe('client digest helpers', () => {
     // Failed 30-day load with only a 7-day offline cache entry must NOT return the 7-day entry
     expect(findMatchingCachedBriefing([cachedSevenDay], 30)).toBeUndefined();
 
-    // Matching 30-day cache entry is returned when present
+    // Matching 30-day cache entry is returned when present, preferring AI synthesis over heuristic fallback
     expect(
-      findMatchingCachedBriefing([cachedSevenDay, cachedThirtyDay], 30),
-    ).toBe(cachedThirtyDay);
+      findMatchingCachedBriefing(
+        [cachedSevenDay, cachedThirtyDayHeuristic],
+        30,
+      ),
+    ).toBe(cachedThirtyDayHeuristic);
+    expect(
+      findMatchingCachedBriefing(
+        [cachedSevenDay, cachedThirtyDayHeuristic, cachedThirtyDayAi],
+        30,
+      ),
+    ).toBe(cachedThirtyDayAi);
   });
 
   it('keeps selected 30-day window and surfaces error when a 30-day load fails with only a 7-day offline cache', async () => {
