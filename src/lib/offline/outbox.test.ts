@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const memory = vi.hoisted(() => {
   const stores = new Map<string, Map<string, unknown>>();
@@ -69,6 +69,7 @@ import {
   getOfflineMutations,
   getOfflineSyncStatus,
   installOfflineSync,
+  replayOfflineMutations,
   requeueBlockedMutations,
   replayMutationBatch,
   retryBlockedOfflineMutations,
@@ -100,7 +101,44 @@ function mutation(
 }
 
 describe('offline mutation outbox', () => {
-  beforeEach(() => memory.reset());
+  beforeEach(() => {
+    memory.reset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('attaches a 15s AbortSignal.timeout when replaying scoped outbox mutations', async () => {
+    const queued = mutation(1, 'article-1', 'save');
+    memory.stores.get('outbox')!.set(queued.id, queued);
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      return new Response(null, { status: 200 });
+    });
+
+    const result = await replayOfflineMutations('test-user', {
+      fetchImpl,
+      now: 10,
+    });
+
+    expect(result).toMatchObject({
+      state: 'idle',
+      synced: 1,
+      remaining: 0,
+    });
+    expect(timeoutSpy).toHaveBeenCalledOnce();
+    expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+    expect(fetchImpl).toHaveBeenCalledWith(
+      '/api/interactions',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        signal: timeoutSpy.mock.results[0]?.value,
+      }),
+    );
+  });
 
   it('preserves FIFO order across articles', async () => {
     const sent: string[] = [];
