@@ -5,6 +5,7 @@ import {
   type FeedFormat,
   type FetchResult,
 } from '#lib/server/feed/fetcher.ts';
+import { coerceText } from '#lib/server/normalization.ts';
 import {
   fetchRedditSource,
   isRedditUrl,
@@ -550,12 +551,12 @@ const GENERIC_FEED_FORMAT_LABEL =
   /^(?:rss(?:\s*2(?:\.0)?)?|atom(?:\s*1(?:\.0)?)?|json(?:\s*feed)?|xml|feed)$/i;
 
 function resolveDiscoveredCandidateTitle(
-  linkTitle: string | undefined,
-  feedTitle: string | undefined,
+  linkTitle: unknown,
+  feedTitle: unknown,
   fallbackUrl: string,
 ): string {
-  const trimmedLinkTitle = linkTitle?.trim() || '';
-  const trimmedFeedTitle = feedTitle?.trim() || '';
+  const trimmedLinkTitle = coerceText(linkTitle);
+  const trimmedFeedTitle = coerceText(feedTitle);
   if (trimmedLinkTitle && !GENERIC_FEED_FORMAT_LABEL.test(trimmedLinkTitle)) {
     return trimmedLinkTitle;
   }
@@ -707,27 +708,29 @@ export async function discoverAndValidateFeedSource(input: {
         type: entry.format,
         mimeType: entry.mimeType,
         siteUrl: entry.fetchResult.link,
-        description: entry.fetchResult.description,
+        description: coerceText(entry.fetchResult.description) || undefined,
         fetchResult: entry.fetchResult,
       });
     }
   } else {
     const normalizedCandidateUrl = normalizeFeedUrl(result.subscriptionUrl);
     const format = result.format ?? 'rss';
+    const coercedTitle = coerceText(result.title);
     candidates = [
       {
         url: normalizedCandidateUrl,
-        title: result.title?.trim() || normalizedCandidateUrl,
+        title: coercedTitle || normalizedCandidateUrl,
         format,
         type: format,
         siteUrl: result.link,
-        description: result.description,
+        description: coerceText(result.description) || undefined,
         fetchResult: result,
       },
     ];
   }
 
   const primary = candidates[0];
+  const primaryFeedTitle = coerceText(primary.fetchResult.title);
   return {
     ok: true,
     sourceType: 'rss',
@@ -737,8 +740,7 @@ export async function discoverAndValidateFeedSource(input: {
     autoEnabledProxy,
     fetchResult: primary.fetchResult,
     defaultTitle:
-      primary.fetchResult.title ||
-      (primary.title !== primary.url ? primary.title : ''),
+      primaryFeedTitle || (primary.title !== primary.url ? primary.title : ''),
     format: primary.format,
     candidates,
   };
