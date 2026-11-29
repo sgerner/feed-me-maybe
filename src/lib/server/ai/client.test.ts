@@ -34,9 +34,9 @@ describe('AI provider network restrictions', () => {
       model: 'test-model',
     });
 
-    await expect(client.summarizeArticle('article text')).rejects.toMatchObject(
-      { code: 'private_network' },
-    );
+    await expect(
+      client.completeChat('System.', 'article text'),
+    ).rejects.toMatchObject({ code: 'private_network' });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -54,9 +54,9 @@ describe('AI provider network restrictions', () => {
       model: 'test-model',
     });
 
-    await expect(client.summarizeArticle('article text')).rejects.toMatchObject(
-      { code: 'too_many_redirects' },
-    );
+    await expect(
+      client.completeChat('System.', 'article text'),
+    ).rejects.toMatchObject({ code: 'too_many_redirects' });
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ redirect: 'manual' });
   });
@@ -78,7 +78,7 @@ describe('AI provider network restrictions', () => {
     });
     const before = Date.now();
     const error = await client
-      .summarizeArticle('article text')
+      .completeChat('System.', 'article text')
       .catch((error) => error);
     expect(error.retryAt).toBeGreaterThanOrEqual(before + 90_000);
     expect(error.retryAt).toBeLessThanOrEqual(Date.now() + 90_000);
@@ -181,7 +181,7 @@ describe('AI provider network restrictions', () => {
       supportsTemperature: false,
     });
 
-    await client.summarizeArticle('article text');
+    await client.completeChat('System.', 'article text');
     const request = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
     expect(request).not.toHaveProperty('temperature');
   });
@@ -228,7 +228,9 @@ describe('AI provider network restrictions', () => {
       model: 'test',
     });
 
-    const authErr = await client.summarizeArticle('hello').catch((e) => e);
+    const authErr = await client
+      .completeChat('System.', 'hello')
+      .catch((e) => e);
     expect(authErr.message).not.toContain('secret-api-key-123');
     expect(authErr.message).not.toContain('sk-abcdefgh123');
     expect(authErr.message).toContain('[REDACTED]');
@@ -285,7 +287,7 @@ describe('AI provider network restrictions', () => {
     });
   });
 
-  it('filters typed thinking/reasoning parts and strips <think> blocks in analyzeArticleWithMeta and summarizeArticle', async () => {
+  it('filters typed thinking/reasoning parts and strips <think> blocks in analyzeArticleWithMeta and completeChat', async () => {
     vi.stubGlobal(
       'fetch',
       vi
@@ -353,7 +355,7 @@ describe('AI provider network restrictions', () => {
     expect(analyzed.analysis.summary).toContain('const x = { a: 1 };');
     expect(analyzed.analysis.summary).not.toContain('Internal draft');
 
-    const summary = await client.summarizeArticle('Long article text');
+    const summary = await client.completeChat('System.', 'Long article text');
     expect(summary).toBe(
       'Clean two-sentence summary without reasoning traces.',
     );
@@ -497,7 +499,7 @@ describe('AI provider network restrictions', () => {
     expect(rateErr.retryAt).toBe(resetEpochMs);
     expect(rateErr.message).not.toContain('my-custom-secret');
 
-    await expect(client.summarizeArticle('ok')).resolves.toBe(
+    await expect(client.completeChat('System.', 'ok')).resolves.toBe(
       'Normal summary.',
     );
   });
@@ -552,7 +554,7 @@ describe('AI provider network restrictions', () => {
     expect(refusalErr.message).toContain('[REDACTED]');
 
     const filterErr = await client
-      .summarizeArticle('Filtered content')
+      .completeChat('System.', 'Filtered content')
       .catch((e) => e);
     expect(filterErr).toBeInstanceOf(AiRefusalError);
     expect(filterErr).not.toBeInstanceOf(ProviderHttpError);

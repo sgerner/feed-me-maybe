@@ -83,6 +83,7 @@ function isPwaAssetPath(pathname: string): boolean {
     pathname === '/service-worker.js' ||
     pathname === '/offline' ||
     pathname === '/offline.html' ||
+    pathname === '/offline.js' ||
     /^\/workbox-[\w.-]+\.js$/.test(pathname)
   );
 }
