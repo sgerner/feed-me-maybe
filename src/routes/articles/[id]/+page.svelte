@@ -12,6 +12,7 @@
     normalizeFragmentHref,
     normalizeUserContentId,
     renderContent,
+    resolveReaderAnchorFocusTarget,
     shouldToggleReaderOutline,
     type ReaderHeading,
   } from '#lib/utils/format.ts';
@@ -109,6 +110,8 @@
   let outlineHeadings = $state<ReaderHeading[]>([]);
   let outlineOpen = $state(true);
   let activeHeadingId = $state('');
+  let readerOutlineButton = $state<HTMLButtonElement | null>(null);
+  let readerOutlineList = $state<HTMLOListElement | null>(null);
   let loadFullTextController: AbortController | null = null;
   let activeArticleId = '';
   let restoringScroll = false;
@@ -775,6 +778,16 @@
     activeHeadingId = current;
   }
 
+  function openClosedDetailsAncestors(startEl: Element | null): void {
+    let ancestor = startEl?.parentElement ?? null;
+    while (ancestor && ancestor !== readerArticleEl) {
+      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
+        ancestor.open = true;
+      }
+      ancestor = ancestor.parentElement;
+    }
+  }
+
   function scrollToReaderAnchor(rawId: string): boolean {
     if (typeof document === 'undefined' || !readerArticleEl) return false;
     const normalizedId = normalizeUserContentId(rawId);
@@ -785,12 +798,10 @@
     );
     if (!targetEl) return false;
 
-    let ancestor = targetEl.parentElement;
-    while (ancestor && ancestor !== readerArticleEl) {
-      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
-        ancestor.open = true;
-      }
-      ancestor = ancestor.parentElement;
+    openClosedDetailsAncestors(targetEl);
+    const focusEl = resolveReaderAnchorFocusTarget(targetEl, readerArticleEl);
+    if (focusEl !== targetEl) {
+      openClosedDetailsAncestors(focusEl);
     }
 
     const main = document.querySelector<HTMLElement>('#main-content, main');
@@ -801,26 +812,30 @@
 
     if (main) {
       const mainRect = main.getBoundingClientRect();
-      const targetRect = targetEl.getBoundingClientRect();
+      const focusRect = focusEl.getBoundingClientRect();
       const scrollMarginTop =
-        Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) || 40;
+        Number.parseFloat(getComputedStyle(focusEl).scrollMarginTop) ||
+        Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) ||
+        40;
       const nextTop = Math.max(
         0,
-        main.scrollTop + (targetRect.top - mainRect.top) - scrollMarginTop,
+        main.scrollTop + (focusRect.top - mainRect.top) - scrollMarginTop,
       );
       main.scrollTo({ top: nextTop, behavior });
     } else {
-      targetEl.scrollIntoView({ behavior, block: 'start' });
+      focusEl.scrollIntoView({ behavior, block: 'start' });
     }
 
     if (outlineHeadings.some((heading) => heading.id === normalizedId)) {
       activeHeadingId = normalizedId;
+    } else if (
+      focusEl.id &&
+      outlineHeadings.some((heading) => heading.id === focusEl.id)
+    ) {
+      activeHeadingId = focusEl.id;
     }
 
-    if (!targetEl.hasAttribute('tabindex')) {
-      targetEl.setAttribute('tabindex', '-1');
-    }
-    targetEl.focus({ preventScroll: true });
+    focusEl.focus({ preventScroll: true });
     return true;
   }
 
@@ -1036,6 +1051,13 @@
       })
     ) {
       event.preventDefault();
+      if (
+        outlineOpen &&
+        document.activeElement &&
+        readerOutlineList?.contains(document.activeElement)
+      ) {
+        readerOutlineButton?.focus();
+      }
       outlineOpen = !outlineOpen;
       return;
     }
@@ -1736,6 +1758,7 @@
             style="background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
           >
             <button
+              bind:this={readerOutlineButton}
               type="button"
               class="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs font-semibold tracking-wide transition-colors hover:bg-white/[0.03]"
               style="color: var(--color-surface-200);"
@@ -1774,6 +1797,7 @@
               </span>
               <span class="flex items-center gap-2">
                 <kbd
+                  aria-hidden="true"
                   class="hidden rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[11px] font-normal text-surface-300 sm:inline-block"
                   title="Press [ to toggle table of contents">[</kbd
                 >
@@ -1799,6 +1823,7 @@
 
             {#if outlineOpen}
               <ol
+                bind:this={readerOutlineList}
                 id="reader-outline-list"
                 class="max-h-60 overflow-y-auto border-t px-2 py-2 text-sm"
                 style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
