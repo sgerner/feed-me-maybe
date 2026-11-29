@@ -92,7 +92,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
            f.category as feed_category,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
-           am.summary as ai_summary, am.topics, am.content_type, am.explanation
+           am.summary as ai_summary
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
     LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
@@ -229,7 +229,6 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     article,
     neighbors,
     returnPath,
-    proxyBaseUrl: getConfiguredProxyBaseUrl() || null,
     archiveFailed,
     markedReadOnOpen,
   };

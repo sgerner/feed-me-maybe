@@ -346,7 +346,7 @@
         ) {
           replaceState(target, {});
         } else {
-          await goto(target, { replaceState: true, reset: false });
+          await goto(target, { replace: true, reset: false });
         }
       } catch {
         // Ignore URL sync errors when client navigation is interrupted.
