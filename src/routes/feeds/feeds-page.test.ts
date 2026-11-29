@@ -87,6 +87,7 @@ describe('/feeds +page.server load', () => {
     } as Parameters<typeof load>[0])) as {
       feeds: Array<{
         id: string;
+        enabled: number;
         poll_suspended_reason: string | null;
         last_http_status: number | null;
         redirected_from_url: string | null;
@@ -94,11 +95,11 @@ describe('/feeds +page.server load', () => {
         unread_count: number;
         health_status: string;
       }>;
-      totalUnread: number;
     };
 
     const active = data.feeds.find((f) => f.id === 'f-active')!;
     expect(active).toMatchObject({
+      enabled: 1,
       poll_suspended_reason: null,
       last_http_status: 200,
       redirected_from_url: 'https://old.example/rss',
@@ -109,6 +110,7 @@ describe('/feeds +page.server load', () => {
 
     const retired = data.feeds.find((f) => f.id === 'f-410')!;
     expect(retired).toMatchObject({
+      enabled: 1,
       poll_suspended_reason: 'gone_410',
       last_http_status: 410,
       redirected_from_url: null,
@@ -118,7 +120,12 @@ describe('/feeds +page.server load', () => {
     });
 
     // Suspended feed retains enabled=1 so its unread story counts toward totalUnread, while user-paused (enabled=0) does not
-    expect(data.totalUnread).toBe(2);
+    const totalUnread = data.feeds.reduce(
+      (sum, feed) =>
+        feed.enabled ? sum + Number(feed.unread_count || 0) : sum,
+      0,
+    );
+    expect(totalUnread).toBe(2);
   });
 });
 
@@ -136,13 +143,11 @@ type TestFeed = {
   last_fetch_status?: string | null;
   last_fetch_at?: number | null;
   last_error?: string | null;
-  poll_interval_mins?: number | null;
   health_status?: string;
   health_stale?: boolean;
   unread_count: number;
   saved_count?: number;
   visible_count: number;
-  article_count: number;
   last_published_at?: number | null;
 };
 
@@ -356,7 +361,6 @@ function sampleFeeds(
       unread_count: 4,
       saved_count: 0,
       visible_count: 10,
-      article_count: 10,
     },
     {
       id: 'feed-2',
@@ -369,7 +373,6 @@ function sampleFeeds(
       unread_count: 2,
       saved_count: 3,
       visible_count: 8,
-      article_count: 8,
     },
   ];
 
@@ -385,7 +388,6 @@ function sampleFeeds(
     unread_count: item.unread_count ?? 1,
     saved_count: item.saved_count ?? 0,
     visible_count: item.visible_count ?? 5,
-    article_count: item.article_count ?? 5,
   }));
 }
 
@@ -584,7 +586,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const target = document.getElementById('app') as HTMLElement;
     mountedInstance = svelteClient.mount(FeedsPageComponent, {
       target,
-      props: { data: { feeds, totalUnread: 6 } },
+      props: { data: { feeds } },
       context: new Map([['openAddFeed', mocks.openAddFeed]]),
     });
     svelteClient.flushSync();

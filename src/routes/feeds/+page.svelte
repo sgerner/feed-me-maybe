@@ -24,13 +24,11 @@
     last_fetch_status?: string | null;
     last_fetch_at?: number | null;
     last_error?: string | null;
-    poll_interval_mins?: number | null;
     health_status?: string;
     health_stale?: boolean;
     unread_count: number;
     saved_count?: number;
     visible_count: number;
-    article_count: number;
     last_published_at?: number | null;
   };
 
@@ -44,7 +42,7 @@
     { value: 'last_sync', label: 'Last sync' },
   ];
 
-  let { data }: { data: { feeds: Feed[]; totalUnread?: number } } = $props();
+  let { data }: { data: { feeds: Feed[] } } = $props();
   let query = $state('');
   let statusFilter = $state<StatusFilter>('all');
   let sortBy = $state<FeedSort>('category');
