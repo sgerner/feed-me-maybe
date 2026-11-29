@@ -12,6 +12,7 @@ import {
 } from '#lib/server/feed-management.ts';
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
+import { coerceText } from '#lib/server/normalization.ts';
 import { validateCssSelector } from '#lib/server/archive.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import { isRedditUrl } from '#lib/server/sources/reddit.ts';
@@ -276,8 +277,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         resolvedAutoEnabledProxy = cachedCandidate.autoEnabledProxy;
         resolvedUseProxy = cachedCandidate.useProxy;
         resolvedTitle = cachedCandidate.hasStreamTitle
-          ? cachedCandidate.title
-          : cachedCandidate.fetchResult.title;
+          ? coerceText(cachedCandidate.title)
+          : coerceText(cachedCandidate.fetchResult.title);
         protectStreamTitle = cachedCandidate.hasStreamTitle;
       } else {
         const discovered = await discoverAndValidateFeedSource({
@@ -339,6 +340,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         resolvedAutoEnabledProxy = discovered.autoEnabledProxy;
         resolvedUseProxy = discovered.useProxy;
 
+        const discoveredFeedTitle = coerceText(discovered.fetchResult.title);
         if (
           discoveryToken &&
           candidateTitle &&
@@ -347,13 +349,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         ) {
           resolvedTitle = candidateTitle;
           protectStreamTitle =
-            candidateTitle !== (discovered.fetchResult.title?.trim() || '') ||
+            candidateTitle !== discoveredFeedTitle ||
             Boolean(discovered.candidates[0]?.hasStreamTitle);
         } else if (discovered.candidates[0]?.hasStreamTitle) {
-          resolvedTitle = discovered.candidates[0].title;
+          resolvedTitle = coerceText(discovered.candidates[0].title);
           protectStreamTitle = true;
         } else {
-          resolvedTitle = discovered.fetchResult.title;
+          resolvedTitle = discoveredFeedTitle;
           protectStreamTitle = false;
         }
       }
@@ -377,14 +379,15 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         if (resolvedSourceType === 'rss') {
           updates.push('description = ?', 'site_url = ?', 'icon_url = ?');
           values.push(
-            resolvedFetchResult.description ?? '',
+            coerceText(resolvedFetchResult.description),
             resolvedFetchResult.link ?? '',
             resolvedFetchResult.imageUrl ?? '',
           );
         }
-        if (!nextCustomTitle && resolvedTitle) {
+        const coercedResolvedTitle = coerceText(resolvedTitle);
+        if (!nextCustomTitle && coercedResolvedTitle) {
           updates.push('title = ?');
-          values.push(resolvedTitle);
+          values.push(coercedResolvedTitle);
           if (protectStreamTitle && !explicitTitleCleared) {
             nextCustomTitle = true;
             if (customTitleUpdateIndex >= 0) {

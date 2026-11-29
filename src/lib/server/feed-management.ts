@@ -5,6 +5,7 @@ import {
   type FeedFormat,
   type FetchResult,
 } from '#lib/server/feed/fetcher.ts';
+import { coerceText } from '#lib/server/normalization.ts';
 import {
   fetchRedditSource,
   isRedditUrl,
@@ -560,12 +561,12 @@ export function isGenericFeedFormatLabel(value: string): boolean {
 }
 
 function resolveDiscoveredCandidateTitle(
-  linkTitle: string | undefined,
-  feedTitle: string | undefined,
+  linkTitle: unknown,
+  feedTitle: unknown,
   fallbackUrl: string,
 ): { title: string; hasStreamTitle: boolean } {
-  const trimmedLinkTitle = linkTitle?.trim() || '';
-  const trimmedFeedTitle = feedTitle?.trim() || '';
+  const trimmedLinkTitle = coerceText(linkTitle);
+  const trimmedFeedTitle = coerceText(feedTitle);
   if (trimmedLinkTitle && !GENERIC_FEED_FORMAT_LABEL.test(trimmedLinkTitle)) {
     return {
       title: trimmedLinkTitle,
@@ -834,7 +835,7 @@ export async function discoverAndValidateFeedSource(input: {
         type: entry.format,
         mimeType: entry.mimeType,
         siteUrl: entry.fetchResult.link,
-        description: entry.fetchResult.description,
+        description: coerceText(entry.fetchResult.description) || undefined,
         useProxy: Boolean(useProxy || entry.useProxy),
         autoEnabledProxy: Boolean(autoEnabledProxy || entry.autoEnabledProxy),
         hasStreamTitle: resolvedTitle.hasStreamTitle,
@@ -844,14 +845,15 @@ export async function discoverAndValidateFeedSource(input: {
   } else {
     const normalizedCandidateUrl = normalizeFeedUrl(result.subscriptionUrl);
     const format = result.format ?? 'rss';
+    const coercedTitle = coerceText(result.title);
     candidates = [
       {
         url: normalizedCandidateUrl,
-        title: result.title?.trim() || normalizedCandidateUrl,
+        title: coercedTitle || normalizedCandidateUrl,
         format,
         type: format,
         siteUrl: result.link,
-        description: result.description,
+        description: coerceText(result.description) || undefined,
         useProxy,
         autoEnabledProxy,
         hasStreamTitle: false,
@@ -861,6 +863,7 @@ export async function discoverAndValidateFeedSource(input: {
   }
 
   const primary = candidates[0];
+  const primaryFeedTitle = coerceText(primary.fetchResult.title);
   return {
     ok: true,
     sourceType: 'rss',
@@ -871,7 +874,7 @@ export async function discoverAndValidateFeedSource(input: {
     fetchResult: primary.fetchResult,
     defaultTitle: primary.hasStreamTitle
       ? primary.title
-      : primary.fetchResult.title ||
+      : primaryFeedTitle ||
         (primary.title !== primary.url ? primary.title : ''),
     format: primary.format,
     candidates,

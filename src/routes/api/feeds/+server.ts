@@ -17,6 +17,7 @@ import {
   isGenericFeedFormatLabel,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
+import { coerceText } from '#lib/server/normalization.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import crypto from 'node:crypto';
 
@@ -192,10 +193,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
     if (!title) {
       title = cachedCandidate.hasStreamTitle
-        ? cachedCandidate.title
-        : cachedCandidate.fetchResult.title ||
+        ? coerceText(cachedCandidate.title)
+        : coerceText(cachedCandidate.fetchResult.title) ||
           (cachedCandidate.title !== cachedCandidate.url
-            ? cachedCandidate.title
+            ? coerceText(cachedCandidate.title)
             : '');
       isCustomTitle = cachedCandidate.hasStreamTitle;
     }
@@ -275,6 +276,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     fetchResult = discovered.fetchResult;
 
     if (!title) {
+      const coercedFetchTitle = coerceText(fetchResult.title);
       if (
         discoveryToken &&
         candidateTitle &&
@@ -283,14 +285,18 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       ) {
         title = candidateTitle;
         isCustomTitle =
-          candidateTitle !== (fetchResult.title?.trim() || '') ||
+          candidateTitle !== coercedFetchTitle ||
           Boolean(discovered.candidates[0]?.hasStreamTitle);
       } else {
-        title = discovered.defaultTitle;
+        title = discovered.candidates[0]?.hasStreamTitle
+          ? coerceText(discovered.defaultTitle)
+          : coercedFetchTitle || coerceText(discovered.defaultTitle);
         isCustomTitle = Boolean(discovered.candidates[0]?.hasStreamTitle);
       }
     }
   }
+
+  const feedDescription = coerceText(fetchResult.description);
 
   try {
     db.transaction(() => {
@@ -305,9 +311,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       ).run(
         id,
         normalizedUrl,
-        title || '',
+        coerceText(title),
         isCustomTitle ? 1 : 0,
-        fetchResult.description || '',
+        feedDescription,
         fetchResult.link || '',
         fetchResult.imageUrl || '',
         category || '',
