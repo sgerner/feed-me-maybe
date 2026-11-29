@@ -1922,12 +1922,13 @@ function completeJob(
 }
 
 class FeedJobError extends Error {
-  constructor(
-    message: string,
-    readonly permanent = false,
-    readonly retryAt?: number,
-  ) {
+  readonly permanent: boolean;
+  readonly retryAt?: number;
+
+  constructor(message: string, permanent = false, retryAt?: number) {
     super(message);
+    this.permanent = permanent;
+    this.retryAt = retryAt;
   }
 }
 
