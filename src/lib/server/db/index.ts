@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATABASE_URL } from '$app/env/private';
+import { readPrivateEnv } from '#lib/server/env.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 
 let db: Database.Database | null = null;
@@ -15,8 +15,7 @@ export function registerDbFunctions(database: Database.Database): void {
 
 export function getDb(): Database.Database {
   if (db) return db;
-  const dbPath =
-    process.env.DATABASE_URL || DATABASE_URL || './data/feed-me-maybe.db';
+  const dbPath = readPrivateEnv('DATABASE_URL') || './data/feed-me-maybe.db';
   const dbDir = path.dirname(dbPath);
   if (!fs.existsSync(dbDir)) {
     fs.mkdirSync(dbDir, { recursive: true });
