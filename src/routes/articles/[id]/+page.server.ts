@@ -5,7 +5,10 @@ import {
   type ArticleOpenMode,
 } from '#lib/constants/article-open-modes.ts';
 import { getDb } from '#lib/server/db/index.ts';
-import { crawlAndSaveArticleFullText } from '#lib/server/feed/article-crawl.ts';
+import {
+  crawlAndSaveArticleFullText,
+  updateArticleExtractedContent,
+} from '#lib/server/feed/article-crawl.ts';
 import {
   resolveArticleBodyOrigin,
   shouldCrawlArticleBody,
@@ -22,14 +25,7 @@ import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
-
-function stripHtmlText(value: unknown): string {
-  if (typeof value !== 'string') return '';
-  return value
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
 
 function resolveEffectiveOpenMode(
   db: ReturnType<typeof getDb>,
@@ -50,7 +46,7 @@ function shouldExtractImmediatelyInAppMode(
   article: Record<string, unknown>,
   articleId: string,
 ): boolean {
-  if (article.saved && stripHtmlText(article.content).length > 0) {
+  if (article.saved && stripHtmlToText(article.content).length > 0) {
     return false;
   }
 
@@ -206,37 +202,37 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
 
     if (archived && archived.content && !isGarbageContent(archived.content)) {
       const existingLength = Math.max(
-        stripHtmlText(article.content).length,
-        stripHtmlText(article.summary).length,
+        stripHtmlToText(article.content).length,
+        stripHtmlToText(article.summary).length,
       );
-      const archivedLength = stripHtmlText(archived.content).length;
+      const archivedLength = stripHtmlToText(archived.content).length;
       article.archive_url = archived.archiveUrl;
       article.image_url = archived.imageUrl || article.image_url;
 
       if (archivedLength >= existingLength || !existingLength) {
-        const countUserContentIds = (html: unknown) =>
-          typeof html === 'string'
-            ? (html.match(/\bid="user-content-/gi) ?? []).length
-            : 0;
         article.title = archived.title || article.title;
         const previousContent = article.content;
         article.content = archived.content;
         if (
           archivedLength > existingLength ||
-          (archivedLength === existingLength &&
-            stripHtmlText(archived.content) ===
-              stripHtmlText(previousContent) &&
-            countUserContentIds(archived.content) >
-              countUserContentIds(previousContent))
-        ) {
-          db.prepare(
-            "UPDATE articles SET content = ?, image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ?",
-          ).run(
+          restoresUserContentIds(
             archived.content,
-            archived.imageUrl ?? null,
-            Date.now(),
-            params.id,
-          );
+            previousContent,
+            existingLength,
+          )
+        ) {
+          if (
+            updateArticleExtractedContent(
+              params.id,
+              {
+                content: archived.content,
+                imageUrl: archived.imageUrl,
+              },
+              db,
+            )
+          ) {
+            article.body_origin = 'crawled';
+          }
         }
       } else {
         archiveFailed = true;

@@ -1455,4 +1455,157 @@ describe('Feed Fetcher', () => {
       expect(minElapsedMs).toBeLessThan(50);
     }
   });
+
+  it('preserves decoded ampersands in Atom links, xml:base, categories, and Media RSS URLs', async () => {
+    const atomXml = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom"
+            xmlns:media="http://search.yahoo.com/mrss/"
+            xml:base="https://example.com/section/">
+        <title>Ampersand Atom</title>
+        <link href="https://example.com/home?ref=atom&amp;lang=en" rel="alternate"/>
+        <entry xml:base="https://example.com/posts/">
+          <id>urn:atom:amp-1</id>
+          <title>Decoded Query Params</title>
+          <link href="item?id=42&amp;utm_source=atom&amp;lang=en" rel="alternate"/>
+          <category term="R&amp;D"/>
+          <media:content url="https://cdn.example.com/hero.jpg?w=1200&amp;fit=crop" medium="image" type="image/jpeg"/>
+          <media:thumbnail url="https://cdn.example.com/thumb.jpg?w=300&amp;fit=crop"/>
+        </entry>
+      </feed>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(atomXml, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      ),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://example.com/atom.xml');
+    expect(result.success).toBe(true);
+    expect(result.link).toBe('https://example.com/home?ref=atom&lang=en');
+    expect(result.items[0]).toMatchObject({
+      guid: 'urn:atom:amp-1',
+      url: 'https://example.com/posts/item?id=42&utm_source=atom&lang=en',
+      imageUrl: 'https://cdn.example.com/hero.jpg?w=1200&fit=crop',
+      categories: ['R&D'],
+    });
+  });
+
+  it('normalizes RFC 4287 MIME types on Atom text/content, unwraps single XHTML div wrappers, and escapes unknown MIME types', async () => {
+    const atomXml = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+        <title type="text/html; charset=utf-8">&lt;strong&gt;MIME &amp;amp; Feed&lt;/strong&gt;</title>
+        <subtitle type="application/xhtml+xml; charset=utf-8">
+          <div xmlns="http://www.w3.org/1999/xhtml"><em>Clean</em> &amp; Subtitle</div>
+        </subtitle>
+        <entry>
+          <id>urn:atom:mime-html</id>
+          <title type="application/xhtml+xml"><xhtml:div><xhtml:span>Entry</xhtml:span> One</xhtml:div></title>
+          <link href="https://example.com/mime-1"/>
+          <summary type="text/html; charset=UTF-8">&lt;p&gt;HTML &lt;em&gt;summary&lt;/em&gt;&lt;/p&gt;</summary>
+          <content type="application/xhtml+xml; charset=utf-8">
+            <div xmlns="http://www.w3.org/1999/xhtml">
+              <p>Unwrapped <strong>XHTML</strong> &amp; body</p>
+            </div>
+          </content>
+        </entry>
+        <entry>
+          <id>urn:atom:mime-unknown</id>
+          <title>Unknown MIME</title>
+          <link href="https://example.com/mime-2"/>
+          <summary type="application/xhtml+xml">
+            <p xmlns="http://www.w3.org/1999/xhtml">First</p><p xmlns="http://www.w3.org/1999/xhtml">Second</p>
+          </summary>
+          <content type="text/markdown; charset=utf-8">Raw &lt;script&gt;alert(1)&lt;/script&gt; &amp; notes</content>
+        </entry>
+      </feed>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(atomXml, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      ),
+    );
+
+    const { fetchFeed, getRawFetchedItemBodies } = await import('./fetcher');
+    const result = await fetchFeed('https://example.com/mime.atom');
+    expect(result.success).toBe(true);
+    expect(result.title).toBe('MIME & Feed');
+    expect(result.description).toBe('Clean & Subtitle');
+
+    const firstRaw = getRawFetchedItemBodies(result.items[0]!);
+    expect(firstRaw?.rawContent).toBe(
+      '<p>Unwrapped <strong>XHTML</strong> &amp; body</p>',
+    );
+    expect(result.items[0]).toMatchObject({
+      title: 'Entry One',
+      summary: '<p>HTML <em>summary</em></p>',
+      content: '<p>Unwrapped <strong>XHTML</strong> &amp; body</p>',
+    });
+
+    expect(result.items[1]?.summary).toBe('<p>First</p><p>Second</p>');
+    expect(result.items[1]?.content).toBe(
+      'Raw &lt;script&gt;alert(1)&lt;/script&gt; &amp; notes',
+    );
+  });
+
+  it('coerces xml2js RSS channel title, description, and $ href links into strings', async () => {
+    const rssNested = `<?xml version="1.0" encoding="utf-8"?>
+      <rss version="2.0">
+        <channel>
+          <title xml:lang="en"><span>Channel</span> <b>Headline</b></title>
+          <description xml:lang="en"><p>First sentence.</p><p>Second sentence.</p></description>
+          <link href="https://example.com/newsroom?src=rss&amp;v=1"/>
+          <item>
+            <title>Story 1</title>
+            <link href="https://example.com/newsroom/story-1"/>
+          </item>
+        </channel>
+      </rss>`;
+    const rssEmptyAttributed = `<?xml version="1.0" encoding="utf-8"?>
+      <rss version="2.0">
+        <channel>
+          <title xml:lang="en"/>
+          <description xml:lang="en"/>
+          <link xml:lang="en"/>
+        </channel>
+      </rss>`;
+
+    const { fetchFeed } = await import('./fetcher');
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(rssNested, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(rssEmptyAttributed, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        ),
+    );
+
+    const nestedResult = await fetchFeed('https://example.com/nested.xml');
+    expect(nestedResult).toMatchObject({
+      success: true,
+      title: 'Channel Headline',
+      description: 'First sentence. Second sentence.',
+      link: 'https://example.com/newsroom?src=rss&v=1',
+    });
+    expect(nestedResult.items[0]?.url).toBe(
+      'https://example.com/newsroom/story-1',
+    );
+
+    const emptyResult = await fetchFeed('https://example.com/empty.xml');
+    expect(emptyResult.success).toBe(true);
+    expect(emptyResult.title).toBeUndefined();
+    expect(emptyResult.description).toBeUndefined();
+    expect(emptyResult.link).toBeUndefined();
+  });
 });
