@@ -26,6 +26,18 @@ function stripHtmlText(value: unknown): string {
   return typeof value === 'string' ? stripHtml(value) : '';
 }
 
+function readReadyAiSummary(
+  db: ReturnType<typeof getDb>,
+  articleId: string,
+): string | null {
+  const row = db
+    .prepare(
+      "SELECT summary FROM article_ai_metadata WHERE article_id = ? AND analysis_status = 'ready'",
+    )
+    .get(articleId) as { summary: string | null } | undefined;
+  return row?.summary ?? null;
+}
+
 function resolveEffectiveOpenMode(
   db: ReturnType<typeof getDb>,
   requestedMode: string | null,
@@ -92,7 +104,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
-           am.summary as ai_summary, am.topics, am.content_type, am.explanation
+           am.summary as ai_summary
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
     LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
@@ -136,7 +148,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     );
     if (outcome.status === 'upgraded') {
       article.content = outcome.content;
-      article.ai_summary = null;
+      article.ai_summary = readReadyAiSummary(db, params.id);
       if (!article.image_url && outcome.imageUrl) {
         article.image_url = outcome.imageUrl;
       }
@@ -204,7 +216,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
         if (upgradeOutcome.status === 'upgraded') {
           article.content = upgradeOutcome.content;
           if (upgradeOutcome.bodyReplaced) {
-            article.ai_summary = null;
+            article.ai_summary = readReadyAiSummary(db, params.id);
           }
           if (!article.image_url && upgradeOutcome.imageUrl) {
             article.image_url = upgradeOutcome.imageUrl;
@@ -234,7 +246,6 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     article,
     neighbors,
     returnPath,
-    proxyBaseUrl: getConfiguredProxyBaseUrl() || null,
     archiveFailed,
   };
 };
