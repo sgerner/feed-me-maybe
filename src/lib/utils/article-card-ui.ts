@@ -40,6 +40,7 @@ export type OverflowMenuPlacementInput = {
 
 export type OverflowMenuElementLike = {
   open: boolean;
+  removeAttribute?: (name: string) => void;
 };
 
 export type OverflowMenuRootLike = {
@@ -86,6 +87,7 @@ export function closeOpenOverflowMenus(
       continue;
     }
     menu.open = false;
+    menu.removeAttribute?.('open');
     closed += 1;
   }
 
