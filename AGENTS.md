@@ -48,13 +48,13 @@ npm run format:python  # Runs ruff format scripts
 Run the same verification sequence as `.github/workflows/ci.yml` before opening or updating a pull request:
 
 ```bash
-# Check formatting and runtime-scoped ESLint rules
+# Check formatting and runtime-scoped ESLint rules (fails on warnings)
 npm run lint
 
 # Run Ruff formatter and lint checks (including E501) on scripts/
 npm run lint:python
 
-# Run SvelteKit/TypeScript (app, SW, scripts, worker) and Python static checks
+# Run SvelteKit/TypeScript (app, SW, scripts, worker; fails on warnings) and Python static checks
 npm run check
 npm run check:python
 

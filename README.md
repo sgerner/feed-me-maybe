@@ -279,25 +279,25 @@ feed-me-maybe/
 
 ## Development Commands
 
-| Command                 | Description                                                                  |
-| ----------------------- | ---------------------------------------------------------------------------- |
-| `npm run dev`           | Start development server with hot reload                                     |
-| `npm run build`         | Build SvelteKit app for production                                           |
-| `npm run build:worker`  | Dry-run bundle the Cloudflare Worker proxy                                   |
-| `npm run preview`       | Preview the production build locally                                         |
-| `npm run check`         | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker |
-| `npm run check:python`  | Run mypy checks for Python scripts                                           |
-| `npm run check:watch`   | SvelteKit type checking in watch mode                                        |
-| `npm run lint`          | Run Prettier and runtime-scoped ESLint                                       |
-| `npm run lint:python`   | Run Ruff format and lint checks for Python scripts                           |
-| `npm run format`        | Auto-format code with Prettier and Ruff                                      |
-| `npm run format:python` | Auto-format Python scripts with Ruff                                         |
-| `npm run test`          | Run Vitest and Python unit tests                                             |
-| `npm run test:unit`     | Run JavaScript and TypeScript tests with Vitest                              |
-| `npm run test:python`   | Run Python unit tests                                                        |
-| `npm run test:watch`    | Run tests in watch mode                                                      |
-| `npm run db:generate`   | Generate Drizzle migration files                                             |
-| `npm run db:migrate`    | Apply generated migrations to the Drizzle scratch database                   |
+| Command                 | Description                                                                                      |
+| ----------------------- | ------------------------------------------------------------------------------------------------ |
+| `npm run dev`           | Start development server with hot reload                                                         |
+| `npm run build`         | Build SvelteKit app for production                                                               |
+| `npm run build:worker`  | Dry-run bundle the Cloudflare Worker proxy                                                       |
+| `npm run preview`       | Preview the production build locally                                                             |
+| `npm run check`         | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker (fails on warnings) |
+| `npm run check:python`  | Run mypy checks for Python scripts                                                               |
+| `npm run check:watch`   | SvelteKit type checking in watch mode                                                            |
+| `npm run lint`          | Run Prettier and runtime-scoped ESLint (fails on warnings)                                       |
+| `npm run lint:python`   | Run Ruff format and lint checks for Python scripts                                               |
+| `npm run format`        | Auto-format code with Prettier and Ruff                                                          |
+| `npm run format:python` | Auto-format Python scripts with Ruff                                                             |
+| `npm run test`          | Run Vitest and Python unit tests                                                                 |
+| `npm run test:unit`     | Run JavaScript and TypeScript tests with Vitest                                                  |
+| `npm run test:python`   | Run Python unit tests                                                                            |
+| `npm run test:watch`    | Run tests in watch mode                                                                          |
+| `npm run db:generate`   | Generate Drizzle migration files                                                                 |
+| `npm run db:migrate`    | Apply generated migrations to the Drizzle scratch database                                       |
 
 Install the Python check tools in a virtual environment (so `ruff` and `mypy` resolve on `PATH`):
 
