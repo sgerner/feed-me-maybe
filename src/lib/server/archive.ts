@@ -86,7 +86,7 @@ async function fetchPage(
 
 const MAX_ROOT_HTML_TAG_LENGTH = 4096;
 
-function isHtmlSpaceChar(ch: string): boolean {
+function isHtmlWhitespaceChar(ch: string): boolean {
   return ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\f';
 }
 
@@ -94,7 +94,7 @@ function findRootHtmlTagStart(html: string): number {
   let i = html.charCodeAt(0) === 0xfeff ? 1 : 0;
 
   while (i < html.length) {
-    while (i < html.length && isHtmlSpaceChar(html[i])) {
+    while (i < html.length && isHtmlWhitespaceChar(html[i])) {
       i++;
     }
     if (i >= html.length) {
@@ -121,7 +121,7 @@ function findRootHtmlTagStart(html: string): number {
 
     if (html.slice(i, i + 9).toLowerCase() === '<!doctype') {
       const next = html[i + 9];
-      if (next === '>' || (next !== undefined && isHtmlSpaceChar(next))) {
+      if (next === '>' || (next !== undefined && isHtmlWhitespaceChar(next))) {
         const doctypeEnd = html.indexOf('>', i + 9);
         if (doctypeEnd === -1) {
           return -1;
@@ -139,7 +139,7 @@ function findRootHtmlTagStart(html: string): number {
     if (
       boundary === '>' ||
       boundary === '/' ||
-      (boundary !== undefined && isHtmlSpaceChar(boundary))
+      (boundary !== undefined && isHtmlWhitespaceChar(boundary))
     ) {
       return i;
     }
@@ -244,7 +244,7 @@ export function hasRootHtmlBackgroundColor(
   while (pos < tagEnd) {
     while (
       pos < tagEnd &&
-      (isHtmlSpaceChar(tagSlice[pos]) || tagSlice[pos] === '/')
+      (isHtmlWhitespaceChar(tagSlice[pos]) || tagSlice[pos] === '/')
     ) {
       pos++;
     }
@@ -255,7 +255,7 @@ export function hasRootHtmlBackgroundColor(
     const nameStart = pos;
     while (
       pos < tagEnd &&
-      !isHtmlSpaceChar(tagSlice[pos]) &&
+      !isHtmlWhitespaceChar(tagSlice[pos]) &&
       tagSlice[pos] !== '=' &&
       tagSlice[pos] !== '/'
     ) {
@@ -263,7 +263,7 @@ export function hasRootHtmlBackgroundColor(
     }
     const attrName = tagSlice.slice(nameStart, pos).toLowerCase();
 
-    while (pos < tagEnd && isHtmlSpaceChar(tagSlice[pos])) {
+    while (pos < tagEnd && isHtmlWhitespaceChar(tagSlice[pos])) {
       pos++;
     }
 
@@ -272,7 +272,7 @@ export function hasRootHtmlBackgroundColor(
     }
     pos++;
 
-    while (pos < tagEnd && isHtmlSpaceChar(tagSlice[pos])) {
+    while (pos < tagEnd && isHtmlWhitespaceChar(tagSlice[pos])) {
       pos++;
     }
     if (pos >= tagEnd) {
@@ -291,7 +291,7 @@ export function hasRootHtmlBackgroundColor(
       pos = closeQuote + 1;
     } else {
       const valueStart = pos;
-      while (pos < tagEnd && !isHtmlSpaceChar(tagSlice[pos])) {
+      while (pos < tagEnd && !isHtmlWhitespaceChar(tagSlice[pos])) {
         pos++;
       }
       attrValue = tagSlice.slice(valueStart, pos);
