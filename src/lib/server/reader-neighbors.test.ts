@@ -504,6 +504,7 @@ describe('stream-aware reader server neighbors', () => {
         ),
       } as never)) as { returnPath: string };
       expect(result.returnPath).toBe('/');
+      expect(result).not.toHaveProperty('proxyBaseUrl');
     }
   });
 
@@ -1041,5 +1042,51 @@ describe('stream-aware reader server neighbors', () => {
     // `hidden-read-1` is eligible (auto-hidden on open + read) and skips explicitly hidden `hidden-read-2`
     const allIncludedNeighbors = getCachedDigestNeighbors('hidden-read-1', 7);
     expect(allIncludedNeighbors.next).toBe('hidden-read-3');
+  });
+
+  it('omits unread AI metadata columns and proxyBaseUrl while preserving ai_summary, returnPath, and 401 guard', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, { id: 'meta-feed', now });
+    insertTestArticle(db, { id: 'meta-1', feedId, now });
+
+    db.prepare(
+      `INSERT OR REPLACE INTO article_ai_metadata (
+        id, article_id, summary, topics, content_type, explanation, analysis_status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'ready', ?)`,
+    ).run(
+      'am-meta-1',
+      'meta-1',
+      'Concise AI summary',
+      '["sqlite","sveltekit"]',
+      'deep_dive',
+      'Detailed ranking explanation',
+      now,
+    );
+
+    await expect(
+      load({
+        params: { id: 'meta-1' },
+        locals: {},
+        url: new URL('http://localhost/articles/meta-1?from=%2Fsaved'),
+      } as never),
+    ).rejects.toMatchObject({ status: 401 });
+
+    const loaded = (await load({
+      params: { id: 'meta-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/meta-1?from=%2Fsaved'),
+    } as never)) as Record<string, unknown> & {
+      article: Record<string, unknown>;
+      returnPath: string;
+    };
+
+    expect(loaded.returnPath).toBe('/saved');
+    expect(loaded).not.toHaveProperty('proxyBaseUrl');
+    expect(loaded.article.ai_summary).toBe('Concise AI summary');
+    expect(loaded.article).not.toHaveProperty('topics');
+    expect(loaded.article).not.toHaveProperty('content_type');
+    expect(loaded.article).not.toHaveProperty('explanation');
   });
 });
