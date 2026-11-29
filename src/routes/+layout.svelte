@@ -30,6 +30,7 @@
   } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
+  import { buildLoginHref } from '#lib/redirect.ts';
   import {
     activateOfflineUser,
     applyMutationToArticle,
@@ -57,6 +58,7 @@
   let queuedActions = $state(0);
   let syncNeedsAttention = $state(false);
   let syncNeedsSignIn = $state(false);
+  let liveStreamNeedsSignIn = $state(false);
   let showAddFeedModal = $state(false);
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
@@ -83,6 +85,9 @@
   let { children, data } = $props();
   const sessionId = $derived(data.sessionId);
   const userId = $derived(String(data.userId || 'admin'));
+  const signInHref = $derived(
+    buildLoginHref(`${page.url.pathname}${page.url.search}${page.url.hash}`),
+  );
 
   let cachedReader = $state<HTMLDialogElement>();
   let cachedArticle = $state<OfflineArticle | null>(null);
@@ -249,10 +254,14 @@
 
     try {
       const status = await getOfflineSyncStatus(scope);
-      syncNeedsSignIn = status.needsSignIn;
-      applyOfflineStatus(status.pendingCount, status.state === 'blocked');
+      syncNeedsSignIn = status.needsSignIn || liveStreamNeedsSignIn;
+      applyOfflineStatus(
+        status.pendingCount,
+        status.state === 'blocked' || liveStreamNeedsSignIn,
+      );
     } catch {
-      applyOfflineStatus(0);
+      syncNeedsSignIn = liveStreamNeedsSignIn;
+      applyOfflineStatus(0, liveStreamNeedsSignIn);
     }
   }
 
@@ -362,6 +371,7 @@
               result.blocked > 0 || result.conflicts > 0,
             );
             if (result.synced > 0) {
+              void refreshOfflineStatus(scope);
               void refreshAll();
               addToast(
                 `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
@@ -646,14 +656,18 @@
 
     let eventSource: EventSource | null = null;
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+    let probeController: AbortController | null = null;
     let reconnectAttempt = 0;
+    let authBlocked = false;
     let disposed = false;
     const reconnectBaseMs = 5000;
     const reconnectMaxMs = 60_000;
+    liveStreamNeedsSignIn = false;
 
     function canUseLiveUpdates() {
       const connection = (navigator as NavigatorWithConnection).connection;
       return (
+        !authBlocked &&
         document.visibilityState === 'visible' &&
         navigator.onLine !== false &&
         connection?.saveData !== true
@@ -667,8 +681,16 @@
       }
     }
 
+    function abortProbe() {
+      if (probeController) {
+        probeController.abort();
+        probeController = null;
+      }
+    }
+
     function closeConnection() {
       clearReconnect();
+      abortProbe();
       eventSource?.close();
       eventSource = null;
     }
@@ -688,6 +710,49 @@
       }, exponentialDelay + jitter);
     }
 
+    async function probeAuthOrReconnect() {
+      if (disposed || !canUseLiveUpdates()) return;
+      abortProbe();
+      const controller = new AbortController();
+      probeController = controller;
+      try {
+        const res = await fetch('/api/events', {
+          method: 'GET',
+          headers: { Accept: 'text/event-stream' },
+          cache: 'no-store',
+          credentials: 'same-origin',
+          signal: controller.signal,
+        });
+        if (probeController === controller) {
+          probeController = null;
+        }
+        controller.abort();
+        if (disposed) return;
+
+        if (res.status === 401) {
+          authBlocked = true;
+          closeConnection();
+          if (!liveStreamNeedsSignIn) {
+            liveStreamNeedsSignIn = true;
+            syncNeedsSignIn = true;
+            applyOfflineStatus(queuedActions, true);
+            addToast(
+              'Session expired — sign in to resume live updates',
+              'warning',
+            );
+          }
+          return;
+        }
+      } catch {
+        if (probeController === controller) {
+          probeController = null;
+        }
+        if (disposed) return;
+      }
+
+      scheduleReconnect();
+    }
+
     function connect() {
       if (disposed || eventSource || !canUseLiveUpdates()) return;
 
@@ -695,6 +760,10 @@
 
       eventSource.onopen = () => {
         reconnectAttempt = 0;
+        if (liveStreamNeedsSignIn) {
+          liveStreamNeedsSignIn = false;
+          void refreshOfflineStatus(userId);
+        }
       };
 
       eventSource.addEventListener('new_articles', (event) => {
@@ -727,9 +796,9 @@
       });
 
       eventSource.onerror = (err) => {
-        console.error('[sse] EventSource error, reconnecting...', err);
+        console.error('[sse] EventSource error, probing auth...', err);
         closeConnection();
-        scheduleReconnect();
+        void probeAuthOrReconnect();
       };
     }
 
@@ -1407,7 +1476,7 @@
               {#if offlineState === 'blocked' && syncNeedsSignIn}
                 <a
                   class="ml-2 text-xs underline underline-offset-2"
-                  href="/login">Sign in</a
+                  href={signInHref}>Sign in</a
                 >
               {:else if offlineState === 'blocked'}
                 <button
@@ -1446,7 +1515,7 @@
         {#if offlineState === 'blocked'}
           <span>Sync needs attention</span>
           {#if syncNeedsSignIn}
-            <a class="ml-2 underline underline-offset-2" href="/login"
+            <a class="ml-2 underline underline-offset-2" href={signInHref}
               >Sign in</a
             >
           {:else}
