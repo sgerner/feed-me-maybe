@@ -2,18 +2,28 @@
   import { fade, fly } from 'svelte/transition';
   import { onMount, tick, untrack } from 'svelte';
   import { beforeNavigate, goto } from '$app/navigation';
-  import { disclosureMenu } from '#lib/utils/disclosure-menu.ts';
+  import {
+    closeDisclosureMenu,
+    disclosureMenu,
+  } from '#lib/utils/disclosure-menu.ts';
+  import {
+    attachFocusTrap,
+    handleFocusTrapKeydown,
+  } from '#lib/utils/focus-trap.ts';
   import {
     canTriggerSingleKeyShortcut,
     getSingleKeyShortcutsEnabled,
+    isModalTargetOrOpen,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
+    countUserContentIds,
     extractArticleHeadings,
     formatContent,
     normalizeFragmentHref,
     normalizeUserContentId,
     renderContent,
     shouldToggleReaderOutline,
+    stripHtmlToText,
     type ReaderHeading,
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
@@ -108,6 +118,7 @@
   let lightboxBackdropEl = $state<HTMLDivElement | null>(null);
   let lightboxPreviouslyFocused: HTMLElement | null = null;
   let readerMoreOpen = $state(false);
+  let readerMoreSummaryEl = $state<HTMLElement | null>(null);
   let readingProgress = $state(0);
   let fetchedContent = $state<string | null>(null);
   let fetchingContent = $state(false);
@@ -197,17 +208,9 @@
   );
   const articleContent = $derived(fetchedContent ?? article.content);
 
-  function stripPlainText(value: string | null | undefined): string {
-    if (!value) return '';
-    return value
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-  }
-
   const canToggleSummaryAndFullText = $derived.by(() => {
-    const bodyText = stripPlainText(articleContent);
-    const summaryText = stripPlainText(article.summary);
+    const bodyText = stripHtmlToText(articleContent);
+    const summaryText = stripHtmlToText(article.summary);
     return (
       Boolean(bodyText && summaryText && bodyText !== summaryText) &&
       (Boolean(fetchedContent) ||
@@ -470,11 +473,11 @@
         (item) => item.id === targetId,
       );
       if (existing?.content) {
-        const existingPlainLen = stripPlainText(existing.content).length;
-        const candidatePlainLen = stripPlainText(candidateContent).length;
+        const existingPlainLen = stripHtmlToText(existing.content).length;
+        const candidatePlainLen = stripHtmlToText(candidateContent).length;
         const candidateHasMoreIds =
-          (candidateContent.match(/\bid="user-content-/gi) ?? []).length >
-          (existing.content.match(/\bid="user-content-/gi) ?? []).length;
+          countUserContentIds(candidateContent) >
+          countUserContentIds(existing.content);
         if (
           existingPlainLen > candidatePlainLen ||
           (existing.content.length > candidateContent.length &&
@@ -657,7 +660,7 @@
       return;
     }
 
-    const rawReadable = stripPlainText(
+    const rawReadable = stripHtmlToText(
       activeBodyContent || articleContent || article.summary,
     );
     const text = rawReadable
@@ -691,12 +694,15 @@
   $effect(() => {
     if (!lightboxOpen) return;
 
-    requestAnimationFrame(() => lightboxBackdropEl?.focus());
-
-    return () => {
-      lightboxPreviouslyFocused?.focus?.();
-      lightboxPreviouslyFocused = null;
-    };
+    const opener = lightboxPreviouslyFocused;
+    lightboxPreviouslyFocused = null;
+    return attachFocusTrap({
+      container: () => lightboxBackdropEl,
+      initialFocus: 'container',
+      initialFocusTiming: 'raf',
+      previouslyFocused: opener,
+      listenKeydown: false,
+    });
   });
 
   $effect(() => {
@@ -958,52 +964,38 @@
     if (event.defaultPrevented) return;
 
     if (lightboxOpen) {
-      if (event.key === 'Tab' && lightboxBackdropEl) {
-        const focusableElements = Array.from(
-          lightboxBackdropEl.querySelectorAll<HTMLElement>(
-            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-          ),
-        ).filter((element) => element.getClientRects().length > 0);
-
-        if (focusableElements.length === 0) {
+      if (
+        !handleFocusTrapKeydown(event, {
+          container: lightboxBackdropEl,
+          onEscape: closeLightbox,
+          wrapContainerBackward: true,
+          wrapContainerForward: false,
+        })
+      ) {
+        if (event.key === 'ArrowLeft') {
           event.preventDefault();
-          lightboxBackdropEl.focus();
-          return;
+          goToLightboxImage(-1);
+        } else if (event.key === 'ArrowRight') {
+          event.preventDefault();
+          goToLightboxImage(1);
         }
-
-        const first = focusableElements[0];
-        const last = focusableElements[focusableElements.length - 1];
-        const activeElement = document.activeElement;
-
-        if (!lightboxBackdropEl.contains(activeElement)) {
-          event.preventDefault();
-          (event.shiftKey ? last : first).focus();
-        } else if (
-          event.shiftKey &&
-          (activeElement === first || activeElement === lightboxBackdropEl)
-        ) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && activeElement === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      } else if (event.key === 'Escape') {
-        event.preventDefault();
-        closeLightbox();
-      } else if (event.key === 'ArrowLeft') {
-        event.preventDefault();
-        goToLightboxImage(-1);
-      } else if (event.key === 'ArrowRight') {
-        event.preventDefault();
-        goToLightboxImage(1);
       }
       return;
     }
 
-    const hasOpenModal = Boolean(
-      document.querySelector('dialog[open], [aria-modal="true"]'),
+    const openMenu = document.querySelector<HTMLDetailsElement>(
+      '[data-reader-more][open]',
     );
+    if (
+      event.key === 'Escape' &&
+      openMenu &&
+      !isModalTargetOrOpen(event.target)
+    ) {
+      event.preventDefault();
+      closeReaderMore();
+      return;
+    }
+
     if (!canTriggerSingleKeyShortcut(event)) return;
 
     if (
@@ -1012,7 +1004,6 @@
         lightboxOpen,
         isReaderMode,
         headingCount: outlineHeadings.length,
-        hasOpenModal,
       })
     ) {
       event.preventDefault();
@@ -1069,6 +1060,17 @@
     }
   }
 
+  function closeReaderMore(): void {
+    const target =
+      readerMoreSummaryEl ??
+      document.querySelector<HTMLDetailsElement>('[data-reader-more]');
+    closeDisclosureMenu(target, {
+      onOpenChange: (open) => {
+        readerMoreOpen = open;
+      },
+    });
+    readerMoreOpen = false;
+  }
   async function interact(type: InteractionType) {
     if (pendingAction) return;
 
@@ -2173,6 +2175,7 @@
       }}
     >
       <summary
+        bind:this={readerMoreSummaryEl}
         class="reader-bar-btn"
         class:reader-bar-btn-open={readerMoreOpen}
         aria-label="More reader actions"
@@ -2201,17 +2204,17 @@
         aria-label="Additional reader controls"
         style="max-height: max(5rem, min(28rem, calc(100dvh - 6rem - env(safe-area-inset-top) - env(safe-area-inset-bottom)))); background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
       >
-        <div
-          class="flex items-center gap-1 border-r pr-1.5 mr-0.5"
-          style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
-        >
+        <div class="flex w-full items-center gap-1">
           <button
             type="button"
             class="action-btn min-h-11 flex-1 rounded-full px-3 {liked
               ? '!text-primary-400 !bg-primary-500/10 !border-primary-500/30'
               : ''}"
             disabled={Boolean(pendingAction) || reactionsLocked}
-            onclick={() => interact('thumbs_up')}
+            onclick={() => {
+              closeReaderMore();
+              void interact('thumbs_up');
+            }}
             aria-label={liked ? 'Remove like' : 'Like article'}
             aria-pressed={liked}
             title={liked ? 'Remove like' : 'Like'}
@@ -2237,7 +2240,10 @@
               ? '!text-error-400 !bg-error-500/10 !border-error-500/30'
               : ''}"
             disabled={Boolean(pendingAction) || reactionsLocked}
-            onclick={() => interact('thumbs_down')}
+            onclick={() => {
+              closeReaderMore();
+              void interact('thumbs_down');
+            }}
             aria-label="Dislike and hide article"
             aria-pressed={disliked}
             title="Dislike and hide"
@@ -2260,7 +2266,7 @@
         </div>
 
         {#if isReaderMode}
-          <div class="flex items-center gap-1 border-r border-white/10 pr-1.5">
+          <div class="flex w-full items-center gap-1">
             <button
               type="button"
               class="action-btn min-h-11 flex-1 rounded-full px-3"
@@ -2279,8 +2285,11 @@
 
           <button
             type="button"
-            class="action-btn min-h-11 px-3 rounded-full"
-            onclick={speakArticle}
+            class="action-btn min-h-11 w-full rounded-full px-3"
+            onclick={() => {
+              closeReaderMore();
+              speakArticle();
+            }}
             aria-pressed={isSpeaking}
             aria-label={isSpeaking
               ? 'Stop reading aloud'
@@ -2310,7 +2319,8 @@
           href={sourceHref}
           target="_blank"
           rel="noopener noreferrer"
-          class="action-btn min-h-11 px-3 rounded-full no-underline hover:!text-primary-300"
+          class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
+          onclick={closeReaderMore}
           aria-label={mode === 'archive'
             ? 'Open archived source'
             : 'Open original source'}
@@ -2341,11 +2351,14 @@
 
         <button
           type="button"
-          class="action-btn min-h-11 px-3 rounded-full !inline-flex {canRestore
+          class="action-btn min-h-11 w-full rounded-full px-3 !inline-flex {canRestore
             ? '!text-success-400 hover:!text-success-300'
             : 'hover:!text-error-400'}"
           disabled={Boolean(pendingAction)}
-          onclick={() => interact('hide')}
+          onclick={() => {
+            closeReaderMore();
+            void interact('hide');
+          }}
           aria-label={canRestore ? 'Restore article' : 'Hide article'}
           aria-pressed={explicitlyHidden}
           title={canRestore ? 'Restore Article' : 'Hide Article'}

@@ -86,7 +86,7 @@ async function fetchPage(
 
 const MAX_ROOT_HTML_TAG_LENGTH = 4096;
 
-function isHtmlWhitespace(ch: string): boolean {
+function isHtmlWhitespaceChar(ch: string | undefined): boolean {
   return ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\f';
 }
 
@@ -94,7 +94,7 @@ function findRootHtmlTagStart(html: string): number {
   let i = html.charCodeAt(0) === 0xfeff ? 1 : 0;
 
   while (i < html.length) {
-    while (i < html.length && isHtmlWhitespace(html[i])) {
+    while (i < html.length && isHtmlWhitespaceChar(html[i])) {
       i++;
     }
     if (i >= html.length) {
@@ -121,7 +121,7 @@ function findRootHtmlTagStart(html: string): number {
 
     if (html.slice(i, i + 9).toLowerCase() === '<!doctype') {
       const next = html[i + 9];
-      if (next === '>' || (next !== undefined && isHtmlWhitespace(next))) {
+      if (next === '>' || (next !== undefined && isHtmlWhitespaceChar(next))) {
         const doctypeEnd = html.indexOf('>', i + 9);
         if (doctypeEnd === -1) {
           return -1;
@@ -139,7 +139,7 @@ function findRootHtmlTagStart(html: string): number {
     if (
       boundary === '>' ||
       boundary === '/' ||
-      (boundary !== undefined && isHtmlWhitespace(boundary))
+      (boundary !== undefined && isHtmlWhitespaceChar(boundary))
     ) {
       return i;
     }
@@ -244,7 +244,7 @@ export function hasRootHtmlBackgroundColor(
   while (pos < tagEnd) {
     while (
       pos < tagEnd &&
-      (isHtmlWhitespace(tagSlice[pos]) || tagSlice[pos] === '/')
+      (isHtmlWhitespaceChar(tagSlice[pos]) || tagSlice[pos] === '/')
     ) {
       pos++;
     }
@@ -255,7 +255,7 @@ export function hasRootHtmlBackgroundColor(
     const nameStart = pos;
     while (
       pos < tagEnd &&
-      !isHtmlWhitespace(tagSlice[pos]) &&
+      !isHtmlWhitespaceChar(tagSlice[pos]) &&
       tagSlice[pos] !== '=' &&
       tagSlice[pos] !== '/'
     ) {
@@ -263,7 +263,7 @@ export function hasRootHtmlBackgroundColor(
     }
     const attrName = tagSlice.slice(nameStart, pos).toLowerCase();
 
-    while (pos < tagEnd && isHtmlWhitespace(tagSlice[pos])) {
+    while (pos < tagEnd && isHtmlWhitespaceChar(tagSlice[pos])) {
       pos++;
     }
 
@@ -272,7 +272,7 @@ export function hasRootHtmlBackgroundColor(
     }
     pos++;
 
-    while (pos < tagEnd && isHtmlWhitespace(tagSlice[pos])) {
+    while (pos < tagEnd && isHtmlWhitespaceChar(tagSlice[pos])) {
       pos++;
     }
     if (pos >= tagEnd) {
@@ -291,7 +291,7 @@ export function hasRootHtmlBackgroundColor(
       pos = closeQuote + 1;
     } else {
       const valueStart = pos;
-      while (pos < tagEnd && !isHtmlWhitespace(tagSlice[pos])) {
+      while (pos < tagEnd && !isHtmlWhitespaceChar(tagSlice[pos])) {
         pos++;
       }
       attrValue = tagSlice.slice(valueStart, pos);
@@ -574,7 +574,12 @@ function extractMetaContent(
   html: string,
   property: string,
 ): string | undefined {
-  return extractMetaContentFromLower(html, toAsciiLowerCase(html), property);
+  const cleaned = stripHtmlComments(html);
+  return extractMetaContentFromLower(
+    cleaned,
+    toAsciiLowerCase(cleaned),
+    property,
+  );
 }
 
 function extractImageFromHtml(
@@ -637,33 +642,151 @@ function stripTags(value: string): string {
   return parts.join('');
 }
 
-function extractTitleFromHtml(html: string, fallback: string): string {
-  const lowerHtml = toAsciiLowerCase(html);
-  const ogTitle = extractMetaContentFromLower(html, lowerHtml, 'og:title');
-  if (ogTitle) return decodeHtmlEntities(ogTitle);
+function stripHtmlComments(html: string): string {
+  let openIndex = html.indexOf('<!--');
+  if (openIndex === -1) {
+    return html;
+  }
 
   let cursor = 0;
-  while (cursor < lowerHtml.length) {
-    const openIndex = lowerHtml.indexOf('<title', cursor);
-    if (openIndex === -1) break;
+  const parts: string[] = [];
+  while (openIndex !== -1) {
+    if (openIndex > cursor) {
+      parts.push(html.slice(cursor, openIndex));
+    }
+    const closeIndex = html.indexOf('-->', openIndex + 4);
+    if (closeIndex === -1) {
+      cursor = html.length;
+      break;
+    }
+    cursor = closeIndex + 3;
+    openIndex = html.indexOf('<!--', cursor);
+  }
 
-    const afterTagName = openIndex + 6;
-    if (afterTagName >= lowerHtml.length) break;
+  if (cursor < html.length) {
+    parts.push(html.slice(cursor));
+  }
+  return parts.join('');
+}
 
-    if (!isHtmlTagBoundary(lowerHtml.charCodeAt(afterTagName))) {
-      cursor = afterTagName;
+function isHtmlOpenTagDelimiter(ch: string | undefined): boolean {
+  return ch === '>' || ch === '/' || isHtmlWhitespaceChar(ch);
+}
+
+function findNextOpenTag(
+  lowerHtml: string,
+  tagName: string,
+  fromIndex: number,
+): { start: number; end: number } | null {
+  const prefix = `<${tagName}`;
+  let searchIndex = fromIndex;
+
+  while (searchIndex < lowerHtml.length) {
+    const start = lowerHtml.indexOf(prefix, searchIndex);
+    if (start === -1) return null;
+
+    const afterName = start + prefix.length;
+    if (!isHtmlOpenTagDelimiter(lowerHtml[afterName])) {
+      searchIndex = afterName;
       continue;
     }
 
-    const tagCloseIndex = lowerHtml.indexOf('>', afterTagName);
-    if (tagCloseIndex === -1) return fallback;
+    const closeAngle = lowerHtml.indexOf('>', afterName);
+    if (closeAngle === -1) return null;
 
-    const closeTagIndex = lowerHtml.indexOf('</title>', tagCloseIndex + 1);
-    if (closeTagIndex === -1) return fallback;
+    return { start, end: closeAngle + 1 };
+  }
 
-    const rawTitle = html.slice(tagCloseIndex + 1, closeTagIndex);
-    const cleaned = decodeHtmlEntities(stripTags(rawTitle)).trim();
-    return cleaned || fallback;
+  return null;
+}
+
+function findNextCloseTag(
+  lowerHtml: string,
+  tagName: string,
+  fromIndex: number,
+): { start: number; end: number } | null {
+  const prefix = `</${tagName}`;
+  let searchIndex = fromIndex;
+
+  while (searchIndex < lowerHtml.length) {
+    const start = lowerHtml.indexOf(prefix, searchIndex);
+    if (start === -1) return null;
+
+    let cursor = start + prefix.length;
+    while (
+      cursor < lowerHtml.length &&
+      isHtmlWhitespaceChar(lowerHtml[cursor])
+    ) {
+      cursor++;
+    }
+
+    if (cursor >= lowerHtml.length) return null;
+    if (lowerHtml[cursor] === '>') {
+      return { start, end: cursor + 1 };
+    }
+
+    searchIndex = cursor;
+  }
+
+  return null;
+}
+
+function findFirstClosedTagInnerRange(
+  lowerHtml: string,
+  tagName: string,
+): { start: number; end: number } | null {
+  const openTag = findNextOpenTag(lowerHtml, tagName, 0);
+  if (!openTag) return null;
+
+  const closeTag = findNextCloseTag(lowerHtml, tagName, openTag.end);
+  if (!closeTag) return null;
+
+  return { start: openTag.end, end: closeTag.start };
+}
+
+function extractLongestClosedTagOuterHtml(
+  html: string,
+  lowerHtml: string,
+  tagName: string,
+): string {
+  let bestStart = 0;
+  let bestEnd = 0;
+  let searchIndex = 0;
+
+  while (searchIndex < lowerHtml.length) {
+    const openTag = findNextOpenTag(lowerHtml, tagName, searchIndex);
+    if (!openTag) break;
+
+    const closeTag = findNextCloseTag(lowerHtml, tagName, openTag.end);
+    if (!closeTag) break;
+
+    if (closeTag.end - openTag.start > bestEnd - bestStart) {
+      bestStart = openTag.start;
+      bestEnd = closeTag.end;
+    }
+
+    searchIndex = closeTag.end;
+  }
+
+  return bestEnd > bestStart ? html.slice(bestStart, bestEnd) : '';
+}
+
+function extractTitleFromHtml(html: string, fallback: string): string {
+  const cleaned = stripHtmlComments(html);
+  const lowerCleaned = toAsciiLowerCase(cleaned);
+  const ogTitle = extractMetaContentFromLower(
+    cleaned,
+    lowerCleaned,
+    'og:title',
+  );
+  if (ogTitle) return decodeHtmlEntities(ogTitle);
+
+  const titleRange = findFirstClosedTagInnerRange(lowerCleaned, 'title');
+  if (titleRange && titleRange.end > titleRange.start) {
+    const parsedTitle = decodeHtmlEntities(
+      stripTags(cleaned.slice(titleRange.start, titleRange.end)),
+    ).trim();
+    return parsedTitle || fallback;
   }
 
   return fallback;
@@ -697,20 +820,25 @@ function absolutizeUrls(html: string, baseUrl: string): string {
 }
 
 function extractCandidateHtml(html: string): string {
-  const bodyMatch = html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
-  const body = bodyMatch?.[1] ?? html;
-
-  const patterns = [
-    /<article\b[^>]*>[\s\S]*?<\/article>/gi,
-    /<main\b[^>]*>[\s\S]*?<\/main>/gi,
-  ];
+  const cleaned = stripHtmlComments(html);
+  const lowerCleaned = toAsciiLowerCase(cleaned);
+  const bodyRange = findFirstClosedTagInnerRange(lowerCleaned, 'body');
+  const body = bodyRange
+    ? cleaned.slice(bodyRange.start, bodyRange.end)
+    : cleaned;
+  const lowerBody = bodyRange
+    ? lowerCleaned.slice(bodyRange.start, bodyRange.end)
+    : lowerCleaned;
 
   let best = '';
-  for (const pattern of patterns) {
-    for (const match of body.matchAll(pattern)) {
-      if (match[0].length > best.length) {
-        best = match[0];
-      }
+  for (const tagName of ['article', 'main'] as const) {
+    const candidate = extractLongestClosedTagOuterHtml(
+      body,
+      lowerBody,
+      tagName,
+    );
+    if (candidate.length > best.length) {
+      best = candidate;
     }
   }
 
@@ -722,63 +850,93 @@ const MAX_CSS_SELECTOR_LENGTH = 500;
 export type CssSelectorValidationResult =
   { valid: true; normalized: string } | { valid: false; error: string };
 
-function splitTopLevelCommas(
-  input: string,
-): { parts: string[] } | { error: string } {
-  const parts: string[] = [];
-  let quote: '"' | "'" | null = null;
-  let bracketDepth = 0;
-  let parenDepth = 0;
-  let start = 0;
+function findClosingCssQuote(input: string, openQuoteIndex: number): number {
+  const quote = input[openQuoteIndex];
+  for (let i = openQuoteIndex + 1; i < input.length; i++) {
+    if (input[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (input[i] === quote) {
+      return i;
+    }
+  }
+  return -1;
+}
 
-  for (let i = 0; i < input.length; i++) {
+function scanCssUnquoted(
+  input: string,
+  startIndex: number,
+  onChar: (ch: string, index: number) => boolean | void,
+): { unclosedQuote: boolean } {
+  for (let i = startIndex; i < input.length; i++) {
     const ch = input[i];
     if (ch === '\\') {
       i++;
       continue;
     }
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
     if (ch === '"' || ch === "'") {
-      quote = ch;
+      const closeQuote = findClosingCssQuote(input, i);
+      if (closeQuote === -1) {
+        return { unclosedQuote: true };
+      }
+      i = closeQuote;
       continue;
     }
+    if (onChar(ch, i) === false) {
+      return { unclosedQuote: false };
+    }
+  }
+  return { unclosedQuote: false };
+}
+
+function splitTopLevelCommas(
+  input: string,
+): { parts: string[] } | { error: string } {
+  const parts: string[] = [];
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let start = 0;
+  let syntaxError: string | null = null;
+
+  const { unclosedQuote } = scanCssUnquoted(input, 0, (ch, i) => {
     if (ch === '[') {
       bracketDepth++;
-      continue;
+      return;
     }
     if (ch === ']') {
       bracketDepth--;
       if (bracketDepth < 0) {
-        return { error: 'Unbalanced square brackets in CSS selector' };
+        syntaxError = 'Unbalanced square brackets in CSS selector';
+        return false;
       }
-      continue;
+      return;
     }
     if (bracketDepth > 0) {
-      continue;
+      return;
     }
     if (ch === '(') {
       parenDepth++;
-      continue;
+      return;
     }
     if (ch === ')') {
       parenDepth--;
       if (parenDepth < 0) {
-        return { error: 'Unbalanced parentheses in CSS selector' };
+        syntaxError = 'Unbalanced parentheses in CSS selector';
+        return false;
       }
-      continue;
+      return;
     }
     if (ch === ',' && parenDepth === 0) {
       parts.push(input.slice(start, i));
       start = i + 1;
     }
-  }
+  });
 
-  if (quote) {
+  if (syntaxError) {
+    return { error: syntaxError };
+  }
+  if (unclosedQuote) {
     return { error: 'Unclosed string literal in CSS selector' };
   }
   if (bracketDepth !== 0) {
@@ -836,67 +994,45 @@ function consumeCssIdentifier(
 }
 
 function findMatchingBracket(input: string, openIndex: number): number {
-  let quote: '"' | "'" | null = null;
-  for (let i = openIndex + 1; i < input.length; i++) {
-    const ch = input[i];
-    if (ch === '\\') {
-      i++;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
+  let matchIndex = -1;
+  scanCssUnquoted(input, openIndex + 1, (ch, i) => {
     if (ch === ']') {
-      return i;
+      matchIndex = i;
+      return false;
     }
-  }
-  return -1;
+  });
+  return matchIndex;
 }
 
 function findMatchingParen(input: string, openIndex: number): number {
-  let quote: '"' | "'" | null = null;
   let bracketDepth = 0;
   let parenDepth = 1;
-  for (let i = openIndex + 1; i < input.length; i++) {
-    const ch = input[i];
-    if (ch === '\\') {
-      i++;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
+  let matchIndex = -1;
+  scanCssUnquoted(input, openIndex + 1, (ch, i) => {
     if (ch === '[') {
       bracketDepth++;
-      continue;
+      return;
     }
     if (ch === ']' && bracketDepth > 0) {
       bracketDepth--;
-      continue;
+      return;
     }
     if (bracketDepth > 0) {
-      continue;
+      return;
     }
     if (ch === '(') {
       parenDepth++;
-      continue;
+      return;
     }
     if (ch === ')') {
       parenDepth--;
-      if (parenDepth === 0) return i;
+      if (parenDepth === 0) {
+        matchIndex = i;
+        return false;
+      }
     }
-  }
-  return -1;
+  });
+  return matchIndex;
 }
 
 function validateAttributeSelector(inner: string): string | null {
@@ -918,22 +1054,11 @@ function validateAttributeSelector(inner: string): string | null {
   if (i >= trimmed.length) return 'Missing attribute value in CSS selector';
 
   if (trimmed[i] === '"' || trimmed[i] === "'") {
-    const quote = trimmed[i];
-    i++;
-    let closed = false;
-    while (i < trimmed.length) {
-      if (trimmed[i] === '\\') {
-        i += 2;
-        continue;
-      }
-      if (trimmed[i] === quote) {
-        closed = true;
-        i++;
-        break;
-      }
-      i++;
+    const closeQuote = findClosingCssQuote(trimmed, i);
+    if (closeQuote === -1) {
+      return 'Unclosed attribute value quote in CSS selector';
     }
-    if (!closed) return 'Unclosed attribute value quote in CSS selector';
+    i = closeQuote + 1;
   } else {
     const valueStart = i;
     while (i < trimmed.length) {
@@ -1261,13 +1386,16 @@ export function isGarbageContent(content: string): boolean {
   return false;
 }
 
-async function extractFromSnapshotPage(
+function extractFromSnapshotPage(
   html: string,
   pageUrl: string,
   fallbackTitle: string,
-): Promise<ArchivedArticle | null> {
+  useHtmlTitleFallback = true,
+): ArchivedArticle | null {
   if (isCloudflareChallenge(html)) return null;
-  const title = extractTitleFromHtml(html, fallbackTitle);
+  const readabilityFallbackTitle = useHtmlTitleFallback
+    ? extractTitleFromHtml(html, fallbackTitle)
+    : fallbackTitle;
   const imageUrl = extractImageFromHtml(html, pageUrl);
 
   // Try Readability first for clean extraction
@@ -1275,7 +1403,7 @@ async function extractFromSnapshotPage(
   if (readability?.content && !isGarbageContent(readability.content)) {
     return {
       archiveUrl: pageUrl,
-      title: readability.title || title,
+      title: readability.title || readabilityFallbackTitle,
       content: readability.content,
       imageUrl,
     };
@@ -1309,7 +1437,7 @@ async function tryArchiveMirror(
 
   // If it's a direct snapshot page, extract content immediately
   if (isArchiveSnapshotPage(searchPage.html)) {
-    const result = await extractFromSnapshotPage(
+    const result = extractFromSnapshotPage(
       searchPage.html,
       searchPage.url,
       fallbackTitle,
@@ -1348,7 +1476,7 @@ async function tryArchiveMirror(
       }
 
       if (isArchiveSnapshotPage(snapshotPage.html)) {
-        const result = await extractFromSnapshotPage(
+        const result = extractFromSnapshotPage(
           snapshotPage.html,
           snapshotPage.url,
           fallbackTitle,
@@ -1484,32 +1612,13 @@ export async function fetchArchivedArticle(
 
   // 3. Last resort: fetch original directly with Readability
   const originalPage = await fetchPage(originalUrl, 8_000, proxyBaseUrl);
-  if (originalPage && !isCloudflareChallenge(originalPage.html)) {
-    const readability = extractWithReadability(
-      originalPage.html,
-      originalPage.url,
-    );
-    if (readability?.content && !isGarbageContent(readability.content)) {
-      return {
-        archiveUrl: originalPage.url,
-        title: readability.title || fallbackTitle,
-        content: readability.content,
-        imageUrl: extractImageFromHtml(originalPage.html, originalPage.url),
-      };
-    }
-    const fallback = extractWithFallback(
+  if (originalPage) {
+    return extractFromSnapshotPage(
       originalPage.html,
       originalPage.url,
       fallbackTitle,
+      false,
     );
-    if (fallback && !isGarbageContent(fallback.content)) {
-      return {
-        archiveUrl: originalPage.url,
-        title: fallback.title,
-        content: fallback.content,
-        imageUrl: fallback.imageUrl,
-      };
-    }
   }
 
   return null;
