@@ -19,8 +19,13 @@ TypeScript type checking (`npm run check`) and ESLint (`npm run lint`) isolate g
 
 ## Environment Setup
 
-- **Node.js**: `>=22.19.0` (CI and Docker use Node 26). Install dependencies with `npm ci` (or `npm install`).
-- **Python 3.12**: Used by evaluation scripts and unit tests in `scripts/`. Create a local virtual environment so `ruff` and `mypy` are on `PATH`:
+- **Node.js**: `>=22.19.0` (CI and the Docker image run on Node 26). Install dependencies using the same flags as CI:
+
+```bash
+npm ci --ignore-scripts --no-audit --no-fund
+```
+
+- **Python `3.12+`**: Used by evaluation scripts, linting, type checks, and unit tests in `scripts/`. Create a local virtual environment so `ruff` and `mypy` are on `PATH`:
 
 ```bash
 python3 -m venv .venv
@@ -36,6 +41,28 @@ python -m pip install -r requirements-dev.txt
 export APP_SECRET=ci-only-test-key-not-for-production
 ```
 
+## Development Commands
+
+| Command                 | Description                                                                                      |
+| ----------------------- | ------------------------------------------------------------------------------------------------ |
+| `npm run dev`           | Start development server with hot reload                                                         |
+| `npm run build`         | Build SvelteKit app for production                                                               |
+| `npm run build:worker`  | Dry-run bundle the Cloudflare Worker proxy                                                       |
+| `npm run preview`       | Preview the production build locally                                                             |
+| `npm run check`         | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker (fails on warnings) |
+| `npm run check:python`  | Run mypy checks for Python scripts                                                               |
+| `npm run check:watch`   | SvelteKit type checking in watch mode                                                            |
+| `npm run lint`          | Run Prettier and runtime-scoped ESLint (fails on warnings)                                       |
+| `npm run lint:python`   | Run Ruff format and lint checks for Python scripts                                               |
+| `npm run format`        | Auto-format code with Prettier and Ruff                                                          |
+| `npm run format:python` | Auto-format Python scripts with Ruff                                                             |
+| `npm run test`          | Run Vitest (including `reddit-proxy` in `workerd`) and unittest                                  |
+| `npm run test:unit`     | Run JavaScript and TypeScript tests with Vitest                                                  |
+| `npm run test:python`   | Run Python unit tests                                                                            |
+| `npm run test:watch`    | Run tests in watch mode                                                                          |
+| `npm run db:generate`   | Generate Drizzle migration files                                                                 |
+| `npm run db:migrate`    | Apply generated migrations to the Drizzle scratch database                                       |
+
 ## Local Verification (Matches CI)
 
 Format both JavaScript/TypeScript/Svelte/Markdown and Python code before committing:
@@ -45,9 +72,12 @@ npm run format         # Runs prettier --write . && npm run format:python
 npm run format:python  # Runs ruff format scripts
 ```
 
-Run the same verification sequence as `.github/workflows/ci.yml` before opening or updating a pull request:
+Run the same verification sequence as `.github/workflows/ci.yml` (`jobs.verify` and `jobs.docker`) before opening or updating a pull request:
 
 ```bash
+npm ci --ignore-scripts --no-audit --no-fund
+npm audit --omit=dev --audit-level=moderate
+
 # Check formatting and runtime-scoped ESLint rules (fails on warnings)
 npm run lint
 
@@ -64,12 +94,13 @@ npm run db:generate && npm run db:migrate
 # Run Vitest (including reddit-proxy in workerd) and Python unit tests
 APP_SECRET=ci-only-test-key-not-for-production npm test
 
-# Build the SvelteKit application and dry-run bundle the Cloudflare Worker
+# Build the SvelteKit application, dry-run bundle the Cloudflare Worker, and build the Docker image
 APP_SECRET=ci-only-test-key-not-for-production npm run build
 npm run build:worker
+docker build .
 ```
 
-## Targeted Checks
+## Targeted Checks & Notes
 
 - Run a single Vitest file:
   ```bash
