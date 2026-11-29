@@ -10,6 +10,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
+import { getDecayedStrength } from '#lib/server/preferences.ts';
 import {
   buildSafeDecisionInput,
   JEV_DECISION_QUESTIONS,
@@ -36,7 +37,6 @@ function getJevEndpoint(): string {
   );
 }
 const SUBQ_MODEL = 'subq-snap-preview';
-const PREFERENCE_HALF_LIFE_DAYS = 45;
 const READER_PROFILE_CACHE_TTL_MS = 60_000;
 
 type ReaderProfileCacheEntry = {
@@ -176,21 +176,6 @@ export function isRankingProviderConfigured(
   return Boolean(readApiKey(provider));
 }
 
-function decayedStrength(strength: number, lastReinforced: number): number {
-  const ageDays = Math.max(
-    0,
-    (Date.now() - Number(lastReinforced || 0)) / (24 * 60 * 60 * 1000),
-  );
-  return Math.max(
-    0,
-    Math.min(
-      1,
-      Number(strength || 0) *
-        Math.pow(0.5, ageDays / PREFERENCE_HALF_LIFE_DAYS),
-    ),
-  );
-}
-
 function getReaderProfile(): Record<string, unknown> {
   const db = getDb();
   const now = Date.now();
@@ -292,7 +277,11 @@ function getReaderProfile(): Record<string, unknown> {
       positiveEvidenceCount: 0,
       negativeEvidenceCount: 0,
     };
-    const decayed = decayedStrength(row.strength, row.last_reinforced);
+    const decayed = getDecayedStrength(
+      Number(row.strength || 0),
+      Number(row.last_reinforced || 0),
+      { decayMissingFromEpoch: true },
+    );
     const evidence = Math.max(0, Number(row.evidence_count || 0));
     if (row.polarity === 'negative') {
       current.negative += decayed;
