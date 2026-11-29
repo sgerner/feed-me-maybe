@@ -152,7 +152,10 @@ describe('selected ranking provider', () => {
       DATABASE_URL: process.env.DATABASE_URL,
     }));
 
+    let closeResetDb: (() => void) | undefined;
     try {
+      const { getDb, closeDb } = await import('#lib/server/db/index.ts');
+      closeResetDb = closeDb;
       const {
         isJevConfigured,
         isRankingProviderConfigured,
@@ -177,6 +180,11 @@ describe('selected ranking provider', () => {
       expect(await processJevArticle('dotenv-jev-score')).toEqual({
         model: 'jev-latest',
       });
+      expect(
+        getDb()
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .get('dotenv-jev-score'),
+      ).toEqual({ jev_score: 0.91 });
       expect(fetchSpy).toHaveBeenCalledTimes(1);
       expect(fetchSpy.mock.calls[0][0]).toBe(
         'https://dotenv.typesafe.example/v1/systemone',
@@ -192,19 +200,14 @@ describe('selected ranking provider', () => {
       expect(await processJevArticle('runtime-endpoint-score')).toEqual({
         model: 'jev-latest',
       });
+      expect(
+        getDb()
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .get('runtime-endpoint-score'),
+      ).toEqual({ jev_score: 0.91 });
       expect(fetchSpy.mock.calls[1][0]).toBe(
         'https://runtime.typesafe.example/v1/systemone',
       );
-      expect(
-        testDb.db
-          .prepare(
-            'SELECT id, jev_score FROM articles WHERE id IN (?, ?) ORDER BY id',
-          )
-          .all('dotenv-jev-score', 'runtime-endpoint-score'),
-      ).toEqual([
-        { id: 'dotenv-jev-score', jev_score: 0.91 },
-        { id: 'runtime-endpoint-score', jev_score: 0.91 },
-      ]);
 
       // Empty-string overrides in process.env suppress $app/env/private fallbacks.
       process.env.TYPESAFE_API_KEY_FILE = '';
@@ -212,6 +215,7 @@ describe('selected ranking provider', () => {
       expect(isJevConfigured()).toBe(false);
       expect(isSubqConfigured()).toBe(false);
     } finally {
+      closeResetDb?.();
       vi.doUnmock('$app/env/private');
       vi.resetModules();
     }
