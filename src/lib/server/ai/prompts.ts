@@ -73,6 +73,12 @@ Signals are descriptive labels, not user preferences.
 Use exactly one contentType from this list: ${ARTICLE_ANALYSIS_CONTENT_TYPES.join(', ')}.
 Return JSON keys: summary, topics, entities, contentType, relevanceScore, noveltyScore, qualityScore, signals.`;
 
+export type NormalizedArticleAnalysisText = {
+  title: string;
+  summary: string;
+  content: string;
+};
+
 export function hasArticleAnalysisText(
   summary: string | null | undefined,
   content: string | null | undefined,
@@ -80,23 +86,35 @@ export function hasArticleAnalysisText(
   return Boolean(stripHtml(summary || '') || stripHtml(content || ''));
 }
 
+export function normalizeArticleAnalysisText(article: {
+  title?: string | null;
+  summary?: string | null;
+  content?: string | null;
+}): NormalizedArticleAnalysisText {
+  const title = stripHtml(article.title || '').toLowerCase();
+  const summary = stripHtml(article.summary || '');
+  const content = stripHtml(article.content || '');
+  const summaryIsIncluded = Boolean(summary && summary === content);
+  return {
+    title: truncatePlainText(title, MAX_TITLE_CHARS),
+    summary:
+      summaryIsIncluded || !summary
+        ? ''
+        : truncatePlainText(summary, MAX_SUMMARY_CHARS),
+    content: content ? truncatePlainText(content, MAX_CONTENT_CHARS) : '',
+  };
+}
+
 export function buildArticleAnalysisPrompt(
   article: ArticleAnalysisInput,
 ): string {
-  const summary = stripHtml(article.summary || '');
-  const content = stripHtml(article.content || '');
-  const summaryIsIncluded = summary && summary === content;
+  const normalized = normalizeArticleAnalysisText(article);
   return JSON.stringify({
     title: clipText(article.title || '', MAX_TITLE_CHARS),
     author: clipText(article.author || '', MAX_META_CHARS),
     age: clipText(article.publishedAge || '', 32),
     categories: joinList(article.categories, 6),
-    summary:
-      summaryIsIncluded || !summary
-        ? undefined
-        : truncatePlainText(summary, MAX_SUMMARY_CHARS),
-    content: content
-      ? truncatePlainText(content, MAX_CONTENT_CHARS)
-      : undefined,
+    summary: normalized.summary || undefined,
+    content: normalized.content || undefined,
   });
 }

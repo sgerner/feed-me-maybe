@@ -187,7 +187,7 @@ const GROUPED_FEED_HEALTH_SELECT = `
         started_at,
         ROW_NUMBER() OVER (
           PARTITION BY json_extract(payload, '$.feedId')
-          ORDER BY CASE status WHEN 'processing' THEN 0 ELSE 1 END, created_at ASC
+          ORDER BY CASE status WHEN 'processing' THEN 0 ELSE 1 END, created_at ASC, id ASC
         ) AS rn
       FROM jobs
       WHERE type = 'feed_fetch'

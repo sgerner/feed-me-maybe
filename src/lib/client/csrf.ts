@@ -45,21 +45,13 @@ export function fetchWithCsrf(
   const { timeoutMs, ...requestInit } = init;
   const effectiveTimeoutMs =
     timeoutMs ??
-    (requestInit.signal === undefined
-      ? DEFAULT_CSRF_FETCH_TIMEOUT_MS
-      : undefined);
+    (requestInit.signal == null ? DEFAULT_CSRF_FETCH_TIMEOUT_MS : undefined);
   const timeoutSignal =
-    effectiveTimeoutMs !== undefined &&
-    effectiveTimeoutMs > 0 &&
-    typeof AbortSignal !== 'undefined' &&
-    'timeout' in AbortSignal
+    effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0
       ? AbortSignal.timeout(effectiveTimeoutMs)
       : undefined;
   const signal =
-    requestInit.signal &&
-    timeoutSignal &&
-    typeof AbortSignal !== 'undefined' &&
-    'any' in AbortSignal
+    requestInit.signal && timeoutSignal
       ? AbortSignal.any([requestInit.signal, timeoutSignal])
       : (requestInit.signal ?? timeoutSignal);
   return fetch(input, {

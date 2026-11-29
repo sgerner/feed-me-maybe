@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_CSRF_FETCH_TIMEOUT_MS,
   FEED_DISCOVERY_TIMEOUT_MS,
@@ -6,34 +6,68 @@ import {
 } from './csrf';
 
 describe('fetchWithCsrf', () => {
+  const fetchMock = vi.fn<typeof fetch>();
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(new Response(null, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
-  it('attaches CSRF header and uses default 15s timeout when no signal or timeoutMs is passed', async () => {
+  it('attaches a default 15s AbortSignal.timeout when init.signal is omitted or nullish', async () => {
     vi.stubGlobal('document', {
-      cookie: 'other=1; feed-me-maybe-csrf=token%20123',
+      cookie: 'other=1; feed-me-maybe-csrf=token%2B123',
     });
     const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue(Response.json({ ok: true }, { status: 200 }));
-    vi.stubGlobal('fetch', fetchMock);
 
-    await fetchWithCsrf('/api/settings', { method: 'POST' });
+    await fetchWithCsrf('/api/feeds/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
 
+    expect(timeoutSpy).toHaveBeenCalledOnce();
     expect(timeoutSpy).toHaveBeenCalledWith(DEFAULT_CSRF_FETCH_TIMEOUT_MS);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(new Headers(init.headers).get('x-csrf-token')).toBe('token 123');
-    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(fetchMock).toHaveBeenCalledOnce();
+
+    const [input, init] = fetchMock.mock.calls[0]!;
+    expect(input).toBe('/api/feeds/refresh');
+    expect(init?.method).toBe('POST');
+    expect(init?.signal).toBeInstanceOf(AbortSignal);
+    expect(init?.signal).toBe(timeoutSpy.mock.results[0]?.value);
+    const headers = new Headers(init?.headers);
+    expect(headers.get('content-type')).toBe('application/json');
+    expect(headers.get('x-csrf-token')).toBe('token+123');
+
+    await fetchWithCsrf('/api/feeds/refresh', { signal: null });
+    expect(timeoutSpy).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]?.[1]?.signal).toBe(
+      timeoutSpy.mock.results[1]?.value,
+    );
+  });
+
+  it('preserves caller-supplied init.signal without creating a default timeout signal', async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    const controller = new AbortController();
+
+    await fetchWithCsrf('/api/article-state', {
+      method: 'POST',
+      signal: controller.signal,
+    });
+
+    expect(timeoutSpy).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
   });
 
   it('combines caller AbortController signal with 30s discovery timeout and aborts when controller aborts', async () => {
     const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
     let capturedSignal: AbortSignal | undefined;
-    const fetchMock = vi.fn().mockImplementation((_url, init?: RequestInit) => {
+    fetchMock.mockImplementation((_url, init?: RequestInit) => {
       capturedSignal = init?.signal ?? undefined;
       return new Promise<Response>((_resolve, reject) => {
         capturedSignal?.addEventListener('abort', () => {
@@ -41,7 +75,6 @@ describe('fetchWithCsrf', () => {
         });
       });
     });
-    vi.stubGlobal('fetch', fetchMock);
 
     const controller = new AbortController();
     const pending = fetchWithCsrf('/api/feeds', {
