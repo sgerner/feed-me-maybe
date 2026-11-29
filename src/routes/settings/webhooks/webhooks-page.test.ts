@@ -70,18 +70,9 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-let stubDomGlobals: () => void;
-
-beforeAll(async () => {
-  const parsed = parseHTML(
-    '<!doctype html><html><head></head><body></body></html>',
-  );
-  domWindow = parsed.window as unknown as Window & typeof globalThis;
-  domDocument = parsed.document as unknown as Document;
-
+function stubDomGlobals(): void {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
-  const fallbackGlobals = new Map<string, unknown>();
   for (const key of [
     'window',
     'document',
@@ -113,23 +104,24 @@ beforeAll(async () => {
     'Event',
     'CustomEvent',
   ]) {
-    fallbackGlobals.set(
-      key,
-      winRecord[key] ?? class extends BaseHtmlElement {},
-    );
+    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
   }
+  if (typeof globalThis.requestAnimationFrame !== 'function') {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    );
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+  }
+}
 
-  stubDomGlobals = () => {
-    for (const [key, value] of fallbackGlobals) {
-      vi.stubGlobal(key, value);
-    }
-    if (typeof globalThis.requestAnimationFrame !== 'function') {
-      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
-        setTimeout(() => cb(Date.now()), 0),
-      );
-      vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
-    }
-  };
+beforeAll(async () => {
+  const parsed = parseHTML(
+    '<!doctype html><html><head></head><body></body></html>',
+  );
+  domWindow = parsed.window as unknown as Window & typeof globalThis;
+  domDocument = parsed.document as unknown as Document;
+
+  const winRecord = domWindow as unknown as Record<string, unknown>;
   stubDomGlobals();
 
   // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
@@ -280,13 +272,11 @@ beforeAll(async () => {
 beforeEach(() => {
   stubDomGlobals();
   vi.clearAllMocks();
-  mockRefreshAll.mockImplementation(async () => undefined);
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });
 
 afterEach(async () => {
-  stubDomGlobals();
   if (mountedInstance) {
     await svelteClient.unmount(mountedInstance);
     mountedInstance = null;
