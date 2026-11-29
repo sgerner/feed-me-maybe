@@ -13,7 +13,22 @@ import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from typing import Any, Protocol
 from unittest import mock
+
+
+class ExporterModule(Protocol):
+    def export_cohort(self, args: Namespace) -> dict[str, Any]:
+        ...
+
+    def iso_timestamp(self, epoch_ms: int | float | None) -> str | None:
+        ...
+
+    def parse_authors(self, raw_author: str) -> list[str]:
+        ...
+
+    def parse_timestamp(self, value: str) -> int:
+        ...
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,8 +36,9 @@ EXPORTER_PATH = ROOT / "scripts" / "export-decision-cohort.py"
 EVALUATOR_PATH = ROOT / "scripts" / "evaluate-decisions.ts"
 SPEC = importlib.util.spec_from_file_location("export_decision_cohort", EXPORTER_PATH)
 assert SPEC and SPEC.loader
-exporter = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(exporter)
+_exporter_module = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(_exporter_module)
+exporter: ExporterModule = _exporter_module
 
 
 class TemporalExportTests(unittest.TestCase):
@@ -146,7 +162,7 @@ class TemporalExportTests(unittest.TestCase):
             (f"metadata-{article_id}", article_id, summary, json.dumps(topics), processed_at),
         )
 
-    def _export(self) -> dict:
+    def _export(self) -> dict[str, Any]:
         return exporter.export_cohort(
             Namespace(
                 input=str(self.db_path),
