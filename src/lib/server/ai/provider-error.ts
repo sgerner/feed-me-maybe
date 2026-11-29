@@ -1,11 +1,12 @@
 /** A provider rejection whose HTTP status survives wrapping by processing jobs. */
 export class ProviderHttpError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly retryAt?: number,
-  ) {
+  readonly status: number;
+  readonly retryAt?: number;
+
+  constructor(message: string, status: number, retryAt?: number) {
     super(message);
+    this.status = status;
+    this.retryAt = retryAt;
   }
 
   get permanent(): boolean {
