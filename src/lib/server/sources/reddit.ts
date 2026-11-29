@@ -10,6 +10,7 @@ import {
   fetchSafe,
   readResponseText,
 } from '#lib/server/network.ts';
+import { readPrivateEnv } from '#lib/server/env.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
 
@@ -460,7 +461,8 @@ export async function fetchRedditSource(
   // If RSS failed or returned nothing, try the JSON API as a fallback
   const jsonUrl = source.fetchUrl.replace(/\.rss(\?|$)/, '.json$1');
   const userAgent =
-    process.env.REDDIT_USER_AGENT || 'web:feed-me-maybe:v1.0 (by /u/sgerner)';
+    readPrivateEnv('REDDIT_USER_AGENT')?.trim() ||
+    'web:feed-me-maybe:v1.0 (by /u/sgerner)';
   const headers: Record<string, string> = {
     'User-Agent': userAgent,
     Accept: 'application/json',

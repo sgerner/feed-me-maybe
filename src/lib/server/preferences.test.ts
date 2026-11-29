@@ -835,4 +835,122 @@ describe('preference learning model', () => {
       vi.useRealTimers();
     }
   });
+
+  it('preserves bounded strength and unclamped raw_mass across batch interactions, batch reversals, and batch heuristic scoring', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      updatePreferenceMemoryFromInteractions,
+      reversePreferenceMemoryDeltasBatch,
+      updateHeuristicScores,
+      getDecayedStrength,
+    } = await import('./preferences');
+    const db = getDb();
+    db.prepare('DELETE FROM user_preference_memory').run();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const baseNow = Date.now();
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(baseNow);
+      db.prepare(
+        'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        'feed-batch-pref',
+        'https://example.com/batch.xml',
+        'Batch',
+        baseNow,
+        baseNow,
+      );
+
+      for (let i = 1; i <= 14; i++) {
+        const id = `batch-pref-${i}`;
+        db.prepare(
+          'INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, heuristic_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 50, ?, ?, ?)',
+        ).run(
+          id,
+          'feed-batch-pref',
+          `https://example.com/${id}`,
+          `Batch Item ${i}`,
+          'Summary',
+          baseNow,
+          baseNow,
+          baseNow,
+        );
+        db.prepare(
+          "INSERT OR REPLACE INTO article_ai_metadata (id, article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, likely_user_interest, signals, explanation, analysis_status, processed_at, created_at) VALUES (?, ?, 'Summary', ?, '[]', 'news', 0.7, 0.5, 0.6, 'high', '[]', '', 'ready', ?, ?)",
+        ).run(`meta-${id}`, id, JSON.stringify(['AI']), baseNow, baseNow);
+      }
+
+      const batchResult = updatePreferenceMemoryFromInteractions([
+        ...Array.from({ length: 8 }, (_, idx) => ({
+          articleId: `batch-pref-${idx + 1}`,
+          type: 'boost' as const,
+        })),
+        ...Array.from({ length: 3 }, (_, idx) => ({
+          articleId: `batch-pref-${idx + 9}`,
+          type: 'thumbs_down' as const,
+        })),
+      ]);
+      expect(batchResult.deltasByItem).toHaveLength(11);
+
+      updateHeuristicScores(['batch-pref-12', 'batch-pref-13']);
+      const scoredRows = db
+        .prepare(
+          'SELECT id, heuristic_score FROM articles WHERE id IN (?, ?) ORDER BY id',
+        )
+        .all('batch-pref-12', 'batch-pref-13') as Array<{
+        id: string;
+        heuristic_score: number;
+      }>;
+      expect(scoredRows[0]?.heuristic_score).toBeGreaterThan(50);
+      expect(scoredRows[1]?.heuristic_score).toBeGreaterThan(50);
+
+      // Verify 90-day decay + batch read stays bounded and batch partial undo preserves decayed strength
+      db.prepare('DELETE FROM user_preference_memory').run();
+      const threeBoosts = updatePreferenceMemoryFromInteractions([
+        { articleId: 'batch-pref-1', type: 'boost' },
+        { articleId: 'batch-pref-2', type: 'boost' },
+        { articleId: 'batch-pref-3', type: 'boost' },
+      ]);
+
+      vi.setSystemTime(baseNow + 45 * dayMs);
+      reversePreferenceMemoryDeltasBatch([
+        { deltas: threeBoosts.deltasByItem[0], timestamp: baseNow },
+        { deltas: threeBoosts.deltasByItem[1], timestamp: baseNow },
+      ]);
+
+      const afterUndo = db
+        .prepare(
+          "SELECT strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE label = 'topic:ai' AND polarity = 'positive'",
+        )
+        .get() as {
+        strength: number;
+        raw_mass: number;
+        evidence_count: number;
+        last_reinforced: number;
+      };
+      expect(afterUndo.evidence_count).toBe(1);
+      expect(
+        getDecayedStrength(afterUndo.strength, afterUndo.last_reinforced),
+      ).toBeCloseTo(0.45 * 1.5 * 0.5, 4);
+
+      vi.setSystemTime(baseNow + 90 * dayMs);
+      updatePreferenceMemoryFromInteractions([
+        { articleId: 'batch-pref-14', type: 'read' },
+      ]);
+      const afterRead = db
+        .prepare(
+          "SELECT strength, raw_mass, evidence_count FROM user_preference_memory WHERE label = 'topic:ai' AND polarity = 'positive'",
+        )
+        .get() as {
+        strength: number;
+        raw_mass: number;
+        evidence_count: number;
+      };
+      expect(afterRead.evidence_count).toBe(2);
+      expect(afterRead.strength).toBeCloseTo(0.45 * 1.5 * 0.25 + 0.01 * 1.5, 4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

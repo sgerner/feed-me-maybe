@@ -7,6 +7,7 @@ import { ProviderHttpError, retryAtFromHeader } from './provider-error';
 import fs from 'node:fs';
 import { buildRankingPreferenceInput } from '#lib/server/ai/preference-input.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { readPrivateEnv } from '#lib/server/env.ts';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import {
@@ -26,12 +27,17 @@ import {
   markArticleForRankingRefresh,
 } from '#lib/server/ranking-freshness.ts';
 
-const JEV_ENDPOINT =
-  process.env.TYPESAFE_API_URL ||
-  process.env.JEV_API_URL ||
-  'https://api.typesafe.ai/v1/systemone';
+const DEFAULT_JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 const JEV_MODEL = 'jev-latest';
 const SUBQ_ENDPOINT = 'https://api.subq.ai/v1/systemone';
+
+function getJevEndpoint(): string {
+  return (
+    readPrivateEnv('TYPESAFE_API_URL')?.trim() ||
+    readPrivateEnv('JEV_API_URL')?.trim() ||
+    DEFAULT_JEV_ENDPOINT
+  );
+}
 const SUBQ_MODEL = 'subq-snap-preview';
 const READER_PROFILE_CACHE_TTL_MS = 60_000;
 
@@ -44,10 +50,6 @@ type ReaderProfileCacheEntry = {
 };
 
 let readerProfileCache: ReaderProfileCacheEntry | null = null;
-
-export function clearReaderProfileCache(): void {
-  readerProfileCache = null;
-}
 
 type ArticleJevRow = {
   title: string | null;
@@ -78,19 +80,24 @@ function compactText(value: unknown, limit: number): string {
 function readApiKey(provider: RankingProvider): string {
   const direct =
     provider === 'jev'
-      ? (process.env.TYPESAFE_API_KEY || process.env.JEV_API_KEY || '').trim()
-      : (process.env.SUBQ_API_KEY || '').trim();
+      ? readPrivateEnv('TYPESAFE_API_KEY')?.trim() ||
+        readPrivateEnv('JEV_API_KEY')?.trim() ||
+        ''
+      : readPrivateEnv('SUBQ_API_KEY')?.trim() || '';
   if (direct) return direct;
 
   const paths = (
     provider === 'jev'
       ? [
-          process.env.TYPESAFE_API_KEY_FILE,
-          process.env.JEV_API_KEY_FILE,
+          readPrivateEnv('TYPESAFE_API_KEY_FILE')?.trim(),
+          readPrivateEnv('JEV_API_KEY_FILE')?.trim(),
           '/run/secrets/typesafe_api_key',
           '/run/secrets/jev_api_key',
         ]
-      : [process.env.SUBQ_API_KEY_FILE, '/run/secrets/subq_api_key']
+      : [
+          readPrivateEnv('SUBQ_API_KEY_FILE')?.trim(),
+          '/run/secrets/subq_api_key',
+        ]
   ).filter((value): value is string => Boolean(value));
 
   for (const filePath of paths) {
@@ -373,7 +380,7 @@ async function requestRankingScore(
   state: Record<string, unknown>,
   apiKey: string,
 ): Promise<RankingScoreResult> {
-  const endpoint = provider === 'jev' ? JEV_ENDPOINT : SUBQ_ENDPOINT;
+  const endpoint = provider === 'jev' ? getJevEndpoint() : SUBQ_ENDPOINT;
   const model = provider === 'jev' ? JEV_MODEL : SUBQ_MODEL;
   const providerName = provider === 'jev' ? 'TypeSafe' : 'SubQ';
   const { response } = await fetchSafe(
@@ -556,13 +563,6 @@ async function scoreArticleWithJevInternal(
       { cause: error },
     );
   }
-}
-
-export async function scoreArticleWithJev(
-  articleId: string,
-): Promise<number | null> {
-  const result = await scoreArticleWithJevInternal(articleId);
-  return result ? result.score : null;
 }
 
 export async function processJevArticle(
