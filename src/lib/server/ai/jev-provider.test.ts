@@ -154,7 +154,7 @@ describe('selected ranking provider', () => {
 
     let closeResetDb: (() => void) | undefined;
     try {
-      const { closeDb } = await import('#lib/server/db/index.ts');
+      const { getDb, closeDb } = await import('#lib/server/db/index.ts');
       closeResetDb = closeDb;
       const {
         isJevConfigured,
@@ -181,7 +181,7 @@ describe('selected ranking provider', () => {
         model: 'jev-latest',
       });
       expect(
-        testDb.db
+        getDb()
           .prepare('SELECT jev_score FROM articles WHERE id = ?')
           .get('dotenv-jev-score'),
       ).toEqual({ jev_score: 0.91 });
@@ -201,7 +201,7 @@ describe('selected ranking provider', () => {
         model: 'jev-latest',
       });
       expect(
-        testDb.db
+        getDb()
           .prepare('SELECT jev_score FROM articles WHERE id = ?')
           .get('runtime-endpoint-score'),
       ).toEqual({ jev_score: 0.91 });
