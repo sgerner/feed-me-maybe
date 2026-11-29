@@ -98,8 +98,27 @@ describe('formatContent', () => {
     expect(normalizeUserContentId('USER-CONTENT-user-content-fn-1')).toBe(
       'user-content-fn-1',
     );
+    expect(
+      normalizeUserContentId('  User-Content-USER-CONTENT-user-content-fn-1  '),
+    ).toBe('user-content-fn-1');
+    expect(normalizeUserContentId(`${'user-content-'.repeat(100)}Marker`)).toBe(
+      'user-content-Marker',
+    );
+    expect(
+      normalizeUserContentId('USER-CONTENT-user-content-'),
+    ).toBeUndefined();
+    expect(normalizeUserContentId('a'.repeat(200))).toBe(
+      `user-content-${'a'.repeat(200)}`,
+    );
+    expect(normalizeUserContentId(`user-content-${'a'.repeat(200)}`)).toBe(
+      `user-content-${'a'.repeat(200)}`,
+    );
+    expect(normalizeUserContentId('a'.repeat(201))).toBeUndefined();
     expect(normalizeFragmentHref('#user-content-fn-1')).toBe(
       '#user-content-fn-1',
+    );
+    expect(normalizeFragmentHref('#USER-CONTENT-fnref%3A1')).toBe(
+      '#user-content-fnref:1',
     );
 
     const md = formatContent('Jump to [note](#fn-2) or [ext](mailto:a@b.co).');
@@ -137,6 +156,54 @@ describe('formatContent', () => {
         strippedFootnotes,
       ),
     ).toBe(false);
+  });
+
+  it('bounds runtime linearly and rejects oversized id, #fragment, and table headers inputs', () => {
+    const prefix = 'user-content-';
+    const smallHtml = `<p id="${prefix.repeat(3000)}Marker">Small marker check</p>`;
+    const largeHtml = `<p id="${prefix.repeat(12000)}Marker">Large marker check</p>`;
+    const fragmentHtml = `<p><a href="#${prefix.repeat(12000)}Marker">Polled marker check</a></p>`;
+    const headersHtml = `<table><tr><td headers="${prefix.repeat(12000)}Marker">Cell check</td></tr></table>`;
+
+    // Warm up JIT paths before timing assertions.
+    sanitizeHtml('<p id="warmup"><a href="#warmup">Warmup</a></p>');
+
+    const t0 = performance.now();
+    const smallResult = sanitizeHtml(smallHtml);
+    const t1 = performance.now();
+    const largeResult = sanitizeHtml(largeHtml);
+    const t2 = performance.now();
+    const fragmentResult = sanitizeHtml(fragmentHtml);
+    const t3 = performance.now();
+    const headersResult = sanitizeHtml(headersHtml);
+    const t4 = performance.now();
+
+    const smallMs = t1 - t0;
+    const largeMs = t2 - t1;
+    const fragmentMs = t3 - t2;
+    const headersMs = t4 - t3;
+
+    expect(smallResult).toBe('<p>Small marker check</p>');
+    expect(largeResult).toBe('<p>Large marker check</p>');
+    expect(fragmentResult).toBe('<p><a>Polled marker check</a></p>');
+    expect(headersResult).toBe('<table><tr><td>Cell check</td></tr></table>');
+
+    expect(smallMs).toBeLessThan(50);
+    expect(largeMs).toBeLessThan(50);
+    expect(fragmentMs).toBeLessThan(50);
+    expect(headersMs).toBeLessThan(50);
+    expect(largeMs).toBeLessThan(Math.max(smallMs, 5) * 8);
+
+    const manyHeaderTokens = Array.from(
+      { length: 100 },
+      (_, idx) => `col-${idx}`,
+    ).join(' ');
+    const cappedHeadersResult = sanitizeHtml(
+      `<table><tr><td headers="${manyHeaderTokens}">Capped</td></tr></table>`,
+    );
+    const headersMatch = cappedHeadersResult.match(/headers="([^"]+)"/);
+    expect(headersMatch).not.toBeNull();
+    expect(headersMatch![1].split(' ')).toHaveLength(64);
   });
 
   it('guards against DOM clobbering of main-content, app-sidebar, and window properties and drops invalid IDs', () => {
