@@ -508,31 +508,43 @@ export function reconcileResumedFeeds(
 
   let fetchJobsQueued = 0;
   if (enqueueFetch) {
-    const existingQueuedFeeds = db
+    const existingActiveFeeds = db
       .prepare(
         `
           SELECT id,
+                 status,
                  CASE WHEN json_valid(payload) = 1
-                      THEN json_extract(payload, '$.feedId') END AS feed_id
+                      THEN json_extract(payload, '$.feedId') END AS feed_id,
+                 CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.force') END AS is_forced
           FROM jobs
           WHERE type = ?
-            AND status = 'queued'
+            AND status IN ('queued', 'processing')
             AND CASE WHEN json_valid(payload) = 1
                      THEN json_extract(payload, '$.feedId') END IN (
               SELECT value FROM json_each(?)
             )
-          ORDER BY created_at ASC
+          ORDER BY created_at ASC, id ASC
         `,
       )
       .all(FEED_FETCH_JOB_TYPE, serializedFeedIds) as Array<{
       id: string;
+      status: string;
       feed_id: string | null;
+      is_forced: unknown;
     }>;
 
     const queuedJobByFeedId = new Map<string, string>();
-    for (const row of existingQueuedFeeds) {
-      if (row.feed_id && !queuedJobByFeedId.has(row.feed_id)) {
+    const processingForcedFeedIds = new Set<string>();
+    for (const row of existingActiveFeeds) {
+      if (!row.feed_id) continue;
+      if (row.status === 'queued' && !queuedJobByFeedId.has(row.feed_id)) {
         queuedJobByFeedId.set(row.feed_id, row.id);
+      } else if (
+        row.status === 'processing' &&
+        (row.is_forced === true || row.is_forced === 1)
+      ) {
+        processingForcedFeedIds.add(row.feed_id);
       }
     }
 
@@ -550,7 +562,8 @@ export function reconcileResumedFeeds(
       const existingJobId = queuedJobByFeedId.get(feedId);
       if (existingJobId) {
         wakeQueuedFeedFetch.run(now, now, existingJobId);
-      } else {
+        fetchJobsQueued += 1;
+      } else if (!processingForcedFeedIds.has(feedId)) {
         insertQueuedJob.run(
           crypto.randomUUID(),
           FEED_FETCH_JOB_TYPE,
@@ -562,8 +575,8 @@ export function reconcileResumedFeeds(
           now,
           now,
         );
+        fetchJobsQueued += 1;
       }
-      fetchJobsQueued += 1;
     }
   }
 

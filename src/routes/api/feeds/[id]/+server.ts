@@ -334,16 +334,22 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             `UPDATE jobs SET status = 'completed', completed_at = ?
             WHERE type = ? AND status = 'queued' AND json_extract(payload, '$.feedId') = ?`,
           ).run(now, FEED_FETCH_JOB_TYPE, params.id);
-          const shouldEnqueueFetch =
-            !validatedUrlResult || validatedUrlResult.items.length === 0;
           if (reEnabled && nextEnabled) {
             reconcileResumedFeeds([params.id], {
               now,
               db,
-              enqueueFetch: shouldEnqueueFetch,
+              enqueueFetch: false,
             });
-          } else if (nextEnabled && shouldEnqueueFetch) {
-            enqueueFeedFetch(params.id, { force: true, now });
+          }
+          if (
+            nextEnabled &&
+            (!validatedUrlResult || validatedUrlResult.items.length === 0)
+          ) {
+            enqueueFeedFetch(params.id, {
+              force: true,
+              supersedeProcessing: true,
+              now,
+            });
           }
         } else if (reEnabled && nextEnabled) {
           reconcileResumedFeeds([params.id], { now, db });
