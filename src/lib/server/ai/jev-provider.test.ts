@@ -23,8 +23,10 @@ describe('selected ranking provider', () => {
   const originalEnv = {
     JEV_API_KEY: process.env.JEV_API_KEY,
     JEV_API_KEY_FILE: process.env.JEV_API_KEY_FILE,
+    JEV_API_URL: process.env.JEV_API_URL,
     TYPESAFE_API_KEY: process.env.TYPESAFE_API_KEY,
     TYPESAFE_API_KEY_FILE: process.env.TYPESAFE_API_KEY_FILE,
+    TYPESAFE_API_URL: process.env.TYPESAFE_API_URL,
     SUBQ_API_KEY: process.env.SUBQ_API_KEY,
     SUBQ_API_KEY_FILE: process.env.SUBQ_API_KEY_FILE,
   };
@@ -40,6 +42,8 @@ describe('selected ranking provider', () => {
     process.env.TYPESAFE_API_KEY = '';
     process.env.JEV_API_KEY_FILE = '';
     process.env.TYPESAFE_API_KEY_FILE = '';
+    process.env.JEV_API_URL = '';
+    process.env.TYPESAFE_API_URL = '';
     process.env.SUBQ_API_KEY = 'test-subq-key';
     process.env.SUBQ_API_KEY_FILE = '';
 
@@ -119,6 +123,102 @@ describe('selected ranking provider', () => {
     process.env.SUBQ_API_KEY = '';
     expect(isRankingProviderConfigured('jev')).toBe(false);
     expect(isRankingProviderConfigured('subq')).toBe(false);
+  });
+
+  it('loads ranking keys, secret files, and endpoints from $app/env/private while honoring empty-string overrides', async () => {
+    await insertArticle('dotenv-jev-score');
+    const dotenvKeyFile = join(testDb.dir, 'dotenv-typesafe-key');
+    writeFileSync(dotenvKeyFile, 'file-typesafe-key\n', { mode: 0o600 });
+
+    delete process.env.TYPESAFE_API_KEY;
+    delete process.env.JEV_API_KEY;
+    delete process.env.SUBQ_API_KEY;
+    delete process.env.TYPESAFE_API_KEY_FILE;
+    delete process.env.JEV_API_KEY_FILE;
+    delete process.env.SUBQ_API_KEY_FILE;
+    delete process.env.TYPESAFE_API_URL;
+    delete process.env.JEV_API_URL;
+
+    vi.resetModules();
+    vi.doMock('$app/env/private', () => ({
+      TYPESAFE_API_KEY: '',
+      TYPESAFE_API_KEY_FILE: dotenvKeyFile,
+      TYPESAFE_API_URL: 'https://dotenv.typesafe.example/v1/systemone',
+      JEV_API_KEY: '',
+      JEV_API_KEY_FILE: '',
+      JEV_API_URL: '',
+      SUBQ_API_KEY: 'dotenv-subq-key',
+      SUBQ_API_KEY_FILE: '',
+      DATABASE_URL: process.env.DATABASE_URL,
+    }));
+
+    let closeResetDb: (() => void) | undefined;
+    try {
+      const { getDb, closeDb } = await import('#lib/server/db/index.ts');
+      closeResetDb = closeDb;
+      const {
+        isJevConfigured,
+        isRankingProviderConfigured,
+        isSubqConfigured,
+        processJevArticle,
+      } = await import('./jev');
+
+      expect(isJevConfigured()).toBe(true);
+      expect(isSubqConfigured()).toBe(true);
+      expect(isRankingProviderConfigured('jev')).toBe(true);
+
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation(
+          async () =>
+            new Response(
+              JSON.stringify({ answers: { would_open: { noul: 0.91 } } }),
+              { status: 200 },
+            ),
+        );
+
+      expect(await processJevArticle('dotenv-jev-score')).toEqual({
+        model: 'jev-latest',
+      });
+      expect(
+        getDb()
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .get('dotenv-jev-score'),
+      ).toEqual({ jev_score: 0.91 });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy.mock.calls[0][0]).toBe(
+        'https://dotenv.typesafe.example/v1/systemone',
+      );
+      expect(fetchSpy.mock.calls[0][1]?.headers).toMatchObject({
+        Authorization: 'Bearer file-typesafe-key',
+      });
+
+      // Runtime process.env endpoint override applies immediately without re-importing.
+      process.env.TYPESAFE_API_URL =
+        'https://runtime.typesafe.example/v1/systemone';
+      await insertArticle('runtime-endpoint-score');
+      expect(await processJevArticle('runtime-endpoint-score')).toEqual({
+        model: 'jev-latest',
+      });
+      expect(
+        getDb()
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .get('runtime-endpoint-score'),
+      ).toEqual({ jev_score: 0.91 });
+      expect(fetchSpy.mock.calls[1][0]).toBe(
+        'https://runtime.typesafe.example/v1/systemone',
+      );
+
+      // Empty-string overrides in process.env suppress $app/env/private fallbacks.
+      process.env.TYPESAFE_API_KEY_FILE = '';
+      process.env.SUBQ_API_KEY = '';
+      expect(isJevConfigured()).toBe(false);
+      expect(isSubqConfigured()).toBe(false);
+    } finally {
+      closeResetDb?.();
+      vi.doUnmock('$app/env/private');
+      vi.resetModules();
+    }
   });
 
   it('checks a SubQ secret file without returning its contents', async () => {

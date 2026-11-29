@@ -1,5 +1,10 @@
+import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
-import { normalizeTextArray, parseJsonTextArray } from './normalization';
+import {
+  normalizeTextArray,
+  parseJsonTextArray,
+  stripHtml,
+} from './normalization';
 
 describe('provider value normalization', () => {
   it('extracts labels from RSS object-shaped values without leaking object strings', () => {
@@ -29,5 +34,90 @@ describe('provider value normalization', () => {
       ),
     ).toBe('Hello & Co.');
     expect(stripHtml('&lt;img src="https://example.com/a.png"&gt;')).toBe('');
+  });
+
+  it('preserves double-entity decoding, valid HTML behavior, and literal angle brackets', () => {
+    expect(
+      stripHtml(
+        '&lt;p&gt;Use &amp;lt;T&amp;gt; &amp;amp; &amp;#x26; &amp;ldquo;quotes&amp;rdquo;&lt;/p&gt;',
+      ),
+    ).toBe('Use <T> & & “quotes”');
+    expect(
+      stripHtml(
+        'İstanbul <SCRIPT type="module">const fake = "</script-widget>";</SCRIPT><STYLE media="screen">body > p { color: red; }</STYLE><!-- hidden <script> --><style-scope>Merhaba</style-scope>',
+      ),
+    ).toBe('İstanbul Merhaba');
+    expect(stripHtml('Alpha<!-->Beta<!--->Gamma')).toBe('Alpha Beta Gamma');
+    expect(stripHtml('When a < b && c > d, keep trailing words')).toBe(
+      'When a < b && c > d, keep trailing words',
+    );
+    expect(stripHtml('Price <10 dollars and trailing <')).toBe(
+      'Price <10 dollars and trailing <',
+    );
+  });
+
+  it('consumes unclosed comments, script blocks, style blocks, and tags at end of input', () => {
+    expect(stripHtml('Visible <!-- unclosed comment with trailing text')).toBe(
+      'Visible',
+    );
+    expect(stripHtml('Visible &lt;!-- unclosed entity comment')).toBe(
+      'Visible',
+    );
+    expect(stripHtml('Visible <script>alert("unclosed")')).toBe('Visible');
+    expect(stripHtml('Visible &lt;script&gt;alert("unclosed")')).toBe(
+      'Visible',
+    );
+    expect(stripHtml('Visible <style>.hidden { display: none;')).toBe(
+      'Visible',
+    );
+    expect(stripHtml('Visible &lt;style&gt;.hidden { display: none;')).toBe(
+      'Visible',
+    );
+    expect(stripHtml('Visible <div class="unclosed" data-x="1"')).toBe(
+      'Visible',
+    );
+    expect(stripHtml('Visible &lt;div class="unclosed"')).toBe('Visible');
+    expect(stripHtml('Visible </section')).toBe('Visible');
+  });
+
+  it('scales linearly from 3000 to 12000 unclosed entity-encoded openers', () => {
+    const marker = 'feed-summary-marker';
+    const smallBody = `${marker} ${'&lt;!--'.repeat(3000)}`;
+    const largeBody = `${marker} ${'&lt;!--'.repeat(12000)}`;
+
+    // Warm up JIT before timing comparisons.
+    expect(stripHtml(smallBody)).toBe(marker);
+    expect(stripHtml(largeBody)).toBe(marker);
+
+    const singleStart = performance.now();
+    expect(stripHtml(largeBody)).toBe(marker);
+    const largeMs = performance.now() - singleStart;
+    expect(largeMs).toBeLessThan(800);
+
+    const measureMedianBatchMs = (input: string): number => {
+      const samples: number[] = [];
+      for (let trial = 0; trial < 5; trial++) {
+        const start = performance.now();
+        for (let i = 0; i < 8; i++) {
+          if (stripHtml(input) !== marker) {
+            throw new Error('Unexpected stripHtml output');
+          }
+        }
+        samples.push(performance.now() - start);
+      }
+      samples.sort((a, b) => a - b);
+      return samples[2];
+    };
+
+    const netSmall = Math.max(measureMedianBatchMs(smallBody), 0.5);
+    const netLarge = measureMedianBatchMs(largeBody);
+    expect(netLarge / netSmall).toBeLessThan(8.0);
+
+    for (const token of ['&lt;script&gt;', '&lt;style&gt;', '&lt;div a=1 ']) {
+      const payload = `${marker} ${token.repeat(12000)}`;
+      const start = performance.now();
+      expect(stripHtml(payload)).toBe(marker);
+      expect(performance.now() - start).toBeLessThan(800);
+    }
   });
 });
