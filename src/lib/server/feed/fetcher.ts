@@ -186,17 +186,40 @@ const RSS_TIMEZONE_OFFSETS: Record<string, string> = {
   WET: '+0000',
 };
 
+const MAX_PUBLICATION_DATE_LENGTH = 128;
+
 function parsePublicationDate(...candidates: unknown[]): Date | undefined {
+  const seen = new Set<string>();
   for (const candidate of candidates) {
     const raw = coerceText(candidate);
-    if (!raw) continue;
-    const value = raw.replace(
-      /\s+\(?([A-Z]{2,5})\)?$/i,
-      (full, zone: string) =>
-        RSS_TIMEZONE_OFFSETS[zone.toUpperCase()]
-          ? ' ' + RSS_TIMEZONE_OFFSETS[zone.toUpperCase()]
-          : full,
-    );
+    if (!raw || raw.length > MAX_PUBLICATION_DATE_LENGTH || seen.has(raw)) {
+      continue;
+    }
+    seen.add(raw);
+
+    const normalized = raw.replace(/\s+/g, ' ');
+    if (normalized !== raw) {
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+    }
+
+    let value = normalized;
+    const lastSpace = normalized.lastIndexOf(' ');
+    if (lastSpace !== -1) {
+      const suffix = normalized.slice(lastSpace + 1);
+      const zone = (
+        suffix.startsWith('(') && suffix.endsWith(')')
+          ? suffix.slice(1, -1)
+          : suffix
+      ).toUpperCase();
+      const offset = Object.hasOwn(RSS_TIMEZONE_OFFSETS, zone)
+        ? RSS_TIMEZONE_OFFSETS[zone]
+        : undefined;
+      if (offset) {
+        value = `${normalized.slice(0, lastSpace)} ${offset}`;
+      }
+    }
+
     const date = new Date(value);
     if (Number.isFinite(date.getTime())) return date;
   }

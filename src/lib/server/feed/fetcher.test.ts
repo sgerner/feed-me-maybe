@@ -630,6 +630,135 @@ describe('Feed Fetcher', () => {
     );
   });
 
+  it('parses parenthesized and native RSS timezones and skips oversized or malformed date candidates', async () => {
+    const rss = `<?xml version="1.0"?>
+      <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel>
+          <title>TZ Edge Cases</title>
+          <item>
+            <title>Parenthesized CET</title>
+            <link>https://example.com/p-cet</link>
+            <pubDate>Mon, 02 Feb 2026 10:00:00 (CET)</pubDate>
+          </item>
+          <item>
+            <title>Collapsed Whitespace Lowercase Zone</title>
+            <link>https://example.com/ws-cet</link>
+            <pubDate>Mon,   02
+              Feb   2026   10:00:00   (cet)</pubDate>
+          </item>
+          <item>
+            <title>Native GMT</title>
+            <link>https://example.com/gmt</link>
+            <pubDate>Mon, 02 Feb 2026 10:00:00 GMT</pubDate>
+          </item>
+          <item>
+            <title>Native UTC</title>
+            <link>https://example.com/utc</link>
+            <pubDate>Mon, 02 Feb 2026 10:00:00 UTC</pubDate>
+          </item>
+          <item>
+            <title>Oversized pubDate Fallback</title>
+            <link>https://example.com/oversized</link>
+            <pubDate>${'x'.repeat(129)}</pubDate>
+            <dc:date>2026-02-03T15:30:00Z</dc:date>
+          </item>
+          <item>
+            <title>Malformed pubDate Fallback</title>
+            <link>https://example.com/malformed</link>
+            <pubDate>not-a-valid-date</pubDate>
+            <dc:date>Tue, 03 Feb 2026 16:30:00 (JST)</dc:date>
+          </item>
+        </channel>
+      </rss>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(rss, {
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      ),
+    );
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://example.com/rss');
+    expect(result.success).toBe(true);
+    expect(result.items.map((item) => item.publishedAt?.toISOString())).toEqual(
+      [
+        '2026-02-02T09:00:00.000Z',
+        '2026-02-02T09:00:00.000Z',
+        '2026-02-02T10:00:00.000Z',
+        '2026-02-02T10:00:00.000Z',
+        '2026-02-03T15:30:00.000Z',
+        '2026-02-03T07:30:00.000Z',
+      ],
+    );
+  });
+
+  it('bounds RSS date parsing in linear time on long interior-whitespace pubDate and dc:date strings', async () => {
+    const smallDate = 'a' + ' '.repeat(10000) + '!';
+    const largeDate = 'b' + ' '.repeat(40000) + '!';
+    const polledSlowDate = 'c' + ' '.repeat(40000) + '!';
+    const rss = `<?xml version="1.0"?>
+      <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel>
+          <title>Untrusted Dates</title>
+          <item>
+            <title>Small</title>
+            <link>https://example.com/small</link>
+            <pubDate>${smallDate}</pubDate>
+          </item>
+          <item>
+            <title>Large pubDate</title>
+            <link>https://example.com/large</link>
+            <pubDate>${largeDate}</pubDate>
+          </item>
+          <item>
+            <title>Polled Slow dc:date</title>
+            <link>https://example.com/polled</link>
+            <dc:date>${polledSlowDate}</dc:date>
+          </item>
+          <item>
+            <title>Large pubDate With Valid Fallback</title>
+            <link>https://example.com/fallback</link>
+            <pubDate>${largeDate}</pubDate>
+            <dc:date>2026-02-04T00:00:00Z</dc:date>
+          </item>
+        </channel>
+      </rss>`;
+
+    const { fetchFeed } = await import('./fetcher');
+    // Warm up XML parser before timing the untrusted date payload.
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(
+            '<rss version="2.0"><channel><title>Warmup</title></channel></rss>',
+            { headers: { 'content-type': 'application/rss+xml' } },
+          ),
+        ),
+    );
+    await fetchFeed('https://example.com/warmup');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(rss, {
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      ),
+    );
+    const start = performance.now();
+    const result = await fetchFeed('https://example.com/untrusted');
+    const elapsedMs = performance.now() - start;
+
+    expect(result.success).toBe(true);
+    expect(elapsedMs).toBeLessThan(100);
+    expect(result.items.map((item) => item.publishedAt?.toISOString())).toEqual(
+      [undefined, undefined, undefined, '2026-02-04T00:00:00.000Z'],
+    );
+  });
+
   it('keeps external_url alongside url and derives summary in JSON Feed', async () => {
     vi.stubGlobal(
       'fetch',
