@@ -557,9 +557,15 @@ describe('selected ranking provider', () => {
         decayMissingFromEpoch: true,
       }),
     ).toBeCloseTo(0.4, 2);
-    expect(getDecayedStrength(1.4, now, { decayMissingFromEpoch: true })).toBe(
-      1,
-    );
+    expect(
+      getDecayedStrength(1.4, now, { now, decayMissingFromEpoch: true }),
+    ).toBe(1);
+    expect(
+      getDecayedStrength(1.4, now - fortyFiveDaysMs, {
+        now,
+        decayMissingFromEpoch: true,
+      }),
+    ).toBeCloseTo(0.5, 5);
     expect(getDecayedStrength(-0.2, now, { decayMissingFromEpoch: true })).toBe(
       0,
     );
