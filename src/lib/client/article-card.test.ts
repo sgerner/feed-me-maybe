@@ -355,6 +355,24 @@ describe('createOverflowMenuDismissalGuard', () => {
 
       expect(guard.isArmed()).toBe(false);
       expect(guard.shouldSuppressClick({})).toBe(false);
+
+      // Clickless gesture (e.g. context-menu or cross-element drag) followed
+      // immediately by a fresh primary tap when no menu is open disarms on pointerdown.
+      const menuC = { open: true };
+      guard.handlePointerDown({ target: makeTarget(), isPrimary: true }, [
+        menuC,
+      ]);
+      expect(menuC.open).toBe(false);
+      expect(guard.isArmed()).toBe(true);
+
+      expect(
+        guard.handlePointerDown(
+          { target: makeTarget(['[data-article-overflow]']), isPrimary: true },
+          [menuC],
+        ),
+      ).toBe(false);
+      expect(guard.isArmed()).toBe(false);
+      expect(guard.shouldSuppressClick({})).toBe(false);
     } finally {
       vi.useRealTimers();
     }

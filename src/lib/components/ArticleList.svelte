@@ -1138,12 +1138,13 @@
     };
   }
 
-  function measureMobileNavHeight(): number {
+  function measureMobileNavHeight(containerBottom: number): number {
     const nav = document.querySelector<HTMLElement>('.mobile-core-nav');
     if (!nav) return 0;
     const rect = nav.getBoundingClientRect();
     if (rect.height <= 0 || rect.width <= 0) return 0;
-    return Math.max(0, window.innerHeight - rect.top, rect.height);
+    const effectiveBottom = Math.min(window.innerHeight, containerBottom);
+    return Math.max(0, effectiveBottom - rect.top);
   }
 
   function computeOverflowPlacementForDetails(
@@ -1156,12 +1157,14 @@
       scrollContainerEl ??
       details.closest('main');
     const triggerRect = (summary ?? details).getBoundingClientRect();
-    const fallbackMenuHeight = savedOnly || window.innerWidth >= 768 ? 96 : 144;
+    const fallbackMenuHeight =
+      savedOnly || window.innerWidth >= 768 ? 106 : 154;
     const menuHeight =
       menu?.getBoundingClientRect().height ||
       menu?.offsetHeight ||
       fallbackMenuHeight;
     const mainRect = mainContent?.getBoundingClientRect();
+    const containerBottom = mainRect?.bottom ?? window.innerHeight;
 
     return resolveOverflowMenuPlacement({
       triggerTop: triggerRect.top,
@@ -1169,8 +1172,8 @@
       menuHeight,
       viewportHeight: window.innerHeight,
       containerTop: mainRect?.top ?? 0,
-      containerBottom: mainRect?.bottom ?? window.innerHeight,
-      mobileNavHeight: measureMobileNavHeight(),
+      containerBottom,
+      mobileNavHeight: measureMobileNavHeight(containerBottom),
     });
   }
 
@@ -1609,7 +1612,7 @@
       if (isRestoringScroll) return;
       const isStalePreTapScroll =
         lastMenuPointerDownScrollTop !== null &&
-        performance.now() - lastMenuPointerDownAt < 250 &&
+        performance.now() - lastMenuPointerDownAt < 500 &&
         scrollContainerEl?.scrollTop === lastMenuPointerDownScrollTop;
       if (!isStalePreTapScroll) {
         lastMenuPointerDownScrollTop = null;

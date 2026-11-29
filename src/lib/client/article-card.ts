@@ -1,7 +1,7 @@
 const CARD_CONTROL_SELECTOR =
   'button, summary, [data-article-overflow], [data-card-action-cluster]';
 const CARD_INTERACTIVE_SELECTOR =
-  'a.article-card-link, a, button, summary, [data-article-overflow]';
+  'a.article-card-link, a, button, summary, [data-article-overflow], [data-card-action-cluster]';
 const OPEN_OVERFLOW_SELECTOR = '[data-article-overflow][open]';
 
 export const DEFAULT_SWIPE_COOLDOWN_MS = 300;
@@ -202,7 +202,7 @@ export function resolveCardBodyClickAction(
 
 export interface OverflowMenuDismissalGuard {
   handlePointerDown(
-    event: { target?: unknown },
+    event: { target?: unknown; isPrimary?: boolean },
     openMenus: Iterable<DetailsElementLike>,
   ): boolean;
   handlePointerUp(): void;
@@ -281,14 +281,24 @@ export function createOverflowMenuDismissalGuard(
   }
 
   function handlePointerDown(
-    event: { target?: unknown },
+    event: { target?: unknown; isPrimary?: boolean },
     openMenus: Iterable<DetailsElementLike>,
   ): boolean {
     const activeMenus = Array.from(openMenus).filter(
       (menu) => menu.open === true,
     );
-    if (activeMenus.length === 0) return false;
-    if (isInsideOpenMenu(event.target)) return false;
+    if (activeMenus.length === 0) {
+      if (event.isPrimary !== false) {
+        reset();
+      }
+      return false;
+    }
+    if (isInsideOpenMenu(event.target)) {
+      if (event.isPrimary !== false) {
+        reset();
+      }
+      return false;
+    }
 
     for (const menu of activeMenus) {
       menu.open = false;
