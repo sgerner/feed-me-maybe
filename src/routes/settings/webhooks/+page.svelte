@@ -22,12 +22,21 @@
   let addErrorField = $state<'name' | 'url' | 'events' | 'form' | null>(null);
   let isSubmitting = $state(false);
 
+  type WebhookEditDraft = {
+    name: string;
+    url: string;
+    secret: string;
+    clearSecret: boolean;
+    events: string[];
+  };
+
   let editingHookId = $state<string | null>(null);
   let editName = $state('');
   let editUrl = $state('');
   let editSecret = $state('');
   let editClearSecret = $state(false);
   let editEvents = $state<string[]>([]);
+  let editDrafts = $state<Record<string, WebhookEditDraft>>({});
   let editError = $state('');
   let editSaving = $state(false);
 
@@ -109,22 +118,97 @@
     }
   }
 
-  function startEdit(hook: any) {
-    confirmingDeleteId = null;
-    editingHookId = hook.id;
-    editName = hook.name || '';
-    editUrl = hook.url || '';
-    editSecret = '';
-    editClearSecret = false;
-    editEvents = Array.isArray(hook.events) ? [...hook.events] : [];
-    editError = '';
+  function saveActiveDraft() {
+    if (!editingHookId) return;
+    editDrafts = {
+      ...editDrafts,
+      [editingHookId]: {
+        name: editName,
+        url: editUrl,
+        secret: editSecret,
+        clearSecret: editClearSecret,
+        events: [...editEvents],
+      },
+    };
   }
 
-  function cancelEdit() {
+  function clearDraft(hookId: string) {
+    if (!(hookId in editDrafts)) return;
+    const nextDrafts = { ...editDrafts };
+    delete nextDrafts[hookId];
+    editDrafts = nextDrafts;
+  }
+
+  async function startEdit(hook: any) {
+    if (editSaving) return;
+    if (editingHookId === hook.id) {
+      await cancelEdit();
+      return;
+    }
+    if (editingHookId !== null) {
+      saveActiveDraft();
+    }
+    confirmingDeleteId = null;
+    editingHookId = hook.id;
+    const draft = editDrafts[hook.id];
+    if (draft) {
+      editName = draft.name;
+      editUrl = draft.url;
+      editSecret = draft.secret;
+      editClearSecret = draft.clearSecret;
+      editEvents = [...draft.events];
+    } else {
+      editName = hook.name || '';
+      editUrl = hook.url || '';
+      editSecret = '';
+      editClearSecret = false;
+      editEvents = Array.isArray(hook.events) ? [...hook.events] : [];
+    }
+    editError = '';
+    await tick();
+    document.getElementById(`edit-hook-name-${hook.id}`)?.focus();
+  }
+
+  async function cancelEdit(
+    options: { discardDraft?: boolean; restoreFocus?: boolean } = {},
+  ) {
+    if (editSaving || !editingHookId) return;
+    const closingId = editingHookId;
+    if (options.discardDraft) {
+      clearDraft(closingId);
+    } else {
+      saveActiveDraft();
+    }
     editingHookId = null;
     editError = '';
     editSecret = '';
     editClearSecret = false;
+    if (options.restoreFocus !== false) {
+      await tick();
+      document.getElementById(`webhook-edit-trigger-${closingId}`)?.focus();
+    }
+  }
+
+  function handleEditKeydown(event: KeyboardEvent) {
+    if (
+      event.key !== 'Escape' ||
+      !editingHookId ||
+      event.defaultPrevented ||
+      document.querySelector('[aria-modal="true"]')
+    ) {
+      return;
+    }
+    const target = event.target as {
+      closest?: (selector: string) => Element | null;
+    } | null;
+    const targetForm =
+      typeof target?.closest === 'function' ? target.closest('form') : null;
+    if (targetForm && targetForm.id !== `webhook-edit-form-${editingHookId}`) {
+      return;
+    }
+    event.preventDefault();
+    if (editSaving) return;
+    void cancelEdit();
   }
 
   async function saveEdit(event: SubmitEvent, hook: any) {
@@ -164,12 +248,23 @@
       });
 
       if (res.ok) {
+        clearDraft(hook.id);
         editingHookId = null;
         editSecret = '';
         editClearSecret = false;
         editError = '';
+        editSaving = false;
         addToast(`Updated webhook "${payload.name}"`, 'success');
+        await tick();
+        document.getElementById(`webhook-edit-trigger-${hook.id}`)?.focus();
         await refreshAll();
+        await tick();
+        if (
+          !document.activeElement ||
+          document.activeElement === document.body
+        ) {
+          document.getElementById(`webhook-edit-trigger-${hook.id}`)?.focus();
+        }
       } else {
         const err = await res.json().catch(() => ({}));
         editError = err.error || 'Failed to update webhook.';
@@ -259,6 +354,10 @@
   }
 
   async function promptDelete(id: string) {
+    if (editingHookId !== null) {
+      if (editSaving) return;
+      await cancelEdit({ restoreFocus: false });
+    }
     confirmingDeleteId = id;
     actionError = '';
     await tick();
@@ -287,6 +386,13 @@
       });
 
       if (res.ok) {
+        clearDraft(id);
+        if (editingHookId === id) {
+          editingHookId = null;
+          editError = '';
+          editSecret = '';
+          editClearSecret = false;
+        }
         confirmingDeleteId = null;
         addToast('Webhook deleted', 'success');
         await refreshAll();
@@ -312,6 +418,8 @@
     }
   }
 </script>
+
+<svelte:window onkeydown={handleEditKeydown} />
 
 <svelte:head>
   <title>Webhooks · Feed Me Maybe</title>
@@ -618,10 +726,12 @@
                   {hook.enabled ? 'Disable' : 'Enable'}
                 </button>
                 <button
+                  id="webhook-edit-trigger-{hook.id}"
                   type="button"
                   onclick={() => startEdit(hook)}
                   aria-label="Edit webhook {hook.name}"
                   aria-expanded={editingHookId === hook.id}
+                  aria-controls="webhook-edit-form-{hook.id}"
                   class="btn preset-tonal px-3 py-1.5 text-xs"
                 >
                   Edit
@@ -677,6 +787,8 @@
 
             {#if editingHookId === hook.id}
               <form
+                id="webhook-edit-form-{hook.id}"
+                aria-label="Edit webhook {hook.name}"
                 class="mt-4 grid gap-3 border-t border-white/10 pt-4"
                 onsubmit={(event) => saveEdit(event, hook)}
               >
@@ -687,6 +799,7 @@
                       >Name</span
                     >
                     <input
+                      id="edit-hook-name-{hook.id}"
                       type="text"
                       bind:value={editName}
                       class="input glass-input text-sm"
@@ -776,7 +889,8 @@
                   </button>
                   <button
                     type="button"
-                    onclick={cancelEdit}
+                    disabled={editSaving}
+                    onclick={() => cancelEdit({ discardDraft: true })}
                     class="btn preset-tonal px-3 py-1.5 text-xs"
                   >
                     Cancel

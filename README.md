@@ -29,7 +29,7 @@ publisher full-text retrieval require a connection.
 
 ## Prerequisites
 
-- **Node.js** 22.12.0 or later (CI and the Docker image use Node 26)
+- **Node.js** 22.19.0 or later (CI and the Docker image use Node 26)
 - **npm** (or any compatible package manager)
 - **Git**
 
@@ -188,6 +188,7 @@ CSRF protection to work correctly.
 | `APP_PASSWORD`      | Yes                             | -                                                                         | Password for application access                                                                                                                     |
 | `APP_SECRET`        | Required for AI/webhook secrets | -                                                                         | Random secret used to encrypt provider and webhook credentials; generate with `openssl rand -hex 32`. There is no fallback key.                     |
 | `ORIGIN`            | Recommended                     | -                                                                         | Public URL (e.g. `https://feed.example.com`). Required for CSRF protection when behind a reverse proxy                                              |
+| `COOKIE_SECURE`     | No                              | Request protocol (`true` on `https:`, `false` on `http:`)                 | Explicit `true` or `false` override for the `Secure` attribute on session and CSRF cookies                                                          |
 | `DATABASE_URL`      | No                              | `./data/feed-me-maybe.db` locally, `/app/data/feed-me-maybe.db` in Docker | Path to the SQLite database file. Already set in the Docker image; do not override unless you need a different location                             |
 | `HOST`              | No                              | `0.0.0.0`                                                                 | Server bind address                                                                                                                                 |
 | `PORT`              | No                              | `3000`                                                                    | Server port                                                                                                                                         |
@@ -278,23 +279,37 @@ feed-me-maybe/
 
 ## Development Commands
 
-| Command                | Description                                                |
-| ---------------------- | ---------------------------------------------------------- |
-| `npm run dev`          | Start development server with hot reload                   |
-| `npm run build`        | Build for production                                       |
-| `npm run preview`      | Preview the production build locally                       |
-| `npm run check`        | Run TypeScript type checking                               |
-| `npm run check:python` | Run mypy checks for Python scripts                         |
-| `npm run check:watch`  | TypeScript type checking in watch mode                     |
-| `npm run lint`         | Run Prettier and ESLint                                    |
-| `npm run lint:python`  | Run Ruff checks for Python scripts                         |
-| `npm run format`       | Auto-format code with Prettier                             |
-| `npm run test`         | Run Vitest and Python unit tests                           |
-| `npm run test:unit`    | Run JavaScript and TypeScript tests with Vitest            |
-| `npm run test:python`  | Run Python unit tests                                      |
-| `npm run test:watch`   | Run tests in watch mode                                    |
-| `npm run db:generate`  | Generate Drizzle migration files                           |
-| `npm run db:migrate`   | Apply generated migrations to the Drizzle scratch database |
+| Command                | Description                                                                  |
+| ---------------------- | ---------------------------------------------------------------------------- |
+| `npm run dev`          | Start development server with hot reload                                     |
+| `npm run build`        | Build SvelteKit app for production                                           |
+| `npm run build:worker` | Dry-run bundle the Cloudflare Worker proxy                                   |
+| `npm run preview`      | Preview the production build locally                                         |
+| `npm run check`        | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker |
+| `npm run check:python` | Run mypy checks for Python scripts                                           |
+| `npm run check:watch`  | SvelteKit type checking in watch mode                                        |
+| `npm run lint`         | Run Prettier and runtime-scoped ESLint                                       |
+| `npm run lint:python`  | Run Ruff checks for Python scripts                                           |
+| `npm run format`       | Auto-format code with Prettier                                               |
+| `npm run test`         | Run Vitest and Python unit tests                                             |
+| `npm run test:unit`    | Run JavaScript and TypeScript tests with Vitest                              |
+| `npm run test:python`  | Run Python unit tests                                                        |
+| `npm run test:watch`   | Run tests in watch mode                                                      |
+| `npm run db:generate`  | Generate Drizzle migration files                                             |
+| `npm run db:migrate`   | Apply generated migrations to the Drizzle scratch database                   |
+
+Run the full local verification suite matching `.github/workflows/ci.yml`:
+
+```bash
+npm run lint
+npm run lint:python
+npm run check
+npm run check:python
+npm run db:generate && npm run db:migrate
+APP_SECRET=ci-only-test-key-not-for-production npm test
+APP_SECRET=ci-only-test-key-not-for-production npm run build
+npm run build:worker
+```
 
 Install the Python check tools in a virtual environment:
 
