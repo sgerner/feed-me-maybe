@@ -48,7 +48,7 @@ let svelteInternal: { proxy: <T>(value: T) => T };
 let WebhooksPage: unknown;
 let mountedInstance: Record<string, unknown> | null = null;
 
-function stubDomGlobals() {
+function stubDomGlobals(): void {
   for (const [key, value] of domGlobalsToStub) {
     vi.stubGlobal(key, value);
   }
