@@ -3,40 +3,99 @@
 
 from __future__ import annotations
 
+import email.utils
 import importlib.util
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
 import tempfile
 import unittest
 from argparse import Namespace
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 
 class ExporterModule(Protocol):
-    def export_cohort(self, args: Namespace) -> dict[str, Any]:
-        ...
+    HALF_LIFE_MS: int
 
-    def iso_timestamp(self, epoch_ms: int | float | None) -> str | None:
-        ...
+    def export_cohort(self, args: Namespace) -> dict[str, Any]: ...
 
-    def parse_authors(self, raw_author: str) -> list[str]:
-        ...
+    def iso_timestamp(self, epoch_ms: int | float | None) -> str | None: ...
 
-    def parse_timestamp(self, value: str) -> int:
-        ...
+    def parse_authors(self, raw_author: str) -> list[str]: ...
+
+    def parse_timestamp(self, value: str) -> int: ...
+
+
+class ImageEvaluatorModule(Protocol):
+    TEXT_ONLY_QUESTION_NAMES: tuple[str, ...]
+
+    def retry_at_from_header(
+        self, value: str | None, *, now_ms: int | None = None
+    ) -> int | None: ...
+
+    def compute_rate_limit_delay_ms(
+        self,
+        attempt: int,
+        retry_at_ms: int | None,
+        *,
+        now_ms: int,
+        base_ms: int = ...,
+        max_ms: int = ...,
+    ) -> int: ...
+
+    def api_call(
+        self,
+        *,
+        api_key: str,
+        state: Any,
+        questions: dict[str, Any],
+        question_names: tuple[str, ...],
+        image: tuple[bytes, str, str] | None,
+        backoff_base_ms: int | None = None,
+        backoff_max_ms: int | None = None,
+        max_retries: int | None = None,
+        sleep_fn: Callable[[float], None] = ...,
+        now_ms_fn: Callable[[], int] | None = None,
+        connection_factory: Callable[[], Any] | None = None,
+        retry_state: dict[str, int | None] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def jsonl_records(self, path: Path) -> list[dict[str, Any]]: ...
+
+    def run(
+        self,
+        argv: list[str] | None = None,
+        *,
+        sleep_fn: Callable[[float], None] = ...,
+        now_ms_fn: Callable[[], int] | None = None,
+        connection_factory: Callable[[], Any] | None = None,
+        image_fetcher: Callable[[Any], tuple[bytes, str, str]] = ...,
+    ) -> int: ...
 
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPORTER_PATH = ROOT / "scripts" / "export-decision-cohort.py"
 EVALUATOR_PATH = ROOT / "scripts" / "evaluate-decisions.ts"
+BATCH_EVALUATOR_PATH = ROOT / "scripts" / "evaluate-decision-batches.ts"
+IMAGE_EVALUATOR_PATH = ROOT / "scripts" / "evaluate-decision-images.py"
 SPEC = importlib.util.spec_from_file_location("export_decision_cohort", EXPORTER_PATH)
 assert SPEC and SPEC.loader
 _exporter_module = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(_exporter_module)
 exporter: ExporterModule = _exporter_module
+
+IMAGE_SPEC = importlib.util.spec_from_file_location(
+    "evaluate_decision_images", IMAGE_EVALUATOR_PATH
+)
+assert IMAGE_SPEC and IMAGE_SPEC.loader
+_image_evaluator_module = importlib.util.module_from_spec(IMAGE_SPEC)
+IMAGE_SPEC.loader.exec_module(_image_evaluator_module)
+image_evaluator: ImageEvaluatorModule = _image_evaluator_module
 
 
 class TemporalExportTests(unittest.TestCase):
@@ -85,7 +144,12 @@ class TemporalExportTests(unittest.TestCase):
         self._article("history-late-ai", self.cutoff - 9_000, "History late metadata")
         self._article("history-postcutoff", self.cutoff - 8_000, "History post cutoff")
         self._article("new-open", self.cutoff + 10_000, "New candidate", summary="raw open summary")
-        self._article("new-down-late-ai", self.cutoff + 20_000, "Late AI candidate", summary="raw fallback summary")
+        self._article(
+            "new-down-late-ai",
+            self.cutoff + 20_000,
+            "Late AI candidate",
+            summary="raw fallback summary",
+        )
         self._article("new-mixed", self.cutoff + 30_000, "Mixed candidate")
 
         early_open = self.cutoff - 7_000
@@ -104,12 +168,19 @@ class TemporalExportTests(unittest.TestCase):
         self._metadata("history-early-2", ["pre-cutoff-topic"], "early summary two", early_open)
         # This metadata is available by the profile cutoff, but did not exist
         # when the earlier interaction updated preference memory.
-        self._metadata("history-late-ai", ["processed-too-late"], "late history summary", late_open + 1)
+        self._metadata(
+            "history-late-ai", ["processed-too-late"], "late history summary", late_open + 1
+        )
         self._metadata("history-postcutoff", ["post-cutoff-topic"], "post cutoff", self.cutoff + 1)
         self._metadata("new-open", ["candidate-allowed"], "candidate summary", self.cutoff + 50_000)
         # Candidate metadata after the first label event must not be present in
         # the state sent to the evaluator.
-        self._metadata("new-down-late-ai", ["candidate-too-late"], "late candidate summary", self.cutoff + 200_001)
+        self._metadata(
+            "new-down-late-ai",
+            ["candidate-too-late"],
+            "late candidate summary",
+            self.cutoff + 200_001,
+        )
         self._metadata("new-mixed", ["mixed-candidate-topic"], "mixed summary", mixed_open - 1)
         self.connection.commit()
 
@@ -149,7 +220,9 @@ class TemporalExportTests(unittest.TestCase):
             (f"{article_id}-{kind}-{timestamp}", article_id, kind, timestamp),
         )
 
-    def _metadata(self, article_id: str, topics: list[str], summary: str, processed_at: int) -> None:
+    def _metadata(
+        self, article_id: str, topics: list[str], summary: str, processed_at: int
+    ) -> None:
         self.connection.execute(
             """INSERT INTO article_ai_metadata
                (id, article_id, summary, topics, entities, content_type,
@@ -192,12 +265,8 @@ class TemporalExportTests(unittest.TestCase):
         # The later thumbs_down determines the row label, not the frozen
         # pre-cutoff profile that the scorer receives.
         mixed_profile = by_id["new-mixed"]["state"]["reader_profile"]
-        mixed_positive_values = {
-            item["value"] for item in mixed_profile["positive_preferences"]
-        }
-        mixed_negative_values = {
-            item["value"] for item in mixed_profile["negative_preferences"]
-        }
+        mixed_positive_values = {item["value"] for item in mixed_profile["positive_preferences"]}
+        mixed_negative_values = {item["value"] for item in mixed_profile["negative_preferences"]}
         self.assertNotIn("topic:mixedcandidatetopic", negative_values)
         self.assertNotIn("topic:mixedcandidatetopic", mixed_positive_values)
         self.assertNotIn("topic:mixedcandidatetopic", mixed_negative_values)
@@ -212,13 +281,16 @@ class TemporalExportTests(unittest.TestCase):
 
         # Age and metadata are frozen at first action, even when the mixed label
         # includes a later downvote.
-        expected_age = round((self.cutoff + 300_000 - (self.cutoff + 30_000 - 3_600_000)) / 3_600_000, 1)
+        expected_age = round(
+            (self.cutoff + 300_000 - (self.cutoff + 30_000 - 3_600_000)) / 3_600_000, 1
+        )
         self.assertEqual(by_id["new-mixed"]["state"]["candidate"]["age_hours"], expected_age)
         self.assertNotIn("label", by_id["new-mixed"]["state"])
 
     def test_ignores_failed_enrichment_auto_hides_and_duplicate_opens(self) -> None:
         self.connection.execute(
-            "UPDATE article_ai_metadata SET analysis_status = 'failed' WHERE article_id = 'new-open'"
+            "UPDATE article_ai_metadata SET analysis_status = 'failed' "
+            "WHERE article_id = 'new-open'"
         )
         self._interaction("history-early", "open", self.cutoff - 4_000)
         self.connection.execute(
@@ -231,7 +303,9 @@ class TemporalExportTests(unittest.TestCase):
         self.assertIsNone(row["baseline"]["aiComposite"])
         self.assertEqual(row["state"]["candidate"]["summary"], "raw open summary")
         profile = row["state"]["reader_profile"]
-        self.assertEqual(profile["preferred_sources"], [{"source": "Example Wire", "interactions": 3}])
+        self.assertEqual(
+            profile["preferred_sources"], [{"source": "Example Wire", "interactions": 3}]
+        )
         self.assertEqual(profile["avoided_sources"], [])
 
     def test_undo_is_applied_as_of_the_profile_or_label_snapshot(self) -> None:
@@ -257,7 +331,9 @@ class TemporalExportTests(unittest.TestCase):
                 current_limit=80,
             )
         )
-        self.assertEqual(next(row["label"] for row in before["rows"] if row["id"] == "undone-down"), 0)
+        self.assertEqual(
+            next(row["label"] for row in before["rows"] if row["id"] == "undone-down"), 0
+        )
 
     def test_export_does_not_modify_database(self) -> None:
         before = self.db_path.read_bytes()
@@ -275,7 +351,8 @@ class TemporalExportTests(unittest.TestCase):
             aid = f"stale-{i}"
             self.connection.execute(
                 """INSERT INTO articles
-                   (id, feed_id, url, title, author, summary, content, categories, published_at, fetched_at)
+                   (id, feed_id, url, title, author, summary, content, categories,
+                    published_at, fetched_at)
                    VALUES (?, 'feed', ?, ?, 'Writer', 's', 'c', ?, ?, ?)""",
                 (
                     aid,
@@ -297,7 +374,8 @@ class TemporalExportTests(unittest.TestCase):
         fresh_ts = self.cutoff - 1_000
         self.connection.execute(
             """INSERT INTO articles
-               (id, feed_id, url, title, author, summary, content, categories, published_at, fetched_at)
+               (id, feed_id, url, title, author, summary, content, categories,
+                published_at, fetched_at)
                VALUES ('fresh-norm', 'blank-feed', 'https://blank.test/a1', 'Update',
                        'By Alice <a@ex.com>, Bob (b@ex.com) & Carol and Dave; Eve',
                        's', 'c', '["C++", "C#", "F#", ".NET", "Node.js"]', ?, ?)""",
@@ -315,7 +393,8 @@ class TemporalExportTests(unittest.TestCase):
         # Disliked article on blank-feed that also had open and primary_source
         self.connection.execute(
             """INSERT INTO articles
-               (id, feed_id, url, title, author, summary, content, categories, published_at, fetched_at)
+               (id, feed_id, url, title, author, summary, content, categories,
+                published_at, fetched_at)
                VALUES ('blank-down', 'blank-feed', 'https://blank.test/down', 'Down story',
                        'Writer', 's', 'c', '[]', ?, ?)""",
             (fresh_ts - 2000, fresh_ts - 1000),
@@ -351,10 +430,15 @@ class TemporalExportTests(unittest.TestCase):
         self.assertIn("author:alice", pos_values)
         self.assertIn("author:dave", pos_values)
         self.assertNotIn("author:eve", pos_values)
-        self.assertIn({"source": "https://blank.test/rss", "interactions": 1}, profile["preferred_sources"])
-        self.assertIn({"source": "https://blank.test/rss", "interactions": 1}, profile["avoided_sources"])
+        self.assertIn(
+            {"source": "https://blank.test/rss", "interactions": 1}, profile["preferred_sources"]
+        )
+        self.assertIn(
+            {"source": "https://blank.test/rss", "interactions": 1}, profile["avoided_sources"]
+        )
 
-        # Current mode: no LIMIT 250 truncation, no log1p magnification, polarity-specific evidence_count
+        # Current mode: no LIMIT 250 truncation, no log1p magnification,
+        # polarity-specific evidence_count
         for i in range(260):
             self.connection.execute(
                 """INSERT INTO user_preference_memory
@@ -376,9 +460,10 @@ class TemporalExportTests(unittest.TestCase):
         )
         self.connection.execute(
             """INSERT INTO articles
-               (id, feed_id, url, title, author, summary, content, categories, published_at, fetched_at)
-               VALUES ('blank-unlabeled', 'blank-feed', 'https://blank.test/unlabeled', 'Unlabeled blank feed story',
-                       'Writer', 's', 'c', '[]', ?, ?)""",
+               (id, feed_id, url, title, author, summary, content, categories,
+                published_at, fetched_at)
+               VALUES ('blank-unlabeled', 'blank-feed', 'https://blank.test/unlabeled',
+                       'Unlabeled blank feed story', 'Writer', 's', 'c', '[]', ?, ?)""",
             (fresh_ts - 500, fresh_ts),
         )
         self.connection.commit()
@@ -399,6 +484,190 @@ class TemporalExportTests(unittest.TestCase):
         sys_pref = next(p for p in cur_pos if p["value"] == "topic:systems")
         self.assertEqual(sys_pref["evidence_count"], 3)
         self.assertAlmostEqual(sys_pref["strength"], 0.6, places=2)
+
+    def test_current_candidate_filters_guard_optional_columns_and_rated_interactions(self) -> None:
+        fresh_ts = self.as_of - 1_000
+        # First verify minimal schema (without enabled/cleared_at/thumbs_down/thumbs_up columns)
+        # excludes active thumbs_up and boost interactions while keeping undone ratings eligible.
+        self._article("cur-clean", fresh_ts, "Eligible unlabeled card")
+        self._article("cur-boosted-ui", fresh_ts, "Boosted via interaction")
+        self._article("cur-thumbs-up-ui", fresh_ts, "Liked via interaction")
+        self._article("cur-undone-boost", fresh_ts, "Undone boost card")
+        self._interaction("cur-boosted-ui", "boost", fresh_ts - 500)
+        self._interaction("cur-thumbs-up-ui", "thumbs_up", fresh_ts - 400)
+        self.connection.execute(
+            "INSERT INTO user_interactions VALUES (?, ?, ?, ?, ?)",
+            (
+                "cur-undone-boost-ev",
+                "cur-undone-boost",
+                "boost",
+                fresh_ts - 300,
+                json.dumps({"undone_at": fresh_ts - 100}),
+            ),
+        )
+        self.connection.commit()
+
+        minimal_current = exporter.export_cohort(
+            Namespace(
+                input=str(self.db_path),
+                profile="current",
+                cutoff="2026-09-22T00:00:00Z",
+                as_of=exporter.iso_timestamp(self.as_of),
+                max_per_label=40,
+                current_limit=80,
+            )
+        )
+        minimal_ids = {row["id"] for row in minimal_current["rows"]}
+        self.assertIn("cur-clean", minimal_ids)
+        self.assertIn("cur-undone-boost", minimal_ids)
+        self.assertNotIn("cur-boosted-ui", minimal_ids)
+        self.assertNotIn("cur-thumbs-up-ui", minimal_ids)
+
+        # Add production optional columns and verify enabled, cleared_at, thumbs_down,
+        # and thumbs_up guards.
+        self.connection.executescript(
+            """
+            ALTER TABLE feeds ADD COLUMN enabled INTEGER DEFAULT 1;
+            ALTER TABLE articles ADD COLUMN cleared_at INTEGER;
+            ALTER TABLE articles ADD COLUMN thumbs_down INTEGER DEFAULT 0;
+            ALTER TABLE articles ADD COLUMN thumbs_up INTEGER DEFAULT 0;
+            """
+        )
+        self.connection.execute(
+            "INSERT INTO feeds (id, title, url, category, enabled) VALUES (?, ?, ?, ?, 0)",
+            ("disabled-feed", "Disabled Wire", "https://disabled.test/rss", "tech"),
+        )
+        self.connection.execute(
+            """INSERT INTO articles
+               (id, feed_id, url, title, author, summary, content, categories,
+                published_at, fetched_at)
+               VALUES ('cur-disabled-feed', 'disabled-feed', 'https://disabled.test/1',
+                       'From disabled feed', 'Writer', 's', 'c', '[]', ?, ?)""",
+            (fresh_ts - 1000, fresh_ts),
+        )
+        self._article("cur-cleared", fresh_ts, "Cleared card")
+        self._article("cur-down-col", fresh_ts, "Downvoted column card")
+        self._article("cur-up-col", fresh_ts, "Upvoted column card")
+        self.connection.execute(
+            "UPDATE articles SET cleared_at = ? WHERE id = 'cur-cleared'",
+            (fresh_ts - 50,),
+        )
+        self.connection.execute("UPDATE articles SET thumbs_down = 1 WHERE id = 'cur-down-col'")
+        self.connection.execute("UPDATE articles SET thumbs_up = 1 WHERE id = 'cur-up-col'")
+        self.connection.commit()
+
+        full_current = exporter.export_cohort(
+            Namespace(
+                input=str(self.db_path),
+                profile="current",
+                cutoff="2026-09-22T00:00:00Z",
+                as_of=exporter.iso_timestamp(self.as_of),
+                max_per_label=40,
+                current_limit=80,
+            )
+        )
+        full_ids = {row["id"] for row in full_current["rows"]}
+        self.assertIn("cur-clean", full_ids)
+        self.assertIn("cur-undone-boost", full_ids)
+        self.assertNotIn("cur-disabled-feed", full_ids)
+        self.assertNotIn("cur-cleared", full_ids)
+        self.assertNotIn("cur-down-col", full_ids)
+        self.assertNotIn("cur-up-col", full_ids)
+        self.assertNotIn("cur-boosted-ui", full_ids)
+        self.assertNotIn("cur-thumbs-up-ui", full_ids)
+        self.assertEqual(
+            full_current["provenance"]["selection"]["eligible_unlabeled_recent"],
+            len(full_ids),
+        )
+
+    def test_unclamped_temporal_decay_and_boost_avoided_source_exclusions(self) -> None:
+        self.connection.execute(
+            "INSERT INTO feeds (id, title, url, category) VALUES (?, ?, ?, ?)",
+            ("boosted-source", "Boosted Source", "https://boosted.test/rss", "tech"),
+        )
+        self.connection.execute(
+            "INSERT INTO feeds (id, title, url, category) VALUES (?, ?, ?, ?)",
+            ("undone-boost-source", "Undone Boost Source", "https://undone.test/rss", "tech"),
+        )
+
+        # Three boosts on an AI topic one half-life (45 days) before cutoff:
+        # each boost adds 0.45 * 1.5 = 0.675 -> unclamped 2.025 -> * 0.5 at cutoff = 1.0125
+        # -> clamped to 1.0. (Per-event clamping at 1.0 would have yielded 1.0 * 0.5 = 0.5.)
+        one_half_life_before = self.cutoff - exporter.HALF_LIFE_MS
+        for idx in range(3):
+            aid = f"unclamped-{idx}"
+            ts = one_half_life_before + idx
+            self._article(aid, ts - 1_000, f"Unclamped {idx}")
+            self._metadata(aid, ["deep-compiler"], "compiler summary", ts - 500)
+            self._interaction(aid, "boost", ts)
+
+        # Article on boosted-source that was manually hidden and then boosted:
+        # boost sets thumbs_up = 1 in production, excluding the article from avoided_sources.
+        rescued_ts = self.cutoff - 5_000
+        self.connection.execute(
+            """INSERT INTO articles
+               (id, feed_id, url, title, author, summary, content, categories,
+                published_at, fetched_at)
+               VALUES ('rescued-by-boost', 'boosted-source', 'https://boosted.test/1',
+                       'Rescued article', 'Writer', 's', 'c', '[]', ?, ?)""",
+            (rescued_ts - 1000, rescued_ts - 500),
+        )
+        self._interaction("rescued-by-boost", "hide", rescued_ts - 200)
+        self._interaction("rescued-by-boost", "boost", rescued_ts - 100)
+
+        # Article whose boost was undone before cutoff should still count toward avoided_sources.
+        self.connection.execute(
+            """INSERT INTO articles
+               (id, feed_id, url, title, author, summary, content, categories,
+                published_at, fetched_at)
+               VALUES ('undone-boost-hide', 'undone-boost-source', 'https://undone.test/1',
+                       'Undone rescue', 'Writer', 's', 'c', '[]', ?, ?)""",
+            (rescued_ts - 1000, rescued_ts - 500),
+        )
+        self._interaction("undone-boost-hide", "hide", rescued_ts - 200)
+        self.connection.execute(
+            "INSERT INTO user_interactions VALUES (?, ?, ?, ?, ?)",
+            (
+                "undone-boost-ev",
+                "undone-boost-hide",
+                "boost",
+                rescued_ts - 150,
+                json.dumps({"undone_at": rescued_ts - 50}),
+            ),
+        )
+        self.connection.commit()
+
+        temporal = self._export()
+        row = next(r for r in temporal["rows"] if r["id"] == "new-open")
+        temporal_profile = row["state"]["reader_profile"]
+        compiler_pref = next(
+            p
+            for p in temporal_profile["positive_preferences"]
+            if p["value"] == "topic:deep_compiler"
+        )
+        self.assertEqual(compiler_pref["evidence_count"], 3)
+        self.assertEqual(compiler_pref["strength"], 1.0)
+
+        temporal_avoided = {s["source"] for s in temporal_profile["avoided_sources"]}
+        self.assertNotIn("Boosted Source", temporal_avoided)
+        self.assertIn("Undone Boost Source", temporal_avoided)
+
+        current = exporter.export_cohort(
+            Namespace(
+                input=str(self.db_path),
+                profile="current",
+                cutoff="2026-09-22T00:00:00Z",
+                as_of=exporter.iso_timestamp(self.cutoff),
+                max_per_label=40,
+                current_limit=80,
+            )
+        )
+        cur_avoided = {
+            s["source"] for s in current["rows"][0]["state"]["reader_profile"]["avoided_sources"]
+        }
+        self.assertEqual(current["provenance"]["profileMode"], "current")
+        self.assertNotIn("Boosted Source", cur_avoided)
+        self.assertIn("Undone Boost Source", cur_avoided)
 
 
 class EvaluatorMetricTests(unittest.TestCase):
@@ -437,7 +706,13 @@ class EvaluatorMetricTests(unittest.TestCase):
             path = Path(temp_dir) / "records.jsonl"
             path.write_text("".join(json.dumps(record) + "\n" for record in records))
             completed = subprocess.run(
-                ["node", "--experimental-strip-types", str(EVALUATOR_PATH), "--summarize", str(path)],
+                [
+                    "node",
+                    "--experimental-strip-types",
+                    str(EVALUATOR_PATH),
+                    "--summarize",
+                    str(path),
+                ],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -447,6 +722,367 @@ class EvaluatorMetricTests(unittest.TestCase):
         metrics = summary["metrics"]["subq_compact"]
         self.assertEqual(metrics["auc"], 0.875)
         self.assertAlmostEqual(metrics["brier"], 0.13)
+
+    def test_image_evaluator_retry_after_backoff_and_failure_limit(self) -> None:
+        fixed_now_ms = 1_760_000_000_000
+        future_http_date = email.utils.format_datetime(
+            datetime.fromtimestamp((fixed_now_ms + 9_000) / 1000, tz=UTC),
+            usegmt=True,
+        )
+        self.assertEqual(
+            image_evaluator.retry_at_from_header("4", now_ms=fixed_now_ms),
+            fixed_now_ms + 4_000,
+        )
+        self.assertEqual(
+            image_evaluator.retry_at_from_header(future_http_date, now_ms=fixed_now_ms),
+            fixed_now_ms + 9_000,
+        )
+        self.assertEqual(
+            image_evaluator.compute_rate_limit_delay_ms(
+                1,
+                fixed_now_ms + 120_000,
+                now_ms=fixed_now_ms,
+                base_ms=1_000,
+                max_ms=15_000,
+            ),
+            15_000,
+        )
+
+        class FakeResponse:
+            def __init__(
+                self, status: int, body: bytes, headers: dict[str, str] | None = None
+            ) -> None:
+                self.status = status
+                self._body = body
+                self._headers = {k.lower(): v for k, v in (headers or {}).items()}
+
+            def getheader(self, name: str, default: str | None = None) -> str | None:
+                return self._headers.get(name.lower(), default)
+
+            def read(self, _amt: int | None = None) -> bytes:
+                return self._body
+
+        class FakeConnection:
+            def __init__(self, response: FakeResponse) -> None:
+                self._response = response
+
+            def request(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            def getresponse(self) -> FakeResponse:
+                return self._response
+
+            def close(self) -> None:
+                pass
+
+        questions = {
+            "evidence_quality": {"type": "noul", "instructions": "ev", "criteria": {"a": "b"}},
+            "hype_speculation": {"type": "noul", "instructions": "hy", "criteria": {"a": "b"}},
+        }
+        ok_payload = json.dumps(
+            {
+                "model": "subq-snap-preview",
+                "answers": {
+                    "evidence_quality": {"noul": 0.7},
+                    "hype_speculation": {"noul": 0.2},
+                },
+            }
+        ).encode("utf-8")
+        responses = [
+            FakeResponse(429, b"rate limited", {"Retry-After": "4"}),
+            FakeResponse(429, b"rate limited", {"Retry-After": future_http_date}),
+            FakeResponse(429, b"rate limited", {"Retry-After": "3600"}),
+            FakeResponse(200, ok_payload),
+        ]
+        sleeps: list[float] = []
+        result = image_evaluator.api_call(
+            api_key="test-subq-key",
+            state={"candidate": {"title": "Story"}},
+            questions=questions,
+            question_names=image_evaluator.TEXT_ONLY_QUESTION_NAMES,
+            image=None,
+            backoff_base_ms=1_000,
+            backoff_max_ms=12_000,
+            max_retries=3,
+            sleep_fn=sleeps.append,
+            now_ms_fn=lambda: fixed_now_ms,
+            connection_factory=lambda: FakeConnection(responses.pop(0)),
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(sleeps, [4.0, 9.0, 12.0])
+
+        # Verify consecutive failure limit stops before the 4th row.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tmp = Path(temp_dir)
+            key_path = tmp / "subq.key"
+            key_path.write_text("subq-secret\n", encoding="utf-8")
+            cohort_path = tmp / "cohort.json"
+            cohort_path.write_text(
+                json.dumps(
+                    {
+                        "provenance": {"fixture": True},
+                        "rows": [
+                            {"id": f"r{idx}", "state": {"candidate": {"title": f"Row {idx}"}}}
+                            for idx in range(5)
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            questions_path = tmp / "questions.json"
+            questions_path.write_text(json.dumps(questions), encoding="utf-8")
+            output_path = tmp / "results.jsonl"
+            call_count = 0
+
+            def failing_conn() -> Any:
+                nonlocal call_count
+                call_count += 1
+                return FakeConnection(FakeResponse(429, b"rate limited", {"Retry-After": "2"}))
+
+            old_key_env = os.environ.get("SUBQ_API_KEY_FILE")
+            old_retries_env = os.environ.get("EVAL_MAX_429_RETRIES")
+            os.environ["SUBQ_API_KEY_FILE"] = str(key_path)
+            os.environ["EVAL_MAX_429_RETRIES"] = "1"
+            run_sleeps: list[float] = []
+            try:
+                exit_code = image_evaluator.run(
+                    [
+                        str(cohort_path),
+                        str(output_path),
+                        "--questions",
+                        str(questions_path),
+                        "--text-only",
+                        "--limit",
+                        "5",
+                        "--backoff-base-ms",
+                        "500",
+                        "--max-backoff-ms",
+                        "1500",
+                    ],
+                    sleep_fn=run_sleeps.append,
+                    now_ms_fn=lambda: fixed_now_ms,
+                    connection_factory=failing_conn,
+                )
+            finally:
+                if old_key_env is None:
+                    os.environ.pop("SUBQ_API_KEY_FILE", None)
+                else:
+                    os.environ["SUBQ_API_KEY_FILE"] = old_key_env
+                if old_retries_env is None:
+                    os.environ.pop("EVAL_MAX_429_RETRIES", None)
+                else:
+                    os.environ["EVAL_MAX_429_RETRIES"] = old_retries_env
+
+            self.assertEqual(exit_code, 1)
+            # 3 rows * (1 initial + 1 retry) = 6 HTTP attempts; rows 4 and 5 are skipped.
+            self.assertEqual(call_count, 6)
+            written = [
+                rec
+                for rec in image_evaluator.jsonl_records(output_path)
+                if rec.get("recordType") == "call"
+            ]
+            self.assertEqual([rec["rowId"] for rec in written], ["r0", "r1", "r2"])
+            # 3 in-call retry sleeps + 2 inter-call provider cooldown sleeps, all capped at 1.5s.
+            self.assertEqual(run_sleeps, [1.5, 1.5, 1.5, 1.5, 1.5])
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for TS evaluator backoff tests")
+    def test_ts_evaluators_retry_after_backoff_and_per_provider_failure_limits(self) -> None:
+        script = """
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as evalDecisions from './scripts/evaluate-decisions.ts';
+import * as evalBatches from './scripts/evaluate-decision-batches.ts';
+
+const fixedNow = 1_760_000_000_000;
+const futureHttpDate = new Date(fixedNow + 9_000).toUTCString();
+
+// 1. Direct Retry-After parser & bounded backoff checks
+assert.equal(evalDecisions.parseRetryAfterMs('5', fixedNow), fixedNow + 5_000);
+assert.equal(evalDecisions.parseRetryAfterMs(futureHttpDate, fixedNow), fixedNow + 9_000);
+assert.equal(
+  evalDecisions.computeRateLimitDelayMs(1, fixedNow + 120_000, fixedNow, {
+    baseMs: 1_000,
+    maxMs: 15_000,
+  }),
+  15_000,
+);
+assert.equal(
+  evalDecisions.computeRateLimitDelayMs(3, undefined, fixedNow, {
+    baseMs: 1_000,
+    maxMs: 60_000,
+  }),
+  4_000,
+);
+
+const dir = mkdtempSync(join(tmpdir(), 'eval-429-test-'));
+const jevKey = join(dir, 'jev.key');
+const subqKey = join(dir, 'subq.key');
+writeFileSync(jevKey, 'jev-test-secret\\n');
+writeFileSync(subqKey, 'subq-test-secret\\n');
+process.env.JEV_API_KEY_FILE = jevKey;
+process.env.SUBQ_API_KEY_FILE = subqKey;
+
+const baseRow = (id) => ({
+  id,
+  label: 1,
+  state: {
+    reader_profile: {
+      positive_preferences: [],
+      negative_preferences: [],
+      preferred_sources: [],
+      avoided_sources: [],
+    },
+    candidate: {
+      title: `Candidate ${id}`,
+      summary: 'Summary',
+      topics: [],
+    },
+  },
+  baseline: {
+    jevScore: 0.5,
+    heuristic: 50,
+    aiComposite: 0.5,
+    storedCombinedScore: 50,
+  },
+});
+
+// 2. evaluate-decisions.ts: recovers from 429 with integer & HTTP-date Retry-After and caps sleep
+const cohort1Path = join(dir, 'cohort1.json');
+const out1Path = join(dir, 'out1.jsonl');
+writeFileSync(cohort1Path, JSON.stringify({ provenance: {}, rows: [baseRow('row-1')] }));
+
+const sleeps1 = [];
+let subqAttempts1 = 0;
+await evalDecisions.run(
+  [cohort1Path, out1Path, '--variants', 'compact', '--max-backoff-ms', '12000'],
+  {
+    baseMs: 1_000,
+    maxRetries: 3,
+    nowImpl: () => fixedNow,
+    sleepImpl: async (ms) => {
+      sleeps1.push(ms);
+    },
+    fetchImpl: async (url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}'));
+      const qNames = Object.keys(parsed.questions ?? {});
+      if (String(url).includes('subq')) {
+        subqAttempts1 += 1;
+        if (subqAttempts1 === 1) {
+          return new Response('rate limit', { status: 429, headers: { 'Retry-After': '4' } });
+        }
+        if (subqAttempts1 === 2) {
+          return new Response('rate limit', {
+            status: 429,
+            headers: { 'Retry-After': futureHttpDate },
+          });
+        }
+        if (subqAttempts1 === 3) {
+          return new Response('rate limit', { status: 429, headers: { 'Retry-After': '3600' } });
+        }
+      }
+      const answers = Object.fromEntries(qNames.map((q) => [q, { noul: 0.75 }]));
+      return new Response(JSON.stringify({ model: parsed.model, answers }), { status: 200 });
+    },
+  },
+);
+assert.deepEqual(sleeps1, [4_000, 9_000, 12_000]);
+
+// 3. evaluate-decisions.ts: interleaved jev successes do NOT reset subq consecutiveFailures
+const cohort2Path = join(dir, 'cohort2.json');
+const out2Path = join(dir, 'out2.jsonl');
+writeFileSync(
+  cohort2Path,
+  JSON.stringify({
+    provenance: {},
+    rows: [baseRow('r1'), baseRow('r2'), baseRow('r3'), baseRow('r4')],
+  }),
+);
+let subqFailedCalls = 0;
+await assert.rejects(
+  () =>
+    evalDecisions.run([cohort2Path, out2Path, '--variants', 'compact'], {
+      baseMs: 10,
+      maxMs: 25,
+      maxRetries: 1,
+      nowImpl: () => fixedNow,
+      sleepImpl: async () => {},
+      fetchImpl: async (url, init) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        const qNames = Object.keys(parsed.questions ?? {});
+        if (String(url).includes('subq')) {
+          subqFailedCalls += 1;
+          return new Response('still limited', { status: 429, headers: { 'Retry-After': '2' } });
+        }
+        const answers = Object.fromEntries(qNames.map((q) => [q, { noul: 0.6 }]));
+        return new Response(JSON.stringify({ model: parsed.model, answers }), { status: 200 });
+      },
+    }),
+  /Three consecutive subq API calls failed/,
+);
+// Compact runs 2 subq configs per row; 3 failed calls * 2 attempts = 6 HTTP requests (stops on r2).
+assert.equal(subqFailedCalls, 6);
+
+// 4. evaluate-decision-batches.ts: Retry-After backoff recovery + per-provider failure limit
+const batchCohortPath = join(dir, 'batch-cohort.json');
+const batchOutPath = join(dir, 'batch-out.jsonl');
+writeFileSync(
+  batchCohortPath,
+  JSON.stringify({
+    rows: Array.from({ length: 16 }, (_, idx) => baseRow(`b-${idx}`)),
+  }),
+);
+const batchSleeps = [];
+let jevBatchCalls = 0;
+let subqBatchAttempts = 0;
+await assert.rejects(
+  () =>
+    evalBatches.run(
+      [batchCohortPath, batchOutPath, '--batch-size', '4', '--max-backoff-ms', '10000'],
+      {
+        baseMs: 1_000,
+        maxRetries: 1,
+        nowImpl: () => fixedNow,
+        sleepImpl: async (ms) => {
+          batchSleeps.push(ms);
+        },
+        fetchImpl: async (url, init) => {
+          const parsed = JSON.parse(String(init?.body ?? '{}'));
+          const qNames = Object.keys(parsed.questions ?? {});
+          if (String(url).includes('typesafe')) {
+            jevBatchCalls += 1;
+            if (jevBatchCalls === 1) {
+              return new Response('jev 429', { status: 429, headers: { 'Retry-After': '3' } });
+            }
+            const answers = Object.fromEntries(qNames.map((q) => [q, { noul: 0.8 }]));
+            return new Response(JSON.stringify({ model: parsed.model, answers }), { status: 200 });
+          }
+          subqBatchAttempts += 1;
+          return new Response('subq 429', {
+            status: 429,
+            headers: { 'Retry-After': futureHttpDate },
+          });
+        },
+      },
+    ),
+  /Three consecutive subq batch calls failed/,
+);
+// 4 batches exist (16 rows / 4), but subq stops on batch 3 (3 * 2 attempts = 6)
+// despite jev succeeding.
+assert.equal(subqBatchAttempts, 6);
+assert.equal(batchSleeps[0], 3_000);
+assert.ok(batchSleeps.includes(9_000));
+assert.equal(readFileSync(batchOutPath, 'utf8').trim().split('\\n').length, 7);
+"""
+        completed = subprocess.run(
+            ["node", "--experimental-strip-types", "--input-type=module", "-e", script],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+        )
+        self.assertEqual(completed.returncode, 0)
 
 
 if __name__ == "__main__":
