@@ -1,6 +1,11 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
-import { Agent } from 'undici';
+import {
+  Agent,
+  fetch as undiciFetch,
+  Response as UndiciResponse,
+  type RequestInit as UndiciRequestInit,
+} from 'undici';
 import { buildProxyRequestUrl } from '#lib/proxy.ts';
 
 export const MAX_FEED_RESPONSE_BYTES = 5 * 1024 * 1024;
@@ -189,13 +194,59 @@ async function closeAgent(agent: Agent): Promise<void> {
   }
 }
 
-function responseWithAgentCleanup(response: Response, agent: Agent): Response {
+type MockCandidate = ((...args: never[]) => unknown) & {
+  _isMockFunction?: boolean;
+  mock?: unknown;
+};
+
+function isMockedFunction(fn: unknown): boolean {
+  if (typeof fn !== 'function') return false;
+  const candidate = fn as MockCandidate;
+  return (
+    candidate._isMockFunction === true || typeof candidate.mock === 'object'
+  );
+}
+
+let baselineGlobalFetch: typeof globalThis.fetch | undefined = isMockedFunction(
+  globalThis.fetch,
+)
+  ? undefined
+  : globalThis.fetch;
+
+function isGlobalFetchMocked(): boolean {
+  const current = globalThis.fetch;
+  if (typeof current !== 'function') return false;
+  if (isMockedFunction(current)) return true;
+  if (baselineGlobalFetch === undefined) {
+    baselineGlobalFetch = current;
+    return false;
+  }
+  return current !== baselineGlobalFetch;
+}
+
+async function responseWithAgentCleanup(
+  response: Response | UndiciResponse,
+  agent: Agent,
+): Promise<Response> {
   if (!response.body) {
-    void closeAgent(agent);
-    return response;
+    await closeAgent(agent);
+    if (response instanceof Response || !(response instanceof UndiciResponse)) {
+      return response as Response;
+    }
+    return new Response(null, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: Array.from(response.headers.entries()),
+    });
   }
 
-  const reader = response.body.getReader();
+  const responseInit: ResponseInit = {
+    status: response.status,
+    statusText: response.statusText,
+    headers: Array.from(response.headers.entries()),
+  };
+
+  const reader = (response.body as ReadableStream<Uint8Array>).getReader();
   let closed = false;
   const close = async () => {
     if (closed) return;
@@ -226,14 +277,10 @@ function responseWithAgentCleanup(response: Response, agent: Agent): Response {
     },
   });
 
-  return new Response(body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: response.headers,
-  });
+  return new Response(body, responseInit);
 }
 
-async function fetchPinned(
+export async function fetchPinned(
   url: URL,
   init: RequestInit,
   addresses: ResolvedPublicNetworkUrl['addresses'],
@@ -247,13 +294,16 @@ async function fetchPinned(
     connections: 1,
     pipelining: 0,
   });
+  const requestInit = {
+    ...init,
+    redirect: 'manual',
+    dispatcher: agent,
+  };
   try {
-    const response = await fetch(url.href, {
-      ...init,
-      redirect: 'manual',
-      dispatcher: agent,
-    } as RequestInit);
-    return responseWithAgentCleanup(response, agent);
+    const response = isGlobalFetchMocked()
+      ? await globalThis.fetch(url.href, requestInit as RequestInit)
+      : await undiciFetch(url.href, requestInit as UndiciRequestInit);
+    return await responseWithAgentCleanup(response, agent);
   } catch (error) {
     await closeAgent(agent);
     throw error;

@@ -22,7 +22,7 @@ export const GET: RequestHandler = async ({ params, locals, url }) => {
   if (!feed) return Response.json({ error: 'Feed not found' }, { status: 404 });
 
   const jobId = url.searchParams.get('jobId');
-  let job = getLatestFeedFetchJob(feed.id);
+  let job: ReturnType<typeof getJob> = null;
   if (jobId) {
     const requestedJob = getJob(jobId);
     if (
@@ -38,10 +38,17 @@ export const GET: RequestHandler = async ({ params, locals, url }) => {
     job = requestedJob;
   }
 
+  const health = getFeedHealth(feed.id);
+  if (!jobId) {
+    job =
+      (health?.activeJob ? getJob(health.activeJob.id) : null) ??
+      getLatestFeedFetchJob(feed.id);
+  }
+
   return Response.json({
     job,
     fetch: getLatestFeedFetchLog(feed.id),
-    health: getFeedHealth(feed.id),
+    health,
   });
 };
 

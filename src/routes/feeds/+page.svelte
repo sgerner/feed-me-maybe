@@ -1,10 +1,14 @@
 <script lang="ts">
-  import { getContext } from 'svelte';
+  import { getContext, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import {
+    hasShortcutModifiers,
+    isModalTargetOrOpen,
+  } from '#lib/utils/keyboard-shortcuts.ts';
 
   type Feed = {
     id: string;
@@ -48,6 +52,9 @@
   let batchCategory = $state('');
   let batchPending = $state(false);
   let confirmingBatchDelete = $state(false);
+  let feedsHeadingEl = $state<HTMLHeadingElement | null>(null);
+  let batchDeleteButtonEl = $state<HTMLButtonElement | null>(null);
+  let batchCancelButtonEl = $state<HTMLButtonElement | null>(null);
   let importingOpml = $state(false);
   let editingCategoryFeedId = $state<string | null>(null);
   let editingCategoryValue = $state('');
@@ -60,7 +67,32 @@
     const pruned = selectedIds.filter((id) => validIds.has(id));
     if (pruned.length !== selectedIds.length) {
       selectedIds = pruned;
+      if (pruned.length === 0) {
+        confirmingBatchDelete = false;
+      }
     }
+  });
+
+  $effect(() => {
+    if (!confirmingBatchDelete) return;
+
+    const handleKeydown = (event: KeyboardEvent) => {
+      if (
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        hasShortcutModifiers(event)
+      ) {
+        return;
+      }
+      if (batchPending || isModalTargetOrOpen(event.target)) return;
+      event.preventDefault();
+      void cancelBatchDelete();
+    };
+
+    document.addEventListener('keydown', handleKeydown);
+    return () => {
+      document.removeEventListener('keydown', handleKeydown);
+    };
   });
 
   function isSuspendedFeed(feed: Feed): boolean {
@@ -219,9 +251,18 @@
     confirmingBatchDelete = false;
   }
 
-  function requestBatchDelete() {
+  async function requestBatchDelete() {
     if (selectedIds.length === 0 || batchPending) return;
     confirmingBatchDelete = true;
+    await tick();
+    batchCancelButtonEl?.focus();
+  }
+
+  async function cancelBatchDelete() {
+    if (batchPending) return;
+    confirmingBatchDelete = false;
+    await tick();
+    batchDeleteButtonEl?.focus();
   }
 
   async function runBatchAction(
@@ -230,6 +271,8 @@
     if (selectedIds.length === 0 || batchPending) return;
     confirmingBatchDelete = false;
 
+    let completedDelete = false;
+    let failedDelete = false;
     batchPending = true;
     try {
       const payload: Record<string, unknown> = {
@@ -259,14 +302,24 @@
               : `Deleted ${count} ${count === 1 ? 'feed' : 'feeds'}`;
       addToast(label, 'success');
       clearSelection();
+      completedDelete = action === 'delete';
       await refreshAll();
     } catch (error) {
+      failedDelete = action === 'delete';
       addToast(
         error instanceof Error ? error.message : 'Batch update failed',
         'error',
       );
     } finally {
       batchPending = false;
+    }
+
+    if (completedDelete) {
+      await tick();
+      feedsHeadingEl?.focus();
+    } else if (failedDelete) {
+      await tick();
+      batchDeleteButtonEl?.focus();
     }
   }
 
@@ -459,7 +512,14 @@
   >
     <div>
       <p class="eyebrow text-primary-300">Manage your feeds</p>
-      <h1 class="section-title">Feeds</h1>
+      <h1
+        id="feeds-heading"
+        class="section-title"
+        bind:this={feedsHeadingEl}
+        tabindex="-1"
+      >
+        Feeds
+      </h1>
       <p
         class="section-subtitle"
         role="status"
@@ -635,6 +695,7 @@
         <button
           type="button"
           class="btn preset-tonal-error px-3 py-1.5 text-xs"
+          bind:this={batchDeleteButtonEl}
           onclick={requestBatchDelete}
           disabled={batchPending}
         >
@@ -647,16 +708,28 @@
       <div
         class="glass-card mb-6 flex flex-col gap-3 border border-error-500/30 bg-error-500/10 p-4 md:flex-row md:items-center md:justify-between"
         role="alertdialog"
-        aria-label="Confirm feed deletion"
+        aria-labelledby="confirm-batch-delete-heading"
+        aria-describedby={selectedSavedCount > 0
+          ? 'confirm-batch-delete-description confirm-batch-delete-warning'
+          : 'confirm-batch-delete-description'}
       >
         <div class="text-sm text-surface-100">
-          <p class="font-semibold">
+          <h2
+            id="confirm-batch-delete-heading"
+            class="text-sm font-semibold text-error-300"
+          >
+            Confirm feed deletion
+          </h2>
+          <p id="confirm-batch-delete-description" class="mt-1">
             Delete {selectedIds.length} selected {selectedIds.length === 1
               ? 'feed'
               : 'feeds'}? All of their articles will be removed.
           </p>
           {#if selectedSavedCount > 0}
-            <p class="mt-1 text-xs font-medium text-warning-300">
+            <p
+              id="confirm-batch-delete-warning"
+              class="mt-1 text-xs font-medium text-warning-300"
+            >
               Warning: This will permanently delete {selectedSavedCount} saved {selectedSavedCount ===
               1
                 ? 'bookmark'
@@ -678,7 +751,8 @@
           <button
             type="button"
             class="btn preset-tonal px-3 py-1.5 text-xs"
-            onclick={() => (confirmingBatchDelete = false)}
+            bind:this={batchCancelButtonEl}
+            onclick={cancelBatchDelete}
             disabled={batchPending}
           >
             Cancel
