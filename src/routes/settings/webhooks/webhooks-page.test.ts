@@ -40,7 +40,6 @@ const mockAddToast = vi.fn();
 
 let domDocument: Document;
 let domWindow: Window & typeof globalThis;
-let installDomGlobals: () => void = () => {};
 let focusedElement: Element | null = null;
 let compiledWarnings: unknown[] = [];
 let svelteClient: SvelteClientApi;
@@ -71,6 +70,50 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
+function stubDomGlobals(): void {
+  const winRecord = domWindow as unknown as Record<string, unknown>;
+  const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
+  for (const key of [
+    'window',
+    'document',
+    'navigator',
+    'Node',
+    'Element',
+    'HTMLElement',
+    'HTMLAudioElement',
+    'HTMLButtonElement',
+    'HTMLDivElement',
+    'HTMLFormElement',
+    'HTMLImageElement',
+    'HTMLInputElement',
+    'HTMLMediaElement',
+    'HTMLOptGroupElement',
+    'HTMLOptionElement',
+    'HTMLScriptElement',
+    'HTMLSelectElement',
+    'HTMLSourceElement',
+    'HTMLStyleElement',
+    'HTMLTemplateElement',
+    'HTMLTextAreaElement',
+    'HTMLVideoElement',
+    'SVGGElement',
+    'MutationObserver',
+    'Text',
+    'Comment',
+    'DocumentFragment',
+    'Event',
+    'CustomEvent',
+  ]) {
+    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
+  }
+  if (typeof globalThis.requestAnimationFrame !== 'function') {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    );
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+  }
+}
+
 beforeAll(async () => {
   const parsed = parseHTML(
     '<!doctype html><html><head></head><body></body></html>',
@@ -79,58 +122,7 @@ beforeAll(async () => {
   domDocument = parsed.document as unknown as Document;
 
   const winRecord = domWindow as unknown as Record<string, unknown>;
-  const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
-  const fallbackClasses = new Map<string, unknown>();
-  installDomGlobals = () => {
-    for (const key of [
-      'window',
-      'document',
-      'navigator',
-      'Node',
-      'Element',
-      'HTMLElement',
-      'HTMLAudioElement',
-      'HTMLButtonElement',
-      'HTMLDivElement',
-      'HTMLFormElement',
-      'HTMLImageElement',
-      'HTMLInputElement',
-      'HTMLMediaElement',
-      'HTMLOptGroupElement',
-      'HTMLOptionElement',
-      'HTMLScriptElement',
-      'HTMLSelectElement',
-      'HTMLSourceElement',
-      'HTMLStyleElement',
-      'HTMLTemplateElement',
-      'HTMLTextAreaElement',
-      'HTMLVideoElement',
-      'SVGGElement',
-      'MutationObserver',
-      'Text',
-      'Comment',
-      'DocumentFragment',
-      'Event',
-      'CustomEvent',
-    ]) {
-      let val = winRecord[key];
-      if (!val) {
-        val = fallbackClasses.get(key);
-        if (!val) {
-          val = class extends BaseHtmlElement {};
-          fallbackClasses.set(key, val);
-        }
-      }
-      vi.stubGlobal(key, val);
-    }
-    if (typeof globalThis.requestAnimationFrame !== 'function') {
-      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
-        setTimeout(() => cb(Date.now()), 0),
-      );
-      vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
-    }
-  };
-  installDomGlobals();
+  stubDomGlobals();
 
   // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
   // the registered EventTarget, breaking Svelte 5's `handle_event_propagation`.
@@ -278,7 +270,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-  installDomGlobals();
+  stubDomGlobals();
   vi.clearAllMocks();
   focusedElement = null;
   domDocument.body.innerHTML = '';
