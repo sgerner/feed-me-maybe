@@ -75,13 +75,11 @@ function makeFeedsFixture() {
       last_fetch_status: 'success',
       last_fetch_at: now - 5 * 60_000,
       last_error: null,
-      poll_interval_mins: 15,
       health_status: 'healthy',
       health_stale: false,
       unread_count: 12,
       saved_count: 4,
       visible_count: 28,
-      article_count: 30,
     },
     {
       id: 'feed-never-synced',
@@ -94,13 +92,11 @@ function makeFeedsFixture() {
       last_fetch_status: null,
       last_fetch_at: null,
       last_error: null,
-      poll_interval_mins: 15,
       health_status: 'never',
       health_stale: false,
       unread_count: 0,
       saved_count: 0,
       visible_count: 0,
-      article_count: 0,
     },
     {
       id: 'feed-errored',
@@ -114,13 +110,11 @@ function makeFeedsFixture() {
       last_fetch_at: now - 45 * 60_000,
       last_error:
         'Upstream HTTP 503 Service Unavailable while fetching XML feed payload from origin server',
-      poll_interval_mins: 15,
       health_status: 'error',
       health_stale: false,
       unread_count: 2,
       saved_count: 1,
       visible_count: 9,
-      article_count: 9,
     },
   ];
 }
@@ -132,7 +126,6 @@ describe('/feeds +page.svelte category button target sizing and spacing', () => 
       props: {
         data: {
           feeds,
-          totalUnread: 14,
         },
       },
       context: new Map([['openAddFeed', () => undefined]]),
