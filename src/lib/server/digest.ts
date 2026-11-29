@@ -169,6 +169,17 @@ type DigestArticleRow = FeedArticleRow & {
   rank_score?: number;
 };
 
+type DigestQueryArticleRow = DigestArticleRow & {
+  ai_summary?: string | null;
+  content_excerpt?: string | null;
+};
+
+type ArticleSummaryCandidate = {
+  summary?: string | null;
+  ai_summary?: string | null;
+  content_excerpt?: string | null;
+  content?: string | null;
+};
 type DigestCachePayload = {
   signature: string;
   generatedAt: number;
@@ -180,9 +191,15 @@ type DigestCachePayload = {
   source?: 'ai' | 'empty' | 'fallback';
 };
 
+const DIGEST_CONTENT_EXCERPT_SQL_CHARS = 8000;
+const DIGEST_SUMMARY_FALLBACK_MAX_CHARS = 320;
+
 function buildFeedArticleSelect(): string {
   return `
-    SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url, a.categories,
+    SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary,
+           am.summary AS ai_summary,
+           substr(a.content, 1, ${DIGEST_CONTENT_EXCERPT_SQL_CHARS}) AS content_excerpt,
+           a.image_url, a.categories,
            a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
            a.rejected, a.cleared_at,
            a.heuristic_score, a.combined_score,
@@ -191,6 +208,7 @@ function buildFeedArticleSelect(): string {
            f.category as feed_category
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
+    LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
   `;
 }
 
@@ -309,6 +327,33 @@ function toText(value: unknown): string {
 function clipText(value: unknown, limit: number): string {
   const text = stripHtml(toText(value));
   return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
+}
+
+function resolveArticleSummary(article: ArticleSummaryCandidate): string {
+  const directSummary = stripHtml(toText(article.summary));
+  if (directSummary) return directSummary;
+
+  const aiSummary = stripHtml(toText(article.ai_summary));
+  if (aiSummary) return aiSummary;
+
+  return clipText(
+    article.content_excerpt ?? article.content ?? '',
+    DIGEST_SUMMARY_FALLBACK_MAX_CHARS,
+  );
+}
+
+function normalizeDigestArticleRow(
+  row: DigestQueryArticleRow,
+): DigestArticleRow {
+  const {
+    ai_summary: _aiSummary,
+    content_excerpt: _contentExcerpt,
+    ...article
+  } = row;
+  return {
+    ...article,
+    summary: resolveArticleSummary(row),
+  };
 }
 
 const DEDUPE_STOP_WORDS = new Set([
@@ -503,7 +548,7 @@ function hashArticles(
       feedId: article.feed_id,
       url: article.url,
       title: article.title ?? '',
-      summary: article.summary ?? '',
+      summary: resolveArticleSummary(article),
       categories: article.categories ?? '',
       feedTitle: article.feed_title ?? '',
       publishedAt: article.published_at ?? '',
@@ -1085,12 +1130,13 @@ function buildArticleContext(
   referenceNow = Date.now(),
 ): WeeklyDigestArticleContext {
   const cluster = clusters.get(article.id);
+  const summary = resolveArticleSummary(article);
   return {
     id: article.id,
     title: clipText(article.title, 180),
-    feedTitle: clipText(article.feed_title || 'Unknown Feed', 80),
+    feedTitle: clipText(article.feed_title?.trim() || 'Unknown Feed', 80),
     sourceUrl: clipText(article.url, 240),
-    summary: clipText(article.summary || '', 240),
+    summary: clipText(summary, 240),
     categories: parseJsonArray(article.categories),
     read: Boolean(article.read),
     saved: Boolean(article.saved),
@@ -1446,12 +1492,16 @@ function resolveThemes(
 
 function deriveActiveFeeds(
   articles: FeedArticleRow[],
-): Array<{ title: string; count: number }> {
-  const counts = new Map<string, { title: string; count: number }>();
+): Array<{ feedId: string; title: string; count: number }> {
+  const counts = new Map<
+    string,
+    { feedId: string; title: string; count: number }
+  >();
 
   for (const article of articles) {
     const current = counts.get(article.feed_id) || {
-      title: article.feed_title || 'Unknown Feed',
+      feedId: article.feed_id,
+      title: article.feed_title?.trim() || 'Unknown Feed',
       count: 0,
     };
     current.count += 1;
@@ -1459,7 +1509,10 @@ function deriveActiveFeeds(
   }
 
   return [...counts.values()].sort(
-    (a, b) => b.count - a.count || a.title.localeCompare(b.title),
+    (a, b) =>
+      b.count - a.count ||
+      a.title.localeCompare(b.title) ||
+      a.feedId.localeCompare(b.feedId),
   );
 }
 
@@ -1557,31 +1610,40 @@ export function buildDeterministicBriefing(
   });
   const heuristics = deriveHeuristicThemes(representatives);
   const topSignal = selectHeuristicTopStories(representatives).map(
-    (article) => ({
-      articleId: article.id,
-      status: getStoryStatus(article, clusterMap.get(article.id), now),
-      reason: article.summary?.trim()
-        ? clipText(article.summary, 160)
-        : `Representative article from ${article.feed_title || 'this feed'}.`,
-    }),
+    (article) => {
+      const summary = resolveArticleSummary(article);
+      return {
+        articleId: article.id,
+        status: getStoryStatus(article, clusterMap.get(article.id), now),
+        reason: summary
+          ? clipText(summary, 160)
+          : `Representative article from ${article.feed_title?.trim() || 'this feed'}.`,
+      };
+    },
   );
   const worthYourTime = selectHeuristicWorthStories(representatives).map(
-    (article) => ({
-      articleId: article.id,
-      status: getStoryStatus(article, clusterMap.get(article.id), now),
-      reason: article.summary?.trim()
-        ? `${article.read ? 'Worth revisiting' : 'Unread and worth a look'}: ${clipText(article.summary, 130)}`
-        : article.read
-          ? 'A useful story to revisit.'
-          : 'Unread article worth a look.',
-    }),
+    (article) => {
+      const summary = resolveArticleSummary(article);
+      return {
+        articleId: article.id,
+        status: getStoryStatus(article, clusterMap.get(article.id), now),
+        reason: summary
+          ? `${article.read ? 'Worth revisiting' : 'Unread and worth a look'}: ${clipText(summary, 130)}`
+          : article.read
+            ? 'A useful story to revisit.'
+            : 'Unread article worth a look.',
+      };
+    },
   );
   const whatChanged = selectHeuristicWhatChanged(representatives, now).map(
-    (article) => ({
-      articleId: article.id,
-      status: getStoryStatus(article, clusterMap.get(article.id), now),
-      reason: `Published ${formatWindowLabel(getArticleTime(article))}; ${clipText(article.summary || article.title, 140)}.`,
-    }),
+    (article) => {
+      const summary = resolveArticleSummary(article);
+      return {
+        articleId: article.id,
+        status: getStoryStatus(article, clusterMap.get(article.id), now),
+        reason: `Published ${formatWindowLabel(getArticleTime(article))}; ${clipText(summary || article.title, 140)}.`,
+      };
+    },
   );
   const uncertainty = clusters.some((cluster) => cluster.feedIds.length > 1)
     ? [
@@ -1589,13 +1651,16 @@ export function buildDeterministicBriefing(
       ]
     : [];
   const missedStories = selectHeuristicMissedStories(representatives).map(
-    (article) => ({
-      articleId: article.id,
-      status: getStoryStatus(article, clusterMap.get(article.id), now),
-      reason: article.summary?.trim()
-        ? `Unread but notable: ${clipText(article.summary, 140)}`
-        : 'Unread article worth a look.',
-    }),
+    (article) => {
+      const summary = resolveArticleSummary(article);
+      return {
+        articleId: article.id,
+        status: getStoryStatus(article, clusterMap.get(article.id), now),
+        reason: summary
+          ? `Unread but notable: ${clipText(summary, 140)}`
+          : 'Unread article worth a look.',
+      };
+    },
   );
 
   return {
@@ -1942,7 +2007,8 @@ function queryWindowArticles(
     params.push(cleanFeedId);
   }
   const select = `${buildFeedArticleSelect()} WHERE ${whereParts.join(' AND ')} ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC`;
-  return db.prepare(select).all(...params) as DigestArticleRow[];
+  const rows = db.prepare(select).all(...params) as DigestQueryArticleRow[];
+  return rows.map(normalizeDigestArticleRow);
 }
 
 function filterEligibleArticles(
@@ -1965,7 +2031,8 @@ function resolveFeedTitle(
 ): string | null {
   if (!feedId) return null;
   const fromArticle = articles.find((item) => item.feed_id === feedId);
-  if (fromArticle?.feed_title) return fromArticle.feed_title;
+  const trimmedFromArticle = fromArticle?.feed_title?.trim();
+  if (trimmedFromArticle) return trimmedFromArticle;
   const row = db.prepare('SELECT title FROM feeds WHERE id = ?').get(feedId) as
     { title: string | null } | undefined;
   return row?.title?.trim() || null;
@@ -2003,11 +2070,13 @@ function hydrateSnapshotDigest(
     } else {
       const uniqueIds = [...new Set(snapshot.articleIds)].slice(0, 500);
       const placeholders = uniqueIds.map(() => '?').join(', ');
-      const rows = db
-        .prepare(
-          `${buildFeedArticleSelect()} WHERE a.cleared_at IS NULL AND a.id IN (${placeholders})`,
-        )
-        .all(...uniqueIds) as DigestArticleRow[];
+      const rows = (
+        db
+          .prepare(
+            `${buildFeedArticleSelect()} WHERE a.cleared_at IS NULL AND a.id IN (${placeholders})`,
+          )
+          .all(...uniqueIds) as DigestQueryArticleRow[]
+      ).map(normalizeDigestArticleRow);
       const orderIndex = new Map(uniqueIds.map((id, idx) => [id, idx]));
       allArticles = rows.sort(
         (a, b) =>

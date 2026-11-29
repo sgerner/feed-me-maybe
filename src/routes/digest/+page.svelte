@@ -83,11 +83,27 @@
     return `${params.days}|${params.category ?? ''}|${params.feedId ?? ''}|${params.signature ?? ''}`;
   }
 
+  function formatFeedTitle(
+    value: string | null | undefined,
+    fallback = 'Unknown feed',
+  ): string {
+    return value?.trim() || fallback;
+  }
+
   function briefingFromLegacy(rawData: WeeklyDigest): WeeklyDigest {
+    const activeFeeds = (rawData.activeFeeds || []).map((feed, index) => ({
+      ...feed,
+      title: formatFeedTitle(feed.title, 'Unknown Feed'),
+      feedId:
+        typeof feed.feedId === 'string' && feed.feedId.trim().length > 0
+          ? feed.feedId
+          : `${feed.title}-${index}`,
+    }));
     const synthesisStatus = inferDigestSynthesisStatus(rawData);
     if (rawData.briefing) {
       return {
         ...rawData,
+        activeFeeds,
         category: rawData.category ?? null,
         feedId: rawData.feedId ?? null,
         signature: rawData.signature ?? '',
@@ -99,6 +115,7 @@
     }
     return {
       ...rawData,
+      activeFeeds,
       category: rawData.category ?? null,
       feedId: rawData.feedId ?? null,
       signature: rawData.signature ?? '',
@@ -170,6 +187,8 @@
   let lastLoadedQueryKey = $state(initialSnapshot.loadedKey);
   let showAll = $state(false);
   let allQuery = $state('');
+  let activeFeedId = $state<string | null>(null);
+  let activeFeedTitle = $state('');
   let activeClusterFilter = $state<{
     title: string;
     articleIds: string[];
@@ -435,8 +454,19 @@
     rankedStories.map((story) => story.article.id),
   );
 
+  const activeFeedLabel = $derived.by(() => {
+    if (!activeFeedId) return '';
+    const matched = digest.activeFeeds.find(
+      (feed) => feed.feedId === activeFeedId,
+    );
+    return formatFeedTitle(matched?.title || activeFeedTitle);
+  });
+
   const isAllListVisible = $derived(
-    showAll || allQuery.trim().length > 0 || activeClusterFilter !== null,
+    showAll ||
+      allQuery.trim().length > 0 ||
+      activeClusterFilter !== null ||
+      activeFeedId !== null,
   );
 
   const filteredAllArticles = $derived.by(() => {
@@ -447,6 +477,9 @@
 
     return digest.allArticles.filter((article) => {
       if (clusterIds && !clusterIds.has(article.id)) return false;
+      if (activeFeedId !== null && article.feed_id !== activeFeedId) {
+        return false;
+      }
       if (!query) return true;
       return `${article.title} ${article.feed_title || ''}`
         .toLowerCase()
@@ -905,6 +938,8 @@
   }
 
   function filterByCluster(story: DigestStory) {
+    activeFeedId = null;
+    activeFeedTitle = '';
     activeClusterFilter = {
       title: story.article.title,
       articleIds:
@@ -918,17 +953,25 @@
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
-  function filterBySource(feedTitle: string) {
+  function filterBySource(feedId: string, feedTitle = 'Unknown feed') {
     activeClusterFilter = null;
-    allQuery = feedTitle;
+    activeFeedId = feedId;
+    activeFeedTitle = formatFeedTitle(feedTitle);
     showAll = true;
     document
       .getElementById('all-included')
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
+  function clearSourceFilter() {
+    activeFeedId = null;
+    activeFeedTitle = '';
+  }
+
   function clearIncludedFilters() {
     activeClusterFilter = null;
+    activeFeedId = null;
+    activeFeedTitle = '';
     allQuery = '';
   }
 
@@ -1103,6 +1146,8 @@
     selectedFeedId = urlQuery.feedId;
     selectedSignature = urlQuery.signature;
     activeClusterFilter = null;
+    activeFeedId = null;
+    activeFeedTitle = '';
     focusedCardKey = null;
     void loadDigest({ query: urlQuery });
   });
@@ -1148,6 +1193,8 @@
     }
     selectedSignature = null;
     activeClusterFilter = null;
+    activeFeedId = null;
+    activeFeedTitle = '';
     focusedCardKey = null;
     const nextQuery: DigestQueryParams = {
       days: selectedDays,
@@ -1164,6 +1211,8 @@
     selectedFeedId = null;
     selectedSignature = null;
     activeClusterFilter = null;
+    activeFeedId = null;
+    activeFeedTitle = '';
     focusedCardKey = null;
     const nextQuery: DigestQueryParams = {
       days: selectedDays,
@@ -1189,6 +1238,8 @@
     selectedFeedId = !item.category ? (item.feedId ?? null) : null;
     selectedSignature = item.signature;
     activeClusterFilter = null;
+    activeFeedId = null;
+    activeFeedTitle = '';
     focusedCardKey = null;
     const nextQuery: DigestQueryParams = {
       days: selectedDays,
@@ -1860,13 +1911,15 @@
                         ><span>·</span><button
                           type="button"
                           class="inline-flex min-h-6 items-center rounded px-1.5 py-0.5 text-left transition hover:bg-surface-200/10 hover:text-primary-200"
-                          aria-label="Filter included stories by source {story
-                            .article.feed_title || 'Unknown feed'}"
+                          aria-label="Filter included stories by source {formatFeedTitle(
+                            story.article.feed_title,
+                          )}"
                           onclick={() =>
                             filterBySource(
-                              story.article.feed_title || 'Unknown feed',
+                              story.article.feed_id,
+                              formatFeedTitle(story.article.feed_title),
                             )}
-                          >{story.article.feed_title || 'Unknown feed'}</button
+                          >{formatFeedTitle(story.article.feed_title)}</button
                         ><span>·</span><span
                           >{timeAgo(articleDate(story.article))}</span
                         ><span
@@ -2040,14 +2093,21 @@
               >
             </summary>
             <div class="mt-4 max-h-72 space-y-1.5 overflow-y-auto pr-1">
-              {#each digest.activeFeeds as feed (feed.title)}
+              {#each digest.activeFeeds as feed (feed.feedId)}
                 <button
                   type="button"
-                  class="flex min-h-7 w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-sm transition hover:bg-surface-200/10"
+                  class="flex min-h-7 w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-sm transition hover:bg-surface-200/10 {activeFeedId ===
+                  feed.feedId
+                    ? 'bg-primary-500/15 text-primary-200'
+                    : ''}"
+                  aria-pressed={activeFeedId === feed.feedId}
                   aria-label="Filter included stories by source {feed.title} ({feed.count} stories)"
-                  onclick={() => filterBySource(feed.title)}
+                  onclick={() => filterBySource(feed.feedId, feed.title)}
                 >
-                  <span class="truncate text-surface-200">{feed.title}</span
+                  <span
+                    class="truncate {activeFeedId === feed.feedId
+                      ? 'font-medium text-primary-200'
+                      : 'text-surface-200'}">{feed.title}</span
                   ><span
                     class="flex-none rounded-full bg-surface-200/10 px-2 py-0.5 text-xs text-surface-300"
                     >{feed.count}</span
@@ -2113,7 +2173,7 @@
             >
           </div>
         </div>
-        {#if activeClusterFilter || allQuery.trim()}
+        {#if activeClusterFilter || activeFeedId || allQuery.trim()}
           <div
             class="mt-4 flex flex-wrap items-center gap-2 text-xs text-surface-300"
           >
@@ -2124,6 +2184,17 @@
                 Cluster: {activeClusterFilter.title} ({activeClusterFilter
                   .articleIds.length})
               </span>
+            {/if}
+            {#if activeFeedId}
+              <button
+                type="button"
+                class="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-secondary-500/15 px-3 py-1 text-secondary-300 transition hover:bg-secondary-500/25"
+                aria-label="Remove source filter {activeFeedLabel}"
+                onclick={clearSourceFilter}
+              >
+                <span>Source: {activeFeedLabel}</span>
+                <span aria-hidden="true">×</span>
+              </button>
             {/if}
             {#if allQuery.trim()}
               <span
@@ -2178,7 +2249,7 @@
                     <div
                       class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-surface-500"
                     >
-                      <span>{article.feed_title || 'Unknown feed'}</span><span
+                      <span>{formatFeedTitle(article.feed_title)}</span><span
                         >·</span
                       ><span>{timeAgo(articleDate(article))}</span
                       >{#if isTrue(article.read)}<span class="text-surface-300"
