@@ -85,12 +85,8 @@ describe('calm daily briefing prompt', () => {
     expect(prompt).not.toContain('Eligible articles in window:');
     expect(prompt).toContain(`Articles included below: ${articleRows.length}`);
 
-    const promptWithLargerEligibleCount = buildWeeklyDigestPrompt(
-      'Nov 11',
-      'Nov 18',
-      articles,
-      2_500,
-    );
+    const { prompt: promptWithLargerEligibleCount } =
+      buildWeeklyDigestPromptResult('Nov 11', 'Nov 18', articles, 2_500);
     expect(promptWithLargerEligibleCount).toBe(prompt);
   });
 
