@@ -500,11 +500,11 @@ describe('offline mutation outbox', () => {
     expect(retriedAuthKey).toBe(authEnqueued.idempotencyKey);
   });
 
-  it('emits window outbox change events immediately on enqueue, replay, and retry', async () => {
-    const win = new EventTarget();
-    vi.stubGlobal('window', win);
+  it('emits outbox change events immediately on enqueue, replay, and retry', async () => {
+    const target = new EventTarget();
+    vi.stubGlobal('dispatchEvent', target.dispatchEvent.bind(target));
     const events: OfflineOutboxChangeDetail[] = [];
-    win.addEventListener(OFFLINE_OUTBOX_CHANGE_EVENT, (event) => {
+    target.addEventListener(OFFLINE_OUTBOX_CHANGE_EVENT, (event) => {
       events.push((event as CustomEvent<OfflineOutboxChangeDetail>).detail);
     });
 
