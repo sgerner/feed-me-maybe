@@ -150,7 +150,7 @@ export default defineConfig({
         test: {
           name: 'dom',
           include: ['src/**/*.dom.{test,spec}.{js,ts}'],
-          setupFiles: ['src/lib/test-utils/dom.ts'],
+          setupFiles: ['src/test-setup.ts', 'src/lib/test-utils/dom.ts'],
           environment: 'node',
           globals: true,
         },
