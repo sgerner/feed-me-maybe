@@ -225,11 +225,42 @@ function parsePublicationDate(...candidates: unknown[]): Date | undefined {
   }
 }
 
-function escapeBareAmpersands(xml: string): string {
-  return xml.replace(
-    /(<!\[CDATA\[[\s\S]*?\]\]>)|&(?!#(?:\d+|x[0-9a-fA-F]+);|[a-zA-Z][\w.-]*;)/g,
-    (_match, cdata: string | undefined) => (cdata ? cdata : '&amp;'),
-  );
+const BARE_AMPERSAND_PATTERN =
+  /&(?!#(?:\d{1,8}|x[0-9a-fA-F]{1,6});|[a-zA-Z][\w.-]{0,63};)/g;
+
+export function escapeBareAmpersands(xml: string): string {
+  if (!xml.includes('&')) return xml;
+
+  const parts: string[] = [];
+  let cursor = 0;
+
+  while (cursor < xml.length) {
+    const cdataStart = xml.indexOf('<![CDATA[', cursor);
+    if (cdataStart === -1) {
+      const tail = xml.slice(cursor).replace(BARE_AMPERSAND_PATTERN, '&amp;');
+      if (cursor === 0) return tail;
+      parts.push(tail);
+      break;
+    }
+
+    const cdataEnd = xml.indexOf(']]>', cdataStart + 9);
+    if (cdataEnd === -1) {
+      const tail = xml.slice(cursor).replace(BARE_AMPERSAND_PATTERN, '&amp;');
+      if (cursor === 0) return tail;
+      parts.push(tail);
+      break;
+    }
+
+    if (cdataStart > cursor) {
+      parts.push(
+        xml.slice(cursor, cdataStart).replace(BARE_AMPERSAND_PATTERN, '&amp;'),
+      );
+    }
+    parts.push(xml.slice(cdataStart, cdataEnd + 3));
+    cursor = cdataEnd + 3;
+  }
+
+  return parts.join('');
 }
 
 async function parseRssXml(xml: string) {
@@ -697,6 +728,114 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+const ATOM_ROOT_TAG_PATTERN = /^<(?:[\w.-]+:)?feed[\s>]/i;
+
+function isPrologWhitespace(xml: string, index: number): boolean {
+  const code = xml.charCodeAt(index);
+  if (
+    code === 0x20 ||
+    code === 0x0a ||
+    code === 0x0d ||
+    code === 0x09 ||
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0xfeff
+  ) {
+    return true;
+  }
+  return code > 0x7f && /\s/.test(xml[index]!);
+}
+
+function scanDoctypeEnd(xml: string, start: number): number {
+  let bracketDepth = 0;
+
+  for (let i = start; i < xml.length; i += 1) {
+    const code = xml.charCodeAt(i);
+
+    if (code === 0x22 || code === 0x27) {
+      const quoteEnd = xml.indexOf(code === 0x22 ? '"' : "'", i + 1);
+      if (quoteEnd === -1) return -1;
+      i = quoteEnd;
+      continue;
+    }
+
+    if (code === 0x3c) {
+      if (xml.startsWith('<!--', i)) {
+        const commentEnd = xml.indexOf('-->', i + 4);
+        if (commentEnd === -1) return -1;
+        i = commentEnd + 2;
+        continue;
+      }
+      if (bracketDepth > 0 && xml.charCodeAt(i + 1) === 0x3f) {
+        const piEnd = xml.indexOf('?>', i + 2);
+        if (piEnd === -1) return -1;
+        i = piEnd + 1;
+        continue;
+      }
+    }
+
+    if (code === 0x5b) {
+      bracketDepth += 1;
+    } else if (code === 0x5d) {
+      if (bracketDepth > 0) {
+        bracketDepth -= 1;
+      }
+    } else if (code === 0x3e && bracketDepth === 0) {
+      return i + 1;
+    }
+  }
+
+  return -1;
+}
+
+export function hasAtomRootElement(xml: string): boolean {
+  let cursor = 0;
+
+  while (cursor < xml.length) {
+    while (cursor < xml.length && isPrologWhitespace(xml, cursor)) {
+      cursor += 1;
+    }
+    if (cursor >= xml.length || xml.charCodeAt(cursor) !== 0x3c) {
+      return false;
+    }
+
+    const next = xml.charCodeAt(cursor + 1);
+    if (next === 0x3f) {
+      const piEnd = xml.indexOf('?>', cursor + 2);
+      if (piEnd === -1) return false;
+      cursor = piEnd + 2;
+      continue;
+    }
+
+    if (next === 0x21) {
+      if (
+        xml.charCodeAt(cursor + 2) === 0x2d &&
+        xml.charCodeAt(cursor + 3) === 0x2d
+      ) {
+        const commentEnd = xml.indexOf('-->', cursor + 4);
+        if (commentEnd === -1) return false;
+        cursor = commentEnd + 3;
+        continue;
+      }
+
+      if (/^<!doctype\b/i.test(xml.slice(cursor, cursor + 10))) {
+        const doctypeEnd = scanDoctypeEnd(xml, cursor + 9);
+        if (doctypeEnd === -1) return false;
+        cursor = doctypeEnd;
+        continue;
+      }
+    }
+
+    break;
+  }
+
+  if (cursor >= xml.length) {
+    return false;
+  }
+
+  return ATOM_ROOT_TAG_PATTERN.test(cursor === 0 ? xml : xml.slice(cursor));
+}
+
 export async function fetchFeed(
   url: string,
   options: {
@@ -909,10 +1048,7 @@ export async function fetchFeed(
           'The website advertised feeds, but none returned a readable feed.',
       };
     }
-    const isAtom =
-      /^(?:\s|\uFEFF)*(?:<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE\b(?:\[[\s\S]*?\]|[^>])*>)*(?:<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE\b(?:\[[\s\S]*?\]|[^>])*>|\s)*<(?:[\w.-]+:)?feed[\s>]/i.test(
-        xml,
-      );
+    const isAtom = hasAtomRootElement(xml);
     let format: FeedFormat = 'rss';
     let result: {
       title?: string;
