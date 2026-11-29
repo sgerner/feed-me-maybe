@@ -177,4 +177,24 @@ describe('client digest helpers', () => {
       { feedId: '   -2', title: 'Unknown Feed', count: 1 },
     ]);
   });
+
+  it('normalizes legacy payloads without briefing or inclusionCounts using cloned EMPTY_DIGEST_INCLUSION_COUNTS', () => {
+    const rawLegacy = {
+      ...createEmptyDigest(1000),
+      briefing: undefined,
+      inclusionCounts: undefined,
+      totalArticles: 4,
+      aiEnabled: false,
+      aiGenerated: false,
+      synthesisStatus: undefined,
+    } as unknown as WeeklyDigestResult;
+
+    const first = briefingFromLegacy(rawLegacy);
+    const second = briefingFromLegacy(rawLegacy);
+
+    expect(first.synthesisStatus).toBe('heuristic');
+    expect(first.inclusionCounts.eligibleArticles).toBe(0);
+    expect(first.deduplicatedArticles).toBe(4);
+    expect(first.inclusionCounts).not.toBe(second.inclusionCounts);
+  });
 });
