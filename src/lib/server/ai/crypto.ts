@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
-import { APP_SECRET } from '$app/env/private';
+import { readPrivateEnv } from '#lib/server/env.ts';
 
 function getAppSecret(): string {
-  const secret = process.env.APP_SECRET || APP_SECRET;
+  const secret = readPrivateEnv('APP_SECRET');
   if (!secret || secret.length < 32) {
     throw new Error(
       'APP_SECRET must be set to a random value of at least 32 characters before storing encrypted credentials.',
