@@ -70,42 +70,40 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-const DOM_GLOBAL_KEYS = [
-  'window',
-  'document',
-  'navigator',
-  'Node',
-  'Element',
-  'HTMLElement',
-  'HTMLAudioElement',
-  'HTMLButtonElement',
-  'HTMLDivElement',
-  'HTMLFormElement',
-  'HTMLImageElement',
-  'HTMLInputElement',
-  'HTMLMediaElement',
-  'HTMLOptGroupElement',
-  'HTMLOptionElement',
-  'HTMLScriptElement',
-  'HTMLSelectElement',
-  'HTMLSourceElement',
-  'HTMLStyleElement',
-  'HTMLTemplateElement',
-  'HTMLTextAreaElement',
-  'HTMLVideoElement',
-  'SVGGElement',
-  'MutationObserver',
-  'Text',
-  'Comment',
-  'DocumentFragment',
-  'Event',
-  'CustomEvent',
-] as const;
-
-function stubDomGlobals() {
+function stubDomGlobals(): void {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
-  for (const key of DOM_GLOBAL_KEYS) {
+  for (const key of [
+    'window',
+    'document',
+    'navigator',
+    'Node',
+    'Element',
+    'HTMLElement',
+    'HTMLAudioElement',
+    'HTMLButtonElement',
+    'HTMLDivElement',
+    'HTMLFormElement',
+    'HTMLImageElement',
+    'HTMLInputElement',
+    'HTMLMediaElement',
+    'HTMLOptGroupElement',
+    'HTMLOptionElement',
+    'HTMLScriptElement',
+    'HTMLSelectElement',
+    'HTMLSourceElement',
+    'HTMLStyleElement',
+    'HTMLTemplateElement',
+    'HTMLTextAreaElement',
+    'HTMLVideoElement',
+    'SVGGElement',
+    'MutationObserver',
+    'Text',
+    'Comment',
+    'DocumentFragment',
+    'Event',
+    'CustomEvent',
+  ]) {
     vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
   }
   if (typeof globalThis.requestAnimationFrame !== 'function') {
@@ -272,18 +270,14 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-  vi.clearAllMocks();
   stubDomGlobals();
-  mockRefreshAll.mockImplementation(async () => undefined);
+  vi.clearAllMocks();
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });
 
 afterEach(async () => {
   if (mountedInstance) {
-    if (typeof globalThis.document === 'undefined') {
-      stubDomGlobals();
-    }
     await svelteClient.unmount(mountedInstance);
     mountedInstance = null;
   }
