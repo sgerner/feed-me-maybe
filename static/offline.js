@@ -538,11 +538,27 @@
   }
 
   /**
+   * @param {CachedDigest} entry
+   * @returns {boolean}
+   */
+  function isAiDigestEntry(entry) {
+    const payload = entry && entry.payload;
+    return Boolean(
+      payload &&
+      typeof payload === 'object' &&
+      !Array.isArray(payload) &&
+      (payload.aiGenerated === true || payload.synthesisStatus === 'ai'),
+    );
+  }
+
+  /**
    * @param {CachedDigest[]} digests
    */
   function renderDigest(digests) {
-    const rawPayload = digests.sort(
-      (left, right) => right.updatedAt - left.updatedAt,
+    const rawPayload = [...digests].sort(
+      (left, right) =>
+        Number(isAiDigestEntry(right)) - Number(isAiDigestEntry(left)) ||
+        right.updatedAt - left.updatedAt,
     )[0]?.payload;
     const digest =
       rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
