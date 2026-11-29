@@ -544,9 +544,32 @@ describe('selected ranking provider', () => {
 
   it('aligns decayed preference weights, polarity evidence counts, source signals, and blank feed title fallback', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
+    const { getDecayedStrength } = await import('#lib/server/preferences.ts');
     const { processJevArticle } = await import('./jev');
     const db = getDb();
     const now = Date.now();
+    const fortyFiveDaysMs = 45 * 24 * 60 * 60 * 1000;
+
+    expect(getDecayedStrength(0.8, now - fortyFiveDaysMs)).toBeCloseTo(0.4, 2);
+    expect(getDecayedStrength(0.8, 0)).toBe(0.8);
+    expect(getDecayedStrength(0.8, Number.NaN)).toBe(0.8);
+    expect(
+      getDecayedStrength(0.8, now - fortyFiveDaysMs, {
+        decayMissingFromEpoch: true,
+      }),
+    ).toBeCloseTo(0.4, 2);
+    expect(getDecayedStrength(1.4, now, { decayMissingFromEpoch: true })).toBe(
+      1,
+    );
+    expect(getDecayedStrength(-0.2, now, { decayMissingFromEpoch: true })).toBe(
+      0,
+    );
+    expect(
+      getDecayedStrength(0.8, 0, { decayMissingFromEpoch: true }),
+    ).toBeCloseTo(0, 6);
+    expect(
+      getDecayedStrength(0.8, Number.NaN, { decayMissingFromEpoch: true }),
+    ).toBeCloseTo(0, 6);
 
     db.prepare('DELETE FROM user_preference_memory').run();
     db.prepare('DELETE FROM user_interactions').run();
@@ -631,6 +654,45 @@ describe('selected ranking provider', () => {
     db.prepare(
       'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).run('m-neg', 'topic:systems', 'topic', 'negative', 0.3, 20, now, '', now);
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'm-half-life',
+      'topic:compilers',
+      'topic',
+      'positive',
+      0.8,
+      4,
+      now - fortyFiveDaysMs,
+      '',
+      now - fortyFiveDaysMs,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'm-zero-ts',
+      'topic:zero_epoch',
+      'topic',
+      'positive',
+      0.9,
+      3,
+      0,
+      '',
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'm-nan-ts',
+      'topic:nan_epoch',
+      'topic',
+      'positive',
+      0.9,
+      3,
+      'not-a-timestamp',
+      '',
+      now,
+    );
 
     let sentState: Record<string, unknown> | null = null;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
@@ -665,6 +727,22 @@ describe('selected ranking provider', () => {
     expect(sysPref).toBeDefined();
     expect(sysPref!.evidence_count).toBe(5);
     expect(sysPref!.strength).toBeCloseTo(0.5, 2);
+    const compilerPref = state.reader_profile.positive_preferences.find(
+      (p) => p.value === 'compilers',
+    );
+    expect(compilerPref).toBeDefined();
+    expect(compilerPref!.evidence_count).toBe(4);
+    expect(compilerPref!.strength).toBeCloseTo(0.4, 2);
+    expect(
+      state.reader_profile.positive_preferences.find(
+        (p) => p.value === 'zero epoch',
+      ),
+    ).toBeUndefined();
+    expect(
+      state.reader_profile.positive_preferences.find(
+        (p) => p.value === 'nan epoch',
+      ),
+    ).toBeUndefined();
     expect(state.reader_profile.preferred_sources).toEqual([
       { source: 'Good Source', interactions: 1 },
     ]);
