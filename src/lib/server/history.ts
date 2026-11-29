@@ -85,18 +85,96 @@ export function buildHistoryVisibleWhereClause(alias = 'a'): string {
   )`;
 }
 
-export function hasPureHideOnOpen(articleId: string): boolean {
+const HISTORY_IN_CHUNK_SIZE = 400;
+
+export function getPureHideOnOpenArticleIds(articleIds: string[]): Set<string> {
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  const matched = new Set<string>();
+  if (!uniqueIds.length) return matched;
+
   const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT 1 AS matched
-       FROM articles a
-       WHERE a.id = ?
-         AND ${buildPureHideOnOpenWhereClause('a')}
-       LIMIT 1`,
-    )
-    .get(articleId) as { matched: number } | undefined;
-  return Boolean(row);
+  for (
+    let offset = 0;
+    offset < uniqueIds.length;
+    offset += HISTORY_IN_CHUNK_SIZE
+  ) {
+    const chunk = uniqueIds.slice(offset, offset + HISTORY_IN_CHUNK_SIZE);
+    const rows = db
+      .prepare(
+        `SELECT a.id
+         FROM articles a
+         WHERE a.id IN (${chunk.map(() => '?').join(', ')})
+           AND ${buildPureHideOnOpenWhereClause('a')}`,
+      )
+      .all(...chunk) as Array<{ id: string }>;
+    for (const row of rows) {
+      matched.add(row.id);
+    }
+  }
+  return matched;
+}
+
+export function hasPureHideOnOpen(articleId: string): boolean {
+  return getPureHideOnOpenArticleIds([articleId]).has(articleId);
+}
+
+export function markHideOnOpenInteractionsUndoneBatch(
+  articleIds: string[],
+  now: number,
+  undoOperationId?: string,
+): number {
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return 0;
+
+  const db = getDb();
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  let updatedCount = 0;
+
+  for (
+    let offset = 0;
+    offset < uniqueIds.length;
+    offset += HISTORY_IN_CHUNK_SIZE
+  ) {
+    const chunk = uniqueIds.slice(offset, offset + HISTORY_IN_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const result = undoOperationId
+      ? db
+          .prepare(
+            `UPDATE user_interactions
+             SET metadata = json_set(
+               ${safeMeta},
+               '$.auto', json('true'),
+               '$.reason', 'hide_on_open',
+               '$.undone_at', ?,
+               '$.undo_operation_id', ?
+             )
+             WHERE article_id IN (${placeholders})
+               AND interaction_type = 'hide'
+               AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
+               AND json_extract(${safeMeta}, '$.reason') = 'hide_on_open'
+               AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0`,
+          )
+          .run(now, undoOperationId, ...chunk)
+      : db
+          .prepare(
+            `UPDATE user_interactions
+             SET metadata = json_set(
+               ${safeMeta},
+               '$.auto', json('true'),
+               '$.reason', 'hide_on_open',
+               '$.undone_at', ?
+             )
+             WHERE article_id IN (${placeholders})
+               AND interaction_type = 'hide'
+               AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
+               AND json_extract(${safeMeta}, '$.reason') = 'hide_on_open'
+               AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0`,
+          )
+          .run(now, ...chunk);
+    updatedCount += result.changes;
+  }
+
+  return updatedCount;
 }
 
 export function markHideOnOpenInteractionsUndone(
@@ -104,49 +182,11 @@ export function markHideOnOpenInteractionsUndone(
   now: number,
   undoOperationId?: string,
 ): number {
-  const db = getDb();
-  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
-  const rows = db
-    .prepare(
-      `SELECT id, metadata
-       FROM user_interactions
-       WHERE article_id = ?
-         AND interaction_type = 'hide'
-         AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
-         AND json_extract(${safeMeta}, '$.reason') = 'hide_on_open'
-         AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0`,
-    )
-    .all(articleId) as Array<{ id: string; metadata: string | null }>;
-  if (!rows.length) return 0;
-
-  const update = db.prepare(
-    'UPDATE user_interactions SET metadata = ? WHERE id = ?',
+  return markHideOnOpenInteractionsUndoneBatch(
+    [articleId],
+    now,
+    undoOperationId,
   );
-  for (const row of rows) {
-    let parsed: Record<string, unknown> = {};
-    if (row.metadata) {
-      try {
-        const candidate = JSON.parse(row.metadata) as unknown;
-        if (
-          candidate &&
-          typeof candidate === 'object' &&
-          !Array.isArray(candidate)
-        ) {
-          parsed = { ...(candidate as Record<string, unknown>) };
-        }
-      } catch {
-        parsed = {};
-      }
-    }
-    parsed.auto = true;
-    parsed.reason = 'hide_on_open';
-    parsed.undone_at = now;
-    if (undoOperationId) {
-      parsed.undo_operation_id = undoOperationId;
-    }
-    update.run(JSON.stringify(parsed), row.id);
-  }
-  return rows.length;
 }
 
 export function listHistoryArticles(

@@ -2,6 +2,7 @@
   import { fade, fly } from 'svelte/transition';
   import { onMount, tick, untrack } from 'svelte';
   import { goto } from '$app/navigation';
+  import { disclosureMenu } from '#lib/utils/disclosure-menu.ts';
   import {
     canTriggerSingleKeyShortcut,
     getSingleKeyShortcutsEnabled,
@@ -339,14 +340,9 @@
     let task: Promise<void> | null = null;
     task = (async () => {
       try {
-        const signal =
-          typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-            ? AbortSignal.timeout(12_000)
-            : undefined;
-        const response = await fetch(
-          requestUrl,
-          signal ? { signal } : undefined,
-        );
+        const response = await fetch(requestUrl, {
+          signal: AbortSignal.timeout(12_000),
+        });
         if (!response.ok) {
           failedPrefetchKey = attemptKey;
           return;
@@ -1021,16 +1017,6 @@
       return;
     }
 
-    const openMenu = document.querySelector<HTMLDetailsElement>(
-      '[data-reader-more][open]',
-    );
-    if (event.key === 'Escape' && openMenu) {
-      event.preventDefault();
-      openMenu.open = false;
-      readerMoreOpen = false;
-      return;
-    }
-
     const hasOpenModal = Boolean(
       document.querySelector('dialog[open], [aria-modal="true"]'),
     );
@@ -1097,12 +1083,6 @@
       event.preventDefault();
       void interact(key === 'l' ? 'thumbs_up' : 'thumbs_down');
     }
-  }
-
-  function handleReaderWindowPointerDown(event: PointerEvent): void {
-    const target = event.target as Element | null;
-    if (target?.closest('[data-reader-more]')) return;
-    readerMoreOpen = false;
   }
 
   async function interact(type: InteractionType) {
@@ -1483,10 +1463,7 @@
   <title>{article.title} · Feed Me Maybe</title>
 </svelte:head>
 
-<svelte:window
-  onkeydown={handleLightboxKeydown}
-  onpointerdown={handleReaderWindowPointerDown}
-/>
+<svelte:window onkeydown={handleLightboxKeydown} />
 
 <div
   class={isEmbeddedMode
@@ -2211,6 +2188,11 @@
       class="reader-bar-more"
       data-reader-more
       bind:open={readerMoreOpen}
+      use:disclosureMenu={{
+        onOpenChange: (open) => {
+          readerMoreOpen = open;
+        },
+      }}
     >
       <summary
         class="reader-bar-btn"

@@ -1,0 +1,741 @@
+(() => {
+  /** @typedef {import('../src/lib/offline/types.ts').CachedArticle} CachedArticle */
+  /** @typedef {import('../src/lib/offline/types.ts').CachedDigest} CachedDigest */
+  /** @typedef {import('../src/lib/offline/types.ts').OfflineMutation} OfflineMutation */
+  /** @typedef {import('../src/lib/offline/types.ts').OfflineMutationType} OfflineMutationType */
+  /** @typedef {[string, string | string[], IDBIndexParameters | undefined]} StoreIndexDefinition */
+  /** @typedef {{ key: string, value?: string | number }} OfflineMetaEntry */
+  /**
+   * @typedef {{
+   *   database: IDBDatabase;
+   *   scope: string | null;
+   *   articles: CachedArticle[];
+   *   digests: CachedDigest[];
+   * }} OfflineLibraryData
+   */
+
+  const databaseName = 'feed-me-maybe-offline';
+  const cacheVersion = 'v1';
+  const status = document.getElementById('status');
+  const reconnect = document.getElementById('reconnect');
+  const updateConnection = () => {
+    if (reconnect) {
+      reconnect.hidden = !navigator.onLine;
+    }
+  };
+  if (reconnect) {
+    reconnect.addEventListener('click', () => location.reload());
+  }
+  window.addEventListener('online', updateConnection);
+  window.addEventListener('offline', updateConnection);
+  updateConnection();
+
+  /**
+   * @param {IDBDatabase} database
+   * @param {string} name
+   * @param {IDBObjectStoreParameters} options
+   * @param {StoreIndexDefinition[]} [indexes]
+   */
+  function addStore(database, name, options, indexes = []) {
+    if (database.objectStoreNames.contains(name)) return;
+    const store = database.createObjectStore(name, options);
+    for (const [indexName, path, indexOptions] of indexes) {
+      store.createIndex(indexName, path, indexOptions);
+    }
+  }
+
+  /**
+   * @returns {Promise<IDBDatabase>}
+   */
+  function openDatabase() {
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open(databaseName, 1);
+      request.onupgradeneeded = () => {
+        const database = request.result;
+        addStore(database, 'meta', { keyPath: 'key' });
+        addStore(database, 'articles', { keyPath: 'key' }, [
+          ['by-scope', 'scope', { unique: false }],
+          ['by-scope-updated', ['scope', 'updatedAt'], { unique: false }],
+          ['by-scope-saved', ['scope', 'saved'], { unique: false }],
+        ]);
+        addStore(database, 'digests', { keyPath: 'key' }, [
+          ['by-scope', 'scope', { unique: false }],
+          ['by-scope-updated', ['scope', 'updatedAt'], { unique: false }],
+        ]);
+        addStore(database, 'outbox', { keyPath: 'id' }, [
+          ['by-scope', 'scope', { unique: false }],
+          ['by-scope-sequence', ['scope', 'sequence'], { unique: false }],
+          ['by-scope-dedupe', ['scope', 'dedupeKey'], { unique: false }],
+        ]);
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  }
+
+  /**
+   * @param {IDBDatabase} database
+   * @returns {Promise<OfflineLibraryData>}
+   */
+  function readLibrary(database) {
+    return new Promise((resolve, reject) => {
+      if (
+        !database.objectStoreNames.contains('meta') ||
+        !database.objectStoreNames.contains('articles')
+      ) {
+        resolve({ database, scope: null, articles: [], digests: [] });
+        return;
+      }
+      const transaction = database.transaction(
+        ['meta', 'articles', 'digests'],
+        'readonly',
+      );
+      const scopeRequest =
+        /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+          transaction.objectStore('meta').get('active-scope')
+        );
+      const articleRequest = /** @type {IDBRequest<CachedArticle[]>} */ (
+        transaction.objectStore('articles').getAll()
+      );
+      const digestRequest = /** @type {IDBRequest<CachedDigest[]>} */ (
+        transaction.objectStore('digests').getAll()
+      );
+      transaction.oncomplete = () => {
+        const rawScope = scopeRequest.result && scopeRequest.result.value;
+        resolve({
+          database,
+          scope: typeof rawScope === 'string' ? rawScope : null,
+          articles: articleRequest.result || [],
+          digests: digestRequest.result || [],
+        });
+      };
+      transaction.onerror = () => reject(transaction.error);
+    });
+  }
+
+  /**
+   * @param {string | null | undefined} value
+   * @returns {string}
+   */
+  function readableText(value) {
+    return String(value || '')
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, ' ')
+      .replace(/<\/(?:p|li|h[1-6]|blockquote|div)>|<br\b[^>]*>/gi, '\n')
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
+      .replace(/[^\S\n]+/g, ' ')
+      .replace(/ *\n */g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  const SAFE_TAGS = new Set([
+    'P',
+    'BR',
+    'STRONG',
+    'EM',
+    'B',
+    'I',
+    'CODE',
+    'PRE',
+    'BLOCKQUOTE',
+    'UL',
+    'OL',
+    'LI',
+    'H1',
+    'H2',
+    'H3',
+    'H4',
+    'A',
+    'IMG',
+    'FIGURE',
+    'FIGCAPTION',
+    'TABLE',
+    'THEAD',
+    'TBODY',
+    'TR',
+    'TH',
+    'TD',
+  ]);
+
+  /**
+   * @param {string | null | undefined} raw
+   * @param {string | null | undefined} [baseUrl]
+   * @returns {string | null}
+   */
+  function resolveSafeUrl(raw, baseUrl) {
+    if (!raw) return null;
+    try {
+      const parsed = new URL(raw, baseUrl || window.location.origin);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+        ? parsed.toString()
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * @param {Node} node
+   * @param {string | null | undefined} [baseUrl]
+   * @returns {Node | null}
+   */
+  function sanitizeDomNode(node, baseUrl) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return document.createTextNode(node.textContent || '');
+    }
+    if (!(node instanceof Element)) return null;
+    const tag = node.tagName.toUpperCase();
+    if (
+      tag === 'SCRIPT' ||
+      tag === 'STYLE' ||
+      tag === 'IFRAME' ||
+      tag === 'OBJECT' ||
+      tag === 'EMBED'
+    ) {
+      return null;
+    }
+    const container = SAFE_TAGS.has(tag)
+      ? document.createElement(tag.toLowerCase())
+      : document.createDocumentFragment();
+    if (tag === 'A' && container instanceof HTMLElement) {
+      const safeHref = resolveSafeUrl(node.getAttribute('href'), baseUrl);
+      if (safeHref) {
+        container.setAttribute('href', safeHref);
+        container.setAttribute('rel', 'noopener noreferrer');
+      }
+    } else if (tag === 'IMG' && container instanceof HTMLElement) {
+      const safeSrc = resolveSafeUrl(
+        node.getAttribute('src') || node.getAttribute('data-src'),
+        baseUrl,
+      );
+      if (!safeSrc) return null;
+      container.setAttribute('src', safeSrc);
+      container.setAttribute('alt', node.getAttribute('alt') || '');
+      container.setAttribute('loading', 'lazy');
+    } else if (tag === 'PRE' && container instanceof HTMLElement) {
+      container.setAttribute('tabindex', '0');
+    }
+    for (const child of node.childNodes) {
+      const cleanChild = sanitizeDomNode(child, baseUrl);
+      if (cleanChild) container.append(cleanChild);
+    }
+    return container;
+  }
+
+  /**
+   * @param {HTMLElement} container
+   * @param {string | null | undefined} rawHtml
+   * @param {string | null | undefined} [baseUrl]
+   */
+  function renderRichBody(container, rawHtml, baseUrl) {
+    container.replaceChildren();
+    const source = String(rawHtml || '').trim();
+    if (!source) {
+      container.textContent = 'This article has no cached text.';
+      return;
+    }
+    if (!/<[a-z][\s\S]*>/i.test(source)) {
+      const p = document.createElement('p');
+      p.textContent = source;
+      container.append(p);
+      return;
+    }
+    const parsed = new DOMParser().parseFromString(source, 'text/html');
+    for (const child of parsed.body.childNodes) {
+      const clean = sanitizeDomNode(child, baseUrl);
+      if (clean) container.append(clean);
+    }
+    if (!container.textContent?.trim() && !container.querySelector('img')) {
+      container.textContent =
+        readableText(source) || 'This article has no cached text.';
+    }
+  }
+
+  /**
+   * @param {OfflineMutationType} type
+   * @returns {'read' | 'save' | 'hide'}
+   */
+  function dedupeGroupForType(type) {
+    if (type === 'read' || type === 'unread') return 'read';
+    if (type === 'save' || type === 'unsave') return 'save';
+    return 'hide';
+  }
+
+  /**
+   * @param {CachedArticle} article
+   * @param {OfflineMutationType} type
+   */
+  function applyActionToRecord(article, type) {
+    if (type === 'read') {
+      article.read = true;
+      article.read_at = article.read_at || Date.now();
+    } else if (type === 'unread') {
+      article.read = false;
+      article.read_at = null;
+      if (article.hide_on_open && !article.thumbs_down) {
+        article.hidden = false;
+        article.hide_on_open = false;
+      }
+    } else if (type === 'save') article.saved = true;
+    else if (type === 'unsave') article.saved = false;
+    else if (type === 'hide') {
+      article.hidden = true;
+      article.hide_on_open = false;
+    } else if (type === 'restore') {
+      article.hidden = false;
+      article.thumbs_down = false;
+      article.hide_on_open = false;
+    }
+    article.updatedAt = Date.now();
+  }
+
+  /**
+   * @param {IDBDatabase | null | undefined} database
+   * @param {string | null | undefined} scope
+   * @param {CachedArticle | null | undefined} article
+   * @param {OfflineMutationType} type
+   * @returns {Promise<boolean>}
+   */
+  function queueOfflineAction(database, scope, article, type) {
+    return new Promise((resolve, reject) => {
+      if (!database || !scope || !article?.id) {
+        resolve(false);
+        return;
+      }
+      const tx = database.transaction(
+        ['meta', 'articles', 'outbox'],
+        'readwrite',
+      );
+      const metaStore = tx.objectStore('meta');
+      const articleStore = tx.objectStore('articles');
+      const outboxStore = tx.objectStore('outbox');
+      const seqKey = `outbox-sequence:${scope}`;
+      const seqReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+        metaStore.get(seqKey)
+      );
+      const allOutboxReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
+        outboxStore.getAll()
+      );
+
+      seqReq.onsuccess = () => {
+        allOutboxReq.onsuccess = () => {
+          const existing = (allOutboxReq.result || []).filter(
+            (item) => item.scope === scope,
+          );
+          const dedupeKey = `${article.id}:${dedupeGroupForType(type)}`;
+          for (const item of existing) {
+            if (item.dedupeKey === dedupeKey) {
+              outboxStore.delete(item.id);
+            }
+          }
+          const nextSeq =
+            Math.max(
+              Number((seqReq.result && seqReq.result.value) || 0),
+              0,
+              ...existing.map((item) => Number(item.sequence) || 0),
+            ) + 1;
+          const now = Date.now();
+          const rand = Math.random().toString(36).slice(2);
+          /** @type {OfflineMutation} */
+          const mutation = {
+            id: `offline-mutation-${now}-${rand}`,
+            idempotencyKey: `offline-idempotency-${now}-${rand}`,
+            scope,
+            articleId: article.id,
+            type,
+            dedupeKey,
+            sequence: nextSeq,
+            queuedAt: now,
+            attempts: 0,
+            nextAttemptAt: now,
+            state: 'pending',
+          };
+          outboxStore.put(mutation);
+          metaStore.put({ key: seqKey, value: nextSeq });
+          applyActionToRecord(article, type);
+          articleStore.put(article);
+        };
+      };
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  /**
+   * @param {IDBDatabase} database
+   * @param {string | null} scope
+   * @param {CachedArticle} article
+   * @param {() => void} onUpdated
+   * @returns {HTMLDivElement}
+   */
+  function createActionBar(database, scope, article, onUpdated) {
+    const bar = document.createElement('div');
+    bar.className = 'actions';
+    bar.setAttribute('role', 'group');
+    bar.setAttribute(
+      'aria-label',
+      `Offline actions for ${article.title || 'story'}`,
+    );
+
+    const readBtn = document.createElement('button');
+    readBtn.type = 'button';
+    readBtn.textContent = article.read ? 'Mark unread' : 'Mark read';
+    readBtn.addEventListener('click', () => {
+      const nextType = article.read ? 'unread' : 'read';
+      queueOfflineAction(database, scope, article, nextType).then(() => {
+        if (status) {
+          status.textContent = 'Action queued for sync when online.';
+        }
+        onUpdated();
+      });
+    });
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.textContent = article.saved ? 'Unsave' : 'Save';
+    saveBtn.addEventListener('click', () => {
+      const nextType = article.saved ? 'unsave' : 'save';
+      queueOfflineAction(database, scope, article, nextType).then(() => {
+        if (status) {
+          status.textContent = 'Action queued for sync when online.';
+        }
+        onUpdated();
+      });
+    });
+
+    const hideBtn = document.createElement('button');
+    hideBtn.type = 'button';
+    const isHidden = Boolean(article.hidden || article.thumbs_down);
+    hideBtn.textContent = isHidden ? 'Restore' : 'Hide';
+    hideBtn.addEventListener('click', () => {
+      const nextType = isHidden ? 'restore' : 'hide';
+      queueOfflineAction(database, scope, article, nextType).then(() => {
+        if (status) {
+          status.textContent = 'Action queued for sync when online.';
+        }
+        onUpdated();
+      });
+    });
+
+    bar.append(readBtn, saveBtn, hideBtn);
+    return bar;
+  }
+
+  const path = window.location.pathname;
+  const heading = document.getElementById('heading');
+  const results = document.getElementById('results');
+  const searchLabel = document.getElementById('search-label');
+  const queryElement = document.getElementById('query');
+  const query = queryElement instanceof HTMLInputElement ? queryElement : null;
+  /** @type {Record<string, string | undefined>} */
+  const titles = {
+    '/inbox': 'Offline inbox',
+    '/saved': 'Saved articles',
+    '/history': 'Reading history',
+    '/digest': 'Offline digest',
+    '/search': 'Search offline articles',
+    '/recovery': 'Offline recovery',
+  };
+  if (heading) {
+    heading.textContent = path.startsWith('/articles/')
+      ? 'Offline article'
+      : titles[path] || 'Offline library';
+  }
+  for (const link of document.querySelectorAll('nav a')) {
+    if (
+      link instanceof HTMLAnchorElement &&
+      new URL(link.href).pathname === path
+    ) {
+      link.setAttribute('aria-current', 'page');
+    }
+  }
+
+  /**
+   * @param {{ id: string, title?: string | null }} article
+   * @returns {HTMLAnchorElement}
+   */
+  function makeArticleLink(article) {
+    const link = document.createElement('a');
+    link.href = '/articles/' + encodeURIComponent(article.id);
+    link.textContent = article.title || 'Untitled story';
+    return link;
+  }
+
+  /**
+   * @param {CachedArticle} article
+   * @returns {boolean}
+   */
+  function isVisibleInFeed(article) {
+    if (article.cleared_at != null && !article.saved) return false;
+    if (article.feed_enabled === false || article.feed_enabled === 0)
+      return false;
+    return !article.hidden && !article.thumbs_down;
+  }
+
+  /**
+   * @param {CachedArticle[]} articles
+   * @param {IDBDatabase} database
+   * @param {string | null} scope
+   * @param {() => void} rerender
+   */
+  function renderArticles(articles, database, scope, rerender) {
+    if (!results) return;
+    results.replaceChildren();
+    if (!articles.length) {
+      const empty = document.createElement('p');
+      empty.textContent = 'No cached stories in this view.';
+      results.append(empty);
+      return;
+    }
+    for (const article of articles) {
+      const card = document.createElement('article');
+      const title = document.createElement('h2');
+      title.append(makeArticleLink(article));
+      card.append(title);
+      if (article.feed_title) {
+        const feed = document.createElement('p');
+        feed.className = 'feed';
+        feed.textContent = article.feed_title;
+        card.append(feed);
+      }
+      const excerpt = document.createElement('p');
+      excerpt.textContent = readableText(
+        article.summary || article.content,
+      ).slice(0, 280);
+      card.append(excerpt);
+      card.append(createActionBar(database, scope, article, rerender));
+      results.append(card);
+    }
+  }
+
+  /**
+   * @param {CachedArticle[]} articles
+   * @param {IDBDatabase} database
+   * @param {string | null} scope
+   */
+  function renderReader(articles, database, scope) {
+    if (!results) return;
+    results.replaceChildren();
+    const id = decodeURIComponent(path.slice('/articles/'.length));
+    const article = articles.find((item) => item.id === id);
+    if (!article) {
+      if (status) {
+        status.textContent = 'This article is unavailable offline.';
+      }
+      return;
+    }
+    if (heading) {
+      heading.textContent = article.title || 'Untitled story';
+    }
+    if (!article.read) {
+      queueOfflineAction(database, scope, article, 'read').catch(
+        () => undefined,
+      );
+    }
+    const body = document.createElement('div');
+    body.className = 'article-body';
+    renderRichBody(body, article.content || article.summary, article.url);
+    const rerenderReader = () => renderReader(articles, database, scope);
+    results.append(
+      body,
+      createActionBar(database, scope, article, rerenderReader),
+    );
+  }
+
+  /**
+   * @param {CachedDigest[]} digests
+   */
+  function renderDigest(digests) {
+    const rawPayload = digests.sort(
+      (left, right) => right.updatedAt - left.updatedAt,
+    )[0]?.payload;
+    const digest =
+      rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
+        ? rawPayload
+        : null;
+    if (!digest) {
+      if (status) {
+        status.textContent =
+          'Open the digest while connected to keep a copy on this device.';
+      }
+      return;
+    }
+    if (!results) return;
+    const briefing =
+      digest.briefing &&
+      typeof digest.briefing === 'object' &&
+      !Array.isArray(digest.briefing)
+        ? digest.briefing
+        : null;
+    const headlineText =
+      (typeof briefing?.headline === 'string' && briefing.headline) ||
+      (typeof digest.headline === 'string' && digest.headline) ||
+      'Offline digest';
+    if (heading) {
+      heading.textContent = headlineText;
+    }
+    const summary = document.createElement('p');
+    summary.textContent =
+      (typeof briefing?.summary === 'string' && briefing.summary) ||
+      (typeof digest.summary === 'string' && digest.summary) ||
+      '';
+    results.append(summary);
+    const stories = document.createElement('ul');
+    const topStories = Array.isArray(digest.topStories)
+      ? digest.topStories
+      : [];
+    for (const item of topStories) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const storyArticle = item.article;
+      if (
+        !storyArticle ||
+        typeof storyArticle !== 'object' ||
+        Array.isArray(storyArticle) ||
+        typeof storyArticle.id !== 'string' ||
+        !storyArticle.id
+      ) {
+        continue;
+      }
+      const story = document.createElement('li');
+      story.append(
+        makeArticleLink({
+          id: storyArticle.id,
+          title:
+            typeof storyArticle.title === 'string' ? storyArticle.title : null,
+        }),
+      );
+      stories.append(story);
+    }
+    results.append(stories);
+  }
+
+  openDatabase()
+    .then(readLibrary)
+    .then(({ database, scope, articles, digests }) => {
+      /**
+       * @template {{ scope: string, cacheVersion: string }} T
+       * @param {T} item
+       * @returns {boolean}
+       */
+      const isOwned = (item) =>
+        Boolean(scope) &&
+        item.scope === scope &&
+        item.cacheVersion === cacheVersion;
+      const ownArticles = articles
+        .filter(isOwned)
+        .sort(
+          (left, right) =>
+            (right.offline_rank_score ?? -Infinity) -
+              (left.offline_rank_score ?? -Infinity) ||
+            (right.published_at || right.fetched_at || 0) -
+              (left.published_at || left.fetched_at || 0),
+        );
+      if (status) {
+        status.textContent =
+          'Showing cached content. Reconnect to refresh your feeds.';
+      }
+
+      const renderCurrentRoute = () => {
+        const visible = ownArticles.filter(isVisibleInFeed);
+        if (path.startsWith('/articles/')) {
+          renderReader(ownArticles, database, scope);
+        } else if (path === '/digest') {
+          renderDigest(digests.filter(isOwned));
+        } else if (path === '/search') {
+          if (searchLabel) {
+            searchLabel.hidden = false;
+          }
+          const needle = query ? query.value.trim().toLowerCase() : '';
+          const filtered = visible.filter((article) =>
+            [
+              article.title,
+              article.feed_title,
+              readableText(article.content || article.summary),
+            ].some((value) =>
+              String(value || '')
+                .toLowerCase()
+                .includes(needle),
+            ),
+          );
+          if (status) {
+            status.textContent = `${filtered.length} cached ${filtered.length === 1 ? 'match' : 'matches'}`;
+          }
+          renderArticles(filtered, database, scope, renderCurrentRoute);
+        } else if (path === '/saved') {
+          renderArticles(
+            ownArticles.filter((article) => article.saved),
+            database,
+            scope,
+            renderCurrentRoute,
+          );
+        } else if (path === '/history') {
+          const historyItems = ownArticles
+            .filter(
+              (article) =>
+                Boolean(article.read) &&
+                article.cleared_at == null &&
+                !article.thumbs_down &&
+                (!article.hidden || Boolean(article.hide_on_open)),
+            )
+            .sort(
+              (left, right) =>
+                (right.read_at || right.updatedAt || right.fetched_at || 0) -
+                  (left.read_at || left.updatedAt || left.fetched_at || 0) ||
+                String(right.id || '').localeCompare(String(left.id || '')),
+            );
+          renderArticles(historyItems, database, scope, renderCurrentRoute);
+        } else if (path === '/recovery') {
+          renderArticles(
+            ownArticles.filter(
+              (article) =>
+                article.cleared_at == null &&
+                (article.hidden || article.thumbs_down),
+            ),
+            database,
+            scope,
+            renderCurrentRoute,
+          );
+        } else if (path.startsWith('/feeds/')) {
+          renderArticles(
+            visible.filter(
+              (article) =>
+                typeof article.feed_id === 'string' &&
+                article.feed_id.length > 0 &&
+                '/feeds/' + encodeURIComponent(article.feed_id) === path,
+            ),
+            database,
+            scope,
+            renderCurrentRoute,
+          );
+        } else {
+          renderArticles(
+            path === '/inbox'
+              ? visible.filter((article) => !article.read)
+              : visible,
+            database,
+            scope,
+            renderCurrentRoute,
+          );
+        }
+      };
+
+      if (path === '/search' && query) {
+        query.value = new URLSearchParams(location.search).get('q') || '';
+        query.addEventListener('input', renderCurrentRoute);
+      }
+      renderCurrentRoute();
+    })
+    .catch(() => {
+      if (status) {
+        status.textContent =
+          'The offline library could not be opened on this device.';
+      }
+    });
+})();
