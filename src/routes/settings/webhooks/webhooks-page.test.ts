@@ -70,7 +70,7 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-function stubDomGlobals() {
+function stubDomGlobals(): void {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
   for (const key of [
@@ -272,20 +272,14 @@ beforeAll(async () => {
 beforeEach(() => {
   stubDomGlobals();
   vi.clearAllMocks();
-  mockRefreshAll.mockImplementation(async () => undefined);
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });
 
 afterEach(async () => {
   if (mountedInstance) {
-    stubDomGlobals();
-    try {
-      await svelteClient.unmount(mountedInstance);
-    } finally {
-      mountedInstance = null;
-      vi.unstubAllGlobals();
-    }
+    await svelteClient.unmount(mountedInstance);
+    mountedInstance = null;
   }
   focusedElement = null;
   domDocument.body.innerHTML = '';
