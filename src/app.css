@@ -19,6 +19,7 @@
   --fmm-duration-fast: 160ms;
   --fmm-duration-moderate: 280ms;
   --fmm-mobile-nav-height: 4rem;
+  --fmm-mobile-gutter: 1rem;
   --fmm-reader-bar-height: 2.75rem;
   --fmm-focus-ring: color-mix(
     in oklch,
@@ -217,7 +218,7 @@ body {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 0;
-  margin-inline: -0.75rem;
+  margin-inline: calc(var(--fmm-mobile-gutter) * -1);
 }
 
 @media (min-width: 768px) {
@@ -238,6 +239,10 @@ body {
   contain: layout paint style;
   content-visibility: auto;
   contain-intrinsic-size: auto 180px;
+}
+
+.article-feed-grid > div:has([data-article-overflow][open]) {
+  z-index: 30;
 }
 
 .article-card:has([data-article-overflow][open]) {
@@ -285,8 +290,8 @@ body {
   align-items: center;
   justify-content: center;
   gap: 0.3rem;
-  min-width: 2.25rem;
-  min-height: 2.25rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
   padding: 0 0.45rem;
   border: 0;
   border-radius: 2px;
@@ -1169,9 +1174,11 @@ main::-webkit-scrollbar-thumb,
 /* ── Feed Sort & Filter Tabs ── */
 .feed-sort-tabs {
   display: inline-flex;
-  align-items: center;
+  align-items: stretch;
   gap: 0.25rem;
   min-width: 0;
+  border-bottom: 1px solid
+    color-mix(in oklch, var(--color-surface-100) 10%, transparent);
 }
 
 .feed-sort-tab {
@@ -1204,7 +1211,7 @@ main::-webkit-scrollbar-thumb,
   content: '';
   position: absolute;
   right: 0.5rem;
-  bottom: 0;
+  bottom: -1px;
   left: 0.5rem;
   height: 2px;
   border-radius: 2px 2px 0 0;
@@ -1396,7 +1403,7 @@ main::-webkit-scrollbar-thumb,
 
   main {
     padding-top: max(0.75rem, env(safe-area-inset-top));
-    padding-inline: 0.75rem;
+    padding-inline: var(--fmm-mobile-gutter);
     padding-bottom: calc(
       var(--fmm-mobile-nav-height) + env(safe-area-inset-bottom) + 1rem
     );
@@ -1418,6 +1425,11 @@ main::-webkit-scrollbar-thumb,
     border-bottom: 1px solid
       color-mix(in oklch, var(--color-surface-100) 10%, transparent);
     box-shadow: none;
+  }
+
+  .article-feed-grid > :first-child .article-card {
+    border-top: 1px solid
+      color-mix(in oklch, var(--color-surface-100) 10%, transparent);
   }
 
   .card-action-desktop {

@@ -4,6 +4,8 @@
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import FeedSubscriptionForm from '#lib/components/FeedSubscriptionForm.svelte';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
+  import { openOpmlImportPicker } from '#lib/feeds.ts';
   import { guardAriaDisabled, runWithFocusHandoff } from '#lib/utils/focus.ts';
 
   let step = $state(1);
@@ -32,42 +34,22 @@
     }, [() => startReadingButtonEl]);
   }
 
-  async function importOpml() {
-    if (stepOneBusy) return;
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.opml,.xml';
-    input.onchange = async () => {
-      const file = input.files?.[0];
-      if (!file) return;
-
-      importing = true;
-      opmlError = '';
-
-      try {
-        const text = await file.text();
-        const res = await fetchWithCsrf('/api/opml/import', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ opml: text }),
-        });
-
-        if (!res.ok) {
-          const d = await res.json();
-          opmlError = d.error || 'Failed to import OPML';
-          return;
-        }
-
-        const result = await res.json();
-        const importedCount = Number.isInteger(result.imported)
-          ? result.imported
-          : 0;
-        const importErrors = Array.isArray(result.errors)
-          ? result.errors.filter(
-              (message: unknown) => typeof message === 'string',
-            )
-          : [];
-
+  function importOpml() {
+    openOpmlImportPicker({
+      isBusy: () => stepOneBusy,
+      setBusy: (busy) => {
+        importing = busy;
+      },
+      onStart: () => {
+        opmlError = '';
+      },
+      onHttpError: (message) => {
+        opmlError = message || 'Failed to import OPML';
+      },
+      onNetworkError: () => {
+        opmlError = 'Connection error';
+      },
+      onSuccess: async ({ imported: importedCount, errors: importErrors }) => {
         if (importErrors.length > 0) {
           const firstError = importErrors[0];
           feedImportStatus =
@@ -84,13 +66,8 @@
         }
 
         if (importedCount > 0) await finishFeeds(true);
-      } catch {
-        opmlError = 'Connection error';
-      } finally {
-        importing = false;
-      }
-    };
-    input.click();
+      },
+    });
   }
 
   async function finishSetup(destination: string) {
@@ -266,35 +243,19 @@
       <div
         class="mt-8 flex flex-col items-stretch justify-center gap-3 sm:flex-row sm:items-center"
       >
-        <button
-          bind:this={startReadingButtonEl}
+        <SpinnerButton
+          bind:buttonEl={startReadingButtonEl}
           type="button"
-          class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2"
-          aria-busy={finishingSetup || undefined}
-          aria-disabled={finishingSetup ? 'true' : undefined}
-          aria-describedby={setupError ? 'setup-error' : undefined}
+          busy={finishingSetup}
+          ariaDisabled={finishingSetup}
+          label="Start reading"
+          busyLabel="Opening your reader..."
           onclick={(event) => {
             if (guardAriaDisabled(event, finishingSetup)) return;
             void finishSetup('/');
           }}
-        >
-          {#if finishingSetup}
-            <svg
-              class="animate-spin"
-              xmlns="http://www.w3.org/2000/svg"
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg
-            >
-            Opening your reader...
-          {:else}
-            Start reading
-          {/if}
-        </button>
+          aria-describedby={setupError ? 'setup-error' : undefined}
+        />
         <button
           type="button"
           aria-disabled={finishingSetup ? 'true' : undefined}
