@@ -1,4 +1,4 @@
-import { COOKIE_SECURE } from '$app/env/private';
+import { readPrivateEnv } from '#lib/server/env.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import crypto from 'node:crypto';
 
@@ -38,9 +38,7 @@ function parseBooleanEnv(value: string | undefined): boolean | undefined {
 export function shouldUseSecureCookies(
   context: CookieSecurityContext = {},
 ): boolean {
-  const envOverride = parseBooleanEnv(
-    process.env.COOKIE_SECURE ?? COOKIE_SECURE,
-  );
+  const envOverride = parseBooleanEnv(readPrivateEnv('COOKIE_SECURE'));
   if (envOverride !== undefined) {
     return envOverride;
   }
