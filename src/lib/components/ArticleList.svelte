@@ -51,6 +51,7 @@
   import { fade } from 'svelte/transition';
   import { goto, invalidate, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     extractLiveArticleIds,
@@ -857,8 +858,10 @@
             : item,
         );
       }
-      console.error('Action failed', err);
-      addToast('Action failed', 'error');
+      if (!isUnauthorizedError(err)) {
+        console.error('Action failed', err);
+        addToast('Action failed', 'error');
+      }
     } finally {
       const { [articleId]: _pending, ...rest } = pendingArticleIds;
       pendingArticleIds = rest;
