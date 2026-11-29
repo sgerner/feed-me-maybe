@@ -4,6 +4,8 @@
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
+  import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { canTriggerSingleKeyShortcut } from '#lib/utils/keyboard-shortcuts.ts';
   import { invalidateReaderCounts } from '#lib/client/triage.ts';
@@ -64,6 +66,8 @@
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
   };
+
+  type SavedSearchErrorField = 'name' | 'query' | 'sort' | 'form';
 
   type SavedSearchItem = {
     id: string;
@@ -167,6 +171,7 @@
   let saveSearchName = $state('');
   let savedSearchError = $state('');
   let savedSearchErrorId = $state<string | null>(null);
+  let savedSearchErrorField = $state<SavedSearchErrorField | null>(null);
   let editingSavedSearchId = $state<string | null>(null);
   let editingSavedSearchName = $state('');
   let searchInputEl = $state<HTMLInputElement | null>(null);
@@ -425,6 +430,37 @@
     return fallback;
   }
 
+  function clearSavedSearchError() {
+    savedSearchError = '';
+    savedSearchErrorId = null;
+    savedSearchErrorField = null;
+  }
+
+  async function savedSearchResponseError(
+    response: Response,
+    fallback: string,
+  ): Promise<{ message: string; field: SavedSearchErrorField }> {
+    try {
+      const payload = (await response.json()) as {
+        error?: unknown;
+        field?: unknown;
+      };
+      const message =
+        typeof payload.error === 'string' && payload.error.trim()
+          ? payload.error
+          : fallback;
+      const field: SavedSearchErrorField =
+        payload.field === 'name' ||
+        payload.field === 'query' ||
+        payload.field === 'sort'
+          ? payload.field
+          : 'form';
+      return { message, field };
+    } catch {
+      return { message: fallback, field: 'form' };
+    }
+  }
+
   async function runSearch(
     updateUrl = true,
     options: { allowIncompleteStrip?: boolean } = {},
@@ -673,9 +709,14 @@
   async function saveCurrentSearch() {
     const name = saveSearchName.trim();
     const searchQuery = buildSearchQuery();
-    if (!name || !searchQuery) return;
-    savedSearchError = '';
-    savedSearchErrorId = null;
+    if (!name) {
+      savedSearchError = 'Enter a name for this saved search.';
+      savedSearchErrorId = null;
+      savedSearchErrorField = 'name';
+      return;
+    }
+    if (!searchQuery) return;
+    clearSavedSearchError();
     try {
       const response = await fetchWithCsrf('/api/searches', {
         method: 'POST',
@@ -688,9 +729,14 @@
         }),
       });
       if (!response.ok) {
-        throw new Error(
-          await responseError(response, 'Could not save this search.'),
+        const failed = await savedSearchResponseError(
+          response,
+          'Could not save this search.',
         );
+        savedSearchError = failed.message;
+        savedSearchErrorId = null;
+        savedSearchErrorField = failed.field;
+        return;
       }
       const payload = (await response.json()) as {
         search?: Partial<SavedSearchItem>;
@@ -715,14 +761,14 @@
       }
       saveSearchName = '';
       showSaveSearch = false;
-      savedSearchError = '';
-      savedSearchErrorId = null;
+      clearSavedSearchError();
       statusAnnouncement = 'Search saved.';
       invalidateReaderCounts();
     } catch (error) {
       savedSearchError =
         error instanceof Error ? error.message : 'Could not save this search.';
       savedSearchErrorId = null;
+      savedSearchErrorField = 'form';
     }
   }
 
@@ -732,8 +778,7 @@
     editingSavedSearchQuery = search.query;
     editingSavedSearchSort = search.sort;
     editingSavedSearchPinned = search.pinned;
-    savedSearchError = '';
-    savedSearchErrorId = null;
+    clearSavedSearchError();
     void tick().then(() =>
       document.getElementById(`saved-search-name-${search.id}`)?.focus(),
     );
@@ -748,8 +793,7 @@
       pinned?: boolean;
     },
   ): Promise<SavedSearchItem | null> {
-    savedSearchError = '';
-    savedSearchErrorId = id;
+    clearSavedSearchError();
     try {
       const response = await fetchWithCsrf('/api/searches', {
         method: 'PATCH',
@@ -757,9 +801,15 @@
         body: JSON.stringify({ id, ...updates }),
       });
       if (!response.ok) {
-        throw new Error(
-          await responseError(response, 'Could not update this saved search.'),
+        const failed = await savedSearchResponseError(
+          response,
+          'Could not update this saved search.',
         );
+        savedSearchError = failed.message;
+        savedSearchErrorId = id;
+        savedSearchErrorField = failed.field;
+        statusAnnouncement = '';
+        return null;
       }
       const payload = (await response.json()) as {
         search?: Partial<SavedSearchItem>;
@@ -770,7 +820,7 @@
       savedSearches = sortSavedSearches(
         savedSearches.map((search) => (search.id === id ? updated : search)),
       );
-      savedSearchErrorId = null;
+      clearSavedSearchError();
       statusAnnouncement = 'Saved search updated.';
       invalidateReaderCounts();
       return updated;
@@ -779,6 +829,8 @@
         error instanceof Error
           ? error.message
           : 'Could not update this saved search.';
+      savedSearchErrorId = id;
+      savedSearchErrorField = 'form';
       statusAnnouncement = '';
       return null;
     }
@@ -794,11 +846,13 @@
     if (!name) {
       savedSearchError = 'Enter a name for this saved search.';
       savedSearchErrorId = previous.id;
+      savedSearchErrorField = 'name';
       return;
     }
     if (!nextQuery) {
       savedSearchError = 'Enter a search word or supported filter.';
       savedSearchErrorId = previous.id;
+      savedSearchErrorField = 'query';
       return;
     }
     const wasLoaded = isSavedSearchCurrentlyLoaded(previous);
@@ -825,8 +879,7 @@
   async function deleteSavedSearch(id: string, name: string) {
     if (!confirm(`Delete the saved search “${name}”?`)) return;
     const index = savedSearches.findIndex((search) => search.id === id);
-    savedSearchError = '';
-    savedSearchErrorId = id;
+    clearSavedSearchError();
     try {
       const response = await fetchWithCsrf('/api/searches', {
         method: 'DELETE',
@@ -834,15 +887,21 @@
         body: JSON.stringify({ id }),
       });
       if (!response.ok) {
-        throw new Error(
-          await responseError(response, 'Could not delete this saved search.'),
+        const failed = await savedSearchResponseError(
+          response,
+          'Could not delete this saved search.',
         );
+        savedSearchError = failed.message;
+        savedSearchErrorId = id;
+        savedSearchErrorField = failed.field;
+        statusAnnouncement = '';
+        return;
       }
       savedSearches = savedSearches.filter((search) => search.id !== id);
       if (editingSavedSearchId === id) {
         editingSavedSearchId = null;
       }
-      savedSearchErrorId = null;
+      clearSavedSearchError();
       statusAnnouncement = 'Saved search deleted.';
       invalidateReaderCounts();
       await tick();
@@ -860,6 +919,8 @@
         error instanceof Error
           ? error.message
           : 'Could not delete this saved search.';
+      savedSearchErrorId = id;
+      savedSearchErrorField = 'form';
       statusAnnouncement = '';
     }
   }
@@ -1036,12 +1097,19 @@
   });
 
   function toggleSaveSearchForm() {
+    const nextOpen = !showSaveSearch;
     showSavedSearchDetails = true;
-    showSaveSearch = !showSaveSearch;
+    showSaveSearch = nextOpen;
+    if (!nextOpen) {
+      clearSavedSearchError();
+    }
   }
 
   $effect(() => {
-    if (!showSavedSearchDetails) showSaveSearch = false;
+    if (!showSavedSearchDetails) {
+      showSaveSearch = false;
+      clearSavedSearchError();
+    }
   });
 
   function handleSearchKeydown(event: KeyboardEvent) {
@@ -1065,48 +1133,49 @@
   <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">
     {statusAnnouncement}
   </p>
-  <div class="mb-8">
-    <p class="eyebrow text-primary-300">Search your library</p>
-    <h1 class="section-title">Search</h1>
-    <p class="section-subtitle max-w-2xl">
-      Find stories by title, source, summary, or full article text.
-    </p>
-    <details class="mt-3 max-w-2xl text-sm text-surface-300">
-      <summary class="cursor-pointer text-primary-300">Search tips</summary>
-      <p class="mt-2 leading-relaxed">
-        Scope fields with
-        <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-          >title:</code
-        >,
-        <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-          >author:</code
-        >,
-        <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-          >content:</code
-        >,
-        <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-          >domain:</code
-        >, or
-        <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-          >url:</code
-        >. Exclude noisy matches with
-        <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-          >-author:Name</code
-        >
-        or
-        <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-          >NOT feed:"Feed"</code
-        >, and use rolling dates like
-        <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-          >after:7d</code
-        >
-        or
-        <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-          >date:P1W/</code
-        >.
-      </p>
-    </details>
-  </div>
+  <StreamHeader
+    eyebrow="Search your library"
+    title="Search"
+    subtitle="Find stories by title, source, summary, or full article text."
+  >
+    {#snippet badges()}
+      <details class="mt-3 max-w-2xl text-sm text-surface-300">
+        <summary class="cursor-pointer text-primary-300">Search tips</summary>
+        <p class="mt-2 leading-relaxed">
+          Scope fields with
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
+            >title:</code
+          >,
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
+            >author:</code
+          >,
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
+            >content:</code
+          >,
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
+            >domain:</code
+          >, or
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
+            >url:</code
+          >. Exclude noisy matches with
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
+            >-author:Name</code
+          >
+          or
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
+            >NOT feed:"Feed"</code
+          >, and use rolling dates like
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
+            >after:7d</code
+          >
+          or
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
+            >date:P1W/</code
+          >.
+        </p>
+      </details>
+    {/snippet}
+  </StreamHeader>
 
   <form
     class="mb-5"
@@ -1209,159 +1278,163 @@
     {/if}
   </form>
 
-  <div class="mb-8 space-y-3">
-    <div class="flex flex-wrap items-center gap-2">
-      <button
-        type="button"
-        class="btn preset-tonal h-9 px-3 text-xs"
-        aria-expanded={showFilters}
-        aria-controls="search-filter-group"
-        onclick={() => (showFilters = !showFilters)}
-        >{showFilters
-          ? 'Hide filters'
-          : 'Show filters'}{#if derivedToolbar.activeFilterCount > 0}
-          <span class="ml-1 text-primary-300"
-            >· {derivedToolbar.activeFilterCount}</span
-          >{/if}</button
-      >
-      <div class="feed-sort-tabs" role="group" aria-label="Sort search results">
-        {#each SORT_OPTIONS as option (option.value)}
-          <button
-            type="button"
-            class="feed-sort-tab"
-            class:feed-sort-tab-active={sort === option.value}
-            aria-pressed={sort === option.value}
-            onclick={() => applySort(option.value)}>{option.label}</button
-          >
-        {/each}
-      </div>
+  <FeedToolbar>
+    <div class="feed-sort-tabs" role="group" aria-label="Sort search results">
+      {#each SORT_OPTIONS as option (option.value)}
+        <button
+          type="button"
+          class="feed-sort-tab"
+          class:feed-sort-tab-active={sort === option.value}
+          aria-pressed={sort === option.value}
+          onclick={() => applySort(option.value)}>{option.label}</button
+        >
+      {/each}
+    </div>
+    <button
+      type="button"
+      class="btn preset-tonal h-9 px-3 text-xs"
+      aria-expanded={showFilters}
+      aria-controls="search-filter-group"
+      onclick={() => (showFilters = !showFilters)}
+      >{showFilters
+        ? 'Hide filters'
+        : 'Show filters'}{#if derivedToolbar.activeFilterCount > 0}
+        <span class="ml-1 text-primary-300"
+          >· {derivedToolbar.activeFilterCount}</span
+        >{/if}</button
+    >
+    {#snippet actions()}
       {#if searched}
-        <span class="ml-auto text-xs text-surface-400"
+        <span class="text-xs text-surface-400"
           >{total} {total === 1 ? 'match' : 'matches'}</span
         >
         {#if buildSearchQuery(true)}
           <button
             type="button"
-            class="btn preset-tonal ml-2 h-8 px-3 text-xs"
+            class="btn preset-tonal h-9 px-3 text-xs"
             aria-expanded={showSaveSearch}
             aria-controls="save-search-form"
             onclick={toggleSaveSearchForm}>Save search</button
           >
         {/if}
       {/if}
-    </div>
-
-    <div
-      id="search-filter-group"
-      class="flex flex-wrap items-center gap-2 rounded-sm border border-white/10 bg-white/[0.025] p-3"
-      role="group"
-      aria-label="Search filters"
-      hidden={!showFilters}
-    >
+    {/snippet}
+    {#snippet filters()}
       <div
-        class="flex flex-wrap items-center gap-1.5"
+        id="search-filter-group"
+        class={showFilters
+          ? 'flex flex-wrap items-center gap-2 rounded-sm border border-white/10 bg-white/[0.025] p-3'
+          : 'hidden'}
         role="group"
-        aria-label="Article status"
+        aria-label="Search filters"
+        hidden={!showFilters}
       >
-        {#each FILTERS as filter (filter.value)}
-          <button
-            type="button"
-            class="rounded-full border px-3 py-1.5 text-xs font-semibold transition {activeFilter ===
-            filter.value
-              ? 'border-primary-400/40 bg-primary-500/15 text-primary-200'
-              : 'border-white/10 bg-white/5 text-surface-300 hover:border-white/20 hover:text-surface-200'}"
-            aria-pressed={activeFilter === filter.value}
-            onclick={() => applyFilter(filter.value)}>{filter.label}</button
+        <div
+          class="flex flex-wrap items-center gap-1.5"
+          role="group"
+          aria-label="Article status"
+        >
+          {#each FILTERS as filter (filter.value)}
+            <button
+              type="button"
+              class="rounded-full border px-3 py-1.5 text-xs font-semibold transition {activeFilter ===
+              filter.value
+                ? 'border-primary-400/40 bg-primary-500/15 text-primary-200'
+                : 'border-white/10 bg-white/5 text-surface-300 hover:border-white/20 hover:text-surface-200'}"
+              aria-pressed={activeFilter === filter.value}
+              onclick={() => applyFilter(filter.value)}>{filter.label}</button
+            >
+          {/each}
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 sm:ml-auto">
+          <label
+            class="inline-flex items-center gap-1.5 text-xs text-surface-300"
+            for="search-scope-select"
           >
-        {/each}
+            <span class="font-medium text-surface-200">Scope</span>
+            <select
+              id="search-scope-select"
+              class="select glass-input h-8 px-2.5 py-0 text-xs"
+              value={activeScope}
+              onchange={(event) =>
+                applyScope(event.currentTarget.value as SearchScope)}
+            >
+              {#each SCOPE_OPTIONS as option (option.value)}
+                <option value={option.value}>{option.label}</option>
+              {/each}
+            </select>
+          </label>
+
+          <label
+            class="inline-flex items-center gap-1.5 text-xs text-surface-300"
+            for="search-feed-select"
+          >
+            <span class="font-medium text-surface-200">Feed</span>
+            <select
+              id="search-feed-select"
+              class="select glass-input h-8 max-w-44 px-2.5 py-0 text-xs"
+              value={activeFeed}
+              onchange={(event) => applyFeedFilter(event.currentTarget.value)}
+            >
+              <option value="">All feeds</option>
+              {#if activeFeed && !availableFeeds.some((f) => f.title === activeFeed || f.id === activeFeed)}
+                <option value={activeFeed}>{activeFeed}</option>
+              {/if}
+              {#each availableFeeds as feed (feed.id)}
+                <option value={feed.title}>{feed.title}</option>
+              {/each}
+            </select>
+          </label>
+
+          <label
+            class="inline-flex items-center gap-1.5 text-xs text-surface-300"
+            for="search-category-select"
+          >
+            <span class="font-medium text-surface-200">Category</span>
+            <select
+              id="search-category-select"
+              class="select glass-input h-8 max-w-36 px-2.5 py-0 text-xs"
+              value={activeCategory}
+              onchange={(event) =>
+                applyCategoryFilter(event.currentTarget.value)}
+            >
+              <option value="">All categories</option>
+              {#if activeCategory && !availableCategories.includes(activeCategory)}
+                <option value={activeCategory}>{activeCategory}</option>
+              {/if}
+              {#each availableCategories as category (category)}
+                <option value={category}>{category}</option>
+              {/each}
+            </select>
+          </label>
+
+          <label
+            class="inline-flex items-center gap-1.5 text-xs text-surface-300"
+            for="search-date-select"
+          >
+            <span class="font-medium text-surface-200">Date</span>
+            <select
+              id="search-date-select"
+              class="select glass-input h-8 px-2.5 py-0 text-xs"
+              value={activeDatePreset}
+              onchange={(event) =>
+                applyDatePreset(
+                  event.currentTarget.value as SearchDatePresetValue,
+                )}
+            >
+              {#each DATE_PRESET_OPTIONS as option (option.value)}
+                <option value={option.value}>{option.label}</option>
+              {/each}
+              {#if activeDatePreset === 'custom'}
+                <option value="custom">Custom date</option>
+              {/if}
+            </select>
+          </label>
+        </div>
       </div>
-
-      <div class="flex flex-wrap items-center gap-2 sm:ml-auto">
-        <label
-          class="inline-flex items-center gap-1.5 text-xs text-surface-300"
-          for="search-scope-select"
-        >
-          <span class="font-medium text-surface-200">Scope</span>
-          <select
-            id="search-scope-select"
-            class="select glass-input h-8 px-2.5 py-0 text-xs"
-            value={activeScope}
-            onchange={(event) =>
-              applyScope(event.currentTarget.value as SearchScope)}
-          >
-            {#each SCOPE_OPTIONS as option (option.value)}
-              <option value={option.value}>{option.label}</option>
-            {/each}
-          </select>
-        </label>
-
-        <label
-          class="inline-flex items-center gap-1.5 text-xs text-surface-300"
-          for="search-feed-select"
-        >
-          <span class="font-medium text-surface-200">Feed</span>
-          <select
-            id="search-feed-select"
-            class="select glass-input h-8 max-w-44 px-2.5 py-0 text-xs"
-            value={activeFeed}
-            onchange={(event) => applyFeedFilter(event.currentTarget.value)}
-          >
-            <option value="">All feeds</option>
-            {#if activeFeed && !availableFeeds.some((f) => f.title === activeFeed || f.id === activeFeed)}
-              <option value={activeFeed}>{activeFeed}</option>
-            {/if}
-            {#each availableFeeds as feed (feed.id)}
-              <option value={feed.title}>{feed.title}</option>
-            {/each}
-          </select>
-        </label>
-
-        <label
-          class="inline-flex items-center gap-1.5 text-xs text-surface-300"
-          for="search-category-select"
-        >
-          <span class="font-medium text-surface-200">Category</span>
-          <select
-            id="search-category-select"
-            class="select glass-input h-8 max-w-36 px-2.5 py-0 text-xs"
-            value={activeCategory}
-            onchange={(event) => applyCategoryFilter(event.currentTarget.value)}
-          >
-            <option value="">All categories</option>
-            {#if activeCategory && !availableCategories.includes(activeCategory)}
-              <option value={activeCategory}>{activeCategory}</option>
-            {/if}
-            {#each availableCategories as category (category)}
-              <option value={category}>{category}</option>
-            {/each}
-          </select>
-        </label>
-
-        <label
-          class="inline-flex items-center gap-1.5 text-xs text-surface-300"
-          for="search-date-select"
-        >
-          <span class="font-medium text-surface-200">Date</span>
-          <select
-            id="search-date-select"
-            class="select glass-input h-8 px-2.5 py-0 text-xs"
-            value={activeDatePreset}
-            onchange={(event) =>
-              applyDatePreset(
-                event.currentTarget.value as SearchDatePresetValue,
-              )}
-          >
-            {#each DATE_PRESET_OPTIONS as option (option.value)}
-              <option value={option.value}>{option.label}</option>
-            {/each}
-            {#if activeDatePreset === 'custom'}
-              <option value="custom">Custom date</option>
-            {/if}
-          </select>
-        </label>
-      </div>
-    </div>
-  </div>
+    {/snippet}
+  </FeedToolbar>
 
   {#if savedSearches.length > 0 || showSaveSearch || showSavedSearchDetails}
     <details
@@ -1392,9 +1465,17 @@
             id="saved-search-name"
             class="input glass-input h-9 w-full sm:w-48"
             bind:value={saveSearchName}
+            oninput={() => {
+              if (savedSearchError && savedSearchErrorId === null) {
+                clearSavedSearchError();
+              }
+            }}
             placeholder="Name this search"
             maxlength="120"
             required
+            aria-invalid={savedSearchError && savedSearchErrorId === null
+              ? 'true'
+              : undefined}
             aria-describedby={savedSearchError && savedSearchErrorId === null
               ? 'saved-search-error'
               : undefined}
@@ -1423,8 +1504,15 @@
               data-saved-search-row={savedSearch.id}
             >
               {#if editingSavedSearchId === savedSearch.id}
+                {@const hasRowError =
+                  Boolean(savedSearchError) &&
+                  savedSearchErrorId === savedSearch.id}
                 <form
                   class="space-y-3"
+                  aria-describedby={hasRowError &&
+                  savedSearchErrorField === 'form'
+                    ? `saved-search-error-${savedSearch.id}`
+                    : undefined}
                   onsubmit={(event) =>
                     void saveEditedSavedSearch(event, savedSearch)}
                 >
@@ -1435,12 +1523,23 @@
                         id="saved-search-name-{savedSearch.id}"
                         class="input glass-input h-9 w-full"
                         bind:value={editingSavedSearchName}
+                        oninput={() => {
+                          if (
+                            savedSearchErrorId === savedSearch.id &&
+                            (savedSearchErrorField === 'name' ||
+                              savedSearchErrorField === 'form')
+                          ) {
+                            clearSavedSearchError();
+                          }
+                        }}
                         maxlength="120"
                         required
-                        aria-invalid={savedSearchErrorId === savedSearch.id
+                        aria-invalid={hasRowError &&
+                        savedSearchErrorField === 'name'
                           ? 'true'
                           : undefined}
-                        aria-describedby={savedSearchErrorId === savedSearch.id
+                        aria-describedby={hasRowError &&
+                        savedSearchErrorField === 'name'
                           ? `saved-search-error-${savedSearch.id}`
                           : undefined}
                       />
@@ -1451,12 +1550,23 @@
                         id="saved-search-query-{savedSearch.id}"
                         class="input glass-input h-9 w-full font-mono text-xs"
                         bind:value={editingSavedSearchQuery}
+                        oninput={() => {
+                          if (
+                            savedSearchErrorId === savedSearch.id &&
+                            (savedSearchErrorField === 'query' ||
+                              savedSearchErrorField === 'form')
+                          ) {
+                            clearSavedSearchError();
+                          }
+                        }}
                         maxlength="500"
                         required
-                        aria-invalid={savedSearchErrorId === savedSearch.id
+                        aria-invalid={hasRowError &&
+                        savedSearchErrorField === 'query'
                           ? 'true'
                           : undefined}
-                        aria-describedby={savedSearchErrorId === savedSearch.id
+                        aria-describedby={hasRowError &&
+                        savedSearchErrorField === 'query'
                           ? `saved-search-error-${savedSearch.id}`
                           : undefined}
                       />
@@ -1472,6 +1582,23 @@
                         id="saved-search-sort-{savedSearch.id}"
                         class="select glass-input h-9 px-2.5 text-xs"
                         bind:value={editingSavedSearchSort}
+                        onchange={() => {
+                          if (
+                            savedSearchErrorId === savedSearch.id &&
+                            (savedSearchErrorField === 'sort' ||
+                              savedSearchErrorField === 'form')
+                          ) {
+                            clearSavedSearchError();
+                          }
+                        }}
+                        aria-invalid={hasRowError &&
+                        savedSearchErrorField === 'sort'
+                          ? 'true'
+                          : undefined}
+                        aria-describedby={hasRowError &&
+                        savedSearchErrorField === 'sort'
+                          ? `saved-search-error-${savedSearch.id}`
+                          : undefined}
                       >
                         {#each SORT_OPTIONS as option (option.value)}
                           <option value={option.value}>{option.label}</option>
@@ -1501,8 +1628,7 @@
                         class="btn preset-tonal h-9 px-3 text-xs"
                         onclick={() => {
                           editingSavedSearchId = null;
-                          savedSearchError = '';
-                          savedSearchErrorId = null;
+                          clearSavedSearchError();
                           void tick().then(() =>
                             document
                               .getElementById(
@@ -1637,6 +1763,7 @@
     {#if matchedFeeds.length > 0}
       <div
         class="mb-4 flex flex-wrap items-center gap-2 text-xs text-surface-300"
+        role="group"
         aria-label="Matching feeds"
       >
         <span class="font-semibold text-surface-200">Sources:</span>

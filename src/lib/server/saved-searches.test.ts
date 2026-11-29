@@ -179,7 +179,7 @@ describe('saved searches service, counts, and migration', () => {
     });
     expect(updatedToFilter.sort).toBe('recent');
 
-    // Validation errors on invalid sort or syntax
+    // Validation errors on invalid sort, name, query, description, or non-field IDs
     expect(() =>
       createSavedSearch({
         name: 'Bad Sort',
@@ -189,10 +189,73 @@ describe('saved searches service, counts, and migration', () => {
     ).toThrow(SavedSearchError);
     expect(() =>
       createSavedSearch({
+        name: 'Bad Sort',
+        query: 'quantum',
+        sort: 'oldest' as never,
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        status: 400,
+        field: 'sort',
+      }),
+    );
+    expect(() =>
+      createSavedSearch({
         name: 'Empty Query',
         query: '   ',
       }),
     ).toThrow(SavedSearchError);
+    expect(() =>
+      createSavedSearch({
+        name: 'Empty Query',
+        query: '   ',
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        status: 400,
+        field: 'query',
+      }),
+    );
+    expect(() =>
+      createSavedSearch({
+        name: '   ',
+        query: 'quantum',
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        status: 400,
+        field: 'name',
+      }),
+    );
+    expect(() =>
+      createSavedSearch({
+        name: 'Bad Operator',
+        query: 'quantum before:not-a-date',
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        status: 400,
+        field: 'query',
+      }),
+    );
+    expect(() =>
+      createSavedSearch({
+        name: 'Too Long Description',
+        query: 'quantum',
+        description: 'x'.repeat(501),
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        status: 400,
+        field: 'description',
+      }),
+    );
+    expect(() => updateSavedSearch('missing-id', { name: 'Missing' })).toThrow(
+      expect.objectContaining({
+        status: 404,
+        field: undefined,
+      }),
+    );
   });
 
   it('excludes paused feeds, hidden articles, and rejected articles from unread badges unless explicitly targeted', () => {
