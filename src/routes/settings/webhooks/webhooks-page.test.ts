@@ -70,7 +70,7 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-function installDomGlobals() {
+function stubDomGlobals(): void {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
   for (const key of [
@@ -122,7 +122,7 @@ beforeAll(async () => {
   domDocument = parsed.document as unknown as Document;
 
   const winRecord = domWindow as unknown as Record<string, unknown>;
-  installDomGlobals();
+  stubDomGlobals();
 
   // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
   // the registered EventTarget, breaking Svelte 5's `handle_event_propagation`.
@@ -270,9 +270,8 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-  installDomGlobals();
+  stubDomGlobals();
   vi.clearAllMocks();
-  mockRefreshAll.mockResolvedValue(undefined);
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });
