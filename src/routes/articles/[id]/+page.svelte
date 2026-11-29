@@ -18,6 +18,7 @@
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     executeArticleTriage,
@@ -1209,7 +1210,7 @@
         }
         void cacheReaderState(state, targetArticleId);
       }
-    } catch {
+    } catch (err) {
       // Revert on failure
       if (article.id === targetArticleId) {
         liked = prevLiked;
@@ -1220,7 +1221,9 @@
         read = prevRead;
       }
       markQueueArticleDismissed(targetArticleId, prevHidden || prevDisliked);
-      addToast('Action failed', 'error');
+      if (!isUnauthorizedError(err)) {
+        addToast('Action failed', 'error');
+      }
     } finally {
       pendingAction = null;
     }
@@ -1265,16 +1268,18 @@
       ) {
         read = result.after.read;
       }
-    } catch {
+    } catch (err) {
       if (article.id === targetArticleId) {
         read = prevRead;
       }
-      addToast(
-        prevRead
-          ? 'Could not mark article as unread'
-          : 'Could not mark article as read',
-        'error',
-      );
+      if (!isUnauthorizedError(err)) {
+        addToast(
+          prevRead
+            ? 'Could not mark article as unread'
+            : 'Could not mark article as read',
+          'error',
+        );
+      }
     } finally {
       pendingAction = null;
     }

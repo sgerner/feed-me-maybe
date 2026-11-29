@@ -1,13 +1,18 @@
 import type { RequestHandler } from './$types';
 import { verifyPassword } from '#lib/server/auth/password.ts';
 import { createSession, setSessionCookie } from '#lib/server/auth/session.ts';
+import { safeReturnTo } from '#lib/server/auth/redirect.ts';
 import {
   consumeLoginAttempt,
   getClientAddress as getSafeClientAddress,
   resetLoginAttempts,
 } from '#lib/server/auth/rate-limit.ts';
 
-export const POST: RequestHandler = async ({ request, getClientAddress }) => {
+export const POST: RequestHandler = async ({
+  request,
+  getClientAddress,
+  url,
+}) => {
   const address = getSafeClientAddress(getClientAddress);
   const rate = consumeLoginAttempt(address);
   if (!rate.allowed) {
@@ -41,9 +46,12 @@ export const POST: RequestHandler = async ({ request, getClientAddress }) => {
 
   const session = createSession();
   resetLoginAttempts(getSafeClientAddress(getClientAddress));
-  const cookieHeader = setSessionCookie(session.id);
+  const cookieHeader = setSessionCookie(session.id, { url, request });
+  const returnTo = safeReturnTo(
+    body.returnTo ?? url.searchParams.get('returnTo'),
+  );
 
-  return new Response(JSON.stringify({ success: true }), {
+  return new Response(JSON.stringify({ success: true, returnTo }), {
     status: 200,
     headers: {
       'Content-Type': 'application/json',
