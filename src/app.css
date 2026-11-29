@@ -272,6 +272,10 @@ mark {
   contain-intrinsic-size: auto 180px;
 }
 
+.article-feed-grid > div:has([data-article-overflow][open]) {
+  z-index: 30;
+}
+
 .article-card:has([data-article-overflow][open]) {
   z-index: 30;
   contain: none;
@@ -317,8 +321,8 @@ mark {
   align-items: center;
   justify-content: center;
   gap: 0.3rem;
-  min-width: 2.25rem;
-  min-height: 2.25rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
   padding: 0 0.45rem;
   border: 0;
   border-radius: 2px;
