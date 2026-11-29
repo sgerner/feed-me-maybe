@@ -154,7 +154,7 @@ describe('selected ranking provider', () => {
 
     let closeResetDb: (() => void) | undefined;
     try {
-      const { closeDb, getDb } = await import('#lib/server/db/index.ts');
+      const { getDb, closeDb } = await import('#lib/server/db/index.ts');
       closeResetDb = closeDb;
       const {
         isJevConfigured,
