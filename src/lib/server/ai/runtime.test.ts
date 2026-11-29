@@ -173,7 +173,7 @@ describe('AI runtime configuration', () => {
 
       const openaiClient = await getConfiguredAiClient();
       expect(openaiClient).not.toBeNull();
-      await openaiClient!.summarizeArticle('Article body');
+      await openaiClient!.completeChat('System', 'Article body');
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(fetchMock.mock.calls[0][1]?.headers).toMatchObject({
         Authorization: 'Bearer sk-rotated-openai',
@@ -211,7 +211,7 @@ describe('AI runtime configuration', () => {
 
       const multiClient = await getConfiguredAiClient();
       expect(multiClient).not.toBeNull();
-      await multiClient!.summarizeArticle('Article body');
+      await multiClient!.completeChat('System', 'Article body');
       expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(fetchMock.mock.calls[1][0]).toBe(
         'https://1.1.1.1/v1/chat/completions',

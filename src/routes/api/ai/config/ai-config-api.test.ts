@@ -490,7 +490,7 @@ describe('AI configuration API', () => {
     try {
       const client = await getConfiguredAiClient();
       expect(client).not.toBeNull();
-      await client!.summarizeArticle('Article content');
+      await client!.completeChat('System', 'Article content');
       expect(fetchMock).toHaveBeenCalledOnce();
       expect(fetchMock.mock.calls[0][0]).toBe(
         'https://8.8.8.8/v1/chat/completions',
@@ -576,7 +576,7 @@ describe('AI configuration API', () => {
     vi.stubGlobal('fetch', fetchMock);
     try {
       const clientAfterLegacy = await getConfiguredAiClient();
-      await clientAfterLegacy!.summarizeArticle('Body');
+      await clientAfterLegacy!.completeChat('System', 'Body');
       expect(fetchMock.mock.calls[0][1]?.headers).toMatchObject({
         Authorization: 'Bearer sk-rotated-v2',
       });
@@ -593,7 +593,7 @@ describe('AI configuration API', () => {
         config: { apiKey: 'sk-generic-2' },
       });
       const genericClient = await getConfiguredAiClient();
-      await genericClient!.summarizeArticle('Body');
+      await genericClient!.completeChat('System', 'Body');
       expect(fetchMock.mock.calls[1][1]?.headers).toMatchObject({
         Authorization: 'Bearer sk-generic-2',
       });
@@ -624,7 +624,7 @@ describe('AI configuration API', () => {
         SECONDARY_API_KEY: 'sk-secondary-2',
       });
       const multiClient = await getConfiguredAiClient();
-      await multiClient!.summarizeArticle('Body');
+      await multiClient!.completeChat('System', 'Body');
       expect(fetchMock.mock.calls[2][1]?.headers).toMatchObject({
         Authorization: 'Bearer sk-secondary-2',
       });
