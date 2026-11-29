@@ -273,4 +273,31 @@ describe('safe server-side networking', () => {
       code: 'response_too_large',
     });
   });
+
+  it('blocks unmocked external fetch, DNS, and pinned socket calls while allowing loopback HTTP servers', async () => {
+    await expect(fetch('https://models.dev/api.json')).rejects.toThrow(
+      /blocked live network fetch/i,
+    );
+    await expect(dns.lookup('models.dev')).rejects.toMatchObject({
+      code: 'ENOTFOUND',
+    });
+    await expect(fetchSafe('https://1.1.1.1/feed')).rejects.toSatisfy(
+      (err: unknown) => {
+        const cause = err instanceof Error ? err.cause : undefined;
+        return (
+          cause instanceof Error &&
+          /blocked live network socket/i.test(cause.message)
+        );
+      },
+    );
+
+    const server = await startLocalServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('loopback-ok');
+    });
+    activeServers.push(server.close);
+
+    const response = await fetch(`http://127.0.0.1:${server.port}/health`);
+    expect(await response.text()).toBe('loopback-ok');
+  });
 });
