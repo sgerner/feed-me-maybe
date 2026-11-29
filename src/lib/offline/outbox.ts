@@ -505,9 +505,7 @@ async function replayScopedMutations(
         const requestInit = buildInteractionRequest(mutation);
         const response = await fetchImpl('/api/interactions', {
           ...requestInit,
-          ...(typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-            ? { signal: AbortSignal.timeout(15_000) }
-            : {}),
+          signal: AbortSignal.timeout(15_000),
         });
         return {
           ok: response.ok,

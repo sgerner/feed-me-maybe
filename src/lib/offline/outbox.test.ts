@@ -56,7 +56,13 @@ const memory = vi.hoisted(() => {
   };
 });
 
-vi.mock('./db', () => memory);
+vi.mock('./db', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./db')>();
+  return {
+    ...actual,
+    ...memory,
+  };
+});
 
 import {
   OFFLINE_OUTBOX_CHANGE_EVENT,
@@ -102,7 +108,39 @@ describe('offline mutation outbox', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it('attaches a 15s AbortSignal.timeout when replaying scoped outbox mutations', async () => {
+    const queued = mutation(1, 'article-1', 'save');
+    await memory.putRecords('outbox', [queued]);
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      return new Response(null, { status: 200 });
+    });
+
+    const result = await replayOfflineMutations('test-user', {
+      fetchImpl,
+      now: 10,
+    });
+
+    expect(result).toMatchObject({
+      state: 'idle',
+      synced: 1,
+      remaining: 0,
+    });
+    expect(timeoutSpy).toHaveBeenCalledOnce();
+    expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+    expect(fetchImpl).toHaveBeenCalledWith(
+      '/api/interactions',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        signal: timeoutSpy.mock.results[0]?.value,
+      }),
+    );
   });
 
   it('preserves FIFO order across articles', async () => {
