@@ -21,6 +21,7 @@
   --fmm-mobile-nav-height: 4rem;
   --fmm-mobile-gutter: 1rem;
   --fmm-reader-bar-height: 2.75rem;
+  --fmm-sidebar-width: 14rem;
   --fmm-focus-ring: color-mix(
     in oklch,
     var(--color-primary-300) 88%,
@@ -603,6 +604,10 @@ body {
   cursor: pointer;
 }
 
+.action-btn.rounded-full {
+  border-radius: 9999px;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .action-btn:hover {
     background: color-mix(in oklch, var(--color-primary-500) 14%, transparent);
@@ -749,6 +754,19 @@ body {
       transparent
     );
     box-shadow: 0 12px 32px -8px rgb(0 0 0 / 55%);
+  }
+
+  body:has(#app-sidebar) .reader-action-bar {
+    left: calc(50% + (var(--fmm-sidebar-width) / 2));
+    max-width: calc(100vw - var(--fmm-sidebar-width) - 2rem);
+  }
+
+  #reader-more-actions {
+    max-width: calc(100vw - 2rem);
+  }
+
+  body:has(#app-sidebar) #reader-more-actions {
+    max-width: calc(100vw - var(--fmm-sidebar-width) - 2rem);
   }
 
   .reader-bar-divider {
@@ -1417,10 +1435,20 @@ main::-webkit-scrollbar-thumb,
   }
 }
 
+body:has([data-reader-more][open]) .app-toasts {
+  top: max(0.75rem, env(safe-area-inset-top));
+  bottom: auto;
+}
+
 @media (min-width: 768px) {
   main {
     padding-top: max(2rem, env(safe-area-inset-top));
     padding-inline: 2rem;
+    padding-bottom: 2rem;
+  }
+
+  body:has([data-reader-more][open]) .app-toasts {
+    top: max(1.25rem, env(safe-area-inset-top));
   }
 }
 
