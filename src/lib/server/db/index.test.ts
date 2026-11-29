@@ -17,6 +17,14 @@ import { getDb } from './index';
 import { initializeDatabase } from './migrate';
 import { createTestDb, type TestDbHandle } from './test-db';
 
+interface RecordedDockerExec {
+  argv: string[];
+  containerName: string;
+  envFlags: string[];
+  cmd: string;
+  cmdArgs: string[];
+}
+
 function extractVerificationShellCommand(): string {
   const docPath = resolve(process.cwd(), 'docs/backup-restore.md');
   const doc = readFileSync(docPath, 'utf8');
@@ -27,7 +35,157 @@ function extractVerificationShellCommand(): string {
       'Missing bash verification snippet in docs/backup-restore.md',
     );
   }
-  return codeBlock.replace(/docker exec feed-me-maybe\s+/g, '');
+  return codeBlock;
+}
+
+function createDockerExecHarness(
+  directory: string,
+  liveContainerDbPath: string,
+): {
+  run: (backupDb?: string) => string;
+  readInvocations: () => RecordedDockerExec[];
+} {
+  const binDir = join(directory, 'mock-docker-bin');
+  mkdirSync(binDir);
+  const logPath = join(directory, 'mock-docker-exec.jsonl');
+  const shimMjsPath = join(binDir, 'docker-shim.mjs');
+  const wrapperPath = join(binDir, 'docker');
+
+  writeFileSync(
+    shimMjsPath,
+    `import { spawnSync } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+
+const args = process.argv.slice(2);
+if (args[0] !== 'exec') {
+  process.stderr.write('Unexpected docker subcommand: ' + (args[0] ?? '') + '\\n');
+  process.exit(2);
+}
+
+// Simulate docker exec env isolation: host env vars (like BACKUP_DB) are NOT
+// inherited inside the container unless passed explicitly via -e / --env.
+const containerEnv = {
+  PATH: process.env.PATH ?? '',
+  HOME: process.env.HOME ?? '',
+};
+const envFlags = [];
+
+function applyEnvSpec(spec) {
+  envFlags.push(spec);
+  const eq = spec.indexOf('=');
+  if (eq === -1) {
+    if (Object.hasOwn(process.env, spec)) {
+      containerEnv[spec] = process.env[spec];
+    }
+  } else {
+    containerEnv[spec.slice(0, eq)] = spec.slice(eq + 1);
+  }
+}
+
+let i = 1;
+while (i < args.length) {
+  const arg = args[i];
+  if (arg === '-e' || arg === '--env') {
+    if (args[i + 1] === undefined) {
+      process.stderr.write('Missing value for ' + arg + '\\n');
+      process.exit(2);
+    }
+    applyEnvSpec(args[i + 1]);
+    i += 2;
+    continue;
+  }
+  if (arg.startsWith('--env=')) {
+    applyEnvSpec(arg.slice('--env='.length));
+    i += 1;
+    continue;
+  }
+  if (arg.startsWith('-e') && arg.length > 2) {
+    applyEnvSpec(arg.slice(2));
+    i += 1;
+    continue;
+  }
+  if (
+    arg === '-i' ||
+    arg === '-t' ||
+    arg === '-it' ||
+    arg === '-ti' ||
+    arg === '--interactive' ||
+    arg === '--tty'
+  ) {
+    i += 1;
+    continue;
+  }
+  if (arg === '-u' || arg === '--user' || arg === '-w' || arg === '--workdir') {
+    i += 2;
+    continue;
+  }
+  break;
+}
+
+const containerName = args[i] ?? '';
+const cmd = args[i + 1] ?? '';
+const cmdArgs = args.slice(i + 2);
+
+appendFileSync(
+  process.env.MOCK_DOCKER_LOG,
+  JSON.stringify({ argv: args, containerName, envFlags, cmd, cmdArgs }) + '\\n',
+);
+
+if (containerName !== 'feed-me-maybe' || !cmd) {
+  process.stderr.write('Unexpected container or command: ' + containerName + '\\n');
+  process.exit(2);
+}
+
+if (
+  process.env.MOCK_CONTAINER_LIVE_DB &&
+  containerEnv.BACKUP_DB === '/app/data/feed-me-maybe.db'
+) {
+  containerEnv.BACKUP_DB = process.env.MOCK_CONTAINER_LIVE_DB;
+}
+
+const result = spawnSync(cmd, cmdArgs, {
+  cwd: process.cwd(),
+  env: containerEnv,
+  stdio: 'inherit',
+});
+if (result.error) {
+  throw result.error;
+}
+process.exit(result.status ?? 1);
+`,
+  );
+  writeFileSync(
+    wrapperPath,
+    `#!/bin/sh\nexec "${process.execPath}" "${shimMjsPath}" "$@"\n`,
+  );
+  chmodSync(wrapperPath, 0o755);
+
+  const verifyCmd = extractVerificationShellCommand();
+  return {
+    run(backupDb?: string): string {
+      const hostEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH ?? ''}`,
+        MOCK_DOCKER_LOG: logPath,
+        MOCK_CONTAINER_LIVE_DB: liveContainerDbPath,
+      };
+      if (backupDb === undefined) {
+        delete hostEnv.BACKUP_DB;
+      } else {
+        hostEnv.BACKUP_DB = backupDb;
+      }
+      return execFileSync('/bin/sh', ['-ec', verifyCmd], {
+        cwd: process.cwd(),
+        env: hostEnv,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      });
+    },
+    readInvocations(): RecordedDockerExec[] {
+      const raw = readFileSync(logPath, 'utf8').trim();
+      return raw ? raw.split('\n').map((line) => JSON.parse(line)) : [];
+    },
+  };
 }
 
 describe('Database initialization', () => {
@@ -225,16 +383,32 @@ describe('Database initialization', () => {
       }
       expect(readdirSync(readonlyDir)).toEqual(['backup.db']);
 
-      // Execute the exact verification snippet from docs/backup-restore.md against:
-      // 1) the healthy 0555 snapshot, 2) a snapshot missing an article_search row,
-      // and 3) a snapshot with blank article_search text for a non-empty article.
-      const verifyCmd = extractVerificationShellCommand();
-      const healthyOut = execFileSync('/bin/sh', ['-ec', verifyCmd], {
-        cwd: process.cwd(),
-        env: { ...process.env, BACKUP_DB: readonlySnapshot },
-        encoding: 'utf8',
+      // Execute the unmodified docker exec verification snippet from
+      // docs/backup-restore.md against an isolated docker exec shim (which drops
+      // host env vars unless explicitly passed via -e / --env):
+      // 1) default post-restore path (/app/data/feed-me-maybe.db),
+      // 2) the healthy 0555 standalone snapshot,
+      // 3) a snapshot missing an article_search row, and
+      // 4) a snapshot with blank article_search text for a non-empty article.
+      const dockerHarness = createDockerExecHarness(directory, testDb.dbPath);
+
+      const defaultOut = dockerHarness.run();
+      expect(defaultOut).toContain("integrity: 'ok'");
+      expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
+        containerName: 'feed-me-maybe',
+        envFlags: ['BACKUP_DB=/app/data/feed-me-maybe.db'],
+        cmd: 'node',
       });
+
+      const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
+      expect(healthyOut).toContain(readonlySnapshot);
+      expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
+        containerName: 'feed-me-maybe',
+        envFlags: [`BACKUP_DB=${readonlySnapshot}`],
+        cmd: 'node',
+      });
+      expect(readdirSync(readonlyDir)).toEqual(['backup.db']);
 
       const missingFtsPath = join(directory, 'missing-fts.db');
       copyFileSync(stagedPath, missingFtsPath);
@@ -246,13 +420,14 @@ describe('Database initialization', () => {
       } finally {
         missingFtsDb.close();
       }
-      expect(() =>
-        execFileSync('/bin/sh', ['-ec', verifyCmd], {
-          cwd: process.cwd(),
-          env: { ...process.env, BACKUP_DB: missingFtsPath },
-          stdio: 'pipe',
-        }),
-      ).toThrow();
+      expect(() => dockerHarness.run(missingFtsPath)).toThrow(
+        /article_search row parity mismatch/,
+      );
+      expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
+        containerName: 'feed-me-maybe',
+        envFlags: [`BACKUP_DB=${missingFtsPath}`],
+        cmd: 'node',
+      });
 
       const blankFtsPath = join(directory, 'blank-fts.db');
       copyFileSync(stagedPath, blankFtsPath);
@@ -273,13 +448,14 @@ describe('Database initialization', () => {
       } finally {
         blankFtsDb.close();
       }
-      expect(() =>
-        execFileSync('/bin/sh', ['-ec', verifyCmd], {
-          cwd: process.cwd(),
-          env: { ...process.env, BACKUP_DB: blankFtsPath },
-          stdio: 'pipe',
-        }),
-      ).toThrow();
+      expect(() => dockerHarness.run(blankFtsPath)).toThrow(
+        /article_search contains blank text/,
+      );
+      expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
+        containerName: 'feed-me-maybe',
+        envFlags: [`BACKUP_DB=${blankFtsPath}`],
+        cmd: 'node',
+      });
     } finally {
       chmodSync(readonlyDir, 0o755);
       rmSync(directory, { recursive: true, force: true });

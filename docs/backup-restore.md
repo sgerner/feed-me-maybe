@@ -193,15 +193,31 @@ npm run dev
 
 ## Verifying a Backup
 
-After restoring (or when auditing a standalone rollback-mode snapshot via
-`BACKUP_DB=/path/to/snapshot.db`), verify SQLite integrity, core table counts,
-and `article_search` FTS5 parity and query health:
+After restoring, run the verification command below to check SQLite integrity,
+core table counts, and `article_search` FTS5 parity and query health against
+`/app/data/feed-me-maybe.db`.
+
+To audit a standalone rollback-mode snapshot without replacing the live
+database, first make the snapshot file visible inside the container — either
+copy it into `/tmp` (`docker cp ./feed-me-maybe-20250101.db feed-me-maybe:/tmp/verify.backup.db`,
+and remove it afterward with `docker exec feed-me-maybe rm -f /tmp/verify.backup.db`)
+or reference a backup directory mounted into the container (for example
+`-v /backups:/backups:ro`, which works on read-only `0555` mounts because online
+backups reset `journal_mode = DELETE`) — then set `BACKUP_DB` to that
+container-visible path on a preceding line (for example
+`BACKUP_DB=/tmp/verify.backup.db`) or edit `-e BACKUP_DB=...` directly so
+`docker exec` forwards it into the container:
 
 ```bash
-# Check database integrity, table counts, and article_search FTS5 parity
-docker exec feed-me-maybe node --input-type=module -e "
+# Check database integrity, table counts, and article_search FTS5 parity.
+# Defaults to /app/data/feed-me-maybe.db; set BACKUP_DB beforehand (for example
+# BACKUP_DB=/tmp/verify.backup.db) or edit -e BACKUP_DB=... to check a snapshot.
+docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-maybe node --input-type=module -e "
   import Database from 'better-sqlite3';
-  const dbPath = process.env.BACKUP_DB || '/app/data/feed-me-maybe.db';
+  const dbPath = process.env.BACKUP_DB;
+  if (!dbPath) {
+    throw new Error('BACKUP_DB must be passed into the container (e.g. docker exec -e BACKUP_DB=/app/data/feed-me-maybe.db)');
+  }
   const plain = (value) =>
     String(value ?? '')
       .replace(/&(amp|apos|gt|lt|nbsp|quot|#160|#xa0|#60|#x3c|#62|#x3e);/gi, (m) => {
@@ -280,7 +296,7 @@ docker exec feed-me-maybe node --input-type=module -e "
     if (sampleToken && matchCount < 1) {
       throw new Error('article_search MATCH returned 0 rows for token: ' + sampleToken);
     }
-    console.log({ integrity, ...counts, matchToken: sampleToken, matchCount });
+    console.log({ dbPath, integrity, ...counts, matchToken: sampleToken, matchCount });
   } finally {
     db.close();
   }
