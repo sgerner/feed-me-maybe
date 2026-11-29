@@ -59,6 +59,23 @@ describe('offline PWA contract', () => {
     expect(serviceWorker).not.toContain('startsWith(PRIVATE_CACHE_PREFIX)');
   });
 
+  it('isolates browser sync listeners from worker-imported offline modules', () => {
+    const outbox = readFileSync(
+      resolve(root, 'src/lib/offline/outbox.ts'),
+      'utf8',
+    );
+    const sync = readFileSync(resolve(root, 'src/lib/offline/sync.ts'), 'utf8');
+    const index = readFileSync(
+      resolve(root, 'src/lib/offline/index.ts'),
+      'utf8',
+    );
+
+    expect(outbox).not.toMatch(/\b(window|document)\b/);
+    expect(outbox).not.toContain('installOfflineSync');
+    expect(sync).toContain('export function installOfflineSync');
+    expect(index).toContain("export { installOfflineSync } from './sync'");
+  });
+
   it('uses a static fallback that reads only the active account from IndexedDB', () => {
     const offlinePage = readFileSync(
       resolve(root, 'static/offline.html'),
@@ -102,11 +119,11 @@ describe('offline PWA contract', () => {
       resolve(root, 'static/offline.html'),
       'utf8',
     );
-    expect(offlineHtml).toContain('<script src="/offline.js"></script>');
     const offlineScript = readFileSync(
       resolve(root, 'static/offline.js'),
       'utf8',
     );
+    expect(offlineHtml).toContain('<script src="/offline.js"></script>');
 
     const {
       document,
