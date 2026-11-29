@@ -70,6 +70,20 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
+let domGlobals: Record<string, unknown> = {};
+
+function stubDomGlobals() {
+  for (const [key, value] of Object.entries(domGlobals)) {
+    vi.stubGlobal(key, value);
+  }
+  if (typeof globalThis.requestAnimationFrame !== 'function') {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    );
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+  }
+}
+
 beforeAll(async () => {
   const parsed = parseHTML(
     '<!doctype html><html><head></head><body></body></html>',
@@ -79,6 +93,7 @@ beforeAll(async () => {
 
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
+  domGlobals = {};
   for (const key of [
     'window',
     'document',
@@ -110,8 +125,9 @@ beforeAll(async () => {
     'Event',
     'CustomEvent',
   ]) {
-    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
+    domGlobals[key] = winRecord[key] ?? class extends BaseHtmlElement {};
   }
+  stubDomGlobals();
 
   // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
   // the registered EventTarget, breaking Svelte 5's `handle_event_propagation`.
@@ -154,13 +170,6 @@ beforeAll(async () => {
       (winRecord.Node as { prototype: object }).prototype,
     ) as EventTarget,
   );
-
-  if (typeof globalThis.requestAnimationFrame !== 'function') {
-    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
-      setTimeout(() => cb(Date.now()), 0),
-    );
-    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
-  }
 
   const nodeProto = (winRecord.Node as { prototype: object }).prototype;
   const findSubclassGetter = (instance: object, prop: string) => {
@@ -266,6 +275,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  stubDomGlobals();
   vi.clearAllMocks();
   focusedElement = null;
   domDocument.body.innerHTML = '';
