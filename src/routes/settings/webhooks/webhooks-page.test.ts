@@ -40,19 +40,12 @@ const mockAddToast = vi.fn();
 
 let domDocument: Document;
 let domWindow: Window & typeof globalThis;
-let domGlobalStubs: Record<string, unknown> = {};
 let focusedElement: Element | null = null;
 let compiledWarnings: unknown[] = [];
 let svelteClient: SvelteClientApi;
 let svelteInternal: { proxy: <T>(value: T) => T };
 let WebhooksPage: unknown;
 let mountedInstance: Record<string, unknown> | null = null;
-
-function stubDomGlobals() {
-  for (const [key, value] of Object.entries(domGlobalStubs)) {
-    vi.stubGlobal(key, value);
-  }
-}
 
 function createFixtures(): WebhookFixture[] {
   return [
@@ -77,16 +70,9 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-beforeAll(async () => {
-  const parsed = parseHTML(
-    '<!doctype html><html><head></head><body></body></html>',
-  );
-  domWindow = parsed.window as unknown as Window & typeof globalThis;
-  domDocument = parsed.document as unknown as Document;
-
+function stubDomGlobals(): void {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
-  domGlobalStubs = {};
   for (const key of [
     'window',
     'document',
@@ -118,11 +104,24 @@ beforeAll(async () => {
     'Event',
     'CustomEvent',
   ]) {
-    domGlobalStubs[key] = winRecord[key] ?? class extends BaseHtmlElement {};
+    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
   }
-  domGlobalStubs.requestAnimationFrame = (cb: FrameRequestCallback) =>
-    setTimeout(() => cb(Date.now()), 0);
-  domGlobalStubs.cancelAnimationFrame = (id: number) => clearTimeout(id);
+  if (typeof globalThis.requestAnimationFrame !== 'function') {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    );
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+  }
+}
+
+beforeAll(async () => {
+  const parsed = parseHTML(
+    '<!doctype html><html><head></head><body></body></html>',
+  );
+  domWindow = parsed.window as unknown as Window & typeof globalThis;
+  domDocument = parsed.document as unknown as Document;
+
+  const winRecord = domWindow as unknown as Record<string, unknown>;
   stubDomGlobals();
 
   // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
@@ -273,14 +272,12 @@ beforeAll(async () => {
 beforeEach(() => {
   stubDomGlobals();
   vi.clearAllMocks();
-  mockRefreshAll.mockImplementation(async () => undefined);
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });
 
 afterEach(async () => {
   if (mountedInstance) {
-    stubDomGlobals();
     await svelteClient.unmount(mountedInstance);
     mountedInstance = null;
   }
