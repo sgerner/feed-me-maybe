@@ -407,13 +407,11 @@
       if (appliedQuery.trim()) params.set('q', appliedQuery.trim());
       if (append && nextCursor) params.set('cursor', nextCursor);
 
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
-          : controller.signal;
-
       const response = await fetch(`/api/article-state/recovery?${params}`, {
-        signal,
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(12_000),
+        ]),
       });
       if (!response.ok) {
         const message = await responseErrorMessage(
