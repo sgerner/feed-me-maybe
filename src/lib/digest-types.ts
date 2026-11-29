@@ -3,24 +3,12 @@ export type DigestArticle = {
   feed_id: string;
   url: string;
   title: string;
-  author: string | null;
-  summary: string | null;
-  image_url: string | null;
-  categories: string | null;
+  feed_title: string | null;
   published_at: number | null;
   fetched_at: number | null;
   read: number;
   saved: number;
   hidden: number;
-  thumbs_up: number;
-  thumbs_down: number;
-  heuristic_score: number | null;
-  combined_score: number | null;
-  feed_title: string | null;
-  feed_url: string | null;
-  feed_open_mode: string | null;
-  rejected?: number;
-  rank_score?: number;
 };
 
 export type DigestCluster = {
@@ -79,6 +67,10 @@ export type DigestHistoryEntry = {
   signature: string;
 };
 
+export const WEEKLY_DIGEST_LIMIT = 60;
+
+export type DigestSynthesisStatus = 'ai' | 'empty' | 'heuristic' | 'fallback';
+
 export type WeeklyDigestStats = {
   totalArticles: number;
   totalFeeds: number;
@@ -90,8 +82,35 @@ export type WeeklyDigestStats = {
   cacheHit: boolean;
   aiEnabled: boolean;
   aiGenerated: boolean;
+  synthesisStatus: DigestSynthesisStatus;
   windowDays: number;
 };
+
+export function inferDigestSynthesisStatus(data: {
+  synthesisStatus?: unknown;
+  totalArticles?: number | null;
+  allArticles?: readonly unknown[] | null;
+  aiGenerated?: boolean | null;
+  aiEnabled?: boolean | null;
+}): DigestSynthesisStatus {
+  if (
+    data.synthesisStatus === 'ai' ||
+    data.synthesisStatus === 'empty' ||
+    data.synthesisStatus === 'heuristic' ||
+    data.synthesisStatus === 'fallback'
+  ) {
+    return data.synthesisStatus;
+  }
+  const count =
+    typeof data.totalArticles === 'number'
+      ? data.totalArticles
+      : Array.isArray(data.allArticles)
+        ? data.allArticles.length
+        : 0;
+  if (count <= 0) return 'empty';
+  if (data.aiGenerated) return 'ai';
+  return data.aiEnabled ? 'fallback' : 'heuristic';
+}
 
 export type WeeklyDigestResult<TArticle = DigestArticle> = WeeklyDigestStats & {
   headline: string;
@@ -100,13 +119,12 @@ export type WeeklyDigestResult<TArticle = DigestArticle> = WeeklyDigestStats & {
   themes: Array<WeeklyDigestTheme<TArticle>>;
   topStories: Array<WeeklyDigestStory<TArticle>>;
   missedStories: Array<WeeklyDigestStory<TArticle>>;
-  activeFeeds: Array<{ title: string; count: number }>;
+  activeFeeds: Array<{ feedId: string; title: string; count: number }>;
   allArticles: TArticle[];
   totalPages: number;
   limit: number;
   briefing: CalmDailyBriefing<TArticle>;
   inclusionCounts: DigestInclusionCounts;
-  clusters: DigestCluster[];
   history: DigestHistoryEntry[];
   deduplicatedArticles: number;
 };
@@ -146,9 +164,10 @@ export function createEmptyDigest(now = Date.now()): WeeklyDigestResult {
     cacheHit: false,
     aiEnabled: false,
     aiGenerated: false,
+    synthesisStatus: 'empty',
     windowDays: 7,
     totalPages: 1,
-    limit: 60,
+    limit: WEEKLY_DIGEST_LIMIT,
     briefing: {
       headline: 'Calm Daily Briefing',
       summary: '',
@@ -158,7 +177,6 @@ export function createEmptyDigest(now = Date.now()): WeeklyDigestResult {
       uncertainty: [],
     },
     inclusionCounts: { ...EMPTY_DIGEST_INCLUSION_COUNTS },
-    clusters: [],
     deduplicatedArticles: 0,
     history: [],
     allArticles: [],

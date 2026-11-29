@@ -4,7 +4,9 @@
   import { goto, invalidate } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import LoadingState from '#lib/components/LoadingState.svelte';
   import {
     applyMutationToCachedArticle,
     enqueueOfflineMutation,
@@ -274,7 +276,7 @@
     if (target !== current) {
       try {
         await goto(target, {
-          replaceState: true,
+          replace: true,
           reset: false,
         });
       } catch {
@@ -407,13 +409,11 @@
       if (appliedQuery.trim()) params.set('q', appliedQuery.trim());
       if (append && nextCursor) params.set('cursor', nextCursor);
 
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
-          : controller.signal;
-
       const response = await fetch(`/api/article-state/recovery?${params}`, {
-        signal,
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(12_000),
+        ]),
       });
       if (!response.ok) {
         const message = await responseErrorMessage(
@@ -715,6 +715,10 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ operationId }),
       });
+      if (undoRes.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
       if (!undoRes.ok) {
         throw new Error('Could not undo this restore.');
       }
@@ -858,6 +862,10 @@
           action: 'restore',
         }),
       });
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
       if (!response.ok) {
         const message = await responseErrorMessage(
           response,
@@ -1115,15 +1123,15 @@
   </section>
 
   {#if loading}
-    <div
+    <LoadingState
+      label="Loading recovery list"
+      announce={false}
       class="glass-card flex min-h-48 items-center justify-center p-8"
-      aria-busy="true"
-      aria-label="Loading recovery list"
     >
       <div
         class="h-8 w-8 animate-spin rounded-full border-2 border-secondary-400 border-t-transparent"
       ></div>
-    </div>
+    </LoadingState>
   {:else if errorMessage}
     <div class="glass-card p-8 text-center">
       <p class="text-error-300" role="alert">{errorMessage}</p>

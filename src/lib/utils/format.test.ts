@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { parseHTML } from 'linkedom';
 import { describe, expect, it } from 'vitest';
 import {
+  MAX_OPEN_TAG_DEPTH,
   extractArticleHeadings,
   formatContent,
   normalizeFragmentHref,
@@ -94,8 +96,27 @@ describe('formatContent', () => {
     expect(normalizeUserContentId('USER-CONTENT-user-content-fn-1')).toBe(
       'user-content-fn-1',
     );
+    expect(
+      normalizeUserContentId('  User-Content-USER-CONTENT-user-content-fn-1  '),
+    ).toBe('user-content-fn-1');
+    expect(normalizeUserContentId(`${'user-content-'.repeat(100)}Marker`)).toBe(
+      'user-content-Marker',
+    );
+    expect(
+      normalizeUserContentId('USER-CONTENT-user-content-'),
+    ).toBeUndefined();
+    expect(normalizeUserContentId('a'.repeat(200))).toBe(
+      `user-content-${'a'.repeat(200)}`,
+    );
+    expect(normalizeUserContentId(`user-content-${'a'.repeat(200)}`)).toBe(
+      `user-content-${'a'.repeat(200)}`,
+    );
+    expect(normalizeUserContentId('a'.repeat(201))).toBeUndefined();
     expect(normalizeFragmentHref('#user-content-fn-1')).toBe(
       '#user-content-fn-1',
+    );
+    expect(normalizeFragmentHref('#USER-CONTENT-fnref%3A1')).toBe(
+      '#user-content-fnref:1',
     );
 
     const md = formatContent('Jump to [note](#fn-2) or [ext](mailto:a@b.co).');
@@ -104,6 +125,54 @@ describe('formatContent', () => {
     expect(md).toContain(
       '<a href="mailto:a@b.co" target="_blank" rel="noopener noreferrer">ext</a>',
     );
+  });
+
+  it('bounds runtime linearly and rejects oversized id, #fragment, and table headers inputs', () => {
+    const prefix = 'user-content-';
+    const smallHtml = `<p id="${prefix.repeat(3000)}Marker">Small marker check</p>`;
+    const largeHtml = `<p id="${prefix.repeat(12000)}Marker">Large marker check</p>`;
+    const fragmentHtml = `<p><a href="#${prefix.repeat(12000)}Marker">Polled marker check</a></p>`;
+    const headersHtml = `<table><tr><td headers="${prefix.repeat(12000)}Marker">Cell check</td></tr></table>`;
+
+    // Warm up JIT paths before timing assertions.
+    sanitizeHtml('<p id="warmup"><a href="#warmup">Warmup</a></p>');
+
+    const t0 = performance.now();
+    const smallResult = sanitizeHtml(smallHtml);
+    const t1 = performance.now();
+    const largeResult = sanitizeHtml(largeHtml);
+    const t2 = performance.now();
+    const fragmentResult = sanitizeHtml(fragmentHtml);
+    const t3 = performance.now();
+    const headersResult = sanitizeHtml(headersHtml);
+    const t4 = performance.now();
+
+    const smallMs = t1 - t0;
+    const largeMs = t2 - t1;
+    const fragmentMs = t3 - t2;
+    const headersMs = t4 - t3;
+
+    expect(smallResult).toBe('<p>Small marker check</p>');
+    expect(largeResult).toBe('<p>Large marker check</p>');
+    expect(fragmentResult).toBe('<p><a>Polled marker check</a></p>');
+    expect(headersResult).toBe('<table><tr><td>Cell check</td></tr></table>');
+
+    expect(smallMs).toBeLessThan(50);
+    expect(largeMs).toBeLessThan(50);
+    expect(fragmentMs).toBeLessThan(50);
+    expect(headersMs).toBeLessThan(50);
+    expect(largeMs).toBeLessThan(Math.max(smallMs, 5) * 8);
+
+    const manyHeaderTokens = Array.from(
+      { length: 100 },
+      (_, idx) => `col-${idx}`,
+    ).join(' ');
+    const cappedHeadersResult = sanitizeHtml(
+      `<table><tr><td headers="${manyHeaderTokens}">Capped</td></tr></table>`,
+    );
+    const headersMatch = cappedHeadersResult.match(/headers="([^"]+)"/);
+    expect(headersMatch).not.toBeNull();
+    expect(headersMatch![1].split(' ')).toHaveLength(64);
   });
 
   it('guards against DOM clobbering of main-content, app-sidebar, and window properties and drops invalid IDs', () => {
@@ -178,6 +247,118 @@ describe('formatContent', () => {
 
     const md = formatContent('[Post](post/2)', 'https://example.com/blog/');
     expect(md).toContain('href="https://example.com/blog/post/2"');
+  });
+
+  it('handles mismatched closing tags and interleaved tags with balanced output', () => {
+    expect(sanitizeHtml('<p>Alpha</u></div></span></br></img>Beta</p>')).toBe(
+      '<p>AlphaBeta</p>',
+    );
+
+    expect(sanitizeHtml('<p><b><i>bold-italic</b> trailing</i></p>')).toBe(
+      '<p><b><i>bold-italic</i></b> trailing</p>',
+    );
+
+    expect(sanitizeHtml('<div><div>inner</div>outer</div></div>')).toBe(
+      '<div><div>inner</div>outer</div>',
+    );
+  });
+
+  it('caps openStack at MAX_OPEN_TAG_DEPTH while preserving inner text, void elements, and subsequent tags', () => {
+    const voidPrefix = '<br><hr><img src="https://example.com/lead.png">';
+    const deepInput =
+      voidPrefix +
+      '<div>'.repeat(MAX_OPEN_TAG_DEPTH + 40) +
+      '<span>Kept text<br><img src="https://example.com/inner.png" alt="Inner"></span>' +
+      '</div>'.repeat(MAX_OPEN_TAG_DEPTH + 40) +
+      '<p>After deep tree</p>';
+
+    const sanitized = sanitizeHtml(deepInput);
+
+    expect((sanitized.match(/<div>/g) ?? []).length).toBe(MAX_OPEN_TAG_DEPTH);
+    expect((sanitized.match(/<\/div>/g) ?? []).length).toBe(MAX_OPEN_TAG_DEPTH);
+    expect(sanitized).not.toContain('<span>');
+    expect(sanitized).not.toContain('</span>');
+    expect(sanitized).toContain(
+      'Kept text<br /><img src="https://example.com/inner.png" alt="Inner" />',
+    );
+    expect(sanitized).toContain('<p>After deep tree</p>');
+  });
+
+  it('tracks nested, interleaved, self-closing, and high-depth NON_TEXT_TAGS accurately', () => {
+    expect(
+      sanitizeHtml(
+        '<p>before<svg />middle<svg><math />hidden 1<svg>hidden 2</svg>hidden 3</svg>after</p>',
+      ),
+    ).toBe('<p>beforemiddleafter</p>');
+
+    expect(
+      sanitizeHtml(
+        '<p>start<svg><style>.x{color:red}</math>still hidden</svg>kept</style>end</p>',
+      ),
+    ).toBe('<p>startkeptend</p>');
+
+    const highDepthNonText =
+      '<div>'.repeat(MAX_OPEN_TAG_DEPTH + 10) +
+      'safe<script>alert(1)</script><style>body{display:none}</style><svg>unclosed secret' +
+      '</div>'.repeat(MAX_OPEN_TAG_DEPTH + 10);
+    const sanitizedHighDepth = sanitizeHtml(highDepthNonText);
+
+    expect(sanitizedHighDepth).toBe(
+      '<div>'.repeat(MAX_OPEN_TAG_DEPTH) +
+        'safe' +
+        '</div>'.repeat(MAX_OPEN_TAG_DEPTH),
+    );
+    expect(sanitizedHighDepth).not.toMatch(/alert|display:none|secret/);
+  });
+
+  it('processes large mismatched openStack and nonTextStack payloads in linear time', () => {
+    const baselineBody = '<p>Baseline marker check</p>';
+    const warmup2Body =
+      '<p>Baseline marker check</p>' + '<b>'.repeat(200) + '</u>'.repeat(200);
+    const smallBody =
+      '<p>Small marker check</p>' + '<b>'.repeat(4000) + '</u>'.repeat(4000);
+    const largeBody =
+      '<p>Large marker check</p>' + '<b>'.repeat(16000) + '</u>'.repeat(16000);
+    const polledContentHtml =
+      '<p>Polled marker check</p>' +
+      '<svg>'.repeat(16000) +
+      '</math>'.repeat(16000);
+
+    sanitizeHtml(warmup2Body);
+    sanitizeHtml(smallBody);
+
+    const measureMedianMs = (payload: string, runs = 5): [number, string] => {
+      const samples: number[] = [];
+      let result = '';
+      for (let r = 0; r < runs; r++) {
+        const start = performance.now();
+        result = sanitizeHtml(payload);
+        samples.push(performance.now() - start);
+      }
+      samples.sort((a, b) => a - b);
+      return [samples[Math.floor(samples.length / 2)], result];
+    };
+
+    const [baselineMs] = measureMedianMs(baselineBody);
+    const [smallMs, smallOut] = measureMedianMs(smallBody);
+    const [largeMs, largeOut] = measureMedianMs(largeBody);
+    const [polledMs, polledOut] = measureMedianMs(polledContentHtml);
+
+    const netSmall = Math.max(1, smallMs - baselineMs);
+    const netLarge = Math.max(1, largeMs - baselineMs);
+    const scalingRatio = netLarge / netSmall;
+
+    expect(smallOut).toContain('<p>Small marker check</p>');
+    expect((smallOut.match(/<b>/g) ?? []).length).toBe(MAX_OPEN_TAG_DEPTH);
+    expect((smallOut.match(/<\/b>/g) ?? []).length).toBe(MAX_OPEN_TAG_DEPTH);
+    expect(largeOut).toContain('<p>Large marker check</p>');
+    expect((largeOut.match(/<b>/g) ?? []).length).toBe(MAX_OPEN_TAG_DEPTH);
+    expect((largeOut.match(/<\/b>/g) ?? []).length).toBe(MAX_OPEN_TAG_DEPTH);
+    expect(polledOut).toBe('<p>Polled marker check</p>');
+
+    expect(largeMs).toBeLessThan(1000);
+    expect(polledMs).toBeLessThan(1000);
+    expect(scalingRatio).toBeLessThan(10.0);
   });
 });
 

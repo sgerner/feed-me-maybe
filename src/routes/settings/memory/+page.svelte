@@ -473,14 +473,16 @@
   {/snippet}
 
   {#if primaryPreferences.length > 0}
-    <div
-      class="mt-6 space-y-3"
-      aria-label="Learned topics, authors, and signals"
-    >
-      {#each primaryPreferences as p, i (p.id)}
-        {@render preferenceCard(p, i)}
-      {/each}
-    </div>
+    <section class="mt-6" aria-labelledby="primary-preferences-heading">
+      <h3 id="primary-preferences-heading" class="sr-only">
+        Learned topics, authors, and signals
+      </h3>
+      <div class="space-y-3">
+        {#each primaryPreferences as p, i (p.id)}
+          {@render preferenceCard(p, i)}
+        {/each}
+      </div>
+    </section>
   {/if}
 
   {#if phrasePreferences.length > 0}
