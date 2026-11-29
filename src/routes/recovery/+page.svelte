@@ -6,6 +6,7 @@
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import LoadingState from '#lib/components/LoadingState.svelte';
   import {
     applyMutationToCachedArticle,
     enqueueOfflineMutation,
@@ -1122,15 +1123,15 @@
   </section>
 
   {#if loading}
-    <div
+    <LoadingState
+      label="Loading recovery list"
+      announce={false}
       class="glass-card flex min-h-48 items-center justify-center p-8"
-      aria-busy="true"
-      aria-label="Loading recovery list"
     >
       <div
         class="h-8 w-8 animate-spin rounded-full border-2 border-secondary-400 border-t-transparent"
       ></div>
-    </div>
+    </LoadingState>
   {:else if errorMessage}
     <div class="glass-card p-8 text-center">
       <p class="text-error-300" role="alert">{errorMessage}</p>

@@ -936,11 +936,17 @@
       </div>
 
       <div class="mt-6 space-y-2">
-        <h3 class="text-sm font-bold uppercase tracking-wider opacity-40">
+        <h3
+          id="webhook-payload-example-heading"
+          class="text-sm font-bold uppercase tracking-wider opacity-40"
+        >
           Payload Example
         </h3>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <pre
-          aria-label="Webhook payload example"
+          role="region"
+          aria-labelledby="webhook-payload-example-heading"
+          tabindex="0"
           class="m-0 overflow-auto rounded bg-black/30 p-3 text-xs text-primary-200 sm:text-sm"><code
             >{`{
   "type": "article.saved",
