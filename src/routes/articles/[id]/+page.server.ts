@@ -35,7 +35,7 @@ function refreshArticleUpgradeState(
     .prepare(
       `
         SELECT a.heuristic_score, a.jev_score, a.combined_score, a.updated_at,
-               am.summary AS ai_summary, am.topics, am.content_type, am.explanation
+               am.summary AS ai_summary
         FROM articles a
         LEFT JOIN article_ai_metadata am
           ON am.article_id = a.id AND am.analysis_status = 'ready'
@@ -114,7 +114,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
-           am.summary as ai_summary, am.topics, am.content_type, am.explanation
+           am.summary as ai_summary
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
     LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
@@ -209,7 +209,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       String(article.external_url || article.url || ''),
       String(article.title || 'Archived Article'),
       article.feed_use_proxy ? getConfiguredProxyBaseUrl() : undefined,
-      cssSelector,
+      ...(cssSelector ? [cssSelector] : []),
     );
 
     if (archived && archived.content && !isGarbageContent(archived.content)) {
@@ -259,7 +259,6 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     article,
     neighbors,
     returnPath,
-    proxyBaseUrl: getConfiguredProxyBaseUrl() || null,
     archiveFailed,
   };
 };
