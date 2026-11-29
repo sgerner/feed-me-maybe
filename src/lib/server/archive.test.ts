@@ -567,32 +567,46 @@ describe('archive fetching safety and challenge detection', () => {
 
     // Warm up JIT before timing
     await fetchArchivedArticle('https://93.184.216.34/warmup', 'Warmup');
+    currentHtml = buildHtml('WarmupSmall', 4_000);
+    await fetchArchivedArticle('https://93.184.216.34/warmup', 'Warmup');
 
-    currentHtml = buildHtml('Baseline', 0);
-    const baseStart = performance.now();
-    const baselineResult = await fetchArchivedArticle(
+    const measureMedianMs = async (
+      url: string,
+      title: string,
+      html: string,
+      runs = 5,
+    ): Promise<[number, Awaited<ReturnType<typeof fetchArchivedArticle>>]> => {
+      currentHtml = html;
+      const samples: number[] = [];
+      let lastResult: Awaited<ReturnType<typeof fetchArchivedArticle>> = null;
+      for (let i = 0; i < runs; i++) {
+        const start = performance.now();
+        lastResult = await fetchArchivedArticle(url, title);
+        samples.push(performance.now() - start);
+      }
+      samples.sort((a, b) => a - b);
+      return [samples[Math.floor(samples.length / 2)], lastResult];
+    };
+
+    const [baselineMs, baselineResult] = await measureMedianMs(
       'https://93.184.216.34/base',
       'Baseline',
+      buildHtml('Baseline', 0),
     );
-    const baselineMs = performance.now() - baseStart;
     expect(baselineResult).toBeNull();
 
-    currentHtml = buildHtml('Small', 4_000);
-    const smallStart = performance.now();
-    const smallResult = await fetchArchivedArticle(
+    const [smallMs, smallResult] = await measureMedianMs(
       'https://93.184.216.34/small',
       'Small',
+      buildHtml('Small', 4_000),
     );
-    const smallMs = performance.now() - smallStart;
     expect(smallResult).toBeNull();
 
-    currentHtml = buildHtml('Large', 16_000);
-    const largeStart = performance.now();
-    const largeResult = await fetchArchivedArticle(
+    const [largeMs, largeResult] = await measureMedianMs(
       'https://93.184.216.34/large',
       'Large',
+      buildHtml('Large', 16_000),
     );
-    const largeMs = performance.now() - largeStart;
     expect(largeResult).toBeNull();
 
     const netSmall = Math.max(1, smallMs - baselineMs);
