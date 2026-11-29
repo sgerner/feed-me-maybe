@@ -68,7 +68,6 @@ import {
   coalesceMutations,
   enqueueOfflineMutation,
   getOfflineMutations,
-  installOfflineSync,
   isOfflineQueueDrained,
   replayOfflineMutations,
   requeueBlockedMutations,
@@ -76,6 +75,7 @@ import {
   resetPendingMutations,
 } from './outbox';
 import { mutationDedupeKey } from './state';
+import { installOfflineSync } from './sync';
 import type { OfflineMutation, OfflineMutationType } from './types';
 
 function mutation(

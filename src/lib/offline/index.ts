@@ -13,11 +13,11 @@ export {
   clearSupersededOfflineMutations,
   enqueueOfflineMutation,
   getOfflineSyncStatus,
-  installOfflineSync,
   isOfflineQueueDrained,
   retryBlockedOfflineMutations,
   retryUnauthorizedMutations,
 } from './outbox';
+export { installOfflineSync } from './sync';
 export {
   applyMutationToArticle,
   matchesOfflineVisibility,
