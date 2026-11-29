@@ -341,7 +341,7 @@
   }
 
   async function loadDigest(options: { sync?: boolean; force?: boolean } = {}) {
-    const requestedDays = selectedDays;
+    const requestedDays = Number(selectedDays) || 7;
     const {
       requestId: currentRequest,
       controller: requestController,
@@ -357,7 +357,9 @@
     errorMessage = '';
     try {
       if (options.sync) await syncFeeds({ silent: true });
-      if (requestController.signal.aborted) return;
+      if (requestController.signal.aborted || selectedDays !== requestedDays) {
+        return;
+      }
       const params = new SvelteURLSearchParams({
         days: String(requestedDays),
       });
@@ -373,46 +375,72 @@
       const data = briefingFromLegacy((await res.json()) as WeeklyDigest);
       if (
         requestController.signal.aborted ||
-        !requestTracker.isCurrent(currentRequest)
+        !requestTracker.isCurrent(currentRequest) ||
+        selectedDays !== requestedDays
       ) {
         return;
       }
-      const nextDays = data.windowDays || requestedDays;
-      if (data.synthesisStatus !== 'empty' && data.totalArticles > 0) {
+      if (
+        typeof data.windowDays === 'number' &&
+        data.windowDays > 0 &&
+        data.windowDays !== requestedDays
+      ) {
+        throw new Error('Failed to load the briefing for the selected window.');
+      }
+      const normalizedData: WeeklyDigest =
+        data.windowDays === requestedDays
+          ? data
+          : { ...data, windowDays: requestedDays };
+      if (
+        normalizedData.synthesisStatus !== 'empty' &&
+        normalizedData.totalArticles > 0
+      ) {
         void cacheDigest(offlineScope(), {
-          id: `briefing-${nextDays}-${data.generatedAt}`,
-          generatedAt: data.generatedAt,
-          payload: data as unknown as OfflineJsonValue,
+          id: `briefing-${requestedDays}-${normalizedData.generatedAt}`,
+          generatedAt: normalizedData.generatedAt,
+          payload: normalizedData as unknown as OfflineJsonValue,
         }).catch(() => undefined);
       }
       usingCachedFallback = false;
       resetIncludedPagination();
-      digest = data;
-      selectedDays = nextDays;
+      digest = normalizedData;
+      selectedDays = requestedDays;
       hasLoaded = true;
-      if (data.synthesisStatus === 'empty' || data.totalArticles === 0) {
+      if (
+        normalizedData.synthesisStatus === 'empty' ||
+        normalizedData.totalArticles === 0
+      ) {
         statusAnnouncement =
           'No eligible stories arrived in the selected window.';
-      } else if (data.synthesisStatus === 'fallback') {
-        statusAnnouncement = `AI synthesis unavailable; showing heuristic fallback briefing for ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
+      } else if (normalizedData.synthesisStatus === 'fallback') {
+        statusAnnouncement = `AI synthesis unavailable; showing heuristic fallback briefing for ${normalizedData.totalArticles} eligible stories from ${normalizedData.totalFeeds} feeds.`;
         if (options.force) {
           addToast(
             'AI synthesis unavailable — showing heuristic fallback briefing.',
             'warning',
           );
         }
-      } else if (data.synthesisStatus === 'ai' && data.aiGenerated) {
-        statusAnnouncement = `AI briefing ready. ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
+      } else if (
+        normalizedData.synthesisStatus === 'ai' &&
+        normalizedData.aiGenerated
+      ) {
+        statusAnnouncement = `AI briefing ready. ${normalizedData.totalArticles} eligible stories from ${normalizedData.totalFeeds} feeds.`;
       } else {
-        statusAnnouncement = `Heuristic briefing ready (AI disabled). ${data.totalArticles} eligible stories from ${data.totalFeeds} feeds.`;
+        statusAnnouncement = `Heuristic briefing ready (AI disabled). ${normalizedData.totalArticles} eligible stories from ${normalizedData.totalFeeds} feeds.`;
       }
     } catch (err) {
       if (requestController.signal.aborted) return;
-      if (!requestTracker.isCurrent(currentRequest)) return;
+      if (
+        !requestTracker.isCurrent(currentRequest) ||
+        selectedDays !== requestedDays
+      ) {
+        return;
+      }
       const cached = await getCachedDigests(offlineScope(), 8).catch(() => []);
       if (
         requestController.signal.aborted ||
-        !requestTracker.isCurrent(currentRequest)
+        !requestTracker.isCurrent(currentRequest) ||
+        selectedDays !== requestedDays
       ) {
         return;
       }
@@ -435,7 +463,10 @@
     } finally {
       clearRequestTimeout();
       release();
-      if (requestTracker.isCurrent(currentRequest)) {
+      if (
+        requestTracker.isCurrent(currentRequest) &&
+        selectedDays === requestedDays
+      ) {
         loading = false;
         refreshing = false;
         hasLoaded = true;

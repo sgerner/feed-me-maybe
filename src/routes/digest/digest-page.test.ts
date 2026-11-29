@@ -674,6 +674,10 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
             });
           }
           if (thirtyAttempt === 2) {
+            // Mismatched-window response (7d payload returned for a 30d request) must not change selectedDays
+            return Promise.resolve(Response.json(staleSevenDayRefresh));
+          }
+          if (thirtyAttempt === 3) {
             return Promise.reject(new Error('Offline during 30-day retry'));
           }
           unmountRefreshSignal = init?.signal ?? undefined;
@@ -689,6 +693,21 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
         'Seven-day live briefing',
       );
     });
+
+    // Expand included stories pagination to page 2 on the 7-day window
+    const browseSevenButton = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.includes('Browse 65'));
+    browseSevenButton?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    const showMoreSevenButton = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.includes('Show 5 more'));
+    showMoreSevenButton?.dispatchEvent(
+      new ctx.Event('click', { bubbles: true }),
+    );
+    ctx.mod.flushSync();
+    expect(normalizedBodyText(ctx.document)).toContain('W7 Story 65');
 
     // Start an in-flight 7-day refresh, then immediately switch window to 30 days
     const refreshButton = ctx.document.querySelector(
@@ -731,6 +750,19 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
       'Network offline for 30-day window',
     );
 
+    // Attempt 2: even if a response resolves with windowDays=7 on a 30-day retry, selectedDays stays 30
+    const firstRetryButton = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Retry');
+    firstRetryButton?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('[role="alert"]')?.textContent).toBe(
+        'Failed to load the briefing for the selected window.',
+      );
+    });
+    ctx.mod.flushSync();
+    expect(getSelectedWindowLabel(ctx.document)).toBe('Past 30 days');
+
     // Seed a matching 30-day legacy cached briefing (missing inclusionCounts) and click Retry
     const legacyThirtyDayPayload = {
       ...buildDigestFixture({
@@ -765,6 +797,11 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
     ctx.mod.flushSync();
 
     expect(getSelectedWindowLabel(ctx.document)).toBe('Past 30 days');
+    // Included-story pagination was reset to page 1 (60 of 65 stories) across window switch + offline fallback
+    expect(normalizedBodyText(ctx.document)).toContain(
+      'Showing 60 of 65 stories',
+    );
+    expect(normalizedBodyText(ctx.document)).not.toContain('W30 Story 65');
 
     // Start an in-flight 30-day refresh and verify unmounting /digest aborts it immediately
     const postRecoveryRefreshButton = ctx.document.querySelector(

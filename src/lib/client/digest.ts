@@ -52,10 +52,14 @@ export function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
         : `${feed.title}-${index}`,
   }));
   const synthesisStatus = inferDigestSynthesisStatus(data);
+  const inclusionCounts = data.inclusionCounts || {
+    ...EMPTY_DIGEST_INCLUSION_COUNTS,
+  };
   if (data.briefing) {
     return {
       ...data,
       activeFeeds,
+      inclusionCounts,
       aiEnabled: Boolean(data.aiEnabled),
       aiGenerated: Boolean(data.aiGenerated),
       synthesisStatus,
@@ -75,9 +79,7 @@ export function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
       whatChanged: [],
       uncertainty: [],
     },
-    inclusionCounts: data.inclusionCounts || {
-      ...EMPTY_DIGEST_INCLUSION_COUNTS,
-    },
+    inclusionCounts,
     allArticles: data.allArticles || [],
     history: data.history || [],
     deduplicatedArticles: data.deduplicatedArticles || data.totalArticles,

@@ -288,7 +288,7 @@ describe('digest API query and timeout handling', () => {
     expect(body.allArticles).toHaveLength(1);
   });
 
-  it('coaleasces three concurrent refresh=1 API requests into one upstream LLM call and returns 499 on caller cancellation', async () => {
+  it('coalesces three concurrent refresh=1 API requests into one upstream LLM call and returns 499 on caller cancellation', async () => {
     const now = Date.now();
     await seedDigestFixtures(now);
 

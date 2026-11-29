@@ -188,13 +188,20 @@ describe('client digest helpers', () => {
       aiGenerated: false,
       synthesisStatus: undefined,
     } as unknown as WeeklyDigestResult;
+    const rawWithBriefingNoCounts = {
+      ...createEmptyDigest(1000),
+      inclusionCounts: undefined,
+    } as unknown as WeeklyDigestResult;
 
     const first = briefingFromLegacy(rawLegacy);
     const second = briefingFromLegacy(rawLegacy);
+    const withBriefing = briefingFromLegacy(rawWithBriefingNoCounts);
 
     expect(first.synthesisStatus).toBe('heuristic');
     expect(first.inclusionCounts.eligibleArticles).toBe(0);
     expect(first.deduplicatedArticles).toBe(4);
     expect(first.inclusionCounts).not.toBe(second.inclusionCounts);
+    expect(withBriefing.inclusionCounts.eligibleArticles).toBe(0);
+    expect(withBriefing.inclusionCounts).not.toBe(first.inclusionCounts);
   });
 });
