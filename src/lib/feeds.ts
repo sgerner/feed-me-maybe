@@ -1,4 +1,5 @@
 import { addToast } from '#lib/stores/toast.svelte.ts';
+import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 
 let syncRequest: Promise<boolean> | null = null;
@@ -36,6 +37,12 @@ export async function syncFeeds(options: { silent?: boolean } = {}) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ force: !silent }),
       });
+      if (res.status === 401) {
+        if (!silent) {
+          await redirectToLoginOnUnauthorized();
+        }
+        return false;
+      }
       if (res.ok && !silent) {
         addToast('Syncing feeds in background', 'success');
       }
@@ -63,6 +70,12 @@ export async function syncFeed(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ force: !silent }),
     });
+    if (res.status === 401) {
+      if (!silent) {
+        await redirectToLoginOnUnauthorized();
+      }
+      return false;
+    }
     if (!res.ok) {
       const errBody = (await res.json().catch(() => null)) as {
         error?: string;
@@ -210,12 +223,15 @@ export async function syncFeed(
           `/api/feeds/${encodeURIComponent(feedId)}/refresh?jobId=${encodeURIComponent(jobId)}`,
           {
             cache: 'no-store',
-            signal:
-              typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-                ? AbortSignal.timeout(10_000)
-                : undefined,
+            signal: AbortSignal.timeout(10_000),
           },
         );
+        if (poll.status === 401) {
+          if (!silent) {
+            await redirectToLoginOnUnauthorized();
+          }
+          return false;
+        }
         if (poll.status === 404) {
           if (!silent) addToast('Feed sync was cancelled', 'info');
           return false;
