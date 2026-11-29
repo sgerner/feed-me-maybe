@@ -15,13 +15,13 @@ export {
   enqueueOfflineMutation,
   getOfflineMutations,
   getOfflineSyncStatus,
-  installOfflineSync,
   notifyOfflineOutboxChanged,
   OFFLINE_OUTBOX_CHANGED_EVENT,
   replayOfflineMutations,
   retryBlockedOfflineMutations,
   retryUnauthorizedMutations,
 } from './outbox';
+export { installOfflineSync } from './sync';
 export { applyMutationToArticle, matchesOfflineVisibility } from './state';
 export type {
   OfflineArticle,

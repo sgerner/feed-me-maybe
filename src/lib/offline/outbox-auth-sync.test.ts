@@ -70,9 +70,9 @@ import {
   enqueueOfflineMutation,
   getOfflineMutations,
   getOfflineSyncStatus,
-  installOfflineSync,
   replayOfflineMutations,
 } from './outbox';
+import { installOfflineSync } from './sync';
 import { POST as postInteraction } from '../../routes/api/interactions/+server';
 
 describe('outbox mid-session 401 FIFO pause and auth resume', () => {

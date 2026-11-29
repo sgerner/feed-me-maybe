@@ -1007,34 +1007,47 @@ const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
 const READER_QUEUE_STORAGE_KEY = 'feed-me-maybe:reader-queue';
 const ARTICLE_LIST_SCROLL_KEY_PREFIX = 'feed-me-maybe:article-list-scroll:';
 
+interface WebStorageLike {
+  readonly length: number;
+  key(index: number): string | null;
+  removeItem(key: string): void;
+}
+
+interface BrowserStorageHost {
+  window?: {
+    dispatchEvent?: (event: Event) => boolean;
+  };
+  localStorage?: WebStorageLike;
+  sessionStorage?: WebStorageLike;
+}
+
 export function clearReaderWebStorage(): void {
-  if (
-    typeof window !== 'undefined' &&
-    typeof window.dispatchEvent === 'function'
-  ) {
-    window.dispatchEvent(new CustomEvent(OFFLINE_PRIVATE_DATA_CLEARED_EVENT));
+  const host = globalThis as unknown as BrowserStorageHost;
+  if (typeof host.window?.dispatchEvent === 'function') {
+    host.window.dispatchEvent(
+      new CustomEvent(OFFLINE_PRIVATE_DATA_CLEARED_EVENT),
+    );
   }
 
   try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem(READING_PROGRESS_STORAGE_KEY);
-    }
+    host.localStorage?.removeItem(READING_PROGRESS_STORAGE_KEY);
   } catch {
     // Ignore storage access errors in restricted contexts.
   }
 
   try {
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.removeItem(READER_QUEUE_STORAGE_KEY);
+    const sessionStore = host.sessionStorage;
+    if (sessionStore) {
+      sessionStore.removeItem(READER_QUEUE_STORAGE_KEY);
       const keysToRemove: string[] = [];
-      for (let index = 0; index < sessionStorage.length; index += 1) {
-        const key = sessionStorage.key(index);
+      for (let index = 0; index < sessionStore.length; index += 1) {
+        const key = sessionStore.key(index);
         if (key?.startsWith(ARTICLE_LIST_SCROLL_KEY_PREFIX)) {
           keysToRemove.push(key);
         }
       }
       for (const key of keysToRemove) {
-        sessionStorage.removeItem(key);
+        sessionStore.removeItem(key);
       }
     }
   } catch {
