@@ -1,0 +1,734 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseHTML } from 'linkedom';
+import { compile, preprocess } from 'svelte/compiler';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import {
+  hasShortcutModifiers,
+  isModalTargetOrOpen,
+} from '#lib/utils/keyboard-shortcuts.ts';
+
+type TestFeed = {
+  id: string;
+  url: string;
+  title?: string | null;
+  category?: string | null;
+  icon_url?: string | null;
+  enabled: boolean | number;
+  error_count: number;
+  last_fetch_status?: string | null;
+  last_fetch_at?: number | null;
+  last_error?: string | null;
+  poll_interval_mins?: number | null;
+  health_status?: string;
+  health_stale?: boolean;
+  unread_count: number;
+  saved_count?: number;
+  visible_count: number;
+  article_count: number;
+};
+
+type FeedsPageMocks = {
+  refreshAll: ReturnType<typeof vi.fn>;
+  fetchWithCsrf: ReturnType<typeof vi.fn>;
+  addToast: ReturnType<typeof vi.fn>;
+  openAddFeed: ReturnType<typeof vi.fn>;
+  hasShortcutModifiers: typeof hasShortcutModifiers;
+  isModalTargetOrOpen: typeof isModalTargetOrOpen;
+};
+
+declare global {
+  var __feedsPageTestMocks: FeedsPageMocks | undefined;
+}
+
+const repoRoot = process.cwd();
+let tempDir = '';
+let svelteClient: typeof import('svelte');
+let FeedsPageComponent: Parameters<typeof import('svelte').mount>[0];
+let resetActiveElement: () => void = () => {};
+
+function createDomEnvironment() {
+  const dom = parseHTML(
+    '<!doctype html><html><head></head><body><div id="app"></div></body></html>',
+  );
+  let activeEl: Element | null = dom.document.body;
+
+  resetActiveElement = () => {
+    activeEl = dom.document.body;
+  };
+
+  // Svelte 5 caches firstChild/nextSibling getters from Node.prototype, while
+  // linkedom defines them on ParentNode/ChildNode subclasses.
+  const nodeProto = dom.Node.prototype;
+  for (const prop of ['firstChild', 'nextSibling'] as const) {
+    const getterCache = new Map<object, (() => Node | null) | null>();
+    const resolveSubclassGetter = (
+      proto: object | null,
+    ): (() => Node | null) | null => {
+      let current = proto;
+      while (current && current !== nodeProto) {
+        const desc = Object.getOwnPropertyDescriptor(current, prop);
+        if (desc?.get) return desc.get;
+        current = Object.getPrototypeOf(current);
+      }
+      return null;
+    };
+
+    Object.defineProperty(nodeProto, prop, {
+      get(this: Node) {
+        const proto = Object.getPrototypeOf(this) as object | null;
+        if (!proto) return null;
+        let getter = getterCache.get(proto);
+        if (getter === undefined) {
+          getter = resolveSubclassGetter(proto);
+          getterCache.set(proto, getter);
+        }
+        return getter ? getter.call(this) : null;
+      },
+      configurable: true,
+    });
+  }
+
+  Object.defineProperty(dom.document, 'activeElement', {
+    get() {
+      return activeEl;
+    },
+    configurable: true,
+  });
+
+  const setActiveElement = (el: Element | null) => {
+    activeEl = el;
+  };
+
+  dom.HTMLElement.prototype.focus = function (this: HTMLElement) {
+    const isDisabled =
+      (this as unknown as { disabled?: boolean }).disabled === true ||
+      this.hasAttribute('disabled');
+    if (isDisabled || !this.isConnected) return;
+    setActiveElement(this);
+  };
+
+  dom.HTMLElement.prototype.blur = function (this: HTMLElement) {
+    if (activeEl === this) {
+      setActiveElement(dom.document.body);
+    }
+  };
+
+  // linkedom invokes bubbling listeners with `this` set to event.target rather
+  // than the registered EventTarget, whereas Svelte 5's delegated listener
+  // reads `this` as the delegation root.
+  const eventTargetProto = Object.getPrototypeOf(dom.Node.prototype) as {
+    addEventListener: typeof EventTarget.prototype.addEventListener;
+    removeEventListener: typeof EventTarget.prototype.removeEventListener;
+  };
+  const origAdd = eventTargetProto.addEventListener;
+  const origRemove = eventTargetProto.removeEventListener;
+  const boundListeners = new WeakMap<
+    object,
+    Map<string, WeakMap<EventListener, EventListener>>
+  >();
+
+  eventTargetProto.addEventListener = function (
+    this: EventTarget,
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ) {
+    if (typeof listener !== 'function') {
+      return origAdd.call(this, type, listener, options);
+    }
+    let byType = boundListeners.get(this);
+    if (!byType) {
+      byType = new Map();
+      boundListeners.set(this, byType);
+    }
+    let byFn = byType.get(type);
+    if (!byFn) {
+      byFn = new WeakMap();
+      byType.set(type, byFn);
+    }
+    let bound = byFn.get(listener);
+    if (!bound) {
+      bound = listener.bind(this);
+      byFn.set(listener, bound);
+    }
+    return origAdd.call(this, type, bound, options);
+  };
+
+  eventTargetProto.removeEventListener = function (
+    this: EventTarget,
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | EventListenerOptions,
+  ) {
+    if (typeof listener !== 'function') {
+      return origRemove.call(this, type, listener, options);
+    }
+    const bound =
+      boundListeners.get(this)?.get(type)?.get(listener) ?? listener;
+    return origRemove.call(this, type, bound, options);
+  };
+
+  if (
+    typeof (dom.Element.prototype as unknown as { animate?: unknown })
+      .animate !== 'function'
+  ) {
+    (dom.Element.prototype as unknown as { animate: unknown }).animate = () => {
+      const anim = {
+        onfinish: null as null | (() => void),
+        cancel() {},
+        finish() {
+          anim.onfinish?.();
+        },
+      };
+      queueMicrotask(() => anim.onfinish?.());
+      return anim;
+    };
+  }
+
+  return dom;
+}
+
+function stubDomGlobals(dom: ReturnType<typeof parseHTML>) {
+  class StubMediaElement {}
+  const globalsToStub: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.document,
+    navigator: dom.window.navigator ?? { userAgent: 'node' },
+    HTMLElement: dom.HTMLElement,
+    HTMLButtonElement: dom.HTMLButtonElement ?? dom.HTMLElement,
+    HTMLHeadingElement: dom.HTMLHeadingElement ?? dom.HTMLElement,
+    HTMLInputElement: dom.HTMLInputElement ?? dom.HTMLElement,
+    HTMLMediaElement:
+      (dom as unknown as { HTMLMediaElement?: unknown }).HTMLMediaElement ??
+      StubMediaElement,
+    Element: dom.Element,
+    Node: dom.Node,
+    Text: dom.Text,
+    Comment: dom.Comment,
+    DocumentFragment: dom.DocumentFragment,
+    Event: dom.Event,
+    CustomEvent: dom.CustomEvent,
+    KeyboardEvent: dom.KeyboardEvent ?? dom.Event,
+    MouseEvent: dom.MouseEvent ?? dom.Event,
+    MutationObserver: dom.MutationObserver,
+    requestAnimationFrame: (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) =>
+      clearTimeout(id),
+  };
+
+  for (const [key, value] of Object.entries(globalsToStub)) {
+    vi.stubGlobal(key, value);
+  }
+}
+
+function sampleFeeds(
+  overrides: Array<Partial<TestFeed> & Pick<TestFeed, 'id' | 'url'>> = [],
+): TestFeed[] {
+  const defaults: TestFeed[] = [
+    {
+      id: 'feed-1',
+      url: 'https://alpha.example.com/rss.xml',
+      title: 'Alpha News',
+      category: 'Tech',
+      enabled: 1,
+      error_count: 0,
+      health_status: 'healthy',
+      unread_count: 4,
+      saved_count: 0,
+      visible_count: 10,
+      article_count: 10,
+    },
+    {
+      id: 'feed-2',
+      url: 'https://beta.example.com/feed.xml',
+      title: 'Beta Dispatch',
+      category: 'Tech',
+      enabled: 1,
+      error_count: 0,
+      health_status: 'healthy',
+      unread_count: 2,
+      saved_count: 3,
+      visible_count: 8,
+      article_count: 8,
+    },
+  ];
+
+  if (overrides.length === 0) return defaults;
+  return overrides.map((item, idx) => ({
+    id: item.id,
+    url: item.url,
+    title: item.title ?? `Feed ${idx + 1}`,
+    category: item.category ?? 'Tech',
+    enabled: item.enabled ?? 1,
+    error_count: item.error_count ?? 0,
+    health_status: item.health_status ?? 'healthy',
+    unread_count: item.unread_count ?? 1,
+    saved_count: item.saved_count ?? 0,
+    visible_count: item.visible_count ?? 5,
+    article_count: item.article_count ?? 5,
+  }));
+}
+
+function findButtonByText(root: ParentNode, label: string): HTMLButtonElement {
+  const buttons = Array.from(root.querySelectorAll('button'));
+  const match = buttons.find(
+    (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === label,
+  );
+  if (!match) {
+    throw new Error(`Button with text "${label}" not found`);
+  }
+  return match as HTMLButtonElement;
+}
+
+function toggleCheckbox(input: HTMLInputElement, checked: boolean) {
+  input.checked = checked;
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function dispatchEscape(
+  target: EventTarget = document.activeElement ?? document.body,
+  extra: Partial<{
+    ctrlKey: boolean;
+    altKey: boolean;
+    metaKey: boolean;
+    shiftKey: boolean;
+  }> = {},
+) {
+  const event = new Event('keydown', {
+    bubbles: true,
+    cancelable: true,
+  }) as KeyboardEvent;
+  Object.assign(event, {
+    key: 'Escape',
+    shiftKey: extra.shiftKey ?? false,
+    ctrlKey: extra.ctrlKey ?? false,
+    altKey: extra.altKey ?? false,
+    metaKey: extra.metaKey ?? false,
+    isComposing: false,
+    repeat: false,
+  });
+  target.dispatchEvent(event);
+  return event;
+}
+
+describe('feeds page batch delete alertdialog accessibility', () => {
+  let dom: ReturnType<typeof parseHTML>;
+  let mountedInstance: Record<string, unknown> | null = null;
+  let mocks: FeedsPageMocks;
+
+  beforeAll(async () => {
+    dom = createDomEnvironment();
+    stubDomGlobals(dom);
+
+    const svelteClientUrl = pathToFileURL(
+      path.join(repoRoot, 'node_modules/svelte/src/index-client.js'),
+    ).href;
+    const svelteInternalClientUrl = pathToFileURL(
+      path.join(repoRoot, 'node_modules/svelte/src/internal/client/index.js'),
+    ).href;
+    const svelteInitOpsUrl = pathToFileURL(
+      path.join(
+        repoRoot,
+        'node_modules/svelte/src/internal/init-operations.js',
+      ),
+    ).href;
+    const svelteDiscloseUrl = pathToFileURL(
+      path.join(
+        repoRoot,
+        'node_modules/svelte/src/internal/disclose-version.js',
+      ),
+    ).href;
+    const svelteReactivityUrl = pathToFileURL(
+      path.join(repoRoot, 'node_modules/svelte/src/reactivity/index-client.js'),
+    ).href;
+
+    svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
+
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feeds-page-test-'));
+    const stubsPath = path.join(tempDir, 'stubs.mjs');
+    fs.writeFileSync(
+      stubsPath,
+      [
+        'export const fade = () => ({ duration: 0 });',
+        'export const fly = () => ({ duration: 0 });',
+        'export const refreshAll = (...args) => globalThis.__feedsPageTestMocks.refreshAll(...args);',
+        'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
+        'export const addToast = (...args) => globalThis.__feedsPageTestMocks.addToast(...args);',
+        'export const hasShortcutModifiers = (...args) => globalThis.__feedsPageTestMocks.hasShortcutModifiers(...args);',
+        'export const isModalTargetOrOpen = (...args) => globalThis.__feedsPageTestMocks.isModalTargetOrOpen(...args);',
+      ].join('\n'),
+      'utf8',
+    );
+    const stubsUrl = pathToFileURL(stubsPath).href;
+
+    const componentPath = path.join(repoRoot, 'src/routes/feeds/+page.svelte');
+    const rawSource = fs.readFileSync(componentPath, 'utf8');
+    const preprocessed = await preprocess(rawSource, vitePreprocess(), {
+      filename: componentPath,
+    });
+    const compiled = compile(preprocessed.code, {
+      filename: componentPath,
+      generate: 'client',
+    });
+
+    const rewrittenCode = compiled.js.code
+      .replace(
+        /from\s+['"]svelte\/internal\/init-operations['"]/g,
+        `from ${JSON.stringify(svelteInitOpsUrl)}`,
+      )
+      .replace(
+        /import\s+['"]svelte\/internal\/init-operations['"]/g,
+        `import ${JSON.stringify(svelteInitOpsUrl)}`,
+      )
+      .replace(
+        /import\s+['"]svelte\/internal\/disclose-version['"]/g,
+        `import ${JSON.stringify(svelteDiscloseUrl)}`,
+      )
+      .replace(
+        /from\s+['"]svelte\/internal\/client['"]/g,
+        `from ${JSON.stringify(svelteInternalClientUrl)}`,
+      )
+      .replace(
+        /from\s+['"]svelte['"]/g,
+        `from ${JSON.stringify(svelteClientUrl)}`,
+      )
+      .replace(
+        /from\s+['"]svelte\/reactivity['"]/g,
+        `from ${JSON.stringify(svelteReactivityUrl)}`,
+      )
+      .replace(
+        /from\s+['"]svelte\/transition['"]/g,
+        `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
+        /from\s+['"]\$app\/navigation['"]/g,
+        `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
+        /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
+        `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
+        /from\s+['"]#lib\/stores\/toast\.svelte\.ts['"]/g,
+        `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
+        /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,
+        `from ${JSON.stringify(stubsUrl)}`,
+      );
+
+    const compiledPath = path.join(tempDir, 'FeedsPage.mjs');
+    fs.writeFileSync(compiledPath, rewrittenCode, 'utf8');
+    const mod = (await import(pathToFileURL(compiledPath).href)) as {
+      default: Parameters<typeof import('svelte').mount>[0];
+    };
+    FeedsPageComponent = mod.default;
+  });
+
+  afterAll(() => {
+    if (tempDir) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+    globalThis.__feedsPageTestMocks = undefined;
+    vi.unstubAllGlobals();
+  });
+
+  beforeEach(() => {
+    stubDomGlobals(dom);
+    dom.document.head.innerHTML = '';
+    dom.document.body.innerHTML = '<div id="app"></div>';
+    resetActiveElement();
+    mocks = {
+      refreshAll: vi.fn().mockResolvedValue(undefined),
+      fetchWithCsrf: vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ updated: 1 }),
+      }),
+      addToast: vi.fn(),
+      openAddFeed: vi.fn(),
+      hasShortcutModifiers,
+      isModalTargetOrOpen,
+    };
+    globalThis.__feedsPageTestMocks = mocks;
+  });
+
+  afterEach(async () => {
+    if (mountedInstance) {
+      await svelteClient.unmount(mountedInstance);
+      mountedInstance = null;
+    }
+    vi.unstubAllGlobals();
+  });
+
+  function mountFeedsPage(feeds: TestFeed[] = sampleFeeds()) {
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: { data: { feeds, totalUnread: 6 } },
+      context: new Map([['openAddFeed', mocks.openAddFeed]]),
+    });
+    svelteClient.flushSync();
+    return target;
+  }
+
+  async function flushUi() {
+    svelteClient.flushSync();
+    for (let i = 0; i < 6; i++) {
+      await svelteClient.tick();
+      await Promise.resolve();
+    }
+    svelteClient.flushSync();
+  }
+
+  it('focuses Cancel on open and wires aria-labelledby and aria-describedby without bookmark warning when saved_count is 0', async () => {
+    const target = mountFeedsPage();
+
+    const alphaCheckbox = target.querySelector(
+      'input[aria-label="Select Alpha News"]',
+    ) as HTMLInputElement;
+    toggleCheckbox(alphaCheckbox, true);
+    await flushUi();
+
+    const deleteButton = findButtonByText(target, 'Delete');
+    deleteButton.focus();
+    expect(document.activeElement).toBe(deleteButton);
+
+    deleteButton.click();
+    await flushUi();
+
+    const alertdialog = target.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement | null;
+    expect(alertdialog).not.toBeNull();
+    expect(alertdialog?.hasAttribute('aria-label')).toBe(false);
+
+    const labelledBy = alertdialog?.getAttribute('aria-labelledby') ?? '';
+    expect(labelledBy).toBe('confirm-batch-delete-heading');
+    const headingEl = document.getElementById(labelledBy);
+    expect(headingEl?.tagName.toUpperCase()).toBe('H2');
+    expect(headingEl?.textContent?.trim()).toBe('Confirm feed deletion');
+
+    const describedByIds = (alertdialog?.getAttribute('aria-describedby') ?? '')
+      .split(/\s+/)
+      .filter(Boolean);
+    expect(describedByIds).toEqual(['confirm-batch-delete-description']);
+    expect(describedByIds).not.toContain(labelledBy);
+
+    const descriptionEl = document.getElementById(describedByIds[0]);
+    expect(descriptionEl?.textContent?.replace(/\s+/g, ' ').trim()).toContain(
+      'Delete 1 selected feed? All of their articles will be removed.',
+    );
+    expect(document.getElementById('confirm-batch-delete-warning')).toBeNull();
+
+    const cancelButton = findButtonByText(alertdialog!, 'Cancel');
+    expect(document.activeElement).toBe(cancelButton);
+  });
+
+  it('includes the saved-bookmark warning ID in aria-describedby when selectedSavedCount > 0', async () => {
+    const target = mountFeedsPage();
+
+    const selectShownButton = findButtonByText(target, 'Select shown');
+    selectShownButton.click();
+    await flushUi();
+
+    const deleteButton = findButtonByText(target, 'Delete');
+    deleteButton.click();
+    await flushUi();
+
+    const alertdialog = target.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement;
+    const describedByIds = (alertdialog.getAttribute('aria-describedby') ?? '')
+      .split(/\s+/)
+      .filter(Boolean);
+
+    expect(describedByIds).toEqual([
+      'confirm-batch-delete-description',
+      'confirm-batch-delete-warning',
+    ]);
+
+    for (const id of describedByIds) {
+      const node = document.getElementById(id);
+      expect(node).not.toBeNull();
+      expect(node?.textContent?.trim().length).toBeGreaterThan(0);
+    }
+
+    expect(
+      document
+        .getElementById('confirm-batch-delete-warning')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim(),
+    ).toContain(
+      'Warning: This will permanently delete 3 saved bookmarks stored in these feeds.',
+    );
+  });
+
+  it('restores focus to Delete when clicking Cancel or pressing Escape', async () => {
+    const target = mountFeedsPage();
+
+    const alphaCheckbox = target.querySelector(
+      'input[aria-label="Select Alpha News"]',
+    ) as HTMLInputElement;
+    toggleCheckbox(alphaCheckbox, true);
+    await flushUi();
+
+    const deleteButton = findButtonByText(target, 'Delete');
+    deleteButton.click();
+    await flushUi();
+
+    const cancelButton = findButtonByText(target, 'Cancel');
+    expect(document.activeElement).toBe(cancelButton);
+
+    // Dismiss via Cancel button
+    cancelButton.click();
+    await flushUi();
+
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(document.activeElement).toBe(deleteButton);
+
+    // Reopen and dismiss via Escape key
+    deleteButton.click();
+    await flushUi();
+    expect(target.querySelector('[role="alertdialog"]')).not.toBeNull();
+
+    const escapeEvent = dispatchEscape();
+    await flushUi();
+
+    expect(escapeEvent.defaultPrevented).toBe(true);
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(document.activeElement).toBe(deleteButton);
+  });
+
+  it('ignores Escape when an aria-modal or open dialog overlay is active or while batchPending is true', async () => {
+    const target = mountFeedsPage();
+
+    const alphaCheckbox = target.querySelector(
+      'input[aria-label="Select Alpha News"]',
+    ) as HTMLInputElement;
+    toggleCheckbox(alphaCheckbox, true);
+    await flushUi();
+
+    const deleteButton = findButtonByText(target, 'Delete');
+    deleteButton.click();
+    await flushUi();
+
+    // 1. Active aria-modal="true" overlay (e.g., Add Feed or KeyboardShortcuts)
+    const modalOverlay = document.createElement('div');
+    modalOverlay.setAttribute('role', 'dialog');
+    modalOverlay.setAttribute('aria-modal', 'true');
+    document.body.appendChild(modalOverlay);
+
+    const modalEscape = dispatchEscape(modalOverlay);
+    await flushUi();
+    expect(modalEscape.defaultPrevented).toBe(false);
+    expect(target.querySelector('[role="alertdialog"]')).not.toBeNull();
+    modalOverlay.remove();
+
+    // 2. Open native <dialog open> overlay (e.g., Offline article reader)
+    const nativeDialog = document.createElement('dialog');
+    nativeDialog.setAttribute('open', '');
+    document.body.appendChild(nativeDialog);
+
+    const dialogEscape = dispatchEscape(document.body);
+    await flushUi();
+    expect(dialogEscape.defaultPrevented).toBe(false);
+    expect(target.querySelector('[role="alertdialog"]')).not.toBeNull();
+    nativeDialog.remove();
+
+    // 3. While batchPending is true (e.g., an in-flight batch mutation)
+    let resolveFetch!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+
+    const enableButton = findButtonByText(target, 'Enable');
+    enableButton.click();
+    await flushUi();
+
+    // Even if Escape is pressed while batchPending is true, nothing throws or steals focus
+    const pendingEscape = dispatchEscape(document.body);
+    expect(pendingEscape.defaultPrevented).toBe(false);
+
+    resolveFetch({ ok: true, json: async () => ({ updated: 1 }) });
+    await flushUi();
+  });
+
+  it('moves focus to the Feeds heading when Confirm delete clears selectedIds and unmounts the bulk toolbar', async () => {
+    const target = mountFeedsPage();
+
+    const alphaCheckbox = target.querySelector(
+      'input[aria-label="Select Alpha News"]',
+    ) as HTMLInputElement;
+    toggleCheckbox(alphaCheckbox, true);
+    await flushUi();
+
+    const deleteButton = findButtonByText(target, 'Delete');
+    deleteButton.click();
+    await flushUi();
+
+    const confirmDeleteButton = findButtonByText(target, 'Confirm delete');
+    confirmDeleteButton.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/batch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ feedIds: ['feed-1'], action: 'delete' }),
+      }),
+    );
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(
+      target.querySelector('[role="region"][aria-label="Bulk feed actions"]'),
+    ).toBeNull();
+
+    const feedsHeading = document.getElementById('feeds-heading');
+    expect(feedsHeading).not.toBeNull();
+    expect(document.activeElement).toBe(feedsHeading);
+  });
+
+  it('restores focus to Delete when a batch delete request fails and keeps selection intact', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: false,
+      json: async () => ({ error: 'Server busy' }),
+    });
+
+    const target = mountFeedsPage();
+
+    const alphaCheckbox = target.querySelector(
+      'input[aria-label="Select Alpha News"]',
+    ) as HTMLInputElement;
+    toggleCheckbox(alphaCheckbox, true);
+    await flushUi();
+
+    const deleteButton = findButtonByText(target, 'Delete');
+    deleteButton.click();
+    await flushUi();
+
+    const confirmDeleteButton = findButtonByText(target, 'Confirm delete');
+    confirmDeleteButton.click();
+    await flushUi();
+
+    expect(mocks.addToast).toHaveBeenCalledWith('Server busy', 'error');
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(deleteButton.disabled).toBe(false);
+    expect(document.activeElement).toBe(deleteButton);
+  });
+});

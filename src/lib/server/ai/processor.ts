@@ -2,8 +2,12 @@ import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import { getConfiguredAiClient, isAiProcessingConfigured } from './runtime';
 import type { ArticleScore } from './types';
-import { hasArticleAnalysisText } from './prompts';
-import { parseJsonTextArray } from '#lib/server/normalization.ts';
+import {
+  hasArticleAnalysisText,
+  normalizeArticleAnalysisText,
+  type NormalizedArticleAnalysisText,
+} from './prompts';
+import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
   updateHeuristicScore,
@@ -14,6 +18,8 @@ import { isRankingProviderConfigured } from './jev';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 type ArticleAnalysisRow = {
+  feed_id: string;
+  guid: string | null;
   title: string;
   url: string;
   summary: string | null;
@@ -42,6 +48,11 @@ function shouldSkipArticleAnalysis(
 }
 
 type CachedAiMetadataRow = {
+  feed_id: string;
+  guid: string | null;
+  article_title: string | null;
+  article_summary: string | null;
+  article_content: string | null;
   summary: string | null;
   topics: string | null;
   entities: string | null;
@@ -137,16 +148,46 @@ function parseCachedStringArray(raw: string | null | undefined): string[] {
   return parseJsonTextArray(raw);
 }
 
+function hasConflictingSameFeedGuid(
+  article: Pick<ArticleAnalysisRow, 'feed_id' | 'guid'>,
+  candidate: Pick<CachedAiMetadataRow, 'feed_id' | 'guid'>,
+): boolean {
+  if (article.feed_id !== candidate.feed_id) return false;
+  const articleGuid = (article.guid || '').trim();
+  const candidateGuid = (candidate.guid || '').trim();
+  return Boolean(articleGuid && candidateGuid && articleGuid !== candidateGuid);
+}
+
+function isEquivalentAnalysisText(
+  left: NormalizedArticleAnalysisText,
+  right: NormalizedArticleAnalysisText,
+): boolean {
+  return (
+    left.title === right.title &&
+    left.summary === right.summary &&
+    left.content === right.content
+  );
+}
+
 function findReusableAnalysis(
   articleId: string,
   article: ArticleAnalysisRow,
 ): Partial<ArticleScore> | null {
   const db = getDb();
-  const hasContentMatch = (article.content || '').trim().length > 100;
-  const cached = db
+  const strippedTitle = stripHtml(article.title || '');
+  const strippedContent = stripHtml(article.content || '');
+  const hasContentMatch = strippedContent.length > 100;
+  const targetText = normalizeArticleAnalysisText(article);
+  const articleUrl = article.url || '';
+
+  const candidates = db
     .prepare(
       `
-        SELECT am.summary, am.topics, am.entities, am.content_type,
+        SELECT a.feed_id, a.guid,
+               a.title AS article_title,
+               a.summary AS article_summary,
+               a.content AS article_content,
+               am.summary, am.topics, am.entities, am.content_type,
                am.ai_relevance_score, am.novelty_score, am.quality_score,
                am.likely_user_interest, am.signals, am.explanation
         FROM article_ai_metadata am
@@ -154,38 +195,50 @@ function findReusableAnalysis(
         WHERE a.id != ?
           AND am.analysis_status = 'ready'
           AND (
-            a.url = ?
+            (? != '' AND a.url = ?)
             OR (
               ? = 1
-              AND LOWER(TRIM(a.title)) = LOWER(TRIM(?))
-              AND a.content = ?
+              AND LOWER(SUBSTR(strip_html(a.title), 1, 239)) = LOWER(SUBSTR(?, 1, 239))
             )
           )
         ORDER BY am.processed_at DESC, am.created_at DESC
-        LIMIT 1
       `,
     )
-    .get(
+    .all(
       articleId,
-      article.url,
+      articleUrl,
+      articleUrl,
       hasContentMatch ? 1 : 0,
-      article.title || '',
-      article.content || '',
-    ) as CachedAiMetadataRow | undefined;
-  if (!cached) return null;
+      strippedTitle,
+    ) as CachedAiMetadataRow[];
 
-  return {
-    summary: cached.summary || '',
-    topics: parseCachedStringArray(cached.topics),
-    entities: parseCachedStringArray(cached.entities),
-    contentType: cached.content_type || '',
-    relevanceScore: clampScore(cached.ai_relevance_score),
-    noveltyScore: clampScore(cached.novelty_score),
-    qualityScore: clampScore(cached.quality_score),
-    likelyUserInterest: cached.likely_user_interest || '',
-    signals: parseCachedStringArray(cached.signals),
-    explanation: cached.explanation || '',
-  };
+  for (const cached of candidates) {
+    if (hasConflictingSameFeedGuid(article, cached)) continue;
+    const candidateText = normalizeArticleAnalysisText({
+      title: cached.article_title,
+      summary: cached.article_summary,
+      content: cached.article_content,
+    });
+    if (!isEquivalentAnalysisText(targetText, candidateText)) continue;
+
+    const reusable: Partial<ArticleScore> = {
+      summary: cached.summary || '',
+      topics: parseCachedStringArray(cached.topics),
+      entities: parseCachedStringArray(cached.entities),
+      contentType: cached.content_type || '',
+      relevanceScore: clampScore(cached.ai_relevance_score),
+      noveltyScore: clampScore(cached.novelty_score),
+      qualityScore: clampScore(cached.quality_score),
+      likelyUserInterest: cached.likely_user_interest || '',
+      signals: parseCachedStringArray(cached.signals),
+      explanation: cached.explanation || '',
+    };
+    if (hasMeaningfulAnalysis(reusable)) {
+      return reusable;
+    }
+  }
+
+  return null;
 }
 
 export async function processArticle(
@@ -197,8 +250,8 @@ export async function processArticle(
 
   const selectArticle = db.prepare(
     `
-    SELECT a.title, a.url, a.summary, a.content, a.author, a.categories,
-           a.published_at, a.hidden, a.rejected, a.thumbs_down,
+    SELECT a.feed_id, a.guid, a.title, a.url, a.summary, a.content, a.author,
+           a.categories, a.published_at, a.hidden, a.rejected, a.thumbs_down,
            a.cleared_at, f.enabled AS feed_enabled
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
