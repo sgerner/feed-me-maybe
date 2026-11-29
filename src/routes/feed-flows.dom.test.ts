@@ -43,6 +43,8 @@ vi.mock('#lib/client/csrf.ts', () => ({
   fetchWithCsrf: csrfMocks.fetchWithCsrf,
 }));
 vi.mock('#lib/feeds.ts', () => ({
+  importOpmlWithToasts: vi.fn(),
+  openOpmlImportPicker: vi.fn(),
   syncFeeds: vi.fn(async () => undefined),
   syncFeed: vi.fn(async () => 'completed'),
 }));
