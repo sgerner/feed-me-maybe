@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, tick } from 'svelte';
+  import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import {
     FEED_DISCOVERY_TIMEOUT_MS,
     fetchWithCsrf,
@@ -137,6 +138,11 @@
         signal: controller.signal,
         timeoutMs: FEED_DISCOVERY_TIMEOUT_MS,
       });
+
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
 
       const payload = (await response.json().catch(() => null)) as {
         error?: string;
