@@ -8,6 +8,7 @@ import {
 } from '#lib/server/feed-management.ts';
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
+import { coerceText } from '#lib/server/normalization.ts';
 import { validateCssSelector } from '#lib/server/archive.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import { isRedditUrl } from '#lib/server/sources/reddit.ts';
@@ -264,14 +265,15 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         if (discovered.sourceType === 'rss') {
           updates.push('description = ?', 'site_url = ?', 'icon_url = ?');
           values.push(
-            discovered.fetchResult.description ?? '',
+            coerceText(discovered.fetchResult.description),
             discovered.fetchResult.link ?? '',
             discovered.fetchResult.imageUrl ?? '',
           );
         }
-        if (!nextCustomTitle && discovered.fetchResult.title) {
+        const discoveredTitle = coerceText(discovered.fetchResult.title);
+        if (!nextCustomTitle && discoveredTitle) {
           updates.push('title = ?');
-          values.push(discovered.fetchResult.title);
+          values.push(discoveredTitle);
         }
       }
       if (urlChanged) {
