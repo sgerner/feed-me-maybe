@@ -1,4 +1,5 @@
 import { addToast } from '#lib/stores/toast.svelte.ts';
+import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 
 let syncRequest: Promise<boolean> | null = null;
@@ -62,6 +63,11 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ opml: text }),
       });
+
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
 
       if (!response.ok) {
         const errorBody = (await response.json().catch(() => null)) as {
@@ -158,6 +164,12 @@ export async function syncFeeds(options: { silent?: boolean } = {}) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ force: !silent }),
       });
+      if (res.status === 401) {
+        if (!silent) {
+          await redirectToLoginOnUnauthorized();
+        }
+        return false;
+      }
       if (res.ok && !silent) {
         addToast('Syncing feeds in background', 'success');
       }
@@ -185,6 +197,12 @@ export async function syncFeed(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ force: !silent }),
     });
+    if (res.status === 401) {
+      if (!silent) {
+        await redirectToLoginOnUnauthorized();
+      }
+      return false;
+    }
     if (!res.ok) throw new Error('Feed sync request failed');
     if (silent) return 'pending';
     const queued = (await res.json()) as {
@@ -225,12 +243,15 @@ export async function syncFeed(
           `/api/feeds/${encodeURIComponent(feedId)}/refresh?jobId=${encodeURIComponent(jobId)}`,
           {
             cache: 'no-store',
-            signal:
-              typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-                ? AbortSignal.timeout(10_000)
-                : undefined,
+            signal: AbortSignal.timeout(10_000),
           },
         );
+        if (poll.status === 401) {
+          if (!silent) {
+            await redirectToLoginOnUnauthorized();
+          }
+          return false;
+        }
         if (!poll.ok) break;
         const detail = (await poll.json()) as {
           job?: { status?: string; scheduledAt?: number | null } | null;

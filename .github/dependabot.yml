@@ -9,8 +9,19 @@ updates:
     groups:
       npm-production:
         dependency-type: production
+        update-types:
+          - minor
+          - patch
       npm-development:
         dependency-type: development
+        update-types:
+          - minor
+          - patch
+    # Ignore TypeScript 7+ until @typescript-eslint/parser and svelte-check add support
+    ignore:
+      - dependency-name: typescript
+        versions:
+          - '>= 7.0.0'
 
   - package-ecosystem: pip
     directory: /
@@ -22,6 +33,9 @@ updates:
       python-dependencies:
         patterns:
           - '*'
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: github-actions
     directory: /
@@ -33,6 +47,9 @@ updates:
       github-actions:
         patterns:
           - '*'
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: docker
     directory: /
@@ -44,3 +61,6 @@ updates:
       docker:
         patterns:
           - '*'
+        update-types:
+          - minor
+          - patch
