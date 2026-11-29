@@ -2,6 +2,7 @@
   import { onMount, untrack } from 'svelte';
   import { page as pageStore } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
     cacheHistoryArticles,
     getCachedHistoryArticles,
@@ -109,22 +110,17 @@
 </svelte:head>
 
 <div class="mx-auto max-w-7xl">
-  <div
-    class="mb-3 flex flex-col gap-2 md:mb-6 md:flex-row md:items-end md:justify-between"
+  <StreamHeader
+    eyebrow="Reading history"
+    title="History"
+    subtitle={`${historyCount} read ${historyCount === 1 ? 'story' : 'stories'}.`}
   >
-    <div>
-      <p class="eyebrow text-primary-300">Reading history</p>
-      <h1 class="section-title">History</h1>
-      <p class="section-subtitle">
-        {historyCount} read {historyCount === 1 ? 'story' : 'stories'}.
-      </p>
-    </div>
-    <div class="flex flex-wrap items-center gap-2">
+    {#snippet actions()}
       <a href="/search?q=is%3Aread" class="btn preset-tonal no-underline"
         >Search read</a
       >
-    </div>
-  </div>
+    {/snippet}
+  </StreamHeader>
 
   <ArticleList
     bind:articles
