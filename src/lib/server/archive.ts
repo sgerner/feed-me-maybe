@@ -84,12 +84,231 @@ async function fetchPage(
   }
 }
 
+const MAX_ROOT_HTML_TAG_LENGTH = 4096;
+
+function isHtmlWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\f';
+}
+
+function findRootHtmlTagStart(html: string): number {
+  let i = html.charCodeAt(0) === 0xfeff ? 1 : 0;
+
+  while (i < html.length) {
+    while (i < html.length && isHtmlWhitespace(html[i])) {
+      i++;
+    }
+    if (i >= html.length) {
+      return -1;
+    }
+
+    if (html.startsWith('<!--', i)) {
+      const commentEnd = html.indexOf('-->', i + 4);
+      if (commentEnd === -1) {
+        return -1;
+      }
+      i = commentEnd + 3;
+      continue;
+    }
+
+    if (html.startsWith('<?', i)) {
+      const piEnd = html.indexOf('?>', i + 2);
+      if (piEnd === -1) {
+        return -1;
+      }
+      i = piEnd + 2;
+      continue;
+    }
+
+    if (html.slice(i, i + 9).toLowerCase() === '<!doctype') {
+      const next = html[i + 9];
+      if (next === '>' || (next !== undefined && isHtmlWhitespace(next))) {
+        const doctypeEnd = html.indexOf('>', i + 9);
+        if (doctypeEnd === -1) {
+          return -1;
+        }
+        i = doctypeEnd + 1;
+        continue;
+      }
+      return -1;
+    }
+
+    if (html.slice(i, i + 5).toLowerCase() !== '<html') {
+      return -1;
+    }
+    const boundary = html[i + 5];
+    if (
+      boundary === '>' ||
+      boundary === '/' ||
+      (boundary !== undefined && isHtmlWhitespace(boundary))
+    ) {
+      return i;
+    }
+    return -1;
+  }
+
+  return -1;
+}
+
+function matchesBackgroundColorValue(
+  rawValue: string,
+  normalizedExpected: string,
+): boolean {
+  const value = rawValue.trim().toLowerCase();
+  if (!value.startsWith(normalizedExpected)) {
+    return false;
+  }
+  const remainder = value.slice(normalizedExpected.length).trim();
+  if (!remainder) {
+    return true;
+  }
+  return remainder.startsWith('!') && remainder.slice(1).trim() === 'important';
+}
+
+function styleHasBackgroundColor(
+  styleValue: string,
+  expectedColor: string,
+): boolean {
+  const normalizedExpected = expectedColor.trim().toLowerCase();
+  let quote: '"' | "'" | null = null;
+  let parenDepth = 0;
+  let declStart = 0;
+
+  for (let i = 0; i <= styleValue.length; i++) {
+    const ch = i < styleValue.length ? styleValue[i] : ';';
+    if (i < styleValue.length) {
+      if (ch === '\\' && i + 1 < styleValue.length) {
+        i++;
+        continue;
+      }
+      if (quote) {
+        if (ch === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === '(') {
+        parenDepth++;
+        continue;
+      }
+      if (ch === ')' && parenDepth > 0) {
+        parenDepth--;
+        continue;
+      }
+    }
+
+    if (ch === ';' && !quote && parenDepth === 0) {
+      const declaration = styleValue.slice(declStart, i);
+      declStart = i + 1;
+      const colonIndex = declaration.indexOf(':');
+      if (colonIndex === -1) {
+        continue;
+      }
+      const prop = declaration.slice(0, colonIndex).trim().toLowerCase();
+      if (prop !== 'background-color') {
+        continue;
+      }
+      if (
+        matchesBackgroundColorValue(
+          declaration.slice(colonIndex + 1),
+          normalizedExpected,
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+export function hasRootHtmlBackgroundColor(
+  html: string,
+  expectedColor: string,
+): boolean {
+  const tagStart = findRootHtmlTagStart(html);
+  if (tagStart === -1) {
+    return false;
+  }
+
+  const tagSlice = html.slice(tagStart, tagStart + MAX_ROOT_HTML_TAG_LENGTH);
+  const tagEnd = tagSlice.indexOf('>');
+  if (tagEnd === -1 || tagEnd <= 5) {
+    return false;
+  }
+
+  let pos = 5;
+  while (pos < tagEnd) {
+    while (
+      pos < tagEnd &&
+      (isHtmlWhitespace(tagSlice[pos]) || tagSlice[pos] === '/')
+    ) {
+      pos++;
+    }
+    if (pos >= tagEnd) {
+      break;
+    }
+
+    const nameStart = pos;
+    while (
+      pos < tagEnd &&
+      !isHtmlWhitespace(tagSlice[pos]) &&
+      tagSlice[pos] !== '=' &&
+      tagSlice[pos] !== '/'
+    ) {
+      pos++;
+    }
+    const attrName = tagSlice.slice(nameStart, pos).toLowerCase();
+
+    while (pos < tagEnd && isHtmlWhitespace(tagSlice[pos])) {
+      pos++;
+    }
+
+    if (pos >= tagEnd || tagSlice[pos] !== '=') {
+      continue;
+    }
+    pos++;
+
+    while (pos < tagEnd && isHtmlWhitespace(tagSlice[pos])) {
+      pos++;
+    }
+    if (pos >= tagEnd) {
+      return false;
+    }
+
+    let attrValue: string;
+    const quote = tagSlice[pos];
+    if (quote === '"' || quote === "'") {
+      pos++;
+      const closeQuote = tagSlice.indexOf(quote, pos);
+      if (closeQuote === -1 || closeQuote > tagEnd) {
+        return false;
+      }
+      attrValue = tagSlice.slice(pos, closeQuote);
+      pos = closeQuote + 1;
+    } else {
+      const valueStart = pos;
+      while (pos < tagEnd && !isHtmlWhitespace(tagSlice[pos])) {
+        pos++;
+      }
+      attrValue = tagSlice.slice(valueStart, pos);
+    }
+
+    if (attrName === 'style') {
+      return styleHasBackgroundColor(attrValue, expectedColor);
+    }
+  }
+
+  return false;
+}
+
 export function isCloudflareChallenge(html: string): boolean {
   // Actual archive snapshots have <html style="background-color:#EEEEEE">
   // Challenge pages have plain <html> with challenge text
-  const hasSnapshotStyle =
-    /<html\b[^>]*style="[^"]*background-color\s*:\s*#EEEEEE[^"]*"/i.test(html);
-  if (hasSnapshotStyle) {
+  if (hasRootHtmlBackgroundColor(html, '#EEEEEE')) {
     return false;
   }
 
@@ -139,17 +358,13 @@ export function isJinaErrorPayload(text: string): boolean {
   return false;
 }
 
-function isArchiveSnapshotPage(html: string): boolean {
-  return /<html\b[^>]*style="[^"]*background-color\s*:\s*#EEEEEE[^"]*"/i.test(
-    html,
-  );
+export function isArchiveSnapshotPage(html: string): boolean {
+  return hasRootHtmlBackgroundColor(html, '#EEEEEE');
 }
 
-function isArchiveSearchPage(html: string): boolean {
+export function isArchiveSearchPage(html: string): boolean {
   // Search results pages have the yellow/beige background
-  return /<html\b[^>]*style="[^"]*background-color\s*:\s*#FFFAE1[^"]*"/i.test(
-    html,
-  );
+  return hasRootHtmlBackgroundColor(html, '#FFFAE1');
 }
 
 function extractSnapshotIdsFromSearchPage(
