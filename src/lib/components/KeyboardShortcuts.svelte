@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { fade, fly } from 'svelte/transition';
+  import ModalHeader from '#lib/components/ModalHeader.svelte';
+  import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
     getSingleKeyShortcutsEnabled,
     SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
@@ -10,7 +12,6 @@
   let { open = $bindable(false), reader = false } = $props();
   let dialogEl = $state<HTMLDivElement | null>(null);
   let singleKeyShortcutsEnabled = $state(true);
-  let previouslyFocused: HTMLElement | null = null;
 
   type ShortcutSection = {
     title: string;
@@ -104,58 +105,14 @@
   $effect(() => {
     if (!open) return;
 
-    previouslyFocused = document.activeElement as HTMLElement | null;
-    requestAnimationFrame(() => dialogEl?.focus());
-
-    const handleKeydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
+    return attachFocusTrap({
+      container: () => dialogEl,
+      initialFocus: 'container',
+      initialFocusTiming: 'raf',
+      onEscape: () => {
         open = false;
-        return;
-      }
-
-      if (event.key !== 'Tab' || !dialogEl) return;
-
-      const focusableElements = Array.from(
-        dialogEl.querySelectorAll<HTMLElement>(
-          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((element) => element.getClientRects().length > 0);
-
-      if (focusableElements.length === 0) {
-        event.preventDefault();
-        dialogEl.focus();
-        return;
-      }
-
-      const first = focusableElements[0];
-      const last = focusableElements[focusableElements.length - 1];
-      const activeElement = document.activeElement;
-
-      if (!dialogEl.contains(activeElement)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      } else if (
-        event.shiftKey &&
-        (activeElement === first || activeElement === dialogEl)
-      ) {
-        event.preventDefault();
-        last.focus();
-      } else if (
-        !event.shiftKey &&
-        (activeElement === last || activeElement === dialogEl)
-      ) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener('keydown', handleKeydown);
-
-    return () => {
-      document.removeEventListener('keydown', handleKeydown);
-      previouslyFocused?.focus?.();
-      previouslyFocused = null;
-    };
+      },
+    });
   });
 </script>
 
@@ -177,26 +134,12 @@
       aria-labelledby="keyboard-shortcuts-title"
       tabindex="-1"
     >
-      <div class="mb-6 flex items-center justify-between">
-        <h3 id="keyboard-shortcuts-title" class="text-lg font-bold">
-          Keyboard Shortcuts
-        </h3>
-        <button
-          class="btn-icon"
-          onclick={() => (open = false)}
-          aria-label="Close"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="20"
-            height="20"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"><path d="M18 6 6 18M6 6l12 12" /></svg
-          >
-        </button>
-      </div>
+      <ModalHeader
+        id="keyboard-shortcuts-title"
+        title="Keyboard Shortcuts"
+        spacingClass="mb-6"
+        onClose={() => (open = false)}
+      />
 
       <label
         class="mb-5 flex cursor-pointer items-start gap-3 border-b border-white/10 pb-5"
