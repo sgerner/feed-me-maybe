@@ -103,6 +103,7 @@ export default [
       'src/lib/feeds.ts',
       'src/lib/utils/disclosure-menu.ts',
       'src/lib/utils/keyboard-shortcuts.ts',
+      'src/lib/utils/sidebar-state.ts',
       'src/lib/offline/sync.ts',
       'src/lib/offline/index.ts',
       'src/routes/**/+page.ts',
