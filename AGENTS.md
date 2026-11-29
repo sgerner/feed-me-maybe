@@ -69,9 +69,9 @@ npm run build:worker
 
 ### Command Reference (`jobs.verify`)
 
-- `npm run lint` — Prettier formatting check (`prettier --check .`) and runtime-scoped ESLint (`eslint .`). Use `npm run format` to auto-format Markdown, YAML, JSON, Svelte, and TypeScript files.
+- `npm run lint` — Prettier formatting check (`prettier --check .`) and runtime-scoped ESLint (`eslint --max-warnings=0 .`, fails on warnings). Use `npm run format` to auto-format Markdown, YAML, JSON, Svelte, and TypeScript files.
 - `npm run lint:python` — Ruff lint checks on `scripts/`.
-- `npm run check` — `svelte-kit sync`, `svelte-check`, and `tsc` across `tsconfig.sw.json`, `tsconfig.scripts.json`, and `tsconfig.worker.json`.
+- `npm run check` — `svelte-kit sync`, `svelte-check --fail-on-warnings`, and `tsc` across `tsconfig.sw.json`, `tsconfig.scripts.json`, and `tsconfig.worker.json`.
 - `npm run check:python` — `mypy` static type checks on `scripts/`.
 - `npm run db:generate && npm run db:migrate` — Verifies Drizzle schema generation against the scratch database (`data/drizzle-scratch.db`).
 - `npm test` — Runs Vitest (`npm run test:unit`, including `reddit-proxy` in `workerd`) and Python `unittest` (`npm run test:python`).
