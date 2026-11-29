@@ -54,6 +54,18 @@ export type ReaderQueue = {
   pagination?: ReaderQueuePagination | null;
 };
 
+export function isActiveArticleReaderPage(
+  pageState:
+    | {
+        route?: { id?: string | null } | null;
+        error?: unknown;
+      }
+    | null
+    | undefined,
+): boolean {
+  return pageState?.route?.id === '/articles/[id]' && !pageState.error;
+}
+
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
