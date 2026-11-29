@@ -1,0 +1,9 @@
+{
+  "extends": "$app/tsconfig/service-worker",
+  "compilerOptions": {
+    "strict": true,
+    "erasableSyntaxOnly": true,
+    "types": []
+  },
+  "include": ["src/sw.ts"]
+}
