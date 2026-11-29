@@ -1383,7 +1383,31 @@ export function cancelQueuedArticleWorkForFeeds(
 ): number {
   if (feedIds.length === 0) return 0;
   const now = Date.now();
-  const placeholders = feedIds.map(() => '?').join(', ');
+  const serializedFeedIds = JSON.stringify(feedIds);
+  db.prepare(
+    `
+      UPDATE article_ai_metadata
+      SET analysis_status = 'skipped',
+          analysis_error = '',
+          processed_at = COALESCE(processed_at, ?)
+      WHERE analysis_status = 'failed'
+        AND article_id IN (
+          SELECT CASE WHEN json_valid(j.payload) = 1
+                      THEN json_extract(j.payload, '$.articleId') END
+          FROM jobs j
+          WHERE j.status = 'queued'
+            AND j.type = ?
+            AND json_valid(j.payload) = 1
+            AND (
+              json_extract(j.payload, '$.feedId') IN (SELECT value FROM json_each(?))
+              OR json_extract(j.payload, '$.articleId') IN (
+                SELECT id FROM articles
+                WHERE feed_id IN (SELECT value FROM json_each(?))
+              )
+            )
+        )
+    `,
+  ).run(now, AI_PROCESS_JOB_TYPE, serializedFeedIds, serializedFeedIds);
   const jobResult = db
     .prepare(
       `
@@ -1392,9 +1416,10 @@ export function cancelQueuedArticleWorkForFeeds(
           AND type IN (?, ?, ?)
           AND json_valid(payload) = 1
           AND (
-            json_extract(payload, '$.feedId') IN (${placeholders})
+            json_extract(payload, '$.feedId') IN (SELECT value FROM json_each(?))
             OR json_extract(payload, '$.articleId') IN (
-              SELECT id FROM articles WHERE feed_id IN (${placeholders})
+              SELECT id FROM articles
+              WHERE feed_id IN (SELECT value FROM json_each(?))
             )
           )
       `,
@@ -1403,8 +1428,8 @@ export function cancelQueuedArticleWorkForFeeds(
       ARTICLE_CRAWL_JOB_TYPE,
       AI_PROCESS_JOB_TYPE,
       JEV_PROCESS_JOB_TYPE,
-      ...feedIds,
-      ...feedIds,
+      serializedFeedIds,
+      serializedFeedIds,
     );
   db.prepare(
     `
@@ -1414,7 +1439,8 @@ export function cancelQueuedArticleWorkForFeeds(
           processed_at = COALESCE(processed_at, ?)
       WHERE analysis_status = 'pending'
         AND article_id IN (
-          SELECT id FROM articles WHERE feed_id IN (${placeholders})
+          SELECT id FROM articles
+          WHERE feed_id IN (SELECT value FROM json_each(?))
         )
         AND NOT EXISTS (
           SELECT 1 FROM jobs active_ai
@@ -1424,17 +1450,18 @@ export function cancelQueuedArticleWorkForFeeds(
                      THEN json_extract(active_ai.payload, '$.articleId') END = article_ai_metadata.article_id
         )
     `,
-  ).run(now, ...feedIds, AI_PROCESS_JOB_TYPE);
+  ).run(now, serializedFeedIds, AI_PROCESS_JOB_TYPE);
   const refreshResult = db
     .prepare(
       `
         DELETE FROM ranking_refresh_queue
         WHERE article_id IN (
-          SELECT id FROM articles WHERE feed_id IN (${placeholders})
+          SELECT id FROM articles
+          WHERE feed_id IN (SELECT value FROM json_each(?))
         )
       `,
     )
-    .run(...feedIds);
+    .run(serializedFeedIds);
   return jobResult.changes + refreshResult.changes;
 }
 
@@ -1839,12 +1866,13 @@ function completeJob(
 }
 
 class FeedJobError extends Error {
-  constructor(
-    message: string,
-    readonly permanent = false,
-    readonly retryAt?: number,
-  ) {
+  readonly permanent: boolean;
+  readonly retryAt?: number;
+
+  constructor(message: string, permanent = false, retryAt?: number) {
     super(message);
+    this.permanent = permanent;
+    this.retryAt = retryAt;
   }
 }
 
@@ -2206,12 +2234,19 @@ async function executeJob(
     if (!isRankingProviderConfigured()) {
       throw new Error('Selected ranking provider is not configured');
     }
-    const { processJevArticle } = await import('#lib/server/ai/jev.ts');
-    const telemetry = await processJevArticle(articleId);
+    const jevModule = await import('#lib/server/ai/jev.ts');
+    const telemetry = await jevModule.processJevArticle(articleId);
+    const feedbackState =
+      telemetry &&
+      'getArticleScoredFeedbackState' in jevModule &&
+      typeof jevModule.getArticleScoredFeedbackState === 'function'
+        ? jevModule.getArticleScoredFeedbackState(articleId)
+        : null;
     return {
       articleId,
       processed: true,
       ...(telemetry && typeof telemetry === 'object' ? telemetry : {}),
+      ...(feedbackState ?? {}),
     };
   }
 
