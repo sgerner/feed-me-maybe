@@ -313,6 +313,16 @@ describe('createOverflowMenuDismissalGuard', () => {
     );
     expect(openMenu.open).toBe(true);
     expect(guard.isArmed()).toBe(false);
+
+    // Tapping a peer closed [data-article-overflow] trigger closes the open menu
+    // without arming click suppression so the peer menu opens on the first tap.
+    const peerTriggerTarget = makeTarget(['[data-article-overflow]']);
+    expect(
+      guard.handlePointerDown({ target: peerTriggerTarget }, [openMenu]),
+    ).toBe(true);
+    expect(openMenu.open).toBe(false);
+    expect(guard.isArmed()).toBe(false);
+    expect(guard.shouldSuppressClick({})).toBe(false);
   });
 
   it('clears armed click suppression on pointercancel or after timeout', () => {

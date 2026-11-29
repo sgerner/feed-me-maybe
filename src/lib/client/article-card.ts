@@ -276,6 +276,10 @@ export function createOverflowMenuDismissalGuard(
     return matchesClosest(target, OPEN_OVERFLOW_SELECTOR);
   }
 
+  function isInsideAnyOverflowMenu(target: unknown): boolean {
+    return matchesClosest(target, '[data-article-overflow]');
+  }
+
   function handlePointerDown(
     event: { target?: unknown },
     openMenus: Iterable<DetailsElementLike>,
@@ -289,6 +293,12 @@ export function createOverflowMenuDismissalGuard(
     for (const menu of activeMenus) {
       menu.open = false;
     }
+
+    if (isInsideAnyOverflowMenu(event.target)) {
+      reset();
+      return true;
+    }
+
     scheduleExpiry(suppressTimeoutMs);
     return true;
   }
