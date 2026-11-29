@@ -13,6 +13,7 @@
   import type { OfflineJsonValue } from '#lib/offline/index.ts';
   import { formatContent } from '#lib/utils/format.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import LoadingState from '#lib/components/LoadingState.svelte';
   import {
     buildReaderArticleHref,
     deduplicateArticleIds,
@@ -586,7 +587,11 @@
 
 <div class="mx-auto max-w-6xl pb-12" aria-busy={refreshing || loading}>
   {#if loading && !hasLoaded}
-    <div class="space-y-6" aria-busy="true" aria-label="Loading briefing">
+    <LoadingState
+      label="Loading briefing"
+      announce={false}
+      contentClass="space-y-6"
+    >
       <div class="animate-pulse space-y-3 pt-2">
         <div class="h-3 w-32 rounded-full bg-surface-200/15"></div>
         <div class="h-10 w-3/4 rounded-sm bg-surface-200/15"></div>
@@ -602,7 +607,7 @@
             <div class="mt-2 h-4 w-2/3 rounded bg-surface-200/10"></div>
           </div>{/each}
       </div>
-    </div>
+    </LoadingState>
   {:else if errorMessage}
     <div class="glass-card mt-12 p-8 text-center">
       <p class="mb-2 text-lg font-medium text-surface-100">

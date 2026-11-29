@@ -2,7 +2,10 @@ import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import type { ArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import { getDb } from '#lib/server/db/index.ts';
-import { crawlAndSaveArticleFullText } from '#lib/server/feed/article-crawl.ts';
+import {
+  crawlAndSaveArticleFullText,
+  updateArticleExtractedContent,
+} from '#lib/server/feed/article-crawl.ts';
 import {
   ARTICLE_CRAWL_JOB_TYPE,
   settleArticleCrawlJob,
@@ -13,14 +16,7 @@ import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
-
-function stripHtmlText(value: unknown): string {
-  if (typeof value !== 'string') return '';
-  return value
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
 
 type ReaderRenderMode = Exclude<ArticleOpenMode, 'tab'>;
 
@@ -83,8 +79,8 @@ function shouldExtractImmediatelyInAppMode(
     return false;
   }
 
-  const contentLength = stripHtmlText(article.content).length;
-  const summaryLength = stripHtmlText(article.summary).length;
+  const contentLength = stripHtmlToText(article.content).length;
+  const summaryLength = stripHtmlToText(article.summary).length;
   return contentLength <= summaryLength;
 }
 
@@ -187,36 +183,32 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
 
     if (archived && archived.content && !isGarbageContent(archived.content)) {
       const existingLength = Math.max(
-        stripHtmlText(article.content).length,
-        stripHtmlText(article.summary).length,
+        stripHtmlToText(article.content).length,
+        stripHtmlToText(article.summary).length,
       );
-      const archivedLength = stripHtmlText(archived.content).length;
+      const archivedLength = stripHtmlToText(archived.content).length;
       article.archive_url = archived.archiveUrl;
       article.image_url = archived.imageUrl || article.image_url;
 
       if (archivedLength >= existingLength || !existingLength) {
-        const countUserContentIds = (html: unknown) =>
-          typeof html === 'string'
-            ? (html.match(/\bid="user-content-/gi) ?? []).length
-            : 0;
         article.title = archived.title || article.title;
         const previousContent = article.content;
         article.content = archived.content;
         if (
           archivedLength > existingLength ||
-          (archivedLength === existingLength &&
-            stripHtmlText(archived.content) ===
-              stripHtmlText(previousContent) &&
-            countUserContentIds(archived.content) >
-              countUserContentIds(previousContent))
-        ) {
-          db.prepare(
-            "UPDATE articles SET content = ?, image_url = COALESCE(NULLIF(image_url, ''), ?), updated_at = ? WHERE id = ?",
-          ).run(
+          restoresUserContentIds(
             archived.content,
-            archived.imageUrl ?? null,
-            Date.now(),
+            previousContent,
+            existingLength,
+          )
+        ) {
+          updateArticleExtractedContent(
             params.id,
+            {
+              content: archived.content,
+              imageUrl: archived.imageUrl,
+            },
+            db,
           );
         }
       } else {
