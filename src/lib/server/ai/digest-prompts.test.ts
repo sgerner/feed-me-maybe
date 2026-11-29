@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  buildWeeklyDigestPrompt,
+  buildWeeklyDigestPromptResult,
   WEEKLY_DIGEST_PROMPT_MAX_ARTICLES,
   WEEKLY_DIGEST_PROMPT_MAX_CHARS,
   WEEKLY_DIGEST_SYSTEM_PROMPT,
@@ -8,7 +8,7 @@ import {
 
 describe('calm daily briefing prompt', () => {
   it('includes every corpus item, source provenance, and dedupe metadata', () => {
-    const prompt = buildWeeklyDigestPrompt('Sep 1', 'Sep 7', [
+    const { prompt } = buildWeeklyDigestPromptResult('Sep 1', 'Sep 7', [
       {
         id: 'read-hidden',
         title: 'A read article',
@@ -69,7 +69,11 @@ describe('calm daily briefing prompt', () => {
       relatedArticleIds: [`article-${index}`],
     }));
 
-    const prompt = buildWeeklyDigestPrompt('Nov 11', 'Nov 18', articles);
+    const { prompt } = buildWeeklyDigestPromptResult(
+      'Nov 11',
+      'Nov 18',
+      articles,
+    );
     const articleRows = prompt
       .split('\n')
       .filter((line) => line.startsWith('- ID: '));
@@ -82,8 +86,7 @@ describe('calm daily briefing prompt', () => {
     expect(prompt).toContain(`Articles included below: ${articleRows.length}`);
   });
 
-  it('strips embedded newlines from RSS metadata and returns exact includedArticleIds', async () => {
-    const { buildWeeklyDigestPromptResult } = await import('./digest-prompts');
+  it('strips embedded newlines from RSS metadata and returns exact includedArticleIds', () => {
     const result = buildWeeklyDigestPromptResult('Nov 11', 'Nov 18', [
       {
         id: 'real-1',

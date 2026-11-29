@@ -1951,12 +1951,398 @@ describe('feed job queue', () => {
     }
   });
 
+  it('reuses active forced processing fetches while allowing supersedeProcessing successors', async () => {
+    const { enqueueFeedFetch, getJob } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 95_000_000;
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+       VALUES ('forced-inflight', 'feed_fetch', 'processing', ?, 1, 4, ?, ?)`,
+    ).run(JSON.stringify({ feedId: 'feed-forced', force: true }), now, now);
+
+    // Repeated forced refresh reuses the active forced processing job
+    const reused = enqueueFeedFetch('feed-forced', {
+      force: true,
+      now: now + 100,
+    });
+    expect(reused.id).toBe('forced-inflight');
+    expect(reused.status).toBe('processing');
+
+    // URL edit passes supersedeProcessing: true, creating a queued successor
+    const superseding = enqueueFeedFetch('feed-forced', {
+      force: true,
+      supersedeProcessing: true,
+      now: now + 200,
+    });
+    expect(superseding.id).not.toBe('forced-inflight');
+    expect(superseding.status).toBe('queued');
+    expect(getJob(superseding.id)?.payload).toMatchObject({
+      feedId: 'feed-forced',
+      force: true,
+      supersedeProcessing: true,
+    });
+  });
+
+  it('coalesces 429 Retry-After, 503 retries (4 attempts, error_count = 1), permanent errors, and leaves supersedeProcessing untouched', async () => {
+    const { enqueueFeedFetch, getJob, getRetryDelayMs, runDueJobs } =
+      await import('./job-queue');
+    const fetcher = await import('./fetcher');
+    const { getEffectivePollIntervalMins } =
+      await import('#lib/server/feed-management.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 100_000_000;
+
+    // 1. 429 Retry-After coalescing: queued forced successor honors 600s Retry-After instead of running at 0ms
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('feed-429', 'https://rate.example/rss', now, now);
+
+    let release429!: () => void;
+    const gate429 = new Promise<void>((resolve) => {
+      release429 = resolve;
+    });
+    const retryAt429 = now + 600_000;
+    const fetchSpy = vi.spyOn(fetcher, 'fetchFeed');
+    fetchSpy.mockImplementationOnce(async () => {
+      await gate429;
+      return {
+        success: false,
+        items: [],
+        httpStatus: 429,
+        error: 'HTTP 429 Too Many Requests',
+        retryAt: retryAt429,
+      };
+    });
+
+    try {
+      const poll429 = enqueueFeedFetch('feed-429', { now });
+      const run429 = runDueJobs({ now, maxJobs: 4 });
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+      // Manual forced refresh arrives while unforced poll is in-flight
+      const manual429 = enqueueFeedFetch('feed-429', {
+        force: true,
+        now: now + 50,
+      });
+      expect(manual429.id).not.toBe(poll429.id);
+      expect(manual429.status).toBe('queued');
+
+      release429();
+      const res429 = await run429;
+      expect(res429.retried).toBe(1);
+      // Must NOT immediately execute manual429 at 0 ms!
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      expect(getJob(poll429.id)?.status).toBe('completed');
+      expect(getJob(manual429.id)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        scheduledAt: retryAt429,
+        errorMessage: 'HTTP 429 Too Many Requests',
+        payload: { feedId: 'feed-429', force: true },
+        result: { retryAt: retryAt429 },
+      });
+
+      // Another forced refresh still honors the merged Retry-After floor
+      expect(
+        enqueueFeedFetch('feed-429', { force: true, now: now + 1_000 })
+          .scheduledAt,
+      ).toBe(retryAt429);
+
+      // 2. 503 coalescing: runs 4 total attempts (not 8) and increments error_count once (2x backoff, not 4x)
+      fetchSpy.mockReset();
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, poll_interval_mins, error_count, created_at, updated_at) VALUES (?, ?, 1, 15, 0, ?, ?)',
+      ).run('feed-503', 'https://unavailable.example/rss', now, now);
+
+      let release503!: () => void;
+      const gate503 = new Promise<void>((resolve) => {
+        release503 = resolve;
+      });
+      let firstCall = true;
+      fetchSpy.mockImplementation(async () => {
+        if (firstCall) {
+          firstCall = false;
+          await gate503;
+        }
+        return {
+          success: false,
+          items: [],
+          httpStatus: 503,
+          error: 'HTTP 503 Service Unavailable',
+        };
+      });
+
+      let cursor = now + 10_000;
+      const poll503 = enqueueFeedFetch('feed-503', { now: cursor });
+      const run503First = runDueJobs({ now: cursor, maxJobs: 4 });
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+      const manual503 = enqueueFeedFetch('feed-503', {
+        force: true,
+        now: cursor + 25,
+      });
+      expect(manual503.id).not.toBe(poll503.id);
+
+      release503();
+      await run503First;
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(getJob(poll503.id)?.status).toBe('completed');
+      expect(getJob(manual503.id)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        scheduledAt: cursor + getRetryDelayMs(1),
+      });
+
+      for (const attempt of [1, 2, 3]) {
+        cursor += getRetryDelayMs(attempt) + 1;
+        await runDueJobs({ now: cursor, maxJobs: 4 });
+      }
+
+      expect(fetchSpy).toHaveBeenCalledTimes(4);
+      expect(getJob(manual503.id)).toMatchObject({
+        status: 'failed',
+        attempts: 4,
+      });
+      const feed503Row = db
+        .prepare('SELECT error_count FROM feeds WHERE id = ?')
+        .get('feed-503') as { error_count: number };
+      expect(feed503Row.error_count).toBe(1);
+      expect(
+        getEffectivePollIntervalMins(15, 0, 15, feed503Row.error_count),
+      ).toBe(30);
+
+      // 3. Permanent failure fails non-superseding queued duplicate immediately
+      fetchSpy.mockReset();
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, error_count, created_at, updated_at) VALUES (?, ?, 1, 0, ?, ?)',
+      ).run('feed-410', 'https://gone.example/rss', now, now);
+
+      let release410!: () => void;
+      const gate410 = new Promise<void>((resolve) => {
+        release410 = resolve;
+      });
+      fetchSpy.mockImplementationOnce(async () => {
+        await gate410;
+        return {
+          success: false,
+          items: [],
+          httpStatus: 410,
+          permanentFailure: true,
+          error: 'HTTP 410 Gone',
+        };
+      });
+
+      const poll410 = enqueueFeedFetch('feed-410', { now });
+      const run410 = runDueJobs({ now, maxJobs: 4 });
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+      const manual410 = enqueueFeedFetch('feed-410', {
+        force: true,
+        now: now + 10,
+      });
+      release410();
+      await run410;
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(getJob(poll410.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+      });
+      expect(getJob(manual410.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+        errorMessage: 'HTTP 410 Gone',
+      });
+
+      // 4. supersedeProcessing successor is left untouched when old processing job fails
+      const ingester = await import('./ingester');
+      let releaseSupersede!: () => void;
+      const gateSupersede = new Promise<void>((resolve) => {
+        releaseSupersede = resolve;
+      });
+      const ingestSpy = vi
+        .spyOn(ingester, 'ingestFeed')
+        .mockImplementationOnce(async () => {
+          await gateSupersede;
+          return {
+            success: false,
+            articlesFound: 0,
+            articlesNew: 0,
+            error: 'Old host 429',
+            retryAt: now + 600_000,
+          };
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          articlesFound: 1,
+          articlesNew: 1,
+        });
+
+      try {
+        db.prepare(
+          'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+        ).run('feed-supersede', 'https://new-host.example/rss', now, now);
+
+        const oldJob = enqueueFeedFetch('feed-supersede', {
+          force: true,
+          now,
+        });
+        const runSupersede = runDueJobs({ now, maxJobs: 1 });
+        await vi.waitFor(() => expect(ingestSpy).toHaveBeenCalledTimes(1));
+
+        const supersedingJob = enqueueFeedFetch('feed-supersede', {
+          force: true,
+          supersedeProcessing: true,
+          now: now + 20,
+        });
+
+        releaseSupersede();
+        await runSupersede;
+
+        expect(getJob(oldJob.id)?.status).toBe('completed');
+        expect(getJob(supersedingJob.id)).toMatchObject({
+          status: 'queued',
+          attempts: 0,
+          scheduledAt: now + 20,
+          errorMessage: '',
+        });
+
+        await runDueJobs({ now: now + 30, maxJobs: 1 });
+        expect(getJob(supersedingJob.id)?.status).toBe('completed');
+        expect(ingestSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        ingestSpy.mockRestore();
+      }
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('coalesces processing and queued feed_fetch rows on startup reclaim and lease expiry while preserving force: true', async () => {
+    const {
+      FEED_FETCH_LEASE_MS,
+      getJob,
+      reclaimInterruptedProcessingJobs,
+      recoverAbandonedJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 110_000_000;
+
+    // Startup reclaim coalescing
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('feed-reclaim-coal', 'https://reclaim.example/rss', now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+       VALUES ('reclaim-proc', 'feed_fetch', 'processing', ?, 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-reclaim-coal' }),
+      now - 500,
+      now - 500,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('reclaim-queued', 'feed_fetch', 'queued', ?, 0, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-reclaim-coal', force: true }),
+      now - 200,
+      now - 200,
+    );
+
+    const reclaimed = reclaimInterruptedProcessingJobs(now);
+    expect(reclaimed.jobsRequeued).toBe(1);
+    expect(getJob('reclaim-proc')?.status).toBe('completed');
+    expect(getJob('reclaim-queued')).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: now,
+      payload: { feedId: 'feed-reclaim-coal', force: true },
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE status = 'queued' AND json_extract(payload, '$.feedId') = 'feed-reclaim-coal'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+
+    // Lease expiry coalescing (including when processing row had force: true)
+    const expiredStart = now - FEED_FETCH_LEASE_MS - 100;
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('feed-lease-coal', 'https://lease.example/rss', now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+       VALUES ('lease-proc', 'feed_fetch', 'processing', ?, 2, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-lease-coal', force: true }),
+      expiredStart,
+      expiredStart,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('lease-queued', 'feed_fetch', 'queued', ?, 0, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-lease-coal' }),
+      expiredStart + 1_000,
+      expiredStart + 1_000,
+    );
+
+    const recovered = recoverAbandonedJobs(now);
+    expect(recovered.jobsRequeued).toBe(1);
+    expect(getJob('lease-proc')?.status).toBe('completed');
+    expect(getJob('lease-queued')).toMatchObject({
+      status: 'queued',
+      attempts: 2,
+      scheduledAt: now,
+      payload: { feedId: 'feed-lease-coal', force: true },
+    });
+  });
+
+  it('ranks processing then queued jobs by created_at ASC ahead of terminal jobs in getLatestFeedFetchJob', async () => {
+    const { getLatestFeedFetchJob } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 120_000_000;
+
+    const insert = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES (?, 'feed_fetch', ?, ?, 1, 4, ?)`,
+    );
+    const payload = JSON.stringify({ feedId: 'feed-order' });
+    insert.run('job-proc-older', 'processing', payload, now - 3_000);
+    insert.run('job-queued-older', 'queued', payload, now - 2_000);
+    insert.run('job-queued-newer', 'queued', payload, now - 1_000);
+    insert.run('job-completed-newest', 'completed', payload, now);
+
+    expect(getLatestFeedFetchJob('feed-order')?.id).toBe('job-proc-older');
+
+    db.prepare("UPDATE jobs SET status = 'completed' WHERE id = ?").run(
+      'job-proc-older',
+    );
+    expect(getLatestFeedFetchJob('feed-order')?.id).toBe('job-queued-older');
+
+    db.prepare("UPDATE jobs SET status = 'completed' WHERE id IN (?, ?)").run(
+      'job-queued-older',
+      'job-queued-newer',
+    );
+    expect(getLatestFeedFetchJob('feed-order')?.id).toBe(
+      'job-completed-newest',
+    );
+  });
+
   it('returns processing lease expiry from getNextQueuedJobAt when a queued successor is blocked behind an active feed fetch', async () => {
     const { enqueueFeedFetch, FEED_FETCH_LEASE_MS, getNextQueuedJobAt } =
       await import('./job-queue');
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
-    const now = 95_000_000;
+    const now = 125_000_000;
 
     db.prepare(
       'INSERT INTO feeds (id, url, enabled, poll_interval_mins, last_fetch_at, created_at, updated_at) VALUES (?, ?, 1, 60, ?, ?, ?)',
@@ -1982,20 +2368,33 @@ describe('feed job queue', () => {
     // At now + 5_000, successor.scheduledAt (now + 200) is in the past, but it is
     // blocked by active-fetch, so wakeup must be active-fetch's lease expiry.
     expect(getNextQueuedJobAt(now + 5_000)).toBe(now + FEED_FETCH_LEASE_MS);
+
+    // Also applies when a supersedeProcessing successor is blocked behind a forced processing fetch.
+    db.prepare("UPDATE jobs SET payload = ? WHERE id = 'active-fetch'").run(
+      JSON.stringify({ feedId: 'feed-blocked-wake', force: true }),
+    );
+    const superseding = enqueueFeedFetch('feed-blocked-wake', {
+      force: true,
+      supersedeProcessing: true,
+      now: now + 300,
+    });
+    expect(superseding.status).toBe('queued');
+    expect(getNextQueuedJobAt(now + 5_000)).toBe(now + FEED_FETCH_LEASE_MS);
   });
 
-  it('advances explicit worker timestamps across slow fetches, records post-execution completions and retry delays, and runs queued follow-ups on freed slots', async () => {
+  it('advances worker timestamps across slow fetches, unpins stale explicit worker clocks on live wakeups, records post-execution completions and retry delays, and runs queued follow-ups on freed slots', async () => {
     vi.useFakeTimers();
+    const syntheticStart = 130_000_000;
+    vi.setSystemTime(syntheticStart);
     const fetcher = await import('./fetcher');
     const archiveMod = await import('#lib/server/archive.ts');
     const { enqueueFeedFetch, getJob, getRetryDelayMs, runDueJobs } =
       await import('./job-queue');
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
-    const syntheticStart = 100_000_000;
 
     db.prepare(
-      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?), (?, ?, ?, 1, 0, ?, ?)',
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?), (?, ?, ?, 1, 0, ?, ?), (?, ?, ?, 1, 0, ?, ?)',
     ).run(
       'feed-clock-advance',
       'https://clock-advance.example/rss',
@@ -2005,6 +2404,11 @@ describe('feed job queue', () => {
       'feed-transient-fail',
       'https://transient-fail.example/rss',
       'Transient Fail Feed',
+      syntheticStart,
+      syntheticStart,
+      'feed-live-wakeup',
+      'https://live-wakeup.example/rss',
+      'Live Wakeup Feed',
       syntheticStart,
       syntheticStart,
     );
@@ -2020,6 +2424,13 @@ describe('feed job queue', () => {
             items: [],
             error: 'Upstream 503 timeout',
             httpStatus: 503,
+          };
+        }
+        if (url.includes('live-wakeup.example')) {
+          return {
+            success: true,
+            title: 'Live Wakeup Feed',
+            items: [],
           };
         }
         clockFeedCalls += 1;
@@ -2074,7 +2485,6 @@ describe('feed job queue', () => {
       });
 
       const workerResult = await runDueJobs({
-        now: syntheticStart,
         maxJobs: 2,
       });
 
@@ -2091,7 +2501,7 @@ describe('feed job queue', () => {
         created_at: number;
         updated_at: number;
       };
-      // Article created_at reflects the +3000ms post-fetch synthetic worker clock, not static start
+      // Article created_at reflects the +3000ms post-fetch worker clock, not static start
       expect(article.created_at).toBeGreaterThanOrEqual(syntheticStart + 3_000);
       expect(article.created_at).toBeLessThan(syntheticStart + 60_000);
       // Crawl updated_at reflects additional +2000ms crawl network fetch
@@ -2122,6 +2532,32 @@ describe('feed job queue', () => {
       expect(retriedJob.scheduledAt!).toBeGreaterThanOrEqual(
         syntheticStart + 4_000 + getRetryDelayMs(1),
       );
+
+      // Verify a worker started with an explicit stale options.now unpins when woken by a live runDueJobs call
+      let releaseStale!: () => void;
+      const staleGate = new Promise<void>((resolve) => {
+        releaseStale = resolve;
+      });
+      fetchSpy.mockImplementationOnce(async () => {
+        await staleGate;
+        return { success: true, title: 'Clock Advance Feed', items: [] };
+      });
+      const staleStart = Date.now() - 10_000;
+      enqueueFeedFetch('feed-clock-advance', { force: true, now: staleStart });
+      const staleRun = runDueJobs({ now: staleStart, maxJobs: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const liveTarget = enqueueFeedFetch('feed-live-wakeup', {
+        force: true,
+        now: Date.now(),
+      });
+      void runDueJobs({ maxJobs: 1, jobId: liveTarget.id });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getJob(liveTarget.id)?.status).toBe('completed');
+
+      releaseStale();
+      await vi.advanceTimersByTimeAsync(0);
+      await staleRun;
     } finally {
       fetchSpy.mockRestore();
       crawlSpy.mockRestore();
