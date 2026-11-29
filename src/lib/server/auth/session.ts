@@ -1,5 +1,5 @@
-import { readPrivateEnv } from '#lib/server/env.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { readPrivateEnv } from '#lib/server/env.ts';
 import crypto from 'node:crypto';
 
 const SESSION_COOKIE_NAME = 'feed-me-maybe-session';
