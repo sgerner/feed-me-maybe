@@ -437,4 +437,385 @@ describe('parseOpml', () => {
       remove_selector: '',
     });
   });
+
+  it('exports and round-trips Object.prototype category names without crashing', async () => {
+    const { GET } = await import('../../routes/api/opml/export/+server');
+    const db = getDb();
+    const now = Date.now();
+    const prototypeCategories = [
+      'constructor',
+      'toString',
+      'valueOf',
+      'hasOwnProperty',
+      '__proto__',
+    ];
+
+    for (const [idx, category] of prototypeCategories.entries()) {
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, category, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(
+        `proto-cat-${idx}`,
+        `https://proto-${idx}.example/rss`,
+        `Proto Feed ${category}`,
+        category,
+        now,
+        now,
+      );
+    }
+
+    const response = await GET({
+      locals: { sessionId: 'sess-proto' },
+    } as Parameters<typeof GET>[0]);
+    expect(response.status).toBe(200);
+    const exported = await response.text();
+    for (const category of prototypeCategories) {
+      expect(exported).toContain(`<outline text="${category}">`);
+    }
+
+    for (let idx = 0; idx < prototypeCategories.length; idx++) {
+      db.prepare('DELETE FROM feeds WHERE id = ?').run(`proto-cat-${idx}`);
+    }
+
+    expect(importOpml(exported)).toEqual({
+      imported: prototypeCategories.length,
+      errors: [],
+    });
+
+    for (const [idx, category] of prototypeCategories.entries()) {
+      expect(
+        db
+          .prepare('SELECT category FROM feeds WHERE url = ?')
+          .get(`https://proto-${idx}.example/rss`),
+      ).toEqual({ category });
+    }
+  });
+
+  it('round-trips paused feed description and icon_url and rejects non-HTTP fmmIconUrl schemes', async () => {
+    const { ingestFeed } = await import('./feed/ingester');
+    const db = getDb();
+    const now = Date.now();
+    const pausedUrl = 'https://paused-meta.example/feed.xml';
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, description, site_url, icon_url, category,
+        enabled, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    ).run(
+      'paused-meta-feed',
+      pausedUrl,
+      'Paused Metadata Feed',
+      'Curated notes & "deep" dives',
+      'https://paused-meta.example/',
+      'https://paused-meta.example/icon.png',
+      'Reading',
+      now,
+      now,
+    );
+
+    const exported = exportOpml();
+    expect(exported).toContain(
+      'description="Curated notes &amp; &quot;deep&quot; dives"',
+    );
+    expect(exported).toContain(
+      'fmmIconUrl="https://paused-meta.example/icon.png"',
+    );
+
+    const parsed = parseOpml(exported).find((o) => o.xmlUrl === pausedUrl);
+    expect(parsed).toMatchObject({
+      description: 'Curated notes & "deep" dives',
+      fmmIconUrl: 'https://paused-meta.example/icon.png',
+      fmmEnabled: 'false',
+    });
+
+    db.prepare('DELETE FROM feeds WHERE id = ?').run('paused-meta-feed');
+    expect(importOpml(exported)).toEqual({ imported: 1, errors: [] });
+
+    const imported = db
+      .prepare(
+        'SELECT id, title, description, site_url, icon_url, enabled FROM feeds WHERE url = ?',
+      )
+      .get(pausedUrl) as {
+      id: string;
+      title: string;
+      description: string;
+      site_url: string;
+      icon_url: string;
+      enabled: number;
+    };
+    expect(imported).toMatchObject({
+      title: 'Paused Metadata Feed',
+      description: 'Curated notes & "deep" dives',
+      site_url: 'https://paused-meta.example/',
+      icon_url: 'https://paused-meta.example/icon.png',
+      enabled: 0,
+    });
+
+    const ingestResult = await ingestFeed({ feedId: imported.id });
+    expect(ingestResult.skipped).toBe(true);
+    expect(
+      db
+        .prepare('SELECT description, icon_url FROM feeds WHERE id = ?')
+        .get(imported.id),
+    ).toEqual({
+      description: 'Curated notes & "deep" dives',
+      icon_url: 'https://paused-meta.example/icon.png',
+    });
+
+    // Rejects non-HTTP fmmIconUrl on insert and retains existing icon_url on update
+    const unsafeInsertUrl = 'https://unsafe-icon.example/rss';
+    expect(
+      importOpml(
+        `<outline text="Unsafe Icon" xmlUrl="${unsafeInsertUrl}" fmmIconUrl="javascript:alert(1)"/>`,
+      ),
+    ).toEqual({ imported: 1, errors: [] });
+    expect(
+      db
+        .prepare('SELECT icon_url FROM feeds WHERE url = ?')
+        .get(unsafeInsertUrl),
+    ).toEqual({ icon_url: '' });
+
+    expect(
+      importOpml(
+        `<outline text="Paused Metadata Feed" xmlUrl="${pausedUrl}" category="Reading" fmmIconUrl="data:image/svg+xml,<svg/>"/>`,
+      ),
+    ).toEqual({ imported: 0, errors: [] });
+    expect(
+      db.prepare('SELECT icon_url FROM feeds WHERE id = ?').get(imported.id),
+    ).toEqual({ icon_url: 'https://paused-meta.example/icon.png' });
+  });
+
+  it('updates existing feeds on re-import, syncs queued jobs, preserves unset external fmm* settings, and skips no-op writes', async () => {
+    const { wakePoller } = await import('./poller');
+    const db = getDb();
+    vi.mocked(wakePoller).mockClear();
+
+    const feedUrl = 'https://reimport-sync.example/feed.xml';
+    const fixedPast = 1_700_000_000_000;
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, custom_title, description, site_url, icon_url, category,
+        enabled, use_proxy, fetch_full_text, css_selector, remove_selector, open_mode,
+        poll_interval_mins, error_count, last_error, last_fetch_status,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, 1, 0, 1, ?, ?, 'app', 30, 0, '', 'success', ?, ?)`,
+    ).run(
+      'reimport-feed-1',
+      feedUrl,
+      'Locked Custom Name',
+      'Existing description',
+      'https://reimport-sync.example/',
+      'https://reimport-sync.example/favicon.ico',
+      'InitialCat',
+      'article .content',
+      '.sponsored-box',
+      fixedPast,
+      fixedPast,
+    );
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'reimport-art-1',
+      'reimport-feed-1',
+      'https://reimport-sync.example/post-1',
+      'Searchable Post',
+      fixedPast,
+      fixedPast,
+      fixedPast,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('reimport-ai-job', 'ai_process', 'queued', ?, 0, 3, ?),
+              ('reimport-crawl-job', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'reimport-art-1',
+        feedId: 'reimport-feed-1',
+      }),
+      fixedPast,
+      JSON.stringify({
+        articleId: 'reimport-art-1',
+        feedId: 'reimport-feed-1',
+      }),
+      fixedPast,
+    );
+
+    // 1. External OPML without fmm* attributes updates category while preserving custom_title = 1,
+    // locked title, description, icon_url, and all unset fmm* settings.
+    const externalUpdate = importOpml(
+      `<outline text="NewCat"><outline text="External Publisher Name" xmlUrl="${feedUrl}"/></outline>`,
+    );
+    expect(externalUpdate).toEqual({ imported: 1, errors: [] });
+    expect(
+      db
+        .prepare(
+          `SELECT title, custom_title, description, icon_url, category, enabled,
+                  use_proxy, fetch_full_text, css_selector, remove_selector, open_mode, poll_interval_mins
+           FROM feeds WHERE id = ?`,
+        )
+        .get('reimport-feed-1'),
+    ).toEqual({
+      title: 'Locked Custom Name',
+      custom_title: 1,
+      description: 'Existing description',
+      icon_url: 'https://reimport-sync.example/favicon.ico',
+      category: 'NewCat',
+      enabled: 1,
+      use_proxy: 0,
+      fetch_full_text: 1,
+      css_selector: 'article .content',
+      remove_selector: '.sponsored-box',
+      open_mode: 'app',
+      poll_interval_mins: 30,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT feed_title, category FROM article_search WHERE article_id = ?',
+        )
+        .get('reimport-art-1'),
+    ).toEqual({
+      feed_title: 'Locked Custom Name',
+      category: 'NewCat',
+    });
+
+    // 2. Identical no-op re-import skips UPDATE and returns imported: 0 without changing updated_at.
+    const exportedSnapshot = exportOpml();
+    const beforeNoop = db
+      .prepare('SELECT updated_at FROM feeds WHERE id = ?')
+      .get('reimport-feed-1') as { updated_at: number };
+    expect(importOpml(exportedSnapshot)).toEqual({ imported: 0, errors: [] });
+    const afterNoop = db
+      .prepare('SELECT updated_at FROM feeds WHERE id = ?')
+      .get('reimport-feed-1') as { updated_at: number };
+    expect(afterNoop.updated_at).toBe(beforeNoop.updated_at);
+
+    // 3. Disabling via OPML cancels queued article jobs (ai_process + article_crawl).
+    expect(
+      importOpml(
+        `<outline text="NewCat"><outline text="Paused Custom" xmlUrl="${feedUrl}" fmmCustomTitle="true" fmmEnabled="false"/></outline>`,
+      ),
+    ).toEqual({ imported: 1, errors: [] });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE status = 'queued' AND json_extract(payload, '$.feedId') = 'reimport-feed-1'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // 4. Re-enabling and toggling use_proxy resets error fields, queues feed_fetch, and wakes poller.
+    db.prepare(
+      "UPDATE feeds SET error_count = 4, last_error = 'Blocked', last_fetch_status = 'error' WHERE id = ?",
+    ).run('reimport-feed-1');
+    vi.mocked(wakePoller).mockClear();
+
+    expect(
+      importOpml(
+        `<outline text="Tech"><outline text="Recovered Feed" xmlUrl="${feedUrl}" description="Updated desc" htmlUrl="https://reimport-sync.example/blog" fmmIconUrl="https://reimport-sync.example/new.png" fmmEnabled="true" fmmUseProxy="true" fmmFetchFullText="false" fmmOpenMode="tab" fmmPollIntervalMins="60" fmmCustomTitle="false"/></outline>`,
+      ),
+    ).toEqual({ imported: 1, errors: [] });
+
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare(
+          `SELECT title, custom_title, description, site_url, icon_url, category,
+                  enabled, use_proxy, fetch_full_text, css_selector, remove_selector, open_mode,
+                  poll_interval_mins, error_count, last_error, last_fetch_status
+           FROM feeds WHERE id = ?`,
+        )
+        .get('reimport-feed-1'),
+    ).toEqual({
+      title: 'Recovered Feed',
+      custom_title: 0,
+      description: 'Updated desc',
+      site_url: 'https://reimport-sync.example/blog',
+      icon_url: 'https://reimport-sync.example/new.png',
+      category: 'Tech',
+      enabled: 1,
+      use_proxy: 1,
+      fetch_full_text: 0,
+      css_selector: '',
+      remove_selector: '',
+      open_mode: 'tab',
+      poll_interval_mins: 60,
+      error_count: 0,
+      last_error: null,
+      last_fetch_status: 'never',
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'reimport-feed-1'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+  });
+
+  it('deduplicates equivalent and legacy Reddit URLs during OPML import while keeping non-new listings distinct', () => {
+    const db = getDb();
+    const now = Date.now();
+
+    // Seed a legacy uncanonicalized Reddit row with trailing slash
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, source_type, source_metadata, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'reddit', ?, ?, ?)`,
+    ).run(
+      'legacy-selfhosted',
+      'https://www.reddit.com/r/selfhosted/',
+      'r/selfhosted',
+      'OldCat',
+      JSON.stringify({ originalUrl: 'https://www.reddit.com/r/selfhosted/' }),
+      now,
+      now,
+    );
+
+    const duplicateRedditOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Homelab">
+      <outline text="Selfhosted Bare" xmlUrl="https://reddit.com/r/selfhosted" />
+      <outline text="Selfhosted Slash" xmlUrl="https://www.reddit.com/r/selfhosted/" />
+      <outline text="Selfhosted RSS" xmlUrl="https://old.reddit.com/r/selfhosted.rss" />
+      <outline text="Selfhosted New" xmlUrl="https://www.reddit.com/r/selfhosted/new" />
+      <outline text="Selfhosted New JSON" xmlUrl="https://sh.reddit.com/r/selfhosted/new.json" />
+      <outline text="Selfhosted Hot" xmlUrl="https://www.reddit.com/r/selfhosted/hot" />
+      <outline text="Selfhosted Top Week" xmlUrl="https://www.reddit.com/r/selfhosted/top?t=week" />
+    </outline>
+  </body>
+</opml>`;
+
+    const result = importOpml(duplicateRedditOpml);
+    expect(result).toEqual({ imported: 3, errors: [] });
+
+    const selfhostedRows = db
+      .prepare(
+        "SELECT id, url, title, category FROM feeds WHERE source_type = 'reddit' AND category = 'Homelab' ORDER BY url",
+      )
+      .all();
+    expect(selfhostedRows).toEqual([
+      {
+        id: 'legacy-selfhosted',
+        url: 'https://www.reddit.com/r/selfhosted/',
+        title: 'Selfhosted New JSON',
+        category: 'Homelab',
+      },
+      {
+        id: expect.any(String),
+        url: 'https://www.reddit.com/r/selfhosted/hot',
+        title: 'Selfhosted Hot',
+        category: 'Homelab',
+      },
+      {
+        id: expect.any(String),
+        url: 'https://www.reddit.com/r/selfhosted/top?t=week',
+        title: 'Selfhosted Top Week',
+        category: 'Homelab',
+      },
+    ]);
+  });
 });
