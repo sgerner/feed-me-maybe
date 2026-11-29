@@ -10,6 +10,24 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
+const mocks = vi.hoisted(() => ({
+  getProvider: vi.fn(async (id: string) =>
+    id === 'openai'
+      ? {
+          id: 'openai',
+          name: 'OpenAI',
+          baseUrl: 'https://api.openai.com/v1',
+          requiredEnvVars: ['OPENAI_API_KEY'],
+          models: [{ id: 'gpt-4o-mini', temperature: true }],
+        }
+      : undefined,
+  ),
+}));
+
+vi.mock('#lib/server/ai/models-dev.ts', () => ({
+  getProvider: mocks.getProvider,
+}));
+
 describe('weekly digest', () => {
   let testDb: TestDbHandle;
 
@@ -23,6 +41,7 @@ describe('weekly digest', () => {
   });
 
   beforeEach(() => {
+    mocks.getProvider.mockClear();
     testDb.reset();
     testDb.db
       .prepare(
@@ -774,12 +793,47 @@ describe('weekly digest', () => {
       const result = await getWeeklyDigestArticles({ now, forceRefresh: true });
       expect(result.aiEnabled).toBe(true);
       expect(result.aiGenerated).toBe(false);
+      expect(mocks.getProvider).not.toHaveBeenCalled();
 
       const ac = new AbortController();
       ac.abort();
       await expect(
         getWeeklyDigestArticles({ now, signal: ac.signal }),
       ).rejects.toThrow(/abort/i);
+
+      // Clear cooldown and verify non-abort catalog errors fall back cleanly without throwing
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+      ).run();
+      mocks.getProvider.mockRejectedValueOnce(
+        new Error('Catalog lookup failed'),
+      );
+      const fallbackOnCatalogError = await getWeeklyDigestArticles({
+        now: now + 10_000,
+        forceRefresh: true,
+      });
+      expect(mocks.getProvider).toHaveBeenCalledWith('openai');
+      expect(fallbackOnCatalogError.aiEnabled).toBe(true);
+      expect(fallbackOnCatalogError.aiGenerated).toBe(false);
+      expect(fallbackOnCatalogError.totalArticles).toBe(1);
+
+      // Verify aborting while getConfiguredAiClient is pending rejects promptly with AbortError
+      let rejectPendingLookup!: (reason?: unknown) => void;
+      mocks.getProvider.mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectPendingLookup = reject;
+          }),
+      );
+      const inFlightAbort = new AbortController();
+      const pendingDigest = getWeeklyDigestArticles({
+        now: now + 20_000,
+        forceRefresh: true,
+        signal: inFlightAbort.signal,
+      });
+      inFlightAbort.abort();
+      rejectPendingLookup(new Error('Catalog lookup canceled'));
+      await expect(pendingDigest).rejects.toThrow(/abort/i);
     } finally {
       if (originalSecret === undefined) delete process.env.APP_SECRET;
       else process.env.APP_SECRET = originalSecret;
