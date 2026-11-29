@@ -369,6 +369,8 @@ function addImageLinkAriaLabels(sanitizedHtml: string): string {
   );
 }
 
+export const MAX_OPEN_TAG_DEPTH = 256;
+
 /**
  * Sanitize content from feeds, AI providers, archives, and Reddit before it
  * reaches a Svelte {@html} sink. Implemented without heavy Node/PostCSS CJS
@@ -415,7 +417,9 @@ export function sanitizeHtml(
 
   const out: string[] = [];
   const openStack: string[] = [];
+  const openCounts = new Map<string, number>();
   const nonTextStack: string[] = [];
+  const nonTextCounts = new Map<string, number>();
   let i = 0;
 
   while (i < stripped.length) {
@@ -465,10 +469,18 @@ export function sanitizeHtml(
 
     if (NON_TEXT_TAGS.has(tagName)) {
       if (isClosing) {
-        const idx = nonTextStack.lastIndexOf(tagName);
-        if (idx !== -1) nonTextStack.length = idx;
+        if ((nonTextCounts.get(tagName) ?? 0) > 0) {
+          while (nonTextStack.length > 0) {
+            const closed = nonTextStack.pop()!;
+            nonTextCounts.set(closed, (nonTextCounts.get(closed) ?? 1) - 1);
+            if (closed === tagName) {
+              break;
+            }
+          }
+        }
       } else if (!selfClosing) {
         nonTextStack.push(tagName);
+        nonTextCounts.set(tagName, (nonTextCounts.get(tagName) ?? 0) + 1);
       }
       continue;
     }
@@ -483,13 +495,20 @@ export function sanitizeHtml(
 
     if (isClosing) {
       if (VOID_TAGS.has(tagName)) continue;
-      const idx = openStack.lastIndexOf(tagName);
-      if (idx !== -1) {
-        while (openStack.length > idx) {
+      if ((openCounts.get(tagName) ?? 0) > 0) {
+        while (openStack.length > 0) {
           const closed = openStack.pop()!;
+          openCounts.set(closed, (openCounts.get(closed) ?? 1) - 1);
           out.push(`</${closed}>`);
+          if (closed === tagName) {
+            break;
+          }
         }
       }
+      continue;
+    }
+
+    if (!VOID_TAGS.has(tagName) && openStack.length >= MAX_OPEN_TAG_DEPTH) {
       continue;
     }
 
@@ -603,9 +622,10 @@ export function sanitizeHtml(
       : '';
     if (VOID_TAGS.has(tagName)) {
       out.push(`<${tagName}${attrSuffix} />`);
-    } else {
+    } else if (openStack.length < MAX_OPEN_TAG_DEPTH) {
       out.push(`<${tagName}${attrSuffix}>`);
       openStack.push(tagName);
+      openCounts.set(tagName, (openCounts.get(tagName) ?? 0) + 1);
     }
   }
 

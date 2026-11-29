@@ -84,12 +84,231 @@ async function fetchPage(
   }
 }
 
+const MAX_ROOT_HTML_TAG_LENGTH = 4096;
+
+function isHtmlWhitespace(ch: string): boolean {
+  return isHtmlWhitespaceCode(ch.charCodeAt(0));
+}
+
+function findRootHtmlTagStart(html: string): number {
+  let i = html.charCodeAt(0) === 0xfeff ? 1 : 0;
+
+  while (i < html.length) {
+    while (i < html.length && isHtmlWhitespace(html[i])) {
+      i++;
+    }
+    if (i >= html.length) {
+      return -1;
+    }
+
+    if (html.startsWith('<!--', i)) {
+      const commentEnd = html.indexOf('-->', i + 4);
+      if (commentEnd === -1) {
+        return -1;
+      }
+      i = commentEnd + 3;
+      continue;
+    }
+
+    if (html.startsWith('<?', i)) {
+      const piEnd = html.indexOf('?>', i + 2);
+      if (piEnd === -1) {
+        return -1;
+      }
+      i = piEnd + 2;
+      continue;
+    }
+
+    if (html.slice(i, i + 9).toLowerCase() === '<!doctype') {
+      const next = html[i + 9];
+      if (next === '>' || (next !== undefined && isHtmlWhitespace(next))) {
+        const doctypeEnd = html.indexOf('>', i + 9);
+        if (doctypeEnd === -1) {
+          return -1;
+        }
+        i = doctypeEnd + 1;
+        continue;
+      }
+      return -1;
+    }
+
+    if (html.slice(i, i + 5).toLowerCase() !== '<html') {
+      return -1;
+    }
+    const boundary = html[i + 5];
+    if (
+      boundary === '>' ||
+      boundary === '/' ||
+      (boundary !== undefined && isHtmlWhitespace(boundary))
+    ) {
+      return i;
+    }
+    return -1;
+  }
+
+  return -1;
+}
+
+function matchesBackgroundColorValue(
+  rawValue: string,
+  normalizedExpected: string,
+): boolean {
+  const value = rawValue.trim().toLowerCase();
+  if (!value.startsWith(normalizedExpected)) {
+    return false;
+  }
+  const remainder = value.slice(normalizedExpected.length).trim();
+  if (!remainder) {
+    return true;
+  }
+  return remainder.startsWith('!') && remainder.slice(1).trim() === 'important';
+}
+
+function styleHasBackgroundColor(
+  styleValue: string,
+  expectedColor: string,
+): boolean {
+  const normalizedExpected = expectedColor.trim().toLowerCase();
+  let quote: '"' | "'" | null = null;
+  let parenDepth = 0;
+  let declStart = 0;
+
+  for (let i = 0; i <= styleValue.length; i++) {
+    const ch = i < styleValue.length ? styleValue[i] : ';';
+    if (i < styleValue.length) {
+      if (ch === '\\' && i + 1 < styleValue.length) {
+        i++;
+        continue;
+      }
+      if (quote) {
+        if (ch === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === '(') {
+        parenDepth++;
+        continue;
+      }
+      if (ch === ')' && parenDepth > 0) {
+        parenDepth--;
+        continue;
+      }
+    }
+
+    if (ch === ';' && !quote && parenDepth === 0) {
+      const declaration = styleValue.slice(declStart, i);
+      declStart = i + 1;
+      const colonIndex = declaration.indexOf(':');
+      if (colonIndex === -1) {
+        continue;
+      }
+      const prop = declaration.slice(0, colonIndex).trim().toLowerCase();
+      if (prop !== 'background-color') {
+        continue;
+      }
+      if (
+        matchesBackgroundColorValue(
+          declaration.slice(colonIndex + 1),
+          normalizedExpected,
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+export function hasRootHtmlBackgroundColor(
+  html: string,
+  expectedColor: string,
+): boolean {
+  const tagStart = findRootHtmlTagStart(html);
+  if (tagStart === -1) {
+    return false;
+  }
+
+  const tagSlice = html.slice(tagStart, tagStart + MAX_ROOT_HTML_TAG_LENGTH);
+  const tagEnd = tagSlice.indexOf('>');
+  if (tagEnd === -1 || tagEnd <= 5) {
+    return false;
+  }
+
+  let pos = 5;
+  while (pos < tagEnd) {
+    while (
+      pos < tagEnd &&
+      (isHtmlWhitespace(tagSlice[pos]) || tagSlice[pos] === '/')
+    ) {
+      pos++;
+    }
+    if (pos >= tagEnd) {
+      break;
+    }
+
+    const nameStart = pos;
+    while (
+      pos < tagEnd &&
+      !isHtmlWhitespace(tagSlice[pos]) &&
+      tagSlice[pos] !== '=' &&
+      tagSlice[pos] !== '/'
+    ) {
+      pos++;
+    }
+    const attrName = tagSlice.slice(nameStart, pos).toLowerCase();
+
+    while (pos < tagEnd && isHtmlWhitespace(tagSlice[pos])) {
+      pos++;
+    }
+
+    if (pos >= tagEnd || tagSlice[pos] !== '=') {
+      continue;
+    }
+    pos++;
+
+    while (pos < tagEnd && isHtmlWhitespace(tagSlice[pos])) {
+      pos++;
+    }
+    if (pos >= tagEnd) {
+      return false;
+    }
+
+    let attrValue: string;
+    const quote = tagSlice[pos];
+    if (quote === '"' || quote === "'") {
+      pos++;
+      const closeQuote = tagSlice.indexOf(quote, pos);
+      if (closeQuote === -1 || closeQuote > tagEnd) {
+        return false;
+      }
+      attrValue = tagSlice.slice(pos, closeQuote);
+      pos = closeQuote + 1;
+    } else {
+      const valueStart = pos;
+      while (pos < tagEnd && !isHtmlWhitespace(tagSlice[pos])) {
+        pos++;
+      }
+      attrValue = tagSlice.slice(valueStart, pos);
+    }
+
+    if (attrName === 'style') {
+      return styleHasBackgroundColor(attrValue, expectedColor);
+    }
+  }
+
+  return false;
+}
+
 export function isCloudflareChallenge(html: string): boolean {
   // Actual archive snapshots have <html style="background-color:#EEEEEE">
   // Challenge pages have plain <html> with challenge text
-  const hasSnapshotStyle =
-    /<html\b[^>]*style="[^"]*background-color\s*:\s*#EEEEEE[^"]*"/i.test(html);
-  if (hasSnapshotStyle) {
+  if (hasRootHtmlBackgroundColor(html, '#EEEEEE')) {
     return false;
   }
 
@@ -139,17 +358,13 @@ export function isJinaErrorPayload(text: string): boolean {
   return false;
 }
 
-function isArchiveSnapshotPage(html: string): boolean {
-  return /<html\b[^>]*style="[^"]*background-color\s*:\s*#EEEEEE[^"]*"/i.test(
-    html,
-  );
+export function isArchiveSnapshotPage(html: string): boolean {
+  return hasRootHtmlBackgroundColor(html, '#EEEEEE');
 }
 
-function isArchiveSearchPage(html: string): boolean {
+export function isArchiveSearchPage(html: string): boolean {
   // Search results pages have the yellow/beige background
-  return /<html\b[^>]*style="[^"]*background-color\s*:\s*#FFFAE1[^"]*"/i.test(
-    html,
-  );
+  return hasRootHtmlBackgroundColor(html, '#FFFAE1');
 }
 
 function extractSnapshotIdsFromSearchPage(
@@ -186,25 +401,180 @@ function extractSnapshotIdsFromSearchPage(
   return [...ids];
 }
 
+function toAsciiLowerCase(value: string): string {
+  const lower = value.toLowerCase();
+  if (lower.length === value.length) {
+    return lower;
+  }
+  return value.replace(/[A-Z]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 32),
+  );
+}
+
+function isHtmlWhitespaceCode(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0c ||
+    code === 0x0d
+  );
+}
+
+function isHtmlTagBoundary(code: number): boolean {
+  return isHtmlWhitespaceCode(code) || code === 0x2f || code === 0x3e;
+}
+
+function parseMetaTagContent(
+  rawTag: string,
+  lowerTag: string,
+  targetProperty: string,
+): string | undefined {
+  const len = rawTag.length;
+  let i = 0;
+  let matchedTarget = false;
+  let contentValue: string | undefined;
+
+  while (i < len) {
+    while (
+      i < len &&
+      (isHtmlWhitespaceCode(lowerTag.charCodeAt(i)) ||
+        lowerTag.charCodeAt(i) === 0x2f)
+    ) {
+      i++;
+    }
+    if (i >= len) break;
+
+    const startCode = lowerTag.charCodeAt(i);
+    if (startCode === 0x3d) {
+      i++;
+      continue;
+    }
+    if (startCode === 0x22 || startCode === 0x27) {
+      const quoteChar = startCode === 0x22 ? '"' : "'";
+      const closeQuote = rawTag.indexOf(quoteChar, i + 1);
+      if (closeQuote === -1) break;
+      i = closeQuote + 1;
+      continue;
+    }
+
+    const nameStart = i;
+    while (i < len) {
+      const code = lowerTag.charCodeAt(i);
+      if (
+        isHtmlWhitespaceCode(code) ||
+        code === 0x2f ||
+        code === 0x3d ||
+        code === 0x22 ||
+        code === 0x27
+      ) {
+        break;
+      }
+      i++;
+    }
+    const attrName = lowerTag.slice(nameStart, i);
+
+    while (i < len && isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
+      i++;
+    }
+    if (i >= len || lowerTag.charCodeAt(i) !== 0x3d) {
+      continue;
+    }
+    i++; // consume '='
+
+    while (i < len && isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
+      i++;
+    }
+    if (i >= len) break;
+
+    let attrValue: string;
+    const valueStartCode = rawTag.charCodeAt(i);
+    if (valueStartCode === 0x22 || valueStartCode === 0x27) {
+      const quoteChar = valueStartCode === 0x22 ? '"' : "'";
+      const valueStart = i + 1;
+      const closeQuote = rawTag.indexOf(quoteChar, valueStart);
+      if (closeQuote === -1) {
+        break;
+      }
+      attrValue = rawTag.slice(valueStart, closeQuote);
+      i = closeQuote + 1;
+    } else {
+      if (i === len - 1 && rawTag.charCodeAt(i) === 0x2f) {
+        break;
+      }
+      const valueStart = i;
+      while (i < len && !isHtmlWhitespaceCode(lowerTag.charCodeAt(i))) {
+        i++;
+      }
+      attrValue = rawTag.slice(valueStart, i);
+    }
+
+    if (attrName === 'property' || attrName === 'name') {
+      if (toAsciiLowerCase(attrValue.trim()) === targetProperty) {
+        matchedTarget = true;
+      }
+    } else if (attrName === 'content' && contentValue === undefined) {
+      const trimmed = attrValue.trim();
+      if (trimmed) {
+        contentValue = trimmed;
+      }
+    }
+
+    if (matchedTarget && contentValue !== undefined) {
+      return contentValue;
+    }
+  }
+
+  return undefined;
+}
+
+function extractMetaContentFromLower(
+  html: string,
+  lowerHtml: string,
+  property: string,
+): string | undefined {
+  const targetProperty = toAsciiLowerCase(property.trim());
+  if (!targetProperty) return undefined;
+
+  let cursor = 0;
+  while (cursor < lowerHtml.length) {
+    const openIndex = lowerHtml.indexOf('<meta', cursor);
+    if (openIndex === -1) break;
+
+    const afterTagName = openIndex + 5;
+    if (afterTagName >= lowerHtml.length) break;
+
+    const boundaryCode = lowerHtml.charCodeAt(afterTagName);
+    if (!isHtmlTagBoundary(boundaryCode)) {
+      cursor = afterTagName;
+      continue;
+    }
+
+    const closeIndex = lowerHtml.indexOf('>', afterTagName);
+    if (closeIndex === -1) break;
+
+    if (closeIndex > afterTagName) {
+      const matched = parseMetaTagContent(
+        html.slice(afterTagName, closeIndex),
+        lowerHtml.slice(afterTagName, closeIndex),
+        targetProperty,
+      );
+      if (matched !== undefined) {
+        return matched;
+      }
+    }
+
+    cursor = closeIndex + 1;
+  }
+
+  return undefined;
+}
+
 function extractMetaContent(
   html: string,
   property: string,
 ): string | undefined {
-  const metaRegex = /<meta\b[^>]*>/gi;
-  let match: RegExpExecArray | null;
-
-  while ((match = metaRegex.exec(html)) !== null) {
-    const tag = match[0];
-    const propertyMatch = tag.match(
-      new RegExp(`(?:property|name)=(['"])${property}\\1`, 'i'),
-    );
-    if (!propertyMatch) continue;
-
-    const contentMatch = tag.match(/content=(['"])(.*?)\1/i);
-    if (contentMatch?.[2]) return contentMatch[2].trim();
-  }
-
-  return undefined;
+  return extractMetaContentFromLower(html, toAsciiLowerCase(html), property);
 }
 
 function extractImageFromHtml(
@@ -238,16 +608,63 @@ function decodeHtmlEntities(value: string): string {
 }
 
 function stripTags(value: string): string {
-  return value.replace(/<[^>]*>/g, ' ');
+  let openIndex = value.indexOf('<');
+  if (openIndex === -1) {
+    return value;
+  }
+
+  let cursor = 0;
+  const parts: string[] = [];
+  while (openIndex !== -1) {
+    const closeIndex = value.indexOf('>', openIndex + 1);
+    if (closeIndex === -1) {
+      break;
+    }
+    if (openIndex > cursor) {
+      parts.push(value.slice(cursor, openIndex));
+    }
+    parts.push(' ');
+    cursor = closeIndex + 1;
+    openIndex = value.indexOf('<', cursor);
+  }
+
+  if (cursor === 0) {
+    return value;
+  }
+  if (cursor < value.length) {
+    parts.push(value.slice(cursor));
+  }
+  return parts.join('');
 }
 
 function extractTitleFromHtml(html: string, fallback: string): string {
-  const ogTitle = extractMetaContent(html, 'og:title');
+  const lowerHtml = toAsciiLowerCase(html);
+  const ogTitle = extractMetaContentFromLower(html, lowerHtml, 'og:title');
   if (ogTitle) return decodeHtmlEntities(ogTitle);
 
-  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  if (titleMatch?.[1])
-    return decodeHtmlEntities(stripTags(titleMatch[1])).trim();
+  let cursor = 0;
+  while (cursor < lowerHtml.length) {
+    const openIndex = lowerHtml.indexOf('<title', cursor);
+    if (openIndex === -1) break;
+
+    const afterTagName = openIndex + 6;
+    if (afterTagName >= lowerHtml.length) break;
+
+    if (!isHtmlTagBoundary(lowerHtml.charCodeAt(afterTagName))) {
+      cursor = afterTagName;
+      continue;
+    }
+
+    const tagCloseIndex = lowerHtml.indexOf('>', afterTagName);
+    if (tagCloseIndex === -1) return fallback;
+
+    const closeTagIndex = lowerHtml.indexOf('</title>', tagCloseIndex + 1);
+    if (closeTagIndex === -1) return fallback;
+
+    const rawTitle = html.slice(tagCloseIndex + 1, closeTagIndex);
+    const cleaned = decodeHtmlEntities(stripTags(rawTitle)).trim();
+    return cleaned || fallback;
+  }
 
   return fallback;
 }
@@ -813,11 +1230,7 @@ function extractWithFallback(
 
 export function isGarbageContent(content: string): boolean {
   if (isCloudflareChallenge(content)) return true;
-  const text = content
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
+  const text = stripTags(content).replace(/\s+/g, ' ').trim().toLowerCase();
   if (!text) return true;
   const garbageIndicators = [
     'google search',
