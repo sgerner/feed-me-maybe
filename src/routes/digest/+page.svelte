@@ -117,7 +117,7 @@
     lastAppliedUrlSearch = nextSearch;
     if (target !== current) {
       try {
-        await goto(target, { replaceState: true, reset: false });
+        await goto(target, { replace: true, reset: false });
       } catch {
         // Ignore URL sync failures in non-navigation contexts.
       }
