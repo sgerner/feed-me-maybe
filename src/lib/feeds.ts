@@ -1,4 +1,5 @@
 import { addToast } from '#lib/stores/toast.svelte.ts';
+import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 
 let syncRequest: Promise<boolean> | null = null;
@@ -36,6 +37,12 @@ export async function syncFeeds(options: { silent?: boolean } = {}) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ force: !silent }),
       });
+      if (res.status === 401) {
+        if (!silent) {
+          await redirectToLoginOnUnauthorized();
+        }
+        return false;
+      }
       if (res.ok && !silent) {
         addToast('Syncing feeds in background', 'success');
       }
@@ -63,6 +70,12 @@ export async function syncFeed(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ force: !silent }),
     });
+    if (res.status === 401) {
+      if (!silent) {
+        await redirectToLoginOnUnauthorized();
+      }
+      return false;
+    }
     if (!res.ok) throw new Error('Feed sync request failed');
     if (silent) return 'pending';
     const queued = (await res.json()) as {
@@ -106,6 +119,12 @@ export async function syncFeed(
             signal: AbortSignal.timeout(10_000),
           },
         );
+        if (poll.status === 401) {
+          if (!silent) {
+            await redirectToLoginOnUnauthorized();
+          }
+          return false;
+        }
         if (!poll.ok) break;
         const detail = (await poll.json()) as {
           job?: { status?: string; scheduledAt?: number | null } | null;
