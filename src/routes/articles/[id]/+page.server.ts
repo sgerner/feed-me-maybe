@@ -20,7 +20,7 @@ import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
-import { sanitizeHtml } from '#lib/utils/format.ts';
+import { sanitizeHtml, stripHtmlToText } from '#lib/utils/format.ts';
 
 function stripHtmlText(value: unknown): string {
   return typeof value === 'string' ? stripHtml(value) : '';
@@ -87,8 +87,8 @@ function shouldExtractImmediatelyInAppMode(
     return false;
   }
 
-  const contentLength = stripHtmlText(article.content).length;
-  const summaryLength = stripHtmlText(article.summary).length;
+  const contentLength = stripHtmlToText(article.content).length;
+  const summaryLength = stripHtmlToText(article.summary).length;
   return contentLength <= summaryLength;
 }
 

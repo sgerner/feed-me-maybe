@@ -1,43 +1,23 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
-import { fetchPublisherArticle } from '#lib/server/archive.ts';
-import { applyArticleContentUpgrade } from '#lib/server/feed/article-crawl.ts';
+import {
+  applyArticleContentUpgrade,
+  fetchArticlePublisherContent,
+  getArticleCrawlRow,
+} from '#lib/server/feed/article-crawl.ts';
 import { wakePoller } from '#lib/server/poller.ts';
-import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 
 export const POST: RequestHandler = async ({ locals, params }) => {
   if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
 
   const db = getDb();
-  const article = db
-    .prepare(
-      `
-    SELECT a.feed_id, a.url, a.external_url, a.content, a.summary, f.use_proxy, f.css_selector
-    FROM articles a JOIN feeds f ON f.id = a.feed_id
-    WHERE a.id = ?
-  `,
-    )
-    .get(params.id) as
-    | {
-        feed_id: string;
-        url: string;
-        external_url: string | null;
-        content: string | null;
-        summary: string | null;
-        use_proxy: number;
-        css_selector: string | null;
-      }
-    | undefined;
+  const article = getArticleCrawlRow(params.id, db);
   if (!article)
     return Response.json({ error: 'Article not found' }, { status: 404 });
 
-  const result = await fetchPublisherArticle(
-    article.external_url || article.url,
-    article.use_proxy ? getConfiguredProxyBaseUrl() : undefined,
-    article.css_selector || undefined,
-  );
-  if (!result?.content) {
+  const result = await fetchArticlePublisherContent(article);
+  if (!result) {
     return Response.json(
       { error: 'The publisher did not return readable article text.' },
       { status: 422 },
