@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getContext, onMount } from 'svelte';
+  import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
@@ -8,6 +9,7 @@
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { syncFeeds } from '#lib/feeds.ts';
   import { getCachedArticles } from '#lib/offline/index.ts';
+  import { buildUnreadSearchQuery } from '#lib/search-query.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
@@ -94,6 +96,12 @@
     return params;
   });
 
+  const unreadSearchHref = $derived.by(() => {
+    const params = new SvelteURLSearchParams();
+    params.set('q', buildUnreadSearchQuery(data.category));
+    return `/search?${params.toString()}`;
+  });
+
   function setSort(nextSort: ArticleSort) {
     const next = new URL(pageStore.url.href);
     if (nextSort === 'ranked') {
@@ -102,7 +110,8 @@
       next.searchParams.set('sort', nextSort);
     }
     next.searchParams.delete('page');
-    void goto(`${next.pathname}${next.search}`, { reset: false });
+    const target = `${next.pathname}${next.search}`;
+    void goto(target, { replaceState: true, reset: false });
   }
 
   // Count refreshes can replace page data while reusing the loaded articles.
@@ -194,7 +203,7 @@
       {/each}
     </div>
     {#snippet actions()}
-      <a href="/search?q=is%3Aunread" class="btn preset-tonal no-underline"
+      <a href={unreadSearchHref} class="btn preset-tonal no-underline"
         >Search unread</a
       >
     {/snippet}
