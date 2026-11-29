@@ -9,6 +9,7 @@ export default [
       'build/',
       '.svelte-kit/',
       'dist/',
+      '.wrangler/',
       '.opencode/',
       '.venv/',
       'data/',

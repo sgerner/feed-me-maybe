@@ -8,5 +8,8 @@ select = ["E4", "E501", "E7", "E9", "F", "UP"]
 [tool.mypy]
 python_version = "3.12"
 files = ["scripts"]
-check_untyped_defs = true
+strict = true
+
+[[tool.mypy.overrides]]
+module = ["PIL", "PIL.*"]
 ignore_missing_imports = true

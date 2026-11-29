@@ -29,7 +29,7 @@ publisher full-text retrieval require a connection.
 
 ## Prerequisites
 
-- **Node.js** 22.12.0 or later (CI and the Docker image use Node 26)
+- **Node.js** 22.19.0 or later (CI and the Docker image use Node 26)
 - **npm** (or any compatible package manager)
 - **Git**
 
@@ -188,6 +188,7 @@ CSRF protection to work correctly.
 | `APP_PASSWORD`      | Yes                             | -                                                                         | Password for application access                                                                                                                     |
 | `APP_SECRET`        | Required for AI/webhook secrets | -                                                                         | Random secret used to encrypt provider and webhook credentials; generate with `openssl rand -hex 32`. There is no fallback key.                     |
 | `ORIGIN`            | Recommended                     | -                                                                         | Public URL (e.g. `https://feed.example.com`). Required for CSRF protection when behind a reverse proxy                                              |
+| `COOKIE_SECURE`     | No                              | Request protocol (`true` on `https:`, `false` on `http:`)                 | Explicit `true` or `false` override for the `Secure` attribute on session and CSRF cookies                                                          |
 | `DATABASE_URL`      | No                              | `./data/feed-me-maybe.db` locally, `/app/data/feed-me-maybe.db` in Docker | Path to the SQLite database file. Already set in the Docker image; do not override unless you need a different location                             |
 | `HOST`              | No                              | `0.0.0.0`                                                                 | Server bind address                                                                                                                                 |
 | `PORT`              | No                              | `3000`                                                                    | Server port                                                                                                                                         |
@@ -305,7 +306,7 @@ python3 -m venv .venv
 python -m pip install -r requirements-dev.txt
 ```
 
-With `.venv` activated (so `ruff` and `mypy` resolve on `PATH`), run `npm run lint`, `npm run lint:python`, `npm run check`, `npm run check:python`, `npm run db:generate && npm run db:migrate`, `npm test`, and `npm run build` locally to match CI.
+With `.venv` activated (so `ruff` and `mypy` resolve on `PATH`), run `npm run lint`, `npm run lint:python`, `npm run check`, `npm run check:python`, `npm run db:generate && npm run db:migrate`, `APP_SECRET=ci-only-test-key-not-for-production npm test`, `npm run build`, and `npm run build:worker` locally to match CI.
 
 The running app uses its own ordered migrations in `src/lib/server/db/migrate.ts`.
 The Drizzle schema is not a complete representation of the runtime database;
