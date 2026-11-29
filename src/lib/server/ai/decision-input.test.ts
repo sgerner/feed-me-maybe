@@ -2,23 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   buildSafeDecisionInput,
   buildDecisionInputVariants,
-  buildPackedDecisionInput,
-  decisionInputJsonLength,
   JEV_DECISION_QUESTIONS,
   type DecisionState,
 } from './decision-input';
-
-function unpackRows(rows: unknown, fields: unknown): Record<string, unknown>[] {
-  if (!Array.isArray(rows) || !Array.isArray(fields)) {
-    throw new Error('Expected packed rows and field schema arrays');
-  }
-  return rows.map((row) => {
-    if (!Array.isArray(row)) throw new Error('Expected tuple row');
-    return Object.fromEntries(
-      fields.map((field, index) => [String(field), row[index]]),
-    );
-  });
-}
 
 function makeState(): DecisionState {
   return {
@@ -80,11 +66,11 @@ describe('experimental Jev decision inputs', () => {
 
     expect(variants.full).toEqual(state);
     expect(variants.full).not.toBe(state);
-    expect(decisionInputJsonLength(variants.compact)).toBeLessThan(
-      decisionInputJsonLength(variants.full),
+    expect(JSON.stringify(variants.compact).length).toBeLessThan(
+      JSON.stringify(variants.full).length,
     );
-    expect(decisionInputJsonLength(variants.minimal)).toBeLessThan(
-      decisionInputJsonLength(variants.compact),
+    expect(JSON.stringify(variants.minimal).length).toBeLessThan(
+      JSON.stringify(variants.compact).length,
     );
 
     expect(
@@ -271,58 +257,6 @@ describe('experimental Jev decision inputs', () => {
     expect(variants.compact.candidate.title).toMatch(/…$/);
     expect(variants.minimal.candidate.title).toHaveLength(160);
     expect(variants.minimal.candidate.title).toMatch(/…$/);
-  });
-
-  it('packs compact preferences and sources with schemas and reconstructs the same information', () => {
-    const state = makeState();
-    const compact = buildDecisionInputVariants(state).compact;
-    const packed = buildPackedDecisionInput(state);
-    const profile = packed.reader_profile;
-
-    expect(profile.preference_fields).toEqual([
-      'type',
-      'value',
-      'strength',
-      'evidence_count',
-    ]);
-    expect(profile.source_fields).toEqual(['source', 'interactions']);
-    expect(
-      unpackRows(profile.positive_preferences, profile.preference_fields),
-    ).toEqual(compact.reader_profile.positive_preferences);
-    expect(
-      unpackRows(profile.negative_preferences, profile.preference_fields),
-    ).toEqual(compact.reader_profile.negative_preferences);
-    expect(
-      unpackRows(profile.preferred_sources, profile.source_fields),
-    ).toEqual(compact.reader_profile.preferred_sources);
-    expect(unpackRows(profile.avoided_sources, profile.source_fields)).toEqual(
-      compact.reader_profile.avoided_sources,
-    );
-    expect(profile.negative_preferences).toHaveLength(
-      (compact.reader_profile.negative_preferences as unknown[]).length,
-    );
-    expect(decisionInputJsonLength(packed)).toBeLessThan(
-      decisionInputJsonLength(compact),
-    );
-  });
-
-  it('omits only empty candidate fields and does not mutate source state', () => {
-    const state = makeState();
-    state.candidate.summary = '';
-    state.candidate.categories = [];
-    state.candidate.entities = null;
-    state.candidate.content_type = '  ';
-    state.candidate.age_hours = 0;
-    const original = structuredClone(state);
-
-    const packed = buildPackedDecisionInput(state);
-    expect(state).toEqual(original);
-    expect(packed.candidate).not.toHaveProperty('summary');
-    expect(packed.candidate).not.toHaveProperty('categories');
-    expect(packed.candidate).not.toHaveProperty('entities');
-    expect(packed.candidate).not.toHaveProperty('content_type');
-    expect(packed.candidate.age_hours).toBe(0);
-    expect(packed.candidate.title).toBeTruthy();
   });
 
   it('exports personalized match, evidence, and hype questions with the live would_open wording', () => {
