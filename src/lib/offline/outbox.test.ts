@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const idbMocks = vi.hoisted(() => {
   const stores = new Map<string, Map<string, unknown>>([
@@ -42,7 +42,15 @@ const idbMocks = vi.hoisted(() => {
         for (const record of records) store.set(keyFor(record), record);
       },
     ),
-    settleOutboxReplay: vi.fn(),
+    settleOutboxReplay: vi.fn(
+      async (updated: OfflineMutation[], removedIds: string[]) => {
+        const outbox = stores.get('outbox')!;
+        for (const id of removedIds) outbox.delete(id);
+        for (const item of updated) {
+          if (outbox.has(item.id)) outbox.set(item.id, item);
+        }
+      },
+    ),
   };
 });
 
@@ -54,6 +62,7 @@ import {
   coalesceMutations,
   enqueueOfflineMutations,
   getOfflineMutations,
+  replayOfflineMutations,
   requeueBlockedMutations,
   replayMutationBatch,
 } from './outbox';
@@ -87,6 +96,41 @@ describe('offline mutation outbox', () => {
   beforeEach(() => {
     idbMocks.reset();
     vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('attaches a 15s AbortSignal.timeout when replaying scoped outbox mutations', async () => {
+    const queued = mutation(1, 'article-1', 'save');
+    idbMocks.stores.get('outbox')!.set(queued.id, queued);
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      return new Response(null, { status: 200 });
+    });
+
+    const result = await replayOfflineMutations('test-user', {
+      fetchImpl,
+      now: 10,
+    });
+
+    expect(result).toMatchObject({
+      state: 'idle',
+      synced: 1,
+      remaining: 0,
+    });
+    expect(timeoutSpy).toHaveBeenCalledOnce();
+    expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+    expect(fetchImpl).toHaveBeenCalledWith(
+      '/api/interactions',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        signal: timeoutSpy.mock.results[0]?.value,
+      }),
+    );
   });
 
   it('preserves FIFO order across articles', async () => {
