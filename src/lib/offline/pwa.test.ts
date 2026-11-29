@@ -66,31 +66,58 @@ describe('offline PWA contract', () => {
       resolve(root, 'static/offline.html'),
       'utf8',
     );
+    const offlineScript = readFileSync(
+      resolve(root, 'static/offline.js'),
+      'utf8',
+    );
+    const hooksServer = readFileSync(
+      resolve(root, 'src/hooks.server.ts'),
+      'utf8',
+    );
+    const tsconfig = JSON.parse(
+      readFileSync(resolve(root, 'tsconfig.json'), 'utf8'),
+    ) as { include?: string[] };
     const appHtml = readFileSync(resolve(root, 'src/app.html'), 'utf8');
 
     expect(appHtml).toContain('%sveltekit.assets%/registerSW.js');
-    expect(offlinePage).toContain("'feed-me-maybe-offline'");
-    expect(offlinePage).toContain("get('active-scope')");
-    expect(offlinePage).toContain('item.scope === scope');
-    expect(offlinePage).toContain('heading.textContent = article.title');
+    expect(offlinePage).toContain('<script src="/offline.js"></script>');
+    expect(offlinePage).not.toContain('openDatabase');
     expect(offlinePage).toContain('<a href="/">All</a>');
     expect(offlinePage).toContain('<a href="/inbox">Unread</a>');
     expect(offlinePage).toContain('<a href="/search">Search</a>');
     expect(offlinePage).toContain('<a href="/saved">Saved</a>');
     expect(offlinePage).toContain('<a href="/digest">Briefing</a>');
-    expect(offlinePage).toContain('queueOfflineAction');
+
+    expect(hooksServer).toContain("pathname === '/offline.js'");
+    expect(tsconfig.include).toContain('static/**/*.js');
+
+    expect(offlineScript).toContain("'feed-me-maybe-offline'");
+    expect(offlineScript).toContain("get('active-scope')");
+    expect(offlineScript).toContain('item.scope === scope');
+    expect(offlineScript).toContain('heading.textContent = article.title');
+    expect(offlineScript).toContain('queueOfflineAction');
   });
 
-  it('retains user-content-* IDs, rewrites same-article #fragment links, and scrolls .article-body locally in offline.html', async () => {
+  it('retains user-content-* IDs, rewrites same-article #fragment links, and scrolls .article-body locally in offline.html + offline.js', async () => {
     const offlineHtml = readFileSync(
       resolve(root, 'static/offline.html'),
       'utf8',
     );
-    const scriptMatch = offlineHtml.match(/<script>([\s\S]*?)<\/script>/i);
-    expect(scriptMatch?.[1]).toBeTruthy();
+    const offlineScript = readFileSync(
+      resolve(root, 'static/offline.js'),
+      'utf8',
+    );
+    expect(offlineHtml).toContain('<script src="/offline.js"></script>');
 
-    const { window, document, HTMLElement, Element, Node } =
-      parseHTML(offlineHtml);
+    const {
+      window,
+      document,
+      HTMLElement,
+      HTMLAnchorElement,
+      HTMLInputElement,
+      Element,
+      Node,
+    } = parseHTML(offlineHtml);
     const scrolledTargets: string[] = [];
     (
       HTMLElement.prototype as unknown as Record<string, unknown>
@@ -193,7 +220,7 @@ describe('offline PWA contract', () => {
       },
     );
 
-    vm.runInNewContext(scriptMatch![1], {
+    vm.runInNewContext(offlineScript, {
       window: windowGlobal,
       document,
       location: fakeLocation,
@@ -201,6 +228,8 @@ describe('offline PWA contract', () => {
       indexedDB: fakeIndexedDb,
       DOMParser: DomParserShim,
       HTMLElement,
+      HTMLAnchorElement,
+      HTMLInputElement,
       Element,
       Node,
       CSS: fakeCss,

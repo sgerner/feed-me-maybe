@@ -3,6 +3,10 @@
   import { onMount, tick, untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import {
+    closeDisclosureMenu,
+    disclosureMenu,
+  } from '#lib/utils/disclosure-menu.ts';
+  import {
     canTriggerSingleKeyShortcut,
     getSingleKeyShortcutsEnabled,
   } from '#lib/utils/keyboard-shortcuts.ts';
@@ -18,6 +22,7 @@
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     executeArticleTriage,
@@ -158,13 +163,17 @@
     }, timeoutMs);
   }
 
-  function closeReaderMoreMenu(): void {
+  function closeReaderMoreMenu(options: { focusSummary?: boolean } = {}): void {
     readerMoreOpen = false;
     if (typeof document !== 'undefined') {
       const openMenu = document.querySelector<HTMLDetailsElement>(
         '[data-reader-more][open]',
       );
-      if (openMenu) openMenu.open = false;
+      if (openMenu) {
+        closeDisclosureMenu(openMenu, {
+          focusSummary: options.focusSummary ?? true,
+        });
+      }
     }
   }
 
@@ -423,14 +432,9 @@
     let task: Promise<void> | null = null;
     task = (async () => {
       try {
-        const signal =
-          typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-            ? AbortSignal.timeout(12_000)
-            : undefined;
-        const response = await fetch(
-          requestUrl,
-          signal ? { signal } : undefined,
-        );
+        const response = await fetch(requestUrl, {
+          signal: AbortSignal.timeout(12_000),
+        });
         if (!response.ok) {
           failedPrefetchKey = attemptKey;
           return;
@@ -1013,7 +1017,7 @@
   }
 
   async function jumpToReaderOutline(): Promise<void> {
-    closeReaderMoreMenu();
+    closeReaderMoreMenu({ focusSummary: false });
     if (!outlineOpen) {
       outlineOpen = true;
       await tick();
@@ -1239,16 +1243,6 @@
       return;
     }
 
-    const openMenu = document.querySelector<HTMLDetailsElement>(
-      '[data-reader-more][open]',
-    );
-    if (event.key === 'Escape' && openMenu) {
-      event.preventDefault();
-      openMenu.open = false;
-      readerMoreOpen = false;
-      return;
-    }
-
     const hasOpenModal = Boolean(
       document.querySelector('dialog[open], [aria-modal="true"]'),
     );
@@ -1315,12 +1309,6 @@
       event.preventDefault();
       void interact(key === 'l' ? 'thumbs_up' : 'thumbs_down');
     }
-  }
-
-  function handleReaderWindowPointerDown(event: PointerEvent): void {
-    const target = event.target as Element | null;
-    if (target?.closest('[data-reader-more]')) return;
-    readerMoreOpen = false;
   }
 
   async function interact(type: InteractionType) {
@@ -1457,7 +1445,7 @@
         }
         void cacheReaderState(state, targetArticleId);
       }
-    } catch {
+    } catch (err) {
       // Revert on failure
       if (article.id === targetArticleId) {
         liked = prevLiked;
@@ -1468,7 +1456,9 @@
         read = prevRead;
       }
       markQueueArticleDismissed(targetArticleId, prevHidden || prevDisliked);
-      addToast('Action failed', 'error');
+      if (!isUnauthorizedError(err)) {
+        addToast('Action failed', 'error');
+      }
     } finally {
       pendingAction = null;
     }
@@ -1513,16 +1503,18 @@
       ) {
         read = result.after.read;
       }
-    } catch {
+    } catch (err) {
       if (article.id === targetArticleId) {
         read = prevRead;
       }
-      addToast(
-        prevRead
-          ? 'Could not mark article as unread'
-          : 'Could not mark article as read',
-        'error',
-      );
+      if (!isUnauthorizedError(err)) {
+        addToast(
+          prevRead
+            ? 'Could not mark article as unread'
+            : 'Could not mark article as read',
+          'error',
+        );
+      }
     } finally {
       pendingAction = null;
     }
@@ -1692,10 +1684,7 @@
   <title>{article.title} · Feed Me Maybe</title>
 </svelte:head>
 
-<svelte:window
-  onkeydown={handleLightboxKeydown}
-  onpointerdown={handleReaderWindowPointerDown}
-/>
+<svelte:window onkeydown={handleLightboxKeydown} />
 
 <div
   class={isEmbeddedMode
@@ -2450,6 +2439,11 @@
       class="reader-bar-more"
       data-reader-more
       bind:open={readerMoreOpen}
+      use:disclosureMenu={{
+        onOpenChange: (open) => {
+          readerMoreOpen = open;
+        },
+      }}
     >
       <summary
         class="reader-bar-btn"
@@ -2631,7 +2625,7 @@
           href={sourceHref}
           target="_blank"
           rel="noopener noreferrer"
-          onclick={closeReaderMoreMenu}
+          onclick={() => closeReaderMoreMenu()}
           class="action-btn min-h-11 px-3 rounded-full no-underline hover:!text-primary-300"
           aria-label={mode === 'archive'
             ? 'Open archived source'
