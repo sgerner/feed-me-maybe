@@ -2,6 +2,8 @@
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
+  import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { syncFeed } from '#lib/feeds.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
@@ -358,11 +360,8 @@
 </svelte:head>
 
 <PullToRefresh onSync={handleSync} {syncing}>
-  <div
-    class="mb-8 flex flex-col gap-4 md:flex-row md:items-start md:justify-between"
-  >
-    <div class="min-w-0 flex-1">
-      <h1 class="section-title break-words">{feed.title || 'Untitled Feed'}</h1>
+  <StreamHeader title={feed.title || 'Untitled Feed'}>
+    {#snippet badges()}
       {#if feed.source_type === 'reddit'}
         {@const meta = parseRedditMeta(feed.source_metadata)}
         {#if meta}
@@ -392,37 +391,40 @@
         {/if}
       {/if}
 
-      <div class="mt-3 flex flex-wrap items-center gap-2">
-        {#if !feed.enabled}
-          <span
-            class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-            style="background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--color-warning-300); border-radius: 2px;"
-            >Disabled</span
-          >
-        {/if}
-        {#if feed.use_proxy}
-          <span
-            class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-            style="background: color-mix(in oklch, var(--color-primary-500) 12%, transparent); color: var(--color-primary-300); border-radius: 2px;"
-            >Proxy</span
-          >
-        {/if}
-        {#if feed.fetch_full_text}
-          <span
-            class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-            style="background: color-mix(in oklch, var(--color-success-500) 14%, transparent); color: var(--color-success-300); border-radius: 2px;"
-            >Full Text</span
-          >
-        {/if}
-        {#if pageData.showHiddenContent}
-          <span
-            class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-            style="background: color-mix(in oklch, var(--color-secondary-500) 12%, transparent); color: var(--color-secondary-300); border-radius: 2px;"
-          >
-            Hidden · {pageData.hiddenContentLimit || 30} recent
-          </span>
-        {/if}
-      </div>
+      {#if !feed.enabled || feed.use_proxy || feed.fetch_full_text || pageData.showHiddenContent}
+        <div class="mt-3 flex flex-wrap items-center gap-2">
+          {#if !feed.enabled}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              >Disabled</span
+            >
+          {/if}
+          {#if feed.use_proxy}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-primary-500) 12%, transparent); color: var(--color-primary-300); border-radius: 2px;"
+              >Proxy</span
+            >
+          {/if}
+          {#if feed.fetch_full_text}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-success-500) 14%, transparent); color: var(--color-success-300); border-radius: 2px;"
+              >Full Text</span
+            >
+          {/if}
+          {#if pageData.showHiddenContent}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-secondary-500) 12%, transparent); color: var(--color-secondary-300); border-radius: 2px;"
+            >
+              Hidden · {pageData.hiddenContentLimit || 30} recent
+            </span>
+          {/if}
+        </div>
+      {/if}
+
       {#if feed.error_count > 0}
         <p class="mt-3 break-words text-sm text-error-300">
           {feed.error_count} failed {feed.error_count === 1
@@ -431,9 +433,9 @@
           {#if feed.last_error}<span class="block">{feed.last_error}</span>{/if}
         </p>
       {/if}
-    </div>
+    {/snippet}
 
-    <div class="flex flex-wrap items-center gap-2 md:justify-end">
+    {#snippet actions()}
       <button
         type="button"
         class="btn preset-filled-surface-200-800 h-10 px-3"
@@ -444,14 +446,14 @@
         {syncing ? 'Refreshing…' : 'Refresh feed'}
       </button>
       <ToggleButton
-        class="btn flex h-10 w-10 items-center justify-center p-0 md:h-auto md:w-auto md:px-4 md:py-2 md:gap-2"
+        class="btn flex h-10 w-10 items-center justify-center p-0 lg:w-auto lg:gap-2 lg:px-3.5"
         pressedClass="border border-primary-400/45 bg-primary-500/20 text-primary-100"
         unpressedClass="preset-filled-surface-200-800"
         onclick={toggleHiddenContent}
         pressed={Boolean(pageData.showHiddenContent)}
         label="Show hidden"
         accessibleLabel="Show hidden articles"
-        labelClass="hidden md:inline"
+        labelClass="hidden lg:inline"
         title={pageData.showHiddenContent
           ? 'Hide hidden articles'
           : 'Show hidden articles'}
@@ -498,7 +500,7 @@
       </ToggleButton>
       <button
         type="button"
-        class="btn preset-filled-surface-200-800 flex h-10 w-10 items-center justify-center p-0 md:h-auto md:w-auto md:px-4 md:py-2 md:gap-2"
+        class="btn preset-filled-surface-200-800 flex h-10 w-10 items-center justify-center p-0 lg:w-auto lg:gap-2 lg:px-3.5"
         onclick={() => (showSettings = !showSettings)}
         aria-label="Settings"
         aria-expanded={showSettings}
@@ -516,10 +518,10 @@
             d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.1a2 2 0 0 1-1-1.72v-.51a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
           /><circle cx="12" cy="12" r="3" /></svg
         >
-        <span class="hidden md:inline">Settings</span>
+        <span class="hidden lg:inline">Settings</span>
       </button>
-    </div>
-  </div>
+    {/snippet}
+  </StreamHeader>
 
   {#if pageData.showHiddenContent}
     <div
@@ -720,10 +722,7 @@
   {/if}
 
   {#if !pageData.showHiddenContent}
-    <div
-      class="-mx-3 mb-0 flex flex-wrap items-center justify-between gap-2 border-b px-3 md:mx-0 md:mb-5 md:px-0"
-      style="border-color: color-mix(in oklch, var(--color-surface-100) 8%, transparent);"
-    >
+    <FeedToolbar>
       <div
         class="feed-sort-tabs"
         role="group"
@@ -744,18 +743,24 @@
           onclick={() => setUnreadFilter(true)}>Unread</button
         >
       </div>
-      <div class="feed-sort-tabs" role="group" aria-label="Sort feed articles">
-        {#each SORT_OPTIONS as option (option.value)}
-          <button
-            type="button"
-            class="feed-sort-tab"
-            class:feed-sort-tab-active={currentSort === option.value}
-            aria-pressed={currentSort === option.value}
-            onclick={() => setSort(option.value)}>{option.label}</button
-          >
-        {/each}
-      </div>
-    </div>
+      {#snippet actions()}
+        <div
+          class="feed-sort-tabs"
+          role="group"
+          aria-label="Sort feed articles"
+        >
+          {#each SORT_OPTIONS as option (option.value)}
+            <button
+              type="button"
+              class="feed-sort-tab"
+              class:feed-sort-tab-active={currentSort === option.value}
+              aria-pressed={currentSort === option.value}
+              onclick={() => setSort(option.value)}>{option.label}</button
+            >
+          {/each}
+        </div>
+      {/snippet}
+    </FeedToolbar>
   {/if}
 
   {#key `${pageData.feedId}:${currentUnreadOnly}:${currentSort}:${Boolean(pageData.showHiddenContent)}`}
