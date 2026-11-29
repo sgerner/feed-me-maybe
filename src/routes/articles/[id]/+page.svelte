@@ -27,12 +27,14 @@
     type SpeechPlaybackState,
   } from '#lib/utils/reader-tts.ts';
   import {
+    countUserContentIds,
     extractArticleHeadings,
     formatContent,
     normalizeFragmentHref,
     normalizeUserContentId,
     renderContent,
     shouldToggleReaderOutline,
+    stripHtmlToText,
     type ReaderHeading,
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
@@ -207,17 +209,9 @@
   );
   const articleContent = $derived(fetchedContent ?? article.content);
 
-  function stripPlainText(value: string | null | undefined): string {
-    if (!value) return '';
-    return value
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-  }
-
   const canToggleSummaryAndFullText = $derived.by(() => {
-    const bodyText = stripPlainText(articleContent);
-    const summaryText = stripPlainText(article.summary);
+    const bodyText = stripHtmlToText(articleContent);
+    const summaryText = stripHtmlToText(article.summary);
     return (
       Boolean(bodyText && summaryText && bodyText !== summaryText) &&
       (Boolean(fetchedContent) ||
@@ -499,11 +493,11 @@
         (item) => item.id === targetId,
       );
       if (existing?.content) {
-        const existingPlainLen = stripPlainText(existing.content).length;
-        const candidatePlainLen = stripPlainText(candidateContent).length;
+        const existingPlainLen = stripHtmlToText(existing.content).length;
+        const candidatePlainLen = stripHtmlToText(candidateContent).length;
         const candidateHasMoreIds =
-          (candidateContent.match(/\bid="user-content-/gi) ?? []).length >
-          (existing.content.match(/\bid="user-content-/gi) ?? []).length;
+          countUserContentIds(candidateContent) >
+          countUserContentIds(existing.content);
         if (
           existingPlainLen > candidatePlainLen ||
           (existing.content.length > candidateContent.length &&
@@ -2512,11 +2506,13 @@
 
         <span
           class="reader-tts-rate"
+          role="status"
           aria-live="polite"
-          aria-label={`Speech speed ${formatSpeechRate(speechRate)}`}
           title={`Speech speed: ${formatSpeechRate(speechRate)}`}
         >
-          {formatSpeechRate(speechRate)}
+          <span class="sr-only">Speech speed </span>{formatSpeechRate(
+            speechRate,
+          )}
         </span>
 
         <button
@@ -2973,9 +2969,12 @@
                 </button>
                 <span
                   class="inline-flex min-h-11 min-w-14 items-center justify-center rounded-full border border-white/10 bg-white/5 px-2.5 text-xs font-semibold tabular-nums text-primary-300"
+                  role="status"
                   aria-live="polite"
                 >
-                  {formatSpeechRate(speechRate)}
+                  <span class="sr-only">Speech speed </span>{formatSpeechRate(
+                    speechRate,
+                  )}
                 </span>
                 <button
                   type="button"
