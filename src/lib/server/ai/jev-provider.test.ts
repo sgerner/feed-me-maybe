@@ -152,8 +152,10 @@ describe('selected ranking provider', () => {
       DATABASE_URL: process.env.DATABASE_URL,
     }));
 
+    let closeResetDb: (() => void) | undefined;
     try {
-      const { getDb } = await import('#lib/server/db/index.ts');
+      const { getDb, closeDb } = await import('#lib/server/db/index.ts');
+      closeResetDb = closeDb;
       const {
         isJevConfigured,
         isRankingProviderConfigured,
@@ -213,6 +215,7 @@ describe('selected ranking provider', () => {
       expect(isJevConfigured()).toBe(false);
       expect(isSubqConfigured()).toBe(false);
     } finally {
+      closeResetDb?.();
       vi.doUnmock('$app/env/private');
       vi.resetModules();
     }
