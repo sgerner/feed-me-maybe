@@ -23,8 +23,10 @@ describe('selected ranking provider', () => {
   const originalEnv = {
     JEV_API_KEY: process.env.JEV_API_KEY,
     JEV_API_KEY_FILE: process.env.JEV_API_KEY_FILE,
+    JEV_API_URL: process.env.JEV_API_URL,
     TYPESAFE_API_KEY: process.env.TYPESAFE_API_KEY,
     TYPESAFE_API_KEY_FILE: process.env.TYPESAFE_API_KEY_FILE,
+    TYPESAFE_API_URL: process.env.TYPESAFE_API_URL,
     SUBQ_API_KEY: process.env.SUBQ_API_KEY,
     SUBQ_API_KEY_FILE: process.env.SUBQ_API_KEY_FILE,
   };
@@ -40,6 +42,8 @@ describe('selected ranking provider', () => {
     process.env.TYPESAFE_API_KEY = '';
     process.env.JEV_API_KEY_FILE = '';
     process.env.TYPESAFE_API_KEY_FILE = '';
+    process.env.JEV_API_URL = '';
+    process.env.TYPESAFE_API_URL = '';
     process.env.SUBQ_API_KEY = 'test-subq-key';
     process.env.SUBQ_API_KEY_FILE = '';
 
@@ -121,6 +125,102 @@ describe('selected ranking provider', () => {
     expect(isRankingProviderConfigured('subq')).toBe(false);
   });
 
+  it('loads ranking keys, secret files, and endpoints from $app/env/private while honoring empty-string overrides', async () => {
+    await insertArticle('dotenv-jev-score');
+    const dotenvKeyFile = join(testDb.dir, 'dotenv-typesafe-key');
+    writeFileSync(dotenvKeyFile, 'file-typesafe-key\n', { mode: 0o600 });
+
+    delete process.env.TYPESAFE_API_KEY;
+    delete process.env.JEV_API_KEY;
+    delete process.env.SUBQ_API_KEY;
+    delete process.env.TYPESAFE_API_KEY_FILE;
+    delete process.env.JEV_API_KEY_FILE;
+    delete process.env.SUBQ_API_KEY_FILE;
+    delete process.env.TYPESAFE_API_URL;
+    delete process.env.JEV_API_URL;
+
+    vi.resetModules();
+    vi.doMock('$app/env/private', () => ({
+      TYPESAFE_API_KEY: '',
+      TYPESAFE_API_KEY_FILE: dotenvKeyFile,
+      TYPESAFE_API_URL: 'https://dotenv.typesafe.example/v1/systemone',
+      JEV_API_KEY: '',
+      JEV_API_KEY_FILE: '',
+      JEV_API_URL: '',
+      SUBQ_API_KEY: 'dotenv-subq-key',
+      SUBQ_API_KEY_FILE: '',
+      DATABASE_URL: process.env.DATABASE_URL,
+    }));
+
+    let closeResetDb: (() => void) | undefined;
+    try {
+      const { getDb, closeDb } = await import('#lib/server/db/index.ts');
+      closeResetDb = closeDb;
+      const {
+        isJevConfigured,
+        isRankingProviderConfigured,
+        isSubqConfigured,
+        processJevArticle,
+      } = await import('./jev');
+
+      expect(isJevConfigured()).toBe(true);
+      expect(isSubqConfigured()).toBe(true);
+      expect(isRankingProviderConfigured('jev')).toBe(true);
+
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation(
+          async () =>
+            new Response(
+              JSON.stringify({ answers: { would_open: { noul: 0.91 } } }),
+              { status: 200 },
+            ),
+        );
+
+      expect(await processJevArticle('dotenv-jev-score')).toEqual({
+        model: 'jev-latest',
+      });
+      expect(
+        getDb()
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .get('dotenv-jev-score'),
+      ).toEqual({ jev_score: 0.91 });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy.mock.calls[0][0]).toBe(
+        'https://dotenv.typesafe.example/v1/systemone',
+      );
+      expect(fetchSpy.mock.calls[0][1]?.headers).toMatchObject({
+        Authorization: 'Bearer file-typesafe-key',
+      });
+
+      // Runtime process.env endpoint override applies immediately without re-importing.
+      process.env.TYPESAFE_API_URL =
+        'https://runtime.typesafe.example/v1/systemone';
+      await insertArticle('runtime-endpoint-score');
+      expect(await processJevArticle('runtime-endpoint-score')).toEqual({
+        model: 'jev-latest',
+      });
+      expect(
+        getDb()
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .get('runtime-endpoint-score'),
+      ).toEqual({ jev_score: 0.91 });
+      expect(fetchSpy.mock.calls[1][0]).toBe(
+        'https://runtime.typesafe.example/v1/systemone',
+      );
+
+      // Empty-string overrides in process.env suppress $app/env/private fallbacks.
+      process.env.TYPESAFE_API_KEY_FILE = '';
+      process.env.SUBQ_API_KEY = '';
+      expect(isJevConfigured()).toBe(false);
+      expect(isSubqConfigured()).toBe(false);
+    } finally {
+      closeResetDb?.();
+      vi.doUnmock('$app/env/private');
+      vi.resetModules();
+    }
+  });
+
   it('checks a SubQ secret file without returning its contents', async () => {
     process.env.SUBQ_API_KEY = '';
     process.env.SUBQ_API_KEY_FILE = testSubqKeyPath;
@@ -147,7 +247,7 @@ describe('selected ranking provider', () => {
     await insertArticle('subq-score');
     const { applySettingsMutation } = await import('#lib/server/settings.ts');
     const { JEV_DECISION_QUESTIONS } = await import('./decision-input');
-    const { scoreArticleWithJev } = await import('./jev');
+    const { processJevArticle } = await import('./jev');
     const { getDb } = await import('#lib/server/db/index.ts');
     expect(applySettingsMutation('ranking_provider', 'subq')).toMatchObject({
       success: true,
@@ -164,7 +264,9 @@ describe('selected ranking provider', () => {
         },
       ),
     );
-    expect(await scoreArticleWithJev('subq-score')).toBe(0.82);
+    expect(await processJevArticle('subq-score')).toEqual({
+      model: 'subq-snap-preview',
+    });
 
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     const [url, init] = fetchSpy.mock.calls[0];
@@ -187,7 +289,7 @@ describe('selected ranking provider', () => {
   it('deduplicates source preferences and ignores automatic hides', async () => {
     await insertArticle('profile-candidate');
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { scoreArticleWithJev } = await import('./jev');
+    const { processJevArticle } = await import('./jev');
     const db = getDb();
     const now = Date.now();
     const insertFeed = db.prepare(
@@ -285,7 +387,7 @@ describe('selected ranking provider', () => {
           { status: 200 },
         ),
       );
-    await scoreArticleWithJev('profile-candidate');
+    await processJevArticle('profile-candidate');
 
     const payload = JSON.parse(String(fetchSpy.mock.calls[0][1]?.body));
     const profile = payload.state.reader_profile as {
@@ -321,12 +423,12 @@ describe('selected ranking provider', () => {
           { status: 200 },
         ),
       );
-      const { scoreArticleWithJev } = await import('./jev');
+      const { processJevArticle } = await import('./jev');
       const { getDb } = await import('#lib/server/db/index.ts');
 
-      await expect(
-        scoreArticleWithJev(`null-score-${provider}`),
-      ).rejects.toThrow('no usable would_open score');
+      await expect(processJevArticle(`null-score-${provider}`)).rejects.toThrow(
+        'no usable would_open score',
+      );
       const row = getDb()
         .prepare('SELECT jev_score, jev_error FROM articles WHERE id = ?')
         .get(`null-score-${provider}`) as {
@@ -348,12 +450,12 @@ describe('selected ranking provider', () => {
           { status: 200 },
         ),
       );
-      const { scoreArticleWithJev } = await import('./jev');
+      const { processJevArticle } = await import('./jev');
       const { getDb } = await import('#lib/server/db/index.ts');
 
-      await expect(
-        scoreArticleWithJev(`out-of-range-${score}`),
-      ).rejects.toThrow('no usable would_open score');
+      await expect(processJevArticle(`out-of-range-${score}`)).rejects.toThrow(
+        'no usable would_open score',
+      );
       expect(
         getDb()
           .prepare('SELECT jev_score FROM articles WHERE id = ?')
@@ -368,7 +470,7 @@ describe('selected ranking provider', () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { getRankingProviderSnapshot } =
       await import('#lib/server/ranking-provider.ts');
-    const { scoreArticleWithJev } = await import('./jev');
+    const { processJevArticle } = await import('./jev');
     getDb()
       .prepare(
         "INSERT INTO app_settings (key, value, updated_at) VALUES ('provider_cooldown_jev_process', ?, ?)",
@@ -382,7 +484,7 @@ describe('selected ranking provider', () => {
         }),
     );
 
-    const pendingScore = scoreArticleWithJev('provider-race');
+    const pendingScore = processJevArticle('provider-race');
     await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'));
     expect(applySettingsMutation('ranking_provider', 'subq').changed).toBe(
       true,
@@ -413,7 +515,7 @@ describe('selected ranking provider', () => {
         },
       ),
     );
-    expect(await pendingScore).toBeNull();
+    expect(await pendingScore).toBeUndefined();
     expect(
       getDb()
         .prepare('SELECT jev_score FROM articles WHERE id = ?')
@@ -441,9 +543,32 @@ describe('selected ranking provider', () => {
 
   it('aligns decayed preference weights, polarity evidence counts, source signals, and blank feed title fallback', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { scoreArticleWithJev } = await import('./jev');
+    const { getDecayedStrength } = await import('#lib/server/preferences.ts');
+    const { processJevArticle } = await import('./jev');
     const db = getDb();
     const now = Date.now();
+    const fortyFiveDaysMs = 45 * 24 * 60 * 60 * 1000;
+
+    expect(getDecayedStrength(0.8, now - fortyFiveDaysMs)).toBeCloseTo(0.4, 2);
+    expect(getDecayedStrength(0.8, 0)).toBe(0.8);
+    expect(getDecayedStrength(0.8, Number.NaN)).toBe(0.8);
+    expect(
+      getDecayedStrength(0.8, now - fortyFiveDaysMs, {
+        decayMissingFromEpoch: true,
+      }),
+    ).toBeCloseTo(0.4, 2);
+    expect(getDecayedStrength(1.4, now, { decayMissingFromEpoch: true })).toBe(
+      1,
+    );
+    expect(getDecayedStrength(-0.2, now, { decayMissingFromEpoch: true })).toBe(
+      0,
+    );
+    expect(
+      getDecayedStrength(0.8, 0, { decayMissingFromEpoch: true }),
+    ).toBeCloseTo(0, 6);
+    expect(
+      getDecayedStrength(0.8, Number.NaN, { decayMissingFromEpoch: true }),
+    ).toBeCloseTo(0, 6);
 
     db.prepare('DELETE FROM user_preference_memory').run();
     db.prepare('DELETE FROM user_interactions').run();
@@ -528,6 +653,45 @@ describe('selected ranking provider', () => {
     db.prepare(
       'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).run('m-neg', 'topic:systems', 'topic', 'negative', 0.3, 20, now, '', now);
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'm-half-life',
+      'topic:compilers',
+      'topic',
+      'positive',
+      0.8,
+      4,
+      now - fortyFiveDaysMs,
+      '',
+      now - fortyFiveDaysMs,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'm-zero-ts',
+      'topic:zero_epoch',
+      'topic',
+      'positive',
+      0.9,
+      3,
+      0,
+      '',
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'm-nan-ts',
+      'topic:nan_epoch',
+      'topic',
+      'positive',
+      0.9,
+      3,
+      'not-a-timestamp',
+      '',
+      now,
+    );
 
     let sentState: Record<string, unknown> | null = null;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
@@ -541,7 +705,7 @@ describe('selected ranking provider', () => {
       );
     });
 
-    await scoreArticleWithJev('profile-candidate');
+    await processJevArticle('profile-candidate');
     const state = sentState as unknown as {
       candidate: { source: string };
       reader_profile: {
@@ -562,6 +726,22 @@ describe('selected ranking provider', () => {
     expect(sysPref).toBeDefined();
     expect(sysPref!.evidence_count).toBe(5);
     expect(sysPref!.strength).toBeCloseTo(0.5, 2);
+    const compilerPref = state.reader_profile.positive_preferences.find(
+      (p) => p.value === 'compilers',
+    );
+    expect(compilerPref).toBeDefined();
+    expect(compilerPref!.evidence_count).toBe(4);
+    expect(compilerPref!.strength).toBeCloseTo(0.4, 2);
+    expect(
+      state.reader_profile.positive_preferences.find(
+        (p) => p.value === 'zero epoch',
+      ),
+    ).toBeUndefined();
+    expect(
+      state.reader_profile.positive_preferences.find(
+        (p) => p.value === 'nan epoch',
+      ),
+    ).toBeUndefined();
     expect(state.reader_profile.preferred_sources).toEqual([
       { source: 'Good Source', interactions: 1 },
     ]);
@@ -574,7 +754,7 @@ describe('selected ranking provider', () => {
     await insertArticle('stub-upgrade-race');
     await insertArticle('read-bump-ok');
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { scoreArticleWithJev } = await import('./jev');
+    const { processJevArticle } = await import('./jev');
     const db = getDb();
 
     let resolveUpgradeFetch!: (response: Response) => void;
@@ -585,7 +765,7 @@ describe('selected ranking provider', () => {
         }),
     );
 
-    const upgradePromise = scoreArticleWithJev('stub-upgrade-race');
+    const upgradePromise = processJevArticle('stub-upgrade-race');
     await vi.waitFor(() => expect(resolveUpgradeFetch).toBeTypeOf('function'));
     db.prepare(
       'UPDATE articles SET content = ?, updated_at = ? WHERE id = ?',
@@ -600,7 +780,7 @@ describe('selected ranking provider', () => {
         { status: 200 },
       ),
     );
-    expect(await upgradePromise).toBeNull();
+    expect(await upgradePromise).toBeUndefined();
     expect(
       db
         .prepare('SELECT jev_score FROM articles WHERE id = ?')
@@ -622,7 +802,7 @@ describe('selected ranking provider', () => {
           resolveReadFetch = resolve;
         }),
     );
-    const readPromise = scoreArticleWithJev('read-bump-ok');
+    const readPromise = processJevArticle('read-bump-ok');
     await vi.waitFor(() => expect(resolveReadFetch).toBeTypeOf('function'));
     db.prepare(
       'UPDATE articles SET read = 1, saved = 1, updated_at = ? WHERE id = ?',
@@ -633,7 +813,7 @@ describe('selected ranking provider', () => {
         { status: 200 },
       ),
     );
-    expect(await readPromise).toBe(0.88);
+    expect(await readPromise).toEqual({ model: 'jev-latest' });
     expect(
       db
         .prepare('SELECT jev_score FROM articles WHERE id = ?')
@@ -646,11 +826,12 @@ describe('selected ranking provider', () => {
     await insertArticle('cache-art-1');
     await insertArticle('cache-art-2');
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { clearReaderProfileCache, scoreArticleWithJev } =
-      await import('./jev');
+    const { refreshRankingAfterGlobalProfileMutation } =
+      await import('#lib/server/ranking-freshness.ts');
+    const { processJevArticle } = await import('./jev');
     const db = getDb();
 
-    clearReaderProfileCache();
+    refreshRankingAfterGlobalProfileMutation();
     vi.spyOn(globalThis, 'fetch').mockImplementation(
       async () =>
         new Response(
@@ -660,17 +841,31 @@ describe('selected ranking provider', () => {
     );
     const prepareSpy = vi.spyOn(db, 'prepare');
 
-    expect(await scoreArticleWithJev('cache-art-1')).toBe(0.75);
+    expect(await processJevArticle('cache-art-1')).toEqual({
+      model: 'jev-latest',
+    });
     const interactionScansAfterFirst = prepareSpy.mock.calls.filter(([sql]) =>
       String(sql).includes('COUNT(DISTINCT a.id) AS interaction_count'),
     ).length;
     expect(interactionScansAfterFirst).toBe(2);
 
-    expect(await scoreArticleWithJev('cache-art-2')).toBe(0.75);
+    expect(await processJevArticle('cache-art-2')).toEqual({
+      model: 'jev-latest',
+    });
     const interactionScansAfterSecond = prepareSpy.mock.calls.filter(([sql]) =>
       String(sql).includes('COUNT(DISTINCT a.id) AS interaction_count'),
     ).length;
     // Cached profile must not re-run the two user_interactions GROUP BY scans
     expect(interactionScansAfterSecond).toBe(2);
+    expect(
+      db
+        .prepare(
+          'SELECT id, jev_score FROM articles WHERE id IN (?, ?) ORDER BY id',
+        )
+        .all('cache-art-1', 'cache-art-2'),
+    ).toEqual([
+      { id: 'cache-art-1', jev_score: 0.75 },
+      { id: 'cache-art-2', jev_score: 0.75 },
+    ]);
   });
 });

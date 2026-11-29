@@ -1,10 +1,15 @@
 <script lang="ts">
-  import { getContext } from 'svelte';
+  import { getContext, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import { importOpmlWithToasts } from '#lib/feeds.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import {
+    hasShortcutModifiers,
+    isModalTargetOrOpen,
+  } from '#lib/utils/keyboard-shortcuts.ts';
 
   type Feed = {
     id: string;
@@ -17,24 +22,25 @@
     last_fetch_status?: string | null;
     last_fetch_at?: number | null;
     last_error?: string | null;
-    poll_interval_mins?: number | null;
     health_status?: string;
     health_stale?: boolean;
     unread_count: number;
     saved_count?: number;
     visible_count: number;
-    article_count: number;
   };
 
   type StatusFilter = 'all' | 'active' | 'paused' | 'errored';
 
-  let { data }: { data: { feeds: Feed[]; totalUnread?: number } } = $props();
+  let { data }: { data: { feeds: Feed[] } } = $props();
   let query = $state('');
   let statusFilter = $state<StatusFilter>('all');
   let selectedIds = $state<string[]>([]);
   let batchCategory = $state('');
   let batchPending = $state(false);
   let confirmingBatchDelete = $state(false);
+  let feedsHeadingEl = $state<HTMLHeadingElement | null>(null);
+  let batchDeleteButtonEl = $state<HTMLButtonElement | null>(null);
+  let batchCancelButtonEl = $state<HTMLButtonElement | null>(null);
   let importingOpml = $state(false);
   let editingCategoryFeedId = $state<string | null>(null);
   let editingCategoryValue = $state('');
@@ -47,7 +53,32 @@
     const pruned = selectedIds.filter((id) => validIds.has(id));
     if (pruned.length !== selectedIds.length) {
       selectedIds = pruned;
+      if (pruned.length === 0) {
+        confirmingBatchDelete = false;
+      }
     }
+  });
+
+  $effect(() => {
+    if (!confirmingBatchDelete) return;
+
+    const handleKeydown = (event: KeyboardEvent) => {
+      if (
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        hasShortcutModifiers(event)
+      ) {
+        return;
+      }
+      if (batchPending || isModalTargetOrOpen(event.target)) return;
+      event.preventDefault();
+      void cancelBatchDelete();
+    };
+
+    document.addEventListener('keydown', handleKeydown);
+    return () => {
+      document.removeEventListener('keydown', handleKeydown);
+    };
   });
 
   function isErroredFeed(feed: Feed): boolean {
@@ -158,9 +189,18 @@
     confirmingBatchDelete = false;
   }
 
-  function requestBatchDelete() {
+  async function requestBatchDelete() {
     if (selectedIds.length === 0 || batchPending) return;
     confirmingBatchDelete = true;
+    await tick();
+    batchCancelButtonEl?.focus();
+  }
+
+  async function cancelBatchDelete() {
+    if (batchPending) return;
+    confirmingBatchDelete = false;
+    await tick();
+    batchDeleteButtonEl?.focus();
   }
 
   async function runBatchAction(
@@ -169,6 +209,8 @@
     if (selectedIds.length === 0 || batchPending) return;
     confirmingBatchDelete = false;
 
+    let completedDelete = false;
+    let failedDelete = false;
     batchPending = true;
     try {
       const payload: Record<string, unknown> = {
@@ -198,14 +240,24 @@
               : `Deleted ${count} ${count === 1 ? 'feed' : 'feeds'}`;
       addToast(label, 'success');
       clearSelection();
+      completedDelete = action === 'delete';
       await refreshAll();
     } catch (error) {
+      failedDelete = action === 'delete';
       addToast(
         error instanceof Error ? error.message : 'Batch update failed',
         'error',
       );
     } finally {
       batchPending = false;
+    }
+
+    if (completedDelete) {
+      await tick();
+      feedsHeadingEl?.focus();
+    } else if (failedDelete) {
+      await tick();
+      batchDeleteButtonEl?.focus();
     }
   }
 
@@ -247,45 +299,13 @@
   }
 
   function importOpml() {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.opml,.xml';
-    input.onchange = async () => {
-      const file = input.files?.[0];
-      if (!file || importingOpml) return;
-      importingOpml = true;
-      try {
-        const text = await file.text();
-        const response = await fetchWithCsrf('/api/opml/import', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ opml: text }),
-        });
-        const result = await response.json();
-        if (!response.ok) {
-          addToast(result.error || 'Could not import OPML.', 'error');
-          return;
-        }
-        const errors = result.errors?.length ?? 0;
-        const imported = result.imported
-          ? `Imported ${result.imported} feed${result.imported === 1 ? '' : 's'}.`
-          : 'No new feeds were imported.';
-        if (errors > 0) {
-          addToast(
-            `${imported} ${result.errors[0]}`,
-            result.imported ? 'warning' : 'error',
-          );
-        } else {
-          addToast(imported, result.imported ? 'success' : 'info');
-        }
-        if (result.imported > 0) await refreshAll();
-      } catch {
-        addToast('Could not import OPML. Please try again.', 'error');
-      } finally {
-        importingOpml = false;
-      }
-    };
-    input.click();
+    importOpmlWithToasts({
+      isBusy: () => importingOpml,
+      setBusy: (busy) => {
+        importingOpml = busy;
+      },
+      onImported: refreshAll,
+    });
   }
 
   function feedLabel(feed: Feed): string {
@@ -378,7 +398,14 @@
   >
     <div>
       <p class="eyebrow text-primary-300">Manage your feeds</p>
-      <h1 class="section-title">Feeds</h1>
+      <h1
+        id="feeds-heading"
+        class="section-title"
+        bind:this={feedsHeadingEl}
+        tabindex="-1"
+      >
+        Feeds
+      </h1>
       <p
         class="section-subtitle"
         role="status"
@@ -532,6 +559,7 @@
         <button
           type="button"
           class="btn preset-tonal-error px-3 py-1.5 text-xs"
+          bind:this={batchDeleteButtonEl}
           onclick={requestBatchDelete}
           disabled={batchPending}
         >
@@ -544,16 +572,28 @@
       <div
         class="glass-card mb-6 flex flex-col gap-3 border border-error-500/30 bg-error-500/10 p-4 md:flex-row md:items-center md:justify-between"
         role="alertdialog"
-        aria-label="Confirm feed deletion"
+        aria-labelledby="confirm-batch-delete-heading"
+        aria-describedby={selectedSavedCount > 0
+          ? 'confirm-batch-delete-description confirm-batch-delete-warning'
+          : 'confirm-batch-delete-description'}
       >
         <div class="text-sm text-surface-100">
-          <p class="font-semibold">
+          <h2
+            id="confirm-batch-delete-heading"
+            class="text-sm font-semibold text-error-300"
+          >
+            Confirm feed deletion
+          </h2>
+          <p id="confirm-batch-delete-description" class="mt-1">
             Delete {selectedIds.length} selected {selectedIds.length === 1
               ? 'feed'
               : 'feeds'}? All of their articles will be removed.
           </p>
           {#if selectedSavedCount > 0}
-            <p class="mt-1 text-xs font-medium text-warning-300">
+            <p
+              id="confirm-batch-delete-warning"
+              class="mt-1 text-xs font-medium text-warning-300"
+            >
               Warning: This will permanently delete {selectedSavedCount} saved {selectedSavedCount ===
               1
                 ? 'bookmark'
@@ -575,7 +615,8 @@
           <button
             type="button"
             class="btn preset-tonal px-3 py-1.5 text-xs"
-            onclick={() => (confirmingBatchDelete = false)}
+            bind:this={batchCancelButtonEl}
+            onclick={cancelBatchDelete}
             disabled={batchPending}
           >
             Cancel
@@ -635,7 +676,7 @@
           <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
             {#each feeds as feed, index (feed.id)}
               <div
-                class="glass-card glass-card-hover group flex min-h-44 flex-col p-4"
+                class="glass-card glass-card-hover group flex min-h-44 min-w-0 flex-col p-4"
                 in:fly={{
                   y: 8,
                   duration: 260,
@@ -689,7 +730,7 @@
                   >
                 </div>
 
-                <div class="mt-3">
+                <div class="my-3">
                   {#if editingCategoryFeedId === feed.id}
                     <form
                       class="flex items-center gap-2"
@@ -707,14 +748,14 @@
                       />
                       <button
                         type="submit"
-                        class="btn preset-filled-primary-500 px-2.5 py-1 text-xs"
+                        class="btn preset-filled-primary-500 min-h-6 min-w-6 px-2.5 py-1 text-xs"
                         disabled={savingCategory}
                       >
                         Save
                       </button>
                       <button
                         type="button"
-                        class="btn preset-tonal px-2.5 py-1 text-xs"
+                        class="btn preset-tonal min-h-6 min-w-6 px-2.5 py-1 text-xs"
                         onclick={cancelCategoryEdit}
                         disabled={savingCategory}
                       >
@@ -722,15 +763,17 @@
                       </button>
                     </form>
                   {:else}
-                    <div class="flex items-center justify-between text-xs">
-                      <span class="truncate text-surface-300">
+                    <div
+                      class="flex items-center justify-between gap-2 text-xs"
+                    >
+                      <span class="min-w-0 truncate text-surface-300">
                         Category: {feed.category?.trim() ||
                           'Unsorted'}{#if Number(feed.saved_count || 0) > 0}
                           · {feed.saved_count} saved{/if}
                       </span>
                       <button
                         type="button"
-                        class="text-primary-300 hover:underline"
+                        class="btn preset-tonal inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center px-2.5 py-1 text-xs"
                         onclick={() => startCategoryEdit(feed)}
                       >
                         Edit category

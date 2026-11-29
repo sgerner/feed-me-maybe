@@ -41,12 +41,17 @@
 
 <script lang="ts">
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import {
+    closeDisclosureMenu,
+    disclosureMenu,
+  } from '#lib/utils/disclosure-menu.ts';
   import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
   import { getContext, onMount, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { fade } from 'svelte/transition';
   import { goto, invalidate, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     extractLiveArticleIds,
@@ -63,6 +68,16 @@
     SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
+    clampCardSwipeOffset,
+    closeOpenOverflowMenus,
+    getCardSwipeIndicator,
+    resolveCardSwipeAction,
+    shouldFlipOverflowMenu,
+    SWIPE_DIRECTION_RATIO,
+    SWIPE_INTENT_THRESHOLD,
+    type CardSwipeDirection,
+  } from '#lib/utils/article-card-ui.ts';
+  import {
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
@@ -76,6 +91,11 @@
     validateStreamOrigin,
     type ReaderQueuePagination,
   } from '#lib/reader-queue.ts';
+  import {
+    isUnreadOnlyStream,
+    shouldRemoveArticleFromStream,
+    shouldRemoveOfflineUpdatedArticle,
+  } from '#lib/search-query.ts';
 
   type InteractionType = TriageAction;
   type ReactionType = 'thumbs_up' | 'unthumbs_up' | 'thumbs_down' | 'boost';
@@ -119,6 +139,7 @@
     onLiveArticlesAdded,
     onLiveArticleVisibilityChanged,
     onSnapshotCountDelta,
+    unreadOnly = false,
     savedOnly = false,
     feedbackMode = 'standard',
     emptyTitle,
@@ -143,6 +164,7 @@
       visible: boolean,
     ) => void;
     onSnapshotCountDelta?: (delta: number) => void;
+    unreadOnly?: boolean;
     savedOnly?: boolean;
     feedbackMode?: 'standard' | 'boost';
     emptyTitle?: string;
@@ -155,6 +177,15 @@
   const openCachedArticle =
     getContext<(article: OfflineArticle) => Promise<void>>('openCachedArticle');
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
+  const isUnreadOnlyView = $derived(
+    isUnreadOnlyStream({
+      unreadOnly,
+      savedOnly,
+      feedbackMode,
+      pathname: pageStore.url.pathname,
+      loadMoreSearchParams,
+    }),
+  );
 
   const totalFeedsCount = $derived(
     Number(pageStore.data.totalFeeds ?? (pageStore.data.feeds?.length || 0)),
@@ -272,9 +303,25 @@
             articleId: article.id,
             type: 'read',
           });
-          articles = articles.map((item: Article) =>
-            item.id === article.id ? { ...item, read: true } : item,
-          );
+          if (isUnreadOnlyView) {
+            const wasPresent = articles.some(
+              (item: Article) => item.id === article.id,
+            );
+            articles = articles.filter(
+              (item: Article) => item.id !== article.id,
+            );
+            if (wasPresent) {
+              if (liveOnlyArticleIds.has(article.id)) {
+                onLiveArticleVisibilityChanged?.(article.id, false);
+              } else {
+                onSnapshotCountDelta?.(-1);
+              }
+            }
+          } else {
+            articles = articles.map((item: Article) =>
+              item.id === article.id ? { ...item, read: true } : item,
+            );
+          }
         }
       } catch {
         addToast('Could not queue this article as read', 'error');
@@ -643,11 +690,10 @@
     const visibleArticleIds = needsVisibilityContext
       ? getVisibleArticleContext(articleId)
       : undefined;
-    const shouldRemove =
-      (type === 'unsave' && savedOnly) ||
-      (!savedOnly &&
-        (type === 'hide' || type === 'thumbs_down' || type === 'boost')) ||
-      (type === 'read' && pageStore.url.pathname === '/inbox');
+    const shouldRemove = shouldRemoveArticleFromStream(type, {
+      unreadOnly: isUnreadOnlyView,
+      savedOnly,
+    });
     const previousRead = previousArticle?.read;
     const previousReaction = previousArticle
       ? {
@@ -798,8 +844,10 @@
             : item,
         );
       }
-      console.error('Action failed', err);
-      addToast('Action failed', 'error');
+      if (!isUnauthorizedError(err)) {
+        console.error('Action failed', err);
+        addToast('Action failed', 'error');
+      }
     } finally {
       const { [articleId]: _pending, ...rest } = pendingArticleIds;
       pendingArticleIds = rest;
@@ -808,17 +856,6 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && !e.defaultPrevented) {
-      const openMenu = document.querySelector<HTMLDetailsElement>(
-        '[data-article-overflow][open]',
-      );
-      if (openMenu) {
-        e.preventDefault();
-        openMenu.open = false;
-        return;
-      }
-    }
-
     const key = e.key.toLowerCase();
     if (
       !canTriggerSingleKeyShortcut(e, {
@@ -855,7 +892,7 @@
       }
       return;
     }
-    if (key === 'h') {
+    if (key === 'h' && !savedOnly) {
       e.preventDefault();
       if (articleIds[focusedIndex]) {
         void interact(articleIds[focusedIndex], 'hide');
@@ -1022,7 +1059,6 @@
         limit: 150,
         savedOnly,
       });
-      const unreadOnly = loadMoreSearchParams.unread === '1';
       const seen = new SvelteSet(
         articles.map((article: Article) => article.id),
       );
@@ -1030,7 +1066,7 @@
         if (seen.has(article.id)) return false;
         if (!savedOnly && !matchesOfflineVisibility(article)) return false;
         if (feedId && article.feed_id !== feedId) return false;
-        if (unreadOnly && article.read === true) return false;
+        if (isUnreadOnlyView && article.read === true) return false;
         seen.add(article.id);
         return true;
       });
@@ -1058,11 +1094,9 @@
         excludeIds: existingIds,
       });
 
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-          ? AbortSignal.timeout(12_000)
-          : undefined;
-      const res = await fetch(url.toString(), signal ? { signal } : undefined);
+      const res = await fetch(url.toString(), {
+        signal: AbortSignal.timeout(12_000),
+      });
       if (res.ok) {
         const data = await res.json();
         if (data.articles.length === 0) {
@@ -1151,11 +1185,12 @@
       }
       for (const id of ids) url.searchParams.append('id', id);
 
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
-          : controller.signal;
-      const response = await fetch(url.toString(), { signal });
+      const response = await fetch(url.toString(), {
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(12_000),
+        ]),
+      });
       if (liveUpdatesDisposed || requestPaginationKey !== buildPaginationKey())
         return;
       if (!response.ok)
@@ -1264,13 +1299,23 @@
     const handleOfflineArticleUpdated = (event: Event) => {
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
       if (!updated?.id) return;
-      const isInbox = pageStore.url.pathname === '/inbox';
       if (
-        (!savedOnly && (updated.hidden || updated.thumbs_down)) ||
-        (savedOnly && !updated.saved) ||
-        (isInbox && updated.read)
+        shouldRemoveOfflineUpdatedArticle(updated, {
+          unreadOnly: isUnreadOnlyView,
+          savedOnly,
+        })
       ) {
+        const wasPresent = articles.some(
+          (item: Article) => item.id === updated.id,
+        );
         articles = articles.filter((item: Article) => item.id !== updated.id);
+        if (wasPresent) {
+          if (liveOnlyArticleIds.has(updated.id)) {
+            onLiveArticleVisibilityChanged?.(updated.id, false);
+          } else {
+            onSnapshotCountDelta?.(-1);
+          }
+        }
       } else {
         articles = articles.map((item: Article) =>
           item.id === updated.id
@@ -1300,15 +1345,6 @@
       syncShortcutPreference,
     );
     window.addEventListener('keydown', handleKeydown);
-    const onDocumentPointerDown = (event: PointerEvent) => {
-      const target = event.target as Element | null;
-      if (!target?.closest('[data-article-overflow]')) {
-        document
-          .querySelectorAll<HTMLDetailsElement>('[data-article-overflow]')
-          .forEach((menu) => (menu.open = false));
-      }
-    };
-    document.addEventListener('pointerdown', onDocumentPointerDown);
     scrollContainerEl = document.querySelector('main');
 
     const isOfflineFallback =
@@ -1340,6 +1376,18 @@
     let scrollRaf = 0;
     const onScroll = () => {
       if (isRestoringScroll) return;
+      const isStalePreTapScroll =
+        lastMenuPointerDownScrollTop !== null &&
+        performance.now() - lastMenuPointerDownAt < 100 &&
+        scrollContainerEl?.scrollTop === lastMenuPointerDownScrollTop;
+      if (!isStalePreTapScroll) {
+        lastMenuPointerDownScrollTop = null;
+        closeOpenOverflowMenus(document, { isRestoringScroll });
+        if (openOverflowArticleId !== null) {
+          openOverflowArticleId = null;
+          flipOverflowDown = false;
+        }
+      }
       if (scrollRaf) return;
       scrollRaf = window.requestAnimationFrame(() => {
         scrollRaf = 0;
@@ -1380,15 +1428,10 @@
             limit: fetchLimit,
             excludeIds: articles.map((article: Article) => article.id),
           });
-          const signal =
-            typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-              ? AbortSignal.timeout(12_000)
-              : undefined;
           try {
-            const res = await fetch(
-              url.toString(),
-              signal ? { signal } : undefined,
-            );
+            const res = await fetch(url.toString(), {
+              signal: AbortSignal.timeout(12_000),
+            });
             if (res.ok) {
               const data = await res.json();
               const seen = new SvelteSet(
@@ -1449,7 +1492,6 @@
         syncShortcutPreference,
       );
       window.removeEventListener('keydown', handleKeydown);
-      document.removeEventListener('pointerdown', onDocumentPointerDown);
       if (scrollContainerEl) {
         scrollContainerEl.removeEventListener('scroll', onScroll);
       }
@@ -1472,25 +1514,61 @@
     };
   });
 
+  let openOverflowArticleId = $state<string | null>(null);
+  let flipOverflowDown = $state(false);
+  let lastMenuPointerDownScrollTop: number | null = null;
+  let lastMenuPointerDownAt = 0;
+
+  function handleOverflowToggle(event: Event, articleId: string): void {
+    const details = event.currentTarget as HTMLDetailsElement | null;
+    if (!details) return;
+
+    if (!details.open) {
+      if (openOverflowArticleId === articleId) {
+        openOverflowArticleId = null;
+        flipOverflowDown = false;
+      }
+      return;
+    }
+
+    closeOpenOverflowMenus(document, { except: details });
+    const summary = details.querySelector('summary') ?? details;
+    const triggerRect = summary.getBoundingClientRect();
+    const menuPanel = details.querySelector<HTMLElement>('[role="group"]');
+    const menuHeight =
+      menuPanel?.getBoundingClientRect().height || menuPanel?.offsetHeight || 0;
+    const mainEl = scrollContainerEl ?? details.closest('main');
+    const mainRect = mainEl?.getBoundingClientRect();
+    const mobileNavRect = document
+      .querySelector<HTMLElement>('.mobile-core-nav')
+      ?.getBoundingClientRect();
+
+    flipOverflowDown = shouldFlipOverflowMenu({
+      triggerTop: triggerRect.top,
+      triggerBottom: triggerRect.bottom,
+      menuHeight,
+      containerTop: mainRect ? mainRect.top : 0,
+      containerBottom: mainRect ? mainRect.bottom : window.innerHeight,
+      obstructionTop:
+        mobileNavRect && mobileNavRect.height > 0 ? mobileNavRect.top : null,
+    });
+    openOverflowArticleId = articleId;
+  }
+
   let touchStartX = 0;
   let touchStartY = 0;
   let lastSwipeTime = 0;
   let activeSwipeId = $state<string | null>(null);
   let activeSwipeOffset = $state(0);
-  let swipeDirection = $state<'none' | 'undecided' | 'horizontal' | 'vertical'>(
-    'none',
-  );
-
-  const SWIPE_INTENT_THRESHOLD = 10;
-  const SWIPE_DIRECTION_RATIO = 1.2;
-  const SWIPE_ACTION_THRESHOLD = 60;
-  const SWIPE_LONG_LEFT_THRESHOLD = 140;
+  let swipeDirection = $state<CardSwipeDirection>('none');
 
   function handlePointerDown(e: PointerEvent, articleId: string) {
     if (
       !e.isPrimary ||
       (e.target instanceof Element &&
-        e.target.closest('button, summary, [data-article-overflow]'))
+        e.target.closest(
+          'button, summary, [data-article-overflow], [data-card-action-cluster]',
+        ))
     ) {
       return;
     }
@@ -1534,11 +1612,16 @@
 
     if (swipeDirection !== 'horizontal') return;
 
-    if (isBoostReview && dx < 0) return;
+    const nextOffset = clampCardSwipeOffset(dx, {
+      savedOnly,
+      isBoostReview,
+    });
+    if (nextOffset === 0 && activeSwipeOffset === 0) return;
 
-    const nextOffset = Math.max(-180, Math.min(180, dx * 0.8));
     if (Math.abs(activeSwipeOffset - nextOffset) > 0.5) {
-      e.preventDefault();
+      if (nextOffset !== 0) {
+        e.preventDefault();
+      }
       activeSwipeOffset = nextOffset;
     }
   }
@@ -1556,17 +1639,16 @@
     activeSwipeId = null;
 
     let triggeredAction = false;
-    if (swipeDirection === 'horizontal' && Math.abs(dx) > Math.abs(dy)) {
-      if (!isBoostReview && dx < -SWIPE_LONG_LEFT_THRESHOLD) {
-        triggeredAction = true;
-        interact(articleId, 'thumbs_down');
-      } else if (!isBoostReview && dx < -SWIPE_ACTION_THRESHOLD) {
-        triggeredAction = true;
-        interact(articleId, 'hide');
-      } else if (dx > SWIPE_ACTION_THRESHOLD) {
-        triggeredAction = true;
-        interact(articleId, 'save');
-      }
+    const action = resolveCardSwipeAction({
+      dx,
+      dy,
+      swipeDirection,
+      savedOnly,
+      isBoostReview,
+    });
+    if (action) {
+      triggeredAction = true;
+      void interact(articleId, action);
     }
 
     if (triggeredAction) {
@@ -1672,6 +1754,12 @@
       {@const isPending = Boolean(pendingArticleIds[article.id])}
       {@const swipeOffset =
         activeSwipeId === article.id ? activeSwipeOffset : 0}
+      {@const swipeIndicator = getCardSwipeIndicator({
+        swipeOffset,
+        saved: article.saved,
+        savedOnly,
+        isBoostReview,
+      })}
       {@const articleDate = article.published_at || article.fetched_at}
       {@const highlightedSummary = getHighlightedExcerpt(article)}
       {@const formattedSummary =
@@ -1679,19 +1767,12 @@
         (article.summary ? getFormattedSummary(article) : '')}
       <div class="relative overflow-x-clip md:rounded-sm">
         <!-- Swipe Action Indicators -->
-        {#if swipeOffset !== 0}
+        {#if swipeIndicator}
           <div
             class="pointer-events-none absolute inset-0 z-0 transition-opacity duration-200"
-            style="background: {swipeOffset > 0
-              ? 'var(--color-success-500)'
-              : !isBoostReview && swipeOffset < 0
-                ? 'var(--color-error-500)'
-                : 'transparent'}; opacity: {Math.min(
-              Math.abs(swipeOffset) / 60,
-              0.8,
-            )};"
+            style="background: {swipeIndicator.background}; opacity: {swipeIndicator.opacity};"
           >
-            {#if swipeOffset > 0}
+            {#if swipeIndicator.direction === 'right'}
               <div class="flex h-full items-center justify-start px-6">
                 <div class="flex items-center gap-2 text-white font-bold">
                   <svg
@@ -1699,25 +1780,20 @@
                     width="20"
                     height="20"
                     viewBox="0 0 24 24"
-                    fill="currentColor"
+                    fill={swipeIndicator.willUnsave ? 'none' : 'currentColor'}
                     stroke="currentColor"
                     stroke-width="2"
                     ><path
                       d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
                     /></svg
                   >
-                  Save
+                  {swipeIndicator.label}
                 </div>
               </div>
-            {/if}
-            {#if !isBoostReview && swipeOffset < 0}
+            {:else}
               <div class="flex h-full items-center justify-end px-6">
                 <div class="flex items-center gap-2 text-white font-bold">
-                  {#if swipeOffset < -SWIPE_LONG_LEFT_THRESHOLD}
-                    Dislike + Hide
-                  {:else}
-                    Hide
-                  {/if}
+                  {swipeIndicator.label}
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
                     width="20"
@@ -1764,7 +1840,7 @@
           {/if}
 
           <div
-            class="relative z-10 flex flex-1 flex-col px-4 pt-3.5 pb-2 md:p-5 md:pb-3.5"
+            class="relative z-10 flex flex-1 flex-col px-[var(--fmm-mobile-gutter)] pt-3.5 pb-2 md:p-5 md:px-5 md:pb-3.5"
           >
             <div
               class="mb-2 flex flex-wrap items-center gap-2 text-xs"
@@ -1869,252 +1945,123 @@
             {/if}
 
             <div
-              class="pointer-events-none relative z-20 mt-auto flex items-center justify-end gap-0.5 pt-2 md:gap-1 md:pt-4"
+              class="pointer-events-none relative z-20 mt-auto flex items-center justify-end md:gap-1"
             >
               {#if isBoostReview}
-                <button
-                  type="button"
-                  class="card-action-btn pointer-events-auto mr-auto"
-                  class:card-action-btn-saved={Boolean(article.saved)}
-                  disabled={isPending}
-                  aria-pressed={Boolean(article.saved)}
-                  aria-label="{savedOnly || article.saved
-                    ? 'Unsave'
-                    : 'Save'} {article.title}"
+                <div
+                  role="presentation"
+                  data-card-action-cluster
+                  class="pointer-events-auto mr-auto flex items-center pt-2 md:pt-4"
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    interact(article.id, 'save');
-                  }}
-                  title={savedOnly
-                    ? 'Remove from Saved (s)'
-                    : article.saved
+                  onclick={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    class="card-action-btn"
+                    class:card-action-btn-saved={Boolean(article.saved)}
+                    disabled={isPending}
+                    aria-pressed={Boolean(article.saved)}
+                    aria-label="{savedOnly || article.saved
+                      ? 'Unsave'
+                      : 'Save'} {article.title}"
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      interact(article.id, 'save');
+                    }}
+                    title={savedOnly
                       ? 'Remove from Saved (s)'
-                      : 'Save (s)'}
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.saved ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                    ><path
-                      d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                    /></svg
-                  >
-                  <span>{savedOnly || article.saved ? 'Unsave' : 'Save'}</span>
-                </button>
-                <button
-                  type="button"
-                  class="pointer-events-auto ml-auto inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up
-                    ? 'border-primary-500/40 bg-primary-500/20 shadow-[0_0_0_1px_rgba(59,130,246,0.2)]'
-                    : 'border-primary-500/20 bg-primary-500/10'}"
-                  disabled={isPending}
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    interact(article.id, 'boost');
-                  }}
-                  aria-pressed={Boolean(article.thumbs_up)}
-                  aria-label="Keep and boost {article.title}"
-                  title="Restore to feeds and strongly boost relevance"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="13"
-                    height="13"
-                    viewBox="0 0 24 24"
-                    fill={article.thumbs_up ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                  >
-                    <path
-                      d="m12 2 2.9 6.2L21 10l-6 3.8L16.7 20 12 16.7 7.3 20 8 13.8 2 10l6.1-1.8Z"
-                    />
-                  </svg>
-                  Keep &amp; boost
-                </button>
-              {:else}
-                <button
-                  type="button"
-                  class="card-action-btn card-action-desktop pointer-events-auto"
-                  disabled={isPending}
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    interact(article.id, 'hide');
-                  }}
-                  aria-label="Hide {article.title}"
-                  title="Hide article (h)"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    aria-hidden="true"
-                    ><path d="M3 6h18" /><path
-                      d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
-                    /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
-                  >
-                  <span>Hide</span>
-                </button>
-                <button
-                  type="button"
-                  class="card-action-btn pointer-events-auto md:mr-auto"
-                  class:card-action-btn-saved={Boolean(article.saved)}
-                  disabled={isPending}
-                  aria-pressed={Boolean(article.saved)}
-                  aria-label="{savedOnly || article.saved
-                    ? 'Unsave'
-                    : 'Save'} {article.title}"
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    interact(article.id, 'save');
-                  }}
-                  title={savedOnly
-                    ? 'Remove from Saved (s)'
-                    : article.saved
-                      ? 'Remove from Saved (s)'
-                      : 'Save (s)'}
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.saved ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                    ><path
-                      d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                    /></svg
-                  >
-                  <span class="hidden md:inline"
-                    >{savedOnly || article.saved ? 'Unsave' : 'Save'}</span
-                  >
-                </button>
-                <button
-                  type="button"
-                  class="card-action-btn pointer-events-auto"
-                  class:card-action-btn-liked={Boolean(article.thumbs_up)}
-                  disabled={isPending}
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    interact(article.id, 'thumbs_up');
-                  }}
-                  aria-pressed={Boolean(article.thumbs_up)}
-                  aria-label="Like {article.title}"
-                  title="Like article"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.thumbs_up ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                  >
-                    <path d="M7 10v12" />
-                    <path
-                      d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
-                    />
-                  </svg>
-                </button>
-                <button
-                  type="button"
-                  class="card-action-btn pointer-events-auto"
-                  class:card-action-btn-disliked={Boolean(article.thumbs_down)}
-                  disabled={isPending}
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    interact(article.id, 'thumbs_down');
-                  }}
-                  aria-pressed={Boolean(article.thumbs_down)}
-                  aria-label="Dislike and hide {article.title}"
-                  title="Dislike and hide article"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.thumbs_down ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                  >
-                    <path d="M17 14V2" />
-                    <path
-                      d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
-                    />
-                  </svg>
-                </button>
-                <details
-                  class="pointer-events-auto relative"
-                  data-article-overflow
-                >
-                  <summary
-                    class="card-action-btn list-none"
-                    aria-label="More actions for {article.title}"
-                    title="More actions"
+                      : article.saved
+                        ? 'Remove from Saved (s)'
+                        : 'Save (s)'}
                   >
                     <svg
                       xmlns="http://www.w3.org/2000/svg"
-                      width="16"
-                      height="16"
+                      width="15"
+                      height="15"
                       viewBox="0 0 24 24"
-                      fill="currentColor"
+                      fill={article.saved ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      /></svg
+                    >
+                    <span>{savedOnly || article.saved ? 'Unsave' : 'Save'}</span
+                    >
+                  </button>
+                </div>
+                <div
+                  role="presentation"
+                  data-card-action-cluster
+                  class="pointer-events-auto ml-auto flex items-center pt-2 md:pt-4"
+                  onpointerdown={(e) => e.stopPropagation()}
+                  onpointerup={(e) => e.stopPropagation()}
+                  onclick={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up
+                      ? 'border-primary-500/40 bg-primary-500/20 shadow-[0_0_0_1px_rgba(59,130,246,0.2)]'
+                      : 'border-primary-500/20 bg-primary-500/10'}"
+                    disabled={isPending}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      interact(article.id, 'boost');
+                    }}
+                    aria-pressed={Boolean(article.thumbs_up)}
+                    aria-label="Keep and boost {article.title}"
+                    title="Restore to feeds and strongly boost relevance"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill={article.thumbs_up ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
                       aria-hidden="true"
                     >
-                      <circle cx="5" cy="12" r="1.5" />
-                      <circle cx="12" cy="12" r="1.5" />
-                      <circle cx="19" cy="12" r="1.5" />
+                      <path
+                        d="m12 2 2.9 6.2L21 10l-6 3.8L16.7 20 12 16.7 7.3 20 8 13.8 2 10l6.1-1.8Z"
+                      />
                     </svg>
-                  </summary>
-                  <div
-                    class="absolute bottom-full right-0 z-40 mb-1.5 flex min-w-48 flex-col gap-1 rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl"
-                    role="group"
-                    aria-label="Article actions"
-                    style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
-                  >
+                    Keep &amp; boost
+                  </button>
+                </div>
+              {:else}
+                <div
+                  role="presentation"
+                  data-card-action-cluster
+                  class="pointer-events-auto flex items-center gap-0.5 pt-2 pr-0.5 md:mr-auto md:gap-1 md:pt-4 md:pr-0"
+                  onpointerdown={(e) => e.stopPropagation()}
+                  onpointerup={(e) => e.stopPropagation()}
+                  onclick={(e) => e.stopPropagation()}
+                >
+                  {#if !savedOnly}
                     <button
                       type="button"
-                      class="article-menu-item md:hidden"
-                      aria-label="Hide {article.title}"
+                      class="card-action-btn card-action-desktop"
                       disabled={isPending}
+                      onpointerdown={(e) => e.stopPropagation()}
+                      onpointerup={(e) => e.stopPropagation()}
                       onclick={(e) => {
-                        (e.currentTarget as HTMLElement)
-                          .closest('details')
-                          ?.removeAttribute('open');
+                        e.stopPropagation();
                         interact(article.id, 'hide');
                       }}
+                      aria-label="Hide {article.title}"
+                      title="Hide article (h)"
                     >
                       <svg
                         xmlns="http://www.w3.org/2000/svg"
-                        width="16"
-                        height="16"
+                        width="15"
+                        height="15"
                         viewBox="0 0 24 24"
                         fill="none"
                         stroke="currentColor"
@@ -2126,73 +2073,262 @@
                           d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
                         /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
                       >
-                      Hide
+                      <span>Hide</span>
                     </button>
-                    <button
-                      type="button"
-                      class="article-menu-item"
-                      aria-label="Share {article.title}"
-                      onclick={(e) => {
-                        (e.currentTarget as HTMLElement)
-                          .closest('details')
-                          ?.removeAttribute('open');
-                        void shareArticle(article);
-                      }}
+                  {/if}
+                  <button
+                    type="button"
+                    class="card-action-btn"
+                    class:card-action-btn-saved={Boolean(article.saved)}
+                    disabled={isPending}
+                    aria-pressed={Boolean(article.saved)}
+                    aria-label="{savedOnly || article.saved
+                      ? 'Unsave'
+                      : 'Save'} {article.title}"
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      interact(article.id, 'save');
+                    }}
+                    title={savedOnly
+                      ? 'Remove from Saved (s)'
+                      : article.saved
+                        ? 'Remove from Saved (s)'
+                        : 'Save (s)'}
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={article.saved ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      /></svg
+                    >
+                    <span class="hidden md:inline"
+                      >{savedOnly || article.saved ? 'Unsave' : 'Save'}</span
+                    >
+                  </button>
+                </div>
+                <div
+                  role="presentation"
+                  data-card-action-cluster
+                  class="pointer-events-auto flex items-center gap-0.5 pt-2 md:gap-1 md:pt-4"
+                  onpointerdown={(e) => e.stopPropagation()}
+                  onpointerup={(e) => e.stopPropagation()}
+                  onclick={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    class="card-action-btn"
+                    class:card-action-btn-liked={Boolean(article.thumbs_up)}
+                    disabled={isPending}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      interact(article.id, 'thumbs_up');
+                    }}
+                    aria-pressed={Boolean(article.thumbs_up)}
+                    aria-label="Like {article.title}"
+                    title="Like article"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={article.thumbs_up ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                    >
+                      <path d="M7 10v12" />
+                      <path
+                        d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
+                      />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    class="card-action-btn"
+                    class:card-action-btn-disliked={Boolean(
+                      article.thumbs_down,
+                    )}
+                    disabled={isPending}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      interact(article.id, 'thumbs_down');
+                    }}
+                    aria-pressed={Boolean(article.thumbs_down)}
+                    aria-label="Dislike and hide {article.title}"
+                    title="Dislike and hide article"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={article.thumbs_down ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                    >
+                      <path d="M17 14V2" />
+                      <path
+                        d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
+                      />
+                    </svg>
+                  </button>
+                  <details
+                    class="relative"
+                    data-article-overflow
+                    use:disclosureMenu={{
+                      groupSelector: '[data-article-overflow]',
+                      onOpenChange: (open) => {
+                        if (!open && openOverflowArticleId === article.id) {
+                          openOverflowArticleId = null;
+                          flipOverflowDown = false;
+                        }
+                      },
+                    }}
+                    onpointerdown={() => {
+                      lastMenuPointerDownScrollTop =
+                        scrollContainerEl?.scrollTop ?? null;
+                      lastMenuPointerDownAt = performance.now();
+                    }}
+                    ontoggle={(e) => handleOverflowToggle(e, article.id)}
+                  >
+                    <summary
+                      class="card-action-btn list-none"
+                      aria-label="More actions for {article.title}"
+                      title="More actions"
                     >
                       <svg
                         xmlns="http://www.w3.org/2000/svg"
                         width="16"
                         height="16"
                         viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
+                        fill="currentColor"
                         aria-hidden="true"
-                        ><circle cx="18" cy="5" r="3" /><circle
-                          cx="6"
-                          cy="12"
-                          r="3"
-                        /><circle cx="18" cy="19" r="3" /><path
-                          d="m8.6 13.5 6.8 4"
-                        /><path d="m15.4 6.5-6.8 4" /></svg
                       >
-                      Share
-                    </button>
-                    <button
-                      type="button"
-                      class="article-menu-item"
-                      aria-label={article.read
-                        ? `Mark ${article.title} as unread`
-                        : `Mark ${article.title} as read`}
-                      title={article.read
-                        ? 'Mark as unread (m)'
-                        : 'Mark as read (m)'}
-                      disabled={isPending}
-                      onclick={(e) => {
-                        (e.currentTarget as HTMLElement)
-                          .closest('details')
-                          ?.removeAttribute('open');
-                        interact(article.id, article.read ? 'unread' : 'read');
-                      }}
+                        <circle cx="5" cy="12" r="1.5" />
+                        <circle cx="12" cy="12" r="1.5" />
+                        <circle cx="19" cy="12" r="1.5" />
+                      </svg>
+                    </summary>
+                    <div
+                      class="absolute right-0 z-40 flex min-w-48 flex-col gap-1 rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {openOverflowArticleId ===
+                        article.id && flipOverflowDown
+                        ? 'top-full mt-1.5'
+                        : 'bottom-full mb-1.5'}"
+                      role="group"
+                      aria-label="Article actions"
+                      style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
                     >
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg
+                      {#if !savedOnly}
+                        <button
+                          type="button"
+                          class="article-menu-item md:hidden"
+                          aria-label="Hide {article.title}"
+                          disabled={isPending}
+                          onclick={(e) => {
+                            closeDisclosureMenu(e.currentTarget);
+                            interact(article.id, 'hide');
+                          }}
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            width="16"
+                            height="16"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true"
+                            ><path d="M3 6h18" /><path
+                              d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+                            /><path
+                              d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2"
+                            /></svg
+                          >
+                          Hide
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        class="article-menu-item"
+                        aria-label="Share {article.title}"
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                          void shareArticle(article);
+                        }}
                       >
-                      {article.read ? 'Mark as unread' : 'Mark as read'}
-                    </button>
-                  </div>
-                </details>
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                          ><circle cx="18" cy="5" r="3" /><circle
+                            cx="6"
+                            cy="12"
+                            r="3"
+                          /><circle cx="18" cy="19" r="3" /><path
+                            d="m8.6 13.5 6.8 4"
+                          /><path d="m15.4 6.5-6.8 4" /></svg
+                        >
+                        Share
+                      </button>
+                      <button
+                        type="button"
+                        class="article-menu-item"
+                        aria-label={article.read
+                          ? `Mark ${article.title} as unread`
+                          : `Mark ${article.title} as read`}
+                        title={article.read
+                          ? 'Mark as unread (m)'
+                          : 'Mark as read (m)'}
+                        disabled={isPending}
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                          interact(
+                            article.id,
+                            article.read ? 'unread' : 'read',
+                          );
+                        }}
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg
+                        >
+                        {article.read ? 'Mark as unread' : 'Mark as read'}
+                      </button>
+                    </div>
+                  </details>
+                </div>
               {/if}
             </div>
           </div>

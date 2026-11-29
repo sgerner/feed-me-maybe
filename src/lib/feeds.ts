@@ -1,4 +1,5 @@
 import { addToast } from '#lib/stores/toast.svelte.ts';
+import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 
 let syncRequest: Promise<boolean> | null = null;
@@ -19,6 +20,133 @@ function prefersReducedNetworkActivity() {
   return connection?.saveData === true;
 }
 
+export type OpmlImportResult = {
+  imported: number;
+  errors: string[];
+};
+
+export type OpmlImportOptions = {
+  isBusy?: () => boolean;
+  setBusy?: (busy: boolean) => void;
+  onStart?: () => void;
+  onSuccess?: (result: OpmlImportResult) => void | Promise<void>;
+  onHttpError?: (message?: string) => void | Promise<void>;
+  onNetworkError?: (error: unknown) => void | Promise<void>;
+};
+
+export type OpmlToastImportOptions = {
+  isBusy?: () => boolean;
+  setBusy?: (busy: boolean) => void;
+  onImported?: (result: OpmlImportResult) => void | Promise<void>;
+};
+
+export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
+  if (typeof document === 'undefined' || options.isBusy?.()) return;
+
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.opml,.xml';
+
+  let inFlight = false;
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file || inFlight || options.isBusy?.()) return;
+
+    inFlight = true;
+    options.setBusy?.(true);
+    options.onStart?.();
+
+    try {
+      const text = await file.text();
+      const response = await fetchWithCsrf('/api/opml/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ opml: text }),
+      });
+
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
+
+      if (!response.ok) {
+        const errorBody = (await response.json().catch(() => null)) as {
+          error?: unknown;
+        } | null;
+        const errorMessage =
+          typeof errorBody?.error === 'string' && errorBody.error
+            ? errorBody.error
+            : undefined;
+        await options.onHttpError?.(errorMessage);
+        return;
+      }
+
+      const raw = (await response.json()) as {
+        imported?: unknown;
+        errors?: unknown;
+      } | null;
+      if (!raw || typeof raw !== 'object') {
+        throw new Error('Invalid OPML import response');
+      }
+
+      const imported =
+        typeof raw.imported === 'number' &&
+        Number.isInteger(raw.imported) &&
+        raw.imported > 0
+          ? raw.imported
+          : 0;
+      const errors = Array.isArray(raw.errors)
+        ? raw.errors.filter(
+            (message): message is string => typeof message === 'string',
+          )
+        : [];
+
+      await options.onSuccess?.({ imported, errors });
+    } catch (error) {
+      await options.onNetworkError?.(error);
+    } finally {
+      inFlight = false;
+      options.setBusy?.(false);
+    }
+  };
+
+  input.click();
+}
+
+export function importOpmlWithToasts(
+  options: OpmlToastImportOptions = {},
+): void {
+  openOpmlImportPicker({
+    isBusy: options.isBusy,
+    setBusy: options.setBusy,
+    onHttpError: (message) => {
+      addToast(message || 'Could not import OPML.', 'error');
+    },
+    onNetworkError: () => {
+      addToast('Could not import OPML. Please try again.', 'error');
+    },
+    onSuccess: async (result) => {
+      const importedMessage =
+        result.imported > 0
+          ? `Imported ${result.imported} feed${result.imported === 1 ? '' : 's'}.`
+          : 'No new feeds were imported.';
+
+      if (result.errors.length > 0) {
+        addToast(
+          `${importedMessage} ${result.errors[0]}`,
+          result.imported > 0 ? 'warning' : 'error',
+        );
+      } else {
+        addToast(importedMessage, result.imported > 0 ? 'success' : 'info');
+      }
+
+      if (result.imported > 0) {
+        await options.onImported?.(result);
+      }
+    },
+  });
+}
+
 export async function syncFeeds(options: { silent?: boolean } = {}) {
   const { silent = false } = options;
   if (syncRequest) return syncRequest;
@@ -36,6 +164,12 @@ export async function syncFeeds(options: { silent?: boolean } = {}) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ force: !silent }),
       });
+      if (res.status === 401) {
+        if (!silent) {
+          await redirectToLoginOnUnauthorized();
+        }
+        return false;
+      }
       if (res.ok && !silent) {
         addToast('Syncing feeds in background', 'success');
       }
@@ -63,6 +197,12 @@ export async function syncFeed(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ force: !silent }),
     });
+    if (res.status === 401) {
+      if (!silent) {
+        await redirectToLoginOnUnauthorized();
+      }
+      return false;
+    }
     if (!res.ok) throw new Error('Feed sync request failed');
     if (silent) return 'pending';
     const queued = (await res.json()) as {
@@ -103,12 +243,15 @@ export async function syncFeed(
           `/api/feeds/${encodeURIComponent(feedId)}/refresh?jobId=${encodeURIComponent(jobId)}`,
           {
             cache: 'no-store',
-            signal:
-              typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-                ? AbortSignal.timeout(10_000)
-                : undefined,
+            signal: AbortSignal.timeout(10_000),
           },
         );
+        if (poll.status === 401) {
+          if (!silent) {
+            await redirectToLoginOnUnauthorized();
+          }
+          return false;
+        }
         if (!poll.ok) break;
         const detail = (await poll.json()) as {
           job?: { status?: string; scheduledAt?: number | null } | null;
