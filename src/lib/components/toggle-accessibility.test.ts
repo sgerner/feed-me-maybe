@@ -106,8 +106,10 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     );
     expect(unsavedBtn?.getAttribute('aria-pressed')).toBe('false');
     expect(unsavedBtn?.textContent?.trim()).toBe('Save');
+    expect(unsavedBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
     expect(savedBtn?.getAttribute('aria-pressed')).toBe('true');
     expect(savedBtn?.textContent?.trim()).toBe('Save');
+    expect(savedBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
     expect(standardDoc.querySelector('[aria-label^="Unsave"]')).toBeNull();
 
     const unlikedBtn = standardDoc.querySelector(
@@ -117,13 +119,54 @@ describe('ArticleList and Reader accessible toggle controls', () => {
       'button[aria-label="Like Compiler Passes"]',
     );
     expect(unlikedBtn?.getAttribute('aria-pressed')).toBe('false');
+    expect(unlikedBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
     expect(likedBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(likedBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
 
     const dislikeBtn = standardDoc.querySelector(
       'button[aria-label="Dislike and hide Compiler Passes"]',
     );
     expect(dislikeBtn).not.toBeNull();
     expect(dislikeBtn?.hasAttribute('aria-pressed')).toBe(false);
+    expect(dislikeBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
+
+    // Standard card overflow menu retains mobile Hide + constant-prefix Mark as read/unread
+    expect(
+      standardDoc.querySelectorAll(
+        'button[aria-label="Hide Quantum Kernel Notes"]',
+      ).length,
+    ).toBe(2);
+    expect(
+      standardDoc.querySelector(
+        '[data-article-overflow] button[aria-label="Mark as read Quantum Kernel Notes"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      standardDoc.querySelector(
+        '[data-article-overflow] button[aria-label="Mark as unread Compiler Passes"]',
+      ),
+    ).not.toBeNull();
+
+    // Saved-only stream cards omit desktop & overflow Hide while keeping constant Save label
+    const savedStreamDoc = renderDom(ArticleList, {
+      articles: [{ ...sampleArticles[0], saved: 0 }],
+      savedOnly: true,
+      feedbackMode: 'standard',
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(savedStreamDoc);
+    const savedStreamSaveBtn = savedStreamDoc.querySelector(
+      'button[aria-label="Save Quantum Kernel Notes"]',
+    );
+    expect(savedStreamSaveBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(savedStreamSaveBtn?.textContent?.trim()).toBe('Save');
+    expect(
+      savedStreamSaveBtn?.closest('[data-card-action-cluster]'),
+    ).not.toBeNull();
+    expect(
+      savedStreamDoc.querySelector(
+        'button[aria-label="Hide Quantum Kernel Notes"]',
+      ),
+    ).toBeNull();
 
     // Boost-review cards
     const boostDoc = renderDom(ArticleList, {
@@ -140,14 +183,17 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     );
     expect(boostUnsaved?.getAttribute('aria-pressed')).toBe('false');
     expect(boostUnsaved?.textContent?.trim()).toBe('Save');
+    expect(boostUnsaved?.closest('[data-card-action-cluster]')).not.toBeNull();
     expect(boostSaved?.getAttribute('aria-pressed')).toBe('true');
     expect(boostSaved?.textContent?.trim()).toBe('Save');
+    expect(boostSaved?.closest('[data-card-action-cluster]')).not.toBeNull();
 
     const keepAndBoost = boostDoc.querySelector(
       'button[aria-label="Keep & boost Compiler Passes"]',
     );
     expect(keepAndBoost).not.toBeNull();
     expect(keepAndBoost?.hasAttribute('aria-pressed')).toBe(false);
+    expect(keepAndBoost?.closest('[data-card-action-cluster]')).not.toBeNull();
   });
 
   it('exposes accurate constant labels and aria-pressed states in the reader toolbar and overflow menu', () => {
