@@ -1,4 +1,8 @@
 import { invalidate } from '$app/navigation';
+import {
+  redirectToLoginOnUnauthorized,
+  UnauthorizedError,
+} from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import { addToast } from '#lib/stores/toast.svelte.ts';
 import {
@@ -101,6 +105,10 @@ export async function executeArticleTriage(options: {
       ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
     }),
   });
+  if (res.status === 401) {
+    await redirectToLoginOnUnauthorized();
+    throw new UnauthorizedError();
+  }
   if (!res.ok) {
     throw new Error('Request failed');
   }
@@ -140,6 +148,10 @@ export async function executeArticleTriage(options: {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ operationId: result.operationId }),
           });
+          if (undoRes.status === 401) {
+            await redirectToLoginOnUnauthorized();
+            return;
+          }
           if (!undoRes.ok) throw new Error('Undo failed');
           const outcome = (await undoRes.json()) as {
             restoredArticleIds: string[];
