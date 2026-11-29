@@ -46,13 +46,6 @@ let svelteClient: SvelteClientApi;
 let svelteInternal: { proxy: <T>(value: T) => T };
 let WebhooksPage: unknown;
 let mountedInstance: Record<string, unknown> | null = null;
-const domGlobalStubs: Record<string, unknown> = {};
-
-function applyDomGlobalStubs() {
-  for (const [key, value] of Object.entries(domGlobalStubs)) {
-    vi.stubGlobal(key, value);
-  }
-}
 
 function createFixtures(): WebhookFixture[] {
   return [
@@ -77,13 +70,7 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-beforeAll(async () => {
-  const parsed = parseHTML(
-    '<!doctype html><html><head></head><body></body></html>',
-  );
-  domWindow = parsed.window as unknown as Window & typeof globalThis;
-  domDocument = parsed.document as unknown as Document;
-
+function stubDomGlobals(): void {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
   for (const key of [
@@ -117,14 +104,25 @@ beforeAll(async () => {
     'Event',
     'CustomEvent',
   ]) {
-    domGlobalStubs[key] = winRecord[key] ?? class extends BaseHtmlElement {};
+    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
   }
   if (typeof globalThis.requestAnimationFrame !== 'function') {
-    domGlobalStubs.requestAnimationFrame = (cb: FrameRequestCallback) =>
-      setTimeout(() => cb(Date.now()), 0);
-    domGlobalStubs.cancelAnimationFrame = (id: number) => clearTimeout(id);
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    );
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
   }
-  applyDomGlobalStubs();
+}
+
+beforeAll(async () => {
+  const parsed = parseHTML(
+    '<!doctype html><html><head></head><body></body></html>',
+  );
+  domWindow = parsed.window as unknown as Window & typeof globalThis;
+  domDocument = parsed.document as unknown as Document;
+
+  const winRecord = domWindow as unknown as Record<string, unknown>;
+  stubDomGlobals();
 
   // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
   // the registered EventTarget, breaking Svelte 5's `handle_event_propagation`.
@@ -272,9 +270,8 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-  applyDomGlobalStubs();
+  stubDomGlobals();
   vi.clearAllMocks();
-  mockRefreshAll.mockImplementation(async () => undefined);
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });
