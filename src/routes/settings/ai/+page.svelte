@@ -627,48 +627,60 @@
       </label>
 
       <div
-        id="ai-model-options"
-        class="absolute left-0 right-0 top-full z-50 mt-1 max-h-[min(60vh,28rem)] overflow-y-auto rounded-md border border-white/10 bg-surface-900 shadow-xl"
-        role="listbox"
-        aria-label="Model suggestions"
+        class="absolute left-0 right-0 top-full z-50 mt-1 max-h-[min(60vh,28rem)] overflow-hidden rounded-md border border-white/10 bg-surface-900 shadow-xl {showModelOptions
+          ? 'flex flex-col'
+          : 'hidden'}"
         hidden={!showModelOptions}
         in:fade={{ duration: 150 }}
       >
-        {#each filteredModels as m, index (m.providerId + ':' + m.id)}
-          <button
-            id="ai-model-option-{index}"
-            type="button"
-            role="option"
-            aria-selected={activeModelIndex === index}
-            tabindex="-1"
-            class="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-white/5 {activeModelIndex ===
-            index
-              ? 'bg-white/10'
-              : ''}"
-            onmousedown={(event) => event.preventDefault()}
-            onclick={() => selectModel(m)}
-          >
-            <span
-              class="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm bg-white/10 text-[10px] font-bold uppercase text-white/80"
-              aria-hidden="true"
+        <div
+          id="ai-model-options"
+          class="min-h-0 flex-1 overflow-y-auto"
+          role="listbox"
+          aria-label="Model suggestions"
+        >
+          {#each filteredModels as m, index (m.providerId + ':' + m.id)}
+            <button
+              id="ai-model-option-{index}"
+              type="button"
+              role="option"
+              aria-selected={activeModelIndex === index}
+              aria-setsize={totalMatchingModels}
+              aria-posinset={index + 1}
+              tabindex="-1"
+              class="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-white/5 {activeModelIndex ===
+              index
+                ? 'bg-white/10'
+                : ''}"
+              onmousedown={(event) => event.preventDefault()}
+              onclick={() => selectModel(m)}
             >
-              {m.provider.name.slice(0, 2)}
-            </span>
-            <div class="flex-1">
-              <div class="text-sm font-semibold text-white">{m.name}</div>
-              <div class="text-xs opacity-60">{m.provider.name} • {m.id}</div>
-            </div>
-            <div class="text-right">
-              <div class="text-[10px] font-mono opacity-40">
-                {Math.round(m.contextWindow / 1000)}k ctx
+              <span
+                class="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm bg-white/10 text-[10px] font-bold uppercase text-white/80"
+                aria-hidden="true"
+              >
+                {m.provider.name.slice(0, 2)}
+              </span>
+              <div class="flex-1">
+                <div class="text-sm font-semibold text-white">{m.name}</div>
+                <div class="text-xs opacity-60">{m.provider.name} • {m.id}</div>
               </div>
-            </div>
-          </button>
-        {/each}
+              <div class="text-right">
+                <div class="text-[10px] font-mono opacity-40">
+                  {Math.round(m.contextWindow / 1000)}k ctx
+                </div>
+              </div>
+            </button>
+          {/each}
+        </div>
         {#if totalMatchingModels > filteredModels.length}
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <div
-            class="border-t border-white/10 px-4 py-2 text-xs opacity-65"
+            class="shrink-0 border-t border-white/10 px-4 py-2 text-xs opacity-65"
             role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            onmousedown={(event) => event.preventDefault()}
           >
             Showing {filteredModels.length} of {totalMatchingModels} matches — type
             to narrow
