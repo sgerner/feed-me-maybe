@@ -2,11 +2,12 @@ import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   applyPreferenceModelToArticle,
+  applyPreferenceModelToArticles,
   getPreferenceFeatureKeysForArticles,
   reconcileAutoHiddenArticlesWithDetails,
   updateHeuristicScore,
-  updatePreferenceMemoryFromInteraction,
-  type PreferenceMemoryDelta,
+  updateHeuristicScores,
+  updatePreferenceMemoryFromInteractions,
 } from '#lib/server/preferences.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -40,14 +41,18 @@ export function getRankingFeedbackRevision(): number {
 
 function advanceRankingFeedbackRevision(now: number): number {
   const db = getDb();
-  db.prepare(
-    `INSERT INTO app_settings (key, value, updated_at)
-     VALUES (?, '1', ?)
-     ON CONFLICT(key) DO UPDATE SET
-       value = CAST(COALESCE(value, '0') AS INTEGER) + 1,
-       updated_at = excluded.updated_at`,
-  ).run(FEEDBACK_REVISION_SETTING, now);
-  return getRankingFeedbackRevision();
+  const row = db
+    .prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES (?, '1', ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value = CAST(COALESCE(value, '0') AS INTEGER) + 1,
+         updated_at = excluded.updated_at
+       RETURNING value`,
+    )
+    .get(FEEDBACK_REVISION_SETTING, now) as
+    { value: string | null } | undefined;
+  return parseRevision(row?.value);
 }
 
 function normalizeIds(values: unknown, limit: number): string[] {
@@ -71,10 +76,10 @@ function getExistingIds(ids: string[], enabledOnly = false): string[] {
       enabledOnly
         ? `SELECT a.id FROM articles a
            JOIN feeds f ON f.id = a.feed_id
-           WHERE f.enabled = 1 AND a.id IN (${ids.map(() => '?').join(', ')})`
-        : `SELECT id FROM articles WHERE id IN (${ids.map(() => '?').join(', ')})`,
+           WHERE f.enabled = 1 AND a.id IN (SELECT value FROM json_each(?))`
+        : `SELECT id FROM articles WHERE id IN (SELECT value FROM json_each(?))`,
     )
-    .all(...ids) as Array<{ id: string }>;
+    .all(JSON.stringify(ids)) as Array<{ id: string }>;
   const found = new Set(rows.map((row) => row.id));
   return ids.filter((id) => found.has(id));
 }
@@ -151,9 +156,9 @@ function getFeedbackTargets(
             db
               .prepare(
                 `SELECT DISTINCT feed_id FROM articles
-                 WHERE id IN (${interactedIds.map(() => '?').join(', ')})`,
+                 WHERE id IN (SELECT value FROM json_each(?))`,
               )
-              .all(...interactedIds) as Array<{ feed_id: string }>
+              .all(JSON.stringify(interactedIds)) as Array<{ feed_id: string }>
           ).map((row) => row.feed_id),
         )
       : new Set<string>();
@@ -219,28 +224,113 @@ export function markArticleForRankingRefresh(
   ).run(articleId, requestedRevision, notBefore, now);
 }
 
-function refreshTargetImmediately(articleId: string, revision: number): void {
-  const db = getDb();
-  const exists = db
-    .prepare('SELECT 1 FROM articles WHERE id = ?')
-    .get(articleId);
-  if (!exists) {
-    db.prepare('DELETE FROM ranking_refresh_queue WHERE article_id = ?').run(
-      articleId,
-    );
-    return;
+/**
+ * Batch-refresh reader-profile ranking state across mutated articles in a
+ * single revision bump and batched queue/score pass.
+ */
+export function refreshRankingAfterProfileMutations(
+  articleIds: string[],
+  options: { wakePoller?: boolean; changedFeatureKeys?: string[] } = {},
+): {
+  revision: number;
+  refreshedArticleIds: string[];
+  enabledArticleIds: string[];
+} {
+  const normalized = normalizeIds(
+    articleIds,
+    Math.max(
+      MAX_FEEDBACK_ARTICLES,
+      Array.isArray(articleIds) ? articleIds.length : 0,
+    ),
+  );
+  if (!normalized.length) {
+    return {
+      revision: getRankingFeedbackRevision(),
+      refreshedArticleIds: [],
+      enabledArticleIds: [],
+    };
   }
-  // An old Jev score is personalized with an earlier reader profile. Remove
-  // it before recomputing the local score so list reads stop using it now.
-  db.prepare(
-    `UPDATE articles
-     SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
-     WHERE id = ?`,
-  ).run(articleId);
-  updateHeuristicScore(articleId);
-  db.prepare(
-    'UPDATE ranking_refresh_queue SET heuristic_revision = ? WHERE article_id = ? AND requested_revision = ?',
-  ).run(revision, articleId, revision);
+
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT a.id, COALESCE(f.enabled, 0) AS enabled
+       FROM articles a
+       LEFT JOIN feeds f ON f.id = a.feed_id
+       WHERE a.id IN (SELECT value FROM json_each(?))`,
+    )
+    .all(JSON.stringify(normalized)) as Array<{ id: string; enabled: number }>;
+  const enabledById = new Map(
+    rows.map((row) => [row.id, Boolean(row.enabled)]),
+  );
+  const existingIds = normalized.filter((id) => enabledById.has(id));
+  if (!existingIds.length) {
+    return {
+      revision: getRankingFeedbackRevision(),
+      refreshedArticleIds: [],
+      enabledArticleIds: [],
+    };
+  }
+
+  const enabledIds = existingIds.filter((id) => enabledById.get(id) === true);
+  const now = Date.now();
+  const runRefresh = () => {
+    const revision = advanceRankingFeedbackRevision(now);
+    const reconciled = options.changedFeatureKeys?.length
+      ? reconcileAutoHiddenArticlesWithDetails({
+          featureKeys: options.changedFeatureKeys,
+          allowUnhide: true,
+        })
+      : { unhiddenArticleIds: [] };
+    const enabledUnhidden = reconciled.unhiddenArticleIds.length
+      ? getExistingIds(reconciled.unhiddenArticleIds, true)
+      : [];
+    const allExistingIds = [
+      ...new Set([...existingIds, ...reconciled.unhiddenArticleIds]),
+    ];
+    const allEnabledIds = [...new Set([...enabledIds, ...enabledUnhidden])];
+
+    if (allEnabledIds.length > 0) {
+      const enabledJson = JSON.stringify(allEnabledIds);
+      db.prepare(
+        `INSERT INTO ranking_refresh_queue
+           (article_id, requested_revision, heuristic_revision, not_before, created_at)
+         SELECT id, ?, NULL, MAX(?, COALESCE(ranking_refreshed_at, 0) + ?), ?
+         FROM articles WHERE id IN (SELECT value FROM json_each(?))
+         ON CONFLICT(article_id) DO UPDATE SET
+           requested_revision = MAX(ranking_refresh_queue.requested_revision, excluded.requested_revision),
+           not_before = MAX(ranking_refresh_queue.not_before, excluded.not_before)`,
+      ).run(revision, now, RANKING_REFRESH_RATE_LIMIT_MS, now, enabledJson);
+      db.prepare(
+        `UPDATE articles
+         SET jev_score = NULL, jev_processed_at = NULL, jev_error = '', combined_score = NULL
+         WHERE id IN (SELECT value FROM json_each(?))`,
+      ).run(enabledJson);
+    }
+    updateHeuristicScores(allExistingIds);
+    if (allEnabledIds.length > 0) {
+      db.prepare(
+        `UPDATE ranking_refresh_queue
+         SET heuristic_revision = ?
+         WHERE requested_revision = ? AND article_id IN (SELECT value FROM json_each(?))`,
+      ).run(revision, revision, JSON.stringify(allEnabledIds));
+    }
+    return {
+      revision,
+      refreshedArticleIds: allExistingIds,
+      enabledArticleIds: allEnabledIds,
+    };
+  };
+
+  const result = db.inTransaction
+    ? runRefresh()
+    : db.transaction(runRefresh).immediate();
+
+  if (result.enabledArticleIds.length > 0 && options.wakePoller !== false) {
+    wakePoller();
+  }
+
+  return result;
 }
 
 /** Keep Jev's reader-profile snapshot guard honest for other profile inputs. */
@@ -248,36 +338,7 @@ export function refreshRankingAfterProfileMutation(
   articleId: string,
   changedFeatureKeys?: string[],
 ): void {
-  const existingIds = getExistingIds([articleId]);
-  if (!existingIds.length) return;
-  const enabledIds = getExistingIds([articleId], true);
-  const now = Date.now();
-  const db = getDb();
-  let shouldWakePoller = enabledIds.length > 0;
-  const transaction = db.transaction(() => {
-    const revision = advanceRankingFeedbackRevision(now);
-    const reconciled = changedFeatureKeys?.length
-      ? reconcileAutoHiddenArticlesWithDetails({
-          featureKeys: changedFeatureKeys,
-          allowUnhide: true,
-        })
-      : { unhiddenArticleIds: [] };
-    if (enabledIds.length > 0) {
-      markArticleForRankingRefresh(enabledIds[0], revision, now);
-      refreshTargetImmediately(enabledIds[0], revision);
-    } else {
-      updateHeuristicScore(existingIds[0]);
-    }
-    const enabledUnhidden = getExistingIds(reconciled.unhiddenArticleIds, true);
-    for (const unhiddenId of enabledUnhidden) {
-      if (unhiddenId === enabledIds[0]) continue;
-      markArticleForRankingRefresh(unhiddenId, revision, now);
-      refreshTargetImmediately(unhiddenId, revision);
-      shouldWakePoller = true;
-    }
-  });
-  transaction.immediate();
-  if (shouldWakePoller) wakePoller();
+  refreshRankingAfterProfileMutations([articleId], { changedFeatureKeys });
 }
 
 function refreshCohortTargets(input: {
@@ -289,7 +350,8 @@ function refreshCohortTargets(input: {
   preserveHiddenArticleIds?: string[];
   revision: number;
   now: number;
-}): string[] {
+  wakePoller?: boolean;
+}): { targetIds: string[]; enabledTargetIds: string[] } {
   const db = getDb();
   const interactedSet = new Set(getExistingIds(input.articleIds));
   const targetIds = getFeedbackTargets(
@@ -299,8 +361,7 @@ function refreshCohortTargets(input: {
     input.includeFeedSiblings,
     input.now,
   );
-  let hasQueuedWork = false;
-  const refreshTargets = db.transaction(() => {
+  const runTargets = () => {
     const reconciled = reconcileAutoHiddenArticlesWithDetails({
       featureKeys: input.changedFeatureKeys,
       excludeArticleIds: input.preserveHiddenArticleIds,
@@ -311,6 +372,7 @@ function refreshCohortTargets(input: {
     ];
     const enabledTargetIds = getExistingIds(combinedTargets, true);
     if (enabledTargetIds.length) {
+      const enabledJson = JSON.stringify(enabledTargetIds);
       db.prepare(
         `INSERT INTO ranking_refresh_queue
            (article_id, requested_revision, heuristic_revision, not_before, created_at)
@@ -324,35 +386,52 @@ function refreshCohortTargets(input: {
         input.now,
         RANKING_REFRESH_RATE_LIMIT_MS,
         input.now,
-        JSON.stringify(enabledTargetIds),
+        enabledJson,
       );
       db.prepare(
         `UPDATE articles SET jev_score = NULL, jev_processed_at = NULL, jev_error = '', combined_score = NULL
          WHERE id IN (SELECT value FROM json_each(?))`,
-      ).run(JSON.stringify(enabledTargetIds));
+      ).run(enabledJson);
     }
+
     const unhiddenSet = new Set(reconciled.unhiddenArticleIds);
+    const scoreOnlyIds: string[] = [];
+    const modelEvalIds: string[] = [];
     for (const articleId of combinedTargets) {
       if (interactedSet.has(articleId) || unhiddenSet.has(articleId)) {
-        updateHeuristicScore(articleId);
+        scoreOnlyIds.push(articleId);
       } else {
-        applyPreferenceModelToArticle(articleId);
+        modelEvalIds.push(articleId);
       }
     }
-    if (enabledTargetIds.length) {
-      const updated = db
-        .prepare(
-          `UPDATE ranking_refresh_queue SET heuristic_revision = ?
-           WHERE requested_revision = ? AND article_id IN (SELECT value FROM json_each(?))`,
-        )
-        .run(input.revision, input.revision, JSON.stringify(enabledTargetIds));
-      hasQueuedWork = updated.changes > 0;
+    updateHeuristicScores(scoreOnlyIds);
+    const newlyHiddenIds = applyPreferenceModelToArticles(modelEvalIds);
+    const newlyHiddenSet = new Set(newlyHiddenIds);
+    const activeEnabledTargetIds = enabledTargetIds.filter(
+      (id) => !newlyHiddenSet.has(id),
+    );
+    if (activeEnabledTargetIds.length) {
+      db.prepare(
+        `UPDATE ranking_refresh_queue SET heuristic_revision = ?
+         WHERE requested_revision = ? AND article_id IN (SELECT value FROM json_each(?))`,
+      ).run(
+        input.revision,
+        input.revision,
+        JSON.stringify(activeEnabledTargetIds),
+      );
     }
-    return combinedTargets;
-  });
-  const refreshedIds = refreshTargets.immediate();
-  if (hasQueuedWork) wakePoller();
-  return refreshedIds;
+    return {
+      targetIds: combinedTargets,
+      enabledTargetIds: activeEnabledTargetIds,
+    };
+  };
+  const result = db.inTransaction
+    ? runTargets()
+    : db.transaction(runTargets).immediate();
+  if (result.enabledTargetIds.length && input.wakePoller !== false) {
+    wakePoller();
+  }
+  return result;
 }
 
 /**
@@ -369,60 +448,82 @@ export function refreshRankingAfterFeedback(input: {
   queuedAt?: number;
   extraFeatureKeys?: string[];
   includeFeedSiblings?: boolean;
-}): { revision: number; refreshedArticleIds: string[] } {
+  wakePoller?: boolean;
+}): {
+  revision: number;
+  refreshedArticleIds: string[];
+  enabledArticleIds: string[];
+} {
   const db = getDb();
   const now = Date.now();
   const articleIds = getExistingIds(
     normalizeIds(input.articleIds, MAX_FEEDBACK_ARTICLES),
   );
   if (!articleIds.length) {
-    return { revision: getRankingFeedbackRevision(), refreshedArticleIds: [] };
+    return {
+      revision: getRankingFeedbackRevision(),
+      refreshedArticleIds: [],
+      enabledArticleIds: [],
+    };
   }
 
   const learnedFeatures = new Set<string>(input.extraFeatureKeys || []);
-  const updateMemory = db.transaction(() => {
-    for (const articleId of articleIds) {
-      const preferenceDeltas: PreferenceMemoryDelta[] = [];
-      for (const featureKey of updatePreferenceMemoryFromInteraction(
-        articleId,
-        input.type,
-        preferenceDeltas,
-      )) {
-        learnedFeatures.add(featureKey);
-      }
-      if (!input.interactionAlreadyRecorded) {
+  const runMemoryUpdate = () => {
+    const { changedFeatureKeys, deltasByItem } =
+      updatePreferenceMemoryFromInteractions(
+        articleIds.map((articleId) => ({ articleId, type: input.type })),
+      );
+    for (const featureKey of changedFeatureKeys) {
+      learnedFeatures.add(featureKey);
+    }
+    if (!input.interactionAlreadyRecorded) {
+      for (let offset = 0; offset < articleIds.length; offset += 150) {
+        const chunkIds = articleIds.slice(offset, offset + 150);
+        const valuesSql = chunkIds.map(() => '(?, ?, ?, ?, ?)').join(', ');
+        const params: Array<string | number> = [];
+        chunkIds.forEach((articleId, idx) => {
+          const preferenceDeltas = deltasByItem[offset + idx] || [];
+          params.push(
+            crypto.randomUUID(),
+            articleId,
+            input.type,
+            now,
+            JSON.stringify({
+              ...(input.operationId ? { operation_id: input.operationId } : {}),
+              ...(input.idempotencyKey
+                ? { idempotency_key: input.idempotencyKey }
+                : {}),
+              ...(input.queuedAt !== undefined
+                ? { queued_at: input.queuedAt }
+                : {}),
+              preference_deltas: preferenceDeltas,
+            }),
+          );
+        });
         db.prepare(
-          'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
-        ).run(
-          crypto.randomUUID(),
-          articleId,
-          input.type,
-          now,
-          JSON.stringify({
-            ...(input.operationId ? { operation_id: input.operationId } : {}),
-            ...(input.idempotencyKey
-              ? { idempotency_key: input.idempotencyKey }
-              : {}),
-            ...(input.queuedAt !== undefined
-              ? { queued_at: input.queuedAt }
-              : {}),
-            preference_deltas: preferenceDeltas,
-          }),
-        );
+          `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+           VALUES ${valuesSql}`,
+        ).run(...params);
       }
     }
     return learnedFeatures.size
       ? advanceRankingFeedbackRevision(now)
       : getRankingFeedbackRevision();
-  });
-  const revision = updateMemory.immediate();
+  };
+  const revision = db.inTransaction
+    ? runMemoryUpdate()
+    : db.transaction(runMemoryUpdate).immediate();
 
   if (!learnedFeatures.size) {
-    for (const articleId of articleIds) updateHeuristicScore(articleId);
-    return { revision, refreshedArticleIds: articleIds };
+    updateHeuristicScores(articleIds);
+    return {
+      revision,
+      refreshedArticleIds: articleIds,
+      enabledArticleIds: [],
+    };
   }
 
-  const targetIds = refreshCohortTargets({
+  const { targetIds, enabledTargetIds } = refreshCohortTargets({
     articleIds,
     changedFeatureKeys: [...learnedFeatures],
     visibleArticleIds: input.visibleArticleIds,
@@ -436,9 +537,14 @@ export function refreshRankingAfterFeedback(input: {
       input.type === 'save',
     revision,
     now,
+    wakePoller: input.wakePoller,
   });
 
-  return { revision, refreshedArticleIds: targetIds };
+  return {
+    revision,
+    refreshedArticleIds: targetIds,
+    enabledArticleIds: enabledTargetIds,
+  };
 }
 
 /** Refresh a bounded ranking cohort after preference deltas are reversed. */
@@ -449,29 +555,39 @@ export function refreshRankingAfterReversal(input: {
   includeFeedSiblings?: boolean;
   preserveHiddenArticleIds?: string[];
   allowAutoHideReconcileUnhide?: boolean;
-}): { revision: number; refreshedArticleIds: string[] } {
+  wakePoller?: boolean;
+}): {
+  revision: number;
+  refreshedArticleIds: string[];
+  enabledArticleIds: string[];
+} {
   const db = getDb();
   const now = Date.now();
   const articleIds = getExistingIds(
     normalizeIds(input.articleIds, MAX_FEEDBACK_ARTICLES),
   );
   if (!articleIds.length) {
-    return { revision: getRankingFeedbackRevision(), refreshedArticleIds: [] };
+    return {
+      revision: getRankingFeedbackRevision(),
+      refreshedArticleIds: [],
+      enabledArticleIds: [],
+    };
   }
 
   const featureKeys = [...new Set(input.changedFeatureKeys)].filter(Boolean);
   if (!featureKeys.length && !input.includeFeedSiblings) {
-    for (const articleId of articleIds) updateHeuristicScore(articleId);
+    updateHeuristicScores(articleIds);
     return {
       revision: getRankingFeedbackRevision(),
       refreshedArticleIds: articleIds,
+      enabledArticleIds: [],
     };
   }
 
-  const revision = db
-    .transaction(() => advanceRankingFeedbackRevision(now))
-    .immediate();
-  const refreshedArticleIds = refreshCohortTargets({
+  const revision = db.inTransaction
+    ? advanceRankingFeedbackRevision(now)
+    : db.transaction(() => advanceRankingFeedbackRevision(now)).immediate();
+  const { targetIds, enabledTargetIds } = refreshCohortTargets({
     articleIds,
     changedFeatureKeys: featureKeys,
     visibleArticleIds: input.visibleArticleIds,
@@ -480,8 +596,13 @@ export function refreshRankingAfterReversal(input: {
     allowAutoHideReconcileUnhide: input.allowAutoHideReconcileUnhide,
     revision,
     now,
+    wakePoller: input.wakePoller,
   });
-  return { revision, refreshedArticleIds };
+  return {
+    revision,
+    refreshedArticleIds: targetIds,
+    enabledArticleIds: enabledTargetIds,
+  };
 }
 
 /** Drain a small batch of durable refresh requests before ordinary backfill. */

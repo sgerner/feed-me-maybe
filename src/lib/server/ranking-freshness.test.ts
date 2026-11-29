@@ -19,6 +19,13 @@ vi.mock('node:dns/promises', () => ({
     lookup: vi.fn().mockResolvedValue([{ address: '8.8.8.8', family: 4 }]),
   },
 }));
+vi.mock('#lib/server/poller.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/server/poller.ts')>();
+  return {
+    ...actual,
+    wakePoller: vi.fn(actual.wakePoller),
+  };
+});
 
 describe('ranking freshness after explicit feedback', () => {
   beforeAll(() => {
@@ -295,10 +302,12 @@ describe('ranking freshness after explicit feedback', () => {
         status: 200,
       }),
     );
-    const { scoreArticleWithJev } = await import('./ai/jev');
+    const { processJevArticle } = await import('./ai/jev');
     const { getDb } = await import('#lib/server/db/index.ts');
     const before = Date.now();
-    expect(await scoreArticleWithJev('fresh-result')).toBe(0.9);
+    expect(await processJevArticle('fresh-result')).toEqual({
+      model: 'jev-latest',
+    });
     const row = getDb()
       .prepare(
         'SELECT jev_score, combined_score, ranking_refreshed_at FROM articles WHERE id = ?',
@@ -316,7 +325,7 @@ describe('ranking freshness after explicit feedback', () => {
   it('satisfies a pending refresh when another current-profile score completes', async () => {
     await article('already-fresh');
     const { recordInteraction } = await import('./interactions');
-    const { scoreArticleWithJev } = await import('./ai/jev');
+    const { processJevArticle } = await import('./ai/jev');
     const { flushRankingRefreshQueue } = await import('./ranking-freshness');
     const { getDb } = await import('#lib/server/db/index.ts');
     recordInteraction('already-fresh', 'thumbs_up');
@@ -325,7 +334,7 @@ describe('ranking freshness after explicit feedback', () => {
         status: 200,
       }),
     );
-    await scoreArticleWithJev('already-fresh');
+    await processJevArticle('already-fresh');
     expect(
       getDb()
         .prepare(
@@ -346,7 +355,7 @@ describe('ranking freshness after explicit feedback', () => {
     const { enqueueJevProcess, runDueJobs } = await import('./feed/job-queue');
     const { recordInteraction } = await import('./interactions');
     const { flushRankingRefreshQueue } = await import('./ranking-freshness');
-    const { scoreArticleWithJev } = await import('./ai/jev');
+    const { processJevArticle } = await import('./ai/jev');
     const { getDb } = await import('#lib/server/db/index.ts');
     const now = Date.now();
     const first = enqueueJevProcess('successor-fresh', { now })!;
@@ -363,7 +372,7 @@ describe('ranking freshness after explicit feedback', () => {
         status: 200,
       }),
     );
-    await scoreArticleWithJev('successor-fresh');
+    await processJevArticle('successor-fresh');
 
     const fetchSpy = vi.mocked(globalThis.fetch);
     await runDueJobs({ now: Date.now() + 1, maxJobs: 1 });
@@ -408,7 +417,7 @@ describe('ranking freshness after explicit feedback', () => {
   it('skips queued feedback scoring that a current-profile result already satisfied', async () => {
     await article('satisfied-job', { score: null });
     const { enqueueJevProcess, runDueJobs } = await import('./feed/job-queue');
-    const { scoreArticleWithJev } = await import('./ai/jev');
+    const { processJevArticle } = await import('./ai/jev');
     enqueueJevProcess('satisfied-job', { feedback: true });
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
@@ -418,7 +427,7 @@ describe('ranking freshness after explicit feedback', () => {
           { status: 200 },
         ),
       );
-    await scoreArticleWithJev('satisfied-job');
+    await processJevArticle('satisfied-job');
     const result = await runDueJobs({ maxJobs: 1 });
     expect(result.completed).toBe(1);
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -435,10 +444,10 @@ describe('ranking freshness after explicit feedback', () => {
             resolveFetch = resolve;
           }),
       );
-      const { scoreArticleWithJev } = await import('./ai/jev');
+      const { processJevArticle } = await import('./ai/jev');
       const { recordInteraction } = await import('./interactions');
       const { getDb } = await import('#lib/server/db/index.ts');
-      const pending = scoreArticleWithJev('implicit-race');
+      const pending = processJevArticle('implicit-race');
       await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'));
       recordInteraction('implicit-race', type);
       resolveFetch(
@@ -447,7 +456,7 @@ describe('ranking freshness after explicit feedback', () => {
           { status: 200 },
         ),
       );
-      expect(await pending).toBeNull();
+      expect(await pending).toBeUndefined();
       expect(
         getDb()
           .prepare('SELECT jev_score FROM articles WHERE id = ?')
@@ -521,10 +530,10 @@ describe('ranking freshness after explicit feedback', () => {
             rejectFetch = reject;
           }),
       );
-      const { scoreArticleWithJev } = await import('./ai/jev');
+      const { processJevArticle } = await import('./ai/jev');
       const { recordInteraction } = await import('./interactions');
       const { getDb } = await import('#lib/server/db/index.ts');
-      const pending = scoreArticleWithJev('racing');
+      const pending = processJevArticle('racing');
       await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'));
       recordInteraction('racing', 'thumbs_up');
       if (fail) rejectFetch(new Error('old request failed'));
@@ -535,7 +544,7 @@ describe('ranking freshness after explicit feedback', () => {
             { status: 200 },
           ),
         );
-      await pending.catch(() => null);
+      expect(await pending).toBeUndefined();
       const row = getDb()
         .prepare('SELECT jev_score, jev_error FROM articles WHERE id = ?')
         .get('racing');
@@ -711,9 +720,15 @@ describe('ranking freshness after explicit feedback', () => {
     ).toBeUndefined();
     expect(fb.revision).toBeGreaterThan(0);
 
-    const { refreshRankingAfterProfileMutation } =
-      await import('./ranking-freshness');
+    const {
+      refreshRankingAfterProfileMutation,
+      refreshRankingAfterProfileMutations,
+      getRankingFeedbackRevision,
+    } = await import('./ranking-freshness');
+    const { wakePoller } = await import('#lib/server/poller.ts');
+    vi.mocked(wakePoller).mockClear();
     refreshRankingAfterProfileMutation('paused-art');
+    expect(wakePoller).not.toHaveBeenCalled();
     expect(
       db
         .prepare(
@@ -721,6 +736,18 @@ describe('ranking freshness after explicit feedback', () => {
         )
         .get('paused-art'),
     ).toBeUndefined();
+
+    // Empty or nonexistent inputs skip revision updates and wakePoller
+    const revBeforeEmpty = getRankingFeedbackRevision();
+    expect(
+      refreshRankingAfterProfileMutations(['nonexistent-article']),
+    ).toEqual({
+      revision: revBeforeEmpty,
+      refreshedArticleIds: [],
+      enabledArticleIds: [],
+    });
+    expect(getRankingFeedbackRevision()).toBe(revBeforeEmpty);
+    expect(wakePoller).not.toHaveBeenCalled();
 
     // Global profile mutation excludes paused feeds from refresh queue and retains older bookmark heuristic adjustments
     refreshRankingAfterGlobalProfileMutation();
@@ -937,5 +964,119 @@ describe('ranking freshness after explicit feedback', () => {
     );
     expect(queuedAfterBoost.has('sib-scored')).toBe(true);
     expect(queuedAfterBoost.has('sib-unscored-cross-feed')).toBe(true);
+  });
+
+  it('batches 500 profile mutations into one revision bump, queues only enabled feeds, and honors wakePoller option', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getRankingFeedbackRevision, refreshRankingAfterProfileMutations } =
+      await import('./ranking-freshness');
+    const { wakePoller } = await import('#lib/server/poller.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+    ).run(
+      'paused-bulk-feed',
+      'https://paused.example.com/bulk.xml',
+      'Paused Bulk',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, read, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, 0.85, 50, 79, ?, ?, ?)`,
+    );
+    const enabledIds: string[] = [];
+    const pausedIds: string[] = [];
+    db.transaction(() => {
+      for (let i = 0; i < 450; i += 1) {
+        const id = `prof-en-${i.toString().padStart(3, '0')}`;
+        enabledIds.push(id);
+        insertArticle.run(
+          id,
+          'fresh-feed',
+          `https://example.com/${id}`,
+          `Compiler Profile ${i}`,
+          now - i,
+          now,
+          now,
+        );
+      }
+      for (let i = 0; i < 50; i += 1) {
+        const id = `prof-pa-${i.toString().padStart(3, '0')}`;
+        pausedIds.push(id);
+        insertArticle.run(
+          id,
+          'paused-bulk-feed',
+          `https://paused.example.com/${id}`,
+          `Paused Profile ${i}`,
+          now - i,
+          now,
+          now,
+        );
+      }
+    })();
+
+    vi.mocked(wakePoller).mockClear();
+    const beforeRev = getRankingFeedbackRevision();
+    const result = refreshRankingAfterProfileMutations([
+      ...enabledIds,
+      ...pausedIds,
+    ]);
+
+    expect(result.revision).toBe(beforeRev + 1);
+    expect(getRankingFeedbackRevision()).toBe(beforeRev + 1);
+    expect(result.refreshedArticleIds).toHaveLength(500);
+    expect(result.enabledArticleIds).toHaveLength(450);
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+
+    const queuedRows = db
+      .prepare(
+        'SELECT article_id, requested_revision, heuristic_revision FROM ranking_refresh_queue',
+      )
+      .all() as Array<{
+      article_id: string;
+      requested_revision: number;
+      heuristic_revision: number | null;
+    }>;
+    expect(queuedRows).toHaveLength(450);
+    expect(
+      queuedRows.every(
+        (row) =>
+          row.requested_revision === result.revision &&
+          row.heuristic_revision === result.revision &&
+          row.article_id.startsWith('prof-en-'),
+      ),
+    ).toBe(true);
+
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM articles WHERE id LIKE 'prof-en-%' AND jev_score IS NULL AND combined_score IS NULL AND heuristic_score = 52",
+        )
+        .get(),
+    ).toEqual({ c: 450 });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM articles WHERE id LIKE 'prof-pa-%' AND jev_score = 0.85 AND heuristic_score = 52",
+        )
+        .get(),
+    ).toEqual({ c: 50 });
+
+    // Deferred wakePoller option leaves waking to outer transaction caller
+    vi.mocked(wakePoller).mockClear();
+    const deferred = refreshRankingAfterProfileMutations(
+      enabledIds.slice(0, 5),
+      {
+        wakePoller: false,
+      },
+    );
+    expect(deferred.revision).toBe(result.revision + 1);
+    expect(deferred.enabledArticleIds).toHaveLength(5);
+    expect(wakePoller).not.toHaveBeenCalled();
   });
 });
