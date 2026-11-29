@@ -102,10 +102,21 @@ describe('offline PWA contract', () => {
       resolve(root, 'static/offline.html'),
       'utf8',
     );
-    const scriptMatch = offlineHtml.match(/<script>([\s\S]*?)<\/script>/);
-    expect(scriptMatch).toBeTruthy();
+    const offlineScript = readFileSync(
+      resolve(root, 'static/offline.js'),
+      'utf8',
+    );
+    expect(offlineHtml).toContain('<script src="/offline.js"></script>');
 
-    const { document, HTMLElement, Node, DOMParser } = parseHTML(offlineHtml);
+    const {
+      document,
+      Element,
+      HTMLAnchorElement,
+      HTMLElement,
+      HTMLInputElement,
+      Node,
+      DOMParser,
+    } = parseHTML(offlineHtml);
     const heading = document.getElementById('heading')!;
     const results = document.getElementById('results')!;
 
@@ -184,12 +195,15 @@ describe('offline PWA contract', () => {
       'location',
       'navigator',
       'indexedDB',
+      'Element',
+      'HTMLAnchorElement',
       'HTMLElement',
+      'HTMLInputElement',
       'Node',
       'DOMParser',
       'URL',
       'URLSearchParams',
-      scriptMatch![1],
+      offlineScript,
     );
     const fakeLocation = {
       pathname: '/digest',
@@ -212,7 +226,10 @@ describe('offline PWA contract', () => {
       fakeLocation,
       { onLine: false },
       fakeIndexedDB,
+      Element,
+      HTMLAnchorElement,
       HTMLElement,
+      HTMLInputElement,
       Node,
       DOMParser,
       SafeURL,
