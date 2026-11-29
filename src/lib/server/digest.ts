@@ -1707,12 +1707,35 @@ export async function getWeeklyDigestArticles(
   const runGeneration = async (
     flightController: AbortController,
   ): Promise<WeeklyDigestResult> => {
-    const digestClient =
+    let digestClient: Awaited<ReturnType<typeof getConfiguredAiClient>> = null;
+    if (
       !isEmptyWindow &&
       aiState.enabled &&
-      getAiConfigRevision(db) === startedRevision
-        ? await getConfiguredAiClient()
-        : null;
+      getAiConfigRevision(db) === startedRevision &&
+      getProviderCooldown(AI_PROCESS_JOB_TYPE, db) <= now
+    ) {
+      try {
+        digestClient = await getConfiguredAiClient();
+      } catch (error) {
+        if (flightController.signal.aborted) {
+          throw flightController.signal.reason instanceof Error
+            ? flightController.signal.reason
+            : new DOMException('Aborted', 'AbortError');
+        }
+        if (error instanceof Error && error.name === 'AbortError') {
+          throw error;
+        }
+        console.warn(
+          '[digest] AI client lookup failed; using deterministic fallback',
+          error,
+        );
+      }
+      if (flightController.signal.aborted) {
+        throw flightController.signal.reason instanceof Error
+          ? flightController.signal.reason
+          : new DOMException('Aborted', 'AbortError');
+      }
+    }
     const { raw, source } = await buildWeeklyDigestRaw(
       allArticles,
       now,
