@@ -734,6 +734,7 @@
       bind:articles
       totalPages={pageData.totalPages}
       feedId={pageData.feedId}
+      unreadOnly={currentUnreadOnly}
       liveUpdates={!pageData.showHiddenContent}
       {loadMoreSearchParams}
       showInfiniteScroll={!pageData.showHiddenContent}

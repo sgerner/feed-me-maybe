@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getContext, onMount } from 'svelte';
+  import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { page as pageStore } from '$app/state';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -7,6 +8,7 @@
   import type { ArticleSort } from '#lib/constants/article-sort.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import { getCachedArticles } from '#lib/offline/index.ts';
+  import { buildUnreadSearchQuery } from '#lib/search-query.ts';
 
   type Article = {
     id: string;
@@ -84,6 +86,12 @@
     if (data.category) params.category = data.category;
     if (currentSort !== 'ranked') params.sort = currentSort;
     return params;
+  });
+
+  const unreadSearchHref = $derived.by(() => {
+    const params = new SvelteURLSearchParams();
+    params.set('q', buildUnreadSearchQuery(data.category));
+    return `/search?${params.toString()}`;
   });
 
   // Count refreshes can replace page data while reusing the loaded articles.
@@ -173,8 +181,12 @@
       class="-mx-3 flex flex-wrap items-center justify-between gap-2 border-b px-3 md:mx-0 md:border-0 md:px-0"
       style="border-color: color-mix(in oklch, var(--color-surface-100) 8%, transparent);"
     >
-      <ArticleSortPills sort={currentSort} ariaLabel="Sort unread stories" />
-      <a href="/search?q=is%3Aunread" class="btn preset-tonal no-underline"
+      <ArticleSortPills
+        sort={currentSort}
+        ariaLabel="Sort unread stories"
+        replace
+      />
+      <a href={unreadSearchHref} class="btn preset-tonal no-underline"
         >Search unread</a
       >
     </div>
