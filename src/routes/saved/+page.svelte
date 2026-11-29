@@ -1,6 +1,7 @@
 <script lang="ts">
   import { page } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
     cacheArticles,
     cacheSavedArticles,
@@ -94,12 +95,10 @@
 </svelte:head>
 
 <div class="mx-auto max-w-7xl">
-  <div class="mb-8">
-    <h1 class="section-title">Saved</h1>
-    <p class="section-subtitle">
-      {savedCount} saved {savedCount === 1 ? 'article' : 'articles'}
-    </p>
-  </div>
+  <StreamHeader
+    title="Saved"
+    subtitle={`${savedCount} saved ${savedCount === 1 ? 'article' : 'articles'}`}
+  />
   <ArticleList
     bind:articles
     initialPage={data.page}
