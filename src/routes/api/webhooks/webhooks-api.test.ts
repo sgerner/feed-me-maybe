@@ -225,4 +225,228 @@ describe('webhooks API request bodies', () => {
     expect(deletedById.status).toBe(200);
     expect(await webhookCount()).toBe(0);
   });
+
+  describe('collection and [id] route parity', () => {
+    function sendPatchById(
+      id: string,
+      body: string | undefined,
+      sessionId: string | null = 'test-session',
+    ) {
+      return PATCH_BY_ID({
+        params: { id },
+        request: new Request(`http://localhost/api/webhooks/${id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+        }),
+        locals: { sessionId: sessionId ?? undefined },
+      } as Parameters<typeof PATCH_BY_ID>[0]);
+    }
+
+    function sendDeleteById(
+      id: string,
+      sessionId: string | null = 'test-session',
+    ) {
+      return DELETE_BY_ID({
+        params: { id },
+        locals: { sessionId: sessionId ?? undefined },
+      } as Parameters<typeof DELETE_BY_ID>[0]);
+    }
+
+    function sendTestById(
+      id: string,
+      sessionId: string | null = 'test-session',
+    ) {
+      return TEST_BY_ID({
+        params: { id },
+        locals: { sessionId: sessionId ?? undefined },
+      } as Parameters<typeof TEST_BY_ID>[0]);
+    }
+
+    it.each([
+      [
+        'empty name',
+        { name: '   ' },
+        { error: 'Name must be non-empty text', field: 'name' },
+      ],
+      [
+        'non-string name',
+        { name: 42 },
+        { error: 'Name must be non-empty text', field: 'name' },
+      ],
+      [
+        'empty url',
+        { url: '' },
+        { error: 'Target URL must be non-empty text', field: 'url' },
+      ],
+      [
+        'non-string url',
+        { url: ['https://example.com'] },
+        { error: 'Target URL must be non-empty text', field: 'url' },
+      ],
+      [
+        'empty events list',
+        { events: [] },
+        { error: 'Select at least one supported event', field: 'events' },
+      ],
+      [
+        'unsupported event name',
+        { events: ['article.unknown'] },
+        { error: 'Select at least one supported event', field: 'events' },
+      ],
+      [
+        'non-string secret',
+        { secret: 123 },
+        { error: 'Signing secret must be text', field: 'secret' },
+      ],
+      [
+        'non-boolean enabled',
+        { enabled: 'yes' },
+        { error: 'enabled must be a boolean', field: 'enabled' },
+      ],
+    ])(
+      'returns identical 400 field validation on PATCH for %s',
+      async (_label, updates, expectedPayload) => {
+        const collectionRes = await send(
+          PATCH,
+          'PATCH',
+          JSON.stringify({ id: 'hook-1', ...updates }),
+        );
+        const itemRes = await sendPatchById('hook-1', JSON.stringify(updates));
+
+        expect(collectionRes.status).toBe(400);
+        expect(itemRes.status).toBe(400);
+
+        const collectionBody = await collectionRes.json();
+        const itemBody = await itemRes.json();
+        expect(collectionBody).toEqual(expectedPayload);
+        expect(itemBody).toEqual(expectedPayload);
+      },
+    );
+
+    it('returns matching 404 responses for missing webhooks across PATCH and test routes', async () => {
+      const collectionPatch = await send(
+        PATCH,
+        'PATCH',
+        JSON.stringify({ id: 'missing-hook', enabled: true }),
+      );
+      const itemPatch = await sendPatchById(
+        '  missing-hook  ',
+        JSON.stringify({ enabled: true }),
+      );
+      const itemTest = await sendTestById('  missing-hook  ');
+
+      expect(collectionPatch.status).toBe(404);
+      expect(itemPatch.status).toBe(404);
+      expect(itemTest.status).toBe(404);
+
+      const expected = { error: 'Webhook not found: missing-hook' };
+      expect(await collectionPatch.json()).toEqual(expected);
+      expect(await itemPatch.json()).toEqual(expected);
+      expect(await itemTest.json()).toEqual(expected);
+    });
+
+    it.each([
+      ['invalid URL syntax', 'not-a-url'],
+      ['private IPv4 address', 'http://127.0.0.1/hook'],
+      ['DNS rebinding hostname', 'https://127.0.0.1.nip.io/webhook'],
+    ])(
+      'returns matching SafeFetchError 400 responses on PATCH for %s',
+      async (_label, unsafeUrl) => {
+        const created = await send(
+          POST,
+          'POST',
+          JSON.stringify({ ...validWebhook, url: 'https://1.1.1.1/hook' }),
+        );
+        const { id } = await created.json();
+
+        try {
+          const collectionRes = await send(
+            PATCH,
+            'PATCH',
+            JSON.stringify({ id, url: unsafeUrl }),
+          );
+          const itemRes = await sendPatchById(
+            id,
+            JSON.stringify({ url: unsafeUrl }),
+          );
+
+          expect(collectionRes.status).toBe(400);
+          expect(itemRes.status).toBe(400);
+
+          const collectionBody = await collectionRes.json();
+          const itemBody = await itemRes.json();
+          expect(collectionBody.field).toBe('url');
+          expect(collectionBody).toEqual(itemBody);
+        } finally {
+          await send(DELETE, 'DELETE', JSON.stringify({ id }));
+        }
+      },
+    );
+
+    it('preserves guard order differences between collection and [id] routes', async () => {
+      expect((await sendPatchById('hook-1', 'not json', null)).status).toBe(
+        401,
+      );
+      expect((await sendDeleteById('hook-1', null)).status).toBe(401);
+      expect((await sendTestById('hook-1', null)).status).toBe(401);
+
+      const trimmedPatchId = await sendPatchById('   ', 'not json');
+      expect(trimmedPatchId.status).toBe(400);
+      expect(await trimmedPatchId.json()).toEqual({ error: 'id is required' });
+
+      const trimmedDeleteId = await sendDeleteById('   ');
+      expect(trimmedDeleteId.status).toBe(400);
+      expect(await trimmedDeleteId.json()).toEqual({ error: 'id is required' });
+
+      const trimmedTestId = await sendTestById('   ');
+      expect(trimmedTestId.status).toBe(400);
+      expect(await trimmedTestId.json()).toEqual({ error: 'id is required' });
+
+      const invalidItemBody = await sendPatchById('hook-1', 'not json');
+      expect(invalidItemBody.status).toBe(400);
+      expect(await invalidItemBody.json()).toEqual({ error: 'Invalid body' });
+
+      const untrimmedCollectionPatch = await send(
+        PATCH,
+        'PATCH',
+        JSON.stringify({ id: '   ', enabled: false }),
+      );
+      expect(untrimmedCollectionPatch.status).toBe(404);
+      expect(await untrimmedCollectionPatch.json()).toEqual({
+        error: 'Webhook not found:    ',
+      });
+    });
+
+    it('preserves item fallback 500 messages and test ok:false 500 payload on non-Error throws', async () => {
+      const dbModule = await import('#lib/server/db/index.ts');
+      vi.spyOn(dbModule, 'getDb').mockImplementation(() => {
+        throw 'unexpected string failure';
+      });
+
+      const itemPatch = await sendPatchById(
+        'hook-1',
+        JSON.stringify({ enabled: true }),
+      );
+      expect(itemPatch.status).toBe(500);
+      expect(await itemPatch.json()).toEqual({
+        error: 'Failed to update webhook',
+      });
+
+      const itemDelete = await sendDeleteById('hook-1');
+      expect(itemDelete.status).toBe(500);
+      expect(await itemDelete.json()).toEqual({
+        error: 'Failed to delete webhook',
+      });
+
+      const itemTest = await sendTestById('hook-1');
+      expect(itemTest.status).toBe(500);
+      expect(await itemTest.json()).toEqual({
+        ok: false,
+        status: null,
+        durationMs: 0,
+        error: 'Webhook test failed',
+      });
+    });
+  });
 });
