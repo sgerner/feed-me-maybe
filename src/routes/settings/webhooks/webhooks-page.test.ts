@@ -72,7 +72,7 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-function stubDomGlobals() {
+function stubDomGlobals(): void {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
   for (const key of [
@@ -272,8 +272,8 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-  vi.clearAllMocks();
   stubDomGlobals();
+  vi.clearAllMocks();
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });
