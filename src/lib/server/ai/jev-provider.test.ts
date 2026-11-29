@@ -162,7 +162,6 @@ describe('selected ranking provider', () => {
         isSubqConfigured,
         processJevArticle,
       } = await import('./jev');
-      const { getDb } = await import('#lib/server/db/index.ts');
 
       expect(isJevConfigured()).toBe(true);
       expect(isSubqConfigured()).toBe(true);
