@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   goto: vi.fn(async () => undefined),
@@ -38,6 +38,10 @@ describe('shared client triage helper', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.stubGlobal('navigator', { onLine: true });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it('maps triage actions to server state actions, offline types, and labels', () => {
