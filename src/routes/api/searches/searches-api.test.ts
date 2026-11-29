@@ -145,44 +145,90 @@ describe('/api/searches endpoints', () => {
       totalCount: 1,
     });
 
-    // Invalid operator syntax returns 400 and preserves previous query
+    // Invalid POST name or query returns 400 with field attribution
+    const invalidPostName = await send(POST, 'POST', {
+      name: '   ',
+      query: 'rust',
+    });
+    expect(invalidPostName.status).toBe(400);
+    expect(await invalidPostName.json()).toEqual({
+      error: 'name must be between 1 and 120 characters',
+      field: 'name',
+    });
+
+    const invalidPostQuery = await send(POST, 'POST', {
+      name: 'Rust Invalid',
+      query: 'is:unsupported',
+    });
+    expect(invalidPostQuery.status).toBe(400);
+    expect(await invalidPostQuery.json()).toEqual({
+      error: 'Unsupported is:unsupported filter',
+      field: 'query',
+    });
+
+    // Invalid operator syntax returns 400 with field: 'query' and preserves previous query
     const invalidSyntax = await send(PATCH, 'PATCH', {
       id: search.id,
       query: 'rust before:not-a-date',
     });
     expect(invalidSyntax.status).toBe(400);
-    expect((await invalidSyntax.json()).error).toContain('before must be');
+    const invalidSyntaxBody = await invalidSyntax.json();
+    expect(invalidSyntaxBody.error).toContain('before must be');
+    expect(invalidSyntaxBody.field).toBe('query');
 
-    // Invalid sort mode returns 400
+    // Empty name returns 400 with field: 'name'
+    const invalidName = await send(PATCH, 'PATCH', {
+      id: search.id,
+      name: '   ',
+    });
+    expect(invalidName.status).toBe(400);
+    expect(await invalidName.json()).toEqual({
+      error: 'name must be between 1 and 120 characters',
+      field: 'name',
+    });
+
+    // Invalid sort mode returns 400 with field: 'sort'
     const invalidSort = await send(PATCH, 'PATCH', {
       id: search.id,
       sort: 'alphabetical',
     });
     expect(invalidSort.status).toBe(400);
-    expect((await invalidSort.json()).error).toBe(
-      'sort must be recent or relevance',
-    );
+    expect(await invalidSort.json()).toEqual({
+      error: 'sort must be recent or relevance',
+      field: 'sort',
+    });
 
-    // Non-boolean pinned returns 400
+    // Non-boolean pinned returns 400 with field: 'pinned'
     const invalidPinned = await send(PATCH, 'PATCH', {
       id: search.id,
       pinned: 'true',
     });
     expect(invalidPinned.status).toBe(400);
+    expect(await invalidPinned.json()).toEqual({
+      error: 'pinned must be a boolean',
+      field: 'pinned',
+    });
 
-    // Empty query returns 400
+    // Empty query returns 400 with field: 'query'
     const emptyQuery = await send(PATCH, 'PATCH', {
       id: search.id,
       query: '   ',
     });
     expect(emptyQuery.status).toBe(400);
+    expect(await emptyQuery.json()).toEqual({
+      error: 'Enter a search word or supported filter.',
+      field: 'query',
+    });
 
-    // Unknown ID returns 404
+    // Unknown ID returns 404 without field attribution
     const notFound = await send(PATCH, 'PATCH', {
       id: 'missing-search-id',
       name: 'Missing',
     });
     expect(notFound.status).toBe(404);
+    expect(await notFound.json()).toEqual({
+      error: 'Saved search not found',
+    });
 
     // Verify stored search remained intact after rejected PATCH calls
     const listed = await send(GET, 'GET');
