@@ -583,6 +583,195 @@ describe('Feed Fetcher', () => {
     expect(large.nextSiblingReads / small.nextSiblingReads).toBeLessThan(4.1);
   });
 
+  it('supports self-closing, namespace-prefixed, and quoted-chevron Atom roots while rejecting comment/CDATA-masked truncation', async () => {
+    const { fetchFeed } = await import('./fetcher');
+
+    const cases: Array<{
+      xml: string;
+      expectedSuccess: boolean;
+      expectedTitle?: string;
+    }> = [
+      {
+        xml: '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom" title="a>b"/>',
+        expectedSuccess: true,
+      },
+      {
+        xml: '<feed/>',
+        expectedSuccess: true,
+      },
+      {
+        xml: `<atom:feed xmlns:atom="http://www.w3.org/2005/Atom" data-note="x>y">
+          <atom:title>Prefixed Atom</atom:title>
+          <atom:entry>
+            <atom:id>urn:atom:1</atom:id>
+            <atom:title>Entry 1</atom:title>
+            <atom:link href="https://example.com/p1"/>
+          </atom:entry>
+        </atom:feed>`,
+        expectedSuccess: true,
+        expectedTitle: 'Prefixed Atom',
+      },
+      {
+        xml: '<feed xmlns="http://www.w3.org/2005/Atom"><title>Comment trap</title><!-- </feed> -->',
+        expectedSuccess: false,
+      },
+      {
+        xml: '<feed xmlns="http://www.w3.org/2005/Atom"><title>CDATA trap</title><entry><content><![CDATA[</feed>]]></content>',
+        expectedSuccess: false,
+      },
+      {
+        xml: '<atom:feed xmlns:atom="http://www.w3.org/2005/Atom"><atom:title>Unclosed prefix</atom:title>',
+        expectedSuccess: false,
+      },
+    ];
+
+    for (const testCase of cases) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(testCase.xml, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+      );
+      const result = await fetchFeed('https://example.com/atom.xml');
+      expect(result.success).toBe(testCase.expectedSuccess);
+      if (testCase.expectedSuccess) {
+        expect(result.format).toBe('atom');
+        if (testCase.expectedTitle) {
+          expect(result.title).toBe(testCase.expectedTitle);
+        }
+      } else {
+        expect(result.error).toContain('Truncated Atom feed');
+      }
+    }
+  });
+
+  it('rejects truncated Atom feeds with repeated <feed markers in linear time without stalling concurrent GET /login', async () => {
+    const http = await import('node:http');
+    const { fetchFeed } = await import('./fetcher');
+    const { load: loadLogin } =
+      await import('../../../routes/login/+page.server');
+
+    function buildTruncatedAtom(repeatCount: number): string {
+      return (
+        '<feed xmlns="http://www.w3.org/2005/Atom"><title>Inert</title>' +
+        '<feed '.repeat(repeatCount)
+      );
+    }
+
+    const measureTruncatedFetch = async (
+      xml: string,
+    ): Promise<{ elapsedMs: number; error?: string; success: boolean }> => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(xml, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+      );
+      const startedAt = performance.now();
+      const result = await fetchFeed('https://example.com/truncated-atom.xml');
+      return {
+        elapsedMs: performance.now() - startedAt,
+        error: result.error,
+        success: result.success,
+      };
+    };
+
+    // Warm up JIT before measuring scaling ratio
+    await measureTruncatedFetch(buildTruncatedAtom(1000));
+
+    const xml5000 = buildTruncatedAtom(5000);
+    const xml20000 = buildTruncatedAtom(20000);
+
+    const samples5000: number[] = [];
+    const samples20000: number[] = [];
+    for (let run = 0; run < 5; run += 1) {
+      const r5000 = await measureTruncatedFetch(xml5000);
+      expect(r5000.success).toBe(false);
+      expect(r5000.error).toContain('Truncated Atom feed');
+      expect(r5000.elapsedMs).toBeLessThan(200);
+      samples5000.push(r5000.elapsedMs);
+
+      const r20000 = await measureTruncatedFetch(xml20000);
+      expect(r20000.success).toBe(false);
+      expect(r20000.error).toContain('Truncated Atom feed');
+      expect(r20000.elapsedMs).toBeLessThan(200);
+      samples20000.push(r20000.elapsedMs);
+    }
+
+    const median = (values: number[]) =>
+      [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
+    const scalingRatio =
+      median(samples20000) / Math.max(median(samples5000), 1);
+    expect(scalingRatio).toBeLessThan(6.0);
+
+    const server = http.createServer(async (req, res) => {
+      if (req.method === 'GET' && req.url?.startsWith('/login')) {
+        const data = await loadLogin({
+          cookies: { get: () => undefined },
+          url: new URL(req.url, 'http://127.0.0.1'),
+        } as unknown as Parameters<typeof loadLogin>[0]);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(data));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+
+      const requestLogin = () =>
+        new Promise<{ statusCode?: number; elapsedMs: number }>(
+          (resolve, reject) => {
+            const loginStartedAt = performance.now();
+            const req = http.get(`http://127.0.0.1:${port}/login`, (res) => {
+              res.resume();
+              res.on('end', () => {
+                resolve({
+                  statusCode: res.statusCode,
+                  elapsedMs: performance.now() - loginStartedAt,
+                });
+              });
+            });
+            req.on('error', reject);
+          },
+        );
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(xml20000, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+      );
+
+      const [feedResult, loginResult] = await Promise.all([
+        fetchFeed('https://example.com/truncated-atom.xml'),
+        requestLogin(),
+      ]);
+
+      expect(feedResult.success).toBe(false);
+      expect(feedResult.error).toContain('Truncated Atom feed');
+      expect(loginResult.statusCode).toBe(200);
+      expect(loginResult.elapsedMs).toBeLessThan(200);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
   it('parses RSS bare ampersands, image over audio media, empty guid objects, dc:date, and regional timezones', async () => {
     const rss = `<?xml version="1.0"?>
       <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/" xmlns:dc="http://purl.org/dc/elements/1.1/">

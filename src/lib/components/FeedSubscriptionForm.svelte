@@ -2,6 +2,7 @@
   import { tick } from 'svelte';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
 
   export type DiscoveredCandidateOption = {
     url: string;
@@ -414,8 +415,8 @@
     </div>
   {/if}
 
-  {#if onCancel}
-    <div class="flex justify-end gap-3 pt-2">
+  <div class={onCancel ? 'flex justify-end gap-3 pt-2' : 'flex'}>
+    {#if onCancel}
       <button
         type="button"
         class="btn preset-tonal"
@@ -424,51 +425,15 @@
       >
         Cancel
       </button>
-      <button
-        type="submit"
-        class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2"
-        disabled={formDisabled ||
-          (isSelectingCandidate ? !selectedCandidateUrl : !feedUrl.trim())}
-      >
-        {#if loading}
-          <svg
-            class="h-4 w-4 animate-spin"
-            xmlns="http://www.w3.org/2000/svg"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg
-          >
-          {submittingLabel}
-        {:else}
-          {isSelectingCandidate ? 'Subscribe' : submitLabel}
-        {/if}
-      </button>
-    </div>
-  {:else}
-    <button
+    {/if}
+    <SpinnerButton
       type="submit"
-      class="btn preset-filled-primary-500 inline-flex min-h-11 w-full items-center justify-center gap-2"
+      class={onCancel ? '' : 'w-full'}
+      busy={loading}
       disabled={formDisabled ||
         (isSelectingCandidate ? !selectedCandidateUrl : !feedUrl.trim())}
-    >
-      {#if loading}
-        <svg
-          class="animate-spin"
-          xmlns="http://www.w3.org/2000/svg"
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg
-        >
-        {submittingLabel}
-      {:else}
-        {isSelectingCandidate ? 'Subscribe' : submitLabel}
-      {/if}
-    </button>
-  {/if}
+      label={isSelectingCandidate ? 'Subscribe' : submitLabel}
+      busyLabel={submittingLabel}
+    />
+  </div>
 </form>
