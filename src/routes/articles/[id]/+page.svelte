@@ -3,6 +3,10 @@
   import { onMount, tick, untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import {
+    closeDisclosureMenu,
+    disclosureMenu,
+  } from '#lib/utils/disclosure-menu.ts';
+  import {
     canTriggerSingleKeyShortcut,
     getSingleKeyShortcutsEnabled,
   } from '#lib/utils/keyboard-shortcuts.ts';
@@ -17,6 +21,7 @@
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     executeArticleTriage,
@@ -340,14 +345,9 @@
     let task: Promise<void> | null = null;
     task = (async () => {
       try {
-        const signal =
-          typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-            ? AbortSignal.timeout(12_000)
-            : undefined;
-        const response = await fetch(
-          requestUrl,
-          signal ? { signal } : undefined,
-        );
+        const response = await fetch(requestUrl, {
+          signal: AbortSignal.timeout(12_000),
+        });
         if (!response.ok) {
           failedPrefetchKey = attemptKey;
           return;
@@ -1020,7 +1020,6 @@
       closeReaderMore();
       return;
     }
-
     const hasOpenModal = Boolean(
       document.querySelector('dialog[open], [aria-modal="true"]'),
     );
@@ -1090,25 +1089,16 @@
   }
 
   function closeReaderMore(): void {
-    const summaryEl =
+    const target =
       readerMoreSummaryEl ??
-      document.querySelector<HTMLElement>('[data-reader-more] > summary');
-    const detailsEl =
-      summaryEl?.closest('details') ??
       document.querySelector<HTMLDetailsElement>('[data-reader-more]');
-    if (detailsEl) {
-      detailsEl.open = false;
-    }
-    readerMoreOpen = false;
-    summaryEl?.focus();
-  }
-
-  function handleReaderWindowPointerDown(event: PointerEvent): void {
-    const target = event.target as Element | null;
-    if (target?.closest('[data-reader-more]')) return;
+    closeDisclosureMenu(target, {
+      onOpenChange: (open) => {
+        readerMoreOpen = open;
+      },
+    });
     readerMoreOpen = false;
   }
-
   async function interact(type: InteractionType) {
     if (pendingAction) return;
 
@@ -1243,7 +1233,7 @@
         }
         void cacheReaderState(state, targetArticleId);
       }
-    } catch {
+    } catch (err) {
       // Revert on failure
       if (article.id === targetArticleId) {
         liked = prevLiked;
@@ -1254,7 +1244,9 @@
         read = prevRead;
       }
       markQueueArticleDismissed(targetArticleId, prevHidden || prevDisliked);
-      addToast('Action failed', 'error');
+      if (!isUnauthorizedError(err)) {
+        addToast('Action failed', 'error');
+      }
     } finally {
       pendingAction = null;
     }
@@ -1299,16 +1291,18 @@
       ) {
         read = result.after.read;
       }
-    } catch {
+    } catch (err) {
       if (article.id === targetArticleId) {
         read = prevRead;
       }
-      addToast(
-        prevRead
-          ? 'Could not mark article as unread'
-          : 'Could not mark article as read',
-        'error',
-      );
+      if (!isUnauthorizedError(err)) {
+        addToast(
+          prevRead
+            ? 'Could not mark article as unread'
+            : 'Could not mark article as read',
+          'error',
+        );
+      }
     } finally {
       pendingAction = null;
     }
@@ -1478,10 +1472,7 @@
   <title>{article.title} · Feed Me Maybe</title>
 </svelte:head>
 
-<svelte:window
-  onkeydown={handleLightboxKeydown}
-  onpointerdown={handleReaderWindowPointerDown}
-/>
+<svelte:window onkeydown={handleLightboxKeydown} />
 
 <div
   class={isEmbeddedMode
@@ -2206,6 +2197,11 @@
       class="reader-bar-more"
       data-reader-more
       bind:open={readerMoreOpen}
+      use:disclosureMenu={{
+        onOpenChange: (open) => {
+          readerMoreOpen = open;
+        },
+      }}
     >
       <summary
         bind:this={readerMoreSummaryEl}
