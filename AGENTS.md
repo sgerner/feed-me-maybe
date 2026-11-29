@@ -2,19 +2,7 @@
 
 ## Overview
 
-Self-hosted AI-powered RSS reader built with SvelteKit 3, Svelte 5 (runes), SQLite (`better-sqlite3`), Workbox PWA (`@vite-pwa/sveltekit`), and an optional Cloudflare Worker proxy (`reddit-proxy/`).
-
-## Prerequisites
-
-- **Node.js** `>=22.19.0` (CI and the Docker image run Node 26)
-- **npm**
-- **Python 3.12+** with development check tools installed:
-  ```bash
-  python3 -m venv .venv
-  . .venv/bin/activate
-  python -m pip install -r requirements-dev.txt
-  ```
-- **Docker** (for container build verification)
+Self-hosted AI-powered RSS reader built with SvelteKit 3, Svelte 5 (runes), SQLite (`better-sqlite3`), Drizzle ORM schema definitions, Workbox PWA (`@vite-pwa/sveltekit`), an optional Cloudflare Worker proxy (`reddit-proxy/`), and TypeScript/Python evaluation utilities (`scripts/`).
 
 ## Runtime Isolation Boundaries
 
@@ -29,22 +17,46 @@ TypeScript type checking (`npm run check`) and ESLint (`npm run lint`) isolate g
 - **Cloudflare Worker (`tsconfig.worker.json`)**: Covers `reddit-proxy/index.js` with `"lib": ["ES2023", "WebWorker"]` and `"types": []` (no DOM or Node globals).
 - **Tests (`**/*.test.ts`)**: Vitest runs in Node and allows both `globals.node` and `globals.browser` so tests can read `process.env` and stub DOM/worker globals.
 
-## Local Verification (Matches CI)
+## Environment Setup
 
-Set `APP_SECRET` to a random value of at least 32 characters when running tests locally (`vitest.config.ts` isolates `.env` loading to `src/`, so a root `.env` file is not loaded during Vitest runs):
+- **Node.js**: `>=22.19.0` (CI and Docker use Node 26). Install dependencies with `npm ci` (or `npm install`).
+- **Python 3.12**: Used by evaluation scripts and unit tests in `scripts/`. Create a local virtual environment so `ruff` and `mypy` are on `PATH`:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+```
+
+`package.json` invokes `ruff` and `mypy` directly rather than `python3 -m ...` so standalone binaries, `.venv/bin`, and CI runners resolve tools consistently on `PATH`.
+
+- **Test secret**: Set `APP_SECRET` to a random value of at least 32 characters when running tests locally (`vitest.config.ts` isolates `.env` loading to `src/`, so a root `.env` file is not loaded during Vitest runs):
 
 ```bash
 export APP_SECRET=ci-only-test-key-not-for-production
 ```
 
+- **Docker**: Required when verifying the production container build (`docker build .`).
+
+## Local Verification (Matches CI)
+
+Format both JavaScript/TypeScript/Svelte/Markdown and Python code before committing:
+
+```bash
+npm run format         # Runs prettier --write . && npm run format:python
+npm run format:python  # Runs ruff format scripts
+```
+
 Run the same verification sequence as `.github/workflows/ci.yml` before opening or updating a pull request:
 
 ```bash
-# Check formatting and runtime-scoped ESLint rules
+# Check formatting and runtime-scoped ESLint rules (fails on warnings)
 npm run lint
+
+# Run Ruff formatter and lint checks (including E501) on scripts/
 npm run lint:python
 
-# Run SvelteKit/TypeScript (app, SW, scripts, worker) and Python static checks
+# Run SvelteKit/TypeScript (app, SW, scripts, worker; fails on warnings) and Python static checks
 npm run check
 npm run check:python
 
@@ -67,7 +79,7 @@ docker build .
   ```bash
   APP_SECRET=ci-only-test-key-not-for-production npx vitest run reddit-proxy/index.test.ts
   ```
-- Format modified files with Prettier:
+- Format modified files with Prettier and Ruff:
   ```bash
   npm run format
   ```
@@ -79,8 +91,11 @@ docker build .
 - **Automatic bundle manifest**: Running `npm run build` writes `.svelte-kit/bundled-packages.json` with every `node_modules` package bundled into the server, client, service worker (`src/sw.ts`), and CSS (`src/app.css`) outputs without modifying `build/` or emitting public `.map` files.
 - **Production vulnerability audit (`npm run audit:prod`)**: Always run `npm run build` before `npm run audit:prod`. `scripts/audit-prod.ts` reads `.svelte-kit/bundled-packages.json`, verifies every recorded package resolves in `package-lock.json`, combines those bundled packages with all non-development `package-lock.json` entries, and runs `npm audit --package-lock-only --omit=dev --audit-level=moderate` over the combined shipped set. It fails immediately if `.svelte-kit/bundled-packages.json` is missing or contains unresolved packages, fails on `moderate`, `high`, or `critical` advisories in any shipped or bundled package, and ignores advisories that affect only unbundled CLI tools (such as linters, test runners, `wrangler`, or `drizzle-kit`).
 
-## Guardrails
+## Guardrails & Conventions
 
-- Do not use Drizzle CLI commands against the runtime SQLite database; runtime schema migrations live in `src/lib/server/db/migrate.ts`, while `drizzle.config.ts` targets `./data/drizzle-scratch.db`.
-- Preserve the `buildSW` service worker source (`src/sw.ts`) and output filename (`service-worker.js`) in `vite.config.ts`, as well as `static/offline.html` and `static/offline.js`.
-- Keep `@typescript-eslint/no-explicit-any` set to `'off'` in `eslint.config.js`.
+- **Python formatting and line length (`scripts/`)**: `pyproject.toml` enforces `line-length = 100` with Ruff formatter checks and rule `E501`. `ruff format` wraps Python expressions automatically, but long comments, docstrings, and SQL or provenance strings must be wrapped manually. Use parenthesized string concatenation when wrapping SQL clauses or provenance strings so whitespace and serialized cohort outputs stay identical.
+- **Ignored local directories**: `.wrangler/`, `.venv/`, `data/`, and `drizzle/` are untracked in `.gitignore` and globally ignored in `eslint.config.js` (alongside `build/`, `.svelte-kit/`, `dist/`, and `.opencode/`). Do not commit files from these directories.
+- **Database migrations**: Do not use Drizzle CLI commands against the runtime SQLite database; runtime schema migrations live in `src/lib/server/db/migrate.ts`, while `drizzle.config.ts` outputs generated files to `./drizzle` and targets `./data/drizzle-scratch.db`.
+- **Service Worker & offline fallback**: Preserve the `buildSW` service worker source (`src/sw.ts`) and output filename (`service-worker.js`) in `vite.config.ts`, as well as `static/offline.html` and `static/offline.js`.
+- **ESLint rules**: Keep `@typescript-eslint/no-explicit-any` set to `'off'` in `eslint.config.js`.
+- **No pre-commit hooks**: Do not add local Git hook tooling; formatting, linting, type checks, and tests are enforced via `npm` scripts and `.github/workflows/ci.yml`.
