@@ -30,9 +30,17 @@
     type SearchDatePresetValue,
     type SearchOperatorSuggestion,
     type SearchScope,
-    type SearchStateFilterValue,
   } from '#lib/search-dsl.ts';
   import type { ReaderQueuePagination } from '#lib/reader-queue.ts';
+  import {
+    applyMatchCountDelta,
+    findActiveSavedSearchId,
+    isSavedSearchLoaded,
+    SEARCH_STATE_FILTERS,
+    splitPrimaryStateFilter,
+    type SearchSort,
+    type SearchStateFilter,
+  } from '#lib/search-query.ts';
 
   type Article = {
     id: string;
@@ -57,8 +65,6 @@
     thumbs_down?: boolean | null;
   };
 
-  type SearchSort = 'relevance' | 'recent';
-
   type SavedSearchItem = {
     id: string;
     name: string;
@@ -78,18 +84,7 @@
     sort?: SearchSort;
   };
 
-  const FILTERS: ReadonlyArray<{
-    value: SearchStateFilterValue;
-    label: string;
-    operator: string;
-  }> = [
-    { value: 'all', label: 'Everything', operator: '' },
-    { value: 'unread', label: 'Unread', operator: 'is:unread' },
-    { value: 'saved', label: 'Saved', operator: 'is:saved' },
-    { value: 'read', label: 'Read', operator: 'is:read' },
-    { value: 'hidden', label: 'Hidden', operator: 'is:hidden' },
-    { value: 'rejected', label: 'Rejected', operator: 'is:rejected' },
-  ];
+  const FILTERS = SEARCH_STATE_FILTERS;
 
   const SCOPE_OPTIONS: ReadonlyArray<{ value: SearchScope; label: string }> = [
     { value: 'all', label: 'All fields' },
@@ -344,6 +339,14 @@
       : null,
   );
 
+  const activeSearchFilter = $derived(
+    splitPrimaryStateFilter(activeSearchQuery).primaryFilter,
+  );
+
+  function handleSnapshotCountDelta(delta: number) {
+    total = applyMatchCountDelta(total, delta);
+  }
+
   function buildSearchQuery(stripIncomplete = false): string {
     return stripIncomplete
       ? stripIncompleteTrailingOperators(query)
@@ -444,13 +447,12 @@
 
     let httpErrorMessage: string | null = null;
     try {
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
-          : controller.signal;
       const response = await fetch(`/api/search?${params.toString()}`, {
         headers: { Accept: 'application/json' },
-        signal,
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(12_000),
+        ]),
       });
       if (!response.ok) {
         httpErrorMessage = await responseError(
@@ -580,11 +582,12 @@
         cursor,
         sort,
       });
-      const signal =
-        typeof AbortSignal !== 'undefined' && 'any' in AbortSignal
-          ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
-          : controller.signal;
-      const response = await fetch(`/api/search?${params}`, { signal });
+      const response = await fetch(`/api/search?${params}`, {
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(12_000),
+        ]),
+      });
       if (!response.ok) {
         throw new Error(
           await responseError(response, 'Could not load more results.'),
@@ -616,25 +619,33 @@
     }
   }
 
-  function canonicalizeQuery(rawQuery: string): string {
-    return tokenizeSearchInput(rawQuery)
-      .map((token) =>
-        /^is:(unread|saved|read|hidden|rejected)$/i.test(token)
-          ? token.toLowerCase()
-          : token,
-      )
-      .join(' ')
-      .trim();
-  }
+  const loadedSavedSearchId = $derived(
+    searched
+      ? findActiveSavedSearchId(savedSearches, {
+          query: activeSearchQuery,
+          sort,
+        })
+      : null,
+  );
 
   function isSavedSearchCurrentlyLoaded(
-    candidate: Pick<SavedSearchItem, 'query' | 'sort'>,
+    candidate: Pick<SavedSearchItem, 'query' | 'sort'> & { id?: string },
   ): boolean {
     if (!searched) return false;
-    return (
-      sort === candidate.sort &&
-      canonicalizeQuery(buildSearchQuery()) ===
-        canonicalizeQuery(candidate.query)
+    if (
+      candidate.id &&
+      savedSearches.some((item) => item.id === candidate.id)
+    ) {
+      return loadedSavedSearchId === candidate.id;
+    }
+    return isSavedSearchLoaded(
+      {
+        id: candidate.id || '__candidate__',
+        query: candidate.query,
+        sort: candidate.sort,
+      },
+      { query: activeSearchQuery, sort },
+      savedSearches,
     );
   }
 
@@ -862,7 +873,7 @@
     void runSearch();
   }
 
-  function applyFilter(value: SearchStateFilterValue) {
+  function applyFilter(value: SearchStateFilter) {
     query = setQueryStateFilter(query, value);
     cursorIndex = query.length;
     showFilters = true;
@@ -991,6 +1002,8 @@
       cursorIndex = 0;
       preferredSort = urlSort;
       sort = urlSort;
+      activeSearchQuery = '';
+      activeSearchSort = urlSort;
       articles = [];
       total = 0;
       nextCursor = null;
@@ -1667,6 +1680,9 @@
       bind:articles
       totalPages={1}
       showInfiniteScroll={false}
+      unreadOnly={activeSearchFilter === 'unread'}
+      savedOnly={activeSearchFilter === 'saved'}
+      onSnapshotCountDelta={handleSnapshotCountDelta}
       queuePagination={searchQueuePagination}
       streamOrigin={activeSearchOrigin}
       emptyTitle={buildSearchQuery()

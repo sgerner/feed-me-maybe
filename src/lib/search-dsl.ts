@@ -690,16 +690,26 @@ export function parseSearchQuery(
         if (negated) {
           pushFilterValue(filters, 'excludeFeeds', value);
         } else {
+          if (filters.feed !== undefined) {
+            if (!filters.feeds) {
+              filters.feeds = [filters.feed];
+            }
+            filters.feeds.push(value);
+          }
           filters.feed = value;
-          pushFilterValue(filters, 'feeds', value);
         }
         break;
       case 'category':
         if (negated) {
           pushFilterValue(filters, 'excludeCategories', value);
         } else {
+          if (filters.category !== undefined) {
+            if (!filters.categories) {
+              filters.categories = [filters.category];
+            }
+            filters.categories.push(value);
+          }
           filters.category = value;
-          pushFilterValue(filters, 'categories', value);
         }
         break;
       case 'before':
