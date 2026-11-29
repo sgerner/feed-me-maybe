@@ -20,10 +20,7 @@ import {
   type FeedFetchJobPayload,
 } from '#lib/server/feed/job-queue.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
-import {
-  applyPreferenceModelToArticle,
-  updateHeuristicScore,
-} from '#lib/server/preferences.ts';
+import { applyPreferenceModelToArticles } from '#lib/server/preferences.ts';
 import {
   getLatestRankingFeedbackTimestamp,
   getRankingFeedbackRevision,
@@ -401,9 +398,13 @@ export function reconcileResumedFeeds(
   let crawlJobsQueued = 0;
   let aiJobsQueued = 0;
 
+  applyPreferenceModelToArticles(
+    candidates.map((row) => row.id),
+    { unreadOnlyAutoHide: true },
+  );
+
   for (const row of candidates) {
     if (row.read === 0) {
-      applyPreferenceModelToArticle(row.id);
       const visibility = readVisibility.get(row.id) as
         | {
             hidden: number;
@@ -422,8 +423,6 @@ export function reconcileResumedFeeds(
         articlesHidden += 1;
         continue;
       }
-    } else {
-      updateHeuristicScore(row.id);
     }
 
     if (row.fetch_full_text === 1 && row.has_any_crawl_job === 0) {

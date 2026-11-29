@@ -1519,9 +1519,34 @@ export function updateHeuristicScore(articleId: string): void {
 
 /** Batch-recompute heuristic_score and combined_score for a set of articles. */
 export function updateHeuristicScores(articleIds: string[]): void {
+  updateHeuristicScoresInternal(articleIds, { autoHideUnread: false });
+}
+
+/**
+ * Batch-recompute heuristic/combined scores for a set of articles and apply
+ * preference auto-hide rules to unread articles that exceed the negative threshold.
+ */
+export function applyPreferenceModelToArticles(
+  articleIds: string[],
+  options: { unreadOnlyAutoHide?: boolean } = {},
+): void {
+  updateHeuristicScoresInternal(articleIds, {
+    autoHide: true,
+    unreadOnlyAutoHide: options.unreadOnlyAutoHide !== false,
+  });
+}
+
+function updateHeuristicScoresInternal(
+  articleIds: string[],
+  options: {
+    autoHide?: boolean;
+    autoHideUnread?: boolean;
+    unreadOnlyAutoHide?: boolean;
+  } = {},
+): void {
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return;
-  if (uniqueIds.length === 1) {
+  if (uniqueIds.length === 1 && !options.autoHide) {
     updateHeuristicScore(uniqueIds[0]);
     return;
   }
@@ -1532,6 +1557,8 @@ export function updateHeuristicScores(articleIds: string[]): void {
   type BatchScoringRow = ArticleContext & {
     read: number;
     saved: number;
+    hidden: number;
+    rejected: number;
     thumbs_up: number;
     thumbs_down: number;
     jev_score: number | null;
@@ -1551,7 +1578,8 @@ export function updateHeuristicScores(articleIds: string[]): void {
     const chunkRows = db
       .prepare(
         `
-        SELECT a.id, a.read, a.saved, a.thumbs_up, a.thumbs_down, a.jev_score,
+        SELECT a.id, a.read, a.saved, COALESCE(a.hidden, 0) AS hidden,
+               COALESCE(a.rejected, 0) AS rejected, a.thumbs_up, a.thumbs_down, a.jev_score,
                a.title, a.summary, substr(a.content, 1, 8000) AS content,
                a.author, a.categories,
                CASE WHEN am.analysis_status = 'ready' THEN 1 ELSE 0 END AS has_ai_analysis,
@@ -1617,6 +1645,7 @@ export function updateHeuristicScores(articleIds: string[]): void {
     heuristicScore: number;
     combinedScore: number | null;
   }> = [];
+  const autoHideCandidates: string[] = [];
   for (const row of rows) {
     const features = featuresByArticle.get(row.id) || [];
     const preferenceState = computePreferenceStateFromFeatures(
@@ -1651,6 +1680,19 @@ export function updateHeuristicScores(articleIds: string[]): void {
       hasAiAnalysis: row.has_ai_analysis === 1,
     });
     updates.push({ id: row.id, heuristicScore, combinedScore });
+
+    if (
+      options.autoHide &&
+      (!options.unreadOnlyAutoHide || !row.read) &&
+      !row.saved &&
+      !row.hidden &&
+      !row.rejected &&
+      !row.thumbs_up &&
+      !row.thumbs_down &&
+      shouldAutoHideFromPreferenceState(preferenceState)
+    ) {
+      autoHideCandidates.push(row.id);
+    }
   }
 
   for (let offset = 0; offset < updates.length; offset += 200) {
@@ -1671,6 +1713,28 @@ export function updateHeuristicScores(articleIds: string[]): void {
        FROM scores
        WHERE articles.id = scores.id`,
     ).run(...params);
+  }
+
+  if (autoHideCandidates.length > 0) {
+    const hideStmt = db.prepare(
+      'UPDATE articles SET hidden = 1, hidden_at = COALESCE(hidden_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0',
+    );
+    const insertAutoHideStmt = db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    );
+    for (const candidateId of autoHideCandidates) {
+      if (isArticleExemptFromAutoHide(candidateId)) continue;
+      const updated = hideStmt.run(now, now, candidateId);
+      if (updated.changes > 0) {
+        insertAutoHideStmt.run(
+          crypto.randomUUID(),
+          candidateId,
+          'hide',
+          now,
+          '{"auto":true,"reason":"preference_model"}',
+        );
+      }
+    }
   }
 }
 

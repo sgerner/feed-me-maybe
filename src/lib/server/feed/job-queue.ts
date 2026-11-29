@@ -2678,6 +2678,7 @@ type JobRunControl = {
   crawlProcessed: number;
   scoringProcessed: number;
   targetedFeedJobIds: Set<string>;
+  dirtyBackfill: boolean;
   wake?: () => void;
 };
 let runControl: JobRunControl | null = null;
@@ -2697,6 +2698,7 @@ async function runDueJobsInternal(
   // before ordinary unscored-article backfill.
   await flushRankingRefreshQueue(initialNow, DEFAULT_JEV_QUEUE_CAPACITY);
   enqueueJevBackfill({ now: initialNow });
+  control.dirtyBackfill = false;
   const result: RunJobsResult = {
     processed: 0,
     completed: 0,
@@ -2732,6 +2734,9 @@ async function runDueJobsInternal(
   let activeCrawls = 0;
   let activeAi = false;
   let activeJev = false;
+  let crawlBackfillDirty = false;
+  let aiBackfillDirty = false;
+  let jevBackfillDirty = false;
   let workerFailure: { error: unknown } | undefined;
   try {
     while (!workerFailure) {
@@ -2750,15 +2755,24 @@ async function runDueJobsInternal(
         canClaimScoring() &&
         isRankingProviderConfigured() &&
         jevExecutions < DEFAULT_JEV_JOBS_PER_RUN;
+      if (control.dirtyBackfill) {
+        control.dirtyBackfill = false;
+        crawlBackfillDirty = true;
+        aiBackfillDirty = true;
+        jevBackfillDirty = true;
+      }
       if (canClaimFeed() || canClaimCrawl() || canClaimAi() || canClaimJev()) {
         const now = getNow();
-        if (canClaimCrawl()) {
+        if (crawlBackfillDirty && canClaimCrawl()) {
+          crawlBackfillDirty = false;
           enqueueArticleCrawlBackfill({ now });
         }
-        if (canClaimAi()) {
+        if (aiBackfillDirty && canClaimAi()) {
+          aiBackfillDirty = false;
           enqueueAiBackfill({ now });
         }
-        if (canClaimScoring()) {
+        if (jevBackfillDirty && canClaimScoring()) {
+          jevBackfillDirty = false;
           await flushRankingRefreshQueue(now, DEFAULT_JEV_QUEUE_CAPACITY);
           if (jevExecutions < DEFAULT_JEV_JOBS_PER_RUN) {
             enqueueJevBackfill({ now });
@@ -2830,10 +2844,24 @@ async function runDueJobsInternal(
           workerFailure ??= { error };
         })
         .finally(() => {
-          if (isFeed) activeFeeds -= 1;
-          else if (isCrawl) activeCrawls -= 1;
-          else if (isJev) activeJev = false;
-          else activeAi = false;
+          if (isFeed) {
+            activeFeeds -= 1;
+            crawlBackfillDirty = true;
+            aiBackfillDirty = true;
+            jevBackfillDirty = true;
+          } else if (isCrawl) {
+            activeCrawls -= 1;
+            crawlBackfillDirty = true;
+            aiBackfillDirty = true;
+            jevBackfillDirty = true;
+          } else if (isJev) {
+            activeJev = false;
+            jevBackfillDirty = true;
+          } else {
+            activeAi = false;
+            aiBackfillDirty = true;
+            jevBackfillDirty = true;
+          }
           pending.delete(work);
         });
       pending.add(work);
@@ -2886,6 +2914,7 @@ export function runDueJobs(
       runControl.scoringProcessed + budget,
     );
     if (claimableJobId) runControl.targetedFeedJobIds.add(claimableJobId);
+    runControl.dirtyBackfill = true;
     runControl.wake?.();
     return activeRun;
   }
@@ -2897,6 +2926,7 @@ export function runDueJobs(
     crawlProcessed: 0,
     scoringProcessed: 0,
     targetedFeedJobIds: new Set(claimableJobId ? [claimableJobId] : []),
+    dirtyBackfill: false,
   };
   activeRun = runDueJobsInternal(options, runControl).finally(() => {
     activeRun = null;
