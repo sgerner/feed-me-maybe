@@ -102,17 +102,17 @@ describe('offline PWA contract', () => {
       resolve(root, 'static/offline.html'),
       'utf8',
     );
-    expect(offlineHtml).toContain('<script src="/offline.js"></script>');
     const offlineScript = readFileSync(
       resolve(root, 'static/offline.js'),
       'utf8',
     );
+    expect(offlineHtml).toContain('<script src="/offline.js"></script>');
 
     const {
       document,
       Element,
-      HTMLAnchorElement,
       HTMLElement,
+      HTMLAnchorElement,
       HTMLInputElement,
       Node,
       DOMParser,
@@ -196,8 +196,8 @@ describe('offline PWA contract', () => {
       'navigator',
       'indexedDB',
       'Element',
-      'HTMLAnchorElement',
       'HTMLElement',
+      'HTMLAnchorElement',
       'HTMLInputElement',
       'Node',
       'DOMParser',
@@ -227,8 +227,8 @@ describe('offline PWA contract', () => {
       { onLine: false },
       fakeIndexedDB,
       Element,
-      HTMLAnchorElement,
       HTMLElement,
+      HTMLAnchorElement,
       HTMLInputElement,
       Node,
       DOMParser,

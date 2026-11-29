@@ -25,7 +25,6 @@
   }: {
     permalink: string;
     useProxy?: boolean;
-    proxyBaseUrl?: string | null;
   } = $props();
 
   let comments = $state<Comment[]>([]);
