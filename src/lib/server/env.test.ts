@@ -11,6 +11,7 @@ const REPO_ROOT = resolve(import.meta.dirname, '../../..');
 const ALL_PRIVATE_KEYS: PrivateEnvKey[] = [
   'APP_PASSWORD',
   'APP_SECRET',
+  'COOKIE_SECURE',
   'DATABASE_URL',
   'JEV_API_KEY',
   'JEV_API_KEY_FILE',
