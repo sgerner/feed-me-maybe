@@ -13,6 +13,7 @@ import {
   getAllFeedHealth,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
+import { coerceText } from '#lib/server/normalization.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import crypto from 'node:crypto';
 
@@ -231,7 +232,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     fetchResult,
     defaultTitle,
   } = discovered;
-  if (!title) title = defaultTitle;
+  if (!title) title = coerceText(fetchResult.title) || coerceText(defaultTitle);
+  const feedDescription = coerceText(fetchResult.description);
 
   try {
     db.transaction(() => {
@@ -246,9 +248,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       ).run(
         id,
         normalizedUrl,
-        title || '',
+        coerceText(title),
         requestedTitle ? 1 : 0,
-        fetchResult.description || '',
+        feedDescription,
         fetchResult.link || '',
         fetchResult.imageUrl || '',
         category || '',
