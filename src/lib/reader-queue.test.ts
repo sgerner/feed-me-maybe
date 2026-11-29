@@ -4,6 +4,7 @@ import {
   buildQueueNextPageRequest,
   buildReaderArticleHref,
   canSkipServerNeighbors,
+  isActiveArticleReaderPage,
   parseStoredReaderQueue,
   resolveReaderReturnPath,
   serializeReaderQueue,
@@ -11,6 +12,51 @@ import {
   validateStreamOrigin,
   type ReaderQueue,
 } from './reader-queue';
+
+describe('isActiveArticleReaderPage', () => {
+  it('returns true only when /articles/[id] renders without an error', () => {
+    expect(
+      isActiveArticleReaderPage({
+        route: { id: '/articles/[id]' },
+        error: null,
+      }),
+    ).toBe(true);
+    expect(
+      isActiveArticleReaderPage({
+        route: { id: '/articles/[id]' },
+      }),
+    ).toBe(true);
+  });
+
+  it('returns false on /articles/* error pages and non-reader routes', () => {
+    expect(
+      isActiveArticleReaderPage({
+        route: { id: '/articles/[id]' },
+        error: { message: 'Article not found' },
+      }),
+    ).toBe(false);
+    expect(
+      isActiveArticleReaderPage({
+        route: { id: null },
+        error: { message: 'Not Found' },
+      }),
+    ).toBe(false);
+    expect(
+      isActiveArticleReaderPage({
+        route: { id: '/' },
+        error: null,
+      }),
+    ).toBe(false);
+    expect(
+      isActiveArticleReaderPage({
+        route: { id: '/feeds/[id]' },
+        error: null,
+      }),
+    ).toBe(false);
+    expect(isActiveArticleReaderPage(null)).toBe(false);
+    expect(isActiveArticleReaderPage(undefined)).toBe(false);
+  });
+});
 
 describe('reader stream origin validation and returnPath routing', () => {
   it('accepts valid in-app stream paths and preserves query strings', () => {

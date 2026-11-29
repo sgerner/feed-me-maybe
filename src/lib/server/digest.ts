@@ -26,6 +26,7 @@ import {
   rankingScoreExpression,
 } from '#lib/server/ranking.ts';
 import {
+  EMPTY_DIGEST_INCLUSION_COUNTS,
   WEEKLY_DIGEST_LIMIT,
   type CalmDailyBriefing as SharedCalmDailyBriefing,
   type DigestArticle,
@@ -51,7 +52,11 @@ export type {
 export type WeeklyDigestTheme = SharedWeeklyDigestTheme<FeedArticleRow>;
 export type WeeklyDigestStory = SharedWeeklyDigestStory<FeedArticleRow>;
 export type CalmDailyBriefing = SharedCalmDailyBriefing<FeedArticleRow>;
-export type WeeklyDigestResult = SharedWeeklyDigestResult<FeedArticleRow>;
+export type WeeklyDigestResult = SharedWeeklyDigestResult<FeedArticleRow> & {
+  clusters: DigestCluster[];
+};
+
+const DIGEST_THEME_ARTICLE_LIMIT = 3;
 
 export const WEEKLY_DIGEST_WINDOW_DAYS = 7;
 export const CALM_BRIEFING_MIN_DAYS = 1;
@@ -1506,10 +1511,28 @@ function selectHeuristicMissedStories(
   return [...unread, ...read].slice(0, 2);
 }
 
+function getWindowExplicitlyHiddenArticleIds(
+  windowArticles: DigestArticleRow[],
+): Set<string> {
+  const candidateIds: string[] = [];
+  for (const article of windowArticles) {
+    if (
+      !article.thumbs_down &&
+      !article.rejected &&
+      article.hidden &&
+      article.read
+    ) {
+      candidateIds.push(article.id);
+    }
+  }
+  return getExplicitlyHiddenArticleIds(candidateIds);
+}
+
 function getInclusionCounts(
   windowArticles: DigestArticleRow[],
   eligibleArticles: DigestArticleRow[],
   representativeCount: number,
+  explicitlyHiddenIds?: ReadonlySet<string>,
 ): DigestInclusionCounts {
   const excludedArticles = windowArticles.length - eligibleArticles.length;
   let excludedThumbsDown = 0;
@@ -1519,7 +1542,13 @@ function getInclusionCounts(
   for (const article of windowArticles) {
     if (article.thumbs_down) excludedThumbsDown += 1;
     else if (article.rejected) excludedRejected += 1;
-    else if (article.hidden && (!article.read || hasExplicitHide(article.id)))
+    else if (
+      article.hidden &&
+      (!article.read ||
+        (explicitlyHiddenIds
+          ? explicitlyHiddenIds.has(article.id)
+          : hasExplicitHide(article.id)))
+    )
       excludedHiddenUnread += 1;
   }
 
@@ -1688,6 +1717,104 @@ function buildDigestResult(
   };
 }
 
+function projectDigestArticle(article: FeedArticleRow): DigestArticle {
+  return {
+    id: article.id,
+    feed_id: article.feed_id,
+    url: article.url,
+    title: article.title,
+    feed_title: article.feed_title ?? null,
+    published_at: article.published_at ?? null,
+    fetched_at: article.fetched_at ?? null,
+    read: Number(article.read),
+    saved: Number(article.saved),
+    hidden: Number(article.hidden),
+  };
+}
+
+function projectDigestStory(
+  story: WeeklyDigestStory,
+  toArticle: (article: FeedArticleRow) => DigestArticle,
+): SharedWeeklyDigestStory<DigestArticle> {
+  return {
+    article: toArticle(story.article),
+    reason: story.reason,
+    status: story.status,
+    ...(story.uncertainty !== undefined
+      ? { uncertainty: story.uncertainty }
+      : {}),
+    sourceCount: story.sourceCount,
+    relatedArticleIds: story.relatedArticleIds,
+  };
+}
+
+export function projectDigestResponse(
+  digest: WeeklyDigestResult,
+): SharedWeeklyDigestResult<DigestArticle> {
+  const projectedById = new Map<string, DigestArticle>();
+  const toArticle = (article: FeedArticleRow): DigestArticle => {
+    let projected = projectedById.get(article.id);
+    if (!projected) {
+      projected = projectDigestArticle(article);
+      projectedById.set(article.id, projected);
+    }
+    return projected;
+  };
+  const allArticles = digest.allArticles.map(toArticle);
+
+  return {
+    totalArticles: digest.totalArticles,
+    totalFeeds: digest.totalFeeds,
+    unreadArticles: digest.unreadArticles,
+    savedArticles: digest.savedArticles,
+    windowStart: digest.windowStart,
+    windowEnd: digest.windowEnd,
+    generatedAt: digest.generatedAt,
+    cacheHit: digest.cacheHit,
+    aiEnabled: digest.aiEnabled,
+    aiGenerated: digest.aiGenerated,
+    synthesisStatus: digest.synthesisStatus,
+    windowDays: digest.windowDays,
+    headline: digest.headline,
+    summary: digest.summary,
+    takeaways: digest.takeaways,
+    themes: digest.themes.map((theme) => ({
+      name: theme.name,
+      summary: theme.summary,
+      articles: theme.articles
+        .slice(0, DIGEST_THEME_ARTICLE_LIMIT)
+        .map(toArticle),
+    })),
+    topStories: digest.topStories.map((story) =>
+      projectDigestStory(story, toArticle),
+    ),
+    missedStories: digest.missedStories.map((story) =>
+      projectDigestStory(story, toArticle),
+    ),
+    activeFeeds: digest.activeFeeds,
+    allArticles,
+    totalPages: digest.totalPages,
+    limit: digest.limit,
+    briefing: {
+      headline: digest.briefing.headline,
+      summary: digest.briefing.summary,
+      topSignal: digest.briefing.topSignal.map((story) =>
+        projectDigestStory(story, toArticle),
+      ),
+      worthYourTime: digest.briefing.worthYourTime.map((story) =>
+        projectDigestStory(story, toArticle),
+      ),
+      whatChanged: digest.briefing.whatChanged.map((story) =>
+        projectDigestStory(story, toArticle),
+      ),
+      uncertainty: digest.briefing.uncertainty,
+    },
+    inclusionCounts: digest.inclusionCounts,
+    history: digest.history,
+    deduplicatedArticles: digest.deduplicatedArticles,
+  };
+}
+
 export async function getWeeklyDigestArticles(
   input: number | WeeklyDigestOptions = {},
 ): Promise<WeeklyDigestResult> {
@@ -1701,19 +1828,22 @@ export async function getWeeklyDigestArticles(
   const windowStart = now - windowDays * DAY_MS;
   const windowEnd = now;
   const windowArticles = queryWindowDigestArticles(db, windowStart, windowEnd);
+  const explicitlyHiddenIds =
+    getWindowExplicitlyHiddenArticleIds(windowArticles);
   const allArticles = windowArticles.filter(
     (article) =>
       !article.cleared_at &&
       !article.thumbs_down &&
       !article.rejected &&
       (!article.hidden ||
-        (Boolean(article.read) && !hasExplicitHide(article.id))),
+        (Boolean(article.read) && !explicitlyHiddenIds.has(article.id))),
   );
   const { representatives, clusters } = deduplicateDigestArticles(allArticles);
   const inclusionCounts = getInclusionCounts(
     windowArticles,
     allArticles,
     representatives.length,
+    explicitlyHiddenIds,
   );
   const isEmptyWindow = allArticles.length === 0;
   const windowStartLabel = formatWindowLabel(windowStart);
@@ -1930,22 +2060,6 @@ function findNeighborsInIds(
   };
 }
 
-const EMPTY_INCLUSION_COUNTS: DigestInclusionCounts = {
-  windowArticles: 0,
-  eligibleArticles: 0,
-  excludedArticles: 0,
-  excludedThumbsDown: 0,
-  excludedRejected: 0,
-  excludedHiddenUnread: 0,
-  visibleUnread: 0,
-  hiddenRead: 0,
-  read: 0,
-  unread: 0,
-  saved: 0,
-  duplicateArticles: 0,
-  deduplicatedArticles: 0,
-};
-
 /**
  * Resolves section neighbors from an already-cached digest in SQLite without
  * ever triggering AI synthesis or network calls.
@@ -2042,13 +2156,8 @@ export function getCachedDigestNeighbors(
     const windowArticles = (
       db.prepare(select).all(windowStart, windowEnd) as DigestQueryArticleRow[]
     ).map(normalizeDigestArticleRow);
-    const hiddenReadIds = windowArticles
-      .filter((article) => Boolean(article.hidden && article.read))
-      .map((article) => article.id);
     const explicitlyHiddenIds =
-      hiddenReadIds.length > 0
-        ? getExplicitlyHiddenArticleIds(hiddenReadIds)
-        : new Set<string>();
+      getWindowExplicitlyHiddenArticleIds(windowArticles);
 
     if (target.hidden && explicitlyHiddenIds.has(articleId)) {
       return { previous: null, next: null };
@@ -2078,7 +2187,7 @@ export function getCachedDigestNeighbors(
       windowEnd,
       false,
       cached.source === 'ai',
-      EMPTY_INCLUSION_COUNTS,
+      EMPTY_DIGEST_INCLUSION_COUNTS,
       clusters,
       [],
     );
@@ -2095,7 +2204,9 @@ export function getCachedDigestNeighbors(
 
     for (const theme of digestResult.themes) {
       const themeMatch = findNeighborsInIds(
-        theme.articles.slice(0, 3).map((item) => item.id),
+        theme.articles
+          .slice(0, DIGEST_THEME_ARTICLE_LIMIT)
+          .map((item) => item.id),
         articleId,
       );
       if (themeMatch) return themeMatch;
