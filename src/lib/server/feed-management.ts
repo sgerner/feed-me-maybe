@@ -341,7 +341,7 @@ export function getLatestFeedFetchLog(
                error_message, started_at, completed_at, created_at
         FROM feed_fetch_logs
         WHERE feed_id = ?
-        ORDER BY created_at DESC
+        ORDER BY created_at DESC, rowid DESC
         LIMIT 1
       `,
     )

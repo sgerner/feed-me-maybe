@@ -883,7 +883,8 @@ describe('feed ingester identity and duplicate handling', () => {
   it('cancels mid-fetch pauses and URL edits without logging success or stranding fetching, and preserves latest success log on prune', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { ingestFeed } = await import('./ingester');
-    const { getFeedHealth } = await import('#lib/server/feed-management.ts');
+    const { getFeedHealth, getLatestFeedFetchLog } =
+      await import('#lib/server/feed-management.ts');
     const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
@@ -950,7 +951,7 @@ describe('feed ingester identity and duplicate handling', () => {
     expect(
       db
         .prepare(
-          'SELECT status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at ASC',
+          'SELECT status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at ASC, rowid ASC',
         )
         .pluck()
         .all('feed-pause-mid'),
@@ -967,7 +968,7 @@ describe('feed ingester identity and duplicate handling', () => {
     expect(
       db
         .prepare(
-          'SELECT id, status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at ASC',
+          'SELECT id, status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at ASC, rowid ASC',
         )
         .all('feed-pause-mid'),
     ).toEqual([
@@ -986,53 +987,74 @@ describe('feed ingester identity and duplicate handling', () => {
     ).run(threeDaysAgo - 100, threeDaysAgo, threeDaysAgo - 100);
 
     // Failed poll advances last_fetch_at for backoff while preserving 72h last_success_at & stale=true
-    vi.mocked(fetchFeed).mockResolvedValueOnce({
-      success: false,
-      items: [],
-      error: 'Upstream timeout',
-    });
-    const failedPoll = await ingestFeed({ feedId: 'feed-url-mid' });
-    expect(failedPoll.success).toBe(false);
-    const afterFailHealth = getFeedHealth('feed-url-mid');
-    expect(afterFailHealth).toMatchObject({
-      status: 'error',
-      stale: true,
-      lastSuccessAt: threeDaysAgo,
-    });
-    expect(afterFailHealth!.lastFetchAt).toBeGreaterThanOrEqual(now);
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: false,
+        items: [],
+        error: 'Upstream timeout',
+      });
+      const failedPoll = await ingestFeed({ feedId: 'feed-url-mid' });
+      expect(failedPoll.success).toBe(false);
+      const afterFailHealth = getFeedHealth('feed-url-mid', now);
+      expect(afterFailHealth).toMatchObject({
+        status: 'error',
+        stale: true,
+        lastSuccessAt: threeDaysAgo,
+        lastFetchAt: now,
+      });
 
-    // Next fetch starts while errored, user edits URL mid-fetch -> canceled & clears 'fetching'
-    vi.mocked(fetchFeed).mockImplementationOnce(async () => {
-      db.prepare('UPDATE feeds SET url = ? WHERE id = ?').run(
-        'https://example.com/new.xml',
-        'feed-url-mid',
-      );
-      return {
-        success: true,
-        items: [
-          {
-            guid: 'discard-url',
-            url: 'https://example.com/discard-url',
-            title: 'Old URL Article',
-            categories: [],
-          },
-        ],
-      };
-    });
-    const editedRes = await ingestFeed({ feedId: 'feed-url-mid' });
-    expect(editedRes).toMatchObject({ success: true, articlesNew: 0 });
+      // Next fetch starts in the same millisecond while errored; user edits URL mid-fetch -> canceled & clears 'fetching'
+      vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+        db.prepare('UPDATE feeds SET url = ? WHERE id = ?').run(
+          'https://example.com/new.xml',
+          'feed-url-mid',
+        );
+        return {
+          success: true,
+          items: [
+            {
+              guid: 'discard-url',
+              url: 'https://example.com/discard-url',
+              title: 'Old URL Article',
+              categories: [],
+            },
+          ],
+        };
+      });
+      const editedRes = await ingestFeed({ feedId: 'feed-url-mid' });
+      expect(editedRes).toMatchObject({ success: true, articlesNew: 0 });
+    } finally {
+      nowSpy.mockRestore();
+    }
+
     const afterEditFeed = db
       .prepare('SELECT last_fetch_status FROM feeds WHERE id = ?')
       .get('feed-url-mid') as { last_fetch_status: string };
     expect(afterEditFeed.last_fetch_status).toBe('error');
+    expect(getLatestFeedFetchLog('feed-url-mid')?.status).toBe('canceled');
     expect(
       db
         .prepare(
-          'SELECT status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at DESC LIMIT 1',
+          'SELECT status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
         )
         .pluck()
         .get('feed-url-mid'),
     ).toBe('canceled');
-    expect(getFeedHealth('feed-url-mid')?.lastSuccessAt).toBe(threeDaysAgo);
+    expect(getFeedHealth('feed-url-mid', now)?.lastSuccessAt).toBe(
+      threeDaysAgo,
+    );
+
+    pruneOperationalHistory(now + 31 * 24 * 60 * 60 * 1000);
+    expect(
+      db
+        .prepare(
+          'SELECT id, status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .all('feed-url-mid'),
+    ).toEqual([
+      { id: 'prior-ok-url', status: 'success' },
+      expect.objectContaining({ status: 'canceled' }),
+    ]);
   });
 });
