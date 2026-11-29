@@ -104,7 +104,7 @@ const DOM_GLOBAL_KEYS = [
 
 let domFallbackElementClass: typeof HTMLElement;
 
-function stubDomGlobals() {
+function stubDomGlobals(): void {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   for (const key of DOM_GLOBAL_KEYS) {
     vi.stubGlobal(key, winRecord[key] ?? domFallbackElementClass);

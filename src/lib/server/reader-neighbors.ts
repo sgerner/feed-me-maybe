@@ -564,6 +564,7 @@ export function resolveStreamNeighbors(
       neighbors: getCachedDigestNeighbors(article.id, parsedDays, {
         query: fromUrl.searchParams.get('q'),
         clusterId: fromUrl.searchParams.get('cluster'),
+        feedId: fromUrl.searchParams.get('feedId'),
         showAll: fromUrl.searchParams.get('all') === '1',
       }),
     };

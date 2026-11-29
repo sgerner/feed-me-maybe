@@ -896,6 +896,11 @@ describe('stream-aware reader server neighbors', () => {
       title: 'Systems Weekly',
       now,
     });
+    const duplicateTitleFeedId = insertTestFeed(db, {
+      id: 'dig14-feed-b',
+      title: 'Systems Weekly',
+      now,
+    });
     insertTestArticle(db, {
       id: 'd14-recent-rust',
       feedId,
@@ -907,7 +912,7 @@ describe('stream-aware reader server neighbors', () => {
     });
     insertTestArticle(db, {
       id: 'd14-older-go',
-      feedId,
+      feedId: duplicateTitleFeedId,
       title: 'Go Runtime Garbage Collector',
       heuristicScore: 50,
       publishedAt: now - 10 * dayMs,
@@ -974,6 +979,26 @@ describe('stream-aware reader server neighbors', () => {
     expect(aiSpy).not.toHaveBeenCalled();
     expect(load14Filtered.returnPath).toBe('/digest?days=14&q=Rust');
     expect(load14Filtered.neighbors).toEqual({
+      previous: null,
+      next: 'd14-older-rust',
+    });
+
+    // Source-filtered `?from=/digest?days=14&feedId=dig14-feed` isolates `dig14-feed` even when another feed shares the same title!
+    const load14FeedFiltered = (await load({
+      params: { id: 'd14-recent-rust' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/d14-recent-rust?from=%2Fdigest%3Fdays%3D14%26feedId%3Ddig14-feed',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(load14FeedFiltered.returnPath).toBe(
+      '/digest?days=14&feedId=dig14-feed',
+    );
+    expect(load14FeedFiltered.neighbors).toEqual({
       previous: null,
       next: 'd14-older-rust',
     });
