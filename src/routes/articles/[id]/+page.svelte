@@ -81,7 +81,6 @@
   let { data: pageData } = $props<{
     data: {
       article: ArticleData;
-      proxyBaseUrl?: string | null;
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
       archiveFailed?: boolean;
@@ -577,7 +576,7 @@
       onEscape: (event) => {
         if (lightboxOpen) return false;
         event.preventDefault();
-        void goto(returnPath, { replaceState: true });
+        void goto(returnPath, { replace: true });
         return true;
       },
       onShortcut: handleReaderShortcut,
@@ -1065,14 +1064,14 @@
     const key = event.key;
     if (key === 'u') {
       event.preventDefault();
-      void goto(returnPath, { replaceState: true });
+      void goto(returnPath, { replace: true });
       return true;
     }
     const destination = key === 'j' ? nextId : key === 'k' ? previousId : null;
     if (destination) {
       event.preventDefault();
       shortcutShell?.focusMainContent();
-      void goto(readerHref(destination), { replaceState: true }).then(() => {
+      void goto(readerHref(destination), { replace: true }).then(() => {
         shortcutShell?.focusMainContent();
       });
       return true;
@@ -1083,7 +1082,7 @@
       failedPrefetchKey = null;
       void prefetchNextQueuePage().then(async () => {
         if (nextId) {
-          await goto(readerHref(nextId), { replaceState: true });
+          await goto(readerHref(nextId), { replace: true });
           shortcutShell?.focusMainContent();
         }
       });
@@ -1299,9 +1298,7 @@
           ? readerHref(destinationId)
           : returnPath;
         pendingAction = null;
-        await goto(destinationHref, { replaceState: true }).catch(
-          () => undefined,
-        );
+        await goto(destinationHref, { replace: true }).catch(() => undefined);
       }
     } catch (err) {
       // Revert on failure
@@ -1933,7 +1930,6 @@
             <RedditComments
               permalink={article.url}
               useProxy={Boolean(article.feed_use_proxy)}
-              proxyBaseUrl={pageData.proxyBaseUrl}
             />
           {/key}
         {/if}
