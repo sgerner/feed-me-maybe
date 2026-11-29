@@ -20,6 +20,152 @@ function prefersReducedNetworkActivity() {
   return connection?.saveData === true;
 }
 
+export type OpmlImportResult = {
+  imported: number;
+  errors: string[];
+  warnings?: string[];
+};
+
+export type OpmlImportOptions = {
+  isBusy?: () => boolean;
+  setBusy?: (busy: boolean) => void;
+  onStart?: () => void;
+  onSuccess?: (result: OpmlImportResult) => void | Promise<void>;
+  onHttpError?: (message?: string) => void | Promise<void>;
+  onNetworkError?: (error: unknown) => void | Promise<void>;
+};
+
+export type OpmlToastImportOptions = {
+  isBusy?: () => boolean;
+  setBusy?: (busy: boolean) => void;
+  onImported?: (result: OpmlImportResult) => void | Promise<void>;
+};
+
+export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
+  if (typeof document === 'undefined' || options.isBusy?.()) return;
+
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.opml,.xml';
+
+  let inFlight = false;
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file || inFlight || options.isBusy?.()) return;
+
+    inFlight = true;
+    options.setBusy?.(true);
+    options.onStart?.();
+
+    try {
+      const text = await file.text();
+      const response = await fetchWithCsrf('/api/opml/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ opml: text }),
+      });
+
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
+
+      if (!response.ok) {
+        const errorBody = (await response.json().catch(() => null)) as {
+          error?: unknown;
+        } | null;
+        const errorMessage =
+          typeof errorBody?.error === 'string' && errorBody.error
+            ? errorBody.error
+            : undefined;
+        await options.onHttpError?.(errorMessage);
+        return;
+      }
+
+      const raw = (await response.json()) as {
+        imported?: unknown;
+        errors?: unknown;
+        warnings?: unknown;
+      } | null;
+      if (!raw || typeof raw !== 'object') {
+        throw new Error('Invalid OPML import response');
+      }
+
+      const imported =
+        typeof raw.imported === 'number' &&
+        Number.isInteger(raw.imported) &&
+        raw.imported > 0
+          ? raw.imported
+          : 0;
+      const errors = Array.isArray(raw.errors)
+        ? raw.errors.filter(
+            (message): message is string => typeof message === 'string',
+          )
+        : [];
+      const warnings = Array.isArray(raw.warnings)
+        ? raw.warnings.filter(
+            (message): message is string => typeof message === 'string',
+          )
+        : undefined;
+
+      await options.onSuccess?.({
+        imported,
+        errors,
+        ...(warnings !== undefined ? { warnings } : {}),
+      });
+    } catch (error) {
+      await options.onNetworkError?.(error);
+    } finally {
+      inFlight = false;
+      options.setBusy?.(false);
+    }
+  };
+
+  input.click();
+}
+
+export function importOpmlWithToasts(
+  options: OpmlToastImportOptions = {},
+): void {
+  openOpmlImportPicker({
+    isBusy: options.isBusy,
+    setBusy: options.setBusy,
+    onHttpError: (message) => {
+      addToast(message || 'Could not import OPML.', 'error');
+    },
+    onNetworkError: () => {
+      addToast('Could not import OPML. Please try again.', 'error');
+    },
+    onSuccess: async (result) => {
+      const importedMessage =
+        result.imported > 0
+          ? `Imported ${result.imported} feed${result.imported === 1 ? '' : 's'}.`
+          : 'No new feeds were imported.';
+      const warnings = result.warnings ?? [];
+
+      if (result.errors.length > 0) {
+        const detail = [result.errors[0], ...warnings].slice(0, 2).join(' ');
+        addToast(
+          `${importedMessage} ${detail}`,
+          result.imported > 0 ? 'warning' : 'error',
+        );
+      } else if (warnings.length > 0) {
+        const warningSummary =
+          warnings.length <= 2
+            ? warnings.join(' ')
+            : `${warnings.slice(0, 2).join(' ')} (+${warnings.length - 2} more)`;
+        addToast(`${importedMessage} ${warningSummary}`, 'warning');
+      } else {
+        addToast(importedMessage, result.imported > 0 ? 'success' : 'info');
+      }
+
+      if (result.imported > 0) {
+        await options.onImported?.(result);
+      }
+    },
+  });
+}
+
 export async function syncFeeds(options: { silent?: boolean } = {}) {
   const { silent = false } = options;
   if (syncRequest) return syncRequest;

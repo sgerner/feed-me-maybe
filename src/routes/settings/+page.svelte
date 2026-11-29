@@ -1,12 +1,12 @@
 <script lang="ts">
   import { refreshAll } from '$app/navigation';
   import { tick } from 'svelte';
-  import { addToast } from '#lib/stores/toast.svelte.ts';
   import { enhance } from '$app/forms';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import { importOpmlWithToasts } from '#lib/feeds.ts';
 
   let { data, form } = $props();
   let rankingProvider = $state<'jev' | 'subq'>('jev');
@@ -71,55 +71,13 @@
   let importingOpml = $state(false);
 
   function importOpml() {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.opml,.xml';
-    input.onchange = async () => {
-      const file = input.files?.[0];
-      if (!file || importingOpml) return;
-      importingOpml = true;
-      try {
-        const text = await file.text();
-        const response = await fetchWithCsrf('/api/opml/import', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ opml: text }),
-        });
-        const result = await response.json();
-        if (!response.ok) {
-          addToast(result.error || 'Could not import OPML.', 'error');
-          return;
-        }
-        const errors = result.errors?.length ?? 0;
-        const warnings = result.warnings?.length ?? 0;
-        const imported = result.imported
-          ? `Imported ${result.imported} feed${result.imported === 1 ? '' : 's'}.`
-          : 'No new feeds were imported.';
-        if (errors > 0) {
-          const detail = [result.errors[0], ...(result.warnings ?? [])]
-            .slice(0, 2)
-            .join(' ');
-          addToast(
-            `${imported} ${detail}`,
-            result.imported ? 'warning' : 'error',
-          );
-        } else if (warnings > 0) {
-          const warningSummary =
-            warnings <= 2
-              ? result.warnings.join(' ')
-              : `${result.warnings.slice(0, 2).join(' ')} (+${warnings - 2} more)`;
-          addToast(`${imported} ${warningSummary}`, 'warning');
-        } else {
-          addToast(imported, result.imported ? 'success' : 'info');
-        }
-        if (result.imported > 0) await refreshAll();
-      } catch {
-        addToast('Could not import OPML. Please try again.', 'error');
-      } finally {
-        importingOpml = false;
-      }
-    };
-    input.click();
+    importOpmlWithToasts({
+      isBusy: () => importingOpml,
+      setBusy: (busy) => {
+        importingOpml = busy;
+      },
+      onImported: refreshAll,
+    });
   }
 </script>
 
