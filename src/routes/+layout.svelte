@@ -30,6 +30,7 @@
   } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
+  import { isActiveArticleReaderPage } from '#lib/reader-queue.ts';
   import { buildLoginHref } from '#lib/redirect.ts';
   import {
     activateOfflineUser,
@@ -500,7 +501,7 @@
   const mobileCoreItems = navItems.filter((item) =>
     ['/', '/inbox', '/search', '/saved'].includes(item.href),
   );
-  const isArticleView = $derived(page.url.pathname.startsWith('/articles/'));
+  const isArticleView = $derived(isActiveArticleReaderPage(page));
 
   const pinnedSearches = $derived(data.pinnedSearches || []);
 
@@ -896,7 +897,7 @@
       <aside
         id="app-sidebar"
         bind:this={sidebarEl}
-        class="glass-sidebar fixed left-0 top-0 z-50 h-dvh w-56 transform transition-transform duration-300 ease-out max-md:pt-[env(safe-area-inset-top)] md:static md:top-0 md:h-dvh md:translate-x-0 {sidebarOpen
+        class="glass-sidebar fixed left-0 top-0 z-50 h-dvh w-56 shrink-0 transform transition-transform duration-300 ease-out max-md:pt-[env(safe-area-inset-top)] md:static md:top-0 md:h-dvh md:translate-x-0 {sidebarOpen
           ? ''
           : 'max-md:invisible'}"
         class:translate-x-0={sidebarOpen}
