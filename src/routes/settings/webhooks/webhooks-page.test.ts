@@ -70,10 +70,9 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-let domWindowRecord: Record<string, unknown> = {};
-
-function stubDomGlobals() {
-  const BaseHtmlElement = domWindowRecord.HTMLElement as typeof HTMLElement;
+function stubDomGlobals(): void {
+  const winRecord = domWindow as unknown as Record<string, unknown>;
+  const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
   for (const key of [
     'window',
     'document',
@@ -105,10 +104,7 @@ function stubDomGlobals() {
     'Event',
     'CustomEvent',
   ]) {
-    vi.stubGlobal(
-      key,
-      domWindowRecord[key] ?? class extends BaseHtmlElement {},
-    );
+    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
   }
   if (typeof globalThis.requestAnimationFrame !== 'function') {
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
@@ -126,7 +122,6 @@ beforeAll(async () => {
   domDocument = parsed.document as unknown as Document;
 
   const winRecord = domWindow as unknown as Record<string, unknown>;
-  domWindowRecord = winRecord;
   stubDomGlobals();
 
   // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
@@ -170,13 +165,6 @@ beforeAll(async () => {
       (winRecord.Node as { prototype: object }).prototype,
     ) as EventTarget,
   );
-
-  if (typeof globalThis.requestAnimationFrame !== 'function') {
-    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
-      setTimeout(() => cb(Date.now()), 0),
-    );
-    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
-  }
 
   const nodeProto = (winRecord.Node as { prototype: object }).prototype;
   const findSubclassGetter = (instance: object, prop: string) => {
