@@ -91,6 +91,7 @@ export const articles = sqliteTable(
     thumbsUp: integer('thumbs_up', { mode: 'boolean' })
       .notNull()
       .default(false),
+    boosted: integer('boosted', { mode: 'boolean' }).notNull().default(false),
     thumbsDown: integer('thumbs_down', { mode: 'boolean' })
       .notNull()
       .default(false),

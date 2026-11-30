@@ -102,7 +102,10 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+      expect(db.pragma('table_info(articles)')).toEqual(
+        expect.arrayContaining([expect.objectContaining({ name: 'boosted' })]),
+      );
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -154,5 +157,93 @@ describe('Database initialization', () => {
     } finally {
       memoryDb.close();
     }
+  });
+
+  it('backfills articles.boosted from active boost interactions during migration 14', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, created_at, updated_at) VALUES (?, ?, ?, ?)',
+    ).run('mig14-feed', 'https://example.com/mig14.xml', now, now);
+
+    const insertArticle = db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, thumbs_up, thumbs_down, rejected, boosted, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)',
+    );
+    insertArticle.run(
+      'mig14-active-boost',
+      'mig14-feed',
+      'https://example.com/mig14-1',
+      1,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'mig14-undone-boost',
+      'mig14-feed',
+      'https://example.com/mig14-2',
+      1,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'mig14-plain-like',
+      'mig14-feed',
+      'https://example.com/mig14-3',
+      1,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+
+    const insertInteraction = db.prepare(
+      'INSERT OR REPLACE INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    );
+    insertInteraction.run(
+      'mig14-i1',
+      'mig14-active-boost',
+      'boost',
+      now - 1000,
+      '{}',
+    );
+    insertInteraction.run(
+      'mig14-i2',
+      'mig14-undone-boost',
+      'boost',
+      now - 1000,
+      JSON.stringify({ undone_at: now - 500 }),
+    );
+    insertInteraction.run(
+      'mig14-i3',
+      'mig14-plain-like',
+      'thumbs_up',
+      now - 1000,
+      '{}',
+    );
+
+    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, boosted FROM articles WHERE id LIKE 'mig14-%' ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      { id: 'mig14-active-boost', boosted: 1 },
+      { id: 'mig14-plain-like', boosted: 0 },
+      { id: 'mig14-undone-boost', boosted: 0 },
+    ]);
   });
 });

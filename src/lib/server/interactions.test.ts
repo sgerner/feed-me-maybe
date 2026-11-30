@@ -477,4 +477,142 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('treats repeated online save, hide, and read calls as no-ops without inflating preference evidence, revisions, jev_score, or auto-hides', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const { POST } = await import('../../routes/api/interactions/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-online-idempotent',
+      'https://example.com/idempotent.xml',
+      'Idempotent Feed',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, author, jev_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-online-idempotent', ?, ?, ?, 0.82, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'online-save-1',
+      'https://example.com/online-save-1',
+      'Online Save',
+      'Repeat Save Author',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'online-hide-1',
+      'https://example.com/online-hide-1',
+      'Online Hide',
+      'Repeat Hide Author',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'online-read-1',
+      'https://example.com/online-read-1',
+      'Online Read',
+      'Repeat Read Author',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'online-cohort-peer',
+      'https://example.com/online-cohort-peer',
+      'Cohort Peer',
+      'Repeat Hide Author',
+      now,
+      now,
+      now,
+    );
+
+    const insertAi = db.prepare(
+      `INSERT OR REPLACE INTO article_ai_metadata
+        (article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, signals, analysis_status, created_at)
+       VALUES (?, 'Summary', '["zig"]', '[]', 'essay', 0.7, 0.7, 0.7, '[]', 'ready', ?)`,
+    );
+    for (const id of [
+      'online-save-1',
+      'online-hide-1',
+      'online-read-1',
+      'online-cohort-peer',
+    ]) {
+      insertAi.run(id, now);
+    }
+
+    const sendOnline = (articleId: string, type: 'save' | 'hide' | 'read') =>
+      POST({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ articleId, type }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+
+    // First calls apply state mutations cleanly
+    expect(await (await sendOnline('online-save-1', 'save')).json()).toEqual({
+      success: true,
+    });
+    expect(await (await sendOnline('online-hide-1', 'hide')).json()).toEqual({
+      success: true,
+    });
+    expect(await (await sendOnline('online-read-1', 'read')).json()).toEqual({
+      success: true,
+    });
+
+    // Seed cohort peer jev_score snapshot after initial mutations
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.77, hidden = 0 WHERE id = 'online-cohort-peer'",
+    ).run();
+    const revAfterFirst = getRankingFeedbackRevision();
+    const evidenceBeforeRepeats = db
+      .prepare(
+        "SELECT label, polarity, strength, evidence_count FROM user_preference_memory WHERE label IN ('author:repeat_save_author', 'author:repeat_hide_author', 'author:repeat_read_author', 'topic:zig') ORDER BY label, polarity",
+      )
+      .all();
+
+    // Repeat online save, hide, and read calls multiple times
+    for (let i = 0; i < 3; i += 1) {
+      await sendOnline('online-save-1', 'save');
+      await sendOnline('online-hide-1', 'hide');
+      await sendOnline('online-read-1', 'read');
+    }
+
+    expect(getRankingFeedbackRevision()).toBe(revAfterFirst);
+    expect(
+      db
+        .prepare(
+          "SELECT label, polarity, strength, evidence_count FROM user_preference_memory WHERE label IN ('author:repeat_save_author', 'author:repeat_hide_author', 'author:repeat_read_author', 'topic:zig') ORDER BY label, polarity",
+        )
+        .all(),
+    ).toEqual(evidenceBeforeRepeats);
+    expect(
+      db
+        .prepare(
+          "SELECT article_id, interaction_type, COUNT(*) AS c FROM user_interactions WHERE article_id IN ('online-save-1', 'online-hide-1', 'online-read-1') GROUP BY article_id, interaction_type ORDER BY article_id",
+        )
+        .all(),
+    ).toEqual([
+      { article_id: 'online-hide-1', interaction_type: 'hide', c: 1 },
+      { article_id: 'online-read-1', interaction_type: 'read', c: 1 },
+      { article_id: 'online-save-1', interaction_type: 'save', c: 1 },
+    ]);
+    expect(
+      db
+        .prepare('SELECT hidden, jev_score FROM articles WHERE id = ?')
+        .get('online-cohort-peer'),
+    ).toEqual({ hidden: 0, jev_score: 0.77 });
+  });
 });

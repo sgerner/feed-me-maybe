@@ -752,6 +752,42 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 14,
+    name: 'articles_boosted_state',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'boosted', 'INTEGER NOT NULL DEFAULT 0');
+      db.prepare(
+        `UPDATE articles
+         SET boosted = 1
+         WHERE thumbs_up = 1
+           AND COALESCE(thumbs_down, 0) = 0
+           AND COALESCE(rejected, 0) = 0
+           AND EXISTS (
+             SELECT 1 FROM user_interactions ui
+             WHERE ui.article_id = articles.id
+               AND ui.interaction_type = 'boost'
+               AND json_extract(
+                 CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+                 '$.undone_at'
+               ) IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM user_interactions later
+                 WHERE later.article_id = articles.id
+                   AND later.interaction_type IN ('unthumbs_up', 'thumbs_down', 'reject')
+                   AND json_extract(
+                     CASE WHEN json_valid(later.metadata) THEN later.metadata ELSE '{}' END,
+                     '$.undone_at'
+                   ) IS NULL
+                   AND (
+                     later.timestamp > ui.timestamp
+                     OR (later.timestamp = ui.timestamp AND later.rowid > ui.rowid)
+                   )
+               )
+           )`,
+      ).run();
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

@@ -515,7 +515,7 @@ export function getPreferenceFeatureKeysForArticles(
   return result;
 }
 
-function getDecayMultiplier(
+export function getDecayMultiplier(
   lastReinforced: number,
   now = Date.now(),
   decayMissingFromEpoch = false,
@@ -951,11 +951,7 @@ export function reversePreferenceMemoryDeltas(
   const reversedFeatureKeys: string[] = [];
   const db = getDb();
   const now = Date.now();
-  const ageDays = Math.max(
-    0,
-    (now - interactionTimestamp) / (24 * 60 * 60 * 1000),
-  );
-  const decayFactor = Math.pow(0.5, ageDays / DECAY_HALF_LIFE_DAYS);
+  const decayFactor = getDecayMultiplier(interactionTimestamp, now);
   const find = db.prepare(
     `SELECT id, strength, evidence_count, last_reinforced
      FROM user_preference_memory
@@ -1107,11 +1103,7 @@ export function reversePreferenceMemoryDeltasBatch(
   const idsToUpdate = new Set<string>();
 
   for (const event of parsedEvents) {
-    const ageDays = Math.max(
-      0,
-      (now - event.timestamp) / (24 * 60 * 60 * 1000),
-    );
-    const decayFactor = Math.pow(0.5, ageDays / DECAY_HALF_LIFE_DAYS);
+    const decayFactor = getDecayMultiplier(event.timestamp, now);
 
     for (const delta of event.deltas) {
       const existing = existingById.get(delta.preferenceId);
@@ -1186,6 +1178,286 @@ export function reversePreferenceMemoryDeltasBatch(
   }
 
   return [...reversedFeatureKeys];
+}
+
+/** Batch-restore undone preference contributions scaled by age decay from their original timestamps. */
+export function restorePreferenceMemoryDeltasBatch(
+  events: Array<{ deltas: unknown; timestamp: number }>,
+): {
+  changedFeatureKeys: string[];
+  restoredDeltasByEvent: Array<PreferenceMemoryDelta[] | null>;
+} {
+  const restoredDeltasByEvent: Array<PreferenceMemoryDelta[] | null> =
+    events.map(() => null);
+  const parsedEvents: Array<{
+    eventIndex: number;
+    deltas: PreferenceMemoryDelta[];
+    timestamp: number;
+  }> = [];
+  const candidateIds = new Set<string>();
+  const uniqueFeaturePairs = new Map<string, [string, string]>();
+
+  events.forEach((event, eventIndex) => {
+    if (!Array.isArray(event.deltas)) return;
+    const valid: PreferenceMemoryDelta[] = [];
+    for (const item of event.deltas) {
+      if (!item || typeof item !== 'object') continue;
+      const delta = item as Partial<PreferenceMemoryDelta>;
+      if (
+        typeof delta.preferenceId !== 'string' ||
+        !delta.preferenceId ||
+        typeof delta.type !== 'string' ||
+        typeof delta.label !== 'string' ||
+        (delta.polarity !== 'positive' && delta.polarity !== 'negative') ||
+        typeof delta.delta !== 'number' ||
+        !Number.isFinite(delta.delta) ||
+        delta.delta < 0
+      ) {
+        continue;
+      }
+      valid.push({
+        preferenceId: delta.preferenceId,
+        type: delta.type,
+        label: delta.label,
+        polarity: delta.polarity,
+        delta: delta.delta,
+      });
+      candidateIds.add(delta.preferenceId);
+      uniqueFeaturePairs.set(`${delta.type}\0${delta.label}`, [
+        delta.type,
+        delta.label,
+      ]);
+    }
+    restoredDeltasByEvent[eventIndex] = valid;
+    if (valid.length > 0) {
+      parsedEvents.push({
+        eventIndex,
+        deltas: valid,
+        timestamp: Number(event.timestamp),
+      });
+    }
+  });
+
+  if (!parsedEvents.length) {
+    return { changedFeatureKeys: [], restoredDeltasByEvent };
+  }
+
+  type RestorablePrefRow = {
+    id: string;
+    type: string;
+    label: string;
+    polarity: 'positive' | 'negative';
+    strength: number;
+    evidence_count: number;
+    last_reinforced: number;
+    created_at: number;
+    isNew: boolean;
+    isDirty: boolean;
+  };
+
+  const db = getDb();
+  const now = Date.now();
+  const prefById = new Map<string, RestorablePrefRow>();
+  const prefByTriple = new Map<string, RestorablePrefRow>();
+
+  const registerRow = (row: {
+    id: string;
+    type: string;
+    label: string;
+    polarity: string;
+    strength: number;
+    evidence_count: number;
+    last_reinforced: number;
+    created_at: number;
+  }) => {
+    if (row.polarity !== 'positive' && row.polarity !== 'negative') return;
+    let entry = prefById.get(row.id);
+    if (!entry) {
+      entry = {
+        id: row.id,
+        type: row.type,
+        label: row.label,
+        polarity: row.polarity,
+        strength: row.strength,
+        evidence_count: row.evidence_count,
+        last_reinforced: row.last_reinforced,
+        created_at: row.created_at,
+        isNew: false,
+        isDirty: false,
+      };
+      prefById.set(row.id, entry);
+    }
+    const tripleKey = `${entry.type}\0${entry.label}\0${entry.polarity}`;
+    if (!prefByTriple.has(tripleKey)) {
+      prefByTriple.set(tripleKey, entry);
+    }
+  };
+
+  const ids = [...candidateIds];
+  for (let offset = 0; offset < ids.length; offset += SQLITE_IN_CHUNK_SIZE) {
+    const chunk = ids.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
+    const rows = db
+      .prepare(
+        `SELECT id, type, label, polarity, strength, evidence_count, last_reinforced, created_at
+         FROM user_preference_memory
+         WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+      )
+      .all(...chunk) as Array<{
+      id: string;
+      type: string;
+      label: string;
+      polarity: string;
+      strength: number;
+      evidence_count: number;
+      last_reinforced: number;
+      created_at: number;
+    }>;
+    for (const row of rows) registerRow(row);
+  }
+
+  const pairs = [...uniqueFeaturePairs.values()];
+  for (let offset = 0; offset < pairs.length; offset += 350) {
+    const chunk = pairs.slice(offset, offset + 350);
+    const placeholders = chunk.map(() => '(?, ?)').join(', ');
+    const params = chunk.flatMap(([type, label]) => [type, label]);
+    const rows = db
+      .prepare(
+        `SELECT id, type, label, polarity, strength, evidence_count, last_reinforced, created_at
+         FROM user_preference_memory
+         WHERE (type, label) IN (${placeholders})
+         ORDER BY strength DESC`,
+      )
+      .all(...params) as Array<{
+      id: string;
+      type: string;
+      label: string;
+      polarity: string;
+      strength: number;
+      evidence_count: number;
+      last_reinforced: number;
+      created_at: number;
+    }>;
+    for (const row of rows) registerRow(row);
+  }
+
+  const changedFeatureKeys = new Set<string>();
+  for (const event of parsedEvents) {
+    const decayMultiplier = getDecayMultiplier(event.timestamp, now);
+    const updatedDeltas: PreferenceMemoryDelta[] = [];
+
+    for (const delta of event.deltas) {
+      const scaledDelta = delta.delta * decayMultiplier;
+      const tripleKey = `${delta.type}\0${delta.label}\0${delta.polarity}`;
+      const byId = prefById.get(delta.preferenceId);
+      const existing =
+        byId &&
+        byId.type === delta.type &&
+        byId.label === delta.label &&
+        byId.polarity === delta.polarity
+          ? byId
+          : prefByTriple.get(tripleKey);
+
+      changedFeatureKeys.add(`${delta.type}|${delta.label}`);
+      if (existing) {
+        const decayed = getUnclampedDecayedStrength(
+          existing.strength || 0,
+          existing.last_reinforced,
+          now,
+        );
+        existing.strength = Math.max(0, decayed + scaledDelta);
+        existing.evidence_count = (existing.evidence_count || 0) + 1;
+        existing.last_reinforced = now;
+        existing.isDirty = true;
+        updatedDeltas.push({
+          ...delta,
+          preferenceId: existing.id,
+        });
+      } else {
+        const createdAt =
+          Number.isFinite(event.timestamp) && event.timestamp > 0
+            ? event.timestamp
+            : now;
+        const restoredId = prefById.has(delta.preferenceId)
+          ? crypto.randomUUID()
+          : delta.preferenceId;
+        const created: RestorablePrefRow = {
+          id: restoredId,
+          type: delta.type,
+          label: delta.label,
+          polarity: delta.polarity,
+          strength: Math.max(0, scaledDelta),
+          evidence_count: 1,
+          last_reinforced: now,
+          created_at: createdAt,
+          isNew: true,
+          isDirty: true,
+        };
+        prefById.set(created.id, created);
+        prefByTriple.set(tripleKey, created);
+        updatedDeltas.push({
+          ...delta,
+          preferenceId: created.id,
+        });
+      }
+    }
+    restoredDeltasByEvent[event.eventIndex] = updatedDeltas;
+  }
+
+  const toInsert: RestorablePrefRow[] = [];
+  const toUpdate: RestorablePrefRow[] = [];
+  for (const entry of prefById.values()) {
+    if (!entry.isDirty) continue;
+    if (entry.isNew) toInsert.push(entry);
+    else toUpdate.push(entry);
+  }
+
+  for (let offset = 0; offset < toInsert.length; offset += 80) {
+    const chunk = toInsert.slice(offset, offset + 80);
+    const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+    const params = chunk.flatMap((row) => [
+      row.id,
+      row.label,
+      row.type,
+      row.polarity,
+      row.strength,
+      row.evidence_count,
+      row.last_reinforced,
+      '',
+      row.created_at,
+    ]);
+    db.prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at)
+       VALUES ${valuesSql}`,
+    ).run(...params);
+  }
+
+  for (let offset = 0; offset < toUpdate.length; offset += 150) {
+    const chunk = toUpdate.slice(offset, offset + 150);
+    const valuesSql = chunk.map(() => '(?, ?, ?, ?)').join(', ');
+    const params = chunk.flatMap((row) => [
+      row.id,
+      row.strength,
+      row.evidence_count,
+      row.last_reinforced,
+    ]);
+    db.prepare(
+      `WITH updates(id, strength, evidence_count, last_reinforced) AS (
+         VALUES ${valuesSql}
+       )
+       UPDATE user_preference_memory
+       SET strength = updates.strength,
+           evidence_count = updates.evidence_count,
+           last_reinforced = updates.last_reinforced
+       FROM updates
+       WHERE user_preference_memory.id = updates.id`,
+    ).run(...params);
+  }
+
+  return {
+    changedFeatureKeys: [...changedFeatureKeys],
+    restoredDeltasByEvent,
+  };
 }
 
 type StoredPreferenceRow = {
@@ -1504,7 +1776,7 @@ export function getExplicitlyHiddenArticleIds(
                  ) AS rn
           FROM user_interactions
           WHERE article_id IN (${chunk.map(() => '?').join(', ')})
-            AND interaction_type IN ('hide', 'unhide', 'restore', 'boost')
+            AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
             AND (interaction_type != 'hide' OR COALESCE(json_extract(
               CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
               '$.auto'
@@ -1535,7 +1807,7 @@ export function hasExplicitHide(articleId: string): boolean {
       SELECT interaction_type
       FROM user_interactions
       WHERE article_id = ?
-        AND interaction_type IN ('hide', 'unhide', 'restore', 'boost')
+        AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
         AND (interaction_type != 'hide' OR COALESCE(json_extract(
           CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
           '$.auto'

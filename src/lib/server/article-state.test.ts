@@ -1412,4 +1412,530 @@ describe('article state foundation', () => {
       payload: { article: expect.objectContaining({ id: readIds[499] }) },
     });
   });
+
+  it('upgrades visible liked items to boost (online & offline), keeps boost on repeat thumbs_up, clears on unthumbs_up/reject, and restores thumbs_up on undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyArticleState,
+      getArticleState,
+      getArticleStateHistory,
+      undoArticleState,
+    } = await import('./article-state');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+    const { OFFLINE_PROTOCOL_HEADER, OFFLINE_PROTOCOL_VERSION } =
+      await import('#lib/server/auth/csrf.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const insertAi = db.prepare(
+      `INSERT INTO article_ai_metadata
+        (article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, signals, analysis_status, created_at)
+       VALUES (?, 'Rust summary', '["rust"]', '[]', 'essay', 0.8, 0.8, 0.8, '[]', 'ready', ?)`,
+    );
+    insertAi.run('state-a', now);
+    insertAi.run('state-b', now);
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.85 WHERE id = 'state-b'",
+    ).run();
+
+    // Step 1: Like state-a (0.24 * 1.5 = 0.36 on topic:rust)
+    const likeRes = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'thumbs_up',
+    });
+    expect(likeRes.changes[0].after.thumbsUp).toBe(true);
+    expect(likeRes.changes[0].after.boosted).toBe(false);
+    const afterLikeTopic = db
+      .prepare(
+        "SELECT strength, evidence_count FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:rust' AND polarity = 'positive'",
+      )
+      .get() as { strength: number; evidence_count: number };
+    expect(afterLikeTopic.strength).toBeCloseTo(0.36, 5);
+    expect(afterLikeTopic.evidence_count).toBe(1);
+
+    // Seed cohort peer jev_score and clear refresh queue before boost upgrade
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.85 WHERE id = 'state-b'",
+    ).run();
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    const revBeforeBoost = getRankingFeedbackRevision();
+
+    // Step 2: Upgrade visible liked item to boost via applyArticleState
+    const boostRes = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'boost',
+    });
+    expect(boostRes.changes[0].changed).toBe(true);
+    expect(boostRes.changes[0].after.thumbsUp).toBe(true);
+    expect(boostRes.changes[0].after.boosted).toBe(true);
+    expect(getRankingFeedbackRevision()).toBe(revBeforeBoost + 1);
+    expect(
+      db.prepare('SELECT jev_score FROM articles WHERE id = ?').get('state-b'),
+    ).toEqual({ jev_score: null });
+    expect(
+      (
+        db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get() as {
+          c: number;
+        }
+      ).c,
+    ).toBeGreaterThan(0);
+
+    const afterBoostTopic = db
+      .prepare(
+        "SELECT strength, evidence_count FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:rust' AND polarity = 'positive'",
+      )
+      .get() as { strength: number; evidence_count: number };
+    expect(afterBoostTopic.strength).toBeCloseTo(0.675, 5);
+    expect(afterBoostTopic.evidence_count).toBe(1);
+
+    // Repeat thumbs_up on a visible boosted item keeps boosted: true as a no-op
+    const repeatLike = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'thumbs_up',
+    });
+    expect(repeatLike.changes[0].changed).toBe(false);
+    expect(getArticleState('state-a')?.boosted).toBe(true);
+    expect(
+      (
+        db
+          .prepare(
+            "SELECT strength FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:rust' AND polarity = 'positive'",
+          )
+          .get() as { strength: number }
+      ).strength,
+    ).toBeCloseTo(0.675, 5);
+
+    // Step 3: Undo thumbs_up -> boost upgrade keeps thumbsUp true, clears boosted, and restores 0.36
+    const undoBoost = undoArticleState({ operationId: boostRes.operationId });
+    expect(undoBoost.restoredArticleIds).toEqual(['state-a']);
+    expect(getArticleState('state-a')).toMatchObject({
+      thumbsUp: true,
+      boosted: false,
+      hidden: false,
+    });
+    const afterUndoBoostTopic = db
+      .prepare(
+        "SELECT strength, evidence_count FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:rust' AND polarity = 'positive'",
+      )
+      .get() as { strength: number; evidence_count: number };
+    expect(afterUndoBoostTopic.strength).toBeCloseTo(0.36, 5);
+    expect(afterUndoBoostTopic.evidence_count).toBe(1);
+
+    // Step 4: Offline replay of boost on visible liked item raises topic:rust to 0.675
+    const offlineBoostRes = await postInteractions({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-offline-idempotency-key': 'offline-boost-upgrade',
+          [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+        },
+        body: JSON.stringify({
+          articleId: 'state-a',
+          type: 'boost',
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(offlineBoostRes.status).toBe(200);
+    expect(getArticleState('state-a')?.boosted).toBe(true);
+    expect(
+      (
+        db
+          .prepare(
+            "SELECT strength FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:rust' AND polarity = 'positive'",
+          )
+          .get() as { strength: number }
+      ).strength,
+    ).toBeCloseTo(0.675, 5);
+
+    // Step 5: unthumbs_up clears boosted and retracts boost weight cleanly
+    applyArticleState({ articleIds: ['state-a'], action: 'unthumbs_up' });
+    expect(getArticleState('state-a')).toMatchObject({
+      thumbsUp: false,
+      boosted: false,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:rust' AND polarity = 'positive'",
+        )
+        .get(),
+    ).toEqual({ c: 0 });
+
+    // Step 6: reject also clears boosted and retracts boost weight
+    applyArticleState({ articleIds: ['state-a'], action: 'boost' });
+    expect(getArticleState('state-a')?.boosted).toBe(true);
+    applyArticleState({ articleIds: ['state-a'], action: 'reject' });
+    expect(getArticleState('state-a')).toMatchObject({
+      thumbsUp: false,
+      boosted: false,
+      rejected: true,
+      hidden: true,
+    });
+
+    // Step 7: Legacy article_state_history snapshots missing `boosted` default to false
+    db.prepare(
+      `INSERT INTO article_state_history
+        (id, operation_id, idempotency_key, article_id, action, before_state, after_state, created_at)
+       VALUES ('legacy-hist-1', 'legacy-op-1', 'legacy-idem-1', 'state-b', 'read', ?, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'state-b',
+        read: false,
+        readAt: null,
+        saved: false,
+        savedAt: null,
+        hidden: false,
+        hiddenAt: null,
+        thumbsUp: true,
+        thumbsDown: false,
+        rejected: false,
+        rejectedAt: null,
+        stateVersion: 1,
+        updatedAt: now,
+      }),
+      JSON.stringify({
+        articleId: 'state-b',
+        read: true,
+        readAt: now,
+        saved: false,
+        savedAt: null,
+        hidden: false,
+        hiddenAt: null,
+        thumbsUp: true,
+        thumbsDown: false,
+        rejected: false,
+        rejectedAt: null,
+        stateVersion: 2,
+        updatedAt: now,
+      }),
+      now,
+    );
+    const legacyEntries = getArticleStateHistory({ articleId: 'state-b' });
+    expect(legacyEntries[0]?.before.boosted).toBe(false);
+    expect(legacyEntries[0]?.after.boosted).toBe(false);
+  });
+
+  it('records one manual hide when explicitly hiding after an automatic hide_on_open or preference_model hide and skips repeats', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, listRecoveryArticles } =
+      await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+
+    // Case A: hide_on_open automatic hide followed by explicit hide and duplicate hide
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      "UPDATE articles SET author = 'Auto Open Author' WHERE id = 'state-a'",
+    ).run();
+
+    recordInteraction('state-a', 'open');
+    expect(
+      listRecoveryArticles({ reason: 'hide_on_open' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toContain('state-a');
+
+    const explicitAfterAutoOpen = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'hide',
+    });
+    expect(explicitAfterAutoOpen.changes[0].changed).toBe(true);
+    expect(
+      listRecoveryArticles({ reason: 'manual_hide' }).articles.map((a) => a.id),
+    ).toContain('state-a');
+
+    const repeatHideA = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'hide',
+    });
+    expect(repeatHideA.changes[0].changed).toBe(false);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM user_interactions WHERE article_id = 'state-a' AND interaction_type = 'hide' AND COALESCE(json_extract(metadata, '$.auto'), 0) != 1",
+        )
+        .get(),
+    ).toEqual({ c: 1 });
+    expect(
+      db
+        .prepare(
+          "SELECT evidence_count FROM user_preference_memory WHERE label = 'author:auto_open_author' AND polarity = 'negative'",
+        )
+        .get(),
+    ).toEqual({ evidence_count: 1 });
+
+    // Case B: preference_model automatic hide followed by explicit hide and duplicate hide
+    db.prepare(
+      "UPDATE articles SET hidden = 1, hidden_at = ?, author = 'Pref Model Author', state_version = state_version + 1 WHERE id = 'state-b'",
+    ).run(now);
+    db.prepare(
+      "INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES ('auto-pref-hide', 'state-b', 'hide', ?, ?)",
+    ).run(now, '{"auto":true,"reason":"preference_model"}');
+    expect(
+      listRecoveryArticles({ reason: 'preference_model' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toContain('state-b');
+
+    const explicitAfterModel = applyArticleState({
+      articleIds: ['state-b'],
+      action: 'hide',
+    });
+    expect(explicitAfterModel.changes[0].changed).toBe(true);
+    expect(
+      listRecoveryArticles({ reason: 'manual_hide' }).articles.map((a) => a.id),
+    ).toContain('state-b');
+
+    const repeatHideB = applyArticleState({
+      articleIds: ['state-b'],
+      action: 'hide',
+    });
+    expect(repeatHideB.changes[0].changed).toBe(false);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM user_interactions WHERE article_id = 'state-b' AND interaction_type = 'hide' AND COALESCE(json_extract(metadata, '$.auto'), 0) != 1",
+        )
+        .get(),
+    ).toEqual({ c: 1 });
+    expect(
+      db
+        .prepare(
+          "SELECT evidence_count FROM user_preference_memory WHERE label = 'author:pref_model_author' AND polarity = 'negative'",
+        )
+        .get(),
+    ).toEqual({ evidence_count: 1 });
+  });
+
+  it('restores age-decayed preference deltas on undo without stranding phantom weight or losing preferenceId and timestamps', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const db = getDb();
+    const now = Date.now();
+    const fortyFiveDaysMs = 45 * 24 * 60 * 60 * 1000;
+    const oldTimestamp = now - fortyFiveDaysMs;
+
+    const insertAi = db.prepare(
+      `INSERT INTO article_ai_metadata
+        (article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, signals, analysis_status, created_at)
+       VALUES (?, 'Aged summary', ?, '[]', 'essay', 0.8, 0.8, 0.8, '[]', 'ready', ?)`,
+    );
+    insertAi.run('state-a', '["compilers"]', oldTimestamp);
+    insertAi.run('state-b', '["cryptospam"]', oldTimestamp);
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'state-baseline',
+      'feed-state',
+      'https://example.com/baseline',
+      'Baseline Article',
+      now,
+      now,
+      now,
+    );
+    insertAi.run('state-baseline', '["compilers"]', now);
+
+    // Scenario A: 45-day-old save WITH an existing baseline row -> unsave -> undo -> unsave leaves exact baseline (no +0.21 stranded)
+    applyArticleState({ articleIds: ['state-a'], action: 'save' });
+    // Age state-a's save interaction to 45 days ago (strength 0.42 reinforced at oldTimestamp decays by 0.5x to 0.21 at now)
+    const saveInteraction = db
+      .prepare(
+        "SELECT id, metadata FROM user_interactions WHERE article_id = 'state-a' AND interaction_type = 'save'",
+      )
+      .get() as { id: string; metadata: string };
+    db.prepare('UPDATE user_interactions SET timestamp = ? WHERE id = ?').run(
+      oldTimestamp,
+      saveInteraction.id,
+    );
+    db.prepare(
+      "UPDATE user_preference_memory SET strength = 0.42, created_at = ?, last_reinforced = ? WHERE type = 'topic' AND label = 'topic:compilers' AND polarity = 'positive'",
+    ).run(oldTimestamp, oldTimestamp);
+
+    // Add a fresh save on state-baseline (+0.42 -> decayed 0.21 + 0.42 = 0.63) so the row stays alive during unsave
+    applyArticleState({ articleIds: ['state-baseline'], action: 'save' });
+    const baselineStrength = (
+      db
+        .prepare(
+          "SELECT strength FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:compilers' AND polarity = 'positive'",
+        )
+        .get() as { strength: number }
+    ).strength;
+    expect(baselineStrength).toBeCloseTo(0.63, 4);
+
+    const firstUnsave = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'unsave',
+    });
+    expect(
+      (
+        db
+          .prepare(
+            "SELECT strength FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:compilers' AND polarity = 'positive'",
+          )
+          .get() as { strength: number }
+      ).strength,
+    ).toBeCloseTo(0.42, 3);
+
+    undoArticleState({ operationId: firstUnsave.operationId });
+    expect(
+      (
+        db
+          .prepare(
+            "SELECT strength FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:compilers' AND polarity = 'positive'",
+          )
+          .get() as { strength: number }
+      ).strength,
+    ).toBeCloseTo(0.63, 3);
+    // Original timestamp on user_interactions is preserved
+    expect(
+      (
+        db
+          .prepare('SELECT timestamp FROM user_interactions WHERE id = ?')
+          .get(saveInteraction.id) as { timestamp: number }
+      ).timestamp,
+    ).toBe(oldTimestamp);
+
+    // Second unsave subtracts the same decayed 0.21 without stranding +0.21
+    applyArticleState({ articleIds: ['state-a'], action: 'unsave' });
+    expect(
+      (
+        db
+          .prepare(
+            "SELECT strength, evidence_count FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:compilers' AND polarity = 'positive'",
+          )
+          .get() as { strength: number; evidence_count: number }
+      ).strength,
+    ).toBeCloseTo(0.42, 3);
+
+    // Scenario B: 45-day-old standalone save where user_preference_memory row is deleted on unsave,
+    // re-inserted on undo preserving preferenceId & original timestamp, and cleanly deleted on second unsave
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'state-solo-save',
+      'feed-state',
+      'https://example.com/solo-save',
+      'Solo Save Article',
+      now,
+      now,
+      now,
+    );
+    insertAi.run('state-solo-save', '["ocaml"]', oldTimestamp);
+    applyArticleState({ articleIds: ['state-solo-save'], action: 'save' });
+    const soloSaveInteraction = db
+      .prepare(
+        "SELECT id FROM user_interactions WHERE article_id = 'state-solo-save' AND interaction_type = 'save'",
+      )
+      .get() as { id: string };
+    const soloSavePref = db
+      .prepare(
+        "SELECT id, strength FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:ocaml' AND polarity = 'positive'",
+      )
+      .get() as { id: string; strength: number };
+    expect(soloSavePref.strength).toBeCloseTo(0.42, 5);
+    db.prepare('UPDATE user_interactions SET timestamp = ? WHERE id = ?').run(
+      oldTimestamp,
+      soloSaveInteraction.id,
+    );
+    db.prepare(
+      'UPDATE user_preference_memory SET strength = 0.42, created_at = ?, last_reinforced = ? WHERE id = ?',
+    ).run(oldTimestamp, oldTimestamp, soloSavePref.id);
+
+    const soloFirstUnsave = applyArticleState({
+      articleIds: ['state-solo-save'],
+      action: 'unsave',
+    });
+    expect(
+      db
+        .prepare('SELECT id FROM user_preference_memory WHERE id = ?')
+        .get(soloSavePref.id),
+    ).toBeUndefined();
+
+    undoArticleState({ operationId: soloFirstUnsave.operationId });
+    const restoredSoloPref = db
+      .prepare(
+        "SELECT id, strength, evidence_count FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:ocaml' AND polarity = 'positive'",
+      )
+      .get() as { id: string; strength: number; evidence_count: number };
+    expect(restoredSoloPref.id).toBe(soloSavePref.id);
+    expect(restoredSoloPref.strength).toBeCloseTo(0.21, 3);
+    expect(restoredSoloPref.evidence_count).toBe(1);
+
+    applyArticleState({ articleIds: ['state-solo-save'], action: 'unsave' });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:ocaml'",
+        )
+        .get(),
+    ).toEqual({ c: 0 });
+
+    // Scenario C: 45-day-old reject where user_preference_memory row is deleted on restore,
+    // re-inserted on undo preserving preferenceId & original timestamp, and cleanly deleted on second restore (no +0.225 stranded)
+    applyArticleState({ articleIds: ['state-b'], action: 'reject' });
+    const rejectInteraction = db
+      .prepare(
+        "SELECT id FROM user_interactions WHERE article_id = 'state-b' AND interaction_type = 'thumbs_down'",
+      )
+      .get() as { id: string };
+    const originalPrefRow = db
+      .prepare(
+        "SELECT id, strength FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:cryptospam' AND polarity = 'negative'",
+      )
+      .get() as { id: string; strength: number };
+    expect(originalPrefRow.strength).toBeCloseTo(0.45, 5);
+
+    db.prepare('UPDATE user_interactions SET timestamp = ? WHERE id = ?').run(
+      oldTimestamp,
+      rejectInteraction.id,
+    );
+    db.prepare(
+      'UPDATE user_preference_memory SET strength = 0.45, created_at = ?, last_reinforced = ? WHERE id = ?',
+    ).run(oldTimestamp, oldTimestamp, originalPrefRow.id);
+
+    const firstRestore = applyArticleState({
+      articleIds: ['state-b'],
+      action: 'restore',
+    });
+    expect(
+      db
+        .prepare('SELECT id FROM user_preference_memory WHERE id = ?')
+        .get(originalPrefRow.id),
+    ).toBeUndefined();
+
+    undoArticleState({ operationId: firstRestore.operationId });
+    const restoredPrefRow = db
+      .prepare(
+        "SELECT id, strength, evidence_count FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:cryptospam' AND polarity = 'negative'",
+      )
+      .get() as { id: string; strength: number; evidence_count: number };
+    expect(restoredPrefRow.id).toBe(originalPrefRow.id);
+    expect(restoredPrefRow.strength).toBeCloseTo(0.225, 3);
+    expect(restoredPrefRow.evidence_count).toBe(1);
+    expect(
+      (
+        db
+          .prepare('SELECT timestamp FROM user_interactions WHERE id = ?')
+          .get(rejectInteraction.id) as { timestamp: number }
+      ).timestamp,
+    ).toBe(oldTimestamp);
+
+    // Second restore matches by preserved preferenceId and leaves zero phantom weight
+    applyArticleState({ articleIds: ['state-b'], action: 'restore' });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:cryptospam'",
+        )
+        .get(),
+    ).toEqual({ c: 0 });
+  });
 });

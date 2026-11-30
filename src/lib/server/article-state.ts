@@ -9,6 +9,7 @@ import {
 } from '#lib/server/ranking-freshness.ts';
 import {
   getExplicitlyHiddenArticleIds,
+  restorePreferenceMemoryDeltasBatch,
   reversePreferenceMemoryDeltasBatch,
   updateHeuristicScores,
   updatePreferenceMemoryFromInteractions,
@@ -48,6 +49,7 @@ export type ArticleState = {
   hidden: boolean;
   hiddenAt: number | null;
   thumbsUp: boolean;
+  boosted: boolean;
   thumbsDown: boolean;
   rejected: boolean;
   rejectedAt: number | null;
@@ -100,6 +102,7 @@ type RawArticleState = {
   hidden: number;
   hidden_at: number | null;
   thumbs_up: number;
+  boosted: number;
   thumbs_down: number;
   rejected: number;
   rejected_at: number | null;
@@ -193,6 +196,7 @@ function actionChangedState(
       return !before.thumbsUp && after.thumbsUp;
     case 'boost':
       return (
+        (!before.boosted && after.boosted) ||
         (!before.thumbsUp && after.thumbsUp) ||
         (before.hidden && !after.hidden) ||
         (before.rejected && !after.rejected)
@@ -212,15 +216,15 @@ function actionsSupersededByAction(
     actions.push('save');
   } else if (action === 'unread' && before.read) {
     actions.push('read');
-  } else if (action === 'unthumbs_up' && before.thumbsUp) {
+  } else if (action === 'unthumbs_up' && (before.thumbsUp || before.boosted)) {
     actions.push('thumbs_up', 'boost');
   } else if (action === 'thumbs_up' && (before.rejected || before.thumbsDown)) {
     actions.push('reject');
   } else if (action === 'boost') {
     if (before.rejected || before.thumbsDown) actions.push('reject');
     if (before.hidden) actions.push('hide');
-    if (before.thumbsUp) actions.push('thumbs_up');
-  } else if (action === 'reject' && before.thumbsUp) {
+    if (before.thumbsUp || before.boosted) actions.push('thumbs_up', 'boost');
+  } else if (action === 'reject' && (before.thumbsUp || before.boosted)) {
     actions.push('thumbs_up', 'boost');
   }
   return [...new Set(actions)];
@@ -434,6 +438,7 @@ function toState(row: RawArticleState): ArticleState {
     hidden: Boolean(row.hidden),
     hiddenAt: row.hidden_at === null ? null : Number(row.hidden_at),
     thumbsUp: Boolean(row.thumbs_up),
+    boosted: Boolean(row.boosted),
     thumbsDown: Boolean(row.thumbs_down),
     rejected: Boolean(row.rejected) || Boolean(row.thumbs_down),
     rejectedAt: row.rejected_at === null ? null : Number(row.rejected_at),
@@ -456,7 +461,7 @@ function getStatesMap(articleIds: string[]): Map<string, ArticleState> {
       .prepare(
         `
         SELECT id, read, read_at, saved, saved_at, hidden, hidden_at,
-               thumbs_up, thumbs_down, rejected, rejected_at, state_version
+               thumbs_up, boosted, thumbs_down, rejected, rejected_at, state_version
         FROM articles WHERE id IN (${chunk.map(() => '?').join(', ')})
       `,
       )
@@ -474,7 +479,7 @@ function getState(articleId: string): ArticleState {
     .prepare(
       `
       SELECT id, read, read_at, saved, saved_at, hidden, hidden_at,
-             thumbs_up, thumbs_down, rejected, rejected_at, state_version
+             thumbs_up, boosted, thumbs_down, rejected, rejected_at, state_version
       FROM articles WHERE id = ?
     `,
     )
@@ -501,6 +506,7 @@ function sameState(a: ArticleState, b: ArticleState): boolean {
     a.hidden === b.hidden &&
     a.hiddenAt === b.hiddenAt &&
     a.thumbsUp === b.thumbsUp &&
+    a.boosted === b.boosted &&
     a.thumbsDown === b.thumbsDown &&
     a.rejected === b.rejected &&
     a.rejectedAt === b.rejectedAt
@@ -544,6 +550,7 @@ function stateAfterAction(
       break;
     case 'reject':
       after.thumbsUp = false;
+      after.boosted = false;
       after.thumbsDown = true;
       after.rejected = true;
       after.rejectedAt ??= now;
@@ -565,6 +572,9 @@ function stateAfterAction(
       after.rejectedAt = null;
       break;
     case 'thumbs_up':
+      if (before.rejected || before.thumbsDown) {
+        after.boosted = false;
+      }
       after.thumbsUp = true;
       after.thumbsDown = false;
       after.rejected = false;
@@ -572,9 +582,11 @@ function stateAfterAction(
       break;
     case 'unthumbs_up':
       after.thumbsUp = false;
+      after.boosted = false;
       break;
     case 'boost':
       after.thumbsUp = true;
+      after.boosted = true;
       after.thumbsDown = false;
       after.rejected = false;
       after.rejectedAt = null;
@@ -598,6 +610,10 @@ function stateAfterAction(
         after.rejected = patch.rejected;
         after.thumbsDown = patch.rejected;
         after.rejectedAt = patch.rejected ? (after.rejectedAt ?? now) : null;
+        if (patch.rejected) {
+          after.thumbsUp = false;
+          after.boosted = false;
+        }
       }
       break;
   }
@@ -612,6 +628,7 @@ function parseState(value: string): ArticleState {
       typeof parsed.saved !== 'boolean' ||
       typeof parsed.hidden !== 'boolean' ||
       typeof parsed.thumbsUp !== 'boolean' ||
+      (parsed.boosted !== undefined && typeof parsed.boosted !== 'boolean') ||
       typeof parsed.thumbsDown !== 'boolean' ||
       typeof parsed.rejected !== 'boolean' ||
       typeof parsed.stateVersion !== 'number'
@@ -626,6 +643,7 @@ function parseState(value: string): ArticleState {
       hidden: parsed.hidden,
       hiddenAt: parsed.hiddenAt ?? null,
       thumbsUp: parsed.thumbsUp,
+      boosted: parsed.boosted ?? false,
       thumbsDown: parsed.thumbsDown,
       rejected: parsed.rejected,
       rejectedAt: parsed.rejectedAt ?? null,
@@ -812,7 +830,7 @@ function batchUpdateArticles(
   ) {
     const chunk = updates.slice(offset, offset + ARTICLE_UPDATE_CHUNK_SIZE);
     const valuesSql = chunk
-      .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .join(', ');
     const params: Array<string | number | null> = [];
     for (const item of chunk) {
@@ -825,6 +843,7 @@ function batchUpdateArticles(
         item.state.hidden ? 1 : 0,
         item.state.hiddenAt,
         item.state.thumbsUp ? 1 : 0,
+        item.state.boosted ? 1 : 0,
         item.state.thumbsDown ? 1 : 0,
         item.state.rejected ? 1 : 0,
         item.state.rejectedAt,
@@ -835,7 +854,7 @@ function batchUpdateArticles(
     db.prepare(
       `WITH state_updates(
          id, read, read_at, saved, saved_at, hidden, hidden_at,
-         thumbs_up, thumbs_down, rejected, rejected_at, clear_cleared_at
+         thumbs_up, boosted, thumbs_down, rejected, rejected_at, clear_cleared_at
        ) AS (
          VALUES ${valuesSql}
        )
@@ -847,6 +866,7 @@ function batchUpdateArticles(
          hidden = state_updates.hidden,
          hidden_at = state_updates.hidden_at,
          thumbs_up = state_updates.thumbs_up,
+         boosted = state_updates.boosted,
          thumbs_down = state_updates.thumbs_down,
          rejected = state_updates.rejected,
          rejected_at = state_updates.rejected_at,
@@ -1068,12 +1088,12 @@ export function applyArticleState(
       // A model or hide-on-open may already have set hidden=1. A user's
       // explicit Hide still needs a reversible state change so its preference
       // delta and heuristic penalty are recorded independently.
-      if (
-        input.action === 'hide' &&
-        before.hidden &&
-        !explicitlyHiddenIds.has(articleId)
-      ) {
-        next.hiddenAt = Math.max(stateTimestamp, (before.hiddenAt ?? 0) + 1);
+      if (input.action === 'hide' && before.hidden) {
+        if (explicitlyHiddenIds.has(articleId) || before.rejected) {
+          next.hiddenAt = before.hiddenAt;
+        } else {
+          next.hiddenAt = Math.max(stateTimestamp, (before.hiddenAt ?? 0) + 1);
+        }
       }
       const changed = !sameState(before, next);
       return { articleId, before, next, changed };
@@ -1275,7 +1295,10 @@ export function applyArticleState(
             patchActions.push('save');
           if (change.before.read && !change.after.read)
             patchActions.push('read');
-          if (change.before.thumbsUp && !change.after.thumbsUp) {
+          if (
+            (change.before.thumbsUp && !change.after.thumbsUp) ||
+            (change.before.boosted && !change.after.boosted)
+          ) {
             patchActions.push('thumbs_up', 'boost');
           }
           if (
@@ -1455,6 +1478,7 @@ function restoreInteractionsUndoneByBatch(
     id: string;
     article_id: string;
     interaction_type: string;
+    timestamp: number;
     metadata: string | null;
     undo_op_id: string;
   }> = [];
@@ -1467,7 +1491,7 @@ function restoreInteractionsUndoneByBatch(
     const chunk = articleIds.slice(offset, offset + SELECT_IN_CHUNK_SIZE);
     const rows = db
       .prepare(
-        `SELECT id, article_id, interaction_type, metadata,
+        `SELECT id, article_id, interaction_type, timestamp, metadata,
                 COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undo_operation_id'), '') AS undo_op_id
          FROM user_interactions
          WHERE article_id IN (${chunk.map(() => '?').join(', ')})
@@ -1478,6 +1502,7 @@ function restoreInteractionsUndoneByBatch(
       id: string;
       article_id: string;
       interaction_type: string;
+      timestamp: number;
       metadata: string | null;
       undo_op_id: string;
     }>;
@@ -1501,28 +1526,33 @@ function restoreInteractionsUndoneByBatch(
     'thumbs_up',
     'boost',
   ]);
+  const parsedMetadataByIndex = matchedRows.map((row) =>
+    parseInteractionMetadata(row.metadata),
+  );
   const learnableIndices: number[] = [];
-  const learnableItems: Array<{ articleId: string; type: InteractionType }> =
-    [];
+  const restorableEvents: Array<{ deltas: unknown; timestamp: number }> = [];
   matchedRows.forEach((row, index) => {
     if (reversibleTypes.has(row.interaction_type as InteractionType)) {
       learnableIndices.push(index);
-      learnableItems.push({
-        articleId: row.article_id,
-        type: row.interaction_type as InteractionType,
+      restorableEvents.push({
+        deltas: parsedMetadataByIndex[index]?.preference_deltas,
+        timestamp: Number(row.timestamp),
       });
     }
   });
 
-  const { changedFeatureKeys, deltasByItem } =
-    updatePreferenceMemoryFromInteractions(learnableItems);
+  const { changedFeatureKeys, restoredDeltasByEvent } =
+    restorePreferenceMemoryDeltasBatch(restorableEvents);
   const deltasByRowIndex = new Map<number, unknown>();
   learnableIndices.forEach((rowIndex, itemIdx) => {
-    deltasByRowIndex.set(rowIndex, deltasByItem[itemIdx] || []);
+    const restored = restoredDeltasByEvent[itemIdx];
+    if (restored !== null) {
+      deltasByRowIndex.set(rowIndex, restored);
+    }
   });
 
   const metadataUpdates = matchedRows.map((row, index) => {
-    const metadata = parseInteractionMetadata(row.metadata);
+    const metadata = parsedMetadataByIndex[index] || {};
     delete metadata.undone_at;
     delete metadata.undo_operation_id;
     if (deltasByRowIndex.has(index)) {
@@ -2051,7 +2081,7 @@ export function listRecoveryArticles(
     WITH classified AS (
       SELECT a.id, a.title, a.url, a.feed_id, COALESCE(f.title, '') AS feed_title,
              a.read, a.read_at, a.saved, a.saved_at, a.hidden, a.hidden_at,
-             a.thumbs_up, a.thumbs_down, a.rejected, a.rejected_at, a.state_version,
+             a.thumbs_up, a.boosted, a.thumbs_down, a.rejected, a.rejected_at, a.state_version,
              COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) AS state_changed_at,
              ${buildRecoveryHideReasonExpression('a')} AS hide_reason
       FROM articles a
@@ -2124,7 +2154,7 @@ export function listRecoveryArticles(
       ${classifiedCte}
       SELECT id, title, url, feed_id, feed_title,
              read, read_at, saved, saved_at, hidden, hidden_at,
-             thumbs_up, thumbs_down, rejected, rejected_at, state_version,
+             thumbs_up, boosted, thumbs_down, rejected, rejected_at, state_version,
              state_changed_at, hide_reason
       FROM classified
       ${filterWhere}
