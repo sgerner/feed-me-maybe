@@ -103,6 +103,7 @@
     validateStreamOrigin,
     type ReaderQueuePagination,
   } from '#lib/reader-queue.ts';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
     isUnreadOnlyStream,
     shouldRemoveArticleFromStream,
@@ -2129,6 +2130,7 @@
   <div class="article-feed-grid">
     {#each articles as article, i (article.id)}
       {@const isPending = Boolean(pendingArticleIds[article.id])}
+      {@const isSaved = Boolean(savedOnly || article.saved)}
       {@const isRejectedCard = Boolean(article.thumbs_down || article.rejected)}
       {@const isHiddenOrRejected = Boolean(article.hidden || isRejectedCard)}
       {@const restoreAction: InteractionType = isRejectedCard
@@ -2344,40 +2346,38 @@
                 onpointerup={(e) => e.stopPropagation()}
                 onclick={(e) => e.stopPropagation()}
               >
-                <button
-                  type="button"
+                <ToggleButton
                   class="card-action-btn"
-                  class:card-action-btn-saved={Boolean(article.saved)}
+                  pressedClass="card-action-btn-saved"
                   disabled={isPending}
-                  aria-pressed={Boolean(article.saved)}
-                  aria-label="{savedOnly || article.saved
-                    ? 'Unsave'
-                    : 'Save'} {article.title}"
+                  pressed={isSaved}
+                  label="Save"
+                  accessibleLabel={`Save ${article.title}`}
+                  contextKey={article.title}
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
                     interact(article.id, 'save');
                   }}
-                  title={savedOnly || article.saved
-                    ? 'Remove from Saved (s)'
-                    : 'Save (s)'}
+                  title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.saved ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                    ><path
-                      d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                    /></svg
-                  >
-                  <span>{savedOnly || article.saved ? 'Unsave' : 'Save'}</span>
-                </button>
+                  {#snippet icon()}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={isSaved ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      /></svg
+                    >
+                  {/snippet}
+                </ToggleButton>
               </div>
               <div
                 role="presentation"
@@ -2399,8 +2399,7 @@
                     e.stopPropagation();
                     interact(article.id, 'boost');
                   }}
-                  aria-pressed={Boolean(article.thumbs_up)}
-                  aria-label="Keep and boost {article.title}"
+                  aria-label="Keep &amp; boost {article.title}"
                   title="Restore to feeds and strongly boost relevance"
                 >
                   <svg
@@ -2502,42 +2501,39 @@
                     <span>Hide</span>
                   </button>
                 {/if}
-                <button
-                  type="button"
+                <ToggleButton
                   class="card-action-btn"
-                  class:card-action-btn-saved={Boolean(article.saved)}
+                  pressedClass="card-action-btn-saved"
                   disabled={isPending}
-                  aria-pressed={Boolean(article.saved)}
-                  aria-label="{savedOnly || article.saved
-                    ? 'Unsave'
-                    : 'Save'} {article.title}"
+                  pressed={isSaved}
+                  label="Save"
+                  accessibleLabel={`Save ${article.title}`}
+                  labelClass="hidden md:inline"
+                  contextKey={article.title}
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
                     interact(article.id, 'save');
                   }}
-                  title={savedOnly || article.saved
-                    ? 'Remove from Saved (s)'
-                    : 'Save (s)'}
+                  title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.saved ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                    ><path
-                      d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                    /></svg
-                  >
-                  <span class="hidden md:inline"
-                    >{savedOnly || article.saved ? 'Unsave' : 'Save'}</span
-                  >
-                </button>
+                  {#snippet icon()}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={isSaved ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      /></svg
+                    >
+                  {/snippet}
+                </ToggleButton>
               </div>
               <div
                 role="presentation"
@@ -2547,10 +2543,9 @@
                 onpointerup={(e) => e.stopPropagation()}
                 onclick={(e) => e.stopPropagation()}
               >
-                <button
-                  type="button"
+                <ToggleButton
                   class="card-action-btn"
-                  class:card-action-btn-liked={Boolean(article.thumbs_up)}
+                  pressedClass="card-action-btn-liked"
                   disabled={isPending}
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
@@ -2558,26 +2553,30 @@
                     e.stopPropagation();
                     interact(article.id, 'thumbs_up');
                   }}
-                  aria-pressed={Boolean(article.thumbs_up)}
-                  aria-label="Like {article.title}"
+                  pressed={Boolean(article.thumbs_up)}
+                  label={`Like ${article.title}`}
+                  iconOnly
+                  contextKey={article.title}
                   title="Like article"
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.thumbs_up ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                  >
-                    <path d="M7 10v12" />
-                    <path
-                      d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
-                    />
-                  </svg>
-                </button>
+                  {#snippet icon()}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={article.thumbs_up ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                    >
+                      <path d="M7 10v12" />
+                      <path
+                        d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
+                      />
+                    </svg>
+                  {/snippet}
+                </ToggleButton>
                 <button
                   type="button"
                   class="card-action-btn"
@@ -2589,7 +2588,6 @@
                     e.stopPropagation();
                     interact(article.id, 'thumbs_down');
                   }}
-                  aria-pressed={isRejectedCard}
                   aria-label="Dislike and hide {article.title}"
                   title="Dislike and hide article"
                 >
@@ -2716,8 +2714,8 @@
                       type="button"
                       class="article-menu-item"
                       aria-label={article.read
-                        ? `Mark ${article.title} as unread`
-                        : `Mark ${article.title} as read`}
+                        ? `Mark as unread ${article.title}`
+                        : `Mark as read ${article.title}`}
                       title={article.read
                         ? 'Mark as unread (m)'
                         : 'Mark as read (m)'}
@@ -2842,7 +2840,7 @@
     user-select: none;
   }
 
-  .article-card button {
+  .article-card :global(button) {
     touch-action: manipulation;
   }
 
@@ -2894,7 +2892,7 @@
     .article-card,
     .article-card-image,
     .article-card-title,
-    .article-card button {
+    .article-card :global(button) {
       transition: none !important;
     }
   }
