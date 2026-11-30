@@ -1,7 +1,7 @@
 <script lang="ts">
   import { fade, fly } from 'svelte/transition';
-  import { onMount, tick, untrack } from 'svelte';
-  import { goto } from '$app/navigation';
+  import { getContext, onMount, tick, untrack } from 'svelte';
+  import { goto, refreshAll } from '$app/navigation';
   import {
     closeDisclosureMenu,
     disclosureMenu,
@@ -13,7 +13,9 @@
   import {
     canTriggerSingleKeyShortcut,
     getSingleKeyShortcutsEnabled,
-    isModalTargetOrOpen,
+    SHORTCUT_SHELL_CONTEXT_KEY,
+    type ShortcutKeyEvent,
+    type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     clampSpeechRate,
@@ -115,6 +117,9 @@
 
   const article = $derived(pageData.article);
   const mode = $derived(page.url.searchParams.get('mode') || 'app');
+  const shortcutShell = getContext<ShortcutShellContext | undefined>(
+    SHORTCUT_SHELL_CONTEXT_KEY,
+  );
 
   // Reactive interaction state
   let liked = $state(false);
@@ -587,8 +592,37 @@
     };
 
     main?.addEventListener('scroll', updateProgress, { passive: true });
+    const unregisterShortcuts = shortcutShell?.registerViewHandler({
+      onCloseMenu: (menu) => {
+        readerMoreOpen = false;
+        const focusWasInside =
+          typeof document !== 'undefined' &&
+          menu instanceof Element &&
+          menu.contains(document.activeElement);
+        closeDisclosureMenu(
+          menu instanceof Element ? menu : readerMoreSummaryEl,
+          {
+            focusSummary: false,
+            onOpenChange: (open) => {
+              readerMoreOpen = open;
+            },
+          },
+        );
+        if (focusWasInside) {
+          shortcutShell?.focusMainContent();
+        }
+      },
+      onEscape: (event) => {
+        if (lightboxOpen) return false;
+        event.preventDefault();
+        void goto(returnPath, { replace: true });
+        return true;
+      },
+      onShortcut: handleReaderShortcut,
+    });
 
     return () => {
+      unregisterShortcuts?.();
       main?.removeEventListener('scroll', updateProgress);
       loadFullTextController?.abort();
       loadFullTextController = null;
@@ -1041,13 +1075,19 @@
 
     const opener = lightboxPreviouslyFocused;
     lightboxPreviouslyFocused = null;
-    return attachFocusTrap({
+    const disposeTrap = attachFocusTrap({
       container: () => lightboxBackdropEl,
       initialFocus: 'container',
       initialFocusTiming: 'raf',
       previouslyFocused: opener,
       listenKeydown: false,
     });
+    document.addEventListener('keydown', handleLightboxKeydown);
+
+    return () => {
+      document.removeEventListener('keydown', handleLightboxKeydown);
+      disposeTrap();
+    };
   });
 
   $effect(() => {
@@ -1312,41 +1352,27 @@
   }
 
   function handleLightboxKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented) return;
+    if (event.defaultPrevented || !lightboxOpen) return;
 
-    if (lightboxOpen) {
-      if (
-        !handleFocusTrapKeydown(event, {
-          container: lightboxBackdropEl,
-          onEscape: closeLightbox,
-          wrapContainerBackward: true,
-          wrapContainerForward: false,
-        })
-      ) {
-        if (event.key === 'ArrowLeft') {
-          event.preventDefault();
-          goToLightboxImage(-1);
-        } else if (event.key === 'ArrowRight') {
-          event.preventDefault();
-          goToLightboxImage(1);
-        }
-      }
-      return;
-    }
-
-    const openMenu = document.querySelector<HTMLDetailsElement>(
-      '[data-reader-more][open]',
-    );
     if (
-      event.key === 'Escape' &&
-      openMenu &&
-      !isModalTargetOrOpen(event.target)
+      !handleFocusTrapKeydown(event, {
+        container: lightboxBackdropEl,
+        onEscape: closeLightbox,
+        wrapContainerBackward: true,
+        wrapContainerForward: false,
+      })
     ) {
-      event.preventDefault();
-      closeReaderMore();
-      return;
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        goToLightboxImage(-1);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        goToLightboxImage(1);
+      }
     }
+  }
 
+  function handleReaderShortcut(event: ShortcutKeyEvent): boolean {
     const speechAction = resolveReaderSpeechShortcut(event, {
       isReaderMode,
       lightboxOpen,
@@ -1362,13 +1388,13 @@
       else if (speechAction === 'rate-up') adjustSpeechRate(SPEECH_RATE_STEP);
       else if (speechAction === 'skip-prev') skipSpeechBlock(-1);
       else if (speechAction === 'skip-next') skipSpeechBlock(1);
-      return;
+      return true;
     }
 
-    if (!canTriggerSingleKeyShortcut(event)) return;
+    if (!canTriggerSingleKeyShortcut(event)) return false;
 
     if (
-      shouldToggleReaderOutline(event, {
+      shouldToggleReaderOutline(event as KeyboardEvent, {
         singleKeyShortcutsEnabled: getSingleKeyShortcutsEnabled(),
         lightboxOpen,
         isReaderMode,
@@ -1377,63 +1403,76 @@
     ) {
       event.preventDefault();
       outlineOpen = !outlineOpen;
-      return;
+      return true;
     }
 
-    const key = event.key.toLowerCase();
-    if (key === 'u' || (event.key === 'Escape' && !event.shiftKey)) {
+    if (event.shiftKey) return false;
+
+    const key = event.key;
+    if (key === 'u') {
       event.preventDefault();
       void goto(returnPath, { replace: true });
-      return;
+      return true;
     }
     const destination = key === 'j' ? nextId : key === 'k' ? previousId : null;
     if (destination) {
       event.preventDefault();
-      void goto(readerHref(destination), { replace: true });
-      return;
+      shortcutShell?.focusMainContent();
+      void goto(readerHref(destination), { replace: true }).then(() => {
+        shortcutShell?.focusMainContent();
+      });
+      return true;
     }
     if (key === 'j' && !nextId && queueCanLoadMore(readerQueue)) {
       event.preventDefault();
+      shortcutShell?.focusMainContent();
       failedPrefetchKey = null;
-      void prefetchNextQueuePage().then(() => {
+      void prefetchNextQueuePage().then(async () => {
         if (nextId) {
-          void goto(readerHref(nextId), { replace: true });
+          await goto(readerHref(nextId), { replace: true });
+          shortcutShell?.focusMainContent();
         }
       });
-      return;
+      return true;
+    }
+    if (key === 'j' || key === 'k') {
+      event.preventDefault();
+      shortcutShell?.focusMainContent();
+      return true;
     }
     if (key === 'o') {
       event.preventDefault();
       window.open(sourceHref, '_blank', 'noopener,noreferrer');
-      return;
+      return true;
     }
     if (key === 'v') {
       event.preventDefault();
       window.open(publisherUrl, '_blank', 'noopener,noreferrer');
-      return;
+      return true;
     }
     if (key === 'c') {
-      if (discussionUrl) {
-        event.preventDefault();
-        window.open(discussionUrl, '_blank', 'noopener,noreferrer');
-      }
-      return;
+      if (!discussionUrl) return false;
+      event.preventDefault();
+      window.open(discussionUrl, '_blank', 'noopener,noreferrer');
+      return true;
     }
     if (key === 'd') {
       event.preventDefault();
       if (!isEmbeddedMode) void loadFullText();
-      return;
+      return true;
     }
     if (key === 'h' || key === 's' || key === 'm') {
       event.preventDefault();
       if (key === 'm') void toggleRead();
       else void interact(key === 'h' ? 'hide' : 'save');
-      return;
+      return true;
     }
     if ((key === 'l' || key === 'x') && !reactionsLocked) {
       event.preventDefault();
       void interact(key === 'l' ? 'thumbs_up' : 'thumbs_down');
+      return true;
     }
+    return false;
   }
 
   function closeReaderMore(): void {
@@ -1451,6 +1490,23 @@
     if (pendingAction) return;
 
     const targetArticleId = article.id;
+    const targetArticleSnapshot = {
+      id: article.id,
+      feed_id: article.feed_id,
+      url: article.url,
+      external_url: article.external_url,
+      comments_url: article.comments_url,
+      title: article.title,
+      summary: article.summary ?? '',
+      content: String(articleContent || article.content || ''),
+      image_url: article.image_url,
+      published_at: article.published_at,
+      fetched_at: article.fetched_at,
+      feed_title: article.feed_title,
+      feed_url: article.feed_url,
+      feed_site_url: article.feed_site_url,
+      feed_open_mode: article.feed_open_mode,
+    };
     const visibleArticleIds =
       type === 'thumbs_up' ||
       type === 'thumbs_down' ||
@@ -1521,7 +1577,7 @@
         action: actualType,
         scope: offlineScope(),
         visibleArticleIds,
-        onUndo: () => {
+        onUndo: async () => {
           if (article.id === targetArticleId) {
             liked = prevLiked;
             disliked = prevDisliked;
@@ -1534,16 +1590,19 @@
             targetArticleId,
             prevHidden || prevDisliked,
           );
-          void cacheReaderState(
+          void cacheArticles(offlineScope(), [
             {
+              ...targetArticleSnapshot,
               read: prevRead,
               saved: prevSaved,
               hidden: prevHidden,
-              thumbsUp: prevLiked,
-              thumbsDown: prevDisliked,
+              thumbs_up: prevLiked,
+              thumbs_down: prevDisliked,
             },
-            targetArticleId,
-          );
+          ]).catch(() => undefined);
+          if (shouldHide && !page.url.pathname.startsWith('/articles/')) {
+            await refreshAll();
+          }
         },
       });
 
@@ -1580,6 +1639,38 @@
           explicitlyHidden = false;
         }
         void cacheReaderState(state, targetArticleId);
+      } else if (result.mode === 'offline') {
+        void cacheArticles(offlineScope(), [
+          {
+            ...targetArticleSnapshot,
+            read,
+            saved,
+            hidden,
+            thumbs_up: liked,
+            thumbs_down: disliked,
+          },
+        ]).catch(() => undefined);
+      }
+
+      if (shouldHide && article.id === targetArticleId) {
+        closeDisclosureMenu(readerMoreSummaryEl, {
+          focusSummary: false,
+          onOpenChange: (open) => {
+            readerMoreOpen = open;
+          },
+        });
+        readerMoreOpen = false;
+        let destinationId = nextId;
+        if (!destinationId && queueCanLoadMore(readerQueue)) {
+          failedPrefetchKey = null;
+          await prefetchNextQueuePage();
+          destinationId = nextId;
+        }
+        const destinationHref = destinationId
+          ? readerHref(destinationId)
+          : returnPath;
+        pendingAction = null;
+        await goto(destinationHref, { replace: true }).catch(() => undefined);
       }
     } catch (err) {
       // Revert on failure
@@ -1819,8 +1910,6 @@
 <svelte:head>
   <title>{article.title} · Feed Me Maybe</title>
 </svelte:head>
-
-<svelte:window onkeydown={handleLightboxKeydown} />
 
 <div
   class={isEmbeddedMode
