@@ -10,8 +10,9 @@
   } from '#lib/client/triage.ts';
   import {
     canTriggerSingleKeyShortcut,
-    getSingleKeyShortcutsEnabled,
-    SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
+    SHORTCUT_SHELL_CONTEXT_KEY,
+    type ShortcutKeyEvent,
+    type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     cacheArticles,
@@ -200,7 +201,6 @@
   } | null>(null);
   let pendingArticleIds = $state<Record<string, boolean>>({});
   let focusedCardKey = $state<string | null>(null);
-  let singleKeyShortcutsEnabled = $state(true);
   let includedPagination = $state({ key: '', pages: 1 });
   let requestId = 0;
   let abortController: AbortController | null = null;
@@ -209,6 +209,9 @@
   const openCachedArticle = getContext<
     ((article: OfflineArticle) => Promise<void>) | undefined
   >('openCachedArticle');
+  const shortcutShell = getContext<ShortcutShellContext | undefined>(
+    SHORTCUT_SHELL_CONTEXT_KEY,
+  );
 
   function offlineScope(): string {
     return String(pageStore.data.userId || 'admin');
@@ -892,20 +895,20 @@
     return { element: cardElement, article, sectionIds };
   }
 
-  function handleDigestKeydown(event: KeyboardEvent): void {
-    const key = event.key.toLowerCase();
-    if (
-      !canTriggerSingleKeyShortcut(event, {
-        allowRepeat: key === 'j' || key === 'k',
-        enabled: singleKeyShortcutsEnabled,
-      })
-    ) {
-      return;
+  function handleDigestShortcut(event: ShortcutKeyEvent): boolean {
+    const allowRepeat =
+      !event.shiftKey && (event.key === 'j' || event.key === 'k');
+    if (!canTriggerSingleKeyShortcut(event, { allowRepeat })) {
+      return false;
+    }
+    if (event.shiftKey) {
+      return false;
     }
 
+    const key = event.key;
     if (key === 'j' || key === 'k') {
       const visibleCards = getVisibleDigestCardElements();
-      if (visibleCards.length === 0) return;
+      if (visibleCards.length === 0) return false;
       event.preventDefault();
       const activeEl = document.activeElement;
       const currentIndex = visibleCards.findIndex(
@@ -925,7 +928,7 @@
         .querySelector<HTMLElement>('[data-digest-primary-link]')
         ?.focus({ preventScroll: true });
       target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      return;
+      return true;
     }
 
     if (
@@ -938,42 +941,44 @@
       key !== 'l' &&
       key !== 'x'
     ) {
-      return;
+      return false;
     }
 
     const context = resolveFocusedCardContext();
-    if (!context) return;
+    if (!context) return false;
 
     event.preventDefault();
     focusedCardKey = context.element.dataset.digestCard ?? focusedCardKey;
 
     if (key === 'o') {
       void openArticleViaKeyboard(context.article, context.sectionIds);
-      return;
+      return true;
     }
     if (key === 'v') {
       window.open(context.article.url, '_blank', 'noopener,noreferrer');
-      return;
+      return true;
     }
     if (key === 's' || key === 'f') {
       void interactDigestArticle(context.article.id, 'save');
-      return;
+      return true;
     }
     if (key === 'm') {
       void interactDigestArticle(context.article.id, 'read');
-      return;
+      return true;
     }
     if (key === 'h') {
       void interactDigestArticle(context.article.id, 'hide');
-      return;
+      return true;
     }
     if (key === 'l') {
       void interactDigestArticle(context.article.id, 'thumbs_up');
-      return;
+      return true;
     }
     if (key === 'x') {
       void interactDigestArticle(context.article.id, 'thumbs_down');
+      return true;
     }
+    return false;
   }
 
   function filterByCluster(story: DigestStory) {
@@ -1168,14 +1173,9 @@
   }
 
   onMount(() => {
-    const syncShortcutPreference = () => {
-      singleKeyShortcutsEnabled = getSingleKeyShortcutsEnabled();
-    };
-    syncShortcutPreference();
-    window.addEventListener(
-      SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
-      syncShortcutPreference,
-    );
+    const unregisterShortcuts = shortcutShell?.registerViewHandler({
+      onShortcut: handleDigestShortcut,
+    });
 
     const currentQuery = parseUrlQueryParams(pageStore.url.searchParams);
     if (buildQueryKey(currentQuery) !== lastLoadedQueryKey) {
@@ -1183,11 +1183,8 @@
     }
 
     return () => {
+      unregisterShortcuts?.();
       abortController?.abort();
-      window.removeEventListener(
-        SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
-        syncShortcutPreference,
-      );
     };
   });
 
@@ -1337,8 +1334,6 @@
     );
   }
 </script>
-
-<svelte:window onkeydown={handleDigestKeydown} />
 
 <svelte:head>
   <title>Calm Daily Briefing · Feed Me Maybe</title>
