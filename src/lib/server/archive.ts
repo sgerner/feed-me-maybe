@@ -571,23 +571,12 @@ function extractMetaContentFromLower(
   return undefined;
 }
 
-function extractMetaContent(
+function extractImageFromLower(
   html: string,
-  property: string,
-): string | undefined {
-  const cleaned = stripHtmlComments(html);
-  return extractMetaContentFromLower(
-    cleaned,
-    toAsciiLowerCase(cleaned),
-    property,
-  );
-}
-
-function extractImageFromHtml(
-  html: string,
+  lowerHtml: string,
   pageUrl: string,
 ): string | undefined {
-  const image = extractMetaContent(html, 'og:image');
+  const image = extractMetaContentFromLower(html, lowerHtml, 'og:image');
   if (!image) return undefined;
   try {
     const parsed = new URL(image, pageUrl);
@@ -597,6 +586,14 @@ function extractImageFromHtml(
   } catch {
     return undefined;
   }
+}
+
+function extractImageFromHtml(
+  html: string,
+  pageUrl: string,
+): string | undefined {
+  const cleaned = stripHtmlComments(html);
+  return extractImageFromLower(cleaned, toAsciiLowerCase(cleaned), pageUrl);
 }
 
 function decodeHtmlEntities(value: string): string {
@@ -772,20 +769,18 @@ function extractLongestClosedTagOuterHtml(
   return bestEnd > bestStart ? html.slice(bestStart, bestEnd) : '';
 }
 
-function extractTitleFromHtml(html: string, fallback: string): string {
-  const cleaned = stripHtmlComments(html);
-  const lowerCleaned = toAsciiLowerCase(cleaned);
-  const ogTitle = extractMetaContentFromLower(
-    cleaned,
-    lowerCleaned,
-    'og:title',
-  );
+function extractTitleFromLower(
+  html: string,
+  lowerHtml: string,
+  fallback: string,
+): string {
+  const ogTitle = extractMetaContentFromLower(html, lowerHtml, 'og:title');
   if (ogTitle) return decodeHtmlEntities(ogTitle);
 
-  const titleRange = findFirstClosedTagInnerRange(lowerCleaned, 'title');
+  const titleRange = findFirstClosedTagInnerRange(lowerHtml, 'title');
   if (titleRange && titleRange.end > titleRange.start) {
     const parsedTitle = decodeHtmlEntities(
-      stripTags(cleaned.slice(titleRange.start, titleRange.end)),
+      stripTags(html.slice(titleRange.start, titleRange.end)),
     ).trim();
     return parsedTitle || fallback;
   }
@@ -793,31 +788,9 @@ function extractTitleFromHtml(html: string, fallback: string): string {
   return fallback;
 }
 
-function absolutizeUrls(html: string, baseUrl: string): string {
-  const attrRegex = /\b(href|src|poster)=("([^"]*)"|'([^']*)')/gi;
-  return html.replace(
-    attrRegex,
-    (_match, attrName, _value, doubleQuoted, singleQuoted) => {
-      const raw = (doubleQuoted || singleQuoted || '').trim();
-      if (
-        !raw ||
-        raw.startsWith('#') ||
-        raw.startsWith('mailto:') ||
-        raw.startsWith('tel:') ||
-        raw.startsWith('data:') ||
-        raw.startsWith('javascript:')
-      ) {
-        return `${attrName}="${raw}"`;
-      }
-
-      try {
-        const resolved = new URL(raw, baseUrl).toString();
-        return `${attrName}="${resolved}"`;
-      } catch {
-        return `${attrName}="${raw}"`;
-      }
-    },
-  );
+function extractTitleFromHtml(html: string, fallback: string): string {
+  const cleaned = stripHtmlComments(html);
+  return extractTitleFromLower(cleaned, toAsciiLowerCase(cleaned), fallback);
 }
 
 function extractCandidateHtml(html: string): string {
@@ -1207,7 +1180,13 @@ function validateSelectorList(
   return null;
 }
 
-export function validateCssSelector(
+type ParsedDocument = ReturnType<typeof parseHTML>['document'];
+
+const SELECTOR_PROBE_DOCUMENT: ParsedDocument = parseHTML(
+  '<div><article><p class="probe">ok</p></article></div>',
+).document;
+
+function normalizeCssSelectorSyntax(
   selector: string,
 ): CssSelectorValidationResult {
   const normalized = selector.trim().replace(/\s+/g, ' ');
@@ -1233,68 +1212,85 @@ export function validateCssSelector(
     return { valid: false, error: syntaxError };
   }
 
+  return { valid: true, normalized };
+}
+
+export function validateCssSelector(
+  selector: string,
+): CssSelectorValidationResult {
+  const syntaxResult = normalizeCssSelectorSyntax(selector);
+  if (!syntaxResult.valid || !syntaxResult.normalized) {
+    return syntaxResult;
+  }
+
   try {
-    const { document } = parseHTML(
-      '<div><article><p class="probe">ok</p></article></div>',
-    );
-    document.querySelectorAll(normalized);
+    SELECTOR_PROBE_DOCUMENT.querySelectorAll(syntaxResult.normalized);
   } catch {
     return { valid: false, error: 'Invalid CSS selector syntax' };
   }
 
-  return { valid: true, normalized };
+  return syntaxResult;
 }
 
 function normalizeContent(html: string, baseUrl: string): string {
-  return sanitizeContent(absolutizeUrls(html, baseUrl), baseUrl);
+  return sanitizeContent(html, baseUrl);
 }
 
-function deduplicateTopLevelElements<T extends Node>(elements: T[]): T[] {
-  return elements.filter(
-    (candidate, index) =>
-      !elements.some(
-        (other, otherIndex) =>
-          otherIndex !== index &&
-          typeof other.contains === 'function' &&
-          other.contains(candidate),
-      ),
-  );
+function filterTopLevelMatches<T extends { parentNode: unknown }>(
+  matches: T[],
+): T[] {
+  if (matches.length <= 1) return matches;
+  const matchSet = new Set<unknown>(matches);
+  return matches.filter((candidate) => {
+    let ancestor = candidate.parentNode;
+    while (ancestor) {
+      if (matchSet.has(ancestor)) {
+        return false;
+      }
+      ancestor = (ancestor as { parentNode?: unknown }).parentNode ?? null;
+    }
+    return true;
+  });
 }
 
 function stripRemovedElements(
-  document: Document,
+  document: ParsedDocument,
   removeSelector?: string | null,
 ): number {
   if (!removeSelector || !removeSelector.trim()) return 0;
   const validation = validateCssSelector(removeSelector);
   if (!validation.valid || !validation.normalized) return 0;
 
-  const matches = Array.from(document.querySelectorAll(validation.normalized));
-  const topLevel = deduplicateTopLevelElements(matches);
-  for (const element of topLevel) {
-    if (typeof element.remove === 'function') {
-      element.remove();
-    } else {
-      element.parentNode?.removeChild(element);
+  try {
+    const matches = Array.from(
+      document.querySelectorAll(validation.normalized),
+    );
+    const topLevel = filterTopLevelMatches(matches);
+    for (const element of topLevel) {
+      if (typeof element.remove === 'function') {
+        element.remove();
+      } else {
+        element.parentNode?.removeChild(element);
+      }
     }
+    return topLevel.length;
+  } catch {
+    return 0;
   }
-  return topLevel.length;
 }
 
-export function extractWithCssSelector(
-  html: string,
+function extractFromDocumentWithCssSelector(
+  document: ParsedDocument,
   pageUrl: string,
   cssSelector: string,
-  removeSelector?: string | null,
+  resolveTitle: () => string,
 ): { title: string; content: string } | null {
-  const validation = validateCssSelector(cssSelector);
+  const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
     return null;
   }
 
   try {
-    const { document } = parseHTML(html);
-    stripRemovedElements(document, removeSelector);
     const matches = Array.from(
       document.querySelectorAll(validation.normalized),
     );
@@ -1302,8 +1298,7 @@ export function extractWithCssSelector(
       return null;
     }
 
-    const topLevelMatches = deduplicateTopLevelElements(matches);
-
+    const topLevelMatches = filterTopLevelMatches(matches);
     const combinedHtml = topLevelMatches
       .map((element) => element.outerHTML || element.innerHTML || '')
       .filter(Boolean)
@@ -1313,17 +1308,55 @@ export function extractWithCssSelector(
     }
 
     const content = normalizeContent(combinedHtml, pageUrl);
-    if (
-      !content.trim() ||
-      isCloudflareChallenge(content) ||
-      isGarbageContent(content)
-    ) {
+    if (!content.trim() || isGarbageContent(content)) {
       return null;
     }
 
     return {
-      title: extractTitleFromHtml(html, ''),
+      title: resolveTitle(),
       content,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function extractWithCssSelector(
+  html: string,
+  pageUrl: string,
+  cssSelector: string,
+  removeSelector?: string | null,
+): { title: string; content: string } | null {
+  const validation = normalizeCssSelectorSyntax(cssSelector);
+  if (!validation.valid || !validation.normalized) {
+    return null;
+  }
+
+  try {
+    const { document } = parseHTML(html);
+    stripRemovedElements(document, removeSelector);
+    return extractFromDocumentWithCssSelector(
+      document,
+      pageUrl,
+      validation.normalized,
+      () => extractTitleFromHtml(html, ''),
+    );
+  } catch {
+    return null;
+  }
+}
+
+function extractFromDocumentWithReadability(
+  document: ParsedDocument,
+  pageUrl: string,
+): { title: string; content: string } | null {
+  try {
+    const reader = new Readability(document);
+    const article = reader.parse();
+    if (!article || !article.content) return null;
+    return {
+      title: article.title || '',
+      content: normalizeContent(article.content, pageUrl),
     };
   } catch {
     return null;
@@ -1338,13 +1371,7 @@ function extractWithReadability(
   try {
     const { document } = parseHTML(html);
     stripRemovedElements(document, removeSelector);
-    const reader = new Readability(document);
-    const article = reader.parse();
-    if (!article || !article.content) return null;
-    return {
-      title: article.title || '',
-      content: normalizeContent(article.content, pageUrl),
-    };
+    return extractFromDocumentWithReadability(document, pageUrl);
   } catch {
     return null;
   }
@@ -1378,21 +1405,30 @@ export function previewHtmlWithSelectors(
   const trimmedCss = options.cssSelector?.trim() || '';
   const trimmedRemove = options.removeSelector?.trim() || '';
 
-  let removedMatches: number;
+  let normalizedCss = '';
+  if (trimmedCss) {
+    const cssValidation = validateCssSelector(trimmedCss);
+    if (!cssValidation.valid) return null;
+    normalizedCss = cssValidation.normalized;
+  }
+
+  let document: ParsedDocument;
+  try {
+    ({ document } = parseHTML(html));
+  } catch {
+    return null;
+  }
+
+  const cleanedHtml = stripHtmlComments(html);
+  const lowerHtml = toAsciiLowerCase(cleanedHtml);
+  const removedMatches = stripRemovedElements(document, trimmedRemove);
   let selectorMatches = 0;
   let selectorContent: string | null = null;
 
-  try {
-    const { document } = parseHTML(html);
-    removedMatches = stripRemovedElements(document, trimmedRemove);
-
-    if (trimmedCss) {
-      const cssValidation = validateCssSelector(trimmedCss);
-      if (!cssValidation.valid) return null;
-      const matches = Array.from(
-        document.querySelectorAll(cssValidation.normalized),
-      );
-      const topLevelMatches = deduplicateTopLevelElements(matches);
+  if (normalizedCss) {
+    try {
+      const matches = Array.from(document.querySelectorAll(normalizedCss));
+      const topLevelMatches = filterTopLevelMatches(matches);
       selectorMatches = topLevelMatches.length;
 
       if (topLevelMatches.length > 0) {
@@ -1402,23 +1438,19 @@ export function previewHtmlWithSelectors(
           .join('\n');
         if (combinedHtml.trim()) {
           const normalized = normalizeContent(combinedHtml, pageUrl);
-          if (
-            normalized.trim() &&
-            !isCloudflareChallenge(normalized) &&
-            !isGarbageContent(normalized)
-          ) {
+          if (normalized.trim() && !isGarbageContent(normalized)) {
             selectorContent = normalized;
           }
         }
       }
+    } catch {
+      return null;
     }
-  } catch {
-    return null;
   }
 
   if (selectorContent !== null) {
     return {
-      title: extractTitleFromHtml(html, ''),
+      title: extractTitleFromLower(cleanedHtml, lowerHtml, ''),
       content: selectorContent,
       plainTextLength: stripHtml(selectorContent).length,
       selectorMatches,
@@ -1432,18 +1464,18 @@ export function previewHtmlWithSelectors(
     };
   }
 
-  const readability = extractWithReadability(html, pageUrl, trimmedRemove);
+  const readability = extractFromDocumentWithReadability(document, pageUrl);
   if (
     !readability ||
     !readability.content.trim() ||
-    isCloudflareChallenge(readability.content) ||
     isGarbageContent(readability.content)
   ) {
     return null;
   }
 
   return {
-    title: readability.title || extractTitleFromHtml(html, ''),
+    title:
+      readability.title || extractTitleFromLower(cleanedHtml, lowerHtml, ''),
     content: readability.content,
     plainTextLength: stripHtml(readability.content).length,
     selectorMatches,
@@ -1453,7 +1485,7 @@ export function previewHtmlWithSelectors(
       removed: removedMatches,
     },
     mode: 'readability',
-    usedFallback: Boolean(trimmedCss),
+    usedFallback: Boolean(normalizedCss),
   };
 }
 
@@ -1486,27 +1518,45 @@ export async function fetchPublisherArticle(
 ) {
   const page = await fetchPage(url, 12000, proxyBaseUrl);
   if (!page || isCloudflareChallenge(page.html)) return null;
+
+  let document: ParsedDocument;
+  try {
+    ({ document } = parseHTML(page.html));
+  } catch {
+    return null;
+  }
+
+  stripRemovedElements(document, removeSelector);
+
+  const cleanedHtml = stripHtmlComments(page.html);
+  const lowerHtml = toAsciiLowerCase(cleanedHtml);
+  const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, page.url);
   const trimmedSelector = cssSelector?.trim() || '';
-  const trimmedRemoveSelector = removeSelector?.trim() || undefined;
   const selectorParsed = trimmedSelector
-    ? extractWithCssSelector(
-        page.html,
+    ? extractFromDocumentWithCssSelector(
+        document,
         page.url,
         trimmedSelector,
-        trimmedRemoveSelector,
+        () => extractTitleFromLower(cleanedHtml, lowerHtml, ''),
       )
     : null;
-  const parsed =
-    selectorParsed ??
-    extractWithReadability(page.html, page.url, trimmedRemoveSelector);
+  if (selectorParsed) {
+    return { ...selectorParsed, imageUrl };
+  }
+
+  const readabilityParsed = extractFromDocumentWithReadability(
+    document,
+    page.url,
+  );
   if (
-    !parsed ||
-    isCloudflareChallenge(parsed.content) ||
-    isGarbageContent(parsed.content)
+    !readabilityParsed ||
+    !readabilityParsed.content.trim() ||
+    isGarbageContent(readabilityParsed.content)
   ) {
     return null;
   }
-  return { ...parsed, imageUrl: extractImageFromHtml(page.html, page.url) };
+
+  return { ...readabilityParsed, imageUrl };
 }
 
 function extractWithFallback(
