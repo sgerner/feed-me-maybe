@@ -67,6 +67,12 @@
       { key: 'v', description: 'Open publisher page in new tab' },
       { key: 'd', description: 'Fetch full article text' },
       { key: '[', description: 'Toggle table of contents' },
+      { key: 'p', description: 'Listen, pause, or resume speech' },
+      { key: 'Shift+P', description: 'Stop speech playback' },
+      { key: ',', description: 'Decrease speech speed' },
+      { key: '.', description: 'Increase speech speed' },
+      { key: '←', description: 'Previous spoken block' },
+      { key: '→', description: 'Next spoken block' },
       { key: 'h', description: 'Hide or restore this article' },
       { key: 's', description: 'Toggle saved for this article' },
       {
@@ -165,7 +171,7 @@
           >
           <span class="block text-xs leading-relaxed text-surface-300">
             Turn this off to disable single-key and g-chord navigation, search,
-            sync, outline, and article triage shortcuts.
+            sync, outline, speech, and article triage shortcuts.
           </span>
         </span>
       </label>

@@ -1,0 +1,441 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { parseHTML } from 'linkedom';
+import { describe, expect, it } from 'vitest';
+import { renderContent } from './format';
+import {
+  clampSpeechRate,
+  DEFAULT_SPEECH_RATE,
+  extractReaderSpeechBlocks,
+  findInitialSpeechBlockIndex,
+  formatSpeechRate,
+  isSpeechSkipIgnoredTarget,
+  MAX_SPEECH_CHUNK_LENGTH,
+  parseStoredSpeechRate,
+  resolveReaderSpeechShortcut,
+  splitTextIntoSpeechChunks,
+  type ReaderSpeechShortcutContext,
+} from './reader-tts';
+import type { DocumentLike } from './keyboard-shortcuts';
+
+describe('extractReaderSpeechBlocks', () => {
+  it('includes the article headline first followed by readable prose blocks', () => {
+    const { document } = parseHTML(
+      `<article>
+        <h1 id="article-title">Designing Calm Feed Readers</h1>
+        <div id="content">
+          <p>First paragraph of the essay.</p>
+          <h2> Core Principles </h2>
+          <p>Second paragraph with <code>inlineCode()</code> preserved.</p>
+          <p data-tts-ignore>No content available.</p>
+        </div>
+      </article>`,
+    );
+    const titleEl = document.getElementById('article-title');
+    const contentEl = document.getElementById('content');
+
+    const blocks = extractReaderSpeechBlocks(contentEl, {
+      title: '  Designing Calm   Feed Readers ',
+      titleElement: titleEl,
+    });
+
+    expect(
+      blocks.map((block) => ({ text: block.text, isTitle: block.isTitle })),
+    ).toEqual([
+      { text: 'Designing Calm Feed Readers', isTitle: true },
+      { text: 'First paragraph of the essay.', isTitle: false },
+      { text: 'Core Principles', isTitle: false },
+      {
+        text: 'Second paragraph with inlineCode() preserved.',
+        isTitle: false,
+      },
+    ]);
+    expect(blocks[0]?.element).toBe(titleEl);
+    expect(blocks[1]?.element?.tagName.toLowerCase()).toBe('p');
+  });
+
+  it('skips pre, table, svg, and footnote backlinks while preserving surrounding prose and nested lists', () => {
+    const rawHtml = `
+      <p>Claim supported by evidence<sup id="fnref:1"><a href="#fn:1">[1]</a></sup>.</p>
+      <pre><code>const secret = computeMatrix();\nconsole.log(secret);</code></pre>
+      <table>
+        <caption>Quarterly figures</caption>
+        <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+        <tbody><tr><td>Latency</td><td>12ms</td></tr></tbody>
+      </table>
+      <p>Icon label <svg><text>Hidden SVG Label</text></svg> continues cleanly.</p>
+      <ul>
+        <li>Outer bullet<ul><li>Nested bullet</li></ul></li>
+      </ul>
+      <ol>
+        <li id="fn:1">Primary source citation <a href="#fnref%3A1">↩</a></li>
+        <li id="fn:2">Secondary note <a href="#fnref:2">↩︎</a></li>
+      </ol>
+    `;
+    const sanitized = renderContent(rawHtml, 'https://example.com/post');
+    const { document } = parseHTML(`<div id="content">${sanitized}</div>`);
+    const contentEl = document.getElementById('content');
+
+    const blocks = extractReaderSpeechBlocks(contentEl, {
+      title: 'Research Notes',
+    });
+    const texts = blocks.map((b) => b.text);
+
+    expect(texts).toEqual([
+      'Research Notes',
+      'Claim supported by evidence[1].',
+      'Icon label continues cleanly.',
+      'Outer bullet',
+      'Nested bullet',
+      'Primary source citation',
+      'Secondary note',
+    ]);
+    expect(texts.join(' ')).not.toContain('computeMatrix');
+    expect(texts.join(' ')).not.toContain('Quarterly');
+    expect(texts.join(' ')).not.toContain('Latency');
+    expect(texts.join(' ')).not.toContain('Hidden SVG Label');
+    expect(texts.join(' ')).not.toContain('↩');
+  });
+
+  it('joins adjacent inline elements and line breaks with spaces without detaching punctuation', () => {
+    const { document } = parseHTML(
+      `<div id="content">
+        <p><span>Hello</span><span>world</span></p>
+        <p><strong>Part 1:</strong><em>Getting started</em></p>
+        <p>First line<br />Second line</p>
+        <p>Read <a href="https://example.com">this guide</a>, then continue.</p>
+      </div>`,
+    );
+    const contentEl = document.getElementById('content');
+
+    const texts = extractReaderSpeechBlocks(contentEl).map((b) => b.text);
+    expect(texts).toEqual([
+      'Hello world',
+      'Part 1: Getting started',
+      'First line Second line',
+      'Read this guide, then continue.',
+    ]);
+  });
+
+  it('splits oversized blocks on sentence boundaries under 1,800 characters and handles run-on fallbacks', () => {
+    const sentences = Array.from(
+      { length: 45 },
+      (_, idx) =>
+        `Sentence ${idx + 1} explains how chunked Web Speech utterances avoid browser truncation limits cleanly.`,
+    );
+    const paragraph = sentences.join(' ');
+    expect(paragraph.length).toBeGreaterThan(3600);
+
+    const { document } = parseHTML(
+      `<div id="content"><p id="long-p">${paragraph}</p></div>`,
+    );
+    const contentEl = document.getElementById('content');
+    const longP = document.getElementById('long-p');
+
+    const blocks = extractReaderSpeechBlocks(contentEl);
+    expect(blocks.length).toBeGreaterThanOrEqual(3);
+    for (const block of blocks) {
+      expect(block.text.length).toBeLessThan(MAX_SPEECH_CHUNK_LENGTH);
+      expect(block.text.endsWith('.')).toBe(true);
+      expect(block.element).toBe(longP);
+    }
+    expect(blocks.map((b) => b.text).join(' ')).toBe(paragraph);
+
+    // Run-on word list and unbroken token still stay strictly under 1,800 chars
+    const runOnWords = Array.from({ length: 500 }, (_, i) => `token${i}`).join(
+      ' ',
+    );
+    const wordChunks = splitTextIntoSpeechChunks(runOnWords);
+    expect(wordChunks.length).toBeGreaterThan(1);
+    for (const chunk of wordChunks) {
+      expect(chunk.length).toBeLessThan(MAX_SPEECH_CHUNK_LENGTH);
+    }
+
+    const unbroken = 'x'.repeat(4100);
+    const sliced = splitTextIntoSpeechChunks(unbroken);
+    expect(sliced.map((s) => s.length)).toEqual([1799, 1799, 502]);
+    expect(sliced.join('')).toBe(unbroken);
+  });
+});
+
+describe('findInitialSpeechBlockIndex', () => {
+  function attachRect(
+    el: HTMLElement,
+    rect: { top: number; bottom: number; height?: number; width?: number },
+  ) {
+    el.getBoundingClientRect = () =>
+      ({
+        top: rect.top,
+        bottom: rect.bottom,
+        left: 0,
+        right: 680,
+        width: rect.width ?? 680,
+        height: rect.height ?? rect.bottom - rect.top,
+        x: 0,
+        y: rect.top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+  }
+
+  it('starts at index 0 (headline) when #main-content is at the top, and selects the block near viewport center when scrolled', () => {
+    const { document } = parseHTML(
+      `<article>
+        <h1 id="title">Article Title</h1>
+        <div id="content">
+          <p id="p1">Intro paragraph.</p>
+          <p id="p2">${'Centered paragraph sentence. '.repeat(90)}</p>
+          <p id="p3">Following paragraph.</p>
+        </div>
+      </article>`,
+    );
+    const titleEl = document.getElementById('title')!;
+    const contentEl = document.getElementById('content')!;
+    const p1 = document.getElementById('p1')!;
+    const p2 = document.getElementById('p2')!;
+    const p3 = document.getElementById('p3')!;
+
+    const blocks = extractReaderSpeechBlocks(contentEl, {
+      title: 'Article Title',
+      titleElement: titleEl,
+    });
+    // p2 is > 1800 chars, so it spans multiple chunks
+    expect(blocks.filter((b) => b.element === p2).length).toBeGreaterThan(1);
+
+    // Unscrolled at top of #main-content: starts at title (index 0)
+    attachRect(titleEl, { top: 140, bottom: 190 });
+    attachRect(p1, { top: 220, bottom: 320 });
+    attachRect(p2, { top: 350, bottom: 540 });
+    attachRect(p3, { top: 570, bottom: 680 });
+
+    const unscrolledMain = {
+      scrollTop: 0,
+      clientHeight: 800,
+      getBoundingClientRect: () => ({ top: 0, bottom: 800, height: 800 }),
+    };
+    expect(findInitialSpeechBlockIndex(blocks, unscrolledMain)).toBe(0);
+
+    // Scrolled partway down: viewport center is 400 -> selects first chunk of p2
+    attachRect(titleEl, { top: -480, bottom: -430 });
+    attachRect(p1, { top: 80, bottom: 210 });
+    attachRect(p2, { top: 360, bottom: 560 });
+    attachRect(p3, { top: 590, bottom: 710 });
+
+    const scrolledMain = {
+      scrollTop: 620,
+      clientHeight: 800,
+      getBoundingClientRect: () => ({ top: 0, bottom: 800, height: 800 }),
+    };
+    const firstP2Index = blocks.findIndex((b) => b.element === p2);
+    expect(findInitialSpeechBlockIndex(blocks, scrolledMain)).toBe(
+      firstP2Index,
+    );
+  });
+});
+
+describe('speech rate persistence helpers', () => {
+  it('clamps, parses, and formats speech rates between 0.75x and 2x', () => {
+    expect(clampSpeechRate(0.4)).toBe(0.75);
+    expect(clampSpeechRate(2.8)).toBe(2);
+    expect(clampSpeechRate(1.25)).toBe(1.25);
+    expect(clampSpeechRate(Number.NaN)).toBe(DEFAULT_SPEECH_RATE);
+
+    expect(parseStoredSpeechRate(null)).toBe(1);
+    expect(parseStoredSpeechRate('')).toBe(1);
+    expect(parseStoredSpeechRate('invalid')).toBe(1);
+    expect(parseStoredSpeechRate('1.5')).toBe(1.5);
+    expect(parseStoredSpeechRate('0.2')).toBe(0.75);
+    expect(parseStoredSpeechRate('3.5')).toBe(2);
+
+    expect(formatSpeechRate(1)).toBe('1x');
+    expect(formatSpeechRate(1.25)).toBe('1.25x');
+    expect(formatSpeechRate(1.5)).toBe('1.5x');
+    expect(formatSpeechRate(2)).toBe('2x');
+  });
+});
+
+describe('resolveReaderSpeechShortcut and target guards', () => {
+  function makeEvent(
+    key: string,
+    overrides: Partial<{
+      shiftKey: boolean;
+      altKey: boolean;
+      ctrlKey: boolean;
+      metaKey: boolean;
+      isComposing: boolean;
+      repeat: boolean;
+      defaultPrevented: boolean;
+      target: unknown;
+    }> = {},
+  ) {
+    return {
+      key,
+      shiftKey: false,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      isComposing: false,
+      repeat: false,
+      defaultPrevented: false,
+      target: { tagName: 'DIV' },
+      ...overrides,
+    };
+  }
+
+  const cleanDoc: DocumentLike = {
+    activeElement: { tagName: 'BODY' },
+    querySelector: () => null,
+  };
+
+  const baseContext: ReaderSpeechShortcutContext = {
+    isReaderMode: true,
+    lightboxOpen: false,
+    speechState: 'speaking',
+    singleKeyShortcutsEnabled: true,
+    doc: cleanDoc,
+  };
+
+  it('maps p, Shift+P, comma, period, ArrowLeft, and ArrowRight according to playback state', () => {
+    expect(resolveReaderSpeechShortcut(makeEvent('p'), baseContext)).toBe(
+      'toggle',
+    );
+    expect(
+      resolveReaderSpeechShortcut(makeEvent('p'), {
+        ...baseContext,
+        speechState: 'idle',
+      }),
+    ).toBe('toggle');
+    expect(
+      resolveReaderSpeechShortcut(
+        makeEvent('P', { shiftKey: true }),
+        baseContext,
+      ),
+    ).toBe('stop');
+    expect(
+      resolveReaderSpeechShortcut(makeEvent('P', { shiftKey: true }), {
+        ...baseContext,
+        speechState: 'paused',
+      }),
+    ).toBe('stop');
+    expect(
+      resolveReaderSpeechShortcut(makeEvent('P', { shiftKey: true }), {
+        ...baseContext,
+        speechState: 'idle',
+      }),
+    ).toBeNull();
+
+    expect(resolveReaderSpeechShortcut(makeEvent(','), baseContext)).toBe(
+      'rate-down',
+    );
+    expect(resolveReaderSpeechShortcut(makeEvent('.'), baseContext)).toBe(
+      'rate-up',
+    );
+    expect(
+      resolveReaderSpeechShortcut(makeEvent('ArrowLeft'), baseContext),
+    ).toBe('skip-prev');
+    expect(
+      resolveReaderSpeechShortcut(makeEvent('ArrowRight'), baseContext),
+    ).toBe('skip-next');
+    expect(
+      resolveReaderSpeechShortcut(makeEvent('ArrowRight'), {
+        ...baseContext,
+        speechState: 'idle',
+      }),
+    ).toBeNull();
+  });
+
+  it('ignores ArrowLeft/ArrowRight when lightboxOpen is true or focus/target sits inside pre or table', () => {
+    const { document } = parseHTML(
+      `<div>
+        <pre id="code-block" tabindex="0"><code id="code-inner">x = 1</code></pre>
+        <table id="data-table"><tr><td><a id="table-link" href="#a">Cell</a></td></tr></table>
+      </div>`,
+    );
+    const preEl = document.getElementById('code-block')!;
+    const codeInner = document.getElementById('code-inner')!;
+    const tableLink = document.getElementById('table-link')!;
+
+    expect(isSpeechSkipIgnoredTarget(preEl)).toBe(true);
+    expect(isSpeechSkipIgnoredTarget(codeInner)).toBe(true);
+    expect(isSpeechSkipIgnoredTarget(tableLink)).toBe(true);
+
+    expect(
+      resolveReaderSpeechShortcut(makeEvent('ArrowRight'), {
+        ...baseContext,
+        lightboxOpen: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveReaderSpeechShortcut(
+        makeEvent('ArrowLeft', { target: codeInner }),
+        baseContext,
+      ),
+    ).toBeNull();
+    expect(
+      resolveReaderSpeechShortcut(makeEvent('ArrowRight'), {
+        ...baseContext,
+        doc: {
+          activeElement: tableLink,
+          querySelector: () => null,
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it('blocks shortcuts on editable inputs, modals, open menus, modifiers, non-reader mode, and disabled single-key preference', () => {
+    expect(
+      resolveReaderSpeechShortcut(
+        makeEvent('p', { target: { tagName: 'INPUT' } }),
+        baseContext,
+      ),
+    ).toBeNull();
+    expect(
+      resolveReaderSpeechShortcut(
+        makeEvent('p', { ctrlKey: true }),
+        baseContext,
+      ),
+    ).toBeNull();
+    expect(
+      resolveReaderSpeechShortcut(
+        makeEvent('ArrowLeft', { altKey: true }),
+        baseContext,
+      ),
+    ).toBeNull();
+    expect(
+      resolveReaderSpeechShortcut(makeEvent('p'), {
+        ...baseContext,
+        isReaderMode: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolveReaderSpeechShortcut(makeEvent('p'), {
+        ...baseContext,
+        singleKeyShortcutsEnabled: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolveReaderSpeechShortcut(makeEvent('.'), {
+        ...baseContext,
+        doc: {
+          activeElement: { tagName: 'BODY' },
+          querySelector: (selector: string) =>
+            selector.includes('dialog[open]') ? { tagName: 'DIALOG' } : null,
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it('styles [data-tts-active="true"] in app.css and documents speech shortcuts in KeyboardShortcuts.svelte', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+    expect(css).toMatch(/\.prose-glass \[data-tts-active=['"]true['"]\]/);
+
+    const shortcutsModal = readFileSync(
+      resolve(process.cwd(), 'src/lib/components/KeyboardShortcuts.svelte'),
+      'utf8',
+    );
+    expect(shortcutsModal).toContain("key: 'p'");
+    expect(shortcutsModal).toContain("key: 'Shift+P'");
+    expect(shortcutsModal).toContain("key: ','");
+    expect(shortcutsModal).toContain("key: '.'");
+    expect(shortcutsModal).toContain('speech, and article triage shortcuts');
+  });
+});
