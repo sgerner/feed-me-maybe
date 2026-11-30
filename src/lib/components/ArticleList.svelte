@@ -76,8 +76,9 @@
   } from '#lib/client/triage.ts';
   import {
     canTriggerSingleKeyShortcut,
-    getSingleKeyShortcutsEnabled,
-    SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
+    SHORTCUT_SHELL_CONTEXT_KEY,
+    type ShortcutKeyEvent,
+    type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     clampCardSwipeOffset,
@@ -189,6 +190,9 @@
   const openCachedArticle =
     getContext<(article: OfflineArticle) => Promise<void>>('openCachedArticle');
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
+  const shortcutShell = getContext<ShortcutShellContext | undefined>(
+    SHORTCUT_SHELL_CONTEXT_KEY,
+  );
   const isUnreadOnlyView = $derived(
     isUnreadOnlyStream({
       unreadOnly,
@@ -327,39 +331,43 @@
     options: { forceTab?: boolean } = {},
   ) {
     const forceTab = Boolean(options.forceTab);
-    if (!forceTab && navigator.onLine === false && openCachedArticle) {
-      const nextReadArticle = article.read
-        ? article
-        : { ...article, read: true };
-      await openCachedArticle(nextReadArticle);
-      try {
-        if (!article.read) {
-          await enqueueOfflineMutation(offlineScope(), {
-            articleId: article.id,
-            type: 'read',
-          });
-          if (isUnreadOnlyView) {
-            const wasPresent = articles.some(
-              (item: Article) => item.id === article.id,
-            );
-            articles = articles.filter(
-              (item: Article) => item.id !== article.id,
-            );
-            if (wasPresent) {
-              if (liveOnlyArticleIds.has(article.id)) {
-                onLiveArticleVisibilityChanged?.(article.id, false);
-              } else {
-                onSnapshotCountDelta?.(-1);
+    if (navigator.onLine === false) {
+      if (openCachedArticle) {
+        const nextReadArticle = article.read
+          ? article
+          : { ...article, read: true };
+        await openCachedArticle(nextReadArticle);
+        try {
+          if (!article.read) {
+            await enqueueOfflineMutation(offlineScope(), {
+              articleId: article.id,
+              type: 'read',
+            });
+            if (isUnreadOnlyView) {
+              const wasPresent = articles.some(
+                (item: Article) => item.id === article.id,
+              );
+              articles = articles.filter(
+                (item: Article) => item.id !== article.id,
+              );
+              if (wasPresent) {
+                if (liveOnlyArticleIds.has(article.id)) {
+                  onLiveArticleVisibilityChanged?.(article.id, false);
+                } else {
+                  onSnapshotCountDelta?.(-1);
+                }
               }
+            } else {
+              articles = articles.map((item: Article) =>
+                item.id === article.id ? { ...item, read: true } : item,
+              );
             }
-          } else {
-            articles = articles.map((item: Article) =>
-              item.id === article.id ? { ...item, read: true } : item,
-            );
           }
+        } catch {
+          addToast('Could not queue this article as read', 'error');
         }
-      } catch {
-        addToast('Could not queue this article as read', 'error');
+      } else {
+        addToast('Could not open article offline', 'error');
       }
       return;
     }
@@ -588,9 +596,8 @@
   }
 
   let articleIds = $derived(articles.map((a: Article) => a.id));
-  let focusedIndex = $state(0);
+  let focusedIndex = $state(-1);
   let emptyState = $state<HTMLDivElement>();
-  let singleKeyShortcutsEnabled = true;
   let isBoostReview = $derived(feedbackMode === 'boost');
 
   type ScrollRestoreState = {
@@ -686,8 +693,10 @@
   });
 
   $effect(() => {
-    if (focusedIndex >= articleIds.length) {
-      focusedIndex = Math.max(0, articleIds.length - 1);
+    if (articleIds.length === 0) {
+      focusedIndex = -1;
+    } else if (focusedIndex >= articleIds.length) {
+      focusedIndex = articleIds.length - 1;
     }
   });
 
@@ -907,81 +916,131 @@
     }
   }
 
-  function handleKeydown(e: KeyboardEvent) {
-    const key = e.key.toLowerCase();
-    if (
-      !canTriggerSingleKeyShortcut(e, {
-        allowRepeat: key === 'j' || key === 'k',
-        enabled: singleKeyShortcutsEnabled,
-      })
-    ) {
-      return;
+  function syncFocusedIndexFromDom(): void {
+    const active =
+      typeof document !== 'undefined' &&
+      document.activeElement instanceof Element
+        ? document.activeElement
+        : null;
+    const cardEl = active?.closest<HTMLElement>('[data-article-id]');
+    const activeId = cardEl?.dataset.articleId;
+    if (!activeId) return;
+    const domIndex = articleIds.indexOf(activeId);
+    if (domIndex >= 0) {
+      focusedIndex = domIndex;
+    }
+  }
+
+  function handleCloseMenu(menu: unknown): void {
+    if (!(menu instanceof Element) || typeof document === 'undefined') return;
+    const active = document.activeElement;
+    const focusWasInside = Boolean(active && menu.contains(active));
+    closeDisclosureMenu(menu, { focusSummary: false });
+    overflowDismissalGuard.reset();
+    if (openOverflowArticleId !== null) {
+      openOverflowArticleId = null;
+      overflowMenuPlacements = {};
+    }
+    if (focusWasInside) {
+      menu
+        .closest('article')
+        ?.querySelector<HTMLElement>('a.article-card-link')
+        ?.focus({ preventScroll: true });
+    }
+  }
+
+  function handleShortcut(e: ShortcutKeyEvent): boolean {
+    const allowRepeat = !e.shiftKey && (e.key === 'j' || e.key === 'k');
+    if (!canTriggerSingleKeyShortcut(e, { allowRepeat })) {
+      return false;
+    }
+    if (e.shiftKey) {
+      return false;
     }
 
-    if (key === 'j' || key === 'k') {
+    syncFocusedIndexFromDom();
+
+    if (e.key === ' ') {
+      const targetEl =
+        e.target instanceof Element
+          ? e.target
+          : typeof document !== 'undefined' &&
+              document.activeElement instanceof Element
+            ? document.activeElement
+            : null;
+      const cardLink = targetEl?.closest('a.article-card-link');
+      const cardEl = cardLink?.closest<HTMLElement>('[data-article-id]');
+      const cardId = cardEl?.dataset.articleId;
+      const targetArticle = cardId
+        ? articles.find((item: Article) => item.id === cardId)
+        : undefined;
+      if (!targetArticle) return false;
       e.preventDefault();
-      const direction = key === 'j' ? 1 : -1;
-      focusedIndex = Math.max(
-        0,
-        Math.min(focusedIndex + direction, articleIds.length - 1),
-      );
+      void openArticle(targetArticle);
+      return true;
+    }
+
+    if (e.key === 'j' || e.key === 'k') {
+      if (articleIds.length === 0) return false;
+      e.preventDefault();
+      if (focusedIndex < 0) {
+        focusedIndex = 0;
+      } else {
+        const direction = e.key === 'j' ? 1 : -1;
+        focusedIndex = Math.max(
+          0,
+          Math.min(focusedIndex + direction, articleIds.length - 1),
+        );
+      }
       const card = document.getElementById(
         `article-${articleIds[focusedIndex]}`,
       );
       card?.querySelector('a')?.focus({ preventScroll: true });
       card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return;
+      return true;
     }
-    if (key === 'o') {
+
+    if (focusedIndex < 0 || !articles[focusedIndex]) {
+      return false;
+    }
+
+    const focusedArticle = articles[focusedIndex];
+    if (e.key === 'o') {
       e.preventDefault();
-      if (articles[focusedIndex]) void openArticle(articles[focusedIndex]);
-      return;
+      void openArticle(focusedArticle);
+      return true;
     }
-    if (key === 'v') {
+    if (e.key === 'v') {
       e.preventDefault();
-      if (articles[focusedIndex]) {
-        void openArticle(articles[focusedIndex], { forceTab: true });
-      }
-      return;
+      void openArticle(focusedArticle, { forceTab: true });
+      return true;
     }
-    if (key === 'h' && !savedOnly) {
+    if (e.key === 'h' && !savedOnly) {
       e.preventDefault();
-      if (articleIds[focusedIndex]) {
-        void interact(articleIds[focusedIndex], 'hide');
-      }
-      return;
+      void interact(focusedArticle.id, 'hide');
+      return true;
     }
-    if (key === 's') {
+    if (e.key === 's') {
       e.preventDefault();
-      if (articleIds[focusedIndex]) {
-        void interact(articleIds[focusedIndex], 'save');
-      }
-      return;
+      void interact(focusedArticle.id, 'save');
+      return true;
     }
-    if (key === 'm') {
+    if (e.key === 'm') {
       e.preventDefault();
-      const focused = articles[focusedIndex];
-      if (focused) {
-        void interact(focused.id, focused.read ? 'unread' : 'read');
-      }
-      return;
+      void interact(focusedArticle.id, focusedArticle.read ? 'unread' : 'read');
+      return true;
     }
-    if (key === 'l') {
+    if (e.key === 'l') {
       e.preventDefault();
-      if (articleIds[focusedIndex]) {
-        void interact(
-          articleIds[focusedIndex],
-          isBoostReview ? 'boost' : 'thumbs_up',
-        );
-      }
-      return;
+      void interact(focusedArticle.id, isBoostReview ? 'boost' : 'thumbs_up');
+      return true;
     }
-    if (key === 'x' && !isBoostReview) {
+    if (e.key === 'x' && !isBoostReview) {
       e.preventDefault();
-      if (articleIds[focusedIndex]) {
-        void interact(articleIds[focusedIndex], 'thumbs_down');
-      }
+      void interact(focusedArticle.id, 'thumbs_down');
+      return true;
     }
+    return false;
   }
 
   async function shareArticle(article: Article) {
@@ -1444,15 +1503,7 @@
       if (liveUpdatesDisposed || requestPaginationKey !== buildPaginationKey())
         return;
 
-      const activeArticleId = articleIds[focusedIndex];
-      const preserveFocusedArticle =
-        focusedIndex > 0 ||
-        Boolean(
-          activeArticleId &&
-          document
-            .getElementById(`article-${activeArticleId}`)
-            ?.contains(document.activeElement),
-        );
+      const preserveFocusedArticle = focusedIndex >= 0;
       const merged = mergeLiveArticles({
         existingArticles: articles,
         incomingArticles: data.articles as Article[],
@@ -1579,16 +1630,10 @@
       handleOfflineArticleUpdated,
     );
 
-    const syncShortcutPreference = () => {
-      singleKeyShortcutsEnabled = getSingleKeyShortcutsEnabled();
-    };
-
-    syncShortcutPreference();
-    window.addEventListener(
-      SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
-      syncShortcutPreference,
-    );
-    window.addEventListener('keydown', handleKeydown);
+    const unregisterShortcuts = shortcutShell?.registerViewHandler({
+      onCloseMenu: handleCloseMenu,
+      onShortcut: handleShortcut,
+    });
     const onWindowPointerDown = (event: PointerEvent) => {
       const openMenus = Array.from(
         document.querySelectorAll<HTMLDetailsElement>(
@@ -1604,6 +1649,7 @@
           closeDisclosureMenu(menu, { focusSummary: false });
         }
         openOverflowArticleId = null;
+        overflowMenuPlacements = {};
       }
     };
     const onWindowPointerUp = () => {
@@ -1762,11 +1808,7 @@
         clearTimeout(liveArticleFetchTimer);
         liveArticleFetchTimer = null;
       }
-      window.removeEventListener(
-        SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
-        syncShortcutPreference,
-      );
-      window.removeEventListener('keydown', handleKeydown);
+      unregisterShortcuts?.();
       overflowDismissalGuard.reset();
       window.removeEventListener('pointerdown', onWindowPointerDown, true);
       window.removeEventListener('pointerup', onWindowPointerUp, true);
@@ -2054,7 +2096,9 @@
 
         <article
           id="article-{article.id}"
+          data-article-id={article.id}
           use:trackArticleVisibility={article.id}
+          onfocusin={() => (focusedIndex = i)}
           class="glass-card glass-card-hover article-card group relative flex min-h-[172px] flex-col overflow-visible p-0 md:min-h-[260px]"
           style="touch-action: pan-y; --swipe-offset: {swipeOffset}px;"
           class:article-swiping={activeSwipeId === article.id}
@@ -2153,18 +2197,6 @@
                   : undefined}
                 class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none"
                 onfocus={() => (focusedIndex = i)}
-                onkeydown={(event) => {
-                  if (
-                    event.key !== ' ' ||
-                    !canTriggerSingleKeyShortcut(event, {
-                      enabled: singleKeyShortcutsEnabled,
-                    })
-                  ) {
-                    return;
-                  }
-                  event.preventDefault();
-                  void openArticle(article);
-                }}
                 onauxclick={(e) => {
                   if (e.button === 1 && articleMode(article) !== 'tab') {
                     writeReaderQueue();
