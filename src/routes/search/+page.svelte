@@ -16,7 +16,6 @@
     isFocusWithin,
     restorePaginationFocus,
   } from '#lib/utils/focus.ts';
-  import { canTriggerSingleKeyShortcut } from '#lib/utils/keyboard-shortcuts.ts';
   import { invalidateReaderCounts } from '#lib/client/triage.ts';
   import {
     getCachedArticles,
@@ -929,24 +928,23 @@
       clearSavedSearchError();
     }
   });
+  $effect(() => {
+    const formEl = saveSearchFormEl;
+    if (!showSaveSearch || !formEl) return;
 
-  function handleSearchKeydown(event: KeyboardEvent) {
-    if (
-      event.key === 'Escape' &&
-      showSaveSearch &&
-      isFocusWithin(saveSearchFormEl)
-    ) {
-      event.preventDefault();
-      void dismissSaveSearchForm(saveSearchFormEl);
-      return;
-    }
-    if (event.key !== '/' || !canTriggerSingleKeyShortcut(event)) return;
-    event.preventDefault();
-    searchInputEl?.focus();
-  }
+    const handleFormKeydown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && isFocusWithin(formEl)) {
+        event.preventDefault();
+        void dismissSaveSearchForm(formEl);
+      }
+    };
+
+    formEl.addEventListener('keydown', handleFormKeydown);
+    return () => {
+      formEl.removeEventListener('keydown', handleFormKeydown);
+    };
+  });
 </script>
-
-<svelte:window onkeydown={handleSearchKeydown} />
 
 <svelte:head>
   <title>Search · Feed Me Maybe</title>
