@@ -3,6 +3,9 @@ import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig } from 'vite';
 import tailwindcss from '@tailwindcss/vite';
 import { withPwa } from '@vite-pwa/sveltekit';
+import { createBundledPackagesPlugins } from './scripts/bundled-packages.ts';
+
+const bundledPackages = createBundledPackagesPlugins();
 
 export default defineConfig({
   server: {
@@ -10,7 +13,7 @@ export default defineConfig({
     strictPort: false,
   },
   plugins: [
-    tailwindcss(),
+    bundledPackages.wrapTailwindPlugins(tailwindcss()),
     // withPwa runs sveltekit() itself so the PWA build can hook the adapter.
     withPwa(
       { preprocess: vitePreprocess(), adapter: adapter() },
@@ -134,10 +137,12 @@ export default defineConfig({
           // them keeps install/update downloads small and prevents oversized
           // screenshots from breaking service-worker generation.
           globIgnores: ['**/projects/**'],
+          plugins: () => [bundledPackages.serviceWorkerPlugin()],
         },
         // SSR/auth navigations are intentionally not given a generic fallback.
         // The custom worker owns only precaching and offline coordination.
       },
     ),
+    bundledPackages.svelteKitBuildPlugin(),
   ],
 });
