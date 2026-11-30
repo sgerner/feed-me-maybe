@@ -570,23 +570,12 @@ function extractMetaContentFromLower(
   return undefined;
 }
 
-function extractMetaContent(
+function extractImageFromLower(
   html: string,
-  property: string,
-): string | undefined {
-  const cleaned = stripHtmlComments(html);
-  return extractMetaContentFromLower(
-    cleaned,
-    toAsciiLowerCase(cleaned),
-    property,
-  );
-}
-
-function extractImageFromHtml(
-  html: string,
+  lowerHtml: string,
   pageUrl: string,
 ): string | undefined {
-  const image = extractMetaContent(html, 'og:image');
+  const image = extractMetaContentFromLower(html, lowerHtml, 'og:image');
   if (!image) return undefined;
   try {
     const parsed = new URL(image, pageUrl);
@@ -596,6 +585,14 @@ function extractImageFromHtml(
   } catch {
     return undefined;
   }
+}
+
+function extractImageFromHtml(
+  html: string,
+  pageUrl: string,
+): string | undefined {
+  const cleaned = stripHtmlComments(html);
+  return extractImageFromLower(cleaned, toAsciiLowerCase(cleaned), pageUrl);
 }
 
 function decodeHtmlEntities(value: string): string {
@@ -771,20 +768,18 @@ function extractLongestClosedTagOuterHtml(
   return bestEnd > bestStart ? html.slice(bestStart, bestEnd) : '';
 }
 
-function extractTitleFromHtml(html: string, fallback: string): string {
-  const cleaned = stripHtmlComments(html);
-  const lowerCleaned = toAsciiLowerCase(cleaned);
-  const ogTitle = extractMetaContentFromLower(
-    cleaned,
-    lowerCleaned,
-    'og:title',
-  );
+function extractTitleFromLower(
+  html: string,
+  lowerHtml: string,
+  fallback: string,
+): string {
+  const ogTitle = extractMetaContentFromLower(html, lowerHtml, 'og:title');
   if (ogTitle) return decodeHtmlEntities(ogTitle);
 
-  const titleRange = findFirstClosedTagInnerRange(lowerCleaned, 'title');
+  const titleRange = findFirstClosedTagInnerRange(lowerHtml, 'title');
   if (titleRange && titleRange.end > titleRange.start) {
     const parsedTitle = decodeHtmlEntities(
-      stripTags(cleaned.slice(titleRange.start, titleRange.end)),
+      stripTags(html.slice(titleRange.start, titleRange.end)),
     ).trim();
     return parsedTitle || fallback;
   }
@@ -792,31 +787,9 @@ function extractTitleFromHtml(html: string, fallback: string): string {
   return fallback;
 }
 
-function absolutizeUrls(html: string, baseUrl: string): string {
-  const attrRegex = /\b(href|src|poster)=("([^"]*)"|'([^']*)')/gi;
-  return html.replace(
-    attrRegex,
-    (_match, attrName, _value, doubleQuoted, singleQuoted) => {
-      const raw = (doubleQuoted || singleQuoted || '').trim();
-      if (
-        !raw ||
-        raw.startsWith('#') ||
-        raw.startsWith('mailto:') ||
-        raw.startsWith('tel:') ||
-        raw.startsWith('data:') ||
-        raw.startsWith('javascript:')
-      ) {
-        return `${attrName}="${raw}"`;
-      }
-
-      try {
-        const resolved = new URL(raw, baseUrl).toString();
-        return `${attrName}="${resolved}"`;
-      } catch {
-        return `${attrName}="${raw}"`;
-      }
-    },
-  );
+function extractTitleFromHtml(html: string, fallback: string): string {
+  const cleaned = stripHtmlComments(html);
+  return extractTitleFromLower(cleaned, toAsciiLowerCase(cleaned), fallback);
 }
 
 function extractCandidateHtml(html: string): string {
@@ -850,63 +823,93 @@ const MAX_CSS_SELECTOR_LENGTH = 500;
 export type CssSelectorValidationResult =
   { valid: true; normalized: string } | { valid: false; error: string };
 
-function splitTopLevelCommas(
-  input: string,
-): { parts: string[] } | { error: string } {
-  const parts: string[] = [];
-  let quote: '"' | "'" | null = null;
-  let bracketDepth = 0;
-  let parenDepth = 0;
-  let start = 0;
+function findClosingCssQuote(input: string, openQuoteIndex: number): number {
+  const quote = input[openQuoteIndex];
+  for (let i = openQuoteIndex + 1; i < input.length; i++) {
+    if (input[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (input[i] === quote) {
+      return i;
+    }
+  }
+  return -1;
+}
 
-  for (let i = 0; i < input.length; i++) {
+function scanCssUnquoted(
+  input: string,
+  startIndex: number,
+  onChar: (ch: string, index: number) => boolean | void,
+): { unclosedQuote: boolean } {
+  for (let i = startIndex; i < input.length; i++) {
     const ch = input[i];
     if (ch === '\\') {
       i++;
       continue;
     }
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
     if (ch === '"' || ch === "'") {
-      quote = ch;
+      const closeQuote = findClosingCssQuote(input, i);
+      if (closeQuote === -1) {
+        return { unclosedQuote: true };
+      }
+      i = closeQuote;
       continue;
     }
+    if (onChar(ch, i) === false) {
+      return { unclosedQuote: false };
+    }
+  }
+  return { unclosedQuote: false };
+}
+
+function splitTopLevelCommas(
+  input: string,
+): { parts: string[] } | { error: string } {
+  const parts: string[] = [];
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let start = 0;
+  let syntaxError: string | null = null;
+
+  const { unclosedQuote } = scanCssUnquoted(input, 0, (ch, i) => {
     if (ch === '[') {
       bracketDepth++;
-      continue;
+      return;
     }
     if (ch === ']') {
       bracketDepth--;
       if (bracketDepth < 0) {
-        return { error: 'Unbalanced square brackets in CSS selector' };
+        syntaxError = 'Unbalanced square brackets in CSS selector';
+        return false;
       }
-      continue;
+      return;
     }
     if (bracketDepth > 0) {
-      continue;
+      return;
     }
     if (ch === '(') {
       parenDepth++;
-      continue;
+      return;
     }
     if (ch === ')') {
       parenDepth--;
       if (parenDepth < 0) {
-        return { error: 'Unbalanced parentheses in CSS selector' };
+        syntaxError = 'Unbalanced parentheses in CSS selector';
+        return false;
       }
-      continue;
+      return;
     }
     if (ch === ',' && parenDepth === 0) {
       parts.push(input.slice(start, i));
       start = i + 1;
     }
-  }
+  });
 
-  if (quote) {
+  if (syntaxError) {
+    return { error: syntaxError };
+  }
+  if (unclosedQuote) {
     return { error: 'Unclosed string literal in CSS selector' };
   }
   if (bracketDepth !== 0) {
@@ -964,67 +967,45 @@ function consumeCssIdentifier(
 }
 
 function findMatchingBracket(input: string, openIndex: number): number {
-  let quote: '"' | "'" | null = null;
-  for (let i = openIndex + 1; i < input.length; i++) {
-    const ch = input[i];
-    if (ch === '\\') {
-      i++;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
+  let matchIndex = -1;
+  scanCssUnquoted(input, openIndex + 1, (ch, i) => {
     if (ch === ']') {
-      return i;
+      matchIndex = i;
+      return false;
     }
-  }
-  return -1;
+  });
+  return matchIndex;
 }
 
 function findMatchingParen(input: string, openIndex: number): number {
-  let quote: '"' | "'" | null = null;
   let bracketDepth = 0;
   let parenDepth = 1;
-  for (let i = openIndex + 1; i < input.length; i++) {
-    const ch = input[i];
-    if (ch === '\\') {
-      i++;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
+  let matchIndex = -1;
+  scanCssUnquoted(input, openIndex + 1, (ch, i) => {
     if (ch === '[') {
       bracketDepth++;
-      continue;
+      return;
     }
     if (ch === ']' && bracketDepth > 0) {
       bracketDepth--;
-      continue;
+      return;
     }
     if (bracketDepth > 0) {
-      continue;
+      return;
     }
     if (ch === '(') {
       parenDepth++;
-      continue;
+      return;
     }
     if (ch === ')') {
       parenDepth--;
-      if (parenDepth === 0) return i;
+      if (parenDepth === 0) {
+        matchIndex = i;
+        return false;
+      }
     }
-  }
-  return -1;
+  });
+  return matchIndex;
 }
 
 function validateAttributeSelector(inner: string): string | null {
@@ -1046,22 +1027,11 @@ function validateAttributeSelector(inner: string): string | null {
   if (i >= trimmed.length) return 'Missing attribute value in CSS selector';
 
   if (trimmed[i] === '"' || trimmed[i] === "'") {
-    const quote = trimmed[i];
-    i++;
-    let closed = false;
-    while (i < trimmed.length) {
-      if (trimmed[i] === '\\') {
-        i += 2;
-        continue;
-      }
-      if (trimmed[i] === quote) {
-        closed = true;
-        i++;
-        break;
-      }
-      i++;
+    const closeQuote = findClosingCssQuote(trimmed, i);
+    if (closeQuote === -1) {
+      return 'Unclosed attribute value quote in CSS selector';
     }
-    if (!closed) return 'Unclosed attribute value quote in CSS selector';
+    i = closeQuote + 1;
   } else {
     const valueStart = i;
     while (i < trimmed.length) {
@@ -1209,7 +1179,13 @@ function validateSelectorList(
   return null;
 }
 
-export function validateCssSelector(
+type ParsedDocument = ReturnType<typeof parseHTML>['document'];
+
+const SELECTOR_PROBE_DOCUMENT: ParsedDocument = parseHTML(
+  '<div><article><p class="probe">ok</p></article></div>',
+).document;
+
+function normalizeCssSelectorSyntax(
   selector: string,
 ): CssSelectorValidationResult {
   const normalized = selector.trim().replace(/\s+/g, ' ');
@@ -1235,34 +1211,59 @@ export function validateCssSelector(
     return { valid: false, error: syntaxError };
   }
 
+  return { valid: true, normalized };
+}
+
+export function validateCssSelector(
+  selector: string,
+): CssSelectorValidationResult {
+  const syntaxResult = normalizeCssSelectorSyntax(selector);
+  if (!syntaxResult.valid || !syntaxResult.normalized) {
+    return syntaxResult;
+  }
+
   try {
-    const { document } = parseHTML(
-      '<div><article><p class="probe">ok</p></article></div>',
-    );
-    document.querySelectorAll(normalized);
+    SELECTOR_PROBE_DOCUMENT.querySelectorAll(syntaxResult.normalized);
   } catch {
     return { valid: false, error: 'Invalid CSS selector syntax' };
   }
 
-  return { valid: true, normalized };
+  return syntaxResult;
 }
 
 function normalizeContent(html: string, baseUrl: string): string {
-  return sanitizeContent(absolutizeUrls(html, baseUrl), baseUrl);
+  return sanitizeContent(html, baseUrl);
 }
 
-export function extractWithCssSelector(
-  html: string,
+function filterTopLevelMatches<T extends { parentNode: unknown }>(
+  matches: T[],
+): T[] {
+  if (matches.length <= 1) return matches;
+  const matchSet = new Set<unknown>(matches);
+  return matches.filter((candidate) => {
+    let ancestor = candidate.parentNode;
+    while (ancestor) {
+      if (matchSet.has(ancestor)) {
+        return false;
+      }
+      ancestor = (ancestor as { parentNode?: unknown }).parentNode ?? null;
+    }
+    return true;
+  });
+}
+
+function extractFromDocumentWithCssSelector(
+  document: ParsedDocument,
   pageUrl: string,
   cssSelector: string,
+  resolveTitle: () => string,
 ): { title: string; content: string } | null {
-  const validation = validateCssSelector(cssSelector);
+  const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
     return null;
   }
 
   try {
-    const { document } = parseHTML(html);
     const matches = Array.from(
       document.querySelectorAll(validation.normalized),
     );
@@ -1270,16 +1271,7 @@ export function extractWithCssSelector(
       return null;
     }
 
-    const topLevelMatches = matches.filter(
-      (candidate, index) =>
-        !matches.some(
-          (other, otherIndex) =>
-            otherIndex !== index &&
-            typeof other.contains === 'function' &&
-            other.contains(candidate),
-        ),
-    );
-
+    const topLevelMatches = filterTopLevelMatches(matches);
     const combinedHtml = topLevelMatches
       .map((element) => element.outerHTML || element.innerHTML || '')
       .filter(Boolean)
@@ -1289,16 +1281,12 @@ export function extractWithCssSelector(
     }
 
     const content = normalizeContent(combinedHtml, pageUrl);
-    if (
-      !content.trim() ||
-      isCloudflareChallenge(content) ||
-      isGarbageContent(content)
-    ) {
+    if (!content.trim() || isGarbageContent(content)) {
       return null;
     }
 
     return {
-      title: extractTitleFromHtml(html, ''),
+      title: resolveTitle(),
       content,
     };
   } catch {
@@ -1306,12 +1294,34 @@ export function extractWithCssSelector(
   }
 }
 
-function extractWithReadability(
+export function extractWithCssSelector(
   html: string,
+  pageUrl: string,
+  cssSelector: string,
+): { title: string; content: string } | null {
+  const validation = normalizeCssSelectorSyntax(cssSelector);
+  if (!validation.valid || !validation.normalized) {
+    return null;
+  }
+
+  try {
+    const { document } = parseHTML(html);
+    return extractFromDocumentWithCssSelector(
+      document,
+      pageUrl,
+      validation.normalized,
+      () => extractTitleFromHtml(html, ''),
+    );
+  } catch {
+    return null;
+  }
+}
+
+function extractFromDocumentWithReadability(
+  document: ParsedDocument,
   pageUrl: string,
 ): { title: string; content: string } | null {
   try {
-    const { document } = parseHTML(html);
     const reader = new Readability(document);
     const article = reader.parse();
     if (!article || !article.content) return null;
@@ -1324,6 +1334,18 @@ function extractWithReadability(
   }
 }
 
+function extractWithReadability(
+  html: string,
+  pageUrl: string,
+): { title: string; content: string } | null {
+  try {
+    const { document } = parseHTML(html);
+    return extractFromDocumentWithReadability(document, pageUrl);
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
@@ -1331,19 +1353,43 @@ export async function fetchPublisherArticle(
 ) {
   const page = await fetchPage(url, 12000, proxyBaseUrl);
   if (!page || isCloudflareChallenge(page.html)) return null;
+
+  let document: ParsedDocument;
+  try {
+    ({ document } = parseHTML(page.html));
+  } catch {
+    return null;
+  }
+
+  const cleanedHtml = stripHtmlComments(page.html);
+  const lowerHtml = toAsciiLowerCase(cleanedHtml);
+  const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, page.url);
   const trimmedSelector = cssSelector?.trim() || '';
   const selectorParsed = trimmedSelector
-    ? extractWithCssSelector(page.html, page.url, trimmedSelector)
+    ? extractFromDocumentWithCssSelector(
+        document,
+        page.url,
+        trimmedSelector,
+        () => extractTitleFromLower(cleanedHtml, lowerHtml, ''),
+      )
     : null;
-  const parsed = selectorParsed ?? extractWithReadability(page.html, page.url);
+  if (selectorParsed) {
+    return { ...selectorParsed, imageUrl };
+  }
+
+  const readabilityParsed = extractFromDocumentWithReadability(
+    document,
+    page.url,
+  );
   if (
-    !parsed ||
-    isCloudflareChallenge(parsed.content) ||
-    isGarbageContent(parsed.content)
+    !readabilityParsed ||
+    !readabilityParsed.content.trim() ||
+    isGarbageContent(readabilityParsed.content)
   ) {
     return null;
   }
-  return { ...parsed, imageUrl: extractImageFromHtml(page.html, page.url) };
+
+  return { ...readabilityParsed, imageUrl };
 }
 
 function extractWithFallback(
@@ -1389,13 +1435,16 @@ export function isGarbageContent(content: string): boolean {
   return false;
 }
 
-async function extractFromSnapshotPage(
+function extractFromSnapshotPage(
   html: string,
   pageUrl: string,
   fallbackTitle: string,
-): Promise<ArchivedArticle | null> {
+  useHtmlTitleFallback = true,
+): ArchivedArticle | null {
   if (isCloudflareChallenge(html)) return null;
-  const title = extractTitleFromHtml(html, fallbackTitle);
+  const readabilityFallbackTitle = useHtmlTitleFallback
+    ? extractTitleFromHtml(html, fallbackTitle)
+    : fallbackTitle;
   const imageUrl = extractImageFromHtml(html, pageUrl);
 
   // Try Readability first for clean extraction
@@ -1403,7 +1452,7 @@ async function extractFromSnapshotPage(
   if (readability?.content && !isGarbageContent(readability.content)) {
     return {
       archiveUrl: pageUrl,
-      title: readability.title || title,
+      title: readability.title || readabilityFallbackTitle,
       content: readability.content,
       imageUrl,
     };
@@ -1437,7 +1486,7 @@ async function tryArchiveMirror(
 
   // If it's a direct snapshot page, extract content immediately
   if (isArchiveSnapshotPage(searchPage.html)) {
-    const result = await extractFromSnapshotPage(
+    const result = extractFromSnapshotPage(
       searchPage.html,
       searchPage.url,
       fallbackTitle,
@@ -1476,7 +1525,7 @@ async function tryArchiveMirror(
       }
 
       if (isArchiveSnapshotPage(snapshotPage.html)) {
-        const result = await extractFromSnapshotPage(
+        const result = extractFromSnapshotPage(
           snapshotPage.html,
           snapshotPage.url,
           fallbackTitle,
@@ -1612,32 +1661,13 @@ export async function fetchArchivedArticle(
 
   // 3. Last resort: fetch original directly with Readability
   const originalPage = await fetchPage(originalUrl, 8_000, proxyBaseUrl);
-  if (originalPage && !isCloudflareChallenge(originalPage.html)) {
-    const readability = extractWithReadability(
-      originalPage.html,
-      originalPage.url,
-    );
-    if (readability?.content && !isGarbageContent(readability.content)) {
-      return {
-        archiveUrl: originalPage.url,
-        title: readability.title || fallbackTitle,
-        content: readability.content,
-        imageUrl: extractImageFromHtml(originalPage.html, originalPage.url),
-      };
-    }
-    const fallback = extractWithFallback(
+  if (originalPage) {
+    return extractFromSnapshotPage(
       originalPage.html,
       originalPage.url,
       fallbackTitle,
+      false,
     );
-    if (fallback && !isGarbageContent(fallback.content)) {
-      return {
-        archiveUrl: originalPage.url,
-        title: fallback.title,
-        content: fallback.content,
-        imageUrl: fallback.imageUrl,
-      };
-    }
   }
 
   return null;

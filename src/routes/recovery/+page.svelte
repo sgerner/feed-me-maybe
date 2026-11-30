@@ -4,9 +4,16 @@
   import { goto, invalidate } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import PaginationControl from '#lib/components/PaginationControl.svelte';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
+  import {
+    createFocusGuard,
+    findElementById,
+    focusElement,
+    restorePaginationFocus,
+  } from '#lib/utils/focus.ts';
   import {
     applyMutationToCachedArticle,
     enqueueOfflineMutation,
@@ -94,10 +101,13 @@
   let loading = $state(true);
   let loadingMore = $state(false);
   let errorMessage = $state('');
+  let loadMoreError = $state('');
   let statusAnnouncement = $state('');
   let restoring = $state<Record<string, boolean>>({});
   let batchRestoring = $state(false);
   let heading = $state<HTMLHeadingElement>();
+  let searchInputEl = $state<HTMLInputElement | null>(null);
+  let loadMoreButtonEl = $state<HTMLButtonElement | null>(null);
   let nextCursor = $state<string | null>(null);
   let offlineFallback = $state(false);
 
@@ -381,9 +391,17 @@
   }
 
   async function loadRecovery(
-    options: { append?: boolean; silent?: boolean } = {},
+    options: {
+      append?: boolean;
+      silent?: boolean;
+      trigger?: HTMLElement | null;
+    } = {},
   ) {
-    const { append = false, silent = false } = options;
+    const { append = false, silent = false, trigger } = options;
+    if (append && (!nextCursor || loadingMore || batchRestoring)) return;
+    const paginationGuard = append
+      ? createFocusGuard(trigger ?? loadMoreButtonEl)
+      : null;
     const sequence = ++requestSequence;
     activeController?.abort();
     const controller = new AbortController();
@@ -391,11 +409,16 @@
 
     if (append) {
       loadingMore = true;
-    } else if (!silent) {
-      loading = true;
-      statusAnnouncement = `Loading ${reasonFilterLabel(selectedReason).toLowerCase()} recovery articles.`;
+      loadMoreError = '';
+    } else {
+      loadingMore = false;
+      loadMoreError = '';
+      errorMessage = '';
+      if (!silent) {
+        loading = true;
+        statusAnnouncement = `Loading ${reasonFilterLabel(selectedReason).toLowerCase()} recovery articles.`;
+      }
     }
-    errorMessage = '';
 
     try {
       if (navigator.onLine === false && !append) {
@@ -421,7 +444,9 @@
       if (!response.ok) {
         const message = await responseErrorMessage(
           response,
-          'Recovery is unavailable right now.',
+          append
+            ? 'Could not load more recovery articles.'
+            : 'Recovery is unavailable right now.',
         );
         const httpError = new Error(message);
         (httpError as Error & { isHttpError?: boolean }).isHttpError = true;
@@ -438,9 +463,11 @@
 
       offlineFallback = false;
       const incoming = payload.articles || [];
+      let firstNewItemId: string | null = null;
       if (append) {
         const existingIds = new SvelteSet(articles.map((item) => item.id));
         const deduped = incoming.filter((item) => !existingIds.has(item.id));
+        firstNewItemId = deduped[0]?.id ?? null;
         articles = [...articles, ...deduped];
       } else {
         articles = incoming;
@@ -465,6 +492,18 @@
       if (!silent) {
         statusAnnouncement = buildLoadedAnnouncement(articles.length, false);
       }
+      if (append && paginationGuard) {
+        loadingMore = false;
+        await tick();
+        restorePaginationFocus({
+          guard: paginationGuard,
+          firstNewItemId,
+          lastItemId: articles[articles.length - 1]?.id ?? null,
+          resolveItemAnchor: (id) => findElementById(`recovery-title-${id}`),
+          paginationButton: () => loadMoreButtonEl,
+          fallbackTarget: () => searchInputEl ?? heading,
+        });
+      }
     } catch (error) {
       if (controller.signal.aborted || sequence !== requestSequence) return;
       const isHttpError = Boolean(
@@ -476,9 +515,25 @@
       if (!append && !isHttpError && (await loadCachedRecoveryFallback())) {
         return;
       }
-      errorMessage =
+      const message =
         error instanceof Error ? error.message : 'Recovery failed.';
-      statusAnnouncement = errorMessage;
+      if (append && paginationGuard) {
+        loadMoreError = message;
+        statusAnnouncement = '';
+        loadingMore = false;
+        await tick();
+        restorePaginationFocus({
+          guard: paginationGuard,
+          failed: true,
+          lastItemId: articles[articles.length - 1]?.id ?? null,
+          resolveItemAnchor: (id) => findElementById(`recovery-title-${id}`),
+          paginationButton: () => loadMoreButtonEl,
+          fallbackTarget: () => searchInputEl ?? heading,
+        });
+      } else {
+        errorMessage = message;
+        statusAnnouncement = errorMessage;
+      }
     } finally {
       if (sequence === requestSequence) {
         loading = false;
@@ -489,11 +544,18 @@
 
   function resetPaginationAndSelection() {
     nextCursor = null;
+    loadMoreError = '';
     selectedIds.clear();
   }
 
-  function handleReasonChange(nextReason: RecoveryReasonFilter) {
+  function handleReasonChange(
+    nextReason: RecoveryReasonFilter,
+    emptyStateTrigger?: HTMLElement | null,
+  ) {
     if (selectedReason === nextReason && !loading && !errorMessage) return;
+    const focusGuard = emptyStateTrigger
+      ? createFocusGuard(emptyStateTrigger)
+      : null;
     if (searchDebounceTimer) {
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
@@ -502,7 +564,16 @@
     selectedReason = nextReason;
     resetPaginationAndSelection();
     void syncUrlFilters();
-    void loadRecovery();
+    const reloadPromise = loadRecovery();
+    if (focusGuard) {
+      void (async () => {
+        await tick();
+        focusGuard.focusInterim(() => searchInputEl ?? heading);
+        await reloadPromise;
+        await tick();
+        focusGuard.restore([() => searchInputEl, () => heading]);
+      })();
+    }
   }
 
   function handleFeedChange(nextFeedId: string) {
@@ -542,12 +613,18 @@
     }, 250);
   }
 
-  function clearSearch() {
+  async function clearSearch(trigger?: HTMLElement | null) {
+    const focusGuard = trigger ? createFocusGuard(trigger) : null;
     searchInput = '';
     applySearchNow('');
+    await tick();
+    if (focusGuard ? focusGuard.shouldRestore() : true) {
+      focusElement(() => searchInputEl ?? findElementById('recovery-search'));
+    }
   }
 
-  function resetAllFilters() {
+  async function resetAllFilters(trigger?: HTMLElement | null) {
+    const focusGuard = trigger ? createFocusGuard(trigger) : null;
     if (searchDebounceTimer) {
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
@@ -558,7 +635,14 @@
     appliedQuery = '';
     resetPaginationAndSelection();
     void syncUrlFilters();
-    void loadRecovery();
+    const reloadPromise = loadRecovery();
+    if (focusGuard) {
+      await tick();
+      focusGuard.focusInterim(() => searchInputEl ?? heading);
+      await reloadPromise;
+      await tick();
+      focusGuard.restore([() => searchInputEl, () => heading]);
+    }
   }
 
   function toggleRowSelection(articleId: string) {
@@ -1054,6 +1138,7 @@
         </svg>
         <input
           id="recovery-search"
+          bind:this={searchInputEl}
           type="search"
           class="input glass-input h-11 w-full pl-10 {searchInput
             ? 'pr-24'
@@ -1067,7 +1152,7 @@
           <button
             type="button"
             class="btn preset-tonal absolute right-1.5 top-1.5 h-8 px-2.5 text-xs"
-            onclick={clearSearch}
+            onclick={(event) => void clearSearch(event.currentTarget)}
             aria-label="Clear recovery search"
           >
             Clear
@@ -1171,7 +1256,7 @@
           <button
             type="button"
             class="btn preset-tonal"
-            onclick={resetAllFilters}
+            onclick={(event) => void resetAllFilters(event.currentTarget)}
           >
             Reset filters
           </button>
@@ -1179,7 +1264,8 @@
             <button
               type="button"
               class="btn preset-filled-secondary-500"
-              onclick={() => handleReasonChange('hide_on_open')}
+              onclick={(event) =>
+                handleReasonChange('hide_on_open', event.currentTarget)}
             >
               Show hidden on open ({reasonCounts.hide_on_open})
             </button>
@@ -1190,7 +1276,8 @@
           <button
             type="button"
             class="btn preset-tonal"
-            onclick={() => handleReasonChange('hide_on_open')}
+            onclick={(event) =>
+              handleReasonChange('hide_on_open', event.currentTarget)}
           >
             Show hidden on open ({reasonCounts.hide_on_open})
           </button>
@@ -1341,16 +1428,16 @@
     </div>
 
     {#if nextCursor}
-      <div class="flex justify-center py-8">
-        <button
-          type="button"
-          class="btn preset-tonal"
-          disabled={loadingMore || batchRestoring}
-          onclick={() => void loadRecovery({ append: true })}
-        >
-          {loadingMore ? 'Loading…' : 'Load more'}
-        </button>
-      </div>
+      <PaginationControl
+        bind:buttonEl={loadMoreButtonEl}
+        label="Load more"
+        busyLabel="Loading…"
+        busyAnnouncement="Loading more recovery articles."
+        busy={loadingMore}
+        disabled={batchRestoring}
+        error={loadMoreError}
+        onActivate={(button) => loadRecovery({ append: true, trigger: button })}
+      />
     {/if}
   {/if}
 </div>
