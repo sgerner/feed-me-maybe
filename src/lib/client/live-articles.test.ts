@@ -95,4 +95,24 @@ describe('live article merging', () => {
     expect(result.addedAfterSnapshot).toEqual([]);
     expect(result.focusedIndex).toBe(0);
   });
+
+  it('keeps unset focusedIndex (-1) unset until focused, then anchors index 0 when focused', () => {
+    const unsetResult = mergeLiveArticles({
+      existingArticles: [{ id: 'a-0', fetched_at: 50 }],
+      incomingArticles: [{ id: 'a-1', fetched_at: 150 }],
+      snapshotAt: 100,
+      focusedIndex: -1,
+      preserveFocusedArticle: false,
+    });
+    expect(unsetResult.focusedIndex).toBe(-1);
+
+    const anchoredFirstCard = mergeLiveArticles({
+      existingArticles: [{ id: 'a-0', fetched_at: 50 }],
+      incomingArticles: [{ id: 'a-1', fetched_at: 150 }],
+      snapshotAt: 100,
+      focusedIndex: 0,
+      preserveFocusedArticle: true,
+    });
+    expect(anchoredFirstCard.focusedIndex).toBe(1);
+  });
 });
