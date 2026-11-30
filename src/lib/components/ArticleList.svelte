@@ -54,6 +54,18 @@
   import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
+    createOverflowMenuDismissalGuard,
+    getThumbnailKey,
+    hasSelectedText,
+    isBrokenThumbnailElement,
+    resolveCardBodyClickAction,
+    resolveOverflowMenuPlacement,
+    shouldPreventCardBodyMiddleMouseDown,
+    shouldShowCardThumbnail,
+    shouldStartCardSwipe,
+    type OverflowMenuPlacement,
+  } from '#lib/client/article-card.ts';
+  import {
     extractLiveArticleIds,
     mergeLiveArticles,
   } from '#lib/client/live-articles.ts';
@@ -67,6 +79,15 @@
     getSingleKeyShortcutsEnabled,
     SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
   } from '#lib/utils/keyboard-shortcuts.ts';
+  import {
+    clampCardSwipeOffset,
+    closeOpenOverflowMenus,
+    getCardSwipeIndicator,
+    resolveCardSwipeAction,
+    SWIPE_DIRECTION_RATIO,
+    SWIPE_INTENT_THRESHOLD,
+    type CardSwipeDirection,
+  } from '#lib/utils/article-card-ui.ts';
   import {
     cacheArticles,
     enqueueOfflineMutation,
@@ -882,7 +903,7 @@
       }
       return;
     }
-    if (key === 'h') {
+    if (key === 'h' && !savedOnly) {
       e.preventDefault();
       if (articleIds[focusedIndex]) {
         void interact(articleIds[focusedIndex], 'hide');
@@ -990,6 +1011,15 @@
   }
 
   function handleArticleLinkClick(event: MouseEvent, article: Article): void {
+    if (
+      event.detail > 0 &&
+      typeof window !== 'undefined' &&
+      hasSelectedText(window.getSelection?.())
+    ) {
+      event.preventDefault();
+      return;
+    }
+
     // Keep modified clicks and the context menu fully native so users can
     // still open an article in another tab or copy its link.
     if (
@@ -1012,6 +1042,189 @@
 
     event.preventDefault();
     void openArticle(article);
+  }
+
+  function handleCardBodyActivation(event: MouseEvent, article: Article): void {
+    const resolution = resolveCardBodyClickAction(event, {
+      selection:
+        typeof window !== 'undefined' &&
+        typeof window.getSelection === 'function'
+          ? window.getSelection()
+          : null,
+      now: Date.now(),
+      lastSwipeTime,
+      articleOpenMode: articleMode(article),
+    });
+
+    if (resolution.action === 'ignore') return;
+
+    event.preventDefault();
+    if (resolution.action === 'open-new-tab') {
+      if (resolution.writeQueue) {
+        writeReaderQueue();
+      }
+      window.open(articleHref(article), '_blank', 'noopener,noreferrer');
+      return;
+    }
+
+    void openArticle(article);
+  }
+
+  function bindCardBody(node: HTMLElement, initialArticle: Article) {
+    let currentArticle = initialArticle;
+
+    const onMouseDown = (event: MouseEvent) => {
+      if (shouldPreventCardBodyMiddleMouseDown(event)) {
+        event.preventDefault();
+      }
+    };
+    const onClick = (event: MouseEvent) => {
+      handleCardBodyActivation(event, currentArticle);
+    };
+    const onAuxClick = (event: MouseEvent) => {
+      handleCardBodyActivation(event, currentArticle);
+    };
+
+    node.addEventListener('mousedown', onMouseDown);
+    node.addEventListener('click', onClick);
+    node.addEventListener('auxclick', onAuxClick);
+
+    return {
+      update(nextArticle: Article) {
+        currentArticle = nextArticle;
+      },
+      destroy() {
+        node.removeEventListener('mousedown', onMouseDown);
+        node.removeEventListener('click', onClick);
+        node.removeEventListener('auxclick', onAuxClick);
+      },
+    };
+  }
+
+  let brokenThumbnails = new SvelteSet<string>();
+  let openOverflowArticleId = $state<string | null>(null);
+  let overflowMenuPlacements = $state<Record<string, OverflowMenuPlacement>>(
+    {},
+  );
+  let lastMenuPointerDownScrollTop: number | null = null;
+  let lastMenuPointerDownAt = 0;
+  const overflowDismissalGuard = createOverflowMenuDismissalGuard();
+
+  function markThumbnailBroken(
+    articleId: string,
+    imageUrl: string | null | undefined,
+  ): void {
+    const key = getThumbnailKey(articleId, imageUrl);
+    if (key) {
+      brokenThumbnails.add(key);
+    }
+  }
+
+  function monitorThumbnailImage(
+    node: HTMLImageElement,
+    params: { articleId: string; imageUrl: string },
+  ) {
+    let current = params;
+    if (isBrokenThumbnailElement(node)) {
+      markThumbnailBroken(current.articleId, current.imageUrl);
+    }
+    return {
+      update(next: { articleId: string; imageUrl: string }) {
+        current = next;
+        if (isBrokenThumbnailElement(node)) {
+          markThumbnailBroken(current.articleId, current.imageUrl);
+        }
+      },
+    };
+  }
+
+  function measureMobileNavHeight(containerBottom: number): number {
+    const nav = document.querySelector<HTMLElement>('.mobile-core-nav');
+    if (!nav) return 0;
+    const rect = nav.getBoundingClientRect();
+    if (rect.height <= 0 || rect.width <= 0) return 0;
+    const effectiveBottom = Math.min(window.innerHeight, containerBottom);
+    return Math.max(0, effectiveBottom - rect.top);
+  }
+
+  function computeOverflowPlacementForDetails(
+    details: HTMLDetailsElement,
+  ): OverflowMenuPlacement {
+    const summary = details.querySelector<HTMLElement>('summary');
+    const menu = details.querySelector<HTMLElement>('[role="group"]');
+    const mainContent =
+      document.getElementById('main-content') ??
+      scrollContainerEl ??
+      details.closest('main');
+    const triggerRect = (summary ?? details).getBoundingClientRect();
+    const fallbackMenuHeight =
+      savedOnly || window.innerWidth >= 768 ? 106 : 154;
+    const menuHeight =
+      menu?.getBoundingClientRect().height ||
+      menu?.offsetHeight ||
+      fallbackMenuHeight;
+    const mainRect = mainContent?.getBoundingClientRect();
+    const containerBottom = mainRect?.bottom ?? window.innerHeight;
+
+    return resolveOverflowMenuPlacement({
+      triggerTop: triggerRect.top,
+      triggerBottom: triggerRect.bottom,
+      menuHeight,
+      viewportHeight: window.innerHeight,
+      containerTop: mainRect?.top ?? 0,
+      containerBottom,
+      mobileNavHeight: measureMobileNavHeight(containerBottom),
+    });
+  }
+
+  function prepareOverflowPointerDown(
+    event: PointerEvent,
+    articleId: string,
+  ): void {
+    lastMenuPointerDownScrollTop = scrollContainerEl?.scrollTop ?? null;
+    lastMenuPointerDownAt = performance.now();
+    const details = event.currentTarget as HTMLDetailsElement | null;
+    if (!details || details.open) return;
+    const placement = computeOverflowPlacementForDetails(details);
+    if (overflowMenuPlacements[articleId] !== placement) {
+      overflowMenuPlacements = {
+        ...overflowMenuPlacements,
+        [articleId]: placement,
+      };
+    }
+  }
+
+  function handleOverflowToggle(event: Event, articleId: string): void {
+    const details = event.currentTarget as HTMLDetailsElement | null;
+    if (!details) return;
+
+    if (!details.open) {
+      if (openOverflowArticleId === articleId) {
+        openOverflowArticleId = null;
+      }
+      if (overflowMenuPlacements[articleId] !== undefined) {
+        const { [articleId]: _removed, ...rest } = overflowMenuPlacements;
+        overflowMenuPlacements = rest;
+      }
+      return;
+    }
+
+    closeOpenOverflowMenus(document, { except: details });
+    document
+      .querySelectorAll<HTMLDetailsElement>('[data-article-overflow][open]')
+      .forEach((other) => {
+        if (other !== details) {
+          closeDisclosureMenu(other, { focusSummary: false });
+        }
+      });
+
+    openOverflowArticleId = articleId;
+    const placement = computeOverflowPlacementForDetails(details);
+
+    overflowMenuPlacements = {
+      ...overflowMenuPlacements,
+      [articleId]: placement,
+    };
   }
 
   function buildArticlesUrl(options: {
@@ -1335,6 +1548,37 @@
       syncShortcutPreference,
     );
     window.addEventListener('keydown', handleKeydown);
+    const onWindowPointerDown = (event: PointerEvent) => {
+      const openMenus = Array.from(
+        document.querySelectorAll<HTMLDetailsElement>(
+          '[data-article-overflow][open]',
+        ),
+      );
+      const dismissed = overflowDismissalGuard.handlePointerDown(
+        event,
+        openMenus,
+      );
+      if (dismissed) {
+        for (const menu of openMenus) {
+          closeDisclosureMenu(menu, { focusSummary: false });
+        }
+        openOverflowArticleId = null;
+      }
+    };
+    const onWindowPointerUp = () => {
+      overflowDismissalGuard.handlePointerUp();
+    };
+    const onWindowPointerCancel = () => {
+      overflowDismissalGuard.handlePointerCancel();
+    };
+    const onWindowClickCapture = (event: MouseEvent) => {
+      overflowDismissalGuard.shouldSuppressClick(event);
+    };
+    window.addEventListener('pointerdown', onWindowPointerDown, true);
+    window.addEventListener('pointerup', onWindowPointerUp, true);
+    window.addEventListener('pointercancel', onWindowPointerCancel, true);
+    window.addEventListener('click', onWindowClickCapture, true);
+    window.addEventListener('auxclick', onWindowClickCapture, true);
     scrollContainerEl = document.querySelector('main');
 
     const isOfflineFallback =
@@ -1366,6 +1610,18 @@
     let scrollRaf = 0;
     const onScroll = () => {
       if (isRestoringScroll) return;
+      const isStalePreTapScroll =
+        lastMenuPointerDownScrollTop !== null &&
+        performance.now() - lastMenuPointerDownAt < 500 &&
+        scrollContainerEl?.scrollTop === lastMenuPointerDownScrollTop;
+      if (!isStalePreTapScroll) {
+        lastMenuPointerDownScrollTop = null;
+        closeOpenOverflowMenus(document, { isRestoringScroll });
+        if (openOverflowArticleId !== null) {
+          openOverflowArticleId = null;
+          overflowMenuPlacements = {};
+        }
+      }
       if (scrollRaf) return;
       scrollRaf = window.requestAnimationFrame(() => {
         scrollRaf = 0;
@@ -1470,6 +1726,12 @@
         syncShortcutPreference,
       );
       window.removeEventListener('keydown', handleKeydown);
+      overflowDismissalGuard.reset();
+      window.removeEventListener('pointerdown', onWindowPointerDown, true);
+      window.removeEventListener('pointerup', onWindowPointerUp, true);
+      window.removeEventListener('pointercancel', onWindowPointerCancel, true);
+      window.removeEventListener('click', onWindowClickCapture, true);
+      window.removeEventListener('auxclick', onWindowClickCapture, true);
       if (scrollContainerEl) {
         scrollContainerEl.removeEventListener('scroll', onScroll);
       }
@@ -1497,21 +1759,10 @@
   let lastSwipeTime = 0;
   let activeSwipeId = $state<string | null>(null);
   let activeSwipeOffset = $state(0);
-  let swipeDirection = $state<'none' | 'undecided' | 'horizontal' | 'vertical'>(
-    'none',
-  );
-
-  const SWIPE_INTENT_THRESHOLD = 10;
-  const SWIPE_DIRECTION_RATIO = 1.2;
-  const SWIPE_ACTION_THRESHOLD = 60;
-  const SWIPE_LONG_LEFT_THRESHOLD = 140;
+  let swipeDirection = $state<CardSwipeDirection>('none');
 
   function handlePointerDown(e: PointerEvent, articleId: string) {
-    if (
-      !e.isPrimary ||
-      (e.target instanceof Element &&
-        e.target.closest('button, summary, [data-article-overflow]'))
-    ) {
+    if (overflowDismissalGuard.isArmed() || !shouldStartCardSwipe(e)) {
       return;
     }
     touchStartX = e.clientX;
@@ -1554,11 +1805,16 @@
 
     if (swipeDirection !== 'horizontal') return;
 
-    if (isBoostReview && dx < 0) return;
+    const nextOffset = clampCardSwipeOffset(dx, {
+      savedOnly,
+      isBoostReview,
+    });
+    if (nextOffset === 0 && activeSwipeOffset === 0) return;
 
-    const nextOffset = Math.max(-180, Math.min(180, dx * 0.8));
     if (Math.abs(activeSwipeOffset - nextOffset) > 0.5) {
-      e.preventDefault();
+      if (nextOffset !== 0) {
+        e.preventDefault();
+      }
       activeSwipeOffset = nextOffset;
     }
   }
@@ -1576,17 +1832,16 @@
     activeSwipeId = null;
 
     let triggeredAction = false;
-    if (swipeDirection === 'horizontal' && Math.abs(dx) > Math.abs(dy)) {
-      if (!isBoostReview && dx < -SWIPE_LONG_LEFT_THRESHOLD) {
-        triggeredAction = true;
-        interact(articleId, 'thumbs_down');
-      } else if (!isBoostReview && dx < -SWIPE_ACTION_THRESHOLD) {
-        triggeredAction = true;
-        interact(articleId, 'hide');
-      } else if (dx > SWIPE_ACTION_THRESHOLD) {
-        triggeredAction = true;
-        interact(articleId, 'save');
-      }
+    const action = resolveCardSwipeAction({
+      dx,
+      dy,
+      swipeDirection,
+      savedOnly,
+      isBoostReview,
+    });
+    if (action) {
+      triggeredAction = true;
+      void interact(articleId, action);
     }
 
     if (triggeredAction) {
@@ -1692,26 +1947,31 @@
       {@const isPending = Boolean(pendingArticleIds[article.id])}
       {@const swipeOffset =
         activeSwipeId === article.id ? activeSwipeOffset : 0}
+      {@const swipeIndicator = getCardSwipeIndicator({
+        swipeOffset,
+        saved: article.saved,
+        savedOnly,
+        isBoostReview,
+      })}
       {@const articleDate = article.published_at || article.fetched_at}
       {@const highlightedSummary = getHighlightedExcerpt(article)}
       {@const formattedSummary =
         highlightedSummary ||
         (article.summary ? getFormattedSummary(article) : '')}
-      <div class="relative overflow-x-clip md:rounded-sm">
+      {@const overflowPlacement = overflowMenuPlacements[article.id] ?? 'up'}
+      {@const isOverflowOpen = openOverflowArticleId === article.id}
+      <div
+        class="article-card-wrapper relative overflow-x-clip md:rounded-sm"
+        class:z-30={isOverflowOpen}
+        class:overflow-visible={isOverflowOpen}
+      >
         <!-- Swipe Action Indicators -->
-        {#if swipeOffset !== 0}
+        {#if swipeIndicator}
           <div
             class="pointer-events-none absolute inset-0 z-0 transition-opacity duration-200"
-            style="background: {swipeOffset > 0
-              ? 'var(--color-success-500)'
-              : !isBoostReview && swipeOffset < 0
-                ? 'var(--color-error-500)'
-                : 'transparent'}; opacity: {Math.min(
-              Math.abs(swipeOffset) / 60,
-              0.8,
-            )};"
+            style="background: {swipeIndicator.background}; opacity: {swipeIndicator.opacity};"
           >
-            {#if swipeOffset > 0}
+            {#if swipeIndicator.direction === 'right'}
               <div class="flex h-full items-center justify-start px-6">
                 <div class="flex items-center gap-2 text-white font-bold">
                   <svg
@@ -1719,25 +1979,20 @@
                     width="20"
                     height="20"
                     viewBox="0 0 24 24"
-                    fill="currentColor"
+                    fill={swipeIndicator.willUnsave ? 'none' : 'currentColor'}
                     stroke="currentColor"
                     stroke-width="2"
                     ><path
                       d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
                     /></svg
                   >
-                  Save
+                  {swipeIndicator.label}
                 </div>
               </div>
-            {/if}
-            {#if !isBoostReview && swipeOffset < 0}
+            {:else}
               <div class="flex h-full items-center justify-end px-6">
                 <div class="flex items-center gap-2 text-white font-bold">
-                  {#if swipeOffset < -SWIPE_LONG_LEFT_THRESHOLD}
-                    Dislike + Hide
-                  {:else}
-                    Hide
-                  {/if}
+                  {swipeIndicator.label}
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
                     width="20"
@@ -1767,7 +2022,7 @@
           onpointerup={(e) => handlePointerUp(e, article.id)}
           onpointercancel={(e) => handlePointerCancel(e, article.id)}
         >
-          {#if article.image_url}
+          {#if article.image_url && shouldShowCardThumbnail(article, brokenThumbnails)}
             <div
               class="article-card-media pointer-events-none absolute inset-0 z-0 overflow-hidden bg-surface-950 md:rounded-[2px]"
             >
@@ -1778,13 +2033,20 @@
                 loading={i < 2 ? 'eager' : 'lazy'}
                 decoding="async"
                 fetchpriority={i < 2 ? 'high' : 'low'}
+                onerror={() =>
+                  markThumbnailBroken(article.id, article.image_url)}
+                use:monitorThumbnailImage={{
+                  articleId: article.id,
+                  imageUrl: article.image_url,
+                }}
               />
               <div class="article-card-scrim absolute inset-0"></div>
             </div>
           {/if}
 
           <div
-            class="relative z-10 flex flex-1 flex-col px-[var(--fmm-mobile-gutter)] pt-3.5 pb-2 md:p-5 md:px-5 md:pb-3.5"
+            use:bindCardBody={article}
+            class="article-card-body relative z-10 flex flex-1 cursor-pointer flex-col px-[var(--fmm-mobile-gutter)] pt-3.5 md:px-5 md:pt-5"
           >
             <div
               class="mb-2 flex flex-wrap items-center gap-2 text-xs"
@@ -1848,7 +2110,7 @@
                 rel={articleMode(article) === 'tab'
                   ? 'noopener noreferrer'
                   : undefined}
-                class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none after:absolute after:inset-0 after:z-10"
+                class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none"
                 onfocus={() => (focusedIndex = i)}
                 onkeydown={(event) => {
                   if (
@@ -1887,14 +2149,23 @@
                 {@html formattedSummary}
               </div>
             {/if}
+          </div>
 
-            <div
-              class="pointer-events-none relative z-20 mt-auto flex items-center justify-end gap-0.5 pt-2 md:gap-1 md:pt-4"
-            >
-              {#if isBoostReview}
+          <div
+            class="relative z-20 mt-auto flex items-center justify-end gap-0.5 px-[var(--fmm-mobile-gutter)] pt-2 pb-2 md:gap-1 md:px-5 md:pt-4 md:pb-3.5"
+          >
+            {#if isBoostReview}
+              <div
+                role="presentation"
+                data-card-action-cluster
+                class="mr-auto flex items-center"
+                onpointerdown={(e) => e.stopPropagation()}
+                onpointerup={(e) => e.stopPropagation()}
+                onclick={(e) => e.stopPropagation()}
+              >
                 <button
                   type="button"
-                  class="card-action-btn pointer-events-auto mr-auto"
+                  class="card-action-btn"
                   class:card-action-btn-saved={Boolean(article.saved)}
                   disabled={isPending}
                   aria-pressed={Boolean(article.saved)}
@@ -1928,9 +2199,18 @@
                   >
                   <span>{savedOnly || article.saved ? 'Unsave' : 'Save'}</span>
                 </button>
+              </div>
+              <div
+                role="presentation"
+                data-card-action-cluster
+                class="ml-auto flex items-center"
+                onpointerdown={(e) => e.stopPropagation()}
+                onpointerup={(e) => e.stopPropagation()}
+                onclick={(e) => e.stopPropagation()}
+              >
                 <button
                   type="button"
-                  class="pointer-events-auto ml-auto inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up
+                  class="inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up
                     ? 'border-primary-500/40 bg-primary-500/20 shadow-[0_0_0_1px_rgba(59,130,246,0.2)]'
                     : 'border-primary-500/20 bg-primary-500/10'}"
                   disabled={isPending}
@@ -1960,40 +2240,51 @@
                   </svg>
                   Keep &amp; boost
                 </button>
-              {:else}
-                <button
-                  type="button"
-                  class="card-action-btn card-action-desktop pointer-events-auto"
-                  disabled={isPending}
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    interact(article.id, 'hide');
-                  }}
-                  aria-label="Hide {article.title}"
-                  title="Hide article (h)"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    aria-hidden="true"
-                    ><path d="M3 6h18" /><path
-                      d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
-                    /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
+              </div>
+            {:else}
+              <div
+                role="presentation"
+                data-card-action-cluster
+                class="flex items-center gap-0.5 md:mr-auto md:gap-1"
+                onpointerdown={(e) => e.stopPropagation()}
+                onpointerup={(e) => e.stopPropagation()}
+                onclick={(e) => e.stopPropagation()}
+              >
+                {#if !savedOnly}
+                  <button
+                    type="button"
+                    class="card-action-btn card-action-desktop"
+                    disabled={isPending}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      interact(article.id, 'hide');
+                    }}
+                    aria-label="Hide {article.title}"
+                    title="Hide article (h)"
                   >
-                  <span>Hide</span>
-                </button>
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                      ><path d="M3 6h18" /><path
+                        d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+                      /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
+                    >
+                    <span>Hide</span>
+                  </button>
+                {/if}
                 <button
                   type="button"
-                  class="card-action-btn pointer-events-auto md:mr-auto"
+                  class="card-action-btn"
                   class:card-action-btn-saved={Boolean(article.saved)}
                   disabled={isPending}
                   aria-pressed={Boolean(article.saved)}
@@ -2029,9 +2320,18 @@
                     >{savedOnly || article.saved ? 'Unsave' : 'Save'}</span
                   >
                 </button>
+              </div>
+              <div
+                role="presentation"
+                data-card-action-cluster
+                class="flex items-center gap-0.5 md:gap-1"
+                onpointerdown={(e) => e.stopPropagation()}
+                onpointerup={(e) => e.stopPropagation()}
+                onclick={(e) => e.stopPropagation()}
+              >
                 <button
                   type="button"
-                  class="card-action-btn pointer-events-auto"
+                  class="card-action-btn"
                   class:card-action-btn-liked={Boolean(article.thumbs_up)}
                   disabled={isPending}
                   onpointerdown={(e) => e.stopPropagation()}
@@ -2062,7 +2362,7 @@
                 </button>
                 <button
                   type="button"
-                  class="card-action-btn pointer-events-auto"
+                  class="card-action-btn"
                   class:card-action-btn-disliked={Boolean(article.thumbs_down)}
                   disabled={isPending}
                   onpointerdown={(e) => e.stopPropagation()}
@@ -2092,10 +2392,18 @@
                   </svg>
                 </button>
                 <details
-                  class="pointer-events-auto relative"
+                  class="relative"
                   data-article-overflow
+                  onpointerdown={(e) =>
+                    prepareOverflowPointerDown(e, article.id)}
+                  ontoggle={(e) => handleOverflowToggle(e, article.id)}
                   use:disclosureMenu={{
                     groupSelector: '[data-article-overflow]',
+                    onOpenChange: (open) => {
+                      if (!open && openOverflowArticleId === article.id) {
+                        openOverflowArticleId = null;
+                      }
+                    },
                   }}
                 >
                   <summary
@@ -2117,38 +2425,45 @@
                     </svg>
                   </summary>
                   <div
-                    class="absolute bottom-full right-0 z-40 mb-1.5 flex min-w-48 flex-col gap-1 rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl"
+                    class="absolute right-0 z-40 flex min-w-48 flex-col gap-1 rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
+                    'down'
+                      ? 'top-full mt-1.5'
+                      : 'bottom-full mb-1.5'}"
                     role="group"
                     aria-label="Article actions"
                     style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
                   >
-                    <button
-                      type="button"
-                      class="article-menu-item md:hidden"
-                      aria-label="Hide {article.title}"
-                      disabled={isPending}
-                      onclick={(e) => {
-                        closeDisclosureMenu(e.currentTarget);
-                        interact(article.id, 'hide');
-                      }}
-                    >
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        aria-hidden="true"
-                        ><path d="M3 6h18" /><path
-                          d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
-                        /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
+                    {#if !savedOnly}
+                      <button
+                        type="button"
+                        class="article-menu-item article-menu-item-mobile md:hidden"
+                        aria-label="Hide {article.title}"
+                        disabled={isPending}
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                          interact(article.id, 'hide');
+                        }}
                       >
-                      Hide
-                    </button>
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                          ><path d="M3 6h18" /><path
+                            d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+                          /><path
+                            d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2"
+                          /></svg
+                        >
+                        Hide
+                      </button>
+                    {/if}
                     <button
                       type="button"
                       class="article-menu-item"
@@ -2210,8 +2525,8 @@
                     </button>
                   </div>
                 </details>
-              {/if}
-            </div>
+              </div>
+            {/if}
           </div>
         </article>
       </div>
@@ -2339,6 +2654,12 @@
   .article-menu-item:disabled {
     cursor: not-allowed;
     opacity: 0.5;
+  }
+
+  @media (min-width: 768px) {
+    .article-menu-item-mobile {
+      display: none;
+    }
   }
 
   [data-article-overflow] > summary::-webkit-details-marker {
