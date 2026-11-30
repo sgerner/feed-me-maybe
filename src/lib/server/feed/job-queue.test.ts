@@ -2465,6 +2465,7 @@ describe('feed job queue', () => {
       .mockResolvedValue({
         title: 'Full Publisher Body',
         content: `<p>${teaser} Complete full-text body recovered after container restart.</p>`,
+        imageUrl: undefined,
       });
     const fetchFeedSpy = vi
       .spyOn(fetcher, 'fetchFeed')
