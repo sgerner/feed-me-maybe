@@ -7,6 +7,7 @@
   import PaginationControl from '#lib/components/PaginationControl.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     createFocusGuard,
@@ -15,7 +16,6 @@
     isFocusWithin,
     restorePaginationFocus,
   } from '#lib/utils/focus.ts';
-  import { canTriggerSingleKeyShortcut } from '#lib/utils/keyboard-shortcuts.ts';
   import { invalidateReaderCounts } from '#lib/client/triage.ts';
   import {
     getCachedArticles,
@@ -928,24 +928,23 @@
       clearSavedSearchError();
     }
   });
+  $effect(() => {
+    const formEl = saveSearchFormEl;
+    if (!showSaveSearch || !formEl) return;
 
-  function handleSearchKeydown(event: KeyboardEvent) {
-    if (
-      event.key === 'Escape' &&
-      showSaveSearch &&
-      isFocusWithin(saveSearchFormEl)
-    ) {
-      event.preventDefault();
-      void dismissSaveSearchForm(saveSearchFormEl);
-      return;
-    }
-    if (event.key !== '/' || !canTriggerSingleKeyShortcut(event)) return;
-    event.preventDefault();
-    searchInputEl?.focus();
-  }
+    const handleFormKeydown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && isFocusWithin(formEl)) {
+        event.preventDefault();
+        void dismissSaveSearchForm(formEl);
+      }
+    };
+
+    formEl.addEventListener('keydown', handleFormKeydown);
+    return () => {
+      formEl.removeEventListener('keydown', handleFormKeydown);
+    };
+  });
 </script>
-
-<svelte:window onkeydown={handleSearchKeydown} />
 
 <svelte:head>
   <title>Search · Feed Me Maybe</title>
@@ -1335,17 +1334,23 @@
                     >
                   </div>
                   <div class="flex flex-wrap items-center gap-2">
-                    <button
+                    <ToggleButton
                       id="saved-search-pin-{savedSearch.id}"
-                      type="button"
-                      class="btn preset-tonal h-8 px-3 text-xs {pinningSavedSearchIds[
+                      class="btn h-8 px-3 text-xs {pinningSavedSearchIds[
                         savedSearch.id
                       ]
                         ? 'cursor-not-allowed'
                         : ''}"
+                      pressedClass="border border-primary-400/40 bg-primary-500/15 text-primary-200"
+                      unpressedClass="preset-tonal"
                       data-saved-search-pin={savedSearch.id}
-                      aria-label={`Pin saved search ${savedSearch.name}`}
-                      aria-pressed={savedSearch.pinned}
+                      pressed={savedSearch.pinned}
+                      label="Pin"
+                      accessibleLabel={`Pin saved search ${savedSearch.name}`}
+                      contextKey={savedSearch.name}
+                      title={savedSearch.pinned
+                        ? 'Unpin saved search'
+                        : 'Pin saved search'}
                       aria-busy={Boolean(pinningSavedSearchIds[savedSearch.id])}
                       aria-disabled={Boolean(
                         pinningSavedSearchIds[savedSearch.id],
@@ -1354,8 +1359,8 @@
                         void toggleSavedSearchPin(
                           savedSearch,
                           event.currentTarget,
-                        )}>{savedSearch.pinned ? 'Pinned' : 'Pin'}</button
-                    >
+                        )}
+                    />
                     <button
                       id="saved-search-edit-{savedSearch.id}"
                       type="button"
