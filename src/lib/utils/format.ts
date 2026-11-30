@@ -430,7 +430,7 @@ export function sanitizeHtml(
   // Strip comments, declarations, and processing instructions first.
   const stripped = html
     .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
-    .replace(/<!DOCTYPE[^>]*>/gi, '')
+    .replace(/<!DOCTYPE[^>]*(?:>|$)/gi, '')
     .replace(/<\?[\s\S]*?(?:\?>|$)/g, '')
     .replace(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, '$1');
 
