@@ -1,6 +1,7 @@
 import { parseHTML } from 'linkedom';
 import { describe, expect, it } from 'vitest';
 import { extractArticleHeadings, renderContent, sanitizeHtml } from './format';
+import { extractReaderSpeechBlocks } from './reader-tts';
 import {
   applyDomSearchHighlights,
   clearDomSearchHighlights,
@@ -107,6 +108,20 @@ describe('reader DOM search highlights', () => {
         ?.getAttribute('alt'),
     ).toBe('Quantum diagram');
 
+    // Reader TTS prose extraction preserves exact speech text and titleElement binding across <mark> and <strong> wrappers
+    const speechBlocksBeforeCrawl = extractReaderSpeechBlocks(bodyEl, {
+      title: 'Quantum Error Breakthrough',
+      titleElement: titleEl as unknown as HTMLElement,
+    });
+    expect(speechBlocksBeforeCrawl[0]).toMatchObject({
+      text: 'Quantum Error Breakthrough',
+      element: titleEl,
+      isTitle: true,
+    });
+    expect(speechBlocksBeforeCrawl.map((block) => block.text)).toContain(
+      'Researchers at Café Quantum achieved fault-tolerant quantum error correction without rumor.',
+    );
+
     // Simulate full-text crawl replacing body HTML and re-applying highlights
     bodyEl.innerHTML = sanitizeHtml(
       '<p>Full crawled article text discussing quantum error thresholds at Café Paris.</p>',
@@ -118,6 +133,15 @@ describe('reader DOM search highlights', () => {
         (m) => m.textContent,
       ),
     ).toEqual(['quantum error', 'Café']);
+    expect(
+      extractReaderSpeechBlocks(bodyEl, {
+        title: 'Quantum Error Breakthrough',
+        titleElement: titleEl as unknown as HTMLElement,
+      }).map((block) => block.text),
+    ).toEqual([
+      'Quantum Error Breakthrough',
+      'Full crawled article text discussing quantum error thresholds at Café Paris.',
+    ]);
 
     // Cleanup unwraps marks cleanly back to normalized plain text
     cleanupBody();
