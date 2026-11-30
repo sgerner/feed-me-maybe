@@ -732,6 +732,11 @@ body {
   color: var(--color-primary-300);
 }
 
+.reader-bar-btn-read {
+  background: color-mix(in oklch, var(--color-primary-500) 14%, transparent);
+  color: var(--color-primary-300);
+}
+
 .reader-bar-btn-open {
   background: color-mix(in oklch, var(--color-surface-100) 8%, transparent);
   color: var(--color-surface-50);
@@ -767,6 +772,11 @@ body {
 
   .reader-bar-btn-active:hover:not(:disabled) {
     background: color-mix(in oklch, var(--color-primary-500) 14%, transparent);
+    color: var(--color-primary-200);
+  }
+
+  .reader-bar-btn-read:hover:not(:disabled) {
+    background: color-mix(in oklch, var(--color-primary-500) 20%, transparent);
     color: var(--color-primary-200);
   }
 }
