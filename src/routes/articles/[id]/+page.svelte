@@ -3238,7 +3238,7 @@
               closeReaderMore();
               void sendArticleToExternalService(article);
             }}
-            aria-label="Send article to external service"
+            aria-label="Send to external service"
             title="Send to external service (Shift+S)"
           >
             <svg
@@ -3264,7 +3264,7 @@
               closeReaderMore();
               void copyArticleLink(article);
             }}
-            aria-label="Copy article link"
+            aria-label="Copy link to article"
             title="Copy link (Shift+C)"
           >
             <svg

@@ -2518,7 +2518,7 @@
                     <button
                       type="button"
                       class="article-menu-item"
-                      aria-label="Send {article.title} to external service"
+                      aria-label="Send to external service: {article.title}"
                       title="Send to external service (Shift+S)"
                       onclick={(e) => {
                         closeDisclosureMenu(e.currentTarget);

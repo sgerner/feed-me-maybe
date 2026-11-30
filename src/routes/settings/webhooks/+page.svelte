@@ -1268,8 +1268,11 @@
                         <button
                           type="button"
                           disabled={Boolean(replayingDeliveryIds[delivery.id])}
+                          aria-busy={Boolean(replayingDeliveryIds[delivery.id])}
                           onclick={() => void replayDelivery(hook, delivery)}
-                          aria-label="Replay {delivery.event_type} delivery for {hook.name}"
+                          aria-label={replayingDeliveryIds[delivery.id]
+                            ? `Replaying… ${delivery.event_type} delivery for ${hook.name}`
+                            : `Replay ${delivery.event_type} delivery for ${hook.name}`}
                           class="btn preset-tonal px-2.5 py-1 text-xs"
                         >
                           {replayingDeliveryIds[delivery.id]
