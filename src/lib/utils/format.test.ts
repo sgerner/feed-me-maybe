@@ -5,13 +5,16 @@ import { parseHTML } from 'linkedom';
 import { describe, expect, it } from 'vitest';
 import {
   MAX_OPEN_TAG_DEPTH,
+  countUserContentIds,
   extractArticleHeadings,
   formatContent,
   normalizeFragmentHref,
   normalizeUserContentId,
   renderContent,
+  restoresUserContentIds,
   sanitizeHtml,
   shouldToggleReaderOutline,
+  stripHtmlToText,
 } from './format';
 
 describe('formatContent', () => {
@@ -124,6 +127,35 @@ describe('formatContent', () => {
     expect(md).toContain(
       '<a href="mailto:a@b.co" target="_blank" rel="noopener noreferrer">ext</a>',
     );
+
+    const strippedFootnotes =
+      '<p>Claim<sup><a href="#fn:1">[1]</a></sup></p><ol><li>Source note <a href="#fnref%3A1">↩</a></li></ol>';
+    expect(stripHtmlToText(once)).toBe('Claim [1] Source note ↩');
+    expect(stripHtmlToText(null)).toBe('');
+    expect(countUserContentIds(once)).toBe(2);
+    expect(countUserContentIds(strippedFootnotes)).toBe(0);
+    expect(restoresUserContentIds(once, strippedFootnotes)).toBe(true);
+    expect(
+      restoresUserContentIds(
+        once,
+        strippedFootnotes,
+        stripHtmlToText(once).length,
+      ),
+    ).toBe(true);
+    expect(
+      restoresUserContentIds(
+        once,
+        strippedFootnotes,
+        stripHtmlToText(once).length + 10,
+      ),
+    ).toBe(false);
+    expect(restoresUserContentIds(strippedFootnotes, once)).toBe(false);
+    expect(
+      restoresUserContentIds(
+        '<p id="user-content-fn1">Other [1] Source note ↩</p>',
+        strippedFootnotes,
+      ),
+    ).toBe(false);
   });
 
   it('bounds runtime linearly and rejects oversized id, #fragment, and table headers inputs', () => {
@@ -246,6 +278,29 @@ describe('formatContent', () => {
 
     const md = formatContent('[Post](post/2)', 'https://example.com/blog/');
     expect(md).toContain('href="https://example.com/blog/post/2"');
+  });
+
+  it('strips closed and repeated unclosed DOCTYPE declarations in bounded linear time', () => {
+    expect(sanitizeHtml('<!DOCTYPE html><p>Standard document</p>')).toBe(
+      '<p>Standard document</p>',
+    );
+    expect(
+      sanitizeHtml(
+        '<!doctype html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><p>Legacy document</p><!DOCTYPE html',
+      ),
+    ).toBe('<p>Legacy document</p>');
+
+    const smallHtml = '<p>Small marker check</p>' + '<!DOCTYPE '.repeat(3000);
+    const largeHtml = '<p>Large marker check</p>' + '<!DOCTYPE '.repeat(12000);
+
+    expect(sanitizeHtml(smallHtml)).toBe('<p>Small marker check</p>');
+
+    const start = performance.now();
+    const sanitizedLarge = sanitizeHtml(largeHtml);
+    const elapsedMs = performance.now() - start;
+
+    expect(sanitizedLarge).toBe('<p>Large marker check</p>');
+    expect(elapsedMs).toBeLessThan(50);
   });
 
   it('handles mismatched closing tags and interleaved tags with balanced output', () => {
