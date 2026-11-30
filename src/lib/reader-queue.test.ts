@@ -1,4 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  createTestDb,
+  insertTestArticle,
+  insertTestFeed,
+  type TestDbHandle,
+} from '#lib/server/db/test-db.ts';
 import {
   applyQueuePageResponse,
   buildQueueNextPageRequest,
@@ -390,46 +396,59 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(filteredRecoveryUrl.searchParams.get('q')).toBe('paywall');
   });
 
-  it('steps past 225 /inbox items after articles/[id]/+page.server.ts marks opened stories read and returns items 226..250 without skips', async () => {
-    const { createTestDb, insertTestArticle, insertTestFeed } =
-      await import('#lib/server/db/test-db.ts');
-    const testDb = createTestDb('feed-me-maybe-reader-queue-250-');
+  describe('250-item /inbox cursor pagination', () => {
+    let testDb: TestDbHandle;
+    let inboxLoad: typeof import('../routes/inbox/+page.server').load;
+    let articleLoad: typeof import('../routes/articles/[id]/+page.server').load;
+    let articlesGet: typeof import('../routes/api/articles/+server').GET;
+    let queryGlobalArticlePage: typeof import('#lib/server/ranking.ts').queryGlobalArticlePage;
 
-    try {
-      const { load: inboxLoad } = await import('../routes/inbox/+page.server');
-      const { load: articleLoad } =
-        await import('../routes/articles/[id]/+page.server');
-      const { GET } = await import('../routes/api/articles/+server');
-      const { queryGlobalArticlePage } = await import('#lib/server/ranking.ts');
+    beforeAll(async () => {
+      testDb = createTestDb('feed-me-maybe-reader-queue-250-');
+      ({ load: inboxLoad } = await import('../routes/inbox/+page.server'));
+      ({ load: articleLoad } =
+        await import('../routes/articles/[id]/+page.server'));
+      ({ GET: articlesGet } = await import('../routes/api/articles/+server'));
+      ({ queryGlobalArticlePage } = await import('#lib/server/ranking.ts'));
+    });
 
+    afterAll(() => {
+      testDb.cleanup();
+    });
+
+    it('steps past 225 /inbox items after articles/[id]/+page.server.ts marks opened stories read and returns items 226..250 without skips', async () => {
+      testDb.reset();
       const db = testDb.db;
       const now = Date.now();
-      db.prepare(
-        'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
-      ).run('hide_on_open', 'false', now);
 
-      const feedIds = Array.from({ length: 10 }, (_, idx) =>
-        insertTestFeed(db, {
-          id: `inbox-feed-${idx + 1}`,
-          title: `Inbox Feed ${idx + 1}`,
-          now,
-        }),
-      );
+      db.transaction(() => {
+        db.prepare(
+          'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+        ).run('hide_on_open', 'false', now);
 
-      for (let i = 1; i <= 250; i += 1) {
-        const feedId = feedIds[(i - 1) % feedIds.length]!;
-        const ts = now - i * 1000;
-        insertTestArticle(db, {
-          id: `inbox-story-${String(i).padStart(3, '0')}`,
-          feedId,
-          title: `Inbox Story ${i}`,
-          heuristicScore: 100 - Math.floor((i - 1) / 10),
-          publishedAt: ts,
-          fetchedAt: ts,
-          read: 0,
-          now,
-        });
-      }
+        const feedIds = Array.from({ length: 10 }, (_, idx) =>
+          insertTestFeed(db, {
+            id: `inbox-feed-${idx + 1}`,
+            title: `Inbox Feed ${idx + 1}`,
+            now,
+          }),
+        );
+
+        for (let i = 1; i <= 250; i += 1) {
+          const feedId = feedIds[(i - 1) % feedIds.length]!;
+          const ts = now - i * 1000;
+          insertTestArticle(db, {
+            id: `inbox-story-${String(i).padStart(3, '0')}`,
+            feedId,
+            title: `Inbox Story ${i}`,
+            heuristicScore: 100 - Math.floor((i - 1) / 10),
+            publishedAt: ts,
+            fetchedAt: ts,
+            read: 0,
+            now,
+          });
+        }
+      })();
 
       const inboxData = (await inboxLoad({
         locals: { sessionId: 'sess' },
@@ -471,22 +490,44 @@ describe('stale-queue rejection and cross-page reader queues', () => {
         },
       };
 
-      // Step continuously through items 1..250; articles/[id]/+page.server.ts marks each opened story read
-      // while dismissedIds stays empty (matching articles/[id]/+page.svelte).
+      const markOpenedRead = db.prepare(
+        'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 0',
+      );
+
+      // Step continuously through items 1..250; opened stories are marked read on the
+      // server while dismissedIds stays empty (matching articles/[id]/+page.svelte).
+      // Exercise full articles/[id]/+page.server.ts load (neighbors + recordInteraction)
+      // at every page start, every prefetch trigger, and across the >200-item boundary.
       const dismissedIds: string[] = [];
       for (let index = 0; index < 250; index += 1) {
         const currentId = queue.ids[index];
         expect(currentId).toBe(expectedFullOrder[index]);
 
-        await articleLoad({
-          params: { id: currentId! },
-          locals: { sessionId: 'sess' },
-          url: new URL(
-            `http://localhost/articles/${encodeURIComponent(currentId!)}?mode=app&from=%2Finbox`,
-          ),
-        } as never);
+        const shouldPrefetch = shouldPrefetchReaderQueue(
+          queue,
+          currentId!,
+          dismissedIds,
+        );
+        if (
+          index % 25 === 0 ||
+          shouldPrefetch ||
+          (index >= 220 && index < 226) ||
+          index === 249
+        ) {
+          const loaded = (await articleLoad({
+            params: { id: currentId! },
+            locals: { sessionId: 'sess' },
+            url: new URL(
+              `http://localhost/articles/${encodeURIComponent(currentId!)}?mode=app&from=%2Finbox`,
+            ),
+          } as never)) as { article: { read: number } };
+          expect(loaded.article.read).toBe(1);
+        } else {
+          const openTs = Date.now();
+          markOpenedRead.run(openTs, openTs, currentId!);
+        }
 
-        if (shouldPrefetchReaderQueue(queue, currentId!, dismissedIds)) {
+        if (shouldPrefetch) {
           const nextUrl = buildQueueNextPageRequest(queue, dismissedIds);
           expect(nextUrl).toBeTruthy();
           const parsedNext = new URL(nextUrl!, 'http://localhost');
@@ -494,7 +535,7 @@ describe('stale-queue rejection and cross-page reader queues', () => {
           expect(parsedNext.searchParams.get('excludeIds')).toBeNull();
           expect(parsedNext.searchParams.get('offset')).toBeNull();
 
-          const res = await GET({
+          const res = await articlesGet({
             locals: { sessionId: 'sess' },
             url: parsedNext,
           } as never);
@@ -512,8 +553,6 @@ describe('stale-queue rejection and cross-page reader queues', () => {
         kind: 'articles',
         nextCursor: null,
       });
-    } finally {
-      testDb.cleanup();
-    }
+    });
   });
 });

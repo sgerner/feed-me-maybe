@@ -13,6 +13,7 @@ export default defineConfig({
     environment: 'node',
     globals: true,
     setupFiles: ['src/test-setup.ts'],
+    maxWorkers: '50%',
     unstubGlobals: true,
     restoreMocks: true,
   },
