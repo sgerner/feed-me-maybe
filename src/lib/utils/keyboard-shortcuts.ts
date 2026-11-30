@@ -173,27 +173,35 @@ export function isModalTargetOrOpen(
   return false;
 }
 
+function isOpenOrMockMenuElement(value: unknown): boolean {
+  const menu = asElementLike(value);
+  if (!menu) return false;
+  if (menu.open === true) return true;
+  if (typeof menu.getAttribute === 'function') {
+    return menu.getAttribute('open') !== null;
+  }
+  return menu.open !== false;
+}
+
 function isMenuTargetOrOpen(
   target: unknown,
   doc: DocumentLike | null | undefined,
 ): boolean {
   const node = asElementLike(target);
-  if (
-    node &&
-    typeof node.closest === 'function' &&
-    node.closest(MENU_SELECTOR)
-  ) {
-    return true;
+  if (node && typeof node.closest === 'function') {
+    const targetMenu = node.closest(MENU_SELECTOR);
+    if (isOpenOrMockMenuElement(targetMenu)) {
+      return true;
+    }
   }
   if (!doc) return false;
 
   const activeElement = asElementLike(doc.activeElement);
-  if (
-    activeElement &&
-    typeof activeElement.closest === 'function' &&
-    activeElement.closest(MENU_SELECTOR)
-  ) {
-    return true;
+  if (activeElement && typeof activeElement.closest === 'function') {
+    const activeMenu = activeElement.closest(MENU_SELECTOR);
+    if (isOpenOrMockMenuElement(activeMenu)) {
+      return true;
+    }
   }
 
   return Boolean(
@@ -253,6 +261,7 @@ export function createGChordTracker<T = string>(
     timeoutMs?: number;
     now?: () => number;
     doc?: DocumentLike | null;
+    enabled?: () => boolean;
   } = {},
 ): GChordTracker<T> {
   const timeoutMs = options.timeoutMs ?? G_CHORD_TIMEOUT_MS;
@@ -282,7 +291,12 @@ export function createGChordTracker<T = string>(
       return null;
     }
 
-    if (!canTriggerSingleKeyShortcut(event, { doc: options.doc })) {
+    if (
+      !canTriggerSingleKeyShortcut(event, {
+        doc: options.doc,
+        enabled: options.enabled?.(),
+      })
+    ) {
       reset();
       return null;
     }
@@ -311,5 +325,210 @@ export function createGChordTracker<T = string>(
     handleKeydown,
     reset,
     isPending,
+  };
+}
+
+export const SHORTCUT_SHELL_CONTEXT_KEY = 'feed-me-maybe:shortcut-shell';
+
+export type ShortcutGlobalAction = 'help' | 'add-feed' | 'sync' | 'search';
+
+export type ShortcutMenuElementLike = {
+  open?: boolean;
+  contains?: (node: unknown) => boolean;
+  removeAttribute?: (name: string) => void;
+};
+
+export type ShortcutViewRegistration = {
+  onCloseMenu?: (menu: unknown) => void;
+  onEscape?: (event: ShortcutKeyEvent) => boolean | void;
+  onShortcut?: (event: ShortcutKeyEvent) => boolean | void;
+};
+
+export type ShortcutShellContext = {
+  registerViewHandler: (handler: ShortcutViewRegistration) => () => void;
+  focusMainContent: () => void;
+};
+
+export interface ShortcutDispatcher {
+  handleKeydown(event: ShortcutKeyEvent): boolean;
+  registerViewHandler(handler: ShortcutViewRegistration): () => void;
+  reset(): void;
+  isChordPending(): boolean;
+}
+
+type DocumentWithQueryAll = DocumentLike & {
+  querySelectorAll?: (selector: string) => Iterable<unknown>;
+};
+
+function getOpenMenus(
+  doc: DocumentLike | null | undefined,
+): ShortcutMenuElementLike[] {
+  if (!doc) return [];
+  const docWithAll = doc as DocumentWithQueryAll;
+  if (typeof docWithAll.querySelectorAll === 'function') {
+    const matches = Array.from(
+      docWithAll.querySelectorAll(OPEN_MENU_DOCUMENT_SELECTOR),
+    )
+      .map((item) => asElementLike(item) as ShortcutMenuElementLike | null)
+      .filter((item): item is ShortcutMenuElementLike => item !== null);
+    if (matches.length > 0) return matches;
+  }
+  if (typeof doc.querySelector === 'function') {
+    const single = asElementLike(
+      doc.querySelector(OPEN_MENU_DOCUMENT_SELECTOR),
+    ) as ShortcutMenuElementLike | null;
+    if (single) return [single];
+  }
+  return [];
+}
+
+export function createShortcutDispatcher(options: {
+  chordRoutes: Record<string, string>;
+  onChordNavigate: (route: string) => void;
+  onGlobalShortcut?: (
+    action: ShortcutGlobalAction,
+    event: ShortcutKeyEvent,
+  ) => void;
+  isModalOpen?: () => boolean;
+  enabled?: () => boolean;
+  timeoutMs?: number;
+  now?: () => number;
+  doc?: DocumentLike | null;
+}): ShortcutDispatcher {
+  const chordTracker = createGChordTracker(options.chordRoutes, {
+    timeoutMs: options.timeoutMs,
+    now: options.now,
+    doc: options.doc,
+    enabled: options.enabled,
+  });
+  const viewStack: ShortcutViewRegistration[] = [];
+
+  function resolveDoc(): DocumentLike | null {
+    return options.doc !== undefined
+      ? options.doc
+      : typeof document !== 'undefined'
+        ? document
+        : null;
+  }
+
+  function registerViewHandler(handler: ShortcutViewRegistration): () => void {
+    viewStack.push(handler);
+    return () => {
+      const index = viewStack.lastIndexOf(handler);
+      if (index >= 0) {
+        viewStack.splice(index, 1);
+      }
+    };
+  }
+
+  function reset(): void {
+    chordTracker.reset();
+  }
+
+  function isChordPending(): boolean {
+    return chordTracker.isPending();
+  }
+
+  function handleKeydown(event: ShortcutKeyEvent): boolean {
+    if (event.defaultPrevented) {
+      chordTracker.reset();
+      return false;
+    }
+
+    if (MODIFIER_ONLY_KEYS.has(event.key)) {
+      return false;
+    }
+
+    const doc = resolveDoc();
+
+    if (options.isModalOpen?.() || isModalTargetOrOpen(event.target, doc)) {
+      chordTracker.reset();
+      return false;
+    }
+
+    const activeView =
+      viewStack.length > 0 ? viewStack[viewStack.length - 1] : null;
+
+    if (event.key === 'Escape') {
+      chordTracker.reset();
+      if (event.repeat || event.shiftKey || hasShortcutModifiers(event)) {
+        return false;
+      }
+      if (isEditableTarget(event.target)) return false;
+      if (doc?.activeElement && isEditableTarget(doc.activeElement)) {
+        return false;
+      }
+
+      const openMenus = getOpenMenus(doc);
+      if (openMenus.length > 0) {
+        event.preventDefault();
+        for (const menu of openMenus) {
+          menu.open = false;
+          menu.removeAttribute?.('open');
+        }
+        activeView?.onCloseMenu?.(openMenus[0]);
+        return true;
+      }
+
+      if (isMenuTargetOrOpen(event.target, doc)) {
+        return false;
+      }
+
+      if (activeView?.onEscape) {
+        return activeView.onEscape(event) !== false;
+      }
+      return false;
+    }
+
+    const hadPendingChord = chordTracker.isPending();
+    const chordRoute = chordTracker.handleKeydown(event);
+    if (chordRoute !== null) {
+      options.onChordNavigate(chordRoute);
+      return true;
+    }
+    if (hadPendingChord || chordTracker.isPending()) {
+      return hadPendingChord
+        ? !hasShortcutModifiers(event) &&
+            !isEditableTarget(event.target) &&
+            !(doc?.activeElement && isEditableTarget(doc.activeElement))
+        : true;
+    }
+
+    const enabled = options.enabled?.();
+    if (canTriggerSingleKeyShortcut(event, { enabled, doc })) {
+      if (event.key === '?' && options.onGlobalShortcut) {
+        event.preventDefault();
+        options.onGlobalShortcut('help', event);
+        return true;
+      }
+      if (event.key === '+' && options.onGlobalShortcut) {
+        event.preventDefault();
+        options.onGlobalShortcut('add-feed', event);
+        return true;
+      }
+      if (event.key === 'R' && options.onGlobalShortcut) {
+        event.preventDefault();
+        options.onGlobalShortcut('sync', event);
+        return true;
+      }
+      if (event.key === '/' && options.onGlobalShortcut) {
+        event.preventDefault();
+        options.onGlobalShortcut('search', event);
+        return true;
+      }
+    }
+
+    if (activeView?.onShortcut) {
+      return Boolean(activeView.onShortcut(event));
+    }
+
+    return false;
+  }
+
+  return {
+    handleKeydown,
+    registerViewHandler,
+    reset,
+    isChordPending,
   };
 }
