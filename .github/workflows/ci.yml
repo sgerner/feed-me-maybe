@@ -52,5 +52,7 @@ jobs:
           context: .
           push: false
           load: true
+          tags: feed-me-maybe:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - run: npm run test:container
