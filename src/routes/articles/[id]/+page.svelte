@@ -2003,6 +2003,8 @@
             <a
               href={readerModeHref(option.mode)}
               data-sveltekit-replacestate
+              aria-label={`${option.label} mode`}
+              title={`Switch to ${option.label} mode`}
               class="action-btn min-h-11 rounded-full px-2.5 no-underline"
             >
               {option.label}
@@ -3359,7 +3361,8 @@
                 data-sveltekit-replacestate
                 onclick={closeReaderMore}
                 aria-current={isCurrentMode ? 'page' : undefined}
-                aria-label={`Switch to ${option.label} mode`}
+                aria-label={`${option.label} mode`}
+                title={`Switch to ${option.label} mode`}
                 class="action-btn min-h-11 rounded-full px-3 no-underline {isCurrentMode
                   ? '!text-primary-300 !bg-primary-500/12 !border-primary-400/40'
                   : ''}"
