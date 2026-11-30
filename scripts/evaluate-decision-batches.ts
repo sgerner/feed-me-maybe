@@ -11,7 +11,9 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { JEV_DECISION_QUESTIONS } from '../src/lib/server/ai/decision-input.ts';
+import { retryAtFromHeader } from '../src/lib/server/ai/provider-error.ts';
 
 const JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 const JEV_MODEL = 'jev-latest';
@@ -19,6 +21,10 @@ const SUBQ_ENDPOINT = 'https://api.subq.ai/v1/systemone';
 const SUBQ_MODEL = 'subq-snap-preview';
 const FORMAT_VERSION = 1;
 const REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_BACKOFF_BASE_MS = 1_000;
+const DEFAULT_BACKOFF_MAX_MS = 60_000;
+const DEFAULT_MAX_429_RETRIES = 3;
+const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3;
 const PROVIDERS = [
   {
     provider: 'jev',
@@ -84,6 +90,19 @@ type BatchRecord = {
   rows: BatchRowScore[];
   error?: { name: string; message: string; status?: number };
 };
+export type BackoffOptions = {
+  baseMs?: number;
+  maxMs?: number;
+  maxRetries?: number;
+  maxConsecutiveFailures?: number;
+  fetchImpl?: typeof fetch;
+  sleepImpl?: (ms: number) => Promise<void>;
+  nowImpl?: () => number;
+};
+type RetryMeta = {
+  retryAtMs?: number;
+  httpStatus?: number;
+};
 
 function isObject(value: unknown): value is JsonRecord {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -95,6 +114,93 @@ function errorMessage(error: unknown): string {
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
+}
+
+function envNonNegativeInt(
+  name: string,
+  fallback: number,
+  minimum = 0,
+): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < minimum) {
+    throw new Error(`${name} must be an integer >= ${minimum}`);
+  }
+  return parsed;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return ms <= 0
+    ? Promise.resolve()
+    : new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+}
+
+export function parseRetryAfterMs(
+  headerValue: string | null,
+  nowMs = Date.now(),
+): number | undefined {
+  const trimmed = headerValue?.trim() ?? null;
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const validated = retryAtFromHeader(trimmed);
+    if (validated === undefined) return undefined;
+    const target = nowMs + Number(trimmed) * 1000;
+    return Number.isSafeInteger(target) && target > 0 ? target : undefined;
+  }
+  return retryAtFromHeader(trimmed);
+}
+
+export function computeRateLimitDelayMs(
+  attempt: number,
+  retryAtMs: number | undefined,
+  nowMs = Date.now(),
+  options: { baseMs?: number; maxMs?: number } = {},
+): number {
+  const maxMs = Math.max(0, options.maxMs ?? DEFAULT_BACKOFF_MAX_MS);
+  const baseMs = Math.max(0, options.baseMs ?? DEFAULT_BACKOFF_BASE_MS);
+  const exponent = Math.max(0, Math.floor(attempt) - 1);
+  const expDelayMs = baseMs * 2 ** exponent;
+  const headerDelayMs =
+    retryAtMs !== undefined ? Math.max(0, retryAtMs - nowMs) : 0;
+  return Math.min(maxMs, Math.max(expDelayMs, headerDelayMs));
+}
+
+function resolveBackoffSettings(
+  cli: { backoffBaseMs?: number | null; maxBackoffMs?: number | null },
+  options: BackoffOptions,
+) {
+  return {
+    baseMs: Math.max(
+      0,
+      options.baseMs ??
+        cli.backoffBaseMs ??
+        envNonNegativeInt('EVAL_BACKOFF_BASE_MS', DEFAULT_BACKOFF_BASE_MS),
+    ),
+    maxMs: Math.max(
+      0,
+      options.maxMs ??
+        cli.maxBackoffMs ??
+        envNonNegativeInt('EVAL_BACKOFF_MAX_MS', DEFAULT_BACKOFF_MAX_MS),
+    ),
+    maxRetries: Math.max(
+      0,
+      options.maxRetries ??
+        envNonNegativeInt('EVAL_MAX_429_RETRIES', DEFAULT_MAX_429_RETRIES),
+    ),
+    maxConsecutiveFailures: Math.max(
+      1,
+      options.maxConsecutiveFailures ??
+        envNonNegativeInt(
+          'EVAL_MAX_CONSECUTIVE_FAILURES',
+          DEFAULT_MAX_CONSECUTIVE_FAILURES,
+          1,
+        ),
+    ),
+    fetchImpl: options.fetchImpl ?? fetch,
+    sleepImpl: options.sleepImpl ?? defaultSleep,
+    nowImpl: options.nowImpl ?? Date.now,
+  };
 }
 
 function stableJson(value: unknown): string {
@@ -321,7 +427,7 @@ function completedBatchKeys(
   );
 }
 
-async function callBatch(
+export async function callBatch(
   group: ProfileGroup,
   rows: InputRow[],
   candidateKeys: string[],
@@ -334,7 +440,10 @@ async function callBatch(
   batchSize: number,
   config: ProviderConfig,
   apiKey: string,
+  options: BackoffOptions = {},
+  retryMeta?: RetryMeta,
 ): Promise<BatchRecord> {
+  const settings = resolveBackoffSettings({}, options);
   const startedAt = Date.now();
   const record: BatchRecord = {
     recordType: 'batch',
@@ -362,20 +471,46 @@ async function callBatch(
   };
 
   try {
-    const response = await fetch(config.endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: serializedBody,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    const responseText = await response.text();
-    record.responseBytes = Buffer.byteLength(responseText, 'utf8');
-    if (!response.ok) {
-      const error = new Error(`HTTP ${response.status}`);
-      Object.assign(error, { status: response.status });
+    let response: Response | null = null;
+    let responseText = '';
+    for (let attempt = 1; attempt <= settings.maxRetries + 1; attempt += 1) {
+      response = await settings.fetchImpl(config.endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: serializedBody,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      responseText = await response.text();
+      record.responseBytes = Buffer.byteLength(responseText, 'utf8');
+      if (response.status === 429) {
+        const nowMs = settings.nowImpl();
+        const retryAtMs = parseRetryAfterMs(
+          response.headers.get('retry-after'),
+          nowMs,
+        );
+        if (retryMeta) {
+          retryMeta.httpStatus = 429;
+          retryMeta.retryAtMs = retryAtMs;
+        }
+        if (attempt <= settings.maxRetries) {
+          const delayMs = computeRateLimitDelayMs(attempt, retryAtMs, nowMs, {
+            baseMs: settings.baseMs,
+            maxMs: settings.maxMs,
+          });
+          await settings.sleepImpl(delayMs);
+          continue;
+        }
+      }
+      break;
+    }
+    if (!response || !response.ok) {
+      const status = response?.status ?? 0;
+      if (retryMeta) retryMeta.httpStatus = status;
+      const error = new Error(`HTTP ${status}`);
+      Object.assign(error, { status });
       throw error;
     }
 
@@ -413,6 +548,8 @@ function parseArgs(args: string[]) {
   }
   const positionals: string[] = [];
   let batchSize: 4 | 8 = 4;
+  let backoffBaseMs: number | null = null;
+  let maxBackoffMs: number | null = null;
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
     const inlineBatchSize = argument.match(/^--batch-size=(\d+)$/);
@@ -424,6 +561,18 @@ function parseArgs(args: string[]) {
         throw new Error('--batch-size must be 4 or 8');
       }
       batchSize = value;
+    } else if (argument === '--backoff-base-ms') {
+      const value = Number(args[++index]);
+      if (!Number.isInteger(value) || value < 0) {
+        throw new Error('--backoff-base-ms must be a non-negative integer');
+      }
+      backoffBaseMs = value;
+    } else if (argument === '--max-backoff-ms') {
+      const value = Number(args[++index]);
+      if (!Number.isInteger(value) || value < 0) {
+        throw new Error('--max-backoff-ms must be a non-negative integer');
+      }
+      maxBackoffMs = value;
     } else if (argument.startsWith('--')) {
       throw new Error(`Unknown option: ${argument}`);
     } else {
@@ -438,6 +587,8 @@ function parseArgs(args: string[]) {
     inputPath: positionals[0],
     outputPath: positionals[1],
     batchSize,
+    backoffBaseMs,
+    maxBackoffMs,
   };
 }
 
@@ -445,7 +596,7 @@ function printHelp(): void {
   process.stdout.write(
     [
       'Usage:',
-      '  node --experimental-strip-types scripts/evaluate-decision-batches.ts INPUT.json OUTPUT.jsonl [--batch-size 4|8]',
+      '  node --experimental-strip-types scripts/evaluate-decision-batches.ts INPUT.json OUTPUT.jsonl [--batch-size 4|8] [--backoff-base-ms MS] [--max-backoff-ms MS]',
       '',
       'The input rows must contain transformed compact_packed reader profiles and candidates.',
       'Rows are grouped by reader-profile hash; a request never mixes profile groups.',
@@ -455,7 +606,7 @@ function printHelp(): void {
   );
 }
 
-const EXPERIMENT_HASH = sha256(
+export const EXPERIMENT_HASH = sha256(
   stableJson({
     formatVersion: FORMAT_VERSION,
     models: PROVIDERS.map(({ provider, model, endpoint }) => ({
@@ -470,13 +621,26 @@ const EXPERIMENT_HASH = sha256(
   }),
 );
 
-async function run(args: string[]): Promise<void> {
+export async function run(
+  args: string[],
+  options: BackoffOptions = {},
+): Promise<void> {
   const parsed = parseArgs(args);
   if (parsed.help) {
     printHelp();
     return;
   }
 
+  const settings = resolveBackoffSettings(parsed, options);
+  const effectiveOptions: BackoffOptions = {
+    baseMs: settings.baseMs,
+    maxMs: settings.maxMs,
+    maxRetries: settings.maxRetries,
+    maxConsecutiveFailures: settings.maxConsecutiveFailures,
+    fetchImpl: settings.fetchImpl,
+    sleepImpl: settings.sleepImpl,
+    nowImpl: settings.nowImpl,
+  };
   const inputPath = resolve(parsed.inputPath);
   const outputPath = resolve(parsed.outputPath);
   const { rows, hash: cohortHash } = readCohort(inputPath);
@@ -504,6 +668,11 @@ async function run(args: string[]): Promise<void> {
   });
 
   let failures = 0;
+  const consecutiveFailures: Record<Provider, number> = {
+    jev: 0,
+    subq: 0,
+  };
+  const providerCooldownUntil: Partial<Record<Provider, number>> = {};
   let fatalError: string | null = null;
   groupsLoop: for (
     let groupIndex = 0;
@@ -539,6 +708,15 @@ async function run(args: string[]): Promise<void> {
         );
         if (completed.has(callKey)) continue;
 
+        const cooldownUntil = providerCooldownUntil[config.provider];
+        if (cooldownUntil !== undefined) {
+          delete providerCooldownUntil[config.provider];
+          const remainingMs = cooldownUntil - settings.nowImpl();
+          if (remainingMs > 0) {
+            await settings.sleepImpl(Math.min(settings.maxMs, remainingMs));
+          }
+        }
+        const retryMeta: RetryMeta = {};
         const record = await callBatch(
           group,
           batchRows,
@@ -552,6 +730,8 @@ async function run(args: string[]): Promise<void> {
           parsed.batchSize,
           config,
           keys[config.provider],
+          effectiveOptions,
+          retryMeta,
         );
         appendJsonl(outputPath, record as unknown as JsonRecord);
         const summary = `${record.status.toUpperCase()} ${record.provider} group=${groupIndex} batch=${batchIndex} rows=${batchRows.length} ${record.latencyMs}ms ${record.requestBytes} bytes`;
@@ -560,11 +740,17 @@ async function run(args: string[]): Promise<void> {
         );
         if (record.status === 'ok') {
           completed.add(callKey);
+          consecutiveFailures[config.provider] = 0;
+          delete providerCooldownUntil[config.provider];
           continue;
         }
 
         failures += 1;
-        const status = record.error?.status;
+        consecutiveFailures[config.provider] += 1;
+        if (retryMeta.httpStatus === 429 && retryMeta.retryAtMs !== undefined) {
+          providerCooldownUntil[config.provider] = retryMeta.retryAtMs;
+        }
+        const status = retryMeta.httpStatus ?? record.error?.status;
         if (status === 401 || status === 403) {
           fatalError = `${record.provider} authentication failed with HTTP ${status}; stopped before further calls`;
           break groupsLoop;
@@ -574,9 +760,21 @@ async function run(args: string[]): Promise<void> {
           status >= 400 &&
           status < 500 &&
           status !== 408 &&
+          status !== 425 &&
           status !== 429
         ) {
           fatalError = `${record.provider} returned HTTP ${status}; stopped before further calls`;
+          break groupsLoop;
+        }
+        if (
+          consecutiveFailures[config.provider] >=
+          settings.maxConsecutiveFailures
+        ) {
+          const countLabel =
+            settings.maxConsecutiveFailures === 3
+              ? 'Three'
+              : String(settings.maxConsecutiveFailures);
+          fatalError = `${countLabel} consecutive ${record.provider} batch calls failed; stopped before further calls`;
           break groupsLoop;
         }
       }
@@ -591,7 +789,13 @@ async function run(args: string[]): Promise<void> {
     throw new Error(`${failures} batch call(s) failed and were recorded`);
 }
 
-run(process.argv.slice(2)).catch((error) => {
-  process.stderr.write(`evaluate-decision-batches: ${errorMessage(error)}\n`);
-  process.exitCode = 1;
-});
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  run(process.argv.slice(2)).catch((error) => {
+    process.stderr.write(`evaluate-decision-batches: ${errorMessage(error)}\n`);
+    process.exitCode = 1;
+  });
+}
