@@ -12,6 +12,7 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   buildDecisionInputVariants,
   buildSafeDecisionInput,
@@ -19,6 +20,7 @@ import {
   type DecisionState,
 } from '../src/lib/server/ai/decision-input.ts';
 import { buildRankingPreferenceInput } from '../src/lib/server/ai/preference-input.ts';
+import { retryAtFromHeader } from '../src/lib/server/ai/provider-error.ts';
 import { redactSecrets } from '../src/lib/server/ai/redact.ts';
 
 const JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
@@ -27,6 +29,10 @@ const SUBQ_ENDPOINT = 'https://api.subq.ai/v1/systemone';
 const SUBQ_MODEL = 'subq-snap-preview';
 const FORMAT_VERSION = 1;
 const REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_BACKOFF_BASE_MS = 1_000;
+const DEFAULT_BACKOFF_MAX_MS = 60_000;
+const DEFAULT_MAX_429_RETRIES = 3;
+const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3;
 
 type Label = 0 | 1 | null;
 type Provider = 'jev' | 'subq';
@@ -78,6 +84,19 @@ type CallRecord = {
   error?: { name: string; message: string };
 };
 type JsonRecord = Record<string, unknown>;
+export type BackoffOptions = {
+  baseMs?: number;
+  maxMs?: number;
+  maxRetries?: number;
+  maxConsecutiveFailures?: number;
+  fetchImpl?: typeof fetch;
+  sleepImpl?: (ms: number) => Promise<void>;
+  nowImpl?: () => number;
+};
+type RetryMeta = {
+  retryAtMs?: number;
+  httpStatus?: number;
+};
 
 const QUESTION_SETS = {
   would_open: {
@@ -249,7 +268,7 @@ function jsonBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), 'utf8');
 }
 
-function makeCallKey(
+export function makeCallKey(
   cohortHash: string,
   rowId: string,
   config: Config,
@@ -296,7 +315,94 @@ const EXPERIMENT_METADATA = {
       '0..100 in frozen cohort; divided by 100 for probability metrics',
   },
 } as const;
-const EXPERIMENT_HASH = sha256(JSON.stringify(EXPERIMENT_METADATA));
+export const EXPERIMENT_HASH = sha256(JSON.stringify(EXPERIMENT_METADATA));
+
+function envNonNegativeInt(
+  name: string,
+  fallback: number,
+  minimum = 0,
+): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < minimum) {
+    throw new Error(`${name} must be an integer >= ${minimum}`);
+  }
+  return parsed;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return ms <= 0
+    ? Promise.resolve()
+    : new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+}
+
+export function parseRetryAfterMs(
+  headerValue: string | null,
+  nowMs = Date.now(),
+): number | undefined {
+  const trimmed = headerValue?.trim() ?? null;
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const validated = retryAtFromHeader(trimmed);
+    if (validated === undefined) return undefined;
+    const target = nowMs + Number(trimmed) * 1000;
+    return Number.isSafeInteger(target) && target > 0 ? target : undefined;
+  }
+  return retryAtFromHeader(trimmed);
+}
+
+export function computeRateLimitDelayMs(
+  attempt: number,
+  retryAtMs: number | undefined,
+  nowMs = Date.now(),
+  options: { baseMs?: number; maxMs?: number } = {},
+): number {
+  const maxMs = Math.max(0, options.maxMs ?? DEFAULT_BACKOFF_MAX_MS);
+  const baseMs = Math.max(0, options.baseMs ?? DEFAULT_BACKOFF_BASE_MS);
+  const exponent = Math.max(0, Math.floor(attempt) - 1);
+  const expDelayMs = baseMs * 2 ** exponent;
+  const headerDelayMs =
+    retryAtMs !== undefined ? Math.max(0, retryAtMs - nowMs) : 0;
+  return Math.min(maxMs, Math.max(expDelayMs, headerDelayMs));
+}
+
+function resolveBackoffSettings(
+  cli: { backoffBaseMs?: number | null; maxBackoffMs?: number | null },
+  options: BackoffOptions,
+) {
+  return {
+    baseMs: Math.max(
+      0,
+      options.baseMs ??
+        cli.backoffBaseMs ??
+        envNonNegativeInt('EVAL_BACKOFF_BASE_MS', DEFAULT_BACKOFF_BASE_MS),
+    ),
+    maxMs: Math.max(
+      0,
+      options.maxMs ??
+        cli.maxBackoffMs ??
+        envNonNegativeInt('EVAL_BACKOFF_MAX_MS', DEFAULT_BACKOFF_MAX_MS),
+    ),
+    maxRetries: Math.max(
+      0,
+      options.maxRetries ??
+        envNonNegativeInt('EVAL_MAX_429_RETRIES', DEFAULT_MAX_429_RETRIES),
+    ),
+    maxConsecutiveFailures: Math.max(
+      1,
+      options.maxConsecutiveFailures ??
+        envNonNegativeInt(
+          'EVAL_MAX_CONSECUTIVE_FAILURES',
+          DEFAULT_MAX_CONSECUTIVE_FAILURES,
+          1,
+        ),
+    ),
+    fetchImpl: options.fetchImpl ?? fetch,
+    sleepImpl: options.sleepImpl ?? defaultSleep,
+    nowImpl: options.nowImpl ?? Date.now,
+  };
+}
 
 function readJsonl(path: string): JsonRecord[] {
   if (!existsSync(path)) return [];
@@ -368,14 +474,17 @@ function responseUsageTokens(data: unknown): Record<string, number> | null {
   return Object.keys(tokens).length ? tokens : null;
 }
 
-async function callApi(
+export async function callApi(
   row: CohortRow,
   state: DecisionState,
   cohortHash: string,
   variants: Record<VariantName, DecisionState>,
   config: Config,
   apiKey: string,
+  options: BackoffOptions = {},
+  retryMeta?: RetryMeta,
 ): Promise<CallRecord> {
+  const settings = resolveBackoffSettings({}, options);
   const names = questionNames(config.questionSet);
   const body = JSON.stringify({
     state,
@@ -411,22 +520,48 @@ async function callApi(
   let resolvedModel: string | null = null;
 
   try {
-    const response = await fetch(config.endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    const responseText = await response.text();
-    if (!response.ok) {
+    let response: Response | null = null;
+    let responseText = '';
+    for (let attempt = 1; attempt <= settings.maxRetries + 1; attempt += 1) {
+      response = await settings.fetchImpl(config.endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      responseText = await response.text();
+      if (response.status === 429) {
+        const nowMs = settings.nowImpl();
+        const retryAtMs = parseRetryAfterMs(
+          response.headers.get('retry-after'),
+          nowMs,
+        );
+        if (retryMeta) {
+          retryMeta.httpStatus = 429;
+          retryMeta.retryAtMs = retryAtMs;
+        }
+        if (attempt <= settings.maxRetries) {
+          const delayMs = computeRateLimitDelayMs(attempt, retryAtMs, nowMs, {
+            baseMs: settings.baseMs,
+            maxMs: settings.maxMs,
+          });
+          await settings.sleepImpl(delayMs);
+          continue;
+        }
+      }
+      break;
+    }
+    if (!response || !response.ok) {
+      const status = response?.status ?? 0;
+      if (retryMeta) retryMeta.httpStatus = status;
       const detail = redactSecrets(
         responseText.replace(/\s+/g, ' ').trim().slice(0, 400),
         [apiKey],
       );
-      throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+      throw new Error(`HTTP ${status}${detail ? `: ${detail}` : ''}`);
     }
     let data: unknown;
     try {
@@ -869,6 +1004,8 @@ function parseArgs(args: string[]) {
   const positionals: string[] = [];
   let limit: number | null = null;
   let selectedVariants: VariantName[] | null = null;
+  let backoffBaseMs: number | null = null;
+  let maxBackoffMs: number | null = null;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === '--limit') {
@@ -886,6 +1023,16 @@ function parseArgs(args: string[]) {
           '--variants must be a comma-separated list of full,compact,minimal',
         );
       selectedVariants = values as VariantName[];
+    } else if (arg === '--backoff-base-ms') {
+      const value = Number(args[++index]);
+      if (!Number.isInteger(value) || value < 0)
+        throw new Error('--backoff-base-ms must be a non-negative integer');
+      backoffBaseMs = value;
+    } else if (arg === '--max-backoff-ms') {
+      const value = Number(args[++index]);
+      if (!Number.isInteger(value) || value < 0)
+        throw new Error('--max-backoff-ms must be a non-negative integer');
+      maxBackoffMs = value;
     } else if (arg.startsWith('--')) {
       throw new Error(`Unknown option: ${arg}`);
     } else {
@@ -900,6 +1047,8 @@ function parseArgs(args: string[]) {
     outputPath: positionals[1],
     limit,
     selectedVariants,
+    backoffBaseMs,
+    maxBackoffMs,
   };
 }
 
@@ -907,7 +1056,7 @@ function printHelp(): void {
   process.stdout.write(
     [
       'Usage:',
-      '  node --experimental-strip-types scripts/evaluate-decisions.ts INPUT.json OUTPUT.jsonl [--limit N] [--variants full,compact,minimal]',
+      '  node --experimental-strip-types scripts/evaluate-decisions.ts INPUT.json OUTPUT.jsonl [--limit N] [--variants full,compact,minimal] [--backoff-base-ms MS] [--max-backoff-ms MS]',
       '  node --experimental-strip-types scripts/evaluate-decisions.ts --summarize OUTPUT.jsonl',
       '  node --experimental-strip-types scripts/evaluate-decisions.ts --prepare INPUT.json',
       '',
@@ -923,7 +1072,10 @@ function buildProductionVariants(state: DecisionState) {
   );
 }
 
-async function run(args: string[]): Promise<void> {
+export async function run(
+  args: string[],
+  options: BackoffOptions = {},
+): Promise<void> {
   const parsed = parseArgs(args);
   if (parsed.help) {
     printHelp();
@@ -952,6 +1104,16 @@ async function run(args: string[]): Promise<void> {
     return;
   }
 
+  const settings = resolveBackoffSettings(parsed, options);
+  const effectiveOptions: BackoffOptions = {
+    baseMs: settings.baseMs,
+    maxMs: settings.maxMs,
+    maxRetries: settings.maxRetries,
+    maxConsecutiveFailures: settings.maxConsecutiveFailures,
+    fetchImpl: settings.fetchImpl,
+    sleepImpl: settings.sleepImpl,
+    nowImpl: settings.nowImpl,
+  };
   const inputPath = resolve(parsed.inputPath);
   const outputPath = resolve(parsed.outputPath);
   const { cohort, hash: cohortHash } = readCohort(inputPath);
@@ -981,7 +1143,11 @@ async function run(args: string[]): Promise<void> {
   });
 
   let failedThisRun = 0;
-  let consecutiveFailures = 0;
+  const consecutiveFailures: Record<Provider, number> = {
+    jev: 0,
+    subq: 0,
+  };
+  const providerCooldownUntil: Partial<Record<Provider, number>> = {};
   let fatalApiError: string | null = null;
   rowsLoop: for (const row of rows) {
     const built = variants.get(row.id)!;
@@ -993,6 +1159,15 @@ async function run(args: string[]): Promise<void> {
         continue;
       const callKey = makeCallKey(cohortHash, row.id, config);
       if (completed.has(callKey)) continue;
+      const cooldownUntil = providerCooldownUntil[config.provider];
+      if (cooldownUntil !== undefined) {
+        delete providerCooldownUntil[config.provider];
+        const remainingMs = cooldownUntil - settings.nowImpl();
+        if (remainingMs > 0) {
+          await settings.sleepImpl(Math.min(settings.maxMs, remainingMs));
+        }
+      }
+      const retryMeta: RetryMeta = {};
       const record = await callApi(
         row,
         built[config.variant],
@@ -1000,33 +1175,46 @@ async function run(args: string[]): Promise<void> {
         built,
         config,
         keys[config.provider],
+        effectiveOptions,
+        retryMeta,
       );
       appendJsonl(outputPath, record as unknown as JsonRecord);
       if (record.status === 'ok') {
         completed.add(callKey);
-        consecutiveFailures = 0;
+        consecutiveFailures[config.provider] = 0;
+        delete providerCooldownUntil[config.provider];
       } else {
         failedThisRun += 1;
-        consecutiveFailures += 1;
+        consecutiveFailures[config.provider] += 1;
+        if (retryMeta.httpStatus === 429 && retryMeta.retryAtMs !== undefined) {
+          providerCooldownUntil[config.provider] = retryMeta.retryAtMs;
+        }
       }
       process.stdout.write(
         `${record.status.toUpperCase()} ${record.provider}/${record.variant}/${record.questionSet} row=${record.rowId} ${record.latencyMs}ms ${record.serializedBytes} bytes${record.error ? `: ${record.error.message}` : ''}\n`,
       );
       const statusMatch = record.error?.message.match(/^HTTP (\d{3})\b/);
-      const httpStatus = statusMatch ? Number(statusMatch[1]) : null;
+      const httpStatus =
+        retryMeta.httpStatus ?? (statusMatch ? Number(statusMatch[1]) : null);
       if (
         httpStatus !== null &&
         httpStatus >= 400 &&
         httpStatus < 500 &&
         httpStatus !== 408 &&
+        httpStatus !== 425 &&
         httpStatus !== 429
       ) {
         fatalApiError = `${record.provider} returned HTTP ${httpStatus}; stopped before making further calls`;
         break rowsLoop;
       }
-      if (consecutiveFailures >= 3) {
-        fatalApiError =
-          'Three consecutive API calls failed; stopped before making further calls';
+      if (
+        consecutiveFailures[config.provider] >= settings.maxConsecutiveFailures
+      ) {
+        const countLabel =
+          settings.maxConsecutiveFailures === 3
+            ? 'Three'
+            : String(settings.maxConsecutiveFailures);
+        fatalApiError = `${countLabel} consecutive ${record.provider} API calls failed; stopped before making further calls`;
         break rowsLoop;
       }
     }
@@ -1044,7 +1232,13 @@ async function run(args: string[]): Promise<void> {
   }
 }
 
-run(process.argv.slice(2)).catch((error) => {
-  process.stderr.write(`evaluate-decisions: ${errorMessage(error)}\n`);
-  process.exitCode = 1;
-});
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  run(process.argv.slice(2)).catch((error) => {
+    process.stderr.write(`evaluate-decisions: ${errorMessage(error)}\n`);
+    process.exitCode = 1;
+  });
+}
