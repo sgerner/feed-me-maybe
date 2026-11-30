@@ -283,6 +283,7 @@ feed-me-maybe/
 | ------------------------ | ------------------------------------------------------------------------------------------------ |
 | `npm run dev`            | Start development server with hot reload                                                         |
 | `npm run build`          | Build SvelteKit app for production                                                               |
+| `npm run audit:prod`     | Audit externalized and Vite-bundled production packages                                          |
 | `npm run build:worker`   | Dry-run bundle the Cloudflare Worker proxy                                                       |
 | `npm run preview`        | Preview the production build locally                                                             |
 | `npm run check`          | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker (fails on warnings) |
@@ -318,6 +319,7 @@ npm run check:python
 npm run db:generate && npm run db:migrate
 APP_SECRET=ci-only-test-key-not-for-production npm test
 APP_SECRET=ci-only-test-key-not-for-production npm run build
+npm run audit:prod
 npm run build:worker
 docker build -t feed-me-maybe:ci . && npm run test:container
 ```
