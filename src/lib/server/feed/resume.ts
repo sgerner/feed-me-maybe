@@ -21,8 +21,8 @@ import {
 } from '#lib/server/feed/job-queue.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import {
-  applyPreferenceModelToArticle,
-  updateHeuristicScore,
+  reconcileAutoHiddenArticles,
+  reconcileFeedArticlesPreferences,
 } from '#lib/server/preferences.ts';
 import {
   getLatestRankingFeedbackTimestamp,
@@ -69,6 +69,7 @@ type ResumeArticleCandidateRow = {
   feed_id: string;
   read: number;
   saved: number;
+  allow_enrichment: number;
   summary: string | null;
   content: string | null;
   jev_score: number | null;
@@ -202,62 +203,21 @@ export function reconcileResumedFeeds(
   const enqueueFetch = options.enqueueFetch !== false;
   const serializedFeedIds = JSON.stringify(uniqueFeedIds);
 
-  const feedbackRevision = getRankingFeedbackRevision();
-  const providerRevision = getRankingProviderSnapshot().revision;
+  const feedbackRevision = getRankingFeedbackRevision(db);
+  const providerRevision = getRankingProviderSnapshot(db).revision;
   const latestFeedbackAt = getLatestRankingFeedbackTimestamp(db);
   const aiConfigured = isAiProcessingConfigured();
   const rankingConfigured = isRankingProviderConfigured();
 
-  const staleScoredIds = new Set<string>();
-  if (latestFeedbackAt !== null && latestFeedbackAt > 0) {
-    for (const id of collectStaleScoredArticleIds(
-      db,
-      serializedFeedIds,
-      feedbackRevision,
-      latestFeedbackAt,
-    )) {
-      staleScoredIds.add(id);
-    }
-    if (staleScoredIds.size > 0) {
-      const serializedStaleIds = JSON.stringify([...staleScoredIds]);
-      db.prepare(
-        `
-          UPDATE articles
-          SET jev_score = NULL,
-              jev_processed_at = NULL,
-              jev_error = ''
-          WHERE id IN (SELECT value FROM json_each(?))
-        `,
-      ).run(serializedStaleIds);
-      db.prepare(
-        `
-          UPDATE articles AS a
-          SET combined_score = CASE
-            WHEN EXISTS (
-              SELECT 1 FROM article_ai_metadata am
-              WHERE am.article_id = a.id AND am.analysis_status = 'ready'
-            ) THEN ROUND(MAX(0, MIN(100,
-              COALESCE(a.heuristic_score, 50) * 0.6 +
-              (
-                COALESCE((SELECT ai_relevance_score FROM article_ai_metadata WHERE article_id = a.id), 0) * 0.7 +
-                COALESCE((SELECT quality_score FROM article_ai_metadata WHERE article_id = a.id), 0) * 0.2 +
-                COALESCE((SELECT novelty_score FROM article_ai_metadata WHERE article_id = a.id), 0) * 0.1
-              ) * 40
-            )))
-            ELSE NULL
-          END
-          WHERE a.id IN (SELECT value FROM json_each(?))
-        `,
-      ).run(serializedStaleIds);
-    }
-  }
+  // Restore decayed preference_model auto-hides before selection and scoring.
+  reconcileAutoHiddenArticles({ feedIds: uniqueFeedIds, now, db });
 
   const recentCutoff = now - RECENT_RESUME_WINDOW_MS;
   const failedJevCooldownCutoff = now - MAX_RETRY_DELAY_MS;
   const candidates = db
     .prepare(
       `
-        WITH ranked_ids AS (
+        WITH visible_items AS (
           SELECT a.id,
                  a.feed_id,
                  a.fetched_at,
@@ -265,7 +225,13 @@ export function reconcileResumedFeeds(
                  ROW_NUMBER() OVER (
                    PARTITION BY a.feed_id
                    ORDER BY a.fetched_at DESC, a.id DESC
-                 ) AS feed_recency_rank
+                 ) AS overall_feed_rank,
+                 CASE WHEN COALESCE(a.saved, 0) = 0 THEN
+                   ROW_NUMBER() OVER (
+                     PARTITION BY a.feed_id, COALESCE(a.saved, 0)
+                     ORDER BY a.fetched_at DESC, a.id DESC
+                   )
+                 ELSE NULL END AS non_saved_rank
           FROM articles a
           JOIN feeds f ON f.id = a.feed_id
           WHERE a.feed_id IN (SELECT value FROM json_each(?))
@@ -275,22 +241,37 @@ export function reconcileResumedFeeds(
             AND COALESCE(a.rejected, 0) = 0
             AND COALESCE(a.thumbs_down, 0) = 0
         ),
-        selected_ids AS (
-          SELECT id, feed_recency_rank, fetched_at
-          FROM ranked_ids
-          WHERE feed_recency_rank <= ?
-            AND (
-              fetched_at >= ?
-              OR feed_recency_rank <= ?
-              OR saved = 1
-            )
-          ORDER BY feed_recency_rank ASC, fetched_at DESC, id DESC
+        enrichment_window AS (
+          SELECT id,
+                 overall_feed_rank,
+                 fetched_at
+          FROM visible_items
+          WHERE (
+            saved = 0
+            AND non_saved_rank <= ?
+            AND (fetched_at >= ? OR non_saved_rank <= ?)
+          )
+          OR (
+            saved = 1
+            AND overall_feed_rank <= ?
+          )
+          ORDER BY overall_feed_rank ASC, fetched_at DESC, id DESC
           LIMIT ?
+        ),
+        selected_ids AS (
+          SELECT v.id,
+                 v.overall_feed_rank AS feed_recency_rank,
+                 v.fetched_at,
+                 CASE WHEN ew.id IS NOT NULL THEN 1 ELSE 0 END AS allow_enrichment
+          FROM visible_items v
+          LEFT JOIN enrichment_window ew ON ew.id = v.id
+          WHERE ew.id IS NOT NULL OR v.saved = 1
         )
         SELECT a.id,
                a.feed_id,
                COALESCE(a.read, 0) AS read,
                COALESCE(a.saved, 0) AS saved,
+               s.allow_enrichment,
                a.summary,
                a.content,
                a.jev_score,
@@ -348,20 +329,62 @@ export function reconcileResumedFeeds(
       MAX_PER_FEED_RECENT_ARTICLES,
       recentCutoff,
       MIN_PER_FEED_RECENT_ARTICLES,
+      MAX_PER_FEED_RECENT_ARTICLES,
       MAX_RESUME_RECONCILE_ARTICLES,
       failedJevCooldownCutoff,
     ) as ResumeArticleCandidateRow[];
 
-  const readVisibility = db.prepare(
-    `
-      SELECT COALESCE(hidden, 0) AS hidden,
-             COALESCE(rejected, 0) AS rejected,
-             COALESCE(thumbs_down, 0) AS thumbs_down,
-             cleared_at
-      FROM articles
-      WHERE id = ?
-    `,
+  // Evaluate local preference filtering and heuristic scores across all visible
+  // items and saved bookmarks without row caps.
+  const { reconciledCount, hiddenIds } = reconcileFeedArticlesPreferences(
+    uniqueFeedIds,
+    { now, db },
   );
+
+  const staleScoredIds = new Set<string>();
+  if (latestFeedbackAt !== null && latestFeedbackAt > 0) {
+    for (const id of collectStaleScoredArticleIds(
+      db,
+      serializedFeedIds,
+      feedbackRevision,
+      latestFeedbackAt,
+    )) {
+      staleScoredIds.add(id);
+    }
+    if (staleScoredIds.size > 0) {
+      const serializedStaleIds = JSON.stringify([...staleScoredIds]);
+      db.prepare(
+        `
+          UPDATE articles
+          SET jev_score = NULL,
+              jev_processed_at = NULL,
+              jev_error = ''
+          WHERE id IN (SELECT value FROM json_each(?))
+        `,
+      ).run(serializedStaleIds);
+      db.prepare(
+        `
+          UPDATE articles AS a
+          SET combined_score = CASE
+            WHEN EXISTS (
+              SELECT 1 FROM article_ai_metadata am
+              WHERE am.article_id = a.id AND am.analysis_status = 'ready'
+            ) THEN ROUND(MAX(0, MIN(100,
+              COALESCE(a.heuristic_score, 50) * 0.6 +
+              (
+                COALESCE((SELECT ai_relevance_score FROM article_ai_metadata WHERE article_id = a.id), 0) * 0.7 +
+                COALESCE((SELECT quality_score FROM article_ai_metadata WHERE article_id = a.id), 0) * 0.2 +
+                COALESCE((SELECT novelty_score FROM article_ai_metadata WHERE article_id = a.id), 0) * 0.1
+              ) * 40
+            )))
+            ELSE NULL
+          END
+          WHERE a.id IN (SELECT value FROM json_each(?))
+        `,
+      ).run(serializedStaleIds);
+    }
+  }
+
   const resetSkippedAiMetadata = db.prepare(
     `
       UPDATE article_ai_metadata
@@ -396,93 +419,76 @@ export function reconcileResumedFeeds(
     `,
   );
 
-  let articlesHidden = 0;
+  const articlesHidden = hiddenIds.size;
   let refreshesQueued = 0;
   let crawlJobsQueued = 0;
   let aiJobsQueued = 0;
 
   for (const row of candidates) {
-    if (row.read === 0) {
-      applyPreferenceModelToArticle(row.id);
-      const visibility = readVisibility.get(row.id) as
-        | {
-            hidden: number;
-            rejected: number;
-            thumbs_down: number;
-            cleared_at: number | null;
-          }
-        | undefined;
-      if (
-        !visibility ||
-        visibility.hidden ||
-        visibility.rejected ||
-        visibility.thumbs_down ||
-        visibility.cleared_at != null
-      ) {
-        articlesHidden += 1;
-        continue;
-      }
-    } else {
-      updateHeuristicScore(row.id);
+    if (hiddenIds.has(row.id)) {
+      continue;
     }
 
-    if (row.fetch_full_text === 1 && row.has_any_crawl_job === 0) {
-      const olderThanJobRetention =
-        row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
-      const shouldCrawl = !olderThanJobRetention
-        ? true
-        : (() => {
-            const contentLen = stripHtml(row.content || '').length;
-            const summaryLen = stripHtml(row.summary || '').length;
-            return (
-              contentLen <= summaryLen ||
-              contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
-            );
-          })();
-      if (shouldCrawl) {
+    if (row.allow_enrichment === 1) {
+      if (row.fetch_full_text === 1 && row.has_any_crawl_job === 0) {
+        const olderThanJobRetention =
+          row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
+        const shouldCrawl = !olderThanJobRetention
+          ? true
+          : (() => {
+              const contentLen = stripHtml(row.content || '').length;
+              const summaryLen = stripHtml(row.summary || '').length;
+              return (
+                contentLen <= summaryLen ||
+                contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
+              );
+            })();
+        if (shouldCrawl) {
+          insertQueuedJob.run(
+            crypto.randomUUID(),
+            ARTICLE_CRAWL_JOB_TYPE,
+            JSON.stringify({
+              articleId: row.id,
+              feedId: row.feed_id,
+            } satisfies ArticleCrawlJobPayload),
+            DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+            now,
+            now,
+          );
+          crawlJobsQueued += 1;
+        }
+      }
+
+      if (
+        aiConfigured &&
+        row.has_active_or_failed_ai_job === 0 &&
+        (row.ai_article_id === null ||
+          row.ai_analysis_status === 'pending' ||
+          row.ai_analysis_status === 'skipped') &&
+        hasArticleAnalysisText(row.summary, row.content)
+      ) {
+        if (row.ai_analysis_status === 'skipped') {
+          resetSkippedAiMetadata.run(row.id);
+        }
         insertQueuedJob.run(
           crypto.randomUUID(),
-          ARTICLE_CRAWL_JOB_TYPE,
+          AI_PROCESS_JOB_TYPE,
           JSON.stringify({
             articleId: row.id,
             feedId: row.feed_id,
-          } satisfies ArticleCrawlJobPayload),
-          DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
+          } satisfies AiProcessJobPayload),
+          DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
           now,
           now,
         );
-        crawlJobsQueued += 1;
+        aiJobsQueued += 1;
       }
     }
 
-    if (
-      aiConfigured &&
-      row.has_active_or_failed_ai_job === 0 &&
-      (row.ai_article_id === null ||
-        row.ai_analysis_status === 'pending' ||
-        row.ai_analysis_status === 'skipped') &&
-      hasArticleAnalysisText(row.summary, row.content)
-    ) {
-      if (row.ai_analysis_status === 'skipped') {
-        resetSkippedAiMetadata.run(row.id);
-      }
-      insertQueuedJob.run(
-        crypto.randomUUID(),
-        AI_PROCESS_JOB_TYPE,
-        JSON.stringify({
-          articleId: row.id,
-          feedId: row.feed_id,
-        } satisfies AiProcessJobPayload),
-        DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
-        now,
-        now,
-      );
-      aiJobsQueued += 1;
-    }
-
+    const effectiveJevScore = staleScoredIds.has(row.id) ? null : row.jev_score;
     const shouldQueueRefresh =
       staleScoredIds.has(row.id) ||
-      (row.jev_score == null &&
+      (effectiveJevScore == null &&
         row.has_active_or_blocked_jev_job === 0 &&
         (row.has_completed_jev_job === 1 ||
           rankingConfigured ||
@@ -582,7 +588,7 @@ export function reconcileResumedFeeds(
 
   return {
     feedsResumed: uniqueFeedIds.length,
-    articlesReconciled: candidates.length,
+    articlesReconciled: reconciledCount,
     articlesHidden,
     staleScoresCleared: staleScoredIds.size,
     refreshesQueued,

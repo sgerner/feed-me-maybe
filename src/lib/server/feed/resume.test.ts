@@ -952,4 +952,322 @@ describe('synchronous feed resume reconciliation', () => {
         .get(),
     ).toBe(0);
   });
+
+  it('updates heuristics across all items and queues refreshes for all saved bookmarks on a 105-article feed while bounding crawl and AI jobs to 100 non-saved items', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+    const t0 = now - 60_000;
+
+    await configureAiProvider(now);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('train-deep', 'https://train-deep.example/rss', 'Train Deep', 1, 0, ?, ?),
+              ('deep-105-feed', 'https://deep-105.example/rss', 'Deep 105 Feed', 0, 1, ?, ?)`,
+    ).run(t0, t0, t0, t0);
+
+    const prose =
+      'Deep systems compiler optimization writeup with ample prose for enrichment.';
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, content, categories, saved, jev_score, jev_processed_at, ranking_refreshed_at, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'deep-105-feed', ?, ?, ?, ?, '["compilers"]', ?, 0.82, ?, ?, 50, 76, ?, ?, ?)`,
+    );
+    // 100 newer non-saved items (ranks 1..100) + 5 older saved bookmarks (ranks 101..105)
+    for (let i = 1; i <= 105; i += 1) {
+      const isBookmark = i > 100;
+      insertArticle.run(
+        `deep-art-${i}`,
+        `https://deep-105.example/${i}`,
+        `Compiler Optimization Study ${i}`,
+        prose,
+        `<p>${prose}</p>`,
+        isBookmark ? 1 : 0,
+        t0,
+        t0,
+        now - i * 1_000,
+        t0,
+        t0,
+      );
+    }
+
+    // Train positive preference on compilers while deep-105-feed is paused
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, categories, fetched_at, created_at, updated_at)
+       VALUES ('train-compiler-pos', 'train-deep', 'https://train-deep.example/1', 'Compiler IR Pass', '["compilers"]', ?, ?, ?)`,
+    ).run(now, now, now);
+    recordInteraction('train-compiler-pos', 'boost');
+
+    const res = await PATCH(feedPatchEvent('deep-105-feed', { enabled: true }));
+    expect(res.status).toBe(200);
+
+    // All 5 saved bookmarks past rank 100 updated heuristic_score (> 60 with saved +10 and positive compilers preference), cleared stale jev_score, and queued ranking_refresh_queue
+    const bookmarkRows = db
+      .prepare(
+        `SELECT a.id, a.heuristic_score, a.jev_score,
+                CASE WHEN q.article_id IS NOT NULL THEN 1 ELSE 0 END AS in_refresh_queue
+         FROM articles a
+         LEFT JOIN ranking_refresh_queue q ON q.article_id = a.id
+         WHERE a.feed_id = 'deep-105-feed' AND a.saved = 1
+         ORDER BY a.id`,
+      )
+      .all() as Array<{
+      id: string;
+      heuristic_score: number;
+      jev_score: number | null;
+      in_refresh_queue: number;
+    }>;
+    expect(bookmarkRows).toHaveLength(5);
+    for (const row of bookmarkRows) {
+      expect(row.heuristic_score).toBeGreaterThan(60);
+      expect(row.jev_score).toBeNull();
+      expect(row.in_refresh_queue).toBe(1);
+    }
+
+    // Immediate crawl and AI jobs remain bounded to 100 recent non-saved items
+    const crawlCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      )
+      .pluck()
+      .get() as number;
+    const aiCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+      )
+      .pluck()
+      .get() as number;
+    expect(crawlCount).toBe(100);
+    expect(aiCount).toBe(100);
+  });
+
+  it('hides all 750 disliked unread articles across 25 resumed feeds and lets enqueueJevBackfill rescore visible overflow items', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { enqueueJevBackfill, runDueJobs, JEV_PROCESS_JOB_TYPE } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { POST: batchPost } =
+      await import('../../../routes/api/feeds/batch/+server');
+    const db = getDb();
+    const now = Date.now();
+    const t0 = now - 120_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('pref-25-seed', 'https://pref-25.example/rss', 'Pref Seed', 1, ?, ?)`,
+    ).run(t0, t0);
+
+    const feedIds: string[] = [];
+    db.transaction(() => {
+      const insFeed = db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, 0, ?, ?)`,
+      );
+      const insDisliked = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, read, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'Celebrity gossip tabloid recap', '["tabloid_gossip","celebrity_drama"]', 0, 0, ?, ?, ?)`,
+      );
+      const insVisible = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, categories, read, hidden, jev_score, jev_processed_at, ranking_refreshed_at, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'Database storage engine internals', '<p>Database storage engine internals</p>', '["databases"]', 0, 0, 0.71, ?, ?, ?, ?, ?)`,
+      );
+      const insBackfillJob = db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, ?, 'completed', ?, '{"processed":true,"feedbackRevision":0,"feedbackTimestamp":0}', 1, 4, ?, ?)`,
+      );
+
+      for (let f = 0; f < 25; f += 1) {
+        const feedId = `batch25-feed-${f}`;
+        feedIds.push(feedId);
+        insFeed.run(
+          feedId,
+          `https://batch25-${f}.example/rss`,
+          `Batch 25 Feed ${f}`,
+          t0,
+          t0,
+        );
+        // 22 visible scored database articles per feed = 550 visible articles (50+ overflow past 500 cap)
+        for (let v = 0; v < 22; v += 1) {
+          const artId = `batch25-vis-${f}-${v}`;
+          insVisible.run(
+            artId,
+            feedId,
+            `https://batch25-${f}.example/vis-${v}`,
+            `Storage B-Tree Notes ${f}-${v}`,
+            t0,
+            t0,
+            now - v * 1_000 - f,
+            t0,
+            t0,
+          );
+          insBackfillJob.run(
+            `prior-bf-${f}-${v}`,
+            JEV_PROCESS_JOB_TYPE,
+            JSON.stringify({ articleId: artId, feedId, backfill: true }),
+            t0,
+            t0,
+          );
+        }
+        // 30 disliked unread articles per feed = 750 disliked unread articles total
+        for (let d = 0; d < 30; d += 1) {
+          insDisliked.run(
+            `batch25-dis-${f}-${d}`,
+            feedId,
+            `https://batch25-${f}.example/dis-${d}`,
+            `Tabloid Gossip Drama ${f}-${d}`,
+            now - 30_000 - d * 1_000 - f,
+            t0,
+            t0,
+          );
+        }
+      }
+    })();
+
+    // Train strong negative preference against tabloid_gossip + celebrity_drama after t0
+    for (let i = 0; i < 4; i += 1) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'pref-25-seed', ?, ?, 'Celebrity gossip tabloid recap', '["tabloid_gossip","celebrity_drama"]', ?, ?, ?)`,
+      ).run(
+        `pref-25-neg-${i}`,
+        `https://pref-25.example/${i}`,
+        `Tabloid Gossip Drama ${i}`,
+        now - i,
+        now,
+        now,
+      );
+      recordInteraction(`pref-25-neg-${i}`, 'thumbs_down');
+    }
+
+    const res = await batchPost(feedBatchEvent({ feedIds, action: 'enable' }));
+    expect(res.status).toBe(200);
+
+    // All 750 disliked unread articles hidden synchronously (0 unfiltered items)
+    const hiddenDisliked = db
+      .prepare(
+        "SELECT COUNT(*) FROM articles WHERE id LIKE 'batch25-dis-%' AND hidden = 1",
+      )
+      .pluck()
+      .get() as number;
+    expect(hiddenDisliked).toBe(750);
+
+    // All 550 visible items had stale jev_score invalidated; 500 queued in ranking_refresh_queue and 50 are overflow
+    const invalidatedVisible = db
+      .prepare(
+        "SELECT COUNT(*) FROM articles WHERE id LIKE 'batch25-vis-%' AND jev_score IS NULL AND hidden = 0",
+      )
+      .pluck()
+      .get() as number;
+    expect(invalidatedVisible).toBe(550);
+
+    const overflowRows = db
+      .prepare(
+        `SELECT a.id FROM articles a
+         WHERE a.id LIKE 'batch25-vis-%'
+           AND a.jev_score IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM ranking_refresh_queue r WHERE r.article_id = a.id
+           )`,
+      )
+      .all() as Array<{ id: string }>;
+    expect(overflowRows.length).toBeGreaterThanOrEqual(50);
+
+    // Clear active jobs from the 500 immediate items to verify enqueueJevBackfill directly picks up the overflow items
+    db.prepare(
+      "DELETE FROM jobs WHERE type = 'feed_fetch' AND status = 'queued'",
+    ).run();
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.8 WHERE id LIKE 'batch25-vis-%' AND id NOT IN (SELECT value FROM json_each(?))",
+    ).run(JSON.stringify(overflowRows.map((r) => r.id)));
+
+    const backfilled = enqueueJevBackfill({ now: now + 5_000, limit: 4 });
+    expect(backfilled).toBe(4);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({ answers: { would_open: { noul: 0.91 } } }),
+          { status: 200 },
+        ),
+    );
+    await runDueJobs({ now: now + 6_000, maxJobs: 4 });
+
+    const rescoredOverflow = db
+      .prepare(
+        `SELECT COUNT(*) FROM articles
+         WHERE id IN (SELECT value FROM json_each(?))
+           AND jev_score = 0.91`,
+      )
+      .pluck()
+      .get(JSON.stringify(overflowRows.map((r) => r.id))) as number;
+    expect(rescoredOverflow).toBe(4);
+  });
+
+  it('unhides decayed preference_model auto-hides on resume while keeping manual hides hidden', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+    // 180 days > 4 * 45-day half-life -> strength 1.0 decays to 0.0625 (well below auto-hide threshold)
+    const decayedPast = now - 180 * 24 * 60 * 60 * 1_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('decay-paused-feed', 'https://decay.example/rss', 'Decay Paused Feed', 0, ?, ?)`,
+    ).run(decayedPast, decayedPast);
+
+    db.prepare(
+      `INSERT INTO user_preference_memory
+        (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at)
+       VALUES ('decayed-neg-pref', 'topic:old_fad', 'topic', 'negative', 0.9, 4, ?, '', ?)`,
+    ).run(decayedPast, decayedPast);
+
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, categories, read, hidden, hidden_at, state_version, heuristic_score, fetched_at, created_at, updated_at)
+       VALUES
+        ('art-decayed-autohide', 'decay-paused-feed', 'https://decay.example/1', 'Old Fad Retrospective', 'Summary', '["old_fad"]', 0, 1, ?, 2, 20, ?, ?, ?),
+        ('art-manual-hide', 'decay-paused-feed', 'https://decay.example/2', 'Old Fad Manual Hide', 'Summary', '["old_fad"]', 0, 0, NULL, 1, 50, ?, ?, ?)`,
+    ).run(
+      decayedPast,
+      now - 1_000,
+      decayedPast,
+      decayedPast,
+      now - 2_000,
+      decayedPast,
+      decayedPast,
+    );
+
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('decayed-autohide-ui', 'art-decayed-autohide', 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+    ).run(decayedPast);
+
+    applyArticleState({
+      articleIds: ['art-manual-hide'],
+      action: 'hide',
+      idempotencyKey: 'manual-hide-stay-hidden',
+    });
+
+    const res = await PATCH(
+      feedPatchEvent('decay-paused-feed', { enabled: true }),
+    );
+    expect(res.status).toBe(200);
+
+    expect(
+      db
+        .prepare('SELECT hidden, hidden_at FROM articles WHERE id = ?')
+        .get('art-decayed-autohide'),
+    ).toEqual({ hidden: 0, hidden_at: null });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('art-manual-hide'),
+    ).toEqual({ hidden: 1 });
+  });
 });

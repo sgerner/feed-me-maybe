@@ -2336,4 +2336,80 @@ describe('feed job queue', () => {
       'job-completed-newest',
     );
   });
+
+  it('re-enqueues invalidated backfill items when prior backfills predate recent feedback while preserving backfillRecovery tombstones', async () => {
+    const { enqueueJevBackfill, runDueJobs, JEV_PROCESS_JOB_TYPE } =
+      await import('./job-queue');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const t0 = Date.now() - 60_000;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-bf-fb',
+      'https://bf-fb.example/rss',
+      'Backfill Feedback',
+      t0,
+      t0,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, categories, jev_score, fetched_at, created_at, updated_at)
+       VALUES
+        ('bf-fb-source', 'feed-bf-fb', 'https://bf-fb.example/src', 'Feedback Source', '["rust"]', 0.8, ?, ?, ?),
+        ('bf-predates-fb', 'feed-bf-fb', 'https://bf-fb.example/1', 'Invalidated Overflow', '["rust"]', NULL, ?, ?, ?),
+        ('bf-recovery-tombstone', 'feed-bf-fb', 'https://bf-fb.example/2', 'Permanent Failure', '["rust"]', NULL, ?, ?, ?)`,
+    ).run(t0, t0, t0, now - 100, t0, t0, now - 200, t0, t0);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES
+        ('done-pre-fb', ?, 'completed', ?, '{"processed":true,"feedbackRevision":0,"feedbackTimestamp":0}', 1, 4, ?, ?),
+        ('failed-rec-tomb', ?, 'failed', ?, '{}', 4, 4, ?, ?)`,
+    ).run(
+      JEV_PROCESS_JOB_TYPE,
+      JSON.stringify({
+        articleId: 'bf-predates-fb',
+        feedId: 'feed-bf-fb',
+        backfill: true,
+      }),
+      t0,
+      t0,
+      JEV_PROCESS_JOB_TYPE,
+      JSON.stringify({
+        articleId: 'bf-recovery-tombstone',
+        feedId: 'feed-bf-fb',
+        backfill: true,
+        backfillRecovery: true,
+      }),
+      t0 - 25 * 60 * 60 * 1_000,
+      t0 - 25 * 60 * 60 * 1_000,
+    );
+
+    // Record newer feedback after t0, then remove the cohort refresh row to simulate overflow item
+    recordInteraction('bf-fb-source', 'thumbs_up');
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.8 WHERE id = 'bf-fb-source'",
+    ).run();
+
+    expect(enqueueJevBackfill({ now: now + 5_000, limit: 10 })).toBe(1);
+    const queuedPayloads = (
+      db
+        .prepare(
+          "SELECT payload FROM jobs WHERE type = 'jev_process' AND status = 'queued'",
+        )
+        .all() as Array<{ payload: string }>
+    ).map((r) => JSON.parse(r.payload) as { articleId: string });
+    expect(queuedPayloads).toEqual([
+      expect.objectContaining({ articleId: 'bf-predates-fb', backfill: true }),
+    ]);
+
+    // Once that post-feedback backfill completes, it does not loop again without newer feedback
+    await runDueJobs({ now: now + 6_000, maxJobs: 4 });
+    expect(enqueueJevBackfill({ now: now + 7_000, limit: 10 })).toBe(0);
+  });
 });
