@@ -19,6 +19,7 @@
     "format": "prettier --write . && npm run format:python",
     "format:python": "ruff format scripts",
     "test": "npm run test:unit && npm run test:python",
+    "test:container": "bash scripts/smoke-container.sh",
     "test:python": "python3 -m unittest discover -s scripts -p 'test_*.py'",
     "test:unit": "vitest run",
     "test:watch": "vitest",
