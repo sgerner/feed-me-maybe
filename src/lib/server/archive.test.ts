@@ -17,6 +17,19 @@ import { createTestDb } from './db/test-db';
 import { POST as postArticleContent } from '../../routes/api/articles/[id]/content/+server';
 import { load as loadLoginPage } from '../../routes/login/+page.server';
 
+const linkedomTracker = vi.hoisted(() => ({ parseHtmlCalls: 0 }));
+
+vi.mock('linkedom', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('linkedom')>();
+  return {
+    ...actual,
+    parseHTML: (...args: Parameters<typeof actual.parseHTML>) => {
+      linkedomTracker.parseHtmlCalls += 1;
+      return actual.parseHTML(...args);
+    },
+  };
+});
+
 vi.mock('node:dns/promises', () => ({
   default: {
     lookup: vi
@@ -27,6 +40,7 @@ vi.mock('node:dns/promises', () => ({
 
 describe('archive fetching safety and challenge detection', () => {
   beforeEach(() => {
+    linkedomTracker.parseHtmlCalls = 0;
     vi.spyOn(dns, 'lookup').mockImplementation(async (hostname: string) => {
       if (hostname.includes('private') || hostname.includes('127.0.0.1')) {
         return [{ address: '127.0.0.1', family: 4 }] as never;
@@ -327,6 +341,14 @@ describe('archive fetching safety and challenge detection', () => {
       valid: true,
       normalized: 'article:has(> .lead)',
     });
+    expect(
+      validateCssSelector(
+        `a[data-label="hello, \\"world\\" [1] (2)"], div:not([title='it\\'s (ok), [yes]'])`,
+      ),
+    ).toEqual({
+      valid: true,
+      normalized: `a[data-label="hello, \\"world\\" [1] (2)"], div:not([title='it\\'s (ok), [yes]'])`,
+    });
 
     for (const invalid of [
       'div[',
@@ -342,9 +364,79 @@ describe('archive fetching safety and challenge detection', () => {
       'div:nth-child(abc)',
       'div$foo',
       'body { color: red }',
+      'a[title="escaped\\"]',
+      'div:not([title="unclosed\\"])',
+      'a[data-x=foo\\]',
     ]) {
       expect(validateCssSelector(invalid).valid).toBe(false);
     }
+  });
+
+  it('uses HTML title fallback for archive snapshots while keeping fallbackTitle on direct publisher Readability extraction', async () => {
+    const richBody = `
+      <article>
+        <p>First long analytical paragraph detailing distributed consensus trade-offs across geographically replicated clusters and storage engines.</p>
+        <p>Second long analytical paragraph explaining quorum leases, clock skew bounds, and deterministic state machine replay during failover.</p>
+        <p>Third long analytical paragraph summarizing benchmark latency percentiles and operational lessons from production deployments.</p>
+      </article>`;
+
+    // Snapshot page where Readability has no document title falls back to extractTitleFromHtml
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('https://archive.is/')) {
+          return new Response(
+            `<html style="background-color:#EEEEEE"><head></head><body><svg><title>Snapshot Extracted Title</title></svg>${richBody}</body></html>`,
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            },
+          );
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }),
+    );
+
+    const snapshotResult = await fetchArchivedArticle(
+      'https://93.184.216.34/snapshot-story',
+      'Caller Fallback Title',
+    );
+    expect(snapshotResult?.title).toBe('Snapshot Extracted Title');
+    expect(snapshotResult?.content).toContain(
+      'distributed consensus trade-offs',
+    );
+
+    // Direct publisher fallback keeps readability.title || fallbackTitle when Readability title is empty
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === 'https://93.184.216.34/direct-story') {
+          return new Response(
+            `<html><head></head><body><svg><title>Inline Diagram Label</title></svg>${richBody}</body></html>`,
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            },
+          );
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }),
+    );
+
+    const directResult = await fetchArchivedArticle(
+      'https://93.184.216.34/direct-story',
+      'Caller Fallback Title',
+    );
+    expect(directResult?.title).toBe('Caller Fallback Title');
+    expect(directResult?.content).toContain('distributed consensus trade-offs');
   });
 
   it('evaluates CSS selector rules before Readability and falls back to Readability when selector misses', async () => {
@@ -421,6 +513,425 @@ describe('archive fetching safety and challenge detection', () => {
     );
     expect(ssrfBlocked).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reuses cached probe document in validateCssSelector without reparsing HTML', () => {
+    linkedomTracker.parseHtmlCalls = 0;
+
+    expect(
+      validateCssSelector('main > article.story, section:has(> h2)'),
+    ).toEqual({
+      valid: true,
+      normalized: 'main > article.story, section:has(> h2)',
+    });
+    expect(validateCssSelector('div:nth-child(abc)')).toEqual({
+      valid: false,
+      error: 'Invalid CSS selector syntax',
+    });
+    expect(validateCssSelector('a'.repeat(501)).valid).toBe(false);
+    expect(validateCssSelector('article\u0000p').valid).toBe(false);
+
+    expect(linkedomTracker.parseHtmlCalls).toBe(0);
+  });
+
+  it('deduplicates nested CSS matches in one parse, strips title tags, resolves relative URLs, and preserves code literals', () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Release <b>Notes</b> &amp; Guide</title></head>
+        <body>
+          <div class="story-shell">
+            <section class="story-section">
+              <div class="story-leaf">
+                <p>Nested paragraph content kept once with <a href="../docs/api">API docs</a> and <img src="/media/chart.png" alt="Chart">.</p>
+                <pre><code>const snippet = '&lt;a href="/literal/path"&gt;Keep relative literal&lt;/a&gt;';</code></pre>
+              </div>
+            </section>
+          </div>
+          <aside class="story-callout">
+            <p>Sibling callout block preserved in document order.</p>
+          </aside>
+        </body>
+      </html>`;
+
+    linkedomTracker.parseHtmlCalls = 0;
+    expect(
+      extractWithCssSelector(
+        html,
+        'https://93.184.216.34/blog/v2/post',
+        'div[',
+      ),
+    ).toBeNull();
+    expect(linkedomTracker.parseHtmlCalls).toBe(0);
+
+    linkedomTracker.parseHtmlCalls = 0;
+    expect(
+      extractWithCssSelector(
+        html,
+        'https://93.184.216.34/blog/v2/post',
+        'div:nth-child(abc)',
+      ),
+    ).toBeNull();
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+
+    linkedomTracker.parseHtmlCalls = 0;
+    const extracted = extractWithCssSelector(
+      html,
+      'https://93.184.216.34/blog/v2/post',
+      '.story-shell, .story-section, .story-leaf, .story-callout',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(extracted?.title).toBe('Release  Notes  & Guide');
+    expect(
+      extracted?.content.match(/Nested paragraph content kept once/g),
+    ).toHaveLength(1);
+    expect(extracted?.content).toContain(
+      'href="https://93.184.216.34/blog/docs/api"',
+    );
+    expect(extracted?.content).toContain(
+      'src="https://93.184.216.34/media/chart.png"',
+    );
+    expect(extracted?.content).toContain(
+      '&lt;a href="/literal/path"&gt;Keep relative literal&lt;/a&gt;',
+    );
+    expect(extracted?.content.indexOf('Nested paragraph content')).toBeLessThan(
+      extracted?.content.indexOf('Sibling callout block') ?? -1,
+    );
+  });
+
+  it('parses publisher HTML once across CSS extraction, Readability fallback, and og:image lookup', async () => {
+    const publisherHtml = `<!doctype html>
+      <html>
+        <head>
+          <meta property="og:title" content="OG Headline &amp; Analysis">
+          <meta name="OG:IMAGE" content="/assets/og-banner.webp">
+          <title>Fallback Window Title</title>
+        </head>
+        <body>
+          <article>
+            <h1>Fallback Window Title</h1>
+            <p>Primary Readability paragraph one with comprehensive narrative prose so Readability scores this article body reliably during fallback extraction.</p>
+            <p>Primary Readability paragraph two with <a href="related/deep-dive">relative article link</a> and enough sentences to exceed content thresholds.</p>
+            <p>Primary Readability paragraph three wrapping up the main story body with additional context and analysis.</p>
+          </article>
+          <section class="custom-body">
+            <p>Custom selector body with <a href="/guides/setup">relative setup link</a> and detailed explanation.</p>
+          </section>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(publisherHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+
+    // 1. CSS selector hit: parses HTML once and resolves og:title + relative og:image
+    linkedomTracker.parseHtmlCalls = 0;
+    const selectorHit = await fetchPublisherArticle(
+      'https://93.184.216.34/articles/2026/perf',
+      undefined,
+      '.custom-body',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(selectorHit?.title).toBe('OG Headline & Analysis');
+    expect(selectorHit?.imageUrl).toBe(
+      'https://93.184.216.34/assets/og-banner.webp',
+    );
+    expect(selectorHit?.content).toContain(
+      'href="https://93.184.216.34/guides/setup"',
+    );
+
+    // 2. CSS selector miss -> Readability fallback: still parses HTML only once and retains og:image
+    linkedomTracker.parseHtmlCalls = 0;
+    const fallbackHit = await fetchPublisherArticle(
+      'https://93.184.216.34/articles/2026/perf',
+      undefined,
+      '.missing-selector',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(fallbackHit?.title).toBe('OG Headline & Analysis');
+    expect(fallbackHit?.imageUrl).toBe(
+      'https://93.184.216.34/assets/og-banner.webp',
+    );
+    expect(fallbackHit?.content).toContain('Primary Readability paragraph one');
+    expect(fallbackHit?.content).toContain(
+      'href="https://93.184.216.34/articles/2026/related/deep-dive"',
+    );
+
+    // 3. Rejects non-http(s) og:image URLs while preserving single-parse Readability extraction
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            publisherHtml.replace(
+              '/assets/og-banner.webp',
+              'javascript:alert(1)',
+            ),
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            },
+          ),
+      ),
+    );
+    linkedomTracker.parseHtmlCalls = 0;
+    const unsafeImageResult = await fetchPublisherArticle(
+      'https://93.184.216.34/articles/2026/perf',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(unsafeImageResult?.imageUrl).toBeUndefined();
+    expect(unsafeImageResult?.content).toContain(
+      'Primary Readability paragraph one',
+    );
+
+    // 4. Preserves empty Readability title on direct publisher HTML without grabbing inline <svg><title>
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            `<!doctype html><html><head></head><body><svg><title>Inline Diagram Label</title></svg><article><p>Primary Readability paragraph one with comprehensive narrative prose so Readability scores this article body reliably during fallback extraction.</p><p>Primary Readability paragraph two with additional sentences to exceed content thresholds.</p><p>Primary Readability paragraph three wrapping up the main story body with additional context and analysis.</p></article></body></html>`,
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            },
+          ),
+      ),
+    );
+    linkedomTracker.parseHtmlCalls = 0;
+    const untitledPublisherResult = await fetchPublisherArticle(
+      'https://93.184.216.34/articles/2026/untitled',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(untitledPublisherResult?.title).toBe('');
+    expect(untitledPublisherResult?.content).toContain(
+      'Primary Readability paragraph one',
+    );
+  });
+
+  it('selects the longest closed <article> or <main> fallback block and strips HTML comments', async () => {
+    const snapshotHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head>
+          <!-- <title>Commented Out Title</title> -->
+          <title>Fallback &amp; Snapshot Title</title>
+        </head>
+        <body>
+          <div aria-hidden="true">
+            <!-- <article><p>${'Commented article padding '.repeat(30)}</p></article> -->
+            <articles><p>Non-matching tag prefix should be ignored.</p></articles>
+            <article class="short-card"><p>Short note.</p></article>
+            <main id="primary">
+              <p>Brief main block that is longer than short-card and closes cleanly.</p>
+            </main>
+          </div>
+        </body>
+      </html>`;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://archive.is/')) {
+        return new Response(snapshotHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response('Not found', {
+        status: 404,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    linkedomTracker.parseHtmlCalls = 0;
+    const archived = await fetchArchivedArticle(
+      'https://93.184.216.34/short-post',
+      'Default Fallback Title',
+    );
+
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(archived).not.toBeNull();
+    expect(archived?.content).not.toContain('readability-page-1');
+    expect(archived?.title).toBe('Fallback & Snapshot Title');
+    expect(archived?.content).toContain(
+      'Brief main block that is longer than short-card and closes cleanly.',
+    );
+    expect(archived?.content).not.toContain('Short note.');
+    expect(archived?.content).not.toContain('Non-matching tag prefix');
+    expect(archived?.content).not.toContain('Commented article padding');
+
+    const longerArticleHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head><title>İstanbul Article Wins</title></head>
+        <body>
+          <div aria-hidden="true">
+            <p>İstanbul</p>
+            <main><p>Tiny main.</p></main>
+            <ARTICLE class="featured">
+              <p>Longer closed uppercase article block wins over shorter main block.</p>
+            </ARTICLE>
+          </div>
+        </body>
+      </html>`;
+
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response(longerArticleHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+    );
+
+    linkedomTracker.parseHtmlCalls = 0;
+    const articleResult = await fetchArchivedArticle(
+      'https://93.184.216.34/featured-post',
+      'Default Fallback Title',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(articleResult?.content).not.toContain('readability-page-1');
+    expect(articleResult?.title).toBe('İstanbul Article Wins');
+    expect(articleResult?.content).toContain(
+      'Longer closed uppercase article block wins over shorter main block.',
+    );
+    expect(articleResult?.content).not.toContain('Tiny main.');
+
+    const unclosedBodyHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <body>
+          <div aria-hidden="true">
+            <article><p>Full HTML fallback when neither article nor body closes.</p>
+          </div>`;
+
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response(unclosedBodyHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+    );
+
+    linkedomTracker.parseHtmlCalls = 0;
+    const fullHtmlFallback = await fetchArchivedArticle(
+      'https://93.184.216.34/unclosed-body',
+      'Fallback Title Used',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(fullHtmlFallback?.content).not.toContain('readability-page-1');
+    expect(fullHtmlFallback?.title).toBe('Fallback Title Used');
+    expect(fullHtmlFallback?.content).toContain(
+      'Full HTML fallback when neither article nor body closes.',
+    );
+  });
+
+  it('scans 16,000 unclosed fallback tags in linear time without backtracking or stack overflow', async () => {
+    const buildHtml = (title: string, tagCount: number) =>
+      `<!doctype html><html><head><title>${title}</title></head><body><!-- ${'<article>'.repeat(tagCount)} --></body></html>`;
+
+    const buildUnclosedMarkupHtml = (tagCount: number) =>
+      `<!doctype html><html style="background-color:#EEEEEE"><head>${'<title>'.repeat(tagCount)}</head><body><div aria-hidden="true">${'<article>'.repeat(tagCount)}${'<main>'.repeat(tagCount)}<p>Recovered body text after unclosed tags.</p></div></body></html>`;
+
+    let currentHtml = buildHtml('Warmup', 100);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (
+        url === 'https://93.184.216.34/warmup' ||
+        url === 'https://93.184.216.34/base' ||
+        url === 'https://93.184.216.34/small' ||
+        url === 'https://93.184.216.34/large'
+      ) {
+        return new Response(currentHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      if (url.startsWith('https://archive.is/https://93.184.216.34/unclosed')) {
+        return new Response(currentHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response('Not found', {
+        status: 404,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Warm up JIT before timing
+    await fetchArchivedArticle('https://93.184.216.34/warmup', 'Warmup');
+    currentHtml = buildHtml('WarmupSmall', 4_000);
+    await fetchArchivedArticle('https://93.184.216.34/warmup', 'Warmup');
+
+    const measureMedianMs = async (
+      url: string,
+      title: string,
+      html: string,
+      runs = 5,
+    ): Promise<[number, Awaited<ReturnType<typeof fetchArchivedArticle>>]> => {
+      currentHtml = html;
+      const samples: number[] = [];
+      let lastResult: Awaited<ReturnType<typeof fetchArchivedArticle>> = null;
+      for (let i = 0; i < runs; i++) {
+        const start = performance.now();
+        lastResult = await fetchArchivedArticle(url, title);
+        samples.push(performance.now() - start);
+      }
+      samples.sort((a, b) => a - b);
+      return [samples[Math.floor(samples.length / 2)], lastResult];
+    };
+
+    const [baselineMs, baselineResult] = await measureMedianMs(
+      'https://93.184.216.34/base',
+      'Baseline',
+      buildHtml('Baseline', 0),
+    );
+    expect(baselineResult).toBeNull();
+
+    const [smallMs, smallResult] = await measureMedianMs(
+      'https://93.184.216.34/small',
+      'Small',
+      buildHtml('Small', 4_000),
+    );
+    expect(smallResult).toBeNull();
+
+    const [largeMs, largeResult] = await measureMedianMs(
+      'https://93.184.216.34/large',
+      'Large',
+      buildHtml('Large', 16_000),
+    );
+    expect(largeResult).toBeNull();
+
+    const netSmall = Math.max(1, smallMs - baselineMs);
+    const netLarge = Math.max(1, largeMs - baselineMs);
+    const ratio = netLarge / netSmall;
+
+    expect(largeMs).toBeLessThan(600);
+    expect(ratio).toBeLessThan(8.0);
+
+    // Also verify uncommented 16,000 unclosed <title>, <article>, and <main> tags fall back to <body> cleanly
+    currentHtml = buildUnclosedMarkupHtml(16_000);
+    linkedomTracker.parseHtmlCalls = 0;
+    const unclosedStart = performance.now();
+    const recovered = await fetchArchivedArticle(
+      'https://93.184.216.34/unclosed',
+      'Fallback When Title Unclosed',
+    );
+    const unclosedMs = performance.now() - unclosedStart;
+
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(unclosedMs).toBeLessThan(600);
+    expect(recovered).not.toBeNull();
+    expect(recovered?.content).not.toContain('readability-page-1');
+    expect(recovered?.title).toBe('Fallback When Title Unclosed');
+    expect(recovered?.content).toContain(
+      'Recovered body text after unclosed tags.',
+    );
   });
 
   it('extracts case-insensitive <meta> and <title> metadata across attribute orderings and edge cases', async () => {
