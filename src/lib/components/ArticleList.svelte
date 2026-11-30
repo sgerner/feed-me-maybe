@@ -76,8 +76,9 @@
   } from '#lib/client/triage.ts';
   import {
     canTriggerSingleKeyShortcut,
-    getSingleKeyShortcutsEnabled,
-    SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
+    SHORTCUT_SHELL_CONTEXT_KEY,
+    type ShortcutKeyEvent,
+    type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     clampCardSwipeOffset,
@@ -102,6 +103,7 @@
     validateStreamOrigin,
     type ReaderQueuePagination,
   } from '#lib/reader-queue.ts';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
     isUnreadOnlyStream,
     shouldRemoveArticleFromStream,
@@ -188,6 +190,9 @@
   const openCachedArticle =
     getContext<(article: OfflineArticle) => Promise<void>>('openCachedArticle');
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
+  const shortcutShell = getContext<ShortcutShellContext | undefined>(
+    SHORTCUT_SHELL_CONTEXT_KEY,
+  );
   const isUnreadOnlyView = $derived(
     isUnreadOnlyStream({
       unreadOnly,
@@ -303,39 +308,43 @@
     options: { forceTab?: boolean } = {},
   ) {
     const forceTab = Boolean(options.forceTab);
-    if (!forceTab && navigator.onLine === false && openCachedArticle) {
-      const nextReadArticle = article.read
-        ? article
-        : { ...article, read: true };
-      await openCachedArticle(nextReadArticle);
-      try {
-        if (!article.read) {
-          await enqueueOfflineMutation(offlineScope(), {
-            articleId: article.id,
-            type: 'read',
-          });
-          if (isUnreadOnlyView) {
-            const wasPresent = articles.some(
-              (item: Article) => item.id === article.id,
-            );
-            articles = articles.filter(
-              (item: Article) => item.id !== article.id,
-            );
-            if (wasPresent) {
-              if (liveOnlyArticleIds.has(article.id)) {
-                onLiveArticleVisibilityChanged?.(article.id, false);
-              } else {
-                onSnapshotCountDelta?.(-1);
+    if (navigator.onLine === false) {
+      if (openCachedArticle) {
+        const nextReadArticle = article.read
+          ? article
+          : { ...article, read: true };
+        await openCachedArticle(nextReadArticle);
+        try {
+          if (!article.read) {
+            await enqueueOfflineMutation(offlineScope(), {
+              articleId: article.id,
+              type: 'read',
+            });
+            if (isUnreadOnlyView) {
+              const wasPresent = articles.some(
+                (item: Article) => item.id === article.id,
+              );
+              articles = articles.filter(
+                (item: Article) => item.id !== article.id,
+              );
+              if (wasPresent) {
+                if (liveOnlyArticleIds.has(article.id)) {
+                  onLiveArticleVisibilityChanged?.(article.id, false);
+                } else {
+                  onSnapshotCountDelta?.(-1);
+                }
               }
+            } else {
+              articles = articles.map((item: Article) =>
+                item.id === article.id ? { ...item, read: true } : item,
+              );
             }
-          } else {
-            articles = articles.map((item: Article) =>
-              item.id === article.id ? { ...item, read: true } : item,
-            );
           }
+        } catch {
+          addToast('Could not queue this article as read', 'error');
         }
-      } catch {
-        addToast('Could not queue this article as read', 'error');
+      } else {
+        addToast('Could not open article offline', 'error');
       }
       return;
     }
@@ -344,12 +353,14 @@
     const globalMode = pageStore.data.globalSettings?.articleOpenMode || 'app';
     const hideOnOpen = Boolean(pageStore.data.globalSettings?.hideOnOpen);
     const mode = forceTab ? 'tab' : article.feed_open_mode || globalMode;
-    const shouldMarkOpened = !savedOnly && (mode === 'tab' || hideOnOpen);
-    const articleIndex = shouldMarkOpened
+    const willHideOnOpen = hideOnOpen && !article.saved && !isBoostReview;
+    const shouldRemoveOpened =
+      !savedOnly && mode === 'tab' && (willHideOnOpen || isUnreadOnlyView);
+    const articleIndex = shouldRemoveOpened
       ? articles.findIndex((a: Article) => a.id === article.id)
       : -1;
     const previousArticle =
-      shouldMarkOpened && articleIndex >= 0 ? articles[articleIndex] : null;
+      shouldRemoveOpened && articleIndex >= 0 ? articles[articleIndex] : null;
 
     writeScrollRestoreState();
     if (mode !== 'tab') {
@@ -370,7 +381,7 @@
         }
       }, 1200);
 
-      if (shouldMarkOpened && previousArticle) {
+      if (shouldRemoveOpened && previousArticle) {
         const card = document.getElementById(`article-${article.id}`);
         const focusedInCard = card?.contains(document.activeElement);
         articles = articles.filter((a: Article) => a.id !== article.id);
@@ -393,6 +404,10 @@
           removedFromPage++;
           onSnapshotCountDelta?.(-1);
         }
+      } else if (!article.read) {
+        articles = articles.map((item: Article) =>
+          item.id === article.id ? { ...item, read: true } : item,
+        );
       }
 
       try {
@@ -547,9 +562,8 @@
   }
 
   let articleIds = $derived(articles.map((a: Article) => a.id));
-  let focusedIndex = $state(0);
+  let focusedIndex = $state(-1);
   let emptyState = $state<HTMLDivElement>();
-  let singleKeyShortcutsEnabled = true;
   let isBoostReview = $derived(feedbackMode === 'boost');
 
   type ScrollRestoreState = {
@@ -645,8 +659,10 @@
   });
 
   $effect(() => {
-    if (focusedIndex >= articleIds.length) {
-      focusedIndex = Math.max(0, articleIds.length - 1);
+    if (articleIds.length === 0) {
+      focusedIndex = -1;
+    } else if (focusedIndex >= articleIds.length) {
+      focusedIndex = articleIds.length - 1;
     }
   });
 
@@ -866,81 +882,131 @@
     }
   }
 
-  function handleKeydown(e: KeyboardEvent) {
-    const key = e.key.toLowerCase();
-    if (
-      !canTriggerSingleKeyShortcut(e, {
-        allowRepeat: key === 'j' || key === 'k',
-        enabled: singleKeyShortcutsEnabled,
-      })
-    ) {
-      return;
+  function syncFocusedIndexFromDom(): void {
+    const active =
+      typeof document !== 'undefined' &&
+      document.activeElement instanceof Element
+        ? document.activeElement
+        : null;
+    const cardEl = active?.closest<HTMLElement>('[data-article-id]');
+    const activeId = cardEl?.dataset.articleId;
+    if (!activeId) return;
+    const domIndex = articleIds.indexOf(activeId);
+    if (domIndex >= 0) {
+      focusedIndex = domIndex;
+    }
+  }
+
+  function handleCloseMenu(menu: unknown): void {
+    if (!(menu instanceof Element) || typeof document === 'undefined') return;
+    const active = document.activeElement;
+    const focusWasInside = Boolean(active && menu.contains(active));
+    closeDisclosureMenu(menu, { focusSummary: false });
+    overflowDismissalGuard.reset();
+    if (openOverflowArticleId !== null) {
+      openOverflowArticleId = null;
+      overflowMenuPlacements = {};
+    }
+    if (focusWasInside) {
+      menu
+        .closest('article')
+        ?.querySelector<HTMLElement>('a.article-card-link')
+        ?.focus({ preventScroll: true });
+    }
+  }
+
+  function handleShortcut(e: ShortcutKeyEvent): boolean {
+    const allowRepeat = !e.shiftKey && (e.key === 'j' || e.key === 'k');
+    if (!canTriggerSingleKeyShortcut(e, { allowRepeat })) {
+      return false;
+    }
+    if (e.shiftKey) {
+      return false;
     }
 
-    if (key === 'j' || key === 'k') {
+    syncFocusedIndexFromDom();
+
+    if (e.key === ' ') {
+      const targetEl =
+        e.target instanceof Element
+          ? e.target
+          : typeof document !== 'undefined' &&
+              document.activeElement instanceof Element
+            ? document.activeElement
+            : null;
+      const cardLink = targetEl?.closest('a.article-card-link');
+      const cardEl = cardLink?.closest<HTMLElement>('[data-article-id]');
+      const cardId = cardEl?.dataset.articleId;
+      const targetArticle = cardId
+        ? articles.find((item: Article) => item.id === cardId)
+        : undefined;
+      if (!targetArticle) return false;
       e.preventDefault();
-      const direction = key === 'j' ? 1 : -1;
-      focusedIndex = Math.max(
-        0,
-        Math.min(focusedIndex + direction, articleIds.length - 1),
-      );
+      void openArticle(targetArticle);
+      return true;
+    }
+
+    if (e.key === 'j' || e.key === 'k') {
+      if (articleIds.length === 0) return false;
+      e.preventDefault();
+      if (focusedIndex < 0) {
+        focusedIndex = 0;
+      } else {
+        const direction = e.key === 'j' ? 1 : -1;
+        focusedIndex = Math.max(
+          0,
+          Math.min(focusedIndex + direction, articleIds.length - 1),
+        );
+      }
       const card = document.getElementById(
         `article-${articleIds[focusedIndex]}`,
       );
       card?.querySelector('a')?.focus({ preventScroll: true });
       card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return;
+      return true;
     }
-    if (key === 'o') {
+
+    if (focusedIndex < 0 || !articles[focusedIndex]) {
+      return false;
+    }
+
+    const focusedArticle = articles[focusedIndex];
+    if (e.key === 'o') {
       e.preventDefault();
-      if (articles[focusedIndex]) void openArticle(articles[focusedIndex]);
-      return;
+      void openArticle(focusedArticle);
+      return true;
     }
-    if (key === 'v') {
+    if (e.key === 'v') {
       e.preventDefault();
-      if (articles[focusedIndex]) {
-        void openArticle(articles[focusedIndex], { forceTab: true });
-      }
-      return;
+      void openArticle(focusedArticle, { forceTab: true });
+      return true;
     }
-    if (key === 'h' && !savedOnly) {
+    if (e.key === 'h' && !savedOnly) {
       e.preventDefault();
-      if (articleIds[focusedIndex]) {
-        void interact(articleIds[focusedIndex], 'hide');
-      }
-      return;
+      void interact(focusedArticle.id, 'hide');
+      return true;
     }
-    if (key === 's') {
+    if (e.key === 's') {
       e.preventDefault();
-      if (articleIds[focusedIndex]) {
-        void interact(articleIds[focusedIndex], 'save');
-      }
-      return;
+      void interact(focusedArticle.id, 'save');
+      return true;
     }
-    if (key === 'm') {
+    if (e.key === 'm') {
       e.preventDefault();
-      const focused = articles[focusedIndex];
-      if (focused) {
-        void interact(focused.id, focused.read ? 'unread' : 'read');
-      }
-      return;
+      void interact(focusedArticle.id, focusedArticle.read ? 'unread' : 'read');
+      return true;
     }
-    if (key === 'l') {
+    if (e.key === 'l') {
       e.preventDefault();
-      if (articleIds[focusedIndex]) {
-        void interact(
-          articleIds[focusedIndex],
-          isBoostReview ? 'boost' : 'thumbs_up',
-        );
-      }
-      return;
+      void interact(focusedArticle.id, isBoostReview ? 'boost' : 'thumbs_up');
+      return true;
     }
-    if (key === 'x' && !isBoostReview) {
+    if (e.key === 'x' && !isBoostReview) {
       e.preventDefault();
-      if (articleIds[focusedIndex]) {
-        void interact(articleIds[focusedIndex], 'thumbs_down');
-      }
+      void interact(focusedArticle.id, 'thumbs_down');
+      return true;
     }
+    return false;
   }
 
   async function shareArticle(article: Article) {
@@ -1403,15 +1469,7 @@
       if (liveUpdatesDisposed || requestPaginationKey !== buildPaginationKey())
         return;
 
-      const activeArticleId = articleIds[focusedIndex];
-      const preserveFocusedArticle =
-        focusedIndex > 0 ||
-        Boolean(
-          activeArticleId &&
-          document
-            .getElementById(`article-${activeArticleId}`)
-            ?.contains(document.activeElement),
-        );
+      const preserveFocusedArticle = focusedIndex >= 0;
       const merged = mergeLiveArticles({
         existingArticles: articles,
         incomingArticles: data.articles as Article[],
@@ -1538,16 +1596,10 @@
       handleOfflineArticleUpdated,
     );
 
-    const syncShortcutPreference = () => {
-      singleKeyShortcutsEnabled = getSingleKeyShortcutsEnabled();
-    };
-
-    syncShortcutPreference();
-    window.addEventListener(
-      SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
-      syncShortcutPreference,
-    );
-    window.addEventListener('keydown', handleKeydown);
+    const unregisterShortcuts = shortcutShell?.registerViewHandler({
+      onCloseMenu: handleCloseMenu,
+      onShortcut: handleShortcut,
+    });
     const onWindowPointerDown = (event: PointerEvent) => {
       const openMenus = Array.from(
         document.querySelectorAll<HTMLDetailsElement>(
@@ -1563,6 +1615,7 @@
           closeDisclosureMenu(menu, { focusSummary: false });
         }
         openOverflowArticleId = null;
+        overflowMenuPlacements = {};
       }
     };
     const onWindowPointerUp = () => {
@@ -1721,11 +1774,7 @@
         clearTimeout(liveArticleFetchTimer);
         liveArticleFetchTimer = null;
       }
-      window.removeEventListener(
-        SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
-        syncShortcutPreference,
-      );
-      window.removeEventListener('keydown', handleKeydown);
+      unregisterShortcuts?.();
       overflowDismissalGuard.reset();
       window.removeEventListener('pointerdown', onWindowPointerDown, true);
       window.removeEventListener('pointerup', onWindowPointerUp, true);
@@ -1945,6 +1994,7 @@
   <div class="article-feed-grid">
     {#each articles as article, i (article.id)}
       {@const isPending = Boolean(pendingArticleIds[article.id])}
+      {@const isSaved = Boolean(savedOnly || article.saved)}
       {@const swipeOffset =
         activeSwipeId === article.id ? activeSwipeOffset : 0}
       {@const swipeIndicator = getCardSwipeIndicator({
@@ -2013,7 +2063,9 @@
 
         <article
           id="article-{article.id}"
+          data-article-id={article.id}
           use:trackArticleVisibility={article.id}
+          onfocusin={() => (focusedIndex = i)}
           class="glass-card glass-card-hover article-card group relative flex min-h-[172px] flex-col overflow-visible p-0 md:min-h-[260px]"
           style="touch-action: pan-y; --swipe-offset: {swipeOffset}px;"
           class:article-swiping={activeSwipeId === article.id}
@@ -2112,18 +2164,6 @@
                   : undefined}
                 class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none"
                 onfocus={() => (focusedIndex = i)}
-                onkeydown={(event) => {
-                  if (
-                    event.key !== ' ' ||
-                    !canTriggerSingleKeyShortcut(event, {
-                      enabled: singleKeyShortcutsEnabled,
-                    })
-                  ) {
-                    return;
-                  }
-                  event.preventDefault();
-                  void openArticle(article);
-                }}
                 onauxclick={(e) => {
                   if (e.button === 1 && articleMode(article) !== 'tab') {
                     writeReaderQueue();
@@ -2163,42 +2203,38 @@
                 onpointerup={(e) => e.stopPropagation()}
                 onclick={(e) => e.stopPropagation()}
               >
-                <button
-                  type="button"
+                <ToggleButton
                   class="card-action-btn"
-                  class:card-action-btn-saved={Boolean(article.saved)}
+                  pressedClass="card-action-btn-saved"
                   disabled={isPending}
-                  aria-pressed={Boolean(article.saved)}
-                  aria-label="{savedOnly || article.saved
-                    ? 'Unsave'
-                    : 'Save'} {article.title}"
+                  pressed={isSaved}
+                  label="Save"
+                  accessibleLabel={`Save ${article.title}`}
+                  contextKey={article.title}
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
                     interact(article.id, 'save');
                   }}
-                  title={savedOnly
-                    ? 'Remove from Saved (s)'
-                    : article.saved
-                      ? 'Remove from Saved (s)'
-                      : 'Save (s)'}
+                  title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.saved ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                    ><path
-                      d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                    /></svg
-                  >
-                  <span>{savedOnly || article.saved ? 'Unsave' : 'Save'}</span>
-                </button>
+                  {#snippet icon()}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={isSaved ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      /></svg
+                    >
+                  {/snippet}
+                </ToggleButton>
               </div>
               <div
                 role="presentation"
@@ -2220,8 +2256,7 @@
                     e.stopPropagation();
                     interact(article.id, 'boost');
                   }}
-                  aria-pressed={Boolean(article.thumbs_up)}
-                  aria-label="Keep and boost {article.title}"
+                  aria-label="Keep &amp; boost {article.title}"
                   title="Restore to feeds and strongly boost relevance"
                 >
                   <svg
@@ -2282,44 +2317,39 @@
                     <span>Hide</span>
                   </button>
                 {/if}
-                <button
-                  type="button"
+                <ToggleButton
                   class="card-action-btn"
-                  class:card-action-btn-saved={Boolean(article.saved)}
+                  pressedClass="card-action-btn-saved"
                   disabled={isPending}
-                  aria-pressed={Boolean(article.saved)}
-                  aria-label="{savedOnly || article.saved
-                    ? 'Unsave'
-                    : 'Save'} {article.title}"
+                  pressed={isSaved}
+                  label="Save"
+                  accessibleLabel={`Save ${article.title}`}
+                  labelClass="hidden md:inline"
+                  contextKey={article.title}
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
                     interact(article.id, 'save');
                   }}
-                  title={savedOnly
-                    ? 'Remove from Saved (s)'
-                    : article.saved
-                      ? 'Remove from Saved (s)'
-                      : 'Save (s)'}
+                  title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.saved ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                    ><path
-                      d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                    /></svg
-                  >
-                  <span class="hidden md:inline"
-                    >{savedOnly || article.saved ? 'Unsave' : 'Save'}</span
-                  >
-                </button>
+                  {#snippet icon()}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={isSaved ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      /></svg
+                    >
+                  {/snippet}
+                </ToggleButton>
               </div>
               <div
                 role="presentation"
@@ -2329,10 +2359,9 @@
                 onpointerup={(e) => e.stopPropagation()}
                 onclick={(e) => e.stopPropagation()}
               >
-                <button
-                  type="button"
+                <ToggleButton
                   class="card-action-btn"
-                  class:card-action-btn-liked={Boolean(article.thumbs_up)}
+                  pressedClass="card-action-btn-liked"
                   disabled={isPending}
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
@@ -2340,26 +2369,30 @@
                     e.stopPropagation();
                     interact(article.id, 'thumbs_up');
                   }}
-                  aria-pressed={Boolean(article.thumbs_up)}
-                  aria-label="Like {article.title}"
+                  pressed={Boolean(article.thumbs_up)}
+                  label={`Like ${article.title}`}
+                  iconOnly
+                  contextKey={article.title}
                   title="Like article"
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.thumbs_up ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                  >
-                    <path d="M7 10v12" />
-                    <path
-                      d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
-                    />
-                  </svg>
-                </button>
+                  {#snippet icon()}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={article.thumbs_up ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                    >
+                      <path d="M7 10v12" />
+                      <path
+                        d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
+                      />
+                    </svg>
+                  {/snippet}
+                </ToggleButton>
                 <button
                   type="button"
                   class="card-action-btn"
@@ -2371,7 +2404,6 @@
                     e.stopPropagation();
                     interact(article.id, 'thumbs_down');
                   }}
-                  aria-pressed={Boolean(article.thumbs_down)}
                   aria-label="Dislike and hide {article.title}"
                   title="Dislike and hide article"
                 >
@@ -2498,8 +2530,8 @@
                       type="button"
                       class="article-menu-item"
                       aria-label={article.read
-                        ? `Mark ${article.title} as unread`
-                        : `Mark ${article.title} as read`}
+                        ? `Mark as unread ${article.title}`
+                        : `Mark as read ${article.title}`}
                       title={article.read
                         ? 'Mark as unread (m)'
                         : 'Mark as read (m)'}
@@ -2624,7 +2656,7 @@
     user-select: none;
   }
 
-  .article-card button {
+  .article-card :global(button) {
     touch-action: manipulation;
   }
 
@@ -2676,7 +2708,7 @@
     .article-card,
     .article-card-image,
     .article-card-title,
-    .article-card button {
+    .article-card :global(button) {
       transition: none !important;
     }
   }
