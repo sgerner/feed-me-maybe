@@ -130,12 +130,20 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(dislikeBtn?.hasAttribute('aria-pressed')).toBe(false);
     expect(dislikeBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
 
-    // Standard card overflow menu retains mobile Hide + constant-prefix Mark as read/unread
+    // Standard card overflow menu retains mobile Hide + Share + constant-prefix Mark as read/unread
+    expect(
+      standardDoc.querySelectorAll('.article-card-body').length,
+    ).toBeGreaterThanOrEqual(2);
     expect(
       standardDoc.querySelectorAll(
         'button[aria-label="Hide Quantum Kernel Notes"]',
       ).length,
     ).toBe(2);
+    expect(
+      standardDoc.querySelector(
+        '[data-article-overflow] button[aria-label="Share Quantum Kernel Notes"]',
+      ),
+    ).not.toBeNull();
     expect(
       standardDoc.querySelector(
         '[data-article-overflow] button[aria-label="Mark as read Quantum Kernel Notes"]',
@@ -239,6 +247,23 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     );
     expect(listenToggle?.getAttribute('aria-pressed')).toBe('false');
     expect(listenToggle?.textContent?.trim()).toBe('Listen');
+
+    const idleToolbarListen = unreadUnsavedDoc.querySelector(
+      'button[aria-label="Read article aloud"]',
+    );
+    expect(idleToolbarListen).not.toBeNull();
+    expect(idleToolbarListen?.hasAttribute('aria-pressed')).toBe(false);
+
+    const slowerBtn = unreadUnsavedDoc.querySelector(
+      'button[aria-label="Slower speech speed"]',
+    );
+    const fasterBtn = unreadUnsavedDoc.querySelector(
+      'button[aria-label="Faster speech speed"]',
+    );
+    expect(slowerBtn?.textContent?.trim()).toBe('Slower');
+    expect(slowerBtn?.hasAttribute('aria-pressed')).toBe(false);
+    expect(fasterBtn?.textContent?.trim()).toBe('Faster');
+    expect(fasterBtn?.hasAttribute('aria-pressed')).toBe(false);
 
     const hidePlainBtn = unreadUnsavedDoc.querySelector(
       'button[aria-label="Hide article"]',
