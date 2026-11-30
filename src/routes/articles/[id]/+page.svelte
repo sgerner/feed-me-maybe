@@ -2049,15 +2049,17 @@
           </button>
         </div>
       {/if}
-      <iframe
-        bind:this={iframeEl}
-        src={iframeUrl}
-        title={article.title}
-        class="h-full w-full border-none"
-        sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"
-        referrerpolicy="no-referrer"
-        onload={dismissIframeLoading}
-      ></iframe>
+      {#key iframeUrl}
+        <iframe
+          bind:this={iframeEl}
+          src={iframeUrl}
+          title={article.title}
+          class="h-full w-full border-none"
+          sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"
+          referrerpolicy="no-referrer"
+          onload={dismissIframeLoading}
+        ></iframe>
+      {/key}
     </div>
   {:else}
     <article
