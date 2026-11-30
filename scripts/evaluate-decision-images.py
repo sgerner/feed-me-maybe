@@ -24,6 +24,7 @@ import http.client
 import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -31,6 +32,7 @@ import time
 import warnings
 from collections.abc import Callable
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,10 @@ MAX_ROWS = 12
 FETCH_TIMEOUT_SECONDS = 15
 API_TIMEOUT_SECONDS = 30
 FORMAT_VERSION = 1
+DEFAULT_BACKOFF_BASE_MS = 1_000
+DEFAULT_BACKOFF_MAX_MS = 60_000
+DEFAULT_MAX_429_RETRIES = 3
+DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
 IMAGE_QUESTION_NAMES = ("would_open", "evidence_quality", "hype_speculation")
 TEXT_ONLY_QUESTION_NAMES = ("evidence_quality", "hype_speculation")
 MAGIC_MIMES: dict[str, tuple[str, Callable[[bytes], bool]]] = {
@@ -104,6 +110,55 @@ def sha256_json(value: Any) -> str:
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def env_non_negative_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as error:
+        raise ValueError(f"{name} must be an integer >= {minimum}") from error
+    if value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return value
+
+
+def retry_at_from_header(value: str | None, *, now_ms: int | None = None) -> int | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if re.fullmatch(r"\d+", stripped):
+        retry_at = current_ms + int(stripped) * 1000
+        return retry_at if retry_at > 0 else None
+    try:
+        parsed = parsedate_to_datetime(stripped)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    retry_at = int(parsed.timestamp() * 1000)
+    return retry_at if retry_at > 0 else None
+
+
+def compute_rate_limit_delay_ms(
+    attempt: int,
+    retry_at_ms: int | None,
+    *,
+    now_ms: int,
+    base_ms: int = DEFAULT_BACKOFF_BASE_MS,
+    max_ms: int = DEFAULT_BACKOFF_MAX_MS,
+) -> int:
+    effective_max = max(0, max_ms)
+    effective_base = max(0, base_ms)
+    exponent = max(0, attempt - 1)
+    exp_delay_ms = effective_base * (1 << exponent)
+    header_delay_ms = max(0, retry_at_ms - now_ms) if retry_at_ms is not None else 0
+    return min(effective_max, max(exp_delay_ms, header_delay_ms))
 
 
 def read_key() -> str:
@@ -356,6 +411,13 @@ def api_call(
     questions: dict[str, Any],
     question_names: tuple[str, ...],
     image: tuple[bytes, str, str] | None,
+    backoff_base_ms: int | None = None,
+    backoff_max_ms: int | None = None,
+    max_retries: int | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    now_ms_fn: Callable[[], int] | None = None,
+    connection_factory: Callable[[], http.client.HTTPSConnection] | None = None,
+    retry_state: dict[str, int | None] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"model": MODEL, "state": state, "questions": questions}
     image_sha: str | None = None
@@ -369,30 +431,70 @@ def api_call(
         ]
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     body_sha = sha256_bytes(body)
+    base_ms = (
+        env_non_negative_int("EVAL_BACKOFF_BASE_MS", DEFAULT_BACKOFF_BASE_MS)
+        if backoff_base_ms is None
+        else max(0, backoff_base_ms)
+    )
+    max_ms = (
+        env_non_negative_int("EVAL_BACKOFF_MAX_MS", DEFAULT_BACKOFF_MAX_MS)
+        if backoff_max_ms is None
+        else max(0, backoff_max_ms)
+    )
+    retries = (
+        env_non_negative_int("EVAL_MAX_429_RETRIES", DEFAULT_MAX_429_RETRIES)
+        if max_retries is None
+        else max(0, max_retries)
+    )
+    get_now_ms = now_ms_fn or (lambda: int(time.time() * 1000))
     started = time.monotonic_ns()
     usage: dict[str, int | float] | None = None
     resolved_model: str | None = None
     http_status: int | None = None
     try:
-        connection = http.client.HTTPSConnection(
-            ENDPOINT_HOST, timeout=API_TIMEOUT_SECONDS, context=ssl.create_default_context()
-        )
-        try:
-            connection.request(
-                "POST",
-                ENDPOINT_PATH,
-                body=body,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                    "Content-Length": str(len(body)),
-                },
+        response_bytes = b""
+        for attempt in range(1, retries + 2):
+            connection = (
+                connection_factory()
+                if connection_factory is not None
+                else http.client.HTTPSConnection(
+                    ENDPOINT_HOST, timeout=API_TIMEOUT_SECONDS, context=ssl.create_default_context()
+                )
             )
-            response = connection.getresponse()
-            http_status = response.status
-            response_bytes = response.read(2 * 1024 * 1024 + 1)
-        finally:
-            connection.close()
+            try:
+                connection.request(
+                    "POST",
+                    ENDPOINT_PATH,
+                    body=body,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(body)),
+                    },
+                )
+                response = connection.getresponse()
+                http_status = response.status
+                retry_after_header = response.getheader("Retry-After")
+                response_bytes = response.read(2 * 1024 * 1024 + 1)
+            finally:
+                connection.close()
+
+            if http_status == 429:
+                now_ms = get_now_ms()
+                retry_at_ms = retry_at_from_header(retry_after_header, now_ms=now_ms)
+                if retry_state is not None:
+                    retry_state["retryAtMs"] = retry_at_ms
+                if attempt <= retries:
+                    delay_ms = compute_rate_limit_delay_ms(
+                        attempt,
+                        retry_at_ms,
+                        now_ms=now_ms,
+                        base_ms=base_ms,
+                        max_ms=max_ms,
+                    )
+                    sleep_fn(delay_ms / 1000.0)
+                    continue
+            break
 
         if len(response_bytes) > 2 * 1024 * 1024:
             raise ValueError("response exceeded the 2 MiB parsing limit")
@@ -514,7 +616,7 @@ def append_pair_if_ready(
     existing_pairs.add(key)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="Frozen cohort JSON with row states")
     parser.add_argument("output", type=Path, help="Append-only JSONL results path")
@@ -535,15 +637,38 @@ def parse_args() -> argparse.Namespace:
         default=12,
         help="Maximum rows: 1..12 with images, or 1..80 with --text-only",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--backoff-base-ms",
+        type=int,
+        default=None,
+        help="Override base HTTP 429 backoff in milliseconds",
+    )
+    parser.add_argument(
+        "--max-backoff-ms",
+        type=int,
+        default=None,
+        help="Override maximum HTTP 429 backoff sleep in milliseconds",
+    )
+    args = parser.parse_args(argv)
     maximum = 80 if args.text_only else MAX_ROWS
     if not 1 <= args.limit <= maximum:
         parser.error(f"--limit must be between 1 and {maximum}")
+    if args.backoff_base_ms is not None and args.backoff_base_ms < 0:
+        parser.error("--backoff-base-ms must be >= 0")
+    if args.max_backoff_ms is not None and args.max_backoff_ms < 0:
+        parser.error("--max-backoff-ms must be >= 0")
     return args
 
 
-def run() -> int:
-    args = parse_args()
+def run(
+    argv: list[str] | None = None,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    now_ms_fn: Callable[[], int] | None = None,
+    connection_factory: Callable[[], http.client.HTTPSConnection] | None = None,
+    image_fetcher: Callable[[Any], tuple[bytes, str, str]] = fetch_image,
+) -> int:
+    args = parse_args(argv)
     cohort, cohort_hash = load_cohort(args.input)
     question_names = TEXT_ONLY_QUESTION_NAMES if args.text_only else IMAGE_QUESTION_NAMES
     questions, questions_hash = load_questions(args.questions, question_names)
@@ -625,8 +750,52 @@ def run() -> int:
         },
     )
 
+    backoff_base_ms = (
+        env_non_negative_int("EVAL_BACKOFF_BASE_MS", DEFAULT_BACKOFF_BASE_MS)
+        if args.backoff_base_ms is None
+        else args.backoff_base_ms
+    )
+    backoff_max_ms = (
+        env_non_negative_int("EVAL_BACKOFF_MAX_MS", DEFAULT_BACKOFF_MAX_MS)
+        if args.max_backoff_ms is None
+        else args.max_backoff_ms
+    )
+    max_retries = env_non_negative_int("EVAL_MAX_429_RETRIES", DEFAULT_MAX_429_RETRIES)
+    max_consecutive_failures = env_non_negative_int(
+        "EVAL_MAX_CONSECUTIVE_FAILURES", DEFAULT_MAX_CONSECUTIVE_FAILURES, minimum=1
+    )
+    get_now_ms = now_ms_fn or (lambda: int(time.time() * 1000))
+
     failures = 0
+    consecutive_failures: dict[str, int] = {"subq": 0}
+    provider_cooldown_until_ms: dict[str, int] = {}
     fatal_error: str | None = None
+
+    def wait_for_provider_cooldown(provider: str) -> None:
+        cooldown_until = provider_cooldown_until_ms.pop(provider, None)
+        if cooldown_until is None:
+            return
+        remaining_ms = cooldown_until - get_now_ms()
+        if remaining_ms > 0:
+            sleep_fn(min(backoff_max_ms, remaining_ms) / 1000.0)
+
+    def check_fatal_failure(provider: str, provider_label: str, http_status: Any) -> str | None:
+        if (
+            isinstance(http_status, int)
+            and 400 <= http_status < 500
+            and http_status not in (408, 425, 429)
+        ):
+            return f"{provider_label} returned HTTP {http_status}; stopped before further calls"
+        if consecutive_failures[provider] >= max_consecutive_failures:
+            count_label = (
+                "Three" if max_consecutive_failures == 3 else str(max_consecutive_failures)
+            )
+            return (
+                f"{count_label} consecutive {provider_label} API calls failed; "
+                "stopped before further calls"
+            )
+        return None
+
     for index, row in enumerate(selected_rows):
         row_id = str(row.get("id", "")).strip()
         if not row_id:
@@ -681,12 +850,21 @@ def run() -> int:
             call_key = row_call_key(cohort_hash, experiment_hash, row_id, "profile_free_text_only")
             if call_key in completed:
                 continue
+            wait_for_provider_cooldown("subq")
+            retry_state: dict[str, int | None] = {}
             result = api_call(
                 api_key=api_key,
                 state=state,
                 questions=questions,
                 question_names=question_names,
                 image=None,
+                backoff_base_ms=backoff_base_ms,
+                backoff_max_ms=backoff_max_ms,
+                max_retries=max_retries,
+                sleep_fn=sleep_fn,
+                now_ms_fn=get_now_ms,
+                connection_factory=connection_factory,
+                retry_state=retry_state,
             )
             record = {
                 "recordType": "call",
@@ -706,17 +884,20 @@ def run() -> int:
             append_jsonl(args.output, record)
             if result["status"] == "ok":
                 completed.add(call_key)
+                consecutive_failures["subq"] = 0
             else:
                 failures += 1
+                consecutive_failures["subq"] += 1
+                retry_at_ms = retry_state.get("retryAtMs")
+                if result["httpStatus"] == 429 and retry_at_ms is not None:
+                    provider_cooldown_until_ms["subq"] = retry_at_ms
             print(
                 f"{result['status'].upper()} row={row_id} mode=profile_free_text_only "
                 f"latency={result['latencyMs']}ms bytes={result['serializedBytes']}"
                 + (f" error={result['error']}" if result["error"] else "")
             )
-            if result["httpStatus"] in (401, 402, 403):
-                fatal_error = (
-                    f"SubQ returned HTTP {result['httpStatus']}; stopped before further calls"
-                )
+            fatal_error = check_fatal_failure("subq", "SubQ", result["httpStatus"])
+            if fatal_error:
                 break
             continue
 
@@ -739,7 +920,7 @@ def run() -> int:
             continue
 
         try:
-            image_content = fetch_image(row.get("imageUrl"))
+            image_content = image_fetcher(row.get("imageUrl"))
         except ImageInputError as error:
             append_jsonl(
                 args.output,
@@ -764,12 +945,21 @@ def run() -> int:
                 continue
             if mode == "with_image" and not need_image:
                 continue
+            wait_for_provider_cooldown("subq")
+            retry_state_pair: dict[str, int | None] = {}
             result = api_call(
                 api_key=api_key,
                 state=row["state"],
                 questions=questions,
                 question_names=question_names,
                 image=image,
+                backoff_base_ms=backoff_base_ms,
+                backoff_max_ms=backoff_max_ms,
+                max_retries=max_retries,
+                sleep_fn=sleep_fn,
+                now_ms_fn=get_now_ms,
+                connection_factory=connection_factory,
+                retry_state=retry_state_pair,
             )
             record = {
                 "recordType": "call",
@@ -790,17 +980,20 @@ def run() -> int:
             if result["status"] == "ok":
                 completed.add(key)
                 successful_calls[key] = record
+                consecutive_failures["subq"] = 0
             else:
                 failures += 1
+                consecutive_failures["subq"] += 1
+                retry_at_ms = retry_state_pair.get("retryAtMs")
+                if result["httpStatus"] == 429 and retry_at_ms is not None:
+                    provider_cooldown_until_ms["subq"] = retry_at_ms
             print(
                 f"{result['status'].upper()} row={row_id} mode={mode} "
                 f"latency={result['latencyMs']}ms bytes={result['serializedBytes']}"
                 + (f" error={result['error']}" if result["error"] else "")
             )
-            if result["httpStatus"] in (401, 402, 403):
-                fatal_error = (
-                    f"SubQ returned HTTP {result['httpStatus']}; stopped before further calls"
-                )
+            fatal_error = check_fatal_failure("subq", "SubQ", result["httpStatus"])
+            if fatal_error:
                 break
         if fatal_error:
             break

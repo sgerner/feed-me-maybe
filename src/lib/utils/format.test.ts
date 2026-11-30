@@ -302,6 +302,29 @@ describe('formatContent', () => {
     expect(html).not.toContain('Copy code');
   });
 
+  it('strips closed and repeated unclosed DOCTYPE declarations in bounded linear time', () => {
+    expect(sanitizeHtml('<!DOCTYPE html><p>Standard document</p>')).toBe(
+      '<p>Standard document</p>',
+    );
+    expect(
+      sanitizeHtml(
+        '<!doctype html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><p>Legacy document</p><!DOCTYPE html',
+      ),
+    ).toBe('<p>Legacy document</p>');
+
+    const smallHtml = '<p>Small marker check</p>' + '<!DOCTYPE '.repeat(3000);
+    const largeHtml = '<p>Large marker check</p>' + '<!DOCTYPE '.repeat(12000);
+
+    expect(sanitizeHtml(smallHtml)).toBe('<p>Small marker check</p>');
+
+    const start = performance.now();
+    const sanitizedLarge = sanitizeHtml(largeHtml);
+    const elapsedMs = performance.now() - start;
+
+    expect(sanitizedLarge).toBe('<p>Large marker check</p>');
+    expect(elapsedMs).toBeLessThan(50);
+  });
+
   it('handles mismatched closing tags and interleaved tags with balanced output', () => {
     expect(sanitizeHtml('<p>Alpha</u></div></span></br></img>Beta</p>')).toBe(
       '<p>AlphaBeta</p>',
