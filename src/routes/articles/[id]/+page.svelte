@@ -16,6 +16,21 @@
     isModalTargetOrOpen,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
+    clampSpeechRate,
+    DEFAULT_SPEECH_RATE,
+    extractReaderSpeechBlocks,
+    findInitialSpeechBlockIndex,
+    formatSpeechRate,
+    MAX_SPEECH_RATE,
+    MIN_SPEECH_RATE,
+    parseStoredSpeechRate,
+    resolveReaderSpeechShortcut,
+    SPEECH_RATE_STEP,
+    SPEECH_RATE_STORAGE_KEY,
+    type ReaderSpeechBlock,
+    type SpeechPlaybackState,
+  } from '#lib/utils/reader-tts.ts';
+  import {
     countUserContentIds,
     extractArticleHeadings,
     formatContent,
@@ -107,6 +122,7 @@
   let iframeLoading = $state(true);
   let lightboxOpen = $state(false);
   let lightboxIndex = $state(0);
+  let articleTitleEl = $state<HTMLHeadingElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
   let lightboxBackdropEl = $state<HTMLDivElement | null>(null);
@@ -218,7 +234,14 @@
   );
 
   let fontScale = $state(1);
-  let isSpeaking = $state(false);
+  let speechState = $state<SpeechPlaybackState>('idle');
+  let speechBlocks = $state<ReaderSpeechBlock[]>([]);
+  let currentSpeechBlockIndex = $state(0);
+  let speechRate = $state(DEFAULT_SPEECH_RATE);
+  let speechSessionToken = 0;
+  let speechResumeCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeSpeechElement: HTMLElement | null = null;
+  let lastSpeechContentSignature = '';
 
   const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
   const MAX_READING_PROGRESS_ENTRIES = 200;
@@ -453,10 +476,7 @@
       lightboxOpen = false;
       lightboxIndex = 0;
       iframeLoading = true;
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
-      isSpeaking = false;
+      stopSpeech();
       if (hadPreviousArticle) {
         void restoreArticleScrollProgress(nextArticleId);
       }
@@ -585,6 +605,13 @@
       // Reader controls remain useful when storage is unavailable.
     }
 
+    try {
+      const rawSpeechRate = localStorage.getItem(SPEECH_RATE_STORAGE_KEY);
+      speechRate = parseStoredSpeechRate(rawSpeechRate);
+    } catch {
+      // Reader controls remain useful when storage is unavailable.
+    }
+
     const main = document.querySelector<HTMLElement>('#main-content, main');
     void restoreArticleScrollProgress(article.id);
 
@@ -602,10 +629,7 @@
       main?.removeEventListener('scroll', updateProgress);
       loadFullTextController?.abort();
       loadFullTextController = null;
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
-      isSpeaking = false;
+      stopSpeech();
     };
   });
 
@@ -696,37 +720,351 @@
     await shareArticleLink(article, 'Article link copied');
   }
 
-  function speakArticle() {
-    if (!('speechSynthesis' in window)) {
+  function clearSpeechResumeTimer(): void {
+    if (speechResumeCheckTimer !== null) {
+      clearTimeout(speechResumeCheckTimer);
+      speechResumeCheckTimer = null;
+    }
+  }
+
+  function clearActiveSpeechHighlight(): void {
+    if (activeSpeechElement) {
+      activeSpeechElement.removeAttribute('data-tts-active');
+      activeSpeechElement = null;
+    }
+    if (readerArticleEl) {
+      for (const el of readerArticleEl.querySelectorAll('[data-tts-active]')) {
+        el.removeAttribute('data-tts-active');
+      }
+    }
+  }
+
+  function scrollSpeechElementIntoView(
+    targetEl: HTMLElement,
+    force = false,
+  ): void {
+    if (typeof document === 'undefined') return;
+
+    let ancestor = targetEl.parentElement;
+    while (ancestor && ancestor !== readerArticleEl) {
+      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
+        ancestor.open = true;
+      }
+      ancestor = ancestor.parentElement;
+    }
+
+    const main = document.querySelector<HTMLElement>('#main-content, main');
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
+
+    if (main) {
+      const mainRect = main.getBoundingClientRect();
+      const targetRect = targetEl.getBoundingClientRect();
+      const topComfort = mainRect.top + 72;
+      const bottomComfort = mainRect.bottom - 116;
+      if (
+        !force &&
+        targetRect.top >= topComfort &&
+        targetRect.bottom <= bottomComfort
+      ) {
+        return;
+      }
+      const targetOffset = Math.max(
+        72,
+        Math.min(160, Math.round(mainRect.height * 0.28)),
+      );
+      const maxScroll = Math.max(0, main.scrollHeight - main.clientHeight);
+      const nextTop = Math.min(
+        maxScroll,
+        Math.max(
+          0,
+          main.scrollTop + (targetRect.top - mainRect.top) - targetOffset,
+        ),
+      );
+      main.scrollTo({ top: nextTop, behavior });
+    } else {
+      targetEl.scrollIntoView({ behavior, block: 'center' });
+    }
+  }
+
+  function highlightSpeechBlock(
+    index: number,
+    options: { scroll?: boolean; forceScroll?: boolean } = {},
+  ): void {
+    const nextEl = speechBlocks[index]?.element ?? null;
+    if (activeSpeechElement && activeSpeechElement !== nextEl) {
+      activeSpeechElement.removeAttribute('data-tts-active');
+    }
+    activeSpeechElement = nextEl;
+    if (nextEl) {
+      nextEl.setAttribute('data-tts-active', 'true');
+      if (options.scroll !== false) {
+        scrollSpeechElementIntoView(nextEl, Boolean(options.forceScroll));
+      }
+    }
+  }
+
+  function stopSpeech(): void {
+    speechSessionToken += 1;
+    clearSpeechResumeTimer();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore browser synthesis teardown errors.
+      }
+    }
+    speechState = 'idle';
+    speechBlocks = [];
+    currentSpeechBlockIndex = 0;
+    clearActiveSpeechHighlight();
+  }
+
+  function speakBlockAt(
+    index: number,
+    options: { forceScroll?: boolean } = {},
+  ): void {
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      typeof SpeechSynthesisUtterance === 'undefined'
+    ) {
+      stopSpeech();
+      return;
+    }
+    if (index < 0 || index >= speechBlocks.length) {
+      stopSpeech();
+      return;
+    }
+
+    clearSpeechResumeTimer();
+    const token = ++speechSessionToken;
+    const previousEl = activeSpeechElement;
+    const block = speechBlocks[index];
+    currentSpeechBlockIndex = index;
+    speechState = 'speaking';
+
+    const shouldScroll =
+      Boolean(options.forceScroll) || block.element !== previousEl;
+    highlightSpeechBlock(index, {
+      scroll: shouldScroll,
+      forceScroll: options.forceScroll,
+    });
+
+    const utterance = new SpeechSynthesisUtterance(block.text);
+    utterance.rate = speechRate;
+    const langAttr = block.element?.closest('[lang]')?.getAttribute('lang');
+    if (langAttr) {
+      utterance.lang = langAttr;
+    }
+
+    utterance.onstart = () => {
+      if (token !== speechSessionToken) return;
+      speechState = 'speaking';
+    };
+    utterance.onpause = () => {
+      if (token !== speechSessionToken) return;
+      if (speechState === 'speaking') {
+        speechState = 'paused';
+      }
+    };
+    utterance.onresume = () => {
+      if (token !== speechSessionToken) return;
+      if (speechState === 'paused') {
+        speechState = 'speaking';
+      }
+    };
+    utterance.onend = () => {
+      if (token !== speechSessionToken) return;
+      const nextIndex = index + 1;
+      if (nextIndex < speechBlocks.length) {
+        speakBlockAt(nextIndex);
+      } else {
+        stopSpeech();
+      }
+    };
+    utterance.onerror = (event) => {
+      if (token !== speechSessionToken) return;
+      const errorCode = (event as SpeechSynthesisErrorEvent | undefined)?.error;
+      if (errorCode === 'canceled' || errorCode === 'interrupted') {
+        return;
+      }
+      stopSpeech();
+      addToast('Text-to-speech playback stopped unexpectedly', 'info');
+    };
+
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utterance);
+  }
+
+  function currentSpeechSignature(): string {
+    return `${article.id}::${isReaderMode}::${renderedArticleContent}::${
+      !activeBodyContent ? (article.summary ?? '') : ''
+    }`;
+  }
+
+  function startSpeech(): void {
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      typeof SpeechSynthesisUtterance === 'undefined'
+    ) {
       addToast('Text-to-speech is not available in this browser', 'info');
       return;
     }
+    if (!isReaderMode) return;
 
-    if (isSpeaking) {
-      window.speechSynthesis.cancel();
-      isSpeaking = false;
-      return;
-    }
-
-    const rawReadable = stripHtmlToText(
-      activeBodyContent || articleContent || article.summary,
-    );
-    const text = rawReadable
-      ? articleContentEl?.textContent?.trim() || rawReadable
-      : '';
-    if (!text) {
+    const blocks = extractReaderSpeechBlocks(articleContentEl, {
+      title: article.title,
+      titleElement: articleTitleEl,
+    });
+    const hasReadableProse = blocks.some((block) => !block.isTitle);
+    if (!hasReadableProse || blocks.length === 0) {
       addToast('There is no readable text for this article', 'info');
       return;
     }
 
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = 0.96;
-    utterance.onend = () => (isSpeaking = false);
-    utterance.onerror = () => (isSpeaking = false);
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(utterance);
-    isSpeaking = true;
+    lastSpeechContentSignature = currentSpeechSignature();
+    speechBlocks = blocks;
+    const main = document.querySelector<HTMLElement>('#main-content, main');
+    const initialIndex = findInitialSpeechBlockIndex(blocks, main);
+    speakBlockAt(initialIndex);
   }
+
+  function pauseSpeech(): void {
+    if (speechState !== 'speaking') return;
+    clearSpeechResumeTimer();
+    speechState = 'paused';
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.pause();
+      } catch {
+        // Keep paused state so resumeSpeech restarts from currentSpeechBlockIndex.
+      }
+    }
+  }
+
+  function resumeSpeech(): void {
+    if (speechState !== 'paused') return;
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      speechBlocks.length === 0
+    ) {
+      stopSpeech();
+      return;
+    }
+
+    const synth = window.speechSynthesis;
+    if (!synth.paused && !synth.speaking && !synth.pending) {
+      speakBlockAt(currentSpeechBlockIndex);
+      return;
+    }
+
+    try {
+      synth.resume();
+      speechState = 'speaking';
+    } catch {
+      speakBlockAt(currentSpeechBlockIndex);
+      return;
+    }
+
+    clearSpeechResumeTimer();
+    const expectedToken = speechSessionToken;
+    speechResumeCheckTimer = setTimeout(() => {
+      speechResumeCheckTimer = null;
+      if (expectedToken !== speechSessionToken || speechState !== 'speaking') {
+        return;
+      }
+      if (synth.paused || (!synth.speaking && !synth.pending)) {
+        speakBlockAt(currentSpeechBlockIndex);
+      }
+    }, 150);
+  }
+
+  function toggleSpeech(): void {
+    if (speechState === 'idle') {
+      startSpeech();
+    } else if (speechState === 'speaking') {
+      pauseSpeech();
+    } else {
+      resumeSpeech();
+    }
+  }
+
+  function skipSpeechBlock(delta: number): void {
+    if (speechState === 'idle' || speechBlocks.length === 0) return;
+    const targetIndex = Math.max(
+      0,
+      Math.min(speechBlocks.length - 1, currentSpeechBlockIndex + delta),
+    );
+    if (speechState === 'speaking') {
+      speakBlockAt(targetIndex);
+    } else {
+      clearSpeechResumeTimer();
+      speechSessionToken += 1;
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      currentSpeechBlockIndex = targetIndex;
+      highlightSpeechBlock(targetIndex, { scroll: true });
+    }
+  }
+
+  function jumpToSpokenBlock(): void {
+    if (speechState === 'idle' || speechBlocks.length === 0) return;
+    const activeEl =
+      speechBlocks[currentSpeechBlockIndex]?.element ?? activeSpeechElement;
+    if (activeEl) {
+      highlightSpeechBlock(currentSpeechBlockIndex, {
+        scroll: true,
+        forceScroll: true,
+      });
+    }
+  }
+
+  function adjustSpeechRate(delta: number): void {
+    const nextRate = clampSpeechRate(speechRate + delta);
+    const changed = nextRate !== speechRate;
+    speechRate = nextRate;
+    try {
+      localStorage.setItem(SPEECH_RATE_STORAGE_KEY, String(nextRate));
+    } catch {
+      // Reader controls remain useful when storage is unavailable.
+    }
+
+    if (!changed || speechState === 'idle' || speechBlocks.length === 0) {
+      return;
+    }
+
+    if (speechState === 'speaking') {
+      speakBlockAt(currentSpeechBlockIndex, { forceScroll: false });
+    } else if (speechState === 'paused') {
+      clearSpeechResumeTimer();
+      speechSessionToken += 1;
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    }
+  }
+
+  $effect(() => {
+    const signature = currentSpeechSignature();
+    const active = untrack(() => speechState !== 'idle');
+    if (!active) {
+      lastSpeechContentSignature = signature;
+      return;
+    }
+    if (
+      lastSpeechContentSignature &&
+      signature !== lastSpeechContentSignature
+    ) {
+      stopSpeech();
+      lastSpeechContentSignature = signature;
+    }
+  });
 
   // Prevent main scroll when in iframe/proxy mode
   $effect(() => {
@@ -1047,6 +1385,24 @@
     ) {
       event.preventDefault();
       closeReaderMore();
+      return;
+    }
+
+    const speechAction = resolveReaderSpeechShortcut(event, {
+      isReaderMode,
+      lightboxOpen,
+      speechState,
+      singleKeyShortcutsEnabled: getSingleKeyShortcutsEnabled(),
+    });
+    if (speechAction) {
+      event.preventDefault();
+      if (speechAction === 'toggle') toggleSpeech();
+      else if (speechAction === 'stop') stopSpeech();
+      else if (speechAction === 'rate-down')
+        adjustSpeechRate(-SPEECH_RATE_STEP);
+      else if (speechAction === 'rate-up') adjustSpeechRate(SPEECH_RATE_STEP);
+      else if (speechAction === 'skip-prev') skipSpeechBlock(-1);
+      else if (speechAction === 'skip-next') skipSpeechBlock(1);
       return;
     }
 
@@ -1713,6 +2069,7 @@
             {/if}
           </div>
           <h1
+            bind:this={articleTitleEl}
             class="mt-3 font-bold leading-tight"
             style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
               1.5 * fontScale
@@ -1880,7 +2237,11 @@
               {@html formatContent(article.summary, article.url)}
             </div>
           {:else}
-            <p class="italic" style="color: var(--color-surface-300);">
+            <p
+              data-tts-ignore
+              class="italic"
+              style="color: var(--color-surface-300);"
+            >
               No content available.
             </p>
           {/if}
@@ -2046,96 +2407,261 @@
 
   <div
     class="reader-action-bar"
+    class:reader-action-bar-tts={isReaderMode && speechState !== 'idle'}
     role="group"
     aria-label="Article reader actions"
     data-no-reader-swipe
     in:fly={{ y: 16, duration: 220 }}
   >
-    <a
-      href={returnPath}
-      data-sveltekit-replacestate
-      class="reader-bar-btn"
-      aria-label="Back to article list"
-      title="Back"
-    >
-      <svg
-        xmlns="http://www.w3.org/2000/svg"
-        width="18"
-        height="18"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg
+    {#if isReaderMode && speechState !== 'idle'}
+      <div
+        class="reader-tts-controls"
+        role="group"
+        aria-label="Speech playback controls"
       >
-    </a>
-
-    {#if previousId}
-      <a
-        class="reader-bar-btn"
-        href={readerHref(previousId)}
-        data-sveltekit-replacestate
-        aria-label="Previous article"
-        title="Previous article (k)"
-      >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-          ><path d="M19 12H5" /><path d="m12 19-7-7 7-7" /></svg
+        <button
+          type="button"
+          class="reader-bar-btn"
+          disabled={currentSpeechBlockIndex <= 0}
+          onclick={() => skipSpeechBlock(-1)}
+          aria-label="Previous spoken block"
+          title="Previous spoken block (←)"
         >
-      </a>
-    {/if}
-    {#if nextId}
-      <a
-        class="reader-bar-btn"
-        href={readerHref(nextId)}
-        data-sveltekit-replacestate
-        aria-label="Next article"
-        title="Next article (j)"
-      >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-          ><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg
-        >
-      </a>
-    {:else if canLoadMoreNext}
-      <button
-        type="button"
-        class="reader-bar-btn"
-        aria-label="Next article"
-        aria-busy={prefetchingQueue}
-        title={prefetchingQueue
-          ? 'Loading next article…'
-          : failedPrefetchKey
-            ? 'Retry loading next article (j)'
-            : 'Next article (j)'}
-        onclick={() => void handleLoadMoreNext()}
-      >
-        {#if prefetchingQueue}
-          <span
-            class="inline-block h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent"
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
             aria-hidden="true"
-          ></span>
-        {:else}
+            ><polygon points="19 20 9 12 19 4 19 20" /><line
+              x1="5"
+              y1="19"
+              x2="5"
+              y2="5"
+            /></svg
+          >
+        </button>
+
+        <button
+          type="button"
+          class="reader-bar-btn reader-bar-btn-active"
+          onclick={toggleSpeech}
+          aria-label={speechState === 'speaking'
+            ? 'Pause reading aloud'
+            : 'Resume reading aloud'}
+          title={speechState === 'speaking'
+            ? 'Pause reading aloud (p)'
+            : 'Resume reading aloud (p)'}
+        >
+          {#if speechState === 'speaking'}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              aria-hidden="true"
+              ><rect x="6" y="5" width="4" height="14" rx="1" /><rect
+                x="14"
+                y="5"
+                width="4"
+                height="14"
+                rx="1"
+              /></svg
+            >
+          {:else}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" /></svg
+            >
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          class="reader-bar-btn"
+          disabled={currentSpeechBlockIndex >= speechBlocks.length - 1}
+          onclick={() => skipSpeechBlock(1)}
+          aria-label="Next spoken block"
+          title="Next spoken block (→)"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            ><polygon points="5 4 15 12 5 20 5 4" /><line
+              x1="19"
+              y1="5"
+              x2="19"
+              y2="19"
+            /></svg
+          >
+        </button>
+
+        <button
+          type="button"
+          class="reader-bar-btn"
+          onclick={stopSpeech}
+          aria-label="Stop reading aloud"
+          title="Stop reading aloud (Shift+P)"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="currentColor"
+            aria-hidden="true"
+            ><rect x="6" y="6" width="12" height="12" rx="2" /></svg
+          >
+        </button>
+
+        <button
+          type="button"
+          class="reader-bar-btn"
+          onclick={jumpToSpokenBlock}
+          aria-label="Jump to spoken block"
+          title="Jump to spoken block"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            ><circle cx="12" cy="12" r="7" /><circle
+              cx="12"
+              cy="12"
+              r="2"
+            /><line x1="12" y1="2" x2="12" y2="5" /><line
+              x1="12"
+              y1="19"
+              x2="12"
+              y2="22"
+            /><line x1="2" y1="12" x2="5" y2="12" /><line
+              x1="19"
+              y1="12"
+              x2="22"
+              y2="12"
+            /></svg
+          >
+        </button>
+
+        <button
+          type="button"
+          class="reader-bar-btn"
+          disabled={speechRate <= MIN_SPEECH_RATE}
+          onclick={() => adjustSpeechRate(-SPEECH_RATE_STEP)}
+          aria-label="Decrease speech speed"
+          title="Decrease speech speed (,)"
+        >
+          <span class="text-xs font-bold leading-none" aria-hidden="true"
+            >−</span
+          >
+        </button>
+
+        <span
+          class="reader-tts-rate"
+          role="status"
+          aria-live="polite"
+          title={`Speech speed: ${formatSpeechRate(speechRate)}`}
+        >
+          <span class="sr-only">Speech speed </span>{formatSpeechRate(
+            speechRate,
+          )}
+        </span>
+
+        <button
+          type="button"
+          class="reader-bar-btn"
+          disabled={speechRate >= MAX_SPEECH_RATE}
+          onclick={() => adjustSpeechRate(SPEECH_RATE_STEP)}
+          aria-label="Increase speech speed"
+          title="Increase speech speed (.)"
+        >
+          <span class="text-xs font-bold leading-none" aria-hidden="true"
+            >+</span
+          >
+        </button>
+
+        <div class="reader-bar-divider" aria-hidden="true"></div>
+      </div>
+    {/if}
+
+    <div class="reader-bar-primary">
+      <a
+        href={returnPath}
+        data-sveltekit-replacestate
+        class="reader-bar-btn"
+        aria-label="Back to article list"
+        title="Back"
+      >
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg
+        >
+      </a>
+
+      {#if previousId}
+        <a
+          class="reader-bar-btn"
+          href={readerHref(previousId)}
+          data-sveltekit-replacestate
+          aria-label="Previous article"
+          title="Previous article (k)"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            ><path d="M19 12H5" /><path d="m12 19-7-7 7-7" /></svg
+          >
+        </a>
+      {/if}
+      {#if nextId}
+        <a
+          class="reader-bar-btn"
+          href={readerHref(nextId)}
+          data-sveltekit-replacestate
+          aria-label="Next article"
+          title="Next article (j)"
+        >
           <svg
             xmlns="http://www.w3.org/2000/svg"
             width="18"
@@ -2149,88 +2675,79 @@
             aria-hidden="true"
             ><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg
           >
-        {/if}
-      </button>
-    {/if}
-
-    <div class="reader-bar-divider" aria-hidden="true"></div>
-
-    <button
-      type="button"
-      class="reader-bar-btn"
-      class:reader-bar-btn-saved={saved}
-      disabled={Boolean(pendingAction)}
-      onclick={() => interact('save')}
-      aria-label={saved ? 'Unsave article' : 'Save article'}
-      aria-pressed={saved}
-      title={saved ? 'Saved (s)' : 'Save article (s)'}
-    >
-      <svg
-        xmlns="http://www.w3.org/2000/svg"
-        width="18"
-        height="18"
-        viewBox="0 0 24 24"
-        fill={saved ? 'currentColor' : 'none'}
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
-        ><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg
-      >
-    </button>
-
-    <button
-      type="button"
-      class="reader-bar-btn"
-      class:reader-bar-btn-active={!read}
-      disabled={Boolean(pendingAction)}
-      onclick={() => void toggleRead()}
-      aria-label={read ? 'Mark as unread' : 'Mark as read'}
-      aria-pressed={!read}
-      title={read ? 'Mark as unread (m)' : 'Mark as read (m)'}
-    >
-      <svg
-        xmlns="http://www.w3.org/2000/svg"
-        width="18"
-        height="18"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg
-      >
-    </button>
-
-    {#if isReaderMode && isSpeaking}
-      <button
-        type="button"
-        class="reader-bar-btn reader-bar-btn-active"
-        onclick={speakArticle}
-        aria-label="Stop reading aloud"
-        title="Stop reading aloud"
-      >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="currentColor"
-          aria-hidden="true"
-          ><rect x="6" y="6" width="12" height="12" rx="2" /></svg
+        </a>
+      {:else if canLoadMoreNext}
+        <button
+          type="button"
+          class="reader-bar-btn"
+          aria-label="Next article"
+          aria-busy={prefetchingQueue}
+          title={prefetchingQueue
+            ? 'Loading next article…'
+            : failedPrefetchKey
+              ? 'Retry loading next article (j)'
+              : 'Next article (j)'}
+          onclick={() => void handleLoadMoreNext()}
         >
-      </button>
-    {/if}
+          {#if prefetchingQueue}
+            <span
+              class="inline-block h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent"
+              aria-hidden="true"
+            ></span>
+          {:else}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+              ><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg
+            >
+          {/if}
+        </button>
+      {/if}
 
-    {#if isReaderMode}
+      <div class="reader-bar-divider" aria-hidden="true"></div>
+
       <button
         type="button"
         class="reader-bar-btn"
-        onclick={() => void shareArticle()}
-        aria-label="Share article"
-        title="Share article"
+        class:reader-bar-btn-saved={saved}
+        disabled={Boolean(pendingAction)}
+        onclick={() => interact('save')}
+        aria-label={saved ? 'Unsave article' : 'Save article'}
+        aria-pressed={saved}
+        title={saved ? 'Saved (s)' : 'Save article (s)'}
+      >
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill={saved ? 'currentColor' : 'none'}
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+          ><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg
+        >
+      </button>
+
+      <button
+        type="button"
+        class="reader-bar-btn"
+        class:reader-bar-btn-active={!read}
+        disabled={Boolean(pendingAction)}
+        onclick={() => void toggleRead()}
+        aria-label={read ? 'Mark as unread' : 'Mark as read'}
+        aria-pressed={!read}
+        title={read ? 'Mark as unread (m)' : 'Mark as read (m)'}
       >
         <svg
           xmlns="http://www.w3.org/2000/svg"
@@ -2242,250 +2759,439 @@
           stroke-width="2"
           stroke-linecap="round"
           stroke-linejoin="round"
-          aria-hidden="true"
-          ><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle
-            cx="18"
-            cy="19"
-            r="3"
-          /><path d="m8.6 13.5 6.8 4" /><path d="m15.4 6.5-6.8 4" /></svg
+          aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg
         >
       </button>
-    {/if}
 
-    <details
-      class="reader-bar-more"
-      data-reader-more
-      bind:open={readerMoreOpen}
-      use:disclosureMenu={{
-        onOpenChange: (open) => {
-          readerMoreOpen = open;
-        },
-      }}
-    >
-      <summary
-        bind:this={readerMoreSummaryEl}
-        class="reader-bar-btn"
-        class:reader-bar-btn-open={readerMoreOpen}
-        aria-label="More reader actions"
-        aria-controls="reader-more-actions"
-        aria-expanded={readerMoreOpen}
-        title="More reader actions"
-      >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="currentColor"
-          aria-hidden="true"
-        >
-          <circle cx="5" cy="12" r="1.5" />
-          <circle cx="12" cy="12" r="1.5" />
-          <circle cx="19" cy="12" r="1.5" />
-        </svg>
-      </summary>
-
-      <div
-        id="reader-more-actions"
-        class="absolute bottom-full left-1/2 z-40 mb-2 flex w-[min(24rem,calc(100vw-1rem))] -translate-x-1/2 flex-col items-stretch justify-start gap-1 overflow-y-auto overscroll-contain rounded-sm border p-2 shadow-2xl backdrop-blur-xl"
-        role="group"
-        aria-label="Additional reader controls"
-        style="max-height: max(5rem, min(28rem, calc(100dvh - 6rem - env(safe-area-inset-top) - env(safe-area-inset-bottom)))); background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
-      >
-        <div class="flex w-full items-center gap-1">
-          <button
-            type="button"
-            class="action-btn min-h-11 flex-1 rounded-full px-3 {liked
-              ? '!text-primary-400 !bg-primary-500/10 !border-primary-500/30'
-              : ''}"
-            disabled={Boolean(pendingAction) || reactionsLocked}
-            onclick={() => {
-              closeReaderMore();
-              void interact('thumbs_up');
-            }}
-            aria-label={liked ? 'Remove like' : 'Like article'}
-            aria-pressed={liked}
-            title={liked ? 'Remove like' : 'Like'}
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill={liked ? 'currentColor' : 'none'}
-              stroke="currentColor"
-              stroke-width="2"
-              aria-hidden="true"
-              ><path d="M7 10v12" /><path
-                d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
-              /></svg
-            >
-            <span class="ml-1.5">{liked ? 'Liked' : 'Like'}</span>
-          </button>
-          <button
-            type="button"
-            class="action-btn min-h-11 flex-1 rounded-full px-3 {disliked
-              ? '!text-error-400 !bg-error-500/10 !border-error-500/30'
-              : ''}"
-            disabled={Boolean(pendingAction) || reactionsLocked}
-            onclick={() => {
-              closeReaderMore();
-              void interact('thumbs_down');
-            }}
-            aria-label="Dislike and hide article"
-            aria-pressed={disliked}
-            title="Dislike and hide"
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill={disliked ? 'currentColor' : 'none'}
-              stroke="currentColor"
-              stroke-width="2"
-              aria-hidden="true"
-              ><path d="M17 14V2" /><path
-                d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
-              /></svg
-            >
-            <span class="ml-1.5">{disliked ? 'Disliked' : 'Dislike'}</span>
-          </button>
-        </div>
-
-        {#if isReaderMode}
-          <div class="flex w-full items-center gap-1">
-            <button
-              type="button"
-              class="action-btn min-h-11 flex-1 rounded-full px-3"
-              onclick={() => adjustFontScale(-0.05)}
-              aria-label="Decrease text size"
-              title="Decrease text size">A−</button
-            >
-            <button
-              type="button"
-              class="action-btn min-h-11 flex-1 rounded-full px-3"
-              onclick={() => adjustFontScale(0.05)}
-              aria-label="Increase text size"
-              title="Increase text size">A+</button
-            >
-          </div>
-
-          <button
-            type="button"
-            class="action-btn min-h-11 w-full rounded-full px-3"
-            onclick={() => {
-              closeReaderMore();
-              speakArticle();
-            }}
-            aria-pressed={isSpeaking}
-            aria-label={isSpeaking
-              ? 'Stop reading aloud'
-              : 'Read article aloud'}
-            title={isSpeaking ? 'Stop reading aloud' : 'Read article aloud'}
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-              ><path d="M11 5 6 9H2v6h4l5 4z" /><path
-                d="M19.07 4.93a10 10 0 0 1 0 14.14"
-              /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg
-            >
-            <span class="ml-1.5">{isSpeaking ? 'Stop' : 'Listen'}</span>
-          </button>
-        {/if}
-
-        <a
-          href={sourceHref}
-          target="_blank"
-          rel="noopener noreferrer"
-          class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
-          onclick={closeReaderMore}
-          aria-label={mode === 'archive'
-            ? 'Open archived source'
-            : 'Open original source'}
-          title={mode === 'archive'
-            ? 'Open Archived Source'
-            : 'Open Original Source'}
+      {#if isReaderMode && speechState === 'idle'}
+        <button
+          type="button"
+          class="reader-bar-btn"
+          onclick={startSpeech}
+          aria-label="Read article aloud"
+          title="Listen to article (p)"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
-            width="16"
-            height="16"
+            width="18"
+            height="18"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
             stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
             aria-hidden="true"
-            ><path
-              d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
-            /><polyline points="15 3 21 3 21 9" /><line
-              x1="10"
-              y1="14"
-              x2="21"
-              y2="3"
-            /></svg
+            ><path d="M11 5 6 9H2v6h4l5 4z" /><path
+              d="M15.54 8.46a5 5 0 0 1 0 7.07"
+            /><path d="M19.07 4.93a10 10 0 0 1 0 14.14" /></svg
           >
-          <span class="ml-1.5">Source</span>
-        </a>
+        </button>
+      {/if}
 
+      {#if isReaderMode}
         <button
           type="button"
-          class="action-btn min-h-11 w-full rounded-full px-3 !inline-flex {canRestore
-            ? '!text-success-400 hover:!text-success-300'
-            : 'hover:!text-error-400'}"
-          disabled={Boolean(pendingAction)}
-          onclick={() => {
-            closeReaderMore();
-            void interact('hide');
-          }}
-          aria-label={canRestore ? 'Restore article' : 'Hide article'}
-          aria-pressed={explicitlyHidden}
-          title={canRestore ? 'Restore Article' : 'Hide Article'}
+          class="reader-bar-btn"
+          onclick={() => void shareArticle()}
+          aria-label="Share article"
+          title="Share article"
         >
-          {#if canRestore}
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-              <path d="M3 3v5h5" />
-            </svg>
-          {:else}
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              aria-hidden="true"
-              ><path d="M3 6h18" /><path
-                d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"
-              /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /></svg
-            >
-          {/if}
-          <span class="ml-1.5">{canRestore ? 'Restore' : 'Hide'}</span>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            ><circle cx="18" cy="5" r="3" /><circle
+              cx="6"
+              cy="12"
+              r="3"
+            /><circle cx="18" cy="19" r="3" /><path d="m8.6 13.5 6.8 4" /><path
+              d="m15.4 6.5-6.8 4"
+            /></svg
+          >
         </button>
-      </div>
-    </details>
+      {/if}
+
+      <details
+        class="reader-bar-more"
+        data-reader-more
+        bind:open={readerMoreOpen}
+        use:disclosureMenu={{
+          onOpenChange: (open) => {
+            readerMoreOpen = open;
+          },
+        }}
+      >
+        <summary
+          bind:this={readerMoreSummaryEl}
+          class="reader-bar-btn"
+          class:reader-bar-btn-open={readerMoreOpen}
+          aria-label="More reader actions"
+          aria-controls="reader-more-actions"
+          aria-expanded={readerMoreOpen}
+          title="More reader actions"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="currentColor"
+            aria-hidden="true"
+          >
+            <circle cx="5" cy="12" r="1.5" />
+            <circle cx="12" cy="12" r="1.5" />
+            <circle cx="19" cy="12" r="1.5" />
+          </svg>
+        </summary>
+
+        <div
+          id="reader-more-actions"
+          class="absolute bottom-full left-1/2 z-40 mb-2 flex w-[min(24rem,calc(100vw-1rem))] -translate-x-1/2 flex-col items-stretch justify-start gap-1.5 overflow-y-auto overscroll-contain rounded-sm border p-2 shadow-2xl backdrop-blur-xl"
+          role="group"
+          aria-label="Additional reader controls"
+          style="max-height: max(5rem, min(28rem, calc(100dvh - 6rem - env(safe-area-inset-top) - env(safe-area-inset-bottom)))); background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+        >
+          <div class="flex w-full items-center gap-1">
+            <button
+              type="button"
+              class="action-btn min-h-11 flex-1 rounded-full px-3 {liked
+                ? '!text-primary-400 !bg-primary-500/10 !border-primary-500/30'
+                : ''}"
+              disabled={Boolean(pendingAction) || reactionsLocked}
+              onclick={() => {
+                closeReaderMore();
+                void interact('thumbs_up');
+              }}
+              aria-label={liked ? 'Remove like' : 'Like article'}
+              aria-pressed={liked}
+              title={liked ? 'Remove like' : 'Like'}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill={liked ? 'currentColor' : 'none'}
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+                ><path d="M7 10v12" /><path
+                  d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
+                /></svg
+              >
+              <span class="ml-1.5">{liked ? 'Liked' : 'Like'}</span>
+            </button>
+            <button
+              type="button"
+              class="action-btn min-h-11 flex-1 rounded-full px-3 {disliked
+                ? '!text-error-400 !bg-error-500/10 !border-error-500/30'
+                : ''}"
+              disabled={Boolean(pendingAction) || reactionsLocked}
+              onclick={() => {
+                closeReaderMore();
+                void interact('thumbs_down');
+              }}
+              aria-label="Dislike and hide article"
+              aria-pressed={disliked}
+              title="Dislike and hide"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill={disliked ? 'currentColor' : 'none'}
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+                ><path d="M17 14V2" /><path
+                  d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
+                /></svg
+              >
+              <span class="ml-1.5">{disliked ? 'Disliked' : 'Dislike'}</span>
+            </button>
+          </div>
+
+          {#if isReaderMode}
+            <div class="flex w-full items-center gap-1">
+              <button
+                type="button"
+                class="action-btn min-h-11 flex-1 rounded-full px-3"
+                onclick={() => adjustFontScale(-0.05)}
+                aria-label="Decrease text size"
+                title="Decrease text size">A−</button
+              >
+              <button
+                type="button"
+                class="action-btn min-h-11 flex-1 rounded-full px-3"
+                onclick={() => adjustFontScale(0.05)}
+                aria-label="Increase text size"
+                title="Increase text size">A+</button
+              >
+            </div>
+
+            <div
+              class="flex w-full flex-col gap-1 border-y border-white/10 py-1.5"
+              role="group"
+              aria-label="Read aloud controls"
+            >
+              <div class="flex w-full items-center gap-1">
+                {#if speechState === 'idle'}
+                  <button
+                    type="button"
+                    class="action-btn min-h-11 flex-1 rounded-full px-3"
+                    onclick={startSpeech}
+                    aria-label="Read article aloud"
+                    title="Listen to article (p)"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                      ><path d="M11 5 6 9H2v6h4l5 4z" /><path
+                        d="M19.07 4.93a10 10 0 0 1 0 14.14"
+                      /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg
+                    >
+                    <span class="ml-1.5">Listen</span>
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="action-btn min-h-11 flex-1 rounded-full px-3 !text-primary-300 !bg-primary-500/10 !border-primary-500/30"
+                    onclick={toggleSpeech}
+                    aria-label={speechState === 'speaking'
+                      ? 'Pause reading aloud'
+                      : 'Resume reading aloud'}
+                    title={speechState === 'speaking'
+                      ? 'Pause reading aloud (p)'
+                      : 'Resume reading aloud (p)'}
+                  >
+                    {#if speechState === 'speaking'}
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill="currentColor"
+                        aria-hidden="true"
+                        ><rect x="6" y="5" width="4" height="14" rx="1" /><rect
+                          x="14"
+                          y="5"
+                          width="4"
+                          height="14"
+                          rx="1"
+                        /></svg
+                      >
+                      <span class="ml-1.5">Pause</span>
+                    {:else}
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill="currentColor"
+                        aria-hidden="true"
+                        ><polygon points="6 4 20 12 6 20 6 4" /></svg
+                      >
+                      <span class="ml-1.5">Resume</span>
+                    {/if}
+                  </button>
+
+                  <button
+                    type="button"
+                    class="action-btn min-h-11 flex-1 rounded-full px-3"
+                    onclick={stopSpeech}
+                    aria-label="Stop reading aloud"
+                    title="Stop reading aloud (Shift+P)"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="currentColor"
+                      aria-hidden="true"
+                      ><rect x="6" y="6" width="12" height="12" rx="2" /></svg
+                    >
+                    <span class="ml-1.5">Stop</span>
+                  </button>
+                {/if}
+              </div>
+
+              {#if speechState !== 'idle'}
+                <div class="flex w-full items-center gap-1">
+                  <button
+                    type="button"
+                    class="action-btn min-h-11 flex-1 rounded-full px-2.5"
+                    disabled={currentSpeechBlockIndex <= 0}
+                    onclick={() => skipSpeechBlock(-1)}
+                    aria-label="Previous spoken block"
+                    title="Previous spoken block (←)"
+                  >
+                    <span>Prev</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="action-btn min-h-11 flex-1 rounded-full px-2.5"
+                    disabled={currentSpeechBlockIndex >=
+                      speechBlocks.length - 1}
+                    onclick={() => skipSpeechBlock(1)}
+                    aria-label="Next spoken block"
+                    title="Next spoken block (→)"
+                  >
+                    <span>Next</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="action-btn min-h-11 flex-[1.3] rounded-full px-2.5"
+                    onclick={() => {
+                      closeReaderMore();
+                      jumpToSpokenBlock();
+                    }}
+                    aria-label="Jump to spoken block"
+                    title="Jump to spoken block"
+                  >
+                    <span
+                      >Jump ({currentSpeechBlockIndex +
+                        1}/{speechBlocks.length})</span
+                    >
+                  </button>
+                </div>
+              {/if}
+
+              <div class="flex w-full items-center gap-1">
+                <button
+                  type="button"
+                  class="action-btn min-h-11 flex-1 rounded-full px-3"
+                  disabled={speechRate <= MIN_SPEECH_RATE}
+                  onclick={() => adjustSpeechRate(-SPEECH_RATE_STEP)}
+                  aria-label="Decrease speech speed"
+                  title="Decrease speech speed (,)"
+                >
+                  <span>Speed −</span>
+                </button>
+                <span
+                  class="inline-flex min-h-11 min-w-14 items-center justify-center rounded-full border border-white/10 bg-white/5 px-2.5 text-xs font-semibold tabular-nums text-primary-300"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <span class="sr-only">Speech speed </span>{formatSpeechRate(
+                    speechRate,
+                  )}
+                </span>
+                <button
+                  type="button"
+                  class="action-btn min-h-11 flex-1 rounded-full px-3"
+                  disabled={speechRate >= MAX_SPEECH_RATE}
+                  onclick={() => adjustSpeechRate(SPEECH_RATE_STEP)}
+                  aria-label="Increase speech speed"
+                  title="Increase speech speed (.)"
+                >
+                  <span>Speed +</span>
+                </button>
+              </div>
+            </div>
+          {/if}
+
+          <a
+            href={sourceHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
+            onclick={closeReaderMore}
+            aria-label={mode === 'archive'
+              ? 'Open archived source'
+              : 'Open original source'}
+            title={mode === 'archive'
+              ? 'Open Archived Source'
+              : 'Open Original Source'}
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+              ><path
+                d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+              /><polyline points="15 3 21 3 21 9" /><line
+                x1="10"
+                y1="14"
+                x2="21"
+                y2="3"
+              /></svg
+            >
+            <span class="ml-1.5">Source</span>
+          </a>
+
+          <button
+            type="button"
+            class="action-btn min-h-11 w-full rounded-full px-3 !inline-flex {canRestore
+              ? '!text-success-400 hover:!text-success-300'
+              : 'hover:!text-error-400'}"
+            disabled={Boolean(pendingAction)}
+            onclick={() => {
+              closeReaderMore();
+              void interact('hide');
+            }}
+            aria-label={canRestore ? 'Restore article' : 'Hide article'}
+            aria-pressed={explicitlyHidden}
+            title={canRestore ? 'Restore Article' : 'Hide Article'}
+          >
+            {#if canRestore}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                <path d="M3 3v5h5" />
+              </svg>
+            {:else}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+                ><path d="M3 6h18" /><path
+                  d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"
+                /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /></svg
+              >
+            {/if}
+            <span class="ml-1.5">{canRestore ? 'Restore' : 'Hide'}</span>
+          </button>
+        </div>
+      </details>
+    </div>
   </div>
 </div>
 
@@ -2538,6 +3244,17 @@
   }
 
   @media (max-width: 767px) {
+    :global(#main-content:has(.reader-action-bar-tts)) {
+      padding-bottom: calc(
+        (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) +
+          0.75rem
+      );
+      scroll-padding-bottom: calc(
+        (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) +
+          1.25rem
+      );
+    }
+
     .reader-article,
     .reader-article:hover {
       border: 0;
