@@ -24,7 +24,109 @@ export type ReaderSpeechBlock = {
 export type ExtractReaderSpeechOptions = {
   title?: string | null;
   titleElement?: HTMLElement | null;
+  fallbackContentRoot?: ParentNode | null;
+  fallbackContentRoots?: readonly (ParentNode | null | undefined)[];
   maxChunkLength?: number;
+};
+
+export type SpeechHighlightOptions = {
+  scroll?: boolean;
+  forceScroll?: boolean;
+};
+
+export type SpeechUtteranceLike = {
+  text: string;
+  rate: number;
+  lang: string;
+  onstart: ((event?: unknown) => void) | null;
+  onpause: ((event?: unknown) => void) | null;
+  onresume: ((event?: unknown) => void) | null;
+  onend: ((event?: unknown) => void) | null;
+  onerror: ((event?: { error?: string } | unknown) => void) | null;
+};
+
+export type SpeechSynthesisLike = {
+  readonly speaking: boolean;
+  readonly pending: boolean;
+  readonly paused: boolean;
+  speak: (utterance: SpeechSynthesisUtterance) => void;
+  cancel: () => void;
+  pause: () => void;
+  resume: () => void;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+  onvoiceschanged?: (() => void) | null;
+};
+
+export type SpeechWindowLike = {
+  speechSynthesis?: SpeechSynthesisLike;
+  SpeechSynthesisUtterance?: new (text: string) => SpeechSynthesisUtterance;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+};
+
+export type SpeechDocumentLike = {
+  visibilityState?: DocumentVisibilityState | string;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+};
+
+export type SpeechStorageLike = {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+};
+
+export type ReaderSpeechSnapshot = {
+  state: SpeechPlaybackState;
+  blocks: ReaderSpeechBlock[];
+  currentBlockIndex: number;
+  rate: number;
+  activeUtterance: SpeechSynthesisUtterance | null;
+  sourceId: string | null;
+};
+
+export type ReaderSpeechControllerOptions = {
+  sourceId?: string;
+  win?: SpeechWindowLike | null;
+  doc?: SpeechDocumentLike | null;
+  storage?: SpeechStorageLike | null;
+  UtteranceCtor?: (new (text: string) => SpeechSynthesisUtterance) | null;
+  resumeCheckDelayMs?: number;
+  listenLifecycle?: boolean;
+  coordinateGlobal?: boolean;
+  onStateChange?: (snapshot: ReaderSpeechSnapshot) => void;
+  onHighlightBlock?: (
+    index: number,
+    block: ReaderSpeechBlock,
+    options: SpeechHighlightOptions,
+  ) => void;
+  onClearHighlight?: () => void;
+  onUnexpectedError?: (errorCode?: string) => void;
+};
+
+export type ReaderSpeechController = {
+  getSnapshot: () => ReaderSpeechSnapshot;
+  subscribe: (listener: (snapshot: ReaderSpeechSnapshot) => void) => () => void;
+  isSupported: () => boolean;
+  loadStoredRate: () => number;
+  start: (input: {
+    blocks: ReaderSpeechBlock[];
+    initialIndex?: number;
+    sourceId?: string;
+  }) => boolean;
+  speakBlockAt: (
+    index: number,
+    options?: { forceScroll?: boolean; cancelQueue?: boolean },
+  ) => void;
+  pause: () => void;
+  resume: () => void;
+  toggle: (onStart?: () => void) => void;
+  stop: (options?: { cancelQueue?: boolean }) => void;
+  skipBlock: (delta: number) => void;
+  adjustRate: (delta: number) => number;
+  setRate: (nextRate: number) => number;
+  reconcile: () => void;
+  destroy: () => void;
 };
 
 export type ScrollViewportLike = {
@@ -449,70 +551,86 @@ export function extractReaderSpeechBlocks(
     pushChunks(normalizedTitle, options.titleElement ?? null, true);
   }
 
-  if (!contentRoot) {
-    return blocks;
-  }
+  const walkRoot = (rootNode: ParentNode) => {
+    const walkContainer = (
+      parent: ParentNode,
+      fallbackElement: HTMLElement | null,
+    ) => {
+      let inlineRun: ChildNode[] = [];
 
-  const walkContainer = (
-    parent: ParentNode,
-    fallbackElement: HTMLElement | null,
-  ) => {
-    let inlineRun: ChildNode[] = [];
+      const flushInlineRun = () => {
+        if (inlineRun.length === 0) return;
+        const runNodes = inlineRun;
+        inlineRun = [];
+        const text = extractInlineRunText(runNodes);
+        if (!text) return;
 
-    const flushInlineRun = () => {
-      if (inlineRun.length === 0) return;
-      const runNodes = inlineRun;
-      inlineRun = [];
-      const text = extractInlineRunText(runNodes);
-      if (!text) return;
-
-      let targetEl = fallbackElement;
-      if (!targetEl || targetEl === (contentRoot as unknown)) {
-        const firstElement = runNodes.find((n): n is Element =>
-          isElementNode(n),
-        );
-        if (firstElement) {
-          targetEl = firstElement as HTMLElement;
+        let targetEl = fallbackElement;
+        if (!targetEl || targetEl === (rootNode as unknown)) {
+          const firstElement = runNodes.find((n): n is Element =>
+            isElementNode(n),
+          );
+          if (firstElement) {
+            targetEl = firstElement as HTMLElement;
+          }
         }
+        pushChunks(text, targetEl, false);
+      };
+
+      for (const child of Array.from(parent.childNodes)) {
+        if (isElementNode(child)) {
+          if (isSkippedElement(child)) {
+            const skippedTag = child.tagName.toLowerCase();
+            if (
+              skippedTag === 'pre' ||
+              skippedTag === 'table' ||
+              skippedTag === 'hr' ||
+              BLOCK_TAGS.has(skippedTag)
+            ) {
+              flushInlineRun();
+            }
+            continue;
+          }
+
+          const tag = child.tagName.toLowerCase();
+          if (BLOCK_TAGS.has(tag)) {
+            flushInlineRun();
+            walkContainer(child, child as HTMLElement);
+            continue;
+          }
+        }
+
+        inlineRun.push(child);
       }
-      pushChunks(text, targetEl, false);
+
+      flushInlineRun();
     };
 
-    for (const child of Array.from(parent.childNodes)) {
-      if (isElementNode(child)) {
-        if (isSkippedElement(child)) {
-          const skippedTag = child.tagName.toLowerCase();
-          if (
-            skippedTag === 'pre' ||
-            skippedTag === 'table' ||
-            skippedTag === 'hr' ||
-            BLOCK_TAGS.has(skippedTag)
-          ) {
-            flushInlineRun();
-          }
-          continue;
-        }
-
-        const tag = child.tagName.toLowerCase();
-        if (BLOCK_TAGS.has(tag)) {
-          flushInlineRun();
-          walkContainer(child, child as HTMLElement);
-          continue;
-        }
-      }
-
-      inlineRun.push(child);
-    }
-
-    flushInlineRun();
+    walkContainer(
+      rootNode,
+      isElementNode(rootNode as unknown as Node)
+        ? (rootNode as unknown as HTMLElement)
+        : null,
+    );
   };
 
-  walkContainer(
-    contentRoot,
-    isElementNode(contentRoot as unknown as Node)
-      ? (contentRoot as unknown as HTMLElement)
-      : null,
-  );
+  if (contentRoot) {
+    walkRoot(contentRoot);
+  }
+
+  if (!blocks.some((block) => !block.isTitle)) {
+    const fallbackRoots = [
+      options.fallbackContentRoot,
+      ...(options.fallbackContentRoots ?? []),
+    ];
+    for (const fallbackRoot of fallbackRoots) {
+      if (!fallbackRoot) continue;
+      walkRoot(fallbackRoot);
+      if (blocks.some((block) => !block.isTitle)) {
+        break;
+      }
+    }
+  }
 
   return blocks;
 }
@@ -694,4 +812,578 @@ export function resolveReaderSpeechShortcut(
   }
 
   return null;
+}
+
+const IDLE_SPEECH_SNAPSHOT: ReaderSpeechSnapshot = {
+  state: 'idle',
+  blocks: [],
+  currentBlockIndex: 0,
+  rate: DEFAULT_SPEECH_RATE,
+  activeUtterance: null,
+  sourceId: null,
+};
+
+let retainedSpeechUtterance: SpeechSynthesisUtterance | null = null;
+let activeGlobalController: ReaderSpeechController | null = null;
+let sharedSpeechSnapshot: ReaderSpeechSnapshot = { ...IDLE_SPEECH_SNAPSHOT };
+const sharedSpeechListeners = new Set<
+  (snapshot: ReaderSpeechSnapshot) => void
+>();
+
+function notifySharedSpeech(snapshot: ReaderSpeechSnapshot): void {
+  sharedSpeechSnapshot = snapshot;
+  for (const listener of sharedSpeechListeners) {
+    listener(snapshot);
+  }
+}
+
+export function getActiveSpeechUtterance(): SpeechSynthesisUtterance | null {
+  return retainedSpeechUtterance;
+}
+
+export function getReaderSpeechSnapshot(): ReaderSpeechSnapshot {
+  return sharedSpeechSnapshot;
+}
+
+export function subscribeReaderSpeech(
+  listener: (snapshot: ReaderSpeechSnapshot) => void,
+): () => void {
+  sharedSpeechListeners.add(listener);
+  listener(sharedSpeechSnapshot);
+  return () => {
+    sharedSpeechListeners.delete(listener);
+  };
+}
+
+export function createReaderSpeechController(
+  options: ReaderSpeechControllerOptions = {},
+): ReaderSpeechController {
+  const coordinateGlobal = options.coordinateGlobal !== false;
+  const resumeCheckDelayMs = options.resumeCheckDelayMs ?? 150;
+
+  let state: SpeechPlaybackState = 'idle';
+  let blocks: ReaderSpeechBlock[] = [];
+  let currentBlockIndex = 0;
+  let rate = DEFAULT_SPEECH_RATE;
+  let activeUtterance: SpeechSynthesisUtterance | null = null;
+  let activeHighlightedEl: HTMLElement | null = null;
+  let sourceId: string | null = options.sourceId ?? null;
+  let sessionToken = 0;
+  let resumeCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  let needsRestartOnResume = false;
+  const listeners = new Set<(snapshot: ReaderSpeechSnapshot) => void>();
+
+  const resolveWin = (): SpeechWindowLike | null => {
+    if (options.win !== undefined) return options.win;
+    return typeof window !== 'undefined'
+      ? (window as unknown as SpeechWindowLike)
+      : null;
+  };
+
+  const resolveDoc = (): SpeechDocumentLike | null => {
+    if (options.doc !== undefined) return options.doc;
+    return typeof document !== 'undefined' ? document : null;
+  };
+
+  const resolveStorage = (): SpeechStorageLike | null => {
+    if (options.storage !== undefined) return options.storage;
+    try {
+      return typeof localStorage !== 'undefined' ? localStorage : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const resolveUtteranceCtor = ():
+    (new (text: string) => SpeechSynthesisUtterance) | null => {
+    if (options.UtteranceCtor !== undefined) return options.UtteranceCtor;
+    const win = resolveWin();
+    if (win?.SpeechSynthesisUtterance) return win.SpeechSynthesisUtterance;
+    return typeof SpeechSynthesisUtterance !== 'undefined'
+      ? SpeechSynthesisUtterance
+      : null;
+  };
+
+  const getSynth = (): SpeechSynthesisLike | null => {
+    const win = resolveWin();
+    if (!win || !('speechSynthesis' in win) || !win.speechSynthesis) {
+      return null;
+    }
+    return win.speechSynthesis;
+  };
+
+  const isSupported = (): boolean =>
+    Boolean(getSynth() && resolveUtteranceCtor());
+
+  const clearResumeTimer = (): void => {
+    if (resumeCheckTimer !== null) {
+      clearTimeout(resumeCheckTimer);
+      resumeCheckTimer = null;
+    }
+  };
+
+  const getSnapshot = (): ReaderSpeechSnapshot => ({
+    state,
+    blocks,
+    currentBlockIndex,
+    rate,
+    activeUtterance,
+    sourceId,
+  });
+
+  const emit = (): void => {
+    const snapshot = getSnapshot();
+    options.onStateChange?.(snapshot);
+    for (const listener of listeners) {
+      listener(snapshot);
+    }
+    if (
+      coordinateGlobal &&
+      (activeGlobalController === controller ||
+        snapshot.state !== 'idle' ||
+        activeGlobalController === null)
+    ) {
+      if (snapshot.state !== 'idle') {
+        activeGlobalController = controller;
+      } else if (activeGlobalController === controller) {
+        activeGlobalController = null;
+      }
+      notifySharedSpeech(
+        snapshot.state === 'idle' && activeGlobalController === null
+          ? { ...IDLE_SPEECH_SNAPSHOT, rate: snapshot.rate }
+          : snapshot,
+      );
+    }
+  };
+
+  const setRetainedUtterance = (
+    next: SpeechSynthesisUtterance | null,
+  ): void => {
+    const prev = activeUtterance;
+    activeUtterance = next;
+    if (next !== null) {
+      retainedSpeechUtterance = next;
+    } else if (
+      retainedSpeechUtterance === prev ||
+      activeGlobalController === controller ||
+      activeGlobalController === null
+    ) {
+      retainedSpeechUtterance = null;
+    }
+  };
+
+  const stop = (stopOptions: { cancelQueue?: boolean } = {}): void => {
+    const wasActive =
+      state !== 'idle' || activeUtterance !== null || blocks.length > 0;
+    sessionToken += 1;
+    clearResumeTimer();
+    needsRestartOnResume = false;
+
+    if (stopOptions.cancelQueue !== false && wasActive) {
+      const synth = getSynth();
+      if (synth) {
+        try {
+          synth.cancel();
+        } catch {
+          // Ignore browser synthesis teardown errors.
+        }
+      }
+    }
+
+    setRetainedUtterance(null);
+    activeHighlightedEl = null;
+    state = 'idle';
+    blocks = [];
+    currentBlockIndex = 0;
+    options.onClearHighlight?.();
+    emit();
+  };
+
+  const speakBlockAt = (
+    index: number,
+    speakOptions: { forceScroll?: boolean; cancelQueue?: boolean } = {},
+  ): void => {
+    const synth = getSynth();
+    const UtteranceClass = resolveUtteranceCtor();
+    if (!synth || !UtteranceClass) {
+      stop({ cancelQueue: false });
+      return;
+    }
+    if (index < 0 || index >= blocks.length) {
+      stop({ cancelQueue: false });
+      return;
+    }
+
+    clearResumeTimer();
+    const token = ++sessionToken;
+    needsRestartOnResume = false;
+
+    if (speakOptions.cancelQueue) {
+      try {
+        synth.cancel();
+      } catch {
+        // Ignore browser synthesis teardown errors.
+      }
+    }
+
+    const previousEl = activeHighlightedEl;
+    const block = blocks[index];
+    currentBlockIndex = index;
+    state = 'speaking';
+
+    const shouldScroll =
+      Boolean(speakOptions.forceScroll) || block.element !== previousEl;
+    activeHighlightedEl = block.element;
+    options.onHighlightBlock?.(index, block, {
+      scroll: shouldScroll,
+      forceScroll: Boolean(speakOptions.forceScroll),
+    });
+
+    const utterance = new UtteranceClass(block.text);
+    utterance.rate = rate;
+    const langAttr = block.element?.closest?.('[lang]')?.getAttribute?.('lang');
+    if (langAttr) {
+      utterance.lang = langAttr;
+    }
+
+    setRetainedUtterance(utterance);
+
+    utterance.onstart = () => {
+      if (token !== sessionToken) return;
+      needsRestartOnResume = false;
+      if (state !== 'speaking') {
+        state = 'speaking';
+        emit();
+      }
+    };
+
+    utterance.onpause = () => {
+      if (token !== sessionToken) return;
+      if (state === 'speaking') {
+        state = 'paused';
+        emit();
+      }
+    };
+
+    utterance.onresume = () => {
+      if (token !== sessionToken) return;
+      if (state === 'paused') {
+        needsRestartOnResume = false;
+        state = 'speaking';
+        emit();
+      }
+    };
+
+    utterance.onend = () => {
+      if (token !== sessionToken) return;
+      const nextIndex = index + 1;
+      if (nextIndex < blocks.length) {
+        speakBlockAt(nextIndex, { cancelQueue: false });
+      } else {
+        stop({ cancelQueue: false });
+      }
+    };
+
+    utterance.onerror = (event: unknown) => {
+      if (token !== sessionToken) return;
+      const errorCode = (
+        event as { error?: string } | SpeechSynthesisErrorEvent | undefined
+      )?.error;
+      if (errorCode === 'canceled' || errorCode === 'interrupted') {
+        sessionToken += 1;
+        clearResumeTimer();
+        needsRestartOnResume = true;
+        state = 'paused';
+        emit();
+        return;
+      }
+      stop();
+      options.onUnexpectedError?.(errorCode);
+    };
+
+    emit();
+    synth.speak(utterance);
+  };
+
+  const loadStoredRate = (): number => {
+    const storage = resolveStorage();
+    if (!storage) return rate;
+    try {
+      rate = parseStoredSpeechRate(storage.getItem(SPEECH_RATE_STORAGE_KEY));
+    } catch {
+      // Reader controls remain useful when storage is unavailable.
+    }
+    emit();
+    return rate;
+  };
+
+  const start = (input: {
+    blocks: ReaderSpeechBlock[];
+    initialIndex?: number;
+    sourceId?: string;
+  }): boolean => {
+    const synth = getSynth();
+    if (!synth || !resolveUtteranceCtor() || input.blocks.length === 0) {
+      return false;
+    }
+
+    if (
+      coordinateGlobal &&
+      activeGlobalController &&
+      activeGlobalController !== controller
+    ) {
+      activeGlobalController.stop({ cancelQueue: true });
+    }
+
+    if (input.sourceId !== undefined) {
+      sourceId = input.sourceId;
+    }
+
+    const shouldCancelQueue =
+      state !== 'idle' ||
+      Boolean(synth.speaking || synth.pending || synth.paused);
+
+    blocks = [...input.blocks];
+    const startIndex = Math.max(
+      0,
+      Math.min(blocks.length - 1, input.initialIndex ?? 0),
+    );
+    if (coordinateGlobal) {
+      activeGlobalController = controller;
+    }
+    speakBlockAt(startIndex, { cancelQueue: shouldCancelQueue });
+    return true;
+  };
+
+  const pause = (): void => {
+    if (state !== 'speaking') return;
+    clearResumeTimer();
+    state = 'paused';
+    emit();
+    const synth = getSynth();
+    if (synth) {
+      try {
+        synth.pause();
+      } catch {
+        needsRestartOnResume = true;
+      }
+    }
+  };
+
+  const resume = (): void => {
+    if (state !== 'paused') return;
+    const synth = getSynth();
+    if (!synth || !resolveUtteranceCtor() || blocks.length === 0) {
+      stop({ cancelQueue: false });
+      return;
+    }
+
+    if (
+      needsRestartOnResume ||
+      (!synth.paused && !synth.speaking && !synth.pending)
+    ) {
+      const shouldCancel = Boolean(
+        synth.speaking || synth.pending || synth.paused,
+      );
+      speakBlockAt(currentBlockIndex, { cancelQueue: shouldCancel });
+      return;
+    }
+
+    try {
+      synth.resume();
+      state = 'speaking';
+      emit();
+    } catch {
+      speakBlockAt(currentBlockIndex, { cancelQueue: true });
+      return;
+    }
+
+    clearResumeTimer();
+    const expectedToken = sessionToken;
+    resumeCheckTimer = setTimeout(() => {
+      resumeCheckTimer = null;
+      if (expectedToken !== sessionToken || state !== 'speaking') {
+        return;
+      }
+      if (synth.paused || (!synth.speaking && !synth.pending)) {
+        speakBlockAt(currentBlockIndex, {
+          cancelQueue: Boolean(synth.paused || synth.speaking || synth.pending),
+        });
+      }
+    }, resumeCheckDelayMs);
+  };
+
+  const toggle = (onStart?: () => void): void => {
+    if (state === 'idle') {
+      onStart?.();
+    } else if (state === 'speaking') {
+      pause();
+    } else {
+      resume();
+    }
+  };
+
+  const skipBlock = (delta: number): void => {
+    if (state === 'idle' || blocks.length === 0) return;
+    const targetIndex = Math.max(
+      0,
+      Math.min(blocks.length - 1, currentBlockIndex + delta),
+    );
+    if (state === 'speaking') {
+      speakBlockAt(targetIndex, { cancelQueue: true });
+    } else {
+      clearResumeTimer();
+      sessionToken += 1;
+      needsRestartOnResume = true;
+      const synth = getSynth();
+      if (synth) {
+        try {
+          synth.cancel();
+        } catch {
+          // Ignore browser synthesis teardown errors.
+        }
+      }
+      const block = blocks[targetIndex];
+      currentBlockIndex = targetIndex;
+      activeHighlightedEl = block.element;
+      options.onHighlightBlock?.(targetIndex, block, {
+        scroll: true,
+        forceScroll: false,
+      });
+      emit();
+    }
+  };
+
+  const setRate = (nextRate: number): number => {
+    const clamped = clampSpeechRate(nextRate);
+    const changed = clamped !== rate;
+    rate = clamped;
+    const storage = resolveStorage();
+    if (storage) {
+      try {
+        storage.setItem(SPEECH_RATE_STORAGE_KEY, String(clamped));
+      } catch {
+        // Reader controls remain useful when storage is unavailable.
+      }
+    }
+
+    if (!changed || state === 'idle' || blocks.length === 0) {
+      emit();
+      return clamped;
+    }
+
+    if (state === 'speaking') {
+      speakBlockAt(currentBlockIndex, {
+        forceScroll: false,
+        cancelQueue: true,
+      });
+    } else if (state === 'paused') {
+      clearResumeTimer();
+      sessionToken += 1;
+      needsRestartOnResume = true;
+      const synth = getSynth();
+      if (synth) {
+        try {
+          synth.cancel();
+        } catch {
+          // Ignore browser synthesis teardown errors.
+        }
+      }
+      emit();
+    }
+    return clamped;
+  };
+
+  const adjustRate = (delta: number): number => setRate(rate + delta);
+
+  const reconcile = (): void => {
+    if (state !== 'speaking') return;
+    const synth = getSynth();
+    if (!synth || !resolveUtteranceCtor()) {
+      stop({ cancelQueue: false });
+      return;
+    }
+    if (synth.paused) {
+      clearResumeTimer();
+      state = 'paused';
+      emit();
+      return;
+    }
+    if (!synth.speaking && !synth.pending) {
+      sessionToken += 1;
+      clearResumeTimer();
+      needsRestartOnResume = true;
+      state = 'paused';
+      emit();
+    }
+  };
+
+  let removeLifecycleListeners: (() => void) | null = null;
+  if (options.listenLifecycle !== false) {
+    const doc = resolveDoc();
+    const synth = getSynth();
+    const win = resolveWin();
+    const handleReconcile = () => reconcile();
+    let attachedVoicesProp = false;
+
+    doc?.addEventListener?.('visibilitychange', handleReconcile);
+    win?.addEventListener?.('pageshow', handleReconcile);
+    if (synth && typeof synth.addEventListener === 'function') {
+      synth.addEventListener('voiceschanged', handleReconcile);
+    } else if (synth && 'onvoiceschanged' in synth && !synth.onvoiceschanged) {
+      synth.onvoiceschanged = handleReconcile;
+      attachedVoicesProp = true;
+    }
+
+    removeLifecycleListeners = () => {
+      doc?.removeEventListener?.('visibilitychange', handleReconcile);
+      win?.removeEventListener?.('pageshow', handleReconcile);
+      if (synth && typeof synth.removeEventListener === 'function') {
+        synth.removeEventListener('voiceschanged', handleReconcile);
+      } else if (
+        synth &&
+        attachedVoicesProp &&
+        synth.onvoiceschanged === handleReconcile
+      ) {
+        synth.onvoiceschanged = null;
+      }
+    };
+  }
+
+  const subscribe = (
+    listener: (snapshot: ReaderSpeechSnapshot) => void,
+  ): (() => void) => {
+    listeners.add(listener);
+    listener(getSnapshot());
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+
+  const destroy = (): void => {
+    removeLifecycleListeners?.();
+    removeLifecycleListeners = null;
+    stop();
+    listeners.clear();
+  };
+
+  const controller: ReaderSpeechController = {
+    getSnapshot,
+    subscribe,
+    isSupported,
+    loadStoredRate,
+    start,
+    speakBlockAt,
+    pause,
+    resume,
+    toggle,
+    stop,
+    skipBlock,
+    adjustRate,
+    setRate,
+    reconcile,
+    destroy,
+  };
+
+  return controller;
 }

@@ -2,19 +2,25 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseHTML } from 'linkedom';
 import { describe, expect, it } from 'vitest';
-import { renderContent } from './format';
+import { formatContent, renderContent } from './format';
 import {
   clampSpeechRate,
+  createReaderSpeechController,
   DEFAULT_SPEECH_RATE,
   extractReaderSpeechBlocks,
   findInitialSpeechBlockIndex,
   formatSpeechRate,
+  getActiveSpeechUtterance,
+  getReaderSpeechSnapshot,
   isSpeechSkipIgnoredTarget,
   MAX_SPEECH_CHUNK_LENGTH,
   parseStoredSpeechRate,
   resolveReaderSpeechShortcut,
+  SPEECH_RATE_STEP,
   splitTextIntoSpeechChunks,
+  subscribeReaderSpeech,
   type ReaderSpeechShortcutContext,
+  type SpeechUtteranceLike,
 } from './reader-tts';
 import type { DocumentLike } from './keyboard-shortcuts';
 
@@ -155,6 +161,62 @@ describe('extractReaderSpeechBlocks', () => {
     const sliced = splitTextIntoSpeechChunks(unbroken);
     expect(sliced.map((s) => s.length)).toEqual([1799, 1799, 502]);
     expect(sliced.join('')).toBe(unbroken);
+  });
+
+  it('falls back to rendered AI summary prose only when primary body content has no readable prose', () => {
+    const aiHtml = formatContent(
+      'Key takeaway from the linked benchmark.\n\n- Zero-copy parsing halved latency.\n- Memory stayed flat.',
+      'https://example.com/link-post',
+    );
+    const { document } = parseHTML(
+      `<article>
+        <h1 id="title">Benchmarking Zero-Copy Parsers</h1>
+        <div id="ai-summary">${aiHtml}</div>
+        <div id="empty-body"><p data-tts-ignore>No content available.</p></div>
+        <div id="image-only-body"><img src="https://example.com/chart.png" alt="Chart" /></div>
+        <div id="full-body"><p>Primary article body paragraph.</p></div>
+      </article>`,
+    );
+
+    const titleEl = document.getElementById('title');
+    const aiSummaryEl = document.getElementById('ai-summary');
+    const emptyBodyEl = document.getElementById('empty-body');
+    const imageOnlyBodyEl = document.getElementById('image-only-body');
+    const fullBodyEl = document.getElementById('full-body');
+
+    const emptyFallbackBlocks = extractReaderSpeechBlocks(emptyBodyEl, {
+      title: 'Benchmarking Zero-Copy Parsers',
+      titleElement: titleEl,
+      fallbackContentRoot: aiSummaryEl,
+    });
+    expect(emptyFallbackBlocks.map((b) => b.text)).toEqual([
+      'Benchmarking Zero-Copy Parsers',
+      'Key takeaway from the linked benchmark.',
+      'Zero-copy parsing halved latency.',
+      'Memory stayed flat.',
+    ]);
+    expect(emptyFallbackBlocks.map((b) => b.index)).toEqual([0, 1, 2, 3]);
+    expect(emptyFallbackBlocks[0]?.isTitle).toBe(true);
+    expect(emptyFallbackBlocks[1]?.isTitle).toBe(false);
+
+    const imageOnlyFallbackBlocks = extractReaderSpeechBlocks(imageOnlyBodyEl, {
+      title: 'Benchmarking Zero-Copy Parsers',
+      titleElement: titleEl,
+      fallbackContentRoot: aiSummaryEl,
+    });
+    expect(imageOnlyFallbackBlocks.map((b) => b.text)).toEqual(
+      emptyFallbackBlocks.map((b) => b.text),
+    );
+
+    const fullBodyBlocks = extractReaderSpeechBlocks(fullBodyEl, {
+      title: 'Benchmarking Zero-Copy Parsers',
+      titleElement: titleEl,
+      fallbackContentRoot: aiSummaryEl,
+    });
+    expect(fullBodyBlocks.map((b) => b.text)).toEqual([
+      'Benchmarking Zero-Copy Parsers',
+      'Primary article body paragraph.',
+    ]);
   });
 });
 
@@ -437,5 +499,417 @@ describe('resolveReaderSpeechShortcut and target guards', () => {
     expect(shortcutsModal).toContain("key: ','");
     expect(shortcutsModal).toContain("key: '.'");
     expect(shortcutsModal).toContain('speech, and article triage shortcuts');
+  });
+});
+
+describe('createReaderSpeechController', () => {
+  function createMockSpeechEnv() {
+    const utterances: SpeechUtteranceLike[] = [];
+    const docListeners = new Map<string, Set<() => void>>();
+    const winListeners = new Map<string, Set<() => void>>();
+    const synthListeners = new Map<string, Set<() => void>>();
+    const storageMap = new Map<string, string>();
+
+    let speaking = false;
+    let pending = false;
+    let paused = false;
+    let cancelCalls = 0;
+    let pauseCalls = 0;
+    let resumeCalls = 0;
+    let currentUtterance: SpeechUtteranceLike | null = null;
+
+    class MockUtterance implements SpeechUtteranceLike {
+      text: string;
+      rate = 1;
+      lang = '';
+      onstart: ((event?: unknown) => void) | null = null;
+      onpause: ((event?: unknown) => void) | null = null;
+      onresume: ((event?: unknown) => void) | null = null;
+      onend: ((event?: unknown) => void) | null = null;
+      onerror: ((event?: { error?: string } | unknown) => void) | null = null;
+
+      constructor(text: string) {
+        this.text = text;
+        utterances.push(this);
+      }
+    }
+
+    const synth = {
+      get speaking() {
+        return speaking;
+      },
+      set speaking(value: boolean) {
+        speaking = value;
+      },
+      get pending() {
+        return pending;
+      },
+      set pending(value: boolean) {
+        pending = value;
+      },
+      get paused() {
+        return paused;
+      },
+      set paused(value: boolean) {
+        paused = value;
+      },
+      speak(utterance: SpeechSynthesisUtterance) {
+        currentUtterance = utterance as unknown as SpeechUtteranceLike;
+        speaking = true;
+        paused = false;
+        currentUtterance.onstart?.();
+      },
+      cancel() {
+        cancelCalls += 1;
+        const prev = currentUtterance;
+        currentUtterance = null;
+        speaking = false;
+        pending = false;
+        paused = false;
+        prev?.onerror?.({ error: 'canceled' });
+      },
+      pause() {
+        pauseCalls += 1;
+        if (speaking) {
+          paused = true;
+          currentUtterance?.onpause?.();
+        }
+      },
+      resume() {
+        resumeCalls += 1;
+        if (paused) {
+          paused = false;
+          speaking = true;
+          currentUtterance?.onresume?.();
+        }
+      },
+      addEventListener(type: string, listener: () => void) {
+        const set = synthListeners.get(type) ?? new Set();
+        set.add(listener);
+        synthListeners.set(type, set);
+      },
+      removeEventListener(type: string, listener: () => void) {
+        synthListeners.get(type)?.delete(listener);
+      },
+    };
+
+    const doc = {
+      visibilityState: 'visible' as DocumentVisibilityState,
+      addEventListener(type: string, listener: () => void) {
+        const set = docListeners.get(type) ?? new Set();
+        set.add(listener);
+        docListeners.set(type, set);
+      },
+      removeEventListener(type: string, listener: () => void) {
+        docListeners.get(type)?.delete(listener);
+      },
+    };
+
+    const win = {
+      speechSynthesis: synth,
+      SpeechSynthesisUtterance: MockUtterance as unknown as new (
+        text: string,
+      ) => SpeechSynthesisUtterance,
+      addEventListener(type: string, listener: () => void) {
+        const set = winListeners.get(type) ?? new Set();
+        set.add(listener);
+        winListeners.set(type, set);
+      },
+      removeEventListener(type: string, listener: () => void) {
+        winListeners.get(type)?.delete(listener);
+      },
+    };
+
+    const storage = {
+      getItem: (key: string) => storageMap.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        storageMap.set(key, val);
+      },
+    };
+
+    return {
+      win,
+      doc,
+      synth,
+      storage,
+      utterances,
+      get cancelCalls() {
+        return cancelCalls;
+      },
+      get pauseCalls() {
+        return pauseCalls;
+      },
+      get resumeCalls() {
+        return resumeCalls;
+      },
+      finishCurrentUtterance() {
+        const active = currentUtterance;
+        currentUtterance = null;
+        speaking = false;
+        pending = false;
+        active?.onend?.();
+      },
+      interruptExternally(
+        error: 'interrupted' | 'canceled' | 'audio-hardware',
+      ) {
+        const active = currentUtterance;
+        currentUtterance = null;
+        speaking = false;
+        pending = false;
+        paused = false;
+        active?.onerror?.({ error });
+      },
+      silentBackgroundStop() {
+        currentUtterance = null;
+        speaking = false;
+        pending = false;
+        paused = false;
+      },
+      dispatchVisibilityChange(nextState: DocumentVisibilityState) {
+        doc.visibilityState = nextState;
+        for (const listener of docListeners.get('visibilitychange') ?? []) {
+          listener();
+        }
+      },
+      dispatchVoicesChanged() {
+        for (const listener of synthListeners.get('voiceschanged') ?? []) {
+          listener();
+        }
+      },
+    };
+  }
+
+  function sampleBlocks() {
+    const { document } = parseHTML(
+      `<article>
+        <h1 id="t">Calm Audio Design</h1>
+        <div id="c">
+          <p id="p1" lang="en-US">First paragraph of the story.</p>
+          <p id="p2">Second paragraph concludes cleanly.</p>
+        </div>
+      </article>`,
+    );
+    return extractReaderSpeechBlocks(document.getElementById('c'), {
+      title: 'Calm Audio Design',
+      titleElement: document.getElementById('t'),
+    });
+  }
+
+  it('retains the active utterance and advances across blocks without premature cancel() calls', () => {
+    const env = createMockSpeechEnv();
+    const controller = createReaderSpeechController({
+      sourceId: 'article-reader',
+      win: env.win,
+      doc: env.doc,
+      storage: env.storage,
+    });
+
+    const blocks = sampleBlocks();
+    expect(controller.start({ blocks, initialIndex: 0 })).toBe(true);
+    expect(controller.getSnapshot().state).toBe('speaking');
+    expect(controller.getSnapshot().currentBlockIndex).toBe(0);
+    expect(env.cancelCalls).toBe(0);
+    expect(getActiveSpeechUtterance()).toBe(env.utterances[0]);
+    expect(controller.getSnapshot().activeUtterance).toBe(env.utterances[0]);
+
+    // Natural block 0 -> block 1 transition: no cancel(), active utterance updated
+    env.finishCurrentUtterance();
+    expect(env.cancelCalls).toBe(0);
+    expect(controller.getSnapshot().state).toBe('speaking');
+    expect(controller.getSnapshot().currentBlockIndex).toBe(1);
+    expect(env.utterances[1]?.text).toBe('First paragraph of the story.');
+    expect(env.utterances[1]?.lang).toBe('en-US');
+    expect(getActiveSpeechUtterance()).toBe(env.utterances[1]);
+
+    // Natural block 1 -> block 2 transition: still zero cancel() calls
+    env.finishCurrentUtterance();
+    expect(env.cancelCalls).toBe(0);
+    expect(controller.getSnapshot().currentBlockIndex).toBe(2);
+    expect(getActiveSpeechUtterance()).toBe(env.utterances[2]);
+
+    // Final block finishes naturally -> idle and utterance reference released
+    env.finishCurrentUtterance();
+    expect(env.cancelCalls).toBe(0);
+    expect(controller.getSnapshot().state).toBe('idle');
+    expect(getActiveSpeechUtterance()).toBeNull();
+    expect(controller.getSnapshot().activeUtterance).toBeNull();
+
+    controller.destroy();
+  });
+
+  it('switches to paused on external interrupted/canceled errors and recovers in one tap on Resume', () => {
+    const env = createMockSpeechEnv();
+    const unexpectedErrors: Array<string | undefined> = [];
+    const controller = createReaderSpeechController({
+      sourceId: 'article-reader',
+      win: env.win,
+      doc: env.doc,
+      storage: env.storage,
+      onUnexpectedError: (code) => unexpectedErrors.push(code),
+    });
+
+    const blocks = sampleBlocks();
+    controller.start({ blocks, initialIndex: 1 });
+    expect(controller.getSnapshot().state).toBe('speaking');
+    expect(controller.getSnapshot().currentBlockIndex).toBe(1);
+
+    // OS / phone call audio interruption arrives
+    env.interruptExternally('interrupted');
+    expect(controller.getSnapshot().state).toBe('paused');
+    expect(controller.getSnapshot().currentBlockIndex).toBe(1);
+    expect(unexpectedErrors).toEqual([]);
+
+    // Single tap on toggle/resume restarts block 1 cleanly
+    controller.toggle();
+    expect(controller.getSnapshot().state).toBe('speaking');
+    expect(controller.getSnapshot().currentBlockIndex).toBe(1);
+    expect(env.utterances.at(-1)?.text).toBe('First paragraph of the story.');
+
+    // External 'canceled' (e.g. another tab/app taking speechSynthesis) also pauses cleanly
+    env.interruptExternally('canceled');
+    expect(controller.getSnapshot().state).toBe('paused');
+    expect(unexpectedErrors).toEqual([]);
+
+    controller.resume();
+    expect(controller.getSnapshot().state).toBe('speaking');
+    expect(env.utterances.length).toBe(3);
+
+    // Explicit user skip and rate adjustment DO call cancel() without triggering paused state
+    const cancelsBeforeUserActions = env.cancelCalls;
+    controller.skipBlock(1);
+    expect(env.cancelCalls).toBe(cancelsBeforeUserActions + 1);
+    expect(controller.getSnapshot().state).toBe('speaking');
+    expect(controller.getSnapshot().currentBlockIndex).toBe(2);
+
+    controller.adjustRate(SPEECH_RATE_STEP);
+    expect(env.cancelCalls).toBe(cancelsBeforeUserActions + 2);
+    expect(controller.getSnapshot().state).toBe('speaking');
+    expect(controller.getSnapshot().rate).toBe(1.25);
+
+    // Non-interruption fatal synthesis error stops and reports error
+    env.interruptExternally('audio-hardware');
+    expect(controller.getSnapshot().state).toBe('idle');
+    expect(unexpectedErrors).toEqual(['audio-hardware']);
+
+    controller.destroy();
+  });
+
+  it('reconciles silent background stops on visibilitychange and voiceschanged while preserving active background speech', () => {
+    const env = createMockSpeechEnv();
+    const controller = createReaderSpeechController({
+      sourceId: 'article-reader',
+      win: env.win,
+      doc: env.doc,
+      storage: env.storage,
+    });
+
+    const blocks = sampleBlocks();
+    controller.start({ blocks, initialIndex: 1 });
+    expect(controller.getSnapshot().state).toBe('speaking');
+
+    // Backgrounding when browser keeps speaking aloud: remains 'speaking'
+    env.dispatchVisibilityChange('hidden');
+    expect(controller.getSnapshot().state).toBe('speaking');
+
+    // Browser silently drops synthesis while backgrounded -> switches cleanly to 'paused'
+    env.silentBackgroundStop();
+    env.dispatchVisibilityChange('visible');
+    expect(controller.getSnapshot().state).toBe('paused');
+    expect(controller.getSnapshot().currentBlockIndex).toBe(1);
+
+    // One-tap resume restarts the interrupted paragraph
+    controller.resume();
+    expect(controller.getSnapshot().state).toBe('speaking');
+    expect(env.utterances.at(-1)?.text).toBe('First paragraph of the story.');
+
+    // Voices reload silently halts synthesis -> voiceschanged reconciles to 'paused'
+    env.silentBackgroundStop();
+    env.dispatchVoicesChanged();
+    expect(controller.getSnapshot().state).toBe('paused');
+
+    controller.destroy();
+  });
+
+  it('coordinates global controllers and broadcasts shared reader speech snapshots', () => {
+    const env = createMockSpeechEnv();
+    const seenStates: string[] = [];
+    const unsubscribe = subscribeReaderSpeech((snapshot) => {
+      seenStates.push(`${snapshot.sourceId ?? 'none'}:${snapshot.state}`);
+    });
+
+    const readerController = createReaderSpeechController({
+      sourceId: 'article-reader',
+      win: env.win,
+      doc: env.doc,
+      storage: env.storage,
+    });
+    const offlineController = createReaderSpeechController({
+      sourceId: 'offline-dialog',
+      win: env.win,
+      doc: env.doc,
+      storage: env.storage,
+    });
+
+    const blocks = sampleBlocks();
+    readerController.start({ blocks, initialIndex: 0 });
+    expect(getReaderSpeechSnapshot().sourceId).toBe('article-reader');
+    expect(getReaderSpeechSnapshot().state).toBe('speaking');
+
+    // Starting offline dialog TTS stops online reader TTS automatically
+    offlineController.start({ blocks, initialIndex: 1 });
+    expect(readerController.getSnapshot().state).toBe('idle');
+    expect(offlineController.getSnapshot().state).toBe('speaking');
+    expect(getReaderSpeechSnapshot().sourceId).toBe('offline-dialog');
+
+    offlineController.stop();
+    expect(getReaderSpeechSnapshot().state).toBe('idle');
+    expect(seenStates).toContain('article-reader:speaking');
+    expect(seenStates).toContain('offline-dialog:speaking');
+
+    unsubscribe();
+    readerController.destroy();
+    offlineController.destroy();
+  });
+});
+
+describe('responsive speech bar, toast offset, and scroll clearance CSS contracts', () => {
+  it('stacks the speech bar below 960px, uses a single pill from 960px up, and keeps toasts clear of both the speech bar and open menu', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+    const layoutSvelte = readFileSync(
+      resolve(process.cwd(), 'src/routes/+layout.svelte'),
+      'utf8',
+    );
+    const readerSvelte = readFileSync(
+      resolve(process.cwd(), 'src/routes/articles/[id]/+page.svelte'),
+      'utf8',
+    );
+
+    // Non-shrinking button groups and responsive two-row -> single-row transition at 960px
+    expect(css).toContain('min-width: max-content;');
+    expect(css).toMatch(
+      /@media\s*\(min-width:\s*768px\)[\s\S]*?\.reader-action-bar-tts\s*\{[\s\S]*?flex-direction:\s*column;/,
+    );
+    expect(css).toMatch(
+      /@media\s*\(min-width:\s*960px\)[\s\S]*?\.reader-action-bar-tts\s*\{[\s\S]*?flex-direction:\s*row;/,
+    );
+
+    // Toast clearance above .reader-action-bar-tts and top override when [data-reader-more][open]
+    expect(css).toContain('body:has(.reader-action-bar-tts) .app-toasts');
+    expect(css).toMatch(
+      /body:has\(\[data-reader-more\]\[open\]\)\s*\.app-toasts\s*\{[\s\S]*?bottom:\s*auto;/,
+    );
+    expect(layoutSvelte).toContain('readerSpeechActive');
+    expect(layoutSvelte).toContain(
+      'bottom-[calc((var(--fmm-reader-bar-height)*2)+1rem+env(safe-area-inset-bottom))]',
+    );
+
+    // Matching bottom scroll clearance in +page.svelte and AI summary fallback binding
+    expect(readerSvelte).toContain('fallbackContentRoot: articleAiSummaryEl');
+    expect(readerSvelte).toMatch(
+      /@media\s*\(min-width:\s*768px\)[\s\S]*?:global\(#main-content:has\(\.reader-action-bar-tts\)\)/,
+    );
+    expect(readerSvelte).toMatch(
+      /@media\s*\(min-width:\s*960px\)[\s\S]*?:global\(#main-content:has\(\.reader-action-bar-tts\)\)/,
+    );
   });
 });

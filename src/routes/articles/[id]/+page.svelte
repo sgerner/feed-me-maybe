@@ -18,17 +18,15 @@
     type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
-    clampSpeechRate,
+    createReaderSpeechController,
     DEFAULT_SPEECH_RATE,
     extractReaderSpeechBlocks,
     findInitialSpeechBlockIndex,
     formatSpeechRate,
     MAX_SPEECH_RATE,
     MIN_SPEECH_RATE,
-    parseStoredSpeechRate,
     resolveReaderSpeechShortcut,
     SPEECH_RATE_STEP,
-    SPEECH_RATE_STORAGE_KEY,
     type ReaderSpeechBlock,
     type SpeechPlaybackState,
   } from '#lib/utils/reader-tts.ts';
@@ -131,6 +129,7 @@
   let lightboxOpen = $state(false);
   let lightboxIndex = $state(0);
   let articleTitleEl = $state<HTMLHeadingElement | null>(null);
+  let articleAiSummaryEl = $state<HTMLDivElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
   let lightboxBackdropEl = $state<HTMLDivElement | null>(null);
@@ -244,8 +243,6 @@
   let speechBlocks = $state<ReaderSpeechBlock[]>([]);
   let currentSpeechBlockIndex = $state(0);
   let speechRate = $state(DEFAULT_SPEECH_RATE);
-  let speechSessionToken = 0;
-  let speechResumeCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let activeSpeechElement: HTMLElement | null = null;
   let lastSpeechContentSignature = '';
 
@@ -571,12 +568,7 @@
       // Reader controls remain useful when storage is unavailable.
     }
 
-    try {
-      const rawSpeechRate = localStorage.getItem(SPEECH_RATE_STORAGE_KEY);
-      speechRate = parseStoredSpeechRate(rawSpeechRate);
-    } catch {
-      // Reader controls remain useful when storage is unavailable.
-    }
+    speechController.loadStoredRate();
 
     const main = document.querySelector<HTMLElement>('#main-content, main');
     void restoreArticleScrollProgress(article.id);
@@ -624,7 +616,7 @@
       main?.removeEventListener('scroll', updateProgress);
       loadFullTextController?.abort();
       loadFullTextController = null;
-      stopSpeech();
+      speechController.destroy();
     };
   });
 
@@ -711,13 +703,6 @@
     await shareArticleLink(article, 'Article link copied');
   }
 
-  function clearSpeechResumeTimer(): void {
-    if (speechResumeCheckTimer !== null) {
-      clearTimeout(speechResumeCheckTimer);
-      speechResumeCheckTimer = null;
-    }
-  }
-
   function clearActiveSpeechHighlight(): void {
     if (activeSpeechElement) {
       activeSpeechElement.removeAttribute('data-tts-active');
@@ -753,8 +738,15 @@
     if (main) {
       const mainRect = main.getBoundingClientRect();
       const targetRect = targetEl.getBoundingClientRect();
+      const barRect = document
+        .querySelector<HTMLElement>('.reader-action-bar')
+        ?.getBoundingClientRect();
+      const bottomClearance =
+        barRect && barRect.height > 0
+          ? Math.max(116, Math.ceil(mainRect.bottom - barRect.top + 24))
+          : 116;
       const topComfort = mainRect.top + 72;
-      const bottomComfort = mainRect.bottom - 116;
+      const bottomComfort = mainRect.bottom - bottomClearance;
       if (
         !force &&
         targetRect.top >= topComfort &&
@@ -780,11 +772,10 @@
     }
   }
 
-  function highlightSpeechBlock(
-    index: number,
+  function applySpeechHighlight(
+    nextEl: HTMLElement | null,
     options: { scroll?: boolean; forceScroll?: boolean } = {},
   ): void {
-    const nextEl = speechBlocks[index]?.element ?? null;
     if (activeSpeechElement && activeSpeechElement !== nextEl) {
       activeSpeechElement.removeAttribute('data-tts-active');
     }
@@ -797,111 +788,38 @@
     }
   }
 
-  function stopSpeech(): void {
-    speechSessionToken += 1;
-    clearSpeechResumeTimer();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore browser synthesis teardown errors.
-      }
-    }
-    speechState = 'idle';
-    speechBlocks = [];
-    currentSpeechBlockIndex = 0;
-    clearActiveSpeechHighlight();
-  }
-
-  function speakBlockAt(
-    index: number,
-    options: { forceScroll?: boolean } = {},
-  ): void {
-    if (
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window) ||
-      typeof SpeechSynthesisUtterance === 'undefined'
-    ) {
-      stopSpeech();
-      return;
-    }
-    if (index < 0 || index >= speechBlocks.length) {
-      stopSpeech();
-      return;
-    }
-
-    clearSpeechResumeTimer();
-    const token = ++speechSessionToken;
-    const previousEl = activeSpeechElement;
-    const block = speechBlocks[index];
-    currentSpeechBlockIndex = index;
-    speechState = 'speaking';
-
-    const shouldScroll =
-      Boolean(options.forceScroll) || block.element !== previousEl;
-    highlightSpeechBlock(index, {
-      scroll: shouldScroll,
-      forceScroll: options.forceScroll,
-    });
-
-    const utterance = new SpeechSynthesisUtterance(block.text);
-    utterance.rate = speechRate;
-    const langAttr = block.element?.closest('[lang]')?.getAttribute('lang');
-    if (langAttr) {
-      utterance.lang = langAttr;
-    }
-
-    utterance.onstart = () => {
-      if (token !== speechSessionToken) return;
-      speechState = 'speaking';
-    };
-    utterance.onpause = () => {
-      if (token !== speechSessionToken) return;
-      if (speechState === 'speaking') {
-        speechState = 'paused';
-      }
-    };
-    utterance.onresume = () => {
-      if (token !== speechSessionToken) return;
-      if (speechState === 'paused') {
-        speechState = 'speaking';
-      }
-    };
-    utterance.onend = () => {
-      if (token !== speechSessionToken) return;
-      const nextIndex = index + 1;
-      if (nextIndex < speechBlocks.length) {
-        speakBlockAt(nextIndex);
-      } else {
-        stopSpeech();
-      }
-    };
-    utterance.onerror = (event) => {
-      if (token !== speechSessionToken) return;
-      const errorCode = (event as SpeechSynthesisErrorEvent | undefined)?.error;
-      if (errorCode === 'canceled' || errorCode === 'interrupted') {
-        return;
-      }
-      stopSpeech();
+  const speechController = createReaderSpeechController({
+    sourceId: 'article-reader',
+    listenLifecycle: typeof window !== 'undefined',
+    onStateChange: (snapshot) => {
+      speechState = snapshot.state;
+      speechBlocks = snapshot.blocks;
+      currentSpeechBlockIndex = snapshot.currentBlockIndex;
+      speechRate = snapshot.rate;
+    },
+    onHighlightBlock: (_index, block, options) => {
+      applySpeechHighlight(block.element, options);
+    },
+    onClearHighlight: () => {
+      clearActiveSpeechHighlight();
+    },
+    onUnexpectedError: () => {
       addToast('Text-to-speech playback stopped unexpectedly', 'info');
-    };
+    },
+  });
 
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(utterance);
+  function stopSpeech(): void {
+    speechController.stop();
   }
 
   function currentSpeechSignature(): string {
     return `${article.id}::${isReaderMode}::${renderedArticleContent}::${
       !activeBodyContent ? (article.summary ?? '') : ''
-    }`;
+    }::${article.ai_summary ?? ''}`;
   }
 
   function startSpeech(): void {
-    if (
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window) ||
-      typeof SpeechSynthesisUtterance === 'undefined'
-    ) {
+    if (!speechController.isSupported()) {
       addToast('Text-to-speech is not available in this browser', 'info');
       return;
     }
@@ -910,6 +828,7 @@
     const blocks = extractReaderSpeechBlocks(articleContentEl, {
       title: article.title,
       titleElement: articleTitleEl,
+      fallbackContentRoot: articleAiSummaryEl,
     });
     const hasReadableProse = blocks.some((block) => !block.isTitle);
     if (!hasReadableProse || blocks.length === 0) {
@@ -918,90 +837,21 @@
     }
 
     lastSpeechContentSignature = currentSpeechSignature();
-    speechBlocks = blocks;
     const main = document.querySelector<HTMLElement>('#main-content, main');
     const initialIndex = findInitialSpeechBlockIndex(blocks, main);
-    speakBlockAt(initialIndex);
-  }
-
-  function pauseSpeech(): void {
-    if (speechState !== 'speaking') return;
-    clearSpeechResumeTimer();
-    speechState = 'paused';
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.pause();
-      } catch {
-        // Keep paused state so resumeSpeech restarts from currentSpeechBlockIndex.
-      }
-    }
-  }
-
-  function resumeSpeech(): void {
-    if (speechState !== 'paused') return;
-    if (
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window) ||
-      speechBlocks.length === 0
-    ) {
-      stopSpeech();
-      return;
-    }
-
-    const synth = window.speechSynthesis;
-    if (!synth.paused && !synth.speaking && !synth.pending) {
-      speakBlockAt(currentSpeechBlockIndex);
-      return;
-    }
-
-    try {
-      synth.resume();
-      speechState = 'speaking';
-    } catch {
-      speakBlockAt(currentSpeechBlockIndex);
-      return;
-    }
-
-    clearSpeechResumeTimer();
-    const expectedToken = speechSessionToken;
-    speechResumeCheckTimer = setTimeout(() => {
-      speechResumeCheckTimer = null;
-      if (expectedToken !== speechSessionToken || speechState !== 'speaking') {
-        return;
-      }
-      if (synth.paused || (!synth.speaking && !synth.pending)) {
-        speakBlockAt(currentSpeechBlockIndex);
-      }
-    }, 150);
+    speechController.start({
+      blocks,
+      initialIndex,
+      sourceId: 'article-reader',
+    });
   }
 
   function toggleSpeech(): void {
-    if (speechState === 'idle') {
-      startSpeech();
-    } else if (speechState === 'speaking') {
-      pauseSpeech();
-    } else {
-      resumeSpeech();
-    }
+    speechController.toggle(startSpeech);
   }
 
   function skipSpeechBlock(delta: number): void {
-    if (speechState === 'idle' || speechBlocks.length === 0) return;
-    const targetIndex = Math.max(
-      0,
-      Math.min(speechBlocks.length - 1, currentSpeechBlockIndex + delta),
-    );
-    if (speechState === 'speaking') {
-      speakBlockAt(targetIndex);
-    } else {
-      clearSpeechResumeTimer();
-      speechSessionToken += 1;
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
-      currentSpeechBlockIndex = targetIndex;
-      highlightSpeechBlock(targetIndex, { scroll: true });
-    }
+    speechController.skipBlock(delta);
   }
 
   function jumpToSpokenBlock(): void {
@@ -1009,7 +859,7 @@
     const activeEl =
       speechBlocks[currentSpeechBlockIndex]?.element ?? activeSpeechElement;
     if (activeEl) {
-      highlightSpeechBlock(currentSpeechBlockIndex, {
+      applySpeechHighlight(activeEl, {
         scroll: true,
         forceScroll: true,
       });
@@ -1017,28 +867,7 @@
   }
 
   function adjustSpeechRate(delta: number): void {
-    const nextRate = clampSpeechRate(speechRate + delta);
-    const changed = nextRate !== speechRate;
-    speechRate = nextRate;
-    try {
-      localStorage.setItem(SPEECH_RATE_STORAGE_KEY, String(nextRate));
-    } catch {
-      // Reader controls remain useful when storage is unavailable.
-    }
-
-    if (!changed || speechState === 'idle' || speechBlocks.length === 0) {
-      return;
-    }
-
-    if (speechState === 'speaking') {
-      speakBlockAt(currentSpeechBlockIndex, { forceScroll: false });
-    } else if (speechState === 'paused') {
-      clearSpeechResumeTimer();
-      speechSessionToken += 1;
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
-    }
+    speechController.adjustRate(delta);
   }
 
   $effect(() => {
@@ -2150,6 +1979,7 @@
               AI Summary
             </div>
             <div
+              bind:this={articleAiSummaryEl}
               class="prose prose-sm prose-glass max-w-none leading-relaxed"
               style="color: color-mix(in oklch, var(--color-surface-100) 75%, transparent); font-size: {(
                 fontScale * 0.875
@@ -3382,6 +3212,18 @@
       padding-inline: 2rem;
       padding-bottom: 2rem;
       scroll-padding-bottom: 6rem;
+    }
+
+    :global(#main-content:has(.reader-action-bar-tts)) {
+      padding-bottom: calc(8.25rem + env(safe-area-inset-bottom));
+      scroll-padding-bottom: calc(9.25rem + env(safe-area-inset-bottom));
+    }
+  }
+
+  @media (min-width: 960px) {
+    :global(#main-content:has(.reader-action-bar-tts)) {
+      padding-bottom: calc(5.25rem + env(safe-area-inset-bottom));
+      scroll-padding-bottom: calc(6.5rem + env(safe-area-inset-bottom));
     }
   }
 </style>

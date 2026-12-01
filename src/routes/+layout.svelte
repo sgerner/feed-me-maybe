@@ -21,6 +21,12 @@
   import ModalHeader from '#lib/components/ModalHeader.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
+    createReaderSpeechController,
+    extractReaderSpeechBlocks,
+    subscribeReaderSpeech,
+    type SpeechPlaybackState,
+  } from '#lib/utils/reader-tts.ts';
+  import {
     createShortcutDispatcher,
     SHORTCUT_SHELL_CONTEXT_KEY,
     type ShortcutShellContext,
@@ -93,6 +99,118 @@
 
   let cachedReader = $state<HTMLDialogElement>();
   let cachedArticle = $state<OfflineArticle | null>(null);
+  let cachedTitleEl = $state<HTMLHeadingElement | null>(null);
+  let cachedContentEl = $state<HTMLDivElement | null>(null);
+  let offlineSpeechState = $state<SpeechPlaybackState>('idle');
+  let readerSpeechActive = $state(false);
+  let activeOfflineSpeechEl: HTMLElement | null = null;
+  let lastOfflineSpeechSignature = '';
+
+  function clearOfflineSpeechHighlight(): void {
+    if (activeOfflineSpeechEl) {
+      activeOfflineSpeechEl.removeAttribute('data-tts-active');
+      activeOfflineSpeechEl = null;
+    }
+    if (cachedReader) {
+      for (const el of cachedReader.querySelectorAll('[data-tts-active]')) {
+        el.removeAttribute('data-tts-active');
+      }
+    }
+  }
+
+  const offlineSpeechController = createReaderSpeechController({
+    sourceId: 'offline-dialog',
+    listenLifecycle: typeof window !== 'undefined',
+    onStateChange: (snapshot) => {
+      offlineSpeechState = snapshot.state;
+    },
+    onHighlightBlock: (_index, block, options) => {
+      if (activeOfflineSpeechEl && activeOfflineSpeechEl !== block.element) {
+        activeOfflineSpeechEl.removeAttribute('data-tts-active');
+      }
+      activeOfflineSpeechEl = block.element;
+      if (block.element) {
+        block.element.setAttribute('data-tts-active', 'true');
+        if (options.scroll !== false) {
+          const prefersReducedMotion =
+            typeof window !== 'undefined' &&
+            Boolean(
+              window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
+            );
+          block.element.scrollIntoView({
+            behavior: prefersReducedMotion ? 'auto' : 'smooth',
+            block: 'nearest',
+          });
+        }
+      }
+    },
+    onClearHighlight: () => {
+      clearOfflineSpeechHighlight();
+    },
+    onUnexpectedError: () => {
+      addToast('Text-to-speech playback stopped unexpectedly', 'info');
+    },
+  });
+
+  function offlineSpeechSignature(article: OfflineArticle | null): string {
+    if (!article) return '';
+    return `${article.id}::${article.content || article.summary || ''}`;
+  }
+
+  function startOfflineSpeech(): void {
+    if (!offlineSpeechController.isSupported()) {
+      addToast('Text-to-speech is not available in this browser', 'info');
+      return;
+    }
+    if (!cachedArticle) return;
+    offlineSpeechController.loadStoredRate();
+    const blocks = extractReaderSpeechBlocks(cachedContentEl, {
+      title: cachedArticle.title,
+      titleElement: cachedTitleEl,
+    });
+    const hasReadableProse = blocks.some((block) => !block.isTitle);
+    if (!hasReadableProse || blocks.length === 0) {
+      addToast('There is no readable text for this article', 'info');
+      return;
+    }
+    lastOfflineSpeechSignature = offlineSpeechSignature(cachedArticle);
+    offlineSpeechController.start({
+      blocks,
+      initialIndex: 0,
+      sourceId: 'offline-dialog',
+    });
+  }
+
+  function pauseOfflineSpeech(): void {
+    offlineSpeechController.pause();
+  }
+
+  function resumeOfflineSpeech(): void {
+    offlineSpeechController.resume();
+  }
+
+  function stopOfflineSpeech(): void {
+    offlineSpeechController.stop();
+  }
+
+  $effect(() => {
+    const signature = offlineSpeechSignature(cachedArticle);
+    if (!cachedArticle) {
+      if (offlineSpeechState !== 'idle') {
+        offlineSpeechController.stop();
+      }
+      lastOfflineSpeechSignature = '';
+      return;
+    }
+    if (
+      offlineSpeechState !== 'idle' &&
+      lastOfflineSpeechSignature &&
+      signature !== lastOfflineSpeechSignature
+    ) {
+      offlineSpeechController.stop();
+      lastOfflineSpeechSignature = signature;
+    }
+  });
 
   onMount(() => {
     const media = window.matchMedia('(max-width: 767px)');
@@ -102,7 +220,16 @@
     };
     updateViewport();
     media.addEventListener('change', updateViewport);
-    return () => media.removeEventListener('change', updateViewport);
+    offlineSpeechController.loadStoredRate();
+    const unsubscribeReaderSpeech = subscribeReaderSpeech((snapshot) => {
+      readerSpeechActive =
+        snapshot.sourceId === 'article-reader' && snapshot.state !== 'idle';
+    });
+    return () => {
+      media.removeEventListener('change', updateViewport);
+      unsubscribeReaderSpeech();
+      offlineSpeechController.destroy();
+    };
   });
 
   $effect(() => {
@@ -133,6 +260,7 @@
     showAddFeedModal = false;
     showShortcuts = false;
     if (cachedReader?.open) {
+      offlineSpeechController.stop();
       cachedReader.close();
     }
     const shouldFocusFromMobileSidebar = sidebarOpen && isMobileViewport;
@@ -159,6 +287,9 @@
 
   setContext('openCachedArticle', async (article: OfflineArticle) => {
     if (!sessionId || !cachedReader) return;
+    if (cachedArticle?.id !== article.id) {
+      offlineSpeechController.stop();
+    }
     cachedArticle = article;
     await tick();
     if (!cachedReader.open) {
@@ -1551,23 +1682,32 @@
       bind:this={cachedReader}
       aria-labelledby="offline-article-title"
       class="fixed inset-0 m-auto max-h-[90dvh] w-[min(45rem,calc(100%-2rem))] overflow-auto rounded-md bg-surface-900 p-5 text-surface-100 backdrop:bg-black/70 md:p-8"
-      onclose={() => (cachedArticle = null)}
+      onclose={() => {
+        offlineSpeechController.stop();
+        cachedArticle = null;
+      }}
     >
       <form
         method="dialog"
         class="sticky top-0 mb-4 flex items-center justify-between gap-3 bg-surface-900 py-2"
       >
         <span class="text-sm text-surface-300">Offline article</span>
-        <button type="submit" class="btn preset-filled-surface-200-800"
-          >Close</button
+        <button
+          type="submit"
+          class="btn min-h-11 min-w-11 preset-filled-surface-200-800 md:min-h-10 md:min-w-10"
+          onclick={stopOfflineSpeech}>Close</button
         >
       </form>
       {#if cachedArticle}
-        <h1 id="offline-article-title" class="mb-4 text-2xl font-semibold">
+        <h1
+          id="offline-article-title"
+          bind:this={cachedTitleEl}
+          class="mb-4 text-2xl font-semibold"
+        >
           {cachedArticle.title}
         </h1>
         {#if cachedArticle.content || cachedArticle.summary}
-          <div class="prose-glass overflow-x-auto">
+          <div bind:this={cachedContentEl} class="prose-glass overflow-x-auto">
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
             {@html renderContent(
               cachedArticle.content || cachedArticle.summary,
@@ -1575,16 +1715,54 @@
             )}
           </div>
         {:else}
-          <p>This article’s text is unavailable offline.</p>
+          <p data-tts-ignore>This article’s text is unavailable offline.</p>
         {/if}
         <div
           class="mt-4 flex flex-wrap gap-2"
           role="group"
           aria-label="Offline article actions"
         >
+          {#if offlineSpeechState === 'idle'}
+            <button
+              type="button"
+              class="btn min-h-11 min-w-11 preset-tonal md:min-h-10 md:min-w-10"
+              disabled={!cachedArticle.content && !cachedArticle.summary}
+              onclick={startOfflineSpeech}
+              aria-label="Read article aloud"
+            >
+              Read article aloud
+            </button>
+          {:else if offlineSpeechState === 'speaking'}
+            <button
+              type="button"
+              class="btn min-h-11 min-w-11 preset-tonal md:min-h-10 md:min-w-10"
+              onclick={pauseOfflineSpeech}
+              aria-label="Pause reading aloud"
+            >
+              Pause
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="btn min-h-11 min-w-11 preset-tonal md:min-h-10 md:min-w-10"
+              onclick={resumeOfflineSpeech}
+              aria-label="Resume reading aloud"
+            >
+              Resume
+            </button>
+          {/if}
           <button
             type="button"
-            class="btn preset-tonal"
+            class="btn min-h-11 min-w-11 preset-tonal md:min-h-10 md:min-w-10"
+            disabled={offlineSpeechState === 'idle'}
+            onclick={stopOfflineSpeech}
+            aria-label="Stop reading aloud"
+          >
+            Stop
+          </button>
+          <button
+            type="button"
+            class="btn min-h-11 min-w-11 preset-tonal md:min-h-10 md:min-w-10"
             disabled={cachedActionPending}
             onclick={() =>
               updateCachedArticle(cachedArticle?.read ? 'unread' : 'read')}
@@ -1593,7 +1771,7 @@
           </button>
           <button
             type="button"
-            class="btn preset-tonal"
+            class="btn min-h-11 min-w-11 preset-tonal md:min-h-10 md:min-w-10"
             disabled={cachedActionPending}
             onclick={() =>
               updateCachedArticle(cachedArticle?.saved ? 'unsave' : 'save')}
@@ -1602,7 +1780,7 @@
           </button>
           <button
             type="button"
-            class="btn preset-tonal"
+            class="btn min-h-11 min-w-11 preset-tonal md:min-h-10 md:min-w-10"
             disabled={cachedActionPending}
             onclick={() =>
               updateCachedArticle(
@@ -1694,9 +1872,11 @@
     {#if !cachedArticle}
       <!-- Toast container -->
       <div
-        class="app-toasts fixed right-5 z-50 flex max-h-[50dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto md:bottom-5 {isArticleView
-          ? 'bottom-[calc(var(--fmm-reader-bar-height)+0.75rem+env(safe-area-inset-bottom))]'
-          : 'bottom-[calc(var(--fmm-mobile-nav-height)+1.25rem+env(safe-area-inset-bottom))]'}"
+        class="app-toasts fixed right-5 z-50 flex max-h-[50dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto {isArticleView
+          ? readerSpeechActive
+            ? 'bottom-[calc((var(--fmm-reader-bar-height)*2)+1rem+env(safe-area-inset-bottom))] md:bottom-[calc(8.25rem+env(safe-area-inset-bottom))] min-[960px]:bottom-[calc(5rem+env(safe-area-inset-bottom))]'
+            : 'bottom-[calc(var(--fmm-reader-bar-height)+0.75rem+env(safe-area-inset-bottom))] md:bottom-5'
+          : 'bottom-[calc(var(--fmm-mobile-nav-height)+1.25rem+env(safe-area-inset-bottom))] md:bottom-5'}"
         aria-live="polite"
         aria-atomic="false"
       >
