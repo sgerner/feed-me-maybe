@@ -227,6 +227,18 @@ describe('archive fetching safety and challenge detection', () => {
         '#EEEEEE',
       ),
     ).toBe(false);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<!DOCTYPE html [ <!ENTITY cmp "a > b"> ]><html data-cmp="2 > 1" style="background-color:#EEEEEE"></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(true);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<html style="background-color:#EEEEEE" title="unclosed><body></body></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(false);
   });
 
   it('completes root style checks and POST /api/articles/[id]/content in linear time on repeated unclosed <html tokens without stalling GET /login', async () => {
@@ -1017,6 +1029,54 @@ describe('archive fetching safety and challenge detection', () => {
       '.story',
     );
     expect(singleQuoteResult?.title).toBe('Single Quoted Title');
+
+    // Quoted '>' comparisons, double-quoted unclosed quote recovery, decoded '&amp;' in og:image, and numeric/named entities in fallback <title>
+    const quotedGtAndCoverEntitiesHtml = `<!doctype html>
+      <html>
+        <head>
+          <meta property="og:title" content="unclosed double quote>
+          <meta property="og:title" content="Why 2 > 1 &amp; Array&lt;T&gt; Wins">
+          <meta property="og:image" content="https://93.184.216.34/covers/hero.jpg?w=1200&amp;h=630&amp;fit=crop">
+        </head>
+        <body>
+          <article class="story"><p>${body}</p></article>
+        </body>
+      </html>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(quotedGtAndCoverEntitiesHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const quotedMetaPublisher = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/quoted-gt',
+      undefined,
+      '.story',
+    );
+    expect(quotedMetaPublisher?.title).toBe('Why 2 > 1 & Array<T> Wins');
+    expect(quotedMetaPublisher?.imageUrl).toBe(
+      'https://93.184.216.34/covers/hero.jpg?w=1200&h=630&fit=crop',
+    );
+
+    const quotedTitleAndEntitiesHtml = `<!doctype html>
+      <html>
+        <head>
+          <title data-broken="unclosed><title data-cmp="3 > 2">Fallback &#8212; &apos;Clean&apos;&nbsp;&amp; &#x2713;</title>
+        </head>
+        <body>
+          <article class="story" data-cmp="1 > 0"><p>${body}</p></article>
+        </body>
+      </html>`;
+    const fallbackTitleExtracted = extractWithCssSelector(
+      quotedTitleAndEntitiesHtml,
+      'https://93.184.216.34/posts/fallback-entities',
+      '.story',
+    );
+    expect(fallbackTitleExtracted?.title).toBe("Fallback — 'Clean' & ✓");
   });
 
   it('parses malformed unclosed <meta>, quote, and <title> HTML in linear time (< 200ms)', async () => {

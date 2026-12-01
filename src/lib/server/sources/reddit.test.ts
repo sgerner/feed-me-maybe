@@ -250,6 +250,24 @@ describe('extractBestRedditImage', () => {
       'https://example.com/gallery.jpg',
     );
   });
+
+  it('decodes preview and gallery image URL entities in a single pass', () => {
+    expect(
+      extractBestRedditImage({
+        preview: {
+          images: [
+            {
+              source: {
+                url: 'https://preview.redd.it/pic.jpg?width=1080&amp;crop=smart&#38;auto=webp&amp;amp;raw=1',
+              },
+            },
+          ],
+        },
+      }),
+    ).toBe(
+      'https://preview.redd.it/pic.jpg?width=1080&crop=smart&auto=webp&amp;raw=1',
+    );
+  });
 });
 
 describe('parseRedditPost', () => {

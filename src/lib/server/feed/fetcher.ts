@@ -1,6 +1,6 @@
 import { DOMParser } from 'linkedom';
 import Parser from 'rss-parser';
-import { sanitizeHtml } from '#lib/utils/format.ts';
+import { escapeHtmlAttribute, sanitizeHtml } from '#lib/utils/format.ts';
 import {
   MAX_FEED_RESPONSE_BYTES,
   SafeFetchError,
@@ -810,8 +810,6 @@ function parseAtom(
   };
   const escapeTextForHtml = (value: string) =>
     value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const escapeAttrForHtml = (value: string) =>
-    escapeTextForHtml(value).replace(/"/g, '&quot;');
   const htmlVoidTags = new Set([
     'area',
     'base',
@@ -866,7 +864,7 @@ function parseAtom(
       for (const attr of Array.from(childEl.attributes)) {
         const lowerName = attr.name.toLowerCase();
         if (lowerName === 'xmlns' || lowerName.startsWith('xmlns:')) continue;
-        attrs.push(`${attr.name}="${escapeAttrForHtml(attr.value)}"`);
+        attrs.push(`${attr.name}="${escapeHtmlAttribute(attr.value)}"`);
       }
       const attrSuffix = attrs.length > 0 ? ` ${attrs.join(' ')}` : '';
       if (htmlVoidTags.has(tag)) {

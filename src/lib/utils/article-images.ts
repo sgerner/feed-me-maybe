@@ -1,3 +1,9 @@
+import {
+  decodeHtmlEntities,
+  findTagEnd,
+  parseOpeningTagAttributes,
+} from '#lib/utils/format.ts';
+
 type ArticleImageSource = 'hero' | 'content';
 
 export type ArticleImage = {
@@ -6,32 +12,14 @@ export type ArticleImage = {
   source: ArticleImageSource;
 };
 
-function decodeHtmlEntities(text: string): string {
-  const entities: Record<string, string> = {
-    '&amp;': '&',
-    '&lt;': '<',
-    '&gt;': '>',
-    '&quot;': '"',
-    '&#x27;': "'",
-    '&#39;': "'",
-    '&#x2f;': '/',
-    '&#47;': '/',
-    '&nbsp;': ' ',
-  };
-  return text.replace(
-    /&(?:amp|lt|gt|quot|nbsp|#x27|#39|#x2F|#47);/gi,
-    (match) => entities[match.toLowerCase()] ?? match,
-  );
-}
-
 function isPlaceholderImageSrc(value: string | undefined): boolean {
   if (!value) return true;
-  const trimmed = decodeHtmlEntities(value).trim();
+  const trimmed = value.trim();
   return !trimmed || /^(?:data:|blob:|about:)/i.test(trimmed);
 }
 
 function normalizeImageUrl(candidate: string, baseUrl: string): string | null {
-  const trimmed = decodeHtmlEntities(candidate).trim();
+  const trimmed = candidate.trim();
   if (!trimmed) return null;
   if (
     trimmed.startsWith('#') ||
@@ -67,26 +55,42 @@ function extractImageCandidates(text: string): { src: string; alt: string }[] {
   const html = text.replace(/&lt;img\b.*?&gt;/gi, (tag) =>
     decodeHtmlEntities(tag),
   );
-  for (const [tag] of html.matchAll(/<img\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi)) {
-    const attrs = new Map<string, string>();
-    for (const [, name, doubleQuoted, singleQuoted] of tag.matchAll(
-      /\s([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g,
-    )) {
-      attrs.set(name.toLowerCase(), doubleQuoted ?? singleQuoted);
+  const lowerHtml = html.toLowerCase();
+  let cursor = 0;
+  while (cursor < lowerHtml.length) {
+    const openIndex = lowerHtml.indexOf('<img', cursor);
+    if (openIndex === -1) break;
+
+    const afterName = openIndex + 4;
+    const boundary = html[afterName];
+    if (
+      boundary !== undefined &&
+      boundary !== '>' &&
+      boundary !== '/' &&
+      !/\s/.test(boundary)
+    ) {
+      cursor = afterName;
+      continue;
     }
-    const rawSrc = attrs.get('src');
+
+    const tagEnd = findTagEnd(html, afterName, { recoverUnclosedQuotes: true });
+    if (tagEnd === -1) break;
+
+    const attrs = parseOpeningTagAttributes(html.slice(afterName, tagEnd));
+    const rawSrc = attrs.src;
     const src = !isPlaceholderImageSrc(rawSrc)
       ? rawSrc
-      : attrs.get('data-src') ||
-        attrs.get('data-lazy-src') ||
-        attrs.get('data-original');
-    if (src && !isPlaceholderImageSrc(src))
-      candidates.push({ src, alt: decodeHtmlEntities(attrs.get('alt') ?? '') });
+      : attrs['data-src'] || attrs['data-lazy-src'] || attrs['data-original'];
+    if (src && !isPlaceholderImageSrc(src)) {
+      candidates.push({ src, alt: attrs.alt ?? '' });
+    }
+    cursor = tagEnd + 1;
   }
 
-  for (const [, alt, src] of text.matchAll(
+  for (const [, alt, rawSrc] of text.matchAll(
     /!\[([^\]]*)]\(([^)\s]+)(?:\s+"[^"]*")?\)/g,
   )) {
+    const src = decodeHtmlEntities(rawSrc);
     if (!isPlaceholderImageSrc(src)) {
       candidates.push({ src, alt: decodeHtmlEntities(alt) });
     }
@@ -120,7 +124,10 @@ export function extractArticleImages(options: {
     images.push(image);
   };
 
-  push(options.heroUrl, 'hero');
+  push(
+    options.heroUrl ? decodeHtmlEntities(options.heroUrl) : undefined,
+    'hero',
+  );
 
   if (options.content) {
     for (const candidate of extractImageCandidates(options.content)) {

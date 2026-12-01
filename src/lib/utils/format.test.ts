@@ -6,14 +6,20 @@ import { describe, expect, it } from 'vitest';
 import {
   MAX_OPEN_TAG_DEPTH,
   countUserContentIds,
+  decodeHtmlEntities,
+  escapeHtmlAttribute,
   extractArticleHeadings,
+  findDoctypeEnd,
+  findTagEnd,
   formatContent,
   normalizeFragmentHref,
   normalizeUserContentId,
+  parseOpeningTagAttributes,
   renderContent,
   restoresUserContentIds,
   sanitizeHtml,
   shouldToggleReaderOutline,
+  skipHtmlProlog,
   stripHtmlToText,
 } from './format';
 
@@ -280,7 +286,7 @@ describe('formatContent', () => {
     expect(md).toContain('href="https://example.com/blog/post/2"');
   });
 
-  it('strips closed and repeated unclosed DOCTYPE declarations in bounded linear time', () => {
+  it('strips closed and repeated unclosed DOCTYPE declarations and subsets in bounded linear time', () => {
     expect(sanitizeHtml('<!DOCTYPE html><p>Standard document</p>')).toBe(
       '<p>Standard document</p>',
     );
@@ -289,18 +295,74 @@ describe('formatContent', () => {
         '<!doctype html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><p>Legacy document</p><!DOCTYPE html',
       ),
     ).toBe('<p>Legacy document</p>');
+    expect(
+      sanitizeHtml(
+        '<!DOCTYPE html [ <!ENTITY cmp "a > b"> <!-- ] > --> ]><p>Subset document</p>',
+      ),
+    ).toBe('<p>Subset document</p>');
+    expect(
+      sanitizeHtml(
+        '<p>Before unclosed subset</p><!DOCTYPE html [ <!ENTITY cmp "a > b"> <p>Dropped tail</p>',
+      ),
+    ).toBe('<p>Before unclosed subset</p>');
 
     const smallHtml = '<p>Small marker check</p>' + '<!DOCTYPE '.repeat(3000);
     const largeHtml = '<p>Large marker check</p>' + '<!DOCTYPE '.repeat(12000);
+    const subsetHtml =
+      '<p>Subset marker check</p>' +
+      '<!DOCTYPE html [ <!ENTITY x "a > b"> '.repeat(4000);
 
     expect(sanitizeHtml(smallHtml)).toBe('<p>Small marker check</p>');
 
     const start = performance.now();
     const sanitizedLarge = sanitizeHtml(largeHtml);
+    const sanitizedSubset = sanitizeHtml(subsetHtml);
     const elapsedMs = performance.now() - start;
 
     expect(sanitizedLarge).toBe('<p>Large marker check</p>');
+    expect(sanitizedSubset).toBe('<p>Subset marker check</p>');
     expect(elapsedMs).toBeLessThan(50);
+  });
+
+  it('keeps the first duplicate attribute, decodes entities once, and exports shared HTML scanners', () => {
+    const html = sanitizeHtml(
+      '<p><a href="https://first.example/path?a=1&amp;b=2&amp;amp;c=3" href="https://second.example/override" title="2 &gt; 1" title="ignored">Compare</a></p>',
+    );
+
+    expect(html).toBe(
+      '<p><a href="https://first.example/path?a=1&amp;b=2&amp;amp;c=3" title="2 &gt; 1" target="_blank" rel="noopener noreferrer">Compare</a></p>',
+    );
+
+    expect(escapeHtmlAttribute('a & "b" <c>')).toBe(
+      'a &amp; &quot;b&quot; &lt;c&gt;',
+    );
+    expect(decodeHtmlEntities('&amp;lt;x&amp;gt; &#8212; &apos;ok&apos;')).toBe(
+      "&lt;x&gt; — 'ok'",
+    );
+    expect(
+      parseOpeningTagAttributes(
+        ' href="https://a.example/?x=1&amp;y=2" HREF="https://b.example" data-cmp="2 > 1" disabled / ',
+      ),
+    ).toEqual({
+      href: 'https://a.example/?x=1&y=2',
+      'data-cmp': '2 > 1',
+      disabled: '',
+    });
+
+    const prologDoc =
+      '\uFEFF <!-- pre --> <?pi test?> <!DOCTYPE html [ <!ENTITY n "x > y"> ]> <html data-cmp="1 > 0">';
+    const rootStart = skipHtmlProlog(prologDoc);
+    expect(prologDoc.slice(rootStart)).toBe('<html data-cmp="1 > 0">');
+    expect(findDoctypeEnd('<!DOCTYPE html [ <!ENTITY n "x > y"> ]>', 9)).toBe(
+      38,
+    );
+    expect(findTagEnd('<meta content="a > b">', 5)).toBe(21);
+    expect(findTagEnd('<meta content="unclosed><meta>', 5)).toBe(-1);
+    expect(
+      findTagEnd('<meta content="unclosed><meta content="ok">', 5, {
+        recoverUnclosedQuotes: true,
+      }),
+    ).toBe(23);
   });
 
   it('handles mismatched closing tags and interleaved tags with balanced output', () => {

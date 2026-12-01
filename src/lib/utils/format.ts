@@ -245,12 +245,15 @@ export function decodeHtmlEntities(text: string): string {
   );
 }
 
-function escapeAttribute(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+const HTML_ATTRIBUTE_ESCAPES: Record<string, string> = {
+  '&': '&amp;',
+  '"': '&quot;',
+  '<': '&lt;',
+  '>': '&gt;',
+};
+
+export function escapeHtmlAttribute(value: string): string {
+  return value.replace(/[&"<>]/g, (ch) => HTML_ATTRIBUTE_ESCAPES[ch]);
 }
 
 function stripControlAndSpace(value: string): string {
@@ -339,32 +342,299 @@ function parseSrcsetCandidates(
   return entries.length ? entries.join(', ') : undefined;
 }
 
-function parseTagAttributes(attrSource: string): Record<string, string> {
-  const attrs: Record<string, string> = {};
-  const attrRegex =
-    /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-  let match: RegExpExecArray | null;
-  while ((match = attrRegex.exec(attrSource)) !== null) {
-    const name = match[1].toLowerCase();
-    const rawValue = match[2] ?? match[3] ?? match[4] ?? '';
-    attrs[name] = decodeHtmlEntities(rawValue);
-  }
-  return attrs;
+function isHtmlWhitespace(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
 }
 
-function findTagEnd(html: string, startIndex: number): number {
+function toAsciiLowerName(value: string): string {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0x41 && code <= 0x5a) {
+      return value.replace(/[A-Z]/g, (ch) =>
+        String.fromCharCode(ch.charCodeAt(0) + 32),
+      );
+    }
+  }
+  return value;
+}
+
+function findUnclosedQuoteRecoveryGt(
+  html: string,
+  openQuoteIndex: number,
+  closeQuoteIndex: number,
+): number {
+  let firstGt = -1;
+  let ltAfterGt = -1;
+  let sawNewline = false;
+
+  for (let k = openQuoteIndex + 1; k < closeQuoteIndex; k++) {
+    const c = html[k];
+    if (c === '\n' || c === '\r') {
+      sawNewline = true;
+      if (ltAfterGt !== -1) {
+        return firstGt;
+      }
+    } else if (c === '>' && firstGt === -1) {
+      firstGt = k;
+    } else if (c === '<' && firstGt !== -1 && ltAfterGt === -1) {
+      ltAfterGt = k;
+      if (sawNewline) {
+        return firstGt;
+      }
+    }
+  }
+
+  if (ltAfterGt === -1) {
+    return -1;
+  }
+
+  let prev = closeQuoteIndex - 1;
+  while (prev > ltAfterGt && isHtmlWhitespace(html[prev])) {
+    prev--;
+  }
+  return html[prev] === '=' ? firstGt : -1;
+}
+
+export function findTagEnd(
+  html: string,
+  startIndex: number,
+  options?: { recoverUnclosedQuotes?: boolean },
+): number {
+  const recover = options?.recoverUnclosedQuotes === true;
+  for (let i = startIndex; i < html.length; i++) {
+    const ch = html[i];
+    if (ch === '"' || ch === "'") {
+      const closeQuote = html.indexOf(ch, i + 1);
+      if (closeQuote === -1) {
+        return recover ? html.indexOf('>', i + 1) : -1;
+      }
+      const recoveryGt = findUnclosedQuoteRecoveryGt(html, i, closeQuote);
+      if (recoveryGt !== -1) {
+        return recover ? recoveryGt : -1;
+      }
+      i = closeQuote;
+    } else if (ch === '>') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export function findDoctypeEnd(html: string, startIndex: number): number {
   let quote: '"' | "'" | null = null;
+  let bracketDepth = 0;
   for (let i = startIndex; i < html.length; i++) {
     const ch = html[i];
     if (quote) {
       if (ch === quote) quote = null;
     } else if (ch === '"' || ch === "'") {
       quote = ch;
-    } else if (ch === '>') {
+    } else if (
+      ch === '<' &&
+      html[i + 1] === '!' &&
+      html[i + 2] === '-' &&
+      html[i + 3] === '-'
+    ) {
+      const commentEnd = html.indexOf('-->', i + 4);
+      if (commentEnd === -1) return -1;
+      i = commentEnd + 2;
+    } else if (ch === '<' && bracketDepth > 0 && html[i + 1] === '?') {
+      const piEnd = html.indexOf('?>', i + 2);
+      if (piEnd === -1) return -1;
+      i = piEnd + 1;
+    } else if (ch === '[') {
+      bracketDepth++;
+    } else if (ch === ']' && bracketDepth > 0) {
+      bracketDepth--;
+    } else if (ch === '>' && bracketDepth === 0) {
       return i;
     }
   }
   return -1;
+}
+
+function matchesAsciiDoctypePrefix(html: string, index: number): boolean {
+  if (index + 9 > html.length) return false;
+  for (let offset = 0; offset < 9; offset++) {
+    let code = html.charCodeAt(index + offset);
+    if (code >= 0x41 && code <= 0x5a) code += 0x20;
+    if (code !== '<!doctype'.charCodeAt(offset)) return false;
+  }
+  return true;
+}
+
+export function skipHtmlProlog(html: string): number {
+  let i = html.charCodeAt(0) === 0xfeff ? 1 : 0;
+
+  while (i < html.length) {
+    while (i < html.length && isHtmlWhitespace(html[i])) {
+      i++;
+    }
+    if (i >= html.length) {
+      return -1;
+    }
+
+    if (html.startsWith('<!--', i)) {
+      const commentEnd = html.indexOf('-->', i + 4);
+      if (commentEnd === -1) return -1;
+      i = commentEnd + 3;
+      continue;
+    }
+
+    if (html.startsWith('<?', i)) {
+      const piEnd = html.indexOf('?>', i + 2);
+      if (piEnd === -1) return -1;
+      i = piEnd + 2;
+      continue;
+    }
+
+    if (matchesAsciiDoctypePrefix(html, i)) {
+      const next = html[i + 9];
+      if (next === '>' || isHtmlWhitespace(next)) {
+        const doctypeEnd = findDoctypeEnd(html, i + 9);
+        if (doctypeEnd === -1) return -1;
+        i = doctypeEnd + 1;
+        continue;
+      }
+      return -1;
+    }
+
+    return i;
+  }
+
+  return -1;
+}
+
+function stripDoctypeDeclarations(html: string): string {
+  let searchFrom = 0;
+  let cursor = 0;
+  let parts: string[] | null = null;
+
+  while (searchFrom < html.length) {
+    const bangIndex = html.indexOf('<!', searchFrom);
+    if (bangIndex === -1) break;
+
+    const boundary = html[bangIndex + 9];
+    const isDoctype =
+      matchesAsciiDoctypePrefix(html, bangIndex) &&
+      (boundary === undefined ||
+        boundary === '>' ||
+        boundary === '[' ||
+        boundary === '"' ||
+        boundary === "'" ||
+        isHtmlWhitespace(boundary));
+    if (!isDoctype) {
+      searchFrom = bangIndex + 2;
+      continue;
+    }
+
+    parts ??= [];
+    if (bangIndex > cursor) {
+      parts.push(html.slice(cursor, bangIndex));
+    }
+
+    const doctypeEnd = findDoctypeEnd(html, bangIndex + 9);
+    if (doctypeEnd === -1) {
+      cursor = html.length;
+      break;
+    }
+
+    cursor = doctypeEnd + 1;
+    searchFrom = cursor;
+  }
+
+  if (!parts) return html;
+  if (cursor < html.length) {
+    parts.push(html.slice(cursor));
+  }
+  return parts.join('');
+}
+
+export function parseOpeningTagAttributes(
+  attrSource: string,
+): Record<string, string> {
+  let end = attrSource.length;
+  while (end > 0 && isHtmlWhitespace(attrSource[end - 1])) {
+    end--;
+  }
+  if (end > 0 && attrSource[end - 1] === '/') {
+    end--;
+  }
+
+  const attrs: Record<string, string> = {};
+  let i = 0;
+
+  while (i < end) {
+    while (
+      i < end &&
+      (isHtmlWhitespace(attrSource[i]) || attrSource[i] === '/')
+    ) {
+      i++;
+    }
+    if (i >= end) break;
+
+    const firstChar = attrSource[i];
+    if (firstChar === '"' || firstChar === "'") {
+      const closeQuote = attrSource.indexOf(firstChar, i + 1);
+      if (closeQuote === -1 || closeQuote >= end) break;
+      i = closeQuote + 1;
+      continue;
+    }
+    if (firstChar === '=' || firstChar === '>') {
+      i++;
+      continue;
+    }
+
+    const nameStart = i;
+    while (
+      i < end &&
+      !isHtmlWhitespace(attrSource[i]) &&
+      attrSource[i] !== '=' &&
+      attrSource[i] !== '/' &&
+      attrSource[i] !== '>' &&
+      attrSource[i] !== '"' &&
+      attrSource[i] !== "'"
+    ) {
+      i++;
+    }
+    const name = toAsciiLowerName(attrSource.slice(nameStart, i));
+
+    while (i < end && isHtmlWhitespace(attrSource[i])) {
+      i++;
+    }
+
+    let rawValue = '';
+    if (i < end && attrSource[i] === '=') {
+      i++;
+      while (i < end && isHtmlWhitespace(attrSource[i])) {
+        i++;
+      }
+      if (i >= end) break;
+
+      const quote = attrSource[i];
+      if (quote === '"' || quote === "'") {
+        i++;
+        const closeQuote = attrSource.indexOf(quote, i);
+        if (closeQuote === -1 || closeQuote >= end) {
+          break;
+        }
+        rawValue = attrSource.slice(i, closeQuote);
+        i = closeQuote + 1;
+      } else {
+        const valueStart = i;
+        while (i < end && !isHtmlWhitespace(attrSource[i])) {
+          i++;
+        }
+        rawValue = attrSource.slice(valueStart, i);
+      }
+    }
+
+    if (name && !(name in attrs)) {
+      attrs[name] = decodeHtmlEntities(rawValue);
+    }
+  }
+
+  return attrs;
 }
 
 function addImageLinkAriaLabels(sanitizedHtml: string): string {
@@ -383,7 +653,7 @@ function addImageLinkAriaLabels(sanitizedHtml: string): string {
       const hrefMatch = rawAttrs.match(/\bhref="([^"]*)"/i);
       const hrefText = hrefMatch ? decodeHtmlEntities(hrefMatch[1]).trim() : '';
       const label = altText || hrefText || 'Linked image';
-      return `<a${rawAttrs} aria-label="${escapeAttribute(label)}">${innerHtml}</a>`;
+      return `<a${rawAttrs} aria-label="${escapeHtmlAttribute(label)}">${innerHtml}</a>`;
     },
   );
 }
@@ -428,9 +698,9 @@ export function sanitizeHtml(
   };
 
   // Strip comments, declarations, and processing instructions first.
-  const stripped = html
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
-    .replace(/<!DOCTYPE[^>]*(?:>|$)/gi, '')
+  const stripped = stripDoctypeDeclarations(
+    html.replace(/<!--[\s\S]*?(?:-->|$)/g, ''),
+  )
     .replace(/<\?[\s\S]*?(?:\?>|$)/g, '')
     .replace(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, '$1');
 
@@ -531,7 +801,7 @@ export function sanitizeHtml(
       continue;
     }
 
-    const attrs = parseTagAttributes(rawAttrPart.replace(/\/\s*$/, ''));
+    const attrs = parseOpeningTagAttributes(rawAttrPart);
 
     if (tagName === 'a' && !attrs.id && attrs.name) {
       attrs.id = attrs.name;
@@ -640,7 +910,7 @@ export function sanitizeHtml(
       ) {
         continue;
       }
-      serializedAttrs.push(`${attrName}="${escapeAttribute(attrValue)}"`);
+      serializedAttrs.push(`${attrName}="${escapeHtmlAttribute(attrValue)}"`);
     }
 
     const attrSuffix = serializedAttrs.length
@@ -696,11 +966,11 @@ export function formatContent(
     if (isFragment) {
       const normalizedFragment = normalizeFragmentHref(href);
       const hrefAttr = normalizedFragment
-        ? ` href="${escapeAttribute(normalizedFragment)}"`
+        ? ` href="${escapeHtmlAttribute(normalizedFragment)}"`
         : '';
-      return `<a${hrefAttr}${title ? ` title="${escapeAttribute(title)}"` : ''}>${renderedText}</a>`;
+      return `<a${hrefAttr}${title ? ` title="${escapeHtmlAttribute(title)}"` : ''}>${renderedText}</a>`;
     }
-    return `<a href="${escapeAttribute(href ?? '')}"${title ? ` title="${escapeAttribute(title)}"` : ''} target="_blank" rel="noopener noreferrer">${renderedText}</a>`;
+    return `<a href="${escapeHtmlAttribute(href ?? '')}"${title ? ` title="${escapeHtmlAttribute(title)}"` : ''} target="_blank" rel="noopener noreferrer">${renderedText}</a>`;
   };
 
   const html = marked.parse(text, {

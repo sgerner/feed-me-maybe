@@ -48,4 +48,26 @@ describe('extractArticleImages', () => {
       'https://example.com/escaped.jpg',
     ]);
   });
+
+  it('handles quoted >, keeps the first duplicate src, and decodes numeric and named entities once', () => {
+    const images = extractArticleImages({
+      articleUrl: 'https://example.com/post',
+      heroUrl: 'https://example.com/hero.jpg?w=1200&amp;h=630',
+      content:
+        '<img data-cmp="2 > 1" src="https://example.com/chart.png?a=1&amp;b=2" src="https://example.com/override.png" alt="Q4 &#8212; &apos;Growth&apos; &amp;lt;target&amp;gt;">',
+    });
+
+    expect(images).toEqual([
+      {
+        src: 'https://example.com/hero.jpg?w=1200&h=630',
+        alt: '',
+        source: 'hero',
+      },
+      {
+        src: 'https://example.com/chart.png?a=1&b=2',
+        alt: "Q4 — 'Growth' &lt;target&gt;",
+        source: 'content',
+      },
+    ]);
+  });
 });

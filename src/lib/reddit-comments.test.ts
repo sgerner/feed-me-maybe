@@ -45,5 +45,10 @@ describe('reddit-comments', () => {
     expect(decodeRedditCommentEntities('&amp;lt;tag&amp;gt;')).toBe(
       '&lt;tag&gt;',
     );
+    expect(
+      decodeRedditCommentEntities(
+        'A&nbsp;&amp;&nbsp;B&colon; &#8212; &#x2713;',
+      ),
+    ).toBe('A & B: — ✓');
   });
 });

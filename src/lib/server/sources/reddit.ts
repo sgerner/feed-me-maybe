@@ -12,7 +12,7 @@ import {
 } from '#lib/server/network.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
-import { sanitizeHtml } from '#lib/utils/format.ts';
+import { decodeHtmlEntities, sanitizeHtml } from '#lib/utils/format.ts';
 
 export type RedditKind =
   | 'subreddit'
@@ -278,18 +278,6 @@ export function extractBestRedditImage(post: any): string | undefined {
   }
 
   return undefined;
-}
-
-function decodeHtmlEntities(str: string): string {
-  return str
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#x27;/g, "'")
-    .replace(/&#x2F;/g, '/')
-    .replace(/&#39;/g, "'")
-    .replace(/&#47;/g, '/');
 }
 
 function stripHtmlOrDecode(html: string | null | undefined): string | null {
