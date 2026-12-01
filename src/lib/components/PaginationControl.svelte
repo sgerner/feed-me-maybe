@@ -3,6 +3,7 @@
     label = 'Load more',
     busyLabel = 'Loading…',
     busyAnnouncement = 'Loading more items.',
+    summary = '',
     busy = false,
     disabled = false,
     error = '',
@@ -12,6 +13,7 @@
     label?: string;
     busyLabel?: string;
     busyAnnouncement?: string;
+    summary?: string;
     busy?: boolean;
     disabled?: boolean;
     error?: string;
@@ -37,6 +39,11 @@
 </script>
 
 <div class="flex flex-col items-center gap-3 py-8">
+  {#if summary}
+    <p class="text-center text-xs text-surface-300">
+      {summary}
+    </p>
+  {/if}
   {#if error}
     <p class="text-center text-sm text-error-300" role="alert">
       {error}

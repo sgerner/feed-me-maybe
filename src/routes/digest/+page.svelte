@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getContext, onMount } from 'svelte';
+  import { getContext, onMount, tick } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { page as pageStore } from '$app/state';
   import { syncFeeds } from '#lib/feeds.ts';
@@ -13,6 +13,13 @@
   import { formatContent } from '#lib/utils/format.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
+  import PaginationControl from '#lib/components/PaginationControl.svelte';
+  import {
+    createFocusGuard,
+    findElementById,
+    focusElement,
+    restorePaginationFocus,
+  } from '#lib/utils/focus.ts';
   import {
     buildReaderArticleHref,
     deduplicateArticleIds,
@@ -52,6 +59,13 @@
     articleIds: string[];
   } | null>(null);
   let includedPagination = $state({ key: '', pages: 1 });
+  let refreshButtonEl = $state<HTMLButtonElement | null>(null);
+  let retryButtonEl = $state<HTMLButtonElement | null>(null);
+  let windowSelectEl = $state<HTMLSelectElement | null>(null);
+  let allIncludedHeadingEl = $state<HTMLHeadingElement | null>(null);
+  let allIncludedSearchEl = $state<HTMLInputElement | null>(null);
+  let clearIncludedFiltersButtonEl = $state<HTMLButtonElement | null>(null);
+  let includedPaginationButtonEl = $state<HTMLButtonElement | null>(null);
   let requestId = 0;
   let abortController: AbortController | null = null;
   let usingCachedFallback = $state(false);
@@ -253,15 +267,41 @@
     includedPagination = { key: '', pages: 1 };
   }
 
-  function showMoreIncludedArticles() {
+  async function showMoreIncludedArticles(trigger?: HTMLElement | null) {
+    if (remainingIncludedCount <= 0) return;
+    const focusGuard = createFocusGuard(trigger ?? includedPaginationButtonEl);
+    const previousCount = visibleAllArticles.length;
+    const firstNewItemId = filteredAllArticles[previousCount]?.id ?? null;
     const currentPages =
       includedPagination.key === includedSliceKey
         ? includedPagination.pages
         : 1;
+    const nextPages = currentPages + 1;
     includedPagination = {
       key: includedSliceKey,
-      pages: currentPages + 1,
+      pages: nextPages,
     };
+    const nextVisibleCount = Math.min(
+      filteredAllArticles.length,
+      nextPages * INCLUDED_PAGE_SIZE,
+    );
+    const lastItemId =
+      nextVisibleCount > 0
+        ? (filteredAllArticles[nextVisibleCount - 1]?.id ?? null)
+        : null;
+    await tick();
+    restorePaginationFocus({
+      guard: focusGuard,
+      firstNewItemId,
+      lastItemId,
+      resolveItemAnchor: (id) => findElementById(`digest-included-title-${id}`),
+      paginationButton: () => includedPaginationButtonEl,
+      fallbackTarget: () =>
+        allIncludedSearchEl ??
+        findElementById('all-included-search') ??
+        allIncludedHeadingEl ??
+        findElementById('all-included'),
+    });
   }
 
   function isTrue(value: boolean | number | undefined): boolean {
@@ -334,7 +374,38 @@
     };
   }
 
-  function filterByCluster(story: DigestStory) {
+  async function scrollAndFocusIncludedHeading(
+    focusGuard: ReturnType<typeof createFocusGuard> | null,
+  ) {
+    await tick();
+    const heading =
+      allIncludedHeadingEl ??
+      (document.getElementById('all-included') as HTMLElement | null);
+    heading?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (!focusGuard || focusGuard.shouldRestore()) {
+      focusElement(
+        () => allIncludedHeadingEl ?? findElementById('all-included'),
+        { preventScroll: true },
+      );
+    }
+  }
+
+  async function restoreClearedFilterFocus(
+    focusGuard: ReturnType<typeof createFocusGuard> | null,
+  ) {
+    if (!focusGuard) return;
+    await tick();
+    focusGuard.restore([
+      () => clearIncludedFiltersButtonEl,
+      () => allIncludedSearchEl ?? findElementById('all-included-search'),
+    ]);
+  }
+
+  async function filterByCluster(
+    story: DigestStory,
+    trigger?: HTMLElement | null,
+  ) {
+    const focusGuard = trigger ? createFocusGuard(trigger) : null;
     resetIncludedPagination();
     activeFeedId = null;
     activeFeedTitle = '';
@@ -346,15 +417,15 @@
           : [story.article.id],
     };
     showAll = true;
-    document
-      .getElementById('all-included')
-      ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    await scrollAndFocusIncludedHeading(focusGuard);
   }
 
-  function filterBySource(
+  async function filterBySource(
     feedId: string | null | undefined,
     feedTitle = 'Unknown feed',
+    trigger?: HTMLElement | null,
   ) {
+    const focusGuard = trigger ? createFocusGuard(trigger) : null;
     resetIncludedPagination();
     activeClusterFilter = null;
     if (typeof feedId === 'string' && feedId.trim().length > 0) {
@@ -366,23 +437,25 @@
       allQuery = formatFeedTitle(feedTitle);
     }
     showAll = true;
-    document
-      .getElementById('all-included')
-      ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    await scrollAndFocusIncludedHeading(focusGuard);
   }
 
-  function clearSourceFilter() {
+  async function clearSourceFilter(trigger?: HTMLElement | null) {
+    const focusGuard = trigger ? createFocusGuard(trigger) : null;
     resetIncludedPagination();
     activeFeedId = null;
     activeFeedTitle = '';
+    await restoreClearedFilterFocus(focusGuard);
   }
 
-  function clearIncludedFilters() {
+  async function clearIncludedFilters(trigger?: HTMLElement | null) {
+    const focusGuard = trigger ? createFocusGuard(trigger) : null;
     resetIncludedPagination();
     activeClusterFilter = null;
     activeFeedId = null;
     activeFeedTitle = '';
     allQuery = '';
+    await restoreClearedFilterFocus(focusGuard);
   }
 
   async function loadDigest(options: { sync?: boolean; force?: boolean } = {}) {
@@ -485,14 +558,34 @@
     void loadDigest();
     return () => abortController?.abort();
   });
-  function handleRefresh() {
-    void loadDigest({ force: true });
+  async function handleRefresh(trigger?: HTMLElement | null) {
+    if (
+      refreshing ||
+      loading ||
+      trigger?.getAttribute('aria-disabled') === 'true'
+    ) {
+      return;
+    }
+    const focusGuard = createFocusGuard(
+      trigger ?? refreshButtonEl ?? retryButtonEl,
+    );
+    const refreshPromise = loadDigest({ force: true });
+    await tick();
+    if (refreshButtonEl && !refreshButtonEl.contains(document.activeElement)) {
+      focusGuard.focusInterim(() => refreshButtonEl);
+    }
+    await refreshPromise;
+    await tick();
+    focusGuard.restore([() => refreshButtonEl, () => retryButtonEl]);
   }
-  function handleWindowChange(event: Event) {
+  async function handleWindowChange(event: Event) {
+    const selectEl = event.currentTarget as HTMLSelectElement;
+    const focusGuard = createFocusGuard(selectEl);
     resetIncludedPagination();
-    selectedDays =
-      Number((event.currentTarget as HTMLSelectElement).value) || 7;
-    void loadDigest();
+    selectedDays = Number(selectEl.value) || 7;
+    await loadDigest();
+    await tick();
+    focusGuard.restore([() => windowSelectEl, () => retryButtonEl]);
   }
 </script>
 
@@ -538,9 +631,11 @@
       </p>
       <p class="section-subtitle" role="alert">{errorMessage}</p>
       <button
+        bind:this={retryButtonEl}
         type="button"
         class="btn preset-filled-surface-200-800 mt-6"
-        onclick={handleRefresh}>Retry</button
+        onclick={(event) => void handleRefresh(event.currentTarget)}
+        >Retry</button
       >
     </div>
   {:else}
@@ -571,22 +666,27 @@
         <label class="sr-only" for="briefing-window">Briefing window</label
         ><select
           id="briefing-window"
+          bind:this={windowSelectEl}
           class="input min-w-32"
           value={selectedDays}
-          onchange={handleWindowChange}
+          onchange={(event) => void handleWindowChange(event)}
           ><option value="1">Past day</option><option value="3"
             >Past 3 days</option
           ><option value="7">Past 7 days</option><option value="14"
             >Past 14 days</option
           ><option value="30">Past 30 days</option></select
         ><button
+          bind:this={refreshButtonEl}
           type="button"
-          class="btn preset-filled-surface-200-800"
-          onclick={handleRefresh}
-          disabled={refreshing}
+          class="btn preset-filled-surface-200-800 {refreshing
+            ? 'cursor-not-allowed'
+            : ''}"
+          onclick={(event) => void handleRefresh(event.currentTarget)}
+          aria-disabled={refreshing}
           aria-busy={refreshing}
           aria-label="Refresh briefing"
           >{#if refreshing}<span
+              aria-hidden="true"
               class="inline-block h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent"
             ></span>{:else}Refresh{/if}</button
         >
@@ -815,10 +915,11 @@
                           aria-label="Filter included stories by source {formatFeedTitle(
                             story.article.feed_title,
                           )}"
-                          onclick={() =>
-                            filterBySource(
+                          onclick={(event) =>
+                            void filterBySource(
                               story.article.feed_id,
                               formatFeedTitle(story.article.feed_title),
+                              event.currentTarget,
                             )}
                           >{formatFeedTitle(story.article.feed_title)}</button
                         ><span>·</span><span
@@ -831,7 +932,8 @@
                             class="inline-flex min-h-6 items-center rounded-full bg-primary-500/10 px-2.5 py-0.5 text-primary-300 transition hover:bg-primary-500/20"
                             aria-label="Show {story.sourceCount} clustered sources for {story
                               .article.title}"
-                            onclick={() => filterByCluster(story)}
+                            onclick={(event) =>
+                              void filterByCluster(story, event.currentTarget)}
                             >{story.sourceCount} sources</button
                           >{/if}
                       </div>
@@ -884,7 +986,8 @@
                             aria-label="Show {story.relatedArticleIds
                               .length} related stories for {story.article
                               .title}"
-                            onclick={() => filterByCluster(story)}
+                            onclick={(event) =>
+                              void filterByCluster(story, event.currentTarget)}
                             >+{story.relatedArticleIds.length - 1} related</button
                           >{/if}
                       </div>
@@ -968,7 +1071,12 @@
                     : ''}"
                   aria-pressed={activeFeedId === feed.feedId}
                   aria-label="Filter included stories by source {feed.title} ({feed.count} stories)"
-                  onclick={() => filterBySource(feed.feedId, feed.title)}
+                  onclick={(event) =>
+                    void filterBySource(
+                      feed.feedId,
+                      feed.title,
+                      event.currentTarget,
+                    )}
                 >
                   <span
                     class="truncate {activeFeedId === feed.feedId
@@ -1030,7 +1138,9 @@
             </div>
             <h2
               id="all-included"
-              class="text-2xl font-semibold tracking-tight text-surface-50"
+              bind:this={allIncludedHeadingEl}
+              tabindex="-1"
+              class="scroll-mt-6 text-2xl font-semibold tracking-tight text-surface-50"
             >
               All included
             </h2>
@@ -1044,6 +1154,7 @@
               >Filter included articles</label
             ><input
               id="all-included-search"
+              bind:this={allIncludedSearchEl}
               class="input w-48"
               type="search"
               placeholder="Filter stories"
@@ -1059,7 +1170,7 @@
                 resetIncludedPagination();
                 if (isAllListVisible) {
                   showAll = false;
-                  clearIncludedFilters();
+                  void clearIncludedFilters();
                 } else {
                   showAll = true;
                 }
@@ -1087,7 +1198,7 @@
                 type="button"
                 class="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-secondary-500/15 px-3 py-1 text-secondary-300 transition hover:bg-secondary-500/25"
                 aria-label="Remove source filter {activeFeedLabel}"
-                onclick={clearSourceFilter}
+                onclick={(event) => void clearSourceFilter(event.currentTarget)}
               >
                 <span>Source: {activeFeedLabel}</span>
                 <span aria-hidden="true">×</span>
@@ -1101,9 +1212,11 @@
               </span>
             {/if}
             <button
+              bind:this={clearIncludedFiltersButtonEl}
               type="button"
               class="inline-flex min-h-6 items-center rounded px-2 py-0.5 text-primary-300 underline hover:text-primary-200"
-              onclick={clearIncludedFilters}
+              onclick={(event) =>
+                void clearIncludedFilters(event.currentTarget)}
             >
               Clear filter
             </button>
@@ -1115,6 +1228,7 @@
               >
                 <div class="min-w-0 flex-1">
                   <a
+                    id="digest-included-title-{article.id}"
                     href={digestArticleHref(article.id)}
                     onauxclick={(e) => {
                       if (e.button === 1) {
@@ -1150,21 +1264,19 @@
                 >
               </article>{/each}
           </div>
-          {#if remainingIncludedCount > 0}<div
-              class="mt-5 flex flex-col items-center justify-between gap-3 rounded-xl border border-surface-200/10 bg-surface-900/20 px-4 py-3 sm:flex-row"
-            >
-              <p class="text-xs text-surface-300">
-                Showing {visibleAllArticles.length} of {filteredAllArticles.length}
-                stories
-              </p>
-              <button
-                type="button"
-                class="btn preset-outlined-surface-300-700"
-                onclick={showMoreIncludedArticles}
-              >
-                Show {Math.min(INCLUDED_PAGE_SIZE, remainingIncludedCount)} more
-              </button>
-            </div>{/if}
+          {#if remainingIncludedCount > 0}
+            <PaginationControl
+              bind:buttonEl={includedPaginationButtonEl}
+              summary="Showing {visibleAllArticles.length} of {filteredAllArticles.length} stories"
+              label="Show {Math.min(
+                INCLUDED_PAGE_SIZE,
+                remainingIncludedCount,
+              )} more"
+              busyAnnouncement="Loading more included stories."
+              disabled={refreshing}
+              onActivate={(button) => showMoreIncludedArticles(button)}
+            />
+          {/if}
           {#if filteredAllArticles.length === 0}<p
               class="mt-5 rounded-xl border border-dashed border-surface-200/15 p-5 text-sm text-surface-300"
             >
