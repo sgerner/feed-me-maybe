@@ -1,5 +1,18 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { fetchFeed } from '#lib/server/feed/fetcher.ts';
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeAll,
+  afterAll,
+  beforeEach,
+  afterEach,
+} from 'vitest';
+import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+import {
+  attachLazySanitizedBodies,
+  fetchFeed,
+} from '#lib/server/feed/fetcher.ts';
 import {
   isRedditUrl,
   normalizeRedditUrl,
@@ -7,6 +20,16 @@ import {
   parseRedditPost,
   fetchRedditSource,
 } from './reddit';
+
+const archiveMocks = vi.hoisted(() => ({
+  fetchPublisherArticle: vi.fn(),
+  fetchArchivedArticle: vi.fn(),
+  isGarbageContent: vi.fn(() => false),
+}));
+
+const fetcherActual = vi.hoisted(() => ({
+  fetchFeed: undefined as unknown as typeof fetchFeed,
+}));
 
 vi.mock('node:dns/promises', () => ({
   default: {
@@ -16,8 +39,20 @@ vi.mock('node:dns/promises', () => ({
   },
 }));
 
+vi.mock('#lib/server/archive.ts', () => archiveMocks);
+vi.mock('#lib/server/poller.ts', () => ({
+  wakePoller: vi.fn(),
+}));
+vi.mock('#lib/server/webhooks.ts', () => ({
+  dispatchWebhookEvent: vi.fn().mockResolvedValue(undefined),
+}));
+vi.mock('#lib/server/realtime.ts', () => ({
+  broadcast: vi.fn(),
+}));
+
 vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
   const actual = (await importOriginal()) as any;
+  fetcherActual.fetchFeed = actual.fetchFeed;
   return {
     ...actual,
     fetchFeed: vi.fn(),
@@ -279,7 +314,7 @@ describe('parseRedditPost', () => {
     };
 
     const item = parseRedditPost(post);
-    expect(item.guid).toBe('reddit_abc123');
+    expect(item.guid).toBe('t3_abc123');
     expect(item.url).toBe(
       'https://www.reddit.com/r/test/comments/abc123/hello_world/',
     );
@@ -312,10 +347,11 @@ describe('parseRedditPost', () => {
     };
 
     const item = parseRedditPost(post);
-    expect(item.guid).toBe('reddit_def456');
+    expect(item.guid).toBe('t3_def456');
     expect(item.url).toBe(
       'https://www.reddit.com/r/test/comments/def456/cool_article/',
     );
+    expect(item.externalUrl).toBe('https://example.com/article');
     expect(item.content).toBeUndefined();
     expect(item.summary).toBe('Cool article');
   });
@@ -355,7 +391,8 @@ describe('parseRedditPost', () => {
       },
       't1',
     );
-    expect(comment.title).toBe('Comment on: Async Rust 2026');
+    expect(comment.guid).toBe('t1_com1');
+    expect(comment.title).toBe('/u/carol on Async Rust 2026');
     expect(comment.content).toContain('<b>insight</b>');
     expect(comment.content).not.toContain('script');
     expect(comment.summary?.length).toBeLessThanOrEqual(500);
@@ -368,9 +405,53 @@ describe('parseRedditPost', () => {
       is_self: false,
       selftext: '',
     });
+    expect(crosspost.guid).toBe('t3_xp1');
     expect(crosspost.externalUrl).toBe(
       'https://www.reddit.com/r/a/comments/orig/original_post/',
     );
+  });
+
+  it('prefers post.name fullnames, decodes HTML entities in title/link_title/flair, and preserves comment title fallbacks', () => {
+    const postFromName = parseRedditPost({
+      id: 'ignored',
+      name: 't3_real99',
+      title: 'AT&amp;T &mdash; &ldquo;Q&amp;A&rdquo; &#39;2026&#39;',
+      permalink: '/r/telecom/comments/real99/att_qa/',
+      is_self: true,
+      subreddit: 'telecom',
+      link_flair_text: 'News &amp; Policy &#x2014; Official',
+    });
+    expect(postFromName.guid).toBe('t3_real99');
+    expect(postFromName.title).toBe("AT&T — “Q&A” '2026'");
+    expect(postFromName.categories).toEqual([
+      'r/telecom',
+      'News & Policy — Official',
+    ]);
+
+    const commentFromName = parseRedditPost({
+      id: 'c99',
+      name: 't1_c99',
+      author: '/u/dave',
+      link_title: 'Rust &amp; WebAssembly &quot;Guide&quot;',
+      permalink: '/r/rust/comments/p1/rust_wasm/c99/',
+      body: 'Nice writeup',
+      subreddit: 'rust',
+    });
+    expect(commentFromName.guid).toBe('t1_c99');
+    expect(commentFromName.title).toBe('/u/dave on Rust & WebAssembly "Guide"');
+    expect(commentFromName.author).toBe('u/dave');
+
+    const anonymousComment = parseRedditPost(
+      {
+        id: 'c100',
+        link_title: 'Thread &amp; Topic',
+        permalink: '/r/rust/comments/p1/thread/c100/',
+        body: 'No author field',
+      },
+      't1',
+    );
+    expect(anonymousComment.guid).toBe('t1_c100');
+    expect(anonymousComment.title).toBe('Comment on: Thread & Topic');
   });
 });
 
@@ -657,5 +738,694 @@ describe('fetchRedditSource', () => {
 
     expect(result.success).toBe(false);
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('requests raw_json=1, sends conditional headers, handles HTTP 304, and preserves cached validators on JSON fallback', async () => {
+    const mock304 = vi
+      .fn()
+      .mockResolvedValue(new Response(null, { status: 304 }));
+    vi.stubGlobal('fetch', mock304);
+
+    const source = normalizeRedditUrl('https://reddit.com/r/test/top?t=week');
+    const notModifiedResult = await fetchRedditSource(source, {
+      etag: 'W/"rss-etag-1"',
+      lastModified: 'Wed, 01 Dec 2026 00:00:00 GMT',
+    });
+
+    expect(mock304).toHaveBeenCalledWith(
+      'https://www.reddit.com/r/test/top.json?t=week&limit=25&raw_json=1',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          'If-None-Match': 'W/"rss-etag-1"',
+          'If-Modified-Since': 'Wed, 01 Dec 2026 00:00:00 GMT',
+        }),
+      }),
+    );
+    expect(notModifiedResult).toMatchObject({
+      success: true,
+      notModified: true,
+      httpStatus: 304,
+      items: [],
+      etag: 'W/"rss-etag-1"',
+      lastModified: 'Wed, 01 Dec 2026 00:00:00 GMT',
+    });
+
+    const mock200WithoutValidators = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () =>
+        JSON.stringify({
+          data: {
+            children: [
+              {
+                kind: 't3',
+                data: {
+                  id: 'j2',
+                  name: 't3_j2',
+                  title: 'Fallback &amp; Validators',
+                  permalink: '/r/test/comments/j2/fallback/',
+                  is_self: true,
+                  subreddit: 'test',
+                },
+              },
+            ],
+          },
+        }),
+    });
+    vi.stubGlobal('fetch', mock200WithoutValidators);
+
+    const preservedResult = await fetchRedditSource(source, {
+      etag: 'W/"rss-etag-1"',
+      lastModified: 'Wed, 01 Dec 2026 00:00:00 GMT',
+    });
+    expect(preservedResult.success).toBe(true);
+    expect(preservedResult.etag).toBe('W/"rss-etag-1"');
+    expect(preservedResult.lastModified).toBe('Wed, 01 Dec 2026 00:00:00 GMT');
+
+    const mock200WithNewValidators = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({
+        'content-type': 'application/json',
+        etag: '"json-etag-2"',
+        'last-modified': 'Wed, 01 Dec 2026 01:00:00 GMT',
+      }),
+      text: async () => JSON.stringify({ data: { children: [] } }),
+    });
+    vi.stubGlobal('fetch', mock200WithNewValidators);
+
+    const rotatedResult = await fetchRedditSource(source, {
+      etag: 'W/"rss-etag-1"',
+      lastModified: 'Wed, 01 Dec 2026 00:00:00 GMT',
+    });
+    expect(rotatedResult.success).toBe(true);
+    expect(rotatedResult.etag).toBe('"json-etag-2"');
+    expect(rotatedResult.lastModified).toBe('Wed, 01 Dec 2026 01:00:00 GMT');
+  });
+
+  it('extracts externalUrl from Atom footer after <!-- SC_ON --> while ignoring spoofed markdown links, self posts, unsafe schemes, and pathological inputs', async () => {
+    const linkItem = attachLazySanitizedBodies(
+      {
+        guid: 't3_link1',
+        url: 'https://www.reddit.com/r/test/comments/link1/publisher_story/',
+        title: 'Publisher Story',
+        categories: ['test'],
+      },
+      {
+        rawSummary: '',
+        summaryBase:
+          'https://www.reddit.com/r/test/comments/link1/publisher_story/',
+        rawContent:
+          '<!-- SC_OFF --><div class="md"><p>Spoof <a href="https://evil.example/spoof">[link]</a></p></div><!-- SC_ON --> &#32; submitted by &#32; <a href="https://www.reddit.com/user/alice"> /u/alice </a> <br/> <span><a href="https://publisher.example/story?ref=1&amp;utm=2">[link]</a></span> &#32; <span><a href="https://www.reddit.com/r/test/comments/link1/publisher_story/">[comments]</a></span>',
+        contentBase:
+          'https://www.reddit.com/r/test/comments/link1/publisher_story/',
+      },
+    );
+
+    const selfItem = attachLazySanitizedBodies(
+      {
+        guid: 't3_self1',
+        url: 'https://www.reddit.com/r/test/comments/self1/self_post/',
+        title: 'Self Post',
+        categories: ['test'],
+      },
+      {
+        rawSummary: '',
+        summaryBase: 'https://www.reddit.com/r/test/comments/self1/self_post/',
+        rawContent:
+          '<!-- SC_OFF --><div class="md"><p>Body with <a href="https://evil.example/spoof">[link]</a></p></div><!-- SC_ON --> &#32; submitted by &#32; <a href="https://www.reddit.com/user/bob"> /u/bob </a> <br/> <span><a href="https://old.reddit.com/r/test/comments/self1/self_post">[link]</a></span> &#32; <span><a href="https://www.reddit.com/r/test/comments/self1/self_post/">[comments]</a></span>',
+        contentBase: 'https://www.reddit.com/r/test/comments/self1/self_post/',
+      },
+    );
+
+    const commentItem = attachLazySanitizedBodies(
+      {
+        guid: 't1_com1',
+        url: 'https://www.reddit.com/r/test/comments/self1/self_post/com1/',
+        title: '/u/carol on Self Post',
+        categories: ['test'],
+      },
+      {
+        rawSummary: '',
+        summaryBase:
+          'https://www.reddit.com/r/test/comments/self1/self_post/com1/',
+        rawContent:
+          '<!-- SC_OFF --><div class="md"><p>Comment</p></div><!-- SC_ON --> <span><a href="https://publisher.example/should-not-apply">[link]</a></span>',
+        contentBase:
+          'https://www.reddit.com/r/test/comments/self1/self_post/com1/',
+      },
+    );
+
+    const unsafeSchemeItem = attachLazySanitizedBodies(
+      {
+        guid: 't3_unsafe1',
+        url: 'https://www.reddit.com/r/test/comments/unsafe1/bad_link/',
+        title: 'Unsafe Link',
+        categories: ['test'],
+      },
+      {
+        rawSummary: '',
+        summaryBase: 'https://www.reddit.com/r/test/comments/unsafe1/bad_link/',
+        rawContent: '<span><a href="javascript:alert(1)">[link]</a></span>',
+        contentBase: 'https://www.reddit.com/r/test/comments/unsafe1/bad_link/',
+      },
+    );
+
+    const malformedFooter = '<a href="https://evil.example" '.repeat(4000);
+    const pathologicalItem = attachLazySanitizedBodies(
+      {
+        guid: 't3_patho1',
+        url: 'https://www.reddit.com/r/test/comments/patho1/pathological/',
+        title: 'Pathological',
+        categories: ['test'],
+      },
+      {
+        rawSummary: '',
+        summaryBase:
+          'https://www.reddit.com/r/test/comments/patho1/pathological/',
+        rawContent: `<!-- SC_OFF --><div class="md"><a href="https://evil.example">[link]</a></div><!-- SC_ON -->${malformedFooter}`,
+        contentBase:
+          'https://www.reddit.com/r/test/comments/patho1/pathological/',
+      },
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        linkItem,
+        selfItem,
+        commentItem,
+        unsafeSchemeItem,
+        pathologicalItem,
+      ],
+    });
+
+    const source = normalizeRedditUrl('https://www.reddit.com/r/test');
+    const started = performance.now();
+    const result = await fetchRedditSource(source);
+    const elapsedMs = performance.now() - started;
+
+    expect(result.success).toBe(true);
+    expect(elapsedMs).toBeLessThan(200);
+    expect(result.items[0].externalUrl).toBe(
+      'https://publisher.example/story?ref=1&utm=2',
+    );
+    expect(result.items[1].externalUrl).toBeUndefined();
+    expect(result.items[2].externalUrl).toBeUndefined();
+    expect(result.items[3].externalUrl).toBeUndefined();
+    expect(result.items[4].externalUrl).toBeUndefined();
+  });
+});
+
+describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integration', () => {
+  let testDb: TestDbHandle;
+
+  const SUBREDDIT_ATOM_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>newest submissions : rust</title>
+  <link rel="self" href="https://www.reddit.com/r/rust/new.rss" />
+  <link rel="alternate" href="https://www.reddit.com/r/rust/new" />
+  <entry>
+    <id>t3_link101</id>
+    <title>Async &amp; Await — &quot;2026&quot; Edition</title>
+    <link href="https://www.reddit.com/r/rust/comments/link101/async_await_2026/" />
+    <author><name>/u/ferris</name></author>
+    <category term="rust" label="r/rust" />
+    <published>2026-03-01T12:00:00+00:00</published>
+    <content type="html">&lt;!-- SC_OFF --&gt;&lt;div class=&quot;md&quot;&gt;&lt;p&gt;Ignore &lt;a href=&quot;https://spoof.example/fake&quot;&gt;[link]&lt;/a&gt;&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt; &amp;#32; submitted by &amp;#32; &lt;a href=&quot;https://www.reddit.com/user/ferris&quot;&gt; /u/ferris &lt;/a&gt; &lt;br/&gt; &lt;span&gt;&lt;a href=&quot;https://blog.rust-lang.example/2026/async-await&quot;&gt;[link]&lt;/a&gt;&lt;/span&gt; &amp;#32; &lt;span&gt;&lt;a href=&quot;https://www.reddit.com/r/rust/comments/link101/async_await_2026/&quot;&gt;[comments]&lt;/a&gt;&lt;/span&gt;</content>
+  </entry>
+  <entry>
+    <id>t3_self102</id>
+    <title>Weekly Q&amp;A Thread</title>
+    <link href="https://www.reddit.com/r/rust/comments/self102/weekly_qa_thread/" />
+    <author><name>/u/modbot</name></author>
+    <category term="rust" label="r/rust" />
+    <published>2026-03-01T11:00:00+00:00</published>
+    <content type="html">&lt;!-- SC_OFF --&gt;&lt;div class=&quot;md&quot;&gt;&lt;p&gt;Ask anything here!&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt; &amp;#32; submitted by &amp;#32; &lt;a href=&quot;https://www.reddit.com/user/modbot&quot;&gt; /u/modbot &lt;/a&gt; &lt;br/&gt; &lt;span&gt;&lt;a href=&quot;https://www.reddit.com/r/rust/comments/self102/weekly_qa_thread/&quot;&gt;[link]&lt;/a&gt;&lt;/span&gt; &amp;#32; &lt;span&gt;&lt;a href=&quot;https://www.reddit.com/r/rust/comments/self102/weekly_qa_thread/&quot;&gt;[comments]&lt;/a&gt;&lt;/span&gt;</content>
+  </entry>
+</feed>`;
+
+  const SUBREDDIT_JSON_PAYLOAD = {
+    kind: 'Listing',
+    data: {
+      children: [
+        {
+          kind: 't3',
+          data: {
+            id: 'link101',
+            name: 't3_link101',
+            title: 'Async &amp; Await &mdash; &quot;2026&quot; Edition',
+            permalink: '/r/rust/comments/link101/async_await_2026/',
+            url: 'https://blog.rust-lang.example/2026/async-await',
+            author: 'ferris',
+            is_self: false,
+            selftext: 'Ignore [link](https://spoof.example/fake)',
+            subreddit: 'rust',
+            link_flair_text: 'Compiler &amp; Runtime',
+            created_utc: 1772366400,
+          },
+        },
+        {
+          kind: 't3',
+          data: {
+            id: 'self102',
+            name: 't3_self102',
+            title: 'Weekly Q&amp;A Thread',
+            permalink: '/r/rust/comments/self102/weekly_qa_thread/',
+            url: 'https://www.reddit.com/r/rust/comments/self102/weekly_qa_thread/',
+            author: 'modbot',
+            is_self: true,
+            selftext: 'Ask anything here!',
+            subreddit: 'rust',
+            link_flair_text: 'Community &amp; Help',
+            created_utc: 1772362800,
+          },
+        },
+      ],
+    },
+  };
+
+  const USER_COMMENTS_ATOM_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>overview for carol</title>
+  <link rel="alternate" href="https://www.reddit.com/user/carol/comments" />
+  <entry>
+    <id>t1_com201</id>
+    <title>/u/carol on Borrowing &amp; Lifetimes</title>
+    <link href="https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/com201/" />
+    <author><name>/u/carol</name></author>
+    <category term="rust" label="r/rust" />
+    <published>2026-03-01T13:00:00+00:00</published>
+    <content type="html">&lt;!-- SC_OFF --&gt;&lt;div class=&quot;md&quot;&gt;&lt;p&gt;Helpful explanation.&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;</content>
+  </entry>
+</feed>`;
+
+  const USER_COMMENTS_JSON_PAYLOAD = {
+    kind: 'Listing',
+    data: {
+      children: [
+        {
+          kind: 't1',
+          data: {
+            id: 'com201',
+            name: 't1_com201',
+            author: 'carol',
+            subreddit: 'rust',
+            link_title: 'Borrowing &amp; Lifetimes',
+            permalink: '/r/rust/comments/p200/borrowing_lifetimes/com201/',
+            body: '<div class="md"><p>Helpful explanation.</p></div>',
+            created_utc: 1772370000,
+          },
+        },
+      ],
+    },
+  };
+
+  beforeAll(() => {
+    testDb = createTestDb('feed-me-maybe-reddit-canonical-');
+  });
+
+  beforeEach(() => {
+    testDb.reset();
+    archiveMocks.fetchPublisherArticle.mockReset();
+    archiveMocks.fetchArchivedArticle.mockReset();
+    archiveMocks.isGarbageContent.mockReset().mockReturnValue(false);
+    vi.mocked(fetchFeed).mockImplementation(fetcherActual.fetchFeed);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+  });
+
+  it('deduplicates posts and comments bidirectionally across .rss and .json polls while preserving read state, ranking scores, and validators', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, source_type, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 'reddit', 1, ?, ?)`,
+    ).run(
+      'feed-rss-first',
+      'https://www.reddit.com/r/rust',
+      'r/rust',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, source_type, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 'reddit', 1, ?, ?)`,
+    ).run(
+      'feed-json-first',
+      'https://www.reddit.com/user/carol/comments',
+      'u/carol comments',
+      now,
+      now,
+    );
+
+    let mode: 'rss-ok' | 'rss-blocked-json-200' | 'rss-blocked-json-304' =
+      'rss-ok';
+    const fetchSpy = vi.fn().mockImplementation(async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/r/rust/')) {
+        if (url.includes('.rss')) {
+          if (mode === 'rss-ok') {
+            return new Response(SUBREDDIT_ATOM_XML, {
+              status: 200,
+              headers: {
+                'content-type': 'application/atom+xml; charset=UTF-8',
+                etag: 'W/"sub-etag-v1"',
+                'last-modified': 'Sun, 01 Mar 2026 12:00:00 GMT',
+              },
+            });
+          }
+          return new Response('Blocked', {
+            status: 403,
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        if (mode === 'rss-blocked-json-304') {
+          return new Response(null, { status: 304 });
+        }
+        return new Response(JSON.stringify(SUBREDDIT_JSON_PAYLOAD), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+
+      // /user/carol/comments
+      if (url.includes('.rss')) {
+        if (mode === 'rss-ok') {
+          return new Response(USER_COMMENTS_ATOM_XML, {
+            status: 200,
+            headers: { 'content-type': 'application/atom+xml; charset=UTF-8' },
+          });
+        }
+        return new Response('Blocked', {
+          status: 403,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      return new Response(JSON.stringify(USER_COMMENTS_JSON_PAYLOAD), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    // Direction 1: .rss first -> mark read + seed ranking -> .json fallback -> .json 304
+    const subFirst = await ingestFeed({ feedId: 'feed-rss-first' });
+    expect(subFirst).toMatchObject({
+      success: true,
+      articlesFound: 2,
+      articlesNew: 2,
+    });
+    db.prepare(
+      'UPDATE articles SET read = 1, jev_score = 0.88 WHERE feed_id = ?',
+    ).run('feed-rss-first');
+
+    mode = 'rss-blocked-json-200';
+    const subSecond = await ingestFeed({ feedId: 'feed-rss-first' });
+    expect(subSecond).toMatchObject({
+      success: true,
+      articlesFound: 2,
+      articlesNew: 0,
+    });
+
+    const subRows = db
+      .prepare(
+        'SELECT guid, title, external_url, categories, read, jev_score FROM articles WHERE feed_id = ? ORDER BY guid',
+      )
+      .all('feed-rss-first') as Array<{
+      guid: string;
+      title: string;
+      external_url: string;
+      categories: string;
+      read: number;
+      jev_score: number | null;
+    }>;
+    expect(subRows).toHaveLength(2);
+    expect(subRows[0]).toMatchObject({
+      guid: 't3_link101',
+      title: 'Async & Await — "2026" Edition',
+      external_url: 'https://blog.rust-lang.example/2026/async-await',
+      read: 1,
+    });
+    expect(subRows[1]).toMatchObject({
+      guid: 't3_self102',
+      title: 'Weekly Q&A Thread',
+      external_url: '',
+      read: 1,
+    });
+
+    const feedAfterJson200 = db
+      .prepare(
+        'SELECT etag, last_modified_header, error_count, last_fetch_status FROM feeds WHERE id = ?',
+      )
+      .get('feed-rss-first') as {
+      etag: string | null;
+      last_modified_header: string | null;
+      error_count: number;
+      last_fetch_status: string;
+    };
+    expect(feedAfterJson200).toEqual({
+      etag: 'W/"sub-etag-v1"',
+      last_modified_header: 'Sun, 01 Mar 2026 12:00:00 GMT',
+      error_count: 0,
+      last_fetch_status: 'success',
+    });
+
+    mode = 'rss-blocked-json-304';
+    const subThird = await ingestFeed({ feedId: 'feed-rss-first' });
+    expect(subThird).toMatchObject({
+      success: true,
+      articlesFound: 0,
+      articlesNew: 0,
+    });
+    const json304Call = fetchSpy.mock.calls.at(-1);
+    expect(String(json304Call?.[0])).toContain('raw_json=1');
+    expect(json304Call?.[1]?.headers).toMatchObject({
+      'If-None-Match': 'W/"sub-etag-v1"',
+      'If-Modified-Since': 'Sun, 01 Mar 2026 12:00:00 GMT',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT etag, last_modified_header, error_count, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get('feed-rss-first'),
+    ).toEqual({
+      etag: 'W/"sub-etag-v1"',
+      last_modified_header: 'Sun, 01 Mar 2026 12:00:00 GMT',
+      error_count: 0,
+      last_fetch_status: 'success',
+    });
+
+    // Direction 2: .json fallback first -> mark read + seed ranking -> .rss recovery -> .json fallback again
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, source_type, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 'reddit', 1, ?, ?)`,
+    ).run(
+      'feed-sub-json-first',
+      'https://www.reddit.com/r/rust/hot',
+      'r/rust hot',
+      now,
+      now,
+    );
+
+    mode = 'rss-blocked-json-200';
+    const subJsonFirst = await ingestFeed({ feedId: 'feed-sub-json-first' });
+    expect(subJsonFirst).toMatchObject({
+      success: true,
+      articlesFound: 2,
+      articlesNew: 2,
+    });
+    const subJsonCategories = db
+      .prepare(
+        'SELECT guid, title, categories FROM articles WHERE feed_id = ? ORDER BY guid',
+      )
+      .all('feed-sub-json-first') as Array<{
+      guid: string;
+      title: string;
+      categories: string;
+    }>;
+    expect(JSON.parse(subJsonCategories[0].categories)).toEqual([
+      'r/rust',
+      'Compiler & Runtime',
+    ]);
+    expect(JSON.parse(subJsonCategories[1].categories)).toEqual([
+      'r/rust',
+      'Community & Help',
+    ]);
+
+    const commentsFirst = await ingestFeed({ feedId: 'feed-json-first' });
+    expect(commentsFirst).toMatchObject({
+      success: true,
+      articlesFound: 1,
+      articlesNew: 1,
+    });
+    db.prepare(
+      'UPDATE articles SET read = 1, jev_score = 0.91 WHERE feed_id = ?',
+    ).run('feed-json-first');
+
+    mode = 'rss-ok';
+    const subJsonSecond = await ingestFeed({ feedId: 'feed-sub-json-first' });
+    expect(subJsonSecond).toMatchObject({
+      success: true,
+      articlesFound: 2,
+      articlesNew: 0,
+    });
+
+    const commentsSecond = await ingestFeed({ feedId: 'feed-json-first' });
+    expect(commentsSecond).toMatchObject({
+      success: true,
+      articlesFound: 1,
+      articlesNew: 0,
+    });
+
+    mode = 'rss-blocked-json-200';
+    const commentsThird = await ingestFeed({ feedId: 'feed-json-first' });
+    expect(commentsThird).toMatchObject({
+      success: true,
+      articlesFound: 1,
+      articlesNew: 0,
+    });
+
+    const commentRows = db
+      .prepare(
+        'SELECT guid, title, read, jev_score FROM articles WHERE feed_id = ?',
+      )
+      .all('feed-json-first') as Array<{
+      guid: string;
+      title: string;
+      read: number;
+      jev_score: number | null;
+    }>;
+    expect(commentRows).toEqual([
+      {
+        guid: 't1_com201',
+        title: '/u/carol on Borrowing & Lifetimes',
+        read: 1,
+        jev_score: 0.91,
+      },
+    ]);
+  });
+
+  it('routes background crawl, manual content extraction, and archive mode for .rss link posts to the external publisher URL', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const {
+      fetchArticlePublisherContent,
+      getArticleCrawlRow,
+      getArticlePublisherTargetUrl,
+    } = await import('#lib/server/feed/article-crawl.ts');
+    const { POST: extractContentPost } =
+      await import('../../../routes/api/articles/[id]/content/+server.ts');
+    const { load: loadArticlePage } =
+      await import('../../../routes/articles/[id]/+page.server.ts');
+
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, source_type, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 'reddit', 1, ?, ?)`,
+    ).run(
+      'feed-crawl-rss',
+      'https://www.reddit.com/r/rust',
+      'r/rust',
+      now,
+      now,
+    );
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(SUBREDDIT_ATOM_XML, {
+          status: 200,
+          headers: { 'content-type': 'application/atom+xml; charset=UTF-8' },
+        }),
+      ),
+    );
+
+    const ingested = await ingestFeed({ feedId: 'feed-crawl-rss' });
+    expect(ingested.success).toBe(true);
+
+    const linkArticle = db
+      .prepare('SELECT id, url, external_url FROM articles WHERE guid = ?')
+      .get('t3_link101') as {
+      id: string;
+      url: string;
+      external_url: string;
+    };
+    const selfArticle = db
+      .prepare('SELECT id, url, external_url FROM articles WHERE guid = ?')
+      .get('t3_self102') as {
+      id: string;
+      url: string;
+      external_url: string;
+    };
+
+    expect(linkArticle.external_url).toBe(
+      'https://blog.rust-lang.example/2026/async-await',
+    );
+    expect(selfArticle.external_url).toBe('');
+
+    const crawlRow = getArticleCrawlRow(linkArticle.id, db)!;
+    expect(getArticlePublisherTargetUrl(crawlRow)).toBe(
+      'https://blog.rust-lang.example/2026/async-await',
+    );
+
+    archiveMocks.fetchPublisherArticle.mockResolvedValue({
+      title: 'Async & Await — "2026" Edition',
+      content:
+        '<p>Full publisher article body explaining async traits, executors, and structured concurrency in detail for Rust 2026 readers.</p>',
+    });
+    await fetchArticlePublisherContent(crawlRow);
+    expect(archiveMocks.fetchPublisherArticle).toHaveBeenLastCalledWith(
+      'https://blog.rust-lang.example/2026/async-await',
+      undefined,
+      undefined,
+    );
+
+    archiveMocks.fetchPublisherArticle.mockClear();
+    archiveMocks.fetchPublisherArticle.mockResolvedValueOnce({
+      title: 'Async & Await — "2026" Edition',
+      content:
+        '<p>Full publisher article body explaining async traits, executors, and structured concurrency in detail for Rust 2026 readers with extra paragraphs to exceed stub length.</p>',
+    });
+    const manualResp = await extractContentPost({
+      locals: { sessionId: 'sess-test' },
+      params: { id: linkArticle.id },
+    } as Parameters<typeof extractContentPost>[0]);
+    expect(manualResp.status).toBe(200);
+    expect(archiveMocks.fetchPublisherArticle).toHaveBeenCalledWith(
+      'https://blog.rust-lang.example/2026/async-await',
+      undefined,
+      undefined,
+    );
+
+    archiveMocks.fetchArchivedArticle.mockResolvedValueOnce({
+      title: 'Archived Async & Await',
+      content:
+        '<p>Archived full text from publisher snapshot with comprehensive technical details beyond the extracted article body so archive mode verifies target URL resolution cleanly.</p>',
+      archiveUrl: 'https://archive.example/snapshot/1',
+    });
+    await loadArticlePage({
+      locals: { sessionId: 'sess-test' },
+      params: { id: linkArticle.id },
+      url: new URL(`http://localhost/articles/${linkArticle.id}?mode=archive`),
+    } as Parameters<typeof loadArticlePage>[0]);
+    expect(archiveMocks.fetchArchivedArticle).toHaveBeenCalledWith(
+      'https://blog.rust-lang.example/2026/async-await',
+      'Async & Await — "2026" Edition',
+      undefined,
+    );
   });
 });
