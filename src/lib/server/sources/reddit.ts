@@ -1,4 +1,7 @@
+import { ensureHttpsWww, isRedditUrl } from '#lib/reddit-comments.ts';
 import {
+  buildCaughtFetchErrorResult,
+  buildHttpErrorFetchResult,
   fetchFeed,
   readRetryAt,
   type FetchResult,
@@ -6,13 +9,22 @@ import {
 } from '#lib/server/feed/fetcher.ts';
 import {
   MAX_JSON_RESPONSE_BYTES,
-  SafeFetchError,
   fetchSafe,
   readResponseText,
 } from '#lib/server/network.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
+
+export { isRedditUrl };
+
+const DEFAULT_REDDIT_USER_AGENT = 'web:feed-me-maybe:v1.0 (by /u/sgerner)';
+
+export function getRedditUserAgent(): string {
+  return (
+    readPrivateEnv('REDDIT_USER_AGENT')?.trim() || DEFAULT_REDDIT_USER_AGENT
+  );
+}
 
 export type RedditKind =
   | 'subreddit'
@@ -33,16 +45,6 @@ export interface RedditNormalizedSource {
   query?: string;
 }
 
-const REDDIT_HOSTS = new Set([
-  'reddit.com',
-  'www.reddit.com',
-  'old.reddit.com',
-  'new.reddit.com',
-  'm.reddit.com',
-  'sh.reddit.com',
-  'np.reddit.com',
-]);
-
 const SUBREDDIT_LISTINGS = new Set([
   'new',
   'hot',
@@ -51,24 +53,6 @@ const SUBREDDIT_LISTINGS = new Set([
   'controversial',
   'best',
 ]);
-
-export function isRedditUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return REDDIT_HOSTS.has(parsed.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
-
-function ensureHttpsWww(input: string): URL {
-  const url = new URL(input);
-  url.protocol = 'https:';
-  url.hostname = 'www.reddit.com';
-  url.port = '';
-  url.hash = '';
-  return url;
-}
 
 function stripRedditSuffix(path: string): string {
   return path
@@ -497,11 +481,8 @@ export async function fetchRedditSource(
 
   // If RSS failed or returned nothing, try the JSON API as a fallback
   const jsonUrl = source.fetchUrl.replace(/\.rss(\?|$)/, '.json$1');
-  const userAgent =
-    readPrivateEnv('REDDIT_USER_AGENT')?.trim() ||
-    'web:feed-me-maybe:v1.0 (by /u/sgerner)';
   const headers: Record<string, string> = {
-    'User-Agent': userAgent,
+    'User-Agent': getRedditUserAgent(),
     Accept: 'application/json',
   };
 
@@ -560,15 +541,7 @@ export async function fetchRedditSource(
     }
 
     if (!response.ok) {
-      await response.body?.cancel();
-      return {
-        success: false,
-        items: [],
-        error: `HTTP error ${response.status}`,
-        httpStatus: response.status,
-        retryAt: readRetryAt(response.headers.get('retry-after')),
-        ...(response.status === 410 ? { permanentFailure: true } : {}),
-      };
+      return buildHttpErrorFetchResult(response);
     }
 
     const contentType = response.headers.get('content-type') || '';
@@ -624,16 +597,6 @@ export async function fetchRedditSource(
       title: title || source.subreddit || source.username || 'Reddit',
     };
   } catch (err: unknown) {
-    const errorMessage =
-      err instanceof Error ? err.message : 'Unknown Reddit fetch error';
-    const isPermanentSafeFetch =
-      err instanceof SafeFetchError && err.code !== 'dns_failure';
-    return {
-      success: false,
-      items: [],
-      error: errorMessage,
-      ...(err instanceof SafeFetchError ? { errorCode: err.code } : {}),
-      ...(isPermanentSafeFetch ? { permanentFailure: true } : {}),
-    };
+    return buildCaughtFetchErrorResult(err, 'Unknown Reddit fetch error');
   }
 }

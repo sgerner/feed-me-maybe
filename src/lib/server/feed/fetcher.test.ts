@@ -254,7 +254,7 @@ describe('Feed Fetcher', () => {
     },
   );
 
-  it('forwards Retry-After even when the server returns a problem document', async () => {
+  it('forwards Retry-After even when the server returns a problem document and ignores epoch or pre-1970 dates', async () => {
     const before = Date.now();
     vi.stubGlobal(
       'fetch',
@@ -268,10 +268,16 @@ describe('Feed Fetcher', () => {
         }),
       ),
     );
-    const { fetchFeed } = await import('./fetcher');
+    const { fetchFeed, readRetryAt } = await import('./fetcher');
     const result = await fetchFeed('https://example.com/feeds');
     expect(result.httpStatus).toBe(429);
     expect(result.retryAt).toBeGreaterThanOrEqual(before + 120_000);
+
+    expect(readRetryAt('Thu, 01 Jan 1970 00:00:00 GMT')).toBeUndefined();
+    expect(readRetryAt('Wed, 31 Dec 1969 23:59:59 GMT')).toBeUndefined();
+    expect(readRetryAt('Tue, 02 Jan 2035 00:00:00 GMT')).toBe(
+      Date.parse('Tue, 02 Jan 2035 00:00:00 GMT'),
+    );
   });
 
   it('rejects non-feed content types', async () => {

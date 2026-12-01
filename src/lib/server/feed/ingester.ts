@@ -4,22 +4,10 @@ import { normalizeSourceUrl } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   fetchFeed,
+  getRawFetchedItemBodies,
   type FetchResult,
-  type FetchedItem,
-  type RawFetchedBodies,
 } from '#lib/server/feed/fetcher.ts';
-
-const RAW_FETCHED_BODIES = Symbol.for('feed-me-maybe.raw-fetched-bodies');
-const MAX_AUTHOR_LENGTH = 512;
-
-function getRawFetchedItemBodies(
-  item: FetchedItem,
-): RawFetchedBodies | undefined {
-  return (item as FetchedItem & { [RAW_FETCHED_BODIES]?: RawFetchedBodies })[
-    RAW_FETCHED_BODIES
-  ];
-}
-import { SafeFetchError } from '#lib/server/network.ts';
+import { isPermanentSafeFetchError } from '#lib/server/network.ts';
 import {
   isRedditUrl,
   normalizeRedditUrl,
@@ -44,8 +32,13 @@ import {
   enqueueArticleCrawl,
   enqueueJevProcess,
 } from '#lib/server/feed/job-queue.ts';
-import { normalizeFeedUrl } from '#lib/server/feed-management.ts';
+import {
+  normalizeFeedUrl,
+  parseRedditSourceMetadata,
+} from '#lib/server/feed-management.ts';
 import crypto from 'node:crypto';
+
+const MAX_AUTHOR_LENGTH = 512;
 
 interface IngestOptions {
   feedId: string;
@@ -99,17 +92,6 @@ function legacyArticleId(url: string, title: string, guid?: string): string {
     .update(identity)
     .digest('hex')
     .substring(0, 32);
-}
-
-function parseSourceMetadata(value: string | null | undefined): {
-  originalUrl?: string;
-} {
-  if (!value) return {};
-  try {
-    return JSON.parse(value) as { originalUrl?: string };
-  } catch {
-    return {};
-  }
 }
 
 function hasArticleColumn(column: string): boolean {
@@ -228,7 +210,9 @@ export async function ingestFeed(
 
   const sourceType = feedRecord.source_type || 'rss';
   try {
-    const sourceMetadata = parseSourceMetadata(feedRecord.source_metadata);
+    const sourceMetadata = parseRedditSourceMetadata(
+      feedRecord.source_metadata,
+    );
     const canonicalUrl =
       sourceType === 'reddit'
         ? sourceMetadata.originalUrl || feedRecord.url
@@ -397,9 +381,7 @@ export async function ingestFeed(
       articlesFound: 0,
       articlesNew: 0,
       error: errorMessage,
-      ...(err instanceof SafeFetchError && err.code !== 'dns_failure'
-        ? { permanentFailure: true }
-        : {}),
+      ...(isPermanentSafeFetchError(err) ? { permanentFailure: true } : {}),
     };
   }
 }

@@ -5,7 +5,9 @@ import {
   MAX_FEED_RESPONSE_BYTES,
   SafeFetchError,
   fetchSafe,
+  isPermanentSafeFetchError,
   readResponseText,
+  retryAtFromHeader as readRetryAt,
   validatePublicUrl,
 } from '#lib/server/network.ts';
 import {
@@ -415,12 +417,33 @@ function safeHttpUrl(value: unknown, baseUrl: string): string {
   }
 }
 
-export function readRetryAt(value: string | null): number | undefined {
-  if (!value) return undefined;
-  const time = /^\d+$/.test(value)
-    ? Date.now() + Number(value) * 1000
-    : Date.parse(value);
-  return Number.isSafeInteger(time) ? time : undefined;
+export { readRetryAt };
+
+export async function buildHttpErrorFetchResult(
+  response: Response,
+): Promise<FetchResult> {
+  await response.body?.cancel();
+  return {
+    success: false,
+    items: [],
+    error: `HTTP error ${response.status}`,
+    httpStatus: response.status,
+    retryAt: readRetryAt(response.headers.get('retry-after')),
+    ...(response.status === 410 ? { permanentFailure: true } : {}),
+  };
+}
+
+export function buildCaughtFetchErrorResult(
+  err: unknown,
+  fallbackMessage = 'Unknown fetch error',
+): FetchResult {
+  return {
+    success: false,
+    items: [],
+    error: err instanceof Error ? err.message : fallbackMessage,
+    ...(err instanceof SafeFetchError ? { errorCode: err.code } : {}),
+    ...(isPermanentSafeFetchError(err) ? { permanentFailure: true } : {}),
+  };
 }
 
 function decodeFeed(bytes: Buffer, contentType: string): string {
@@ -1210,15 +1233,7 @@ export async function fetchFeed(
     }
 
     if (!response.ok) {
-      await response.body?.cancel();
-      return {
-        success: false,
-        items: [],
-        error: `HTTP error ${response.status}`,
-        httpStatus: response.status,
-        retryAt: readRetryAt(response.headers.get('retry-after')),
-        ...(response.status === 410 ? { permanentFailure: true } : {}),
-      };
+      return buildHttpErrorFetchResult(response);
     }
 
     const xml = await readResponseText(
@@ -1471,16 +1486,6 @@ export async function fetchFeed(
       lastModified: newLastModified,
     };
   } catch (err: unknown) {
-    const errorMessage =
-      err instanceof Error ? err.message : 'Unknown fetch error';
-    const isPermanentSafeFetch =
-      err instanceof SafeFetchError && err.code !== 'dns_failure';
-    return {
-      success: false,
-      items: [],
-      error: errorMessage,
-      ...(err instanceof SafeFetchError ? { errorCode: err.code } : {}),
-      ...(isPermanentSafeFetch ? { permanentFailure: true } : {}),
-    };
+    return buildCaughtFetchErrorResult(err, 'Unknown fetch error');
   }
 }

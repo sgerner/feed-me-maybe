@@ -68,10 +68,36 @@ function parseCommentNode(node: any, depth = 0): RedditComment | null {
   };
 }
 
+export const REDDIT_HOSTS = new Set([
+  'reddit.com',
+  'www.reddit.com',
+  'old.reddit.com',
+  'new.reddit.com',
+  'm.reddit.com',
+  'sh.reddit.com',
+  'np.reddit.com',
+]);
+
+export function isRedditUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return REDDIT_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function ensureHttpsWww(input: string): URL {
+  const url = new URL(input);
+  url.protocol = 'https:';
+  url.hostname = 'www.reddit.com';
+  url.port = '';
+  url.hash = '';
+  return url;
+}
+
 export function normalizeRedditCommentsUrl(url: string): string {
-  const parsed = new URL(url);
-  parsed.protocol = 'https:';
-  parsed.hostname = 'www.reddit.com';
+  const parsed = ensureHttpsWww(url);
   const path = parsed.pathname.replace(/\/$/, '');
   if (!path.endsWith('.json')) {
     parsed.pathname = `${path}.json`;
