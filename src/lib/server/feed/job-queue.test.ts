@@ -2336,4 +2336,524 @@ describe('feed job queue', () => {
       'job-completed-newest',
     );
   });
+
+  it('cancels and deletes feed jobs via $.feedId and $.articleId while preserving unrelated rows', async () => {
+    const {
+      AI_PROCESS_JOB_TYPE,
+      ARTICLE_CRAWL_JOB_TYPE,
+      cancelQueuedArticleWorkForFeeds,
+      cancelQueuedCrawlWorkForFeeds,
+      deleteJobsForFeeds,
+      FEED_FETCH_JOB_TYPE,
+      getJob,
+      JEV_PROCESS_JOB_TYPE,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 130_000_000;
+
+    expect(deleteJobsForFeeds([], db)).toBe(0);
+    expect(cancelQueuedCrawlWorkForFeeds([], db)).toBe(0);
+    expect(cancelQueuedArticleWorkForFeeds([], db)).toBe(0);
+
+    const insertFeed = db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+    );
+    insertFeed.run('feed-cancel-a', 'https://cancel-a.example/rss', now, now);
+    insertFeed.run('feed-cancel-b', 'https://cancel-b.example/rss', now, now);
+    insertFeed.run('feed-keep', 'https://keep.example/rss', now, now);
+
+    const insertArticle = db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    insertArticle.run(
+      'art-cancel-a1',
+      'feed-cancel-a',
+      'https://cancel-a.example/1',
+      'Cancel A1',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-cancel-a2',
+      'feed-cancel-a',
+      'https://cancel-a.example/2',
+      'Cancel A2',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-cancel-b1',
+      'feed-cancel-b',
+      'https://cancel-b.example/1',
+      'Cancel B1',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-keep-1',
+      'feed-keep',
+      'https://keep.example/1',
+      'Keep 1',
+      now,
+      now,
+      now,
+    );
+
+    const insertJob = db.prepare(
+      'INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at) VALUES (?, ?, ?, ?, 0, 3, ?)',
+    );
+    // Crawl cancellation targets queued article_crawl jobs via $.feedId or $.articleId only
+    insertJob.run(
+      'crawl-queued-by-feed',
+      ARTICLE_CRAWL_JOB_TYPE,
+      'queued',
+      JSON.stringify({ articleId: 'orphan-crawl', feedId: 'feed-cancel-a' }),
+      now,
+    );
+    insertJob.run(
+      'crawl-queued-by-article',
+      ARTICLE_CRAWL_JOB_TYPE,
+      'queued',
+      JSON.stringify({ articleId: 'art-cancel-a1' }),
+      now,
+    );
+    insertJob.run(
+      'crawl-processing-a',
+      ARTICLE_CRAWL_JOB_TYPE,
+      'processing',
+      JSON.stringify({ articleId: 'art-cancel-a2', feedId: 'feed-cancel-a' }),
+      now,
+    );
+    insertJob.run(
+      'crawl-queued-keep',
+      ARTICLE_CRAWL_JOB_TYPE,
+      'queued',
+      JSON.stringify({ articleId: 'art-keep-1' }),
+      now,
+    );
+    insertJob.run(
+      'ai-queued-by-article',
+      AI_PROCESS_JOB_TYPE,
+      'queued',
+      JSON.stringify({ articleId: 'art-cancel-a1' }),
+      now,
+    );
+    insertJob.run(
+      'ai-queued-by-feed',
+      AI_PROCESS_JOB_TYPE,
+      'queued',
+      JSON.stringify({ articleId: 'art-cancel-b1', feedId: 'feed-cancel-b' }),
+      now,
+    );
+    insertJob.run(
+      'ai-processing-b',
+      AI_PROCESS_JOB_TYPE,
+      'processing',
+      JSON.stringify({ articleId: 'art-cancel-b1' }),
+      now,
+    );
+    insertJob.run(
+      'jev-queued-by-article',
+      JEV_PROCESS_JOB_TYPE,
+      'queued',
+      JSON.stringify({ articleId: 'art-cancel-b1' }),
+      now,
+    );
+    insertJob.run(
+      'feed-fetch-queued-a',
+      FEED_FETCH_JOB_TYPE,
+      'queued',
+      JSON.stringify({ feedId: 'feed-cancel-a' }),
+      now,
+    );
+    insertJob.run(
+      'feed-fetch-completed-b',
+      FEED_FETCH_JOB_TYPE,
+      'completed',
+      JSON.stringify({ feedId: 'feed-cancel-b' }),
+      now,
+    );
+    insertJob.run(
+      'ai-queued-keep',
+      AI_PROCESS_JOB_TYPE,
+      'queued',
+      JSON.stringify({ articleId: 'art-keep-1', feedId: 'feed-keep' }),
+      now,
+    );
+    insertJob.run(
+      'malformed-payload-job',
+      ARTICLE_CRAWL_JOB_TYPE,
+      'queued',
+      '{not-json',
+      now,
+    );
+
+    // 1. cancelQueuedCrawlWorkForFeeds removes only queued article_crawl jobs for feed-cancel-a
+    expect(cancelQueuedCrawlWorkForFeeds(['feed-cancel-a'], db)).toBe(2);
+    expect(getJob('crawl-queued-by-feed')).toBeNull();
+    expect(getJob('crawl-queued-by-article')).toBeNull();
+    expect(getJob('crawl-processing-a')?.status).toBe('processing');
+    expect(getJob('ai-queued-by-article')?.status).toBe('queued');
+    expect(getJob('crawl-queued-keep')?.status).toBe('queued');
+
+    // Re-add one queued crawl job on feed-cancel-b to verify cancelQueuedArticleWorkForFeeds
+    insertJob.run(
+      'crawl-queued-b',
+      ARTICLE_CRAWL_JOB_TYPE,
+      'queued',
+      JSON.stringify({ articleId: 'art-cancel-b1' }),
+      now,
+    );
+
+    const insertMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    insertMeta.run(
+      'meta-a1',
+      'art-cancel-a1',
+      'failed',
+      'timeout',
+      now - 10,
+      now,
+    );
+    insertMeta.run(
+      'meta-a2',
+      'art-cancel-a2',
+      'failed',
+      'no queued ai job',
+      now - 10,
+      now,
+    );
+    insertMeta.run('meta-b1', 'art-cancel-b1', 'completed', '', now - 10, now);
+    insertMeta.run(
+      'meta-keep',
+      'art-keep-1',
+      'failed',
+      'keep error',
+      now - 10,
+      now,
+    );
+
+    const insertRefresh = db.prepare(
+      `INSERT INTO ranking_refresh_queue (article_id, requested_revision, heuristic_revision, not_before, created_at)
+       VALUES (?, 1, 1, ?, ?)`,
+    );
+    insertRefresh.run('art-cancel-a1', now, now);
+    insertRefresh.run('art-cancel-b1', now, now);
+    insertRefresh.run('art-keep-1', now, now);
+
+    // 2. cancelQueuedArticleWorkForFeeds resets failed AI metadata with queued AI jobs,
+    // deletes queued crawl/AI/Jev jobs, and clears ranking_refresh_queue rows
+    expect(
+      cancelQueuedArticleWorkForFeeds(['feed-cancel-a', 'feed-cancel-b'], db),
+    ).toBe(6); // 4 queued article jobs + 2 ranking_refresh_queue rows
+
+    expect(getJob('ai-queued-by-article')).toBeNull();
+    expect(getJob('ai-queued-by-feed')).toBeNull();
+    expect(getJob('jev-queued-by-article')).toBeNull();
+    expect(getJob('crawl-queued-b')).toBeNull();
+    expect(getJob('ai-processing-b')?.status).toBe('processing');
+    expect(getJob('feed-fetch-queued-a')?.status).toBe('queued');
+    expect(getJob('feed-fetch-completed-b')?.status).toBe('completed');
+    expect(getJob('ai-queued-keep')?.status).toBe('queued');
+
+    expect(
+      db
+        .prepare(
+          'SELECT article_id, analysis_status, analysis_error, processed_at FROM article_ai_metadata ORDER BY article_id',
+        )
+        .all(),
+    ).toEqual([
+      {
+        article_id: 'art-cancel-a1',
+        analysis_status: 'pending',
+        analysis_error: '',
+        processed_at: null,
+      },
+      {
+        article_id: 'art-cancel-a2',
+        analysis_status: 'failed',
+        analysis_error: 'no queued ai job',
+        processed_at: now - 10,
+      },
+      {
+        article_id: 'art-cancel-b1',
+        analysis_status: 'completed',
+        analysis_error: '',
+        processed_at: now - 10,
+      },
+      {
+        article_id: 'art-keep-1',
+        analysis_status: 'failed',
+        analysis_error: 'keep error',
+        processed_at: now - 10,
+      },
+    ]);
+    expect(
+      db.prepare('SELECT article_id FROM ranking_refresh_queue').all(),
+    ).toEqual([{ article_id: 'art-keep-1' }]);
+
+    // 3. deleteJobsForFeeds deletes all remaining jobs (queued, processing, completed) for those feeds
+    expect(deleteJobsForFeeds(['feed-cancel-a', 'feed-cancel-b'], db)).toBe(4);
+    expect(getJob('crawl-processing-a')).toBeNull();
+    expect(getJob('ai-processing-b')).toBeNull();
+    expect(getJob('feed-fetch-queued-a')).toBeNull();
+    expect(getJob('feed-fetch-completed-b')).toBeNull();
+    expect(getJob('crawl-queued-keep')?.status).toBe('queued');
+    expect(getJob('ai-queued-keep')?.status).toBe('queued');
+    expect(getJob('malformed-payload-job')?.status).toBe('queued');
+  });
+
+  it('handles 16,383-feed json_each(?) batches without hitting SQLite bind parameter limits', async () => {
+    const {
+      AI_PROCESS_JOB_TYPE,
+      ARTICLE_CRAWL_JOB_TYPE,
+      cancelQueuedArticleWorkForFeeds,
+      cancelQueuedCrawlWorkForFeeds,
+      deleteJobsForFeeds,
+      FEED_FETCH_JOB_TYPE,
+      getJob,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 140_000_000;
+
+    // 1 + 2 * 16_383 = 32_767 exceeds SQLite's default SQLITE_MAX_VARIABLE_NUMBER (32,766)
+    const largeFeedBatch = Array.from(
+      { length: 16_383 },
+      (_, index) => `bulk-feed-${index}`,
+    );
+    const matchedByFeedId = largeFeedBatch[0];
+    const matchedByArticleId = largeFeedBatch[16_382];
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?), (?, ?, 1, ?, ?)',
+    ).run(
+      matchedByFeedId,
+      'https://bulk-0.example/rss',
+      now,
+      now,
+      matchedByArticleId,
+      'https://bulk-last.example/rss',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'bulk-art-last',
+      matchedByArticleId,
+      'https://bulk-last.example/1',
+      'Bulk Last',
+      now,
+      now,
+      now,
+    );
+
+    const insertJob = db.prepare(
+      'INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at) VALUES (?, ?, ?, ?, 0, 3, ?)',
+    );
+    insertJob.run(
+      'bulk-crawl-feed',
+      ARTICLE_CRAWL_JOB_TYPE,
+      'queued',
+      JSON.stringify({ articleId: 'missing-art', feedId: matchedByFeedId }),
+      now,
+    );
+    insertJob.run(
+      'bulk-crawl-article',
+      ARTICLE_CRAWL_JOB_TYPE,
+      'queued',
+      JSON.stringify({ articleId: 'bulk-art-last' }),
+      now,
+    );
+    insertJob.run(
+      'bulk-ai-article',
+      AI_PROCESS_JOB_TYPE,
+      'queued',
+      JSON.stringify({ articleId: 'bulk-art-last' }),
+      now,
+    );
+    insertJob.run(
+      'bulk-feed-processing',
+      FEED_FETCH_JOB_TYPE,
+      'processing',
+      JSON.stringify({ feedId: matchedByFeedId }),
+      now,
+    );
+
+    expect(cancelQueuedCrawlWorkForFeeds(largeFeedBatch, db)).toBe(2);
+    expect(getJob('bulk-crawl-feed')).toBeNull();
+    expect(getJob('bulk-crawl-article')).toBeNull();
+
+    expect(cancelQueuedArticleWorkForFeeds(largeFeedBatch, db)).toBe(1);
+    expect(getJob('bulk-ai-article')).toBeNull();
+    expect(getJob('bulk-feed-processing')?.status).toBe('processing');
+
+    expect(deleteJobsForFeeds(largeFeedBatch, db)).toBe(1);
+    expect(getJob('bulk-feed-processing')).toBeNull();
+  });
+
+  it('preserves retryAt floors, supersedeProcessing, exhausted duplicate failures, and uncoalesced results during recovery', async () => {
+    const { FEED_FETCH_LEASE_MS, getJob, recoverAbandonedJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 150_000_000;
+    const expiredStart = now - FEED_FETCH_LEASE_MS - 1_000;
+    const futureRetryAt = now + 300_000;
+
+    const insertFeed = db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    );
+    for (const id of [
+      'rec-retry-floor',
+      'rec-supersede',
+      'rec-exhausted',
+      'rec-uncoalesced',
+    ]) {
+      insertFeed.run(id, `https://${id}.example/rss`, now, now);
+    }
+
+    const insertJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, started_at, created_at)
+       VALUES (?, 'feed_fetch', ?, ?, ?, ?, 4, ?, ?, ?)`,
+    );
+
+    // 1. Coalesced recovery merges processing jobResult.retryAt with floor `now`
+    insertJob.run(
+      'rec-retry-proc',
+      'processing',
+      JSON.stringify({ feedId: 'rec-retry-floor' }),
+      JSON.stringify({ retryAt: futureRetryAt }),
+      1,
+      null,
+      expiredStart,
+      expiredStart,
+    );
+    insertJob.run(
+      'rec-retry-queued',
+      'queued',
+      JSON.stringify({ feedId: 'rec-retry-floor', force: true }),
+      '{}',
+      0,
+      now - 500,
+      null,
+      expiredStart + 100,
+    );
+
+    // 2. Superseding successor completes processing + non-superseding duplicate
+    insertJob.run(
+      'rec-sup-proc',
+      'processing',
+      JSON.stringify({ feedId: 'rec-supersede' }),
+      '{}',
+      1,
+      null,
+      expiredStart,
+      expiredStart,
+    );
+    insertJob.run(
+      'rec-sup-dup',
+      'queued',
+      JSON.stringify({ feedId: 'rec-supersede', force: true }),
+      '{}',
+      0,
+      now - 400,
+      null,
+      expiredStart + 100,
+    );
+    insertJob.run(
+      'rec-sup-winner',
+      'queued',
+      JSON.stringify({
+        feedId: 'rec-supersede',
+        force: true,
+        supersedeProcessing: true,
+      }),
+      '{}',
+      0,
+      now - 200,
+      null,
+      expiredStart + 200,
+    );
+
+    // 3. Exhausted processing job fails non-superseding queued duplicate
+    insertJob.run(
+      'rec-exh-proc',
+      'processing',
+      JSON.stringify({ feedId: 'rec-exhausted' }),
+      '{}',
+      4,
+      null,
+      expiredStart,
+      expiredStart,
+    );
+    insertJob.run(
+      'rec-exh-dup',
+      'queued',
+      JSON.stringify({ feedId: 'rec-exhausted', force: true }),
+      '{}',
+      0,
+      now - 100,
+      null,
+      expiredStart + 100,
+    );
+
+    // 4. Uncoalesced recovery requeues at `now` and leaves `result` untouched
+    insertJob.run(
+      'rec-uncoal-proc',
+      'processing',
+      JSON.stringify({ feedId: 'rec-uncoalesced' }),
+      JSON.stringify({ preservedMarker: 'keep-me' }),
+      1,
+      null,
+      expiredStart,
+      expiredStart,
+    );
+
+    const recovered = recoverAbandonedJobs(now);
+    expect(recovered).toMatchObject({
+      jobsRequeued: 3,
+      jobsFailed: 1,
+    });
+
+    expect(getJob('rec-retry-proc')).toMatchObject({
+      status: 'completed',
+      result: { coalescedInto: 'rec-retry-queued', retryAt: futureRetryAt },
+    });
+    expect(getJob('rec-retry-queued')).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: futureRetryAt,
+      result: { retryAt: futureRetryAt },
+    });
+
+    expect(getJob('rec-sup-proc')).toMatchObject({
+      status: 'completed',
+      result: { supersededBy: 'rec-sup-winner' },
+    });
+    expect(getJob('rec-sup-dup')).toMatchObject({
+      status: 'completed',
+      result: { supersededBy: 'rec-sup-winner' },
+    });
+    expect(getJob('rec-sup-winner')?.status).toBe('queued');
+
+    expect(getJob('rec-exh-proc')?.status).toBe('failed');
+    expect(getJob('rec-exh-dup')).toMatchObject({
+      status: 'failed',
+      attempts: 4,
+    });
+
+    expect(getJob('rec-uncoal-proc')).toMatchObject({
+      status: 'queued',
+      scheduledAt: now,
+      result: { preservedMarker: 'keep-me' },
+    });
+  });
 });
