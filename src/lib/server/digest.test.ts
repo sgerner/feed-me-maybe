@@ -138,7 +138,7 @@ describe('weekly digest', () => {
     expect(first.totalFeeds).toBe(2);
     expect(first.topStories.length).toBeGreaterThan(0);
     expect(first.missedStories.length).toBeGreaterThan(0);
-    expect(first.themes.length).toBeGreaterThan(0);
+    expect(first.themes).toEqual([]);
     expect(first.summary).toBeTruthy();
 
     const second = await getWeeklyDigestArticles(now + 1_000);
@@ -748,9 +748,9 @@ describe('weekly digest', () => {
     ).run(
       'recent-high',
       'feed-1',
+      'https://example.com/high',
       'Major update arrives',
       'A major update rolled out this week.',
-      0,
       0,
       0,
       1,
@@ -762,9 +762,29 @@ describe('weekly digest', () => {
       now,
       now,
     );
+    db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, read, saved, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'recent-second',
+      'feed-1',
+      'https://example.com/second',
+      'Major update rollout notes',
+      'Second story sharing object-shaped categories.',
+      0,
+      0,
+      0,
+      now - 1000,
+      now - 1000,
+      85,
+      85,
+      '[{"label":"ai"},{"name":"release"}]',
+      now,
+      now,
+    );
 
     const result = await getWeeklyDigestArticles(now);
     const themeNames = result.themes.map((theme) => theme.name);
+    expect(themeNames.length).toBeGreaterThan(0);
     expect(themeNames).not.toContain('Object Object');
     expect(
       themeNames.every((name) => {
@@ -1583,7 +1603,9 @@ describe('weekly digest', () => {
     expect('clusters' in projected).toBe(false);
     expect(projected.themes.length).toBeGreaterThan(0);
     for (const theme of projected.themes) {
+      expect(theme.articles.length).toBeGreaterThanOrEqual(2);
       expect(theme.articles.length).toBeLessThanOrEqual(3);
+      expect(theme.summary).toContain(`${theme.articles.length} articles`);
     }
 
     const expectedKeys = [
@@ -1593,6 +1615,7 @@ describe('weekly digest', () => {
       'hidden',
       'id',
       'published_at',
+      'rank_score',
       'read',
       'saved',
       'title',
@@ -1617,6 +1640,9 @@ describe('weekly digest', () => {
     for (const article of embeddedArticles) {
       expect(Object.keys(article as object).sort()).toEqual(expectedKeys);
       expect((article as { feed_id: string }).feed_id).toBe('feed-proj');
+      expect(
+        Number.isFinite((article as { rank_score: number }).rank_score),
+      ).toBe(true);
     }
 
     const unprojectedBytes = Buffer.byteLength(JSON.stringify(unprojected));
@@ -2036,5 +2062,129 @@ describe('weekly digest', () => {
       hasCredsSpy.mockRestore();
       clientSpy.mockRestore();
     }
+  });
+
+  it('requires >=2 stories for heuristic themes, reconciles projected theme counts, and excludes zero-story windows from briefing history', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getWeeklyDigestArticles, projectDigestResponse } =
+      await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 10, 29, 12, 0, 0);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-hist',
+      'https://example.com/hist.xml',
+      'History Feed',
+      now,
+      now,
+    );
+
+    // Seed legacy 0-story entry into calm_daily_briefing_history to verify read-time pruning as well
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('calm_daily_briefing_history', ?, ?)",
+    ).run(
+      JSON.stringify([
+        {
+          generatedAt: now - 60_000,
+          windowDays: 1,
+          headline: 'Quiet empty run',
+          totalArticles: 0,
+          deduplicatedArticles: 0,
+          signature: 'sig-zero',
+        },
+      ]),
+      now - 60_000,
+    );
+
+    // 1. Running a 1-day empty window must NOT add a 0-story entry and must prune legacy 0-story rows
+    const emptyDay = await getWeeklyDigestArticles({
+      now,
+      windowDays: 1,
+      forceRefresh: true,
+    });
+    expect(emptyDay.totalArticles).toBe(0);
+    expect(emptyDay.history).toEqual([]);
+
+    // 2. Single older story in 7-day window: omits single-story fallback themes, records 7d in history
+    const fiveDaysAgo = now - 5 * 24 * 60 * 60 * 1000;
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, published_at, fetched_at,
+          heuristic_score, combined_score, categories, created_at, updated_at)
+       VALUES (?, 'feed-hist', ?, ?, ?, ?, ?, 80, 80, '["solo"]', ?, ?)`,
+    ).run(
+      'solo-7d',
+      'https://example.com/solo-7d',
+      'Standalone quantum compiler benchmark',
+      'Single story in window.',
+      fiveDaysAgo,
+      fiveDaysAgo,
+      now,
+      now,
+    );
+
+    const singleStoryBriefing = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    expect(singleStoryBriefing.themes).toEqual([]);
+    expect(singleStoryBriefing.history).toHaveLength(1);
+    expect(singleStoryBriefing.history[0]).toMatchObject({
+      windowDays: 7,
+      totalArticles: 1,
+    });
+
+    // Subsequent 1-day empty run preserves only the 7-day non-empty history entry
+    const emptyAgain = await getWeeklyDigestArticles({
+      now: now + 1_000,
+      windowDays: 1,
+      forceRefresh: true,
+    });
+    expect(emptyAgain.history).toHaveLength(1);
+    expect(emptyAgain.history[0]?.windowDays).toBe(7);
+
+    // 3. Four distinct stories sharing a 2-word topic phrase produce 1 theme whose summary states 3 (matching 3 projected links)
+    const distinctTitles = [
+      'Grid storage batteries ship nationwide',
+      'Grid storage tariffs shift markets',
+      'Grid storage auctions clear early',
+      'Grid storage permits accelerate deployments',
+    ];
+    for (let i = 1; i <= 4; i += 1) {
+      const ts = now - (4 + i * 0.1) * 24 * 60 * 60 * 1000;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, published_at, fetched_at,
+            heuristic_score, combined_score, categories, created_at, updated_at)
+         VALUES (?, 'feed-hist', ?, ?, ?, ?, ?, ?, ?, '["systems"]', ?, ?)`,
+      ).run(
+        `shared-${i}`,
+        `https://example.com/shared-${i}`,
+        distinctTitles[i - 1],
+        `Shared topic story ${i}.`,
+        ts,
+        ts,
+        95 - i,
+        95 - i,
+        now,
+        now,
+      );
+    }
+
+    const multiStory = await getWeeklyDigestArticles({
+      now: now + 2_000,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    const projected = projectDigestResponse(multiStory);
+    const gridTheme = projected.themes.find(
+      (theme) => theme.name === 'Grid Storage',
+    );
+    expect(gridTheme).toBeDefined();
+    expect(gridTheme?.articles).toHaveLength(3);
+    expect(gridTheme?.summary).toBe('3 articles centered on Grid Storage.');
   });
 });

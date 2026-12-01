@@ -448,8 +448,12 @@ function resolveTakeaways(
 
   return validThemes
     .slice(0, 3)
-    .map((theme) => `${theme.name}: ${theme.summary}`)
-    .filter((item) => item.length > 0);
+    .map((theme) => {
+      const name = clipText(theme.name, 80);
+      const summary = clipText(theme.summary, 180);
+      return summary ? `${name}: ${summary}` : name;
+    })
+    .filter((item) => item.length > 0 && !/^object object$/i.test(item));
 }
 
 function parseJsonArray(value: string | null | undefined): string[] {
@@ -619,7 +623,7 @@ function loadHistory(db: ReturnType<typeof getDb>): DigestHistoryEntry[] {
         ),
         signature: typeof item.signature === 'string' ? item.signature : '',
       }))
-      .filter((item) => item.generatedAt > 0)
+      .filter((item) => item.generatedAt > 0 && item.totalArticles > 0)
       .slice(0, CALM_BRIEFING_HISTORY_LIMIT);
   } catch {
     return [];
@@ -630,9 +634,13 @@ function saveHistory(
   db: ReturnType<typeof getDb>,
   entry: DigestHistoryEntry,
 ): DigestHistoryEntry[] {
+  const existingHistory = loadHistory(db);
+  if (entry.totalArticles <= 0) {
+    return existingHistory;
+  }
   const history = [
     entry,
-    ...loadHistory(db).filter((item) => item.signature !== entry.signature),
+    ...existingHistory.filter((item) => item.signature !== entry.signature),
   ].slice(0, CALM_BRIEFING_HISTORY_LIMIT);
   db.prepare(
     'INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
@@ -1086,6 +1094,7 @@ function deriveHeuristicThemes(
       articleIds: [...stats.articleIds],
       words: phrase.split(/\s+/).filter(Boolean).length,
     }))
+    .filter((item) => item.count >= 2)
     .sort(
       (a, b) =>
         b.count - a.count ||
@@ -1095,51 +1104,26 @@ function deriveHeuristicThemes(
     )
     .slice(0, 4);
 
-  const themes: WeeklyDigestRawTheme[] = orderedThemes.map((theme) => {
-    const matchingArticles = articles
-      .filter((article) => theme.articleIds.includes(article.id))
-      .sort((a, b) => scoreArticle(b) - scoreArticle(a))
-      .slice(0, 4);
-    const title = toTitleCase(theme.phrase);
+  return orderedThemes
+    .map((theme) => {
+      const matchingArticles = articles
+        .filter((article) => theme.articleIds.includes(article.id))
+        .sort((a, b) => scoreArticle(b) - scoreArticle(a))
+        .slice(0, 4);
+      if (matchingArticles.length < 2) return null;
+      const title = toTitleCase(theme.phrase);
+      const shownCount = Math.min(
+        matchingArticles.length,
+        DIGEST_THEME_ARTICLE_LIMIT,
+      );
 
-    return {
-      name: title,
-      summary:
-        matchingArticles.length > 0
-          ? `${matchingArticles.length} articles centered on ${title}.`
-          : `Coverage around ${title}.`,
-      articleIds: matchingArticles.map((article) => article.id),
-    };
-  });
-
-  if (themes.length === 0) {
-    return [...articles]
-      .sort((a, b) => scoreArticle(b) - scoreArticle(a))
-      .map((article) => {
-        const fallbackPhrase = collectThemePhrases(
-          tokenizeThemeText(article.title),
-        )
-          .sort(
-            (a, b) =>
-              b.split(/\s+/).length - a.split(/\s+/).length ||
-              a.localeCompare(b),
-          )
-          .at(0);
-
-        if (!fallbackPhrase) return null;
-
-        const title = toTitleCase(fallbackPhrase);
-        return {
-          name: title,
-          summary: `A representative story about ${title}.`,
-          articleIds: [article.id],
-        } satisfies WeeklyDigestRawTheme;
-      })
-      .filter((theme): theme is WeeklyDigestRawTheme => Boolean(theme))
-      .slice(0, 3);
-  }
-
-  return themes;
+      return {
+        name: title,
+        summary: `${shownCount} articles centered on ${title}.`,
+        articleIds: matchingArticles.map((article) => article.id),
+      } satisfies WeeklyDigestRawTheme;
+    })
+    .filter((theme): theme is WeeklyDigestRawTheme => theme !== null);
 }
 
 function getStoryStatus(
@@ -1215,9 +1199,13 @@ function resolveThemes(
     const name = clipText(theme.name, 80);
     if (!isValidThemeText(name)) continue;
 
+    const shownCount = Math.min(articles.length, DIGEST_THEME_ARTICLE_LIMIT);
     resolved.push({
       name,
-      summary: clipText(theme.summary, 220),
+      summary: reconcileThemeSummaryCount(
+        clipText(theme.summary, 220),
+        shownCount,
+      ),
       articles,
     });
   }
@@ -1749,7 +1737,71 @@ function buildDigestResult(
   };
 }
 
+const THEME_COUNT_WORDS: Record<string, number> = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+};
+
+const COUNT_TO_THEME_WORD: Record<number, string> = {
+  1: 'one',
+  2: 'two',
+  3: 'three',
+};
+
+function reconcileThemeSummaryCount(
+  summary: string,
+  linkCount: number,
+): string {
+  if (linkCount <= 0 || !summary) return summary;
+  return summary.replace(
+    /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(articles?|stories)\b/gi,
+    (match, rawCount: string, rawNoun: string) => {
+      const lowerCount = rawCount.toLowerCase();
+      const parsed =
+        lowerCount in THEME_COUNT_WORDS
+          ? THEME_COUNT_WORDS[lowerCount]
+          : Number(rawCount);
+      if (!Number.isFinite(parsed) || parsed === linkCount) return match;
+      const isWord = lowerCount in THEME_COUNT_WORDS;
+      const isCapitalized =
+        rawCount.charAt(0) !== rawCount.charAt(0).toLowerCase();
+      const baseWord = COUNT_TO_THEME_WORD[linkCount];
+      const formattedCount =
+        isWord && baseWord
+          ? isCapitalized
+            ? baseWord.charAt(0).toUpperCase() + baseWord.slice(1)
+            : baseWord
+          : String(linkCount);
+      const isStoryNoun = /^stor/i.test(rawNoun);
+      const formattedNoun = isStoryNoun
+        ? linkCount === 1
+          ? 'story'
+          : 'stories'
+        : linkCount === 1
+          ? 'article'
+          : 'articles';
+      return `${formattedCount} ${formattedNoun}`;
+    },
+  );
+}
+
 function projectDigestArticle(article: FeedArticleRow): DigestArticle {
+  const rawRank = (article as DigestArticleRow).rank_score;
+  const computedScore =
+    typeof rawRank === 'number' && Number.isFinite(rawRank)
+      ? rawRank
+      : scoreArticle(article);
+  const rankScore = Number.isFinite(computedScore)
+    ? Math.round(computedScore * 1000) / 1000
+    : 0;
   return {
     id: article.id,
     feed_id: article.feed_id,
@@ -1761,6 +1813,7 @@ function projectDigestArticle(article: FeedArticleRow): DigestArticle {
     read: Number(article.read),
     saved: Number(article.saved),
     hidden: Number(article.hidden),
+    rank_score: rankScore,
   };
 }
 
@@ -1810,13 +1863,16 @@ export function projectDigestResponse(
     headline: digest.headline,
     summary: digest.summary,
     takeaways: digest.takeaways,
-    themes: digest.themes.map((theme) => ({
-      name: theme.name,
-      summary: theme.summary,
-      articles: theme.articles
+    themes: digest.themes.map((theme) => {
+      const articles = theme.articles
         .slice(0, DIGEST_THEME_ARTICLE_LIMIT)
-        .map(toArticle),
-    })),
+        .map(toArticle);
+      return {
+        name: theme.name,
+        summary: reconcileThemeSummaryCount(theme.summary, articles.length),
+        articles,
+      };
+    }),
     topStories: digest.topStories.map((story) =>
       projectDigestStory(story, toArticle),
     ),

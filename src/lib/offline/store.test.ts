@@ -610,13 +610,14 @@ describe('offline article cache', () => {
       }>;
     };
 
-    // 60 top ranked (art-1..art-60) + 3 referenced outside top 60 (art-81, art-86, art-93) = 63
-    expect(storedPayload.allArticles).toHaveLength(63);
+    // 60 top ranked (art-1..art-60) + 4 referenced story/cluster/theme items outside top 60 (art-81, art-86, art-90, art-93) = 64
+    expect(storedPayload.allArticles).toHaveLength(64);
     const storedIds = new Set(storedPayload.allArticles.map((item) => item.id));
     expect(storedIds.has('art-1')).toBe(true);
     expect(storedIds.has('art-60')).toBe(true);
     expect(storedIds.has('art-61')).toBe(false);
-    expect(storedIds.has('art-90')).toBe(false); // unreferenced relatedArticleId stays excluded
+    expect(storedIds.has('art-90')).toBe(true); // clustered sibling from topStories[0].relatedArticleIds is retained
+    expect(storedIds.has('art-95')).toBe(false);
     expect(storedIds.has('art-81')).toBe(true);
     expect(storedIds.has('art-86')).toBe(true);
     expect(storedIds.has('art-93')).toBe(true);
@@ -632,5 +633,235 @@ describe('offline article cache', () => {
     expect(
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
+  });
+
+  it('sorts bounded stories by projected rank_score, retains all cluster siblings, and reconciles activeFeeds to retained counts', async () => {
+    // Feed in reverse rank order to prove rank_score (not input order) drives the 60-story cutoff
+    const onlineArticles = Array.from({ length: 75 }, (_, index) => {
+      const rank = index + 1; // rank 1 = lowest score, rank 75 = highest score
+      const feedId =
+        rank <= 10 ? 'feed-tail-only' : rank <= 45 ? 'feed-alpha' : 'feed-beta';
+      return {
+        id: `proj-${rank}`,
+        feed_id: feedId,
+        feed_title:
+          feedId === 'feed-tail-only'
+            ? 'Tail Only Feed'
+            : feedId === 'feed-alpha'
+              ? 'Alpha Feed'
+              : 'Beta Feed',
+        url: `https://example.com/proj-${rank}`,
+        title: `Projected Article ${rank}`,
+        published_at: 1_000 + rank,
+        fetched_at: 1_000 + rank,
+        read: 0,
+        saved: 0,
+        hidden: 0,
+        rank_score: rank * 1.5,
+      };
+    });
+
+    const onlinePayload = {
+      headline: 'Projected Briefing',
+      summary: 'Summary',
+      windowDays: 7,
+      totalArticles: 75,
+      totalFeeds: 3,
+      aiEnabled: true,
+      aiGenerated: true,
+      synthesisStatus: 'ai',
+      activeFeeds: [
+        { feedId: 'feed-alpha', title: 'Alpha Feed', count: 35 },
+        { feedId: 'feed-beta', title: 'Beta Feed', count: 30 },
+        { feedId: 'feed-tail-only', title: 'Tail Only Feed', count: 10 },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: 'Projected Briefing',
+        summary: 'Summary',
+        topSignal: [
+          {
+            article: onlineArticles[74], // proj-75 (top ranked)
+            reason: 'Clustered lead',
+            status: 'ongoing',
+            sourceCount: 2,
+            relatedArticleIds: ['proj-75', 'proj-12'], // proj-12 is rank 64 from top (outside top 60!)
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      themes: [],
+      allArticles: onlineArticles,
+    };
+
+    await cacheDigest('reader', {
+      id: 'briefing-7-projected',
+      generatedAt: 9_000,
+      payload: onlinePayload as unknown as OfflineJsonValue,
+    });
+
+    // Live online payload is not mutated
+    expect(onlinePayload.activeFeeds).toHaveLength(3);
+    expect(onlinePayload.allArticles).toHaveLength(75);
+
+    const [cached] = await getCachedDigests('reader');
+    const stored = cached.payload as {
+      totalArticles: number;
+      totalFeeds: number;
+      activeFeeds: Array<{ feedId: string; title: string; count: number }>;
+      allArticles: Array<{ id: string }>;
+    };
+
+    // Top 60 by rank_score are proj-75..proj-16, plus clustered sibling proj-12 = 61
+    expect(stored.allArticles).toHaveLength(61);
+    expect(stored.allArticles[0]?.id).toBe('proj-75');
+    const ids = new Set(stored.allArticles.map((a) => a.id));
+    expect(ids.has('proj-16')).toBe(true);
+    expect(ids.has('proj-15')).toBe(false);
+    expect(ids.has('proj-12')).toBe(true);
+    expect(ids.has('proj-1')).toBe(false);
+
+    // Full window totals remain intact while activeFeeds matches retained stories and omits 0-story feeds
+    expect(stored.totalArticles).toBe(75);
+    expect(stored.totalFeeds).toBe(3);
+    expect(stored.activeFeeds).toEqual([
+      { feedId: 'feed-alpha', title: 'Alpha Feed', count: 31 }, // proj-16..proj-45 (30) + sibling proj-12 (1)
+      { feedId: 'feed-beta', title: 'Beta Feed', count: 30 }, // proj-46..proj-75 (30)
+    ]);
+  });
+
+  it('updates cached window when AI is disabled (heuristic) while still blocking temporary fallback errors', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000);
+      await cacheDigest('reader', {
+        id: 'briefing-7-1000',
+        generatedAt: 1_000,
+        payload: {
+          headline: 'Prior AI 7d Briefing',
+          summary: 'AI summary',
+          windowDays: 7,
+          totalArticles: 8,
+          aiEnabled: true,
+          aiGenerated: true,
+          synthesisStatus: 'ai',
+          topStories: [
+            {
+              article: {
+                id: 'a1',
+                url: 'https://example.com/a1',
+                title: 'AI 7d',
+              },
+            },
+          ],
+          allArticles: [
+            { id: 'a1', url: 'https://example.com/a1', title: 'AI 7d' },
+          ],
+        } as OfflineJsonValue,
+      });
+
+      vi.setSystemTime(1_500);
+      await cacheDigest('reader', {
+        id: 'briefing-14-1500',
+        generatedAt: 1_500,
+        payload: {
+          headline: 'AI 14d Briefing',
+          summary: 'AI 14d summary',
+          windowDays: 14,
+          totalArticles: 15,
+          aiEnabled: true,
+          aiGenerated: true,
+          synthesisStatus: 'ai',
+          topStories: [
+            {
+              article: {
+                id: 'a14',
+                url: 'https://example.com/a14',
+                title: 'AI 14d',
+              },
+            },
+          ],
+          allArticles: [
+            { id: 'a14', url: 'https://example.com/a14', title: 'AI 14d' },
+          ],
+        } as OfflineJsonValue,
+      });
+
+      // Transient provider outage (synthesisStatus === 'fallback') must NOT overwrite cached 7d AI briefing
+      vi.setSystemTime(2_000);
+      await cacheDigest('reader', {
+        id: 'briefing-7-2000',
+        generatedAt: 2_000,
+        payload: {
+          headline: 'Transient Fallback 7d',
+          summary: 'Rate limited',
+          windowDays: 7,
+          totalArticles: 8,
+          aiEnabled: true,
+          aiGenerated: false,
+          synthesisStatus: 'fallback',
+          topStories: [
+            {
+              article: {
+                id: 'fb',
+                url: 'https://example.com/fb',
+                title: 'FB 7d',
+              },
+            },
+          ],
+          allArticles: [
+            { id: 'fb', url: 'https://example.com/fb', title: 'FB 7d' },
+          ],
+        } as OfflineJsonValue,
+      });
+
+      let cached = await getCachedDigests('reader');
+      expect(cached.map((d) => d.id)).toEqual([
+        'briefing-14-1500',
+        'briefing-7-1000',
+      ]);
+
+      // Reader disables AI (synthesisStatus === 'heuristic'): updates 7d window and becomes newest authoritative briefing
+      vi.setSystemTime(3_000);
+      await cacheDigest('reader', {
+        id: 'briefing-7-3000',
+        generatedAt: 3_000,
+        payload: {
+          headline: 'Deterministic 7d Briefing',
+          summary: 'AI turned off intentionally.',
+          windowDays: 7,
+          totalArticles: 10,
+          aiEnabled: false,
+          aiGenerated: false,
+          synthesisStatus: 'heuristic',
+          topStories: [
+            {
+              article: {
+                id: 'h1',
+                url: 'https://example.com/h1',
+                title: 'Heuristic 7d',
+              },
+            },
+          ],
+          allArticles: [
+            { id: 'h1', url: 'https://example.com/h1', title: 'Heuristic 7d' },
+          ],
+        } as OfflineJsonValue,
+      });
+
+      cached = await getCachedDigests('reader');
+      expect(cached.map((d) => d.id)).toEqual([
+        'briefing-7-3000',
+        'briefing-14-1500',
+      ]);
+      expect((cached[0]?.payload as { headline: string }).headline).toBe(
+        'Deterministic 7d Briefing',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

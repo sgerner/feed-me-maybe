@@ -9,6 +9,7 @@ export type DigestArticle = {
   read: number;
   saved: number;
   hidden: number;
+  rank_score?: number | null;
 };
 
 export type DigestCluster = {
