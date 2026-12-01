@@ -172,7 +172,7 @@ export function normalizeFragmentHref(
 }
 
 const ALLOWED_ATTRIBUTES: Record<string, Set<string>> = {
-  a: new Set(['href', 'target', 'rel', 'id', 'aria-label']),
+  a: new Set(['href', 'target', 'rel', 'id', 'aria-label', 'data-image-link']),
   col: new Set(['span', 'width']),
   colgroup: new Set(['span', 'width']),
   details: new Set(['open']),
@@ -284,12 +284,20 @@ function hasAllowedScheme(
   return allowedSchemes.includes(schemeMatch[1].toLowerCase());
 }
 
-function parseSrcsetCandidates(
+export type SrcsetCandidate = {
+  url: string;
+  descriptor: string;
+  width?: number;
+  density?: number;
+};
+
+export function parseSrcsetCandidates(
   raw: string,
-  resolveUrl: (value: string | undefined) => string | undefined,
-): string | undefined {
+  resolveUrl: (value: string | undefined) => string | undefined = (value) =>
+    value?.trim() || undefined,
+): SrcsetCandidate[] {
   const tokens = raw.trim().split(/\s+/).filter(Boolean);
-  const entries: string[] = [];
+  const entries: SrcsetCandidate[] = [];
   let i = 0;
   while (i < tokens.length) {
     let urlToken = tokens[i++];
@@ -319,12 +327,23 @@ function parseSrcsetCandidates(
     }
 
     let descriptor = '';
+    let width: number | undefined;
+    let density: number | undefined;
     if (!hadTrailingComma && i < tokens.length) {
       const next = tokens[i];
       const commaIdx = next.indexOf(',');
       const candidateDesc = commaIdx === -1 ? next : next.slice(0, commaIdx);
-      if (/^\d+(?:\.\d+)?[wx]$/i.test(candidateDesc)) {
+      const descMatch = candidateDesc.match(/^(\d+(?:\.\d+)?)([wx])$/i);
+      if (descMatch) {
         descriptor = candidateDesc;
+        const numeric = Number.parseFloat(descMatch[1]);
+        if (Number.isFinite(numeric) && numeric > 0) {
+          if (descMatch[2].toLowerCase() === 'w') {
+            width = numeric;
+          } else {
+            density = numeric;
+          }
+        }
         if (commaIdx !== -1 && commaIdx < next.length - 1) {
           tokens[i] = next.slice(commaIdx + 1);
         } else {
@@ -333,10 +352,26 @@ function parseSrcsetCandidates(
       }
     }
     if (validUrl) {
-      entries.push(descriptor ? `${validUrl} ${descriptor}` : validUrl);
+      entries.push({
+        url: validUrl,
+        descriptor,
+        ...(width !== undefined ? { width } : {}),
+        ...(density !== undefined ? { density } : {}),
+      });
     }
   }
-  return entries.length ? entries.join(', ') : undefined;
+  return entries;
+}
+
+function serializeSrcsetCandidates(
+  raw: string,
+  resolveUrl: (value: string | undefined) => string | undefined,
+): string | undefined {
+  const entries = parseSrcsetCandidates(raw, resolveUrl);
+  if (!entries.length) return undefined;
+  return entries
+    .map(({ url, descriptor }) => (descriptor ? `${url} ${descriptor}` : url))
+    .join(', ');
 }
 
 function parseTagAttributes(attrSource: string): Record<string, string> {
@@ -371,19 +406,46 @@ function addImageLinkAriaLabels(sanitizedHtml: string): string {
   return sanitizedHtml.replace(
     /<a\b([^>]*)>([\s\S]*?)<\/a>/gi,
     (fullMatch, rawAttrs: string, innerHtml: string) => {
-      if (/\baria-label\s*=/i.test(rawAttrs)) return fullMatch;
-      if (!/<img\b/i.test(innerHtml)) return fullMatch;
+      const cleanedAttrs = rawAttrs.replace(/\s+data-image-link="[^"]*"/gi, '');
+      if (!/<img\b/i.test(innerHtml)) {
+        return cleanedAttrs === rawAttrs
+          ? fullMatch
+          : `<a${cleanedAttrs}>${innerHtml}</a>`;
+      }
       const textContent = decodeHtmlEntities(
         innerHtml.replace(/<[^>]*>/g, ' '),
       ).trim();
-      if (textContent) return fullMatch;
+      if (textContent) {
+        return cleanedAttrs === rawAttrs
+          ? fullMatch
+          : `<a${cleanedAttrs}>${innerHtml}</a>`;
+      }
 
-      const altMatch = innerHtml.match(/<img\b[^>]*?\balt="([^"]*)"/i);
-      const altText = altMatch ? decodeHtmlEntities(altMatch[1]).trim() : '';
-      const hrefMatch = rawAttrs.match(/\bhref="([^"]*)"/i);
+      const hrefMatch = cleanedAttrs.match(/\bhref="([^"]*)"/i);
       const hrefText = hrefMatch ? decodeHtmlEntities(hrefMatch[1]).trim() : '';
-      const label = altText || hrefText || 'Linked image';
-      return `<a${rawAttrs} aria-label="${escapeAttribute(label)}">${innerHtml}</a>`;
+      const hasRenderableImage = /<img\b[^>]*?\b(?:src|srcset)=/i.test(
+        innerHtml,
+      );
+      const isStandaloneImageLink = Boolean(
+        hasRenderableImage &&
+        hrefText &&
+        !hrefText.startsWith('#') &&
+        !/^(?:mailto|tel):/i.test(hrefText),
+      );
+
+      let nextAttrs = cleanedAttrs;
+      if (!/\baria-label\s*=/i.test(nextAttrs)) {
+        const altMatch = innerHtml.match(/<img\b[^>]*?\balt="([^"]*)"/i);
+        const altText = altMatch ? decodeHtmlEntities(altMatch[1]).trim() : '';
+        const label = altText || hrefText || 'Linked image';
+        nextAttrs += ` aria-label="${escapeAttribute(label)}"`;
+      }
+      if (isStandaloneImageLink) {
+        nextAttrs += ' data-image-link="true"';
+      }
+      return nextAttrs === rawAttrs
+        ? fullMatch
+        : `<a${nextAttrs}>${innerHtml}</a>`;
     },
   );
 }
@@ -610,7 +672,7 @@ export function sanitizeHtml(
 
       const rawSrcset = attrs.srcset || attrs['data-srcset'];
       const srcset = rawSrcset
-        ? parseSrcsetCandidates(rawSrcset, resolveUrl)
+        ? serializeSrcsetCandidates(rawSrcset, resolveUrl)
         : undefined;
       if (srcset) {
         attrs.srcset = srcset;
@@ -620,7 +682,7 @@ export function sanitizeHtml(
     } else if (tagName === 'source') {
       const rawSrcset = attrs.srcset || attrs['data-srcset'];
       const srcset = rawSrcset
-        ? parseSrcsetCandidates(rawSrcset, resolveUrl)
+        ? serializeSrcsetCandidates(rawSrcset, resolveUrl)
         : undefined;
       if (srcset) {
         attrs.srcset = srcset;
