@@ -1694,9 +1694,9 @@
     {#if !cachedArticle}
       <!-- Toast container -->
       <div
-        class="app-toasts fixed right-5 z-50 flex max-h-[50dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto md:bottom-5 {isArticleView
-          ? 'bottom-[calc(var(--fmm-reader-bar-height)+0.75rem+env(safe-area-inset-bottom))]'
-          : 'bottom-[calc(var(--fmm-mobile-nav-height)+1.25rem+env(safe-area-inset-bottom))]'}"
+        class="app-toasts fixed right-5 z-50 flex max-h-[50dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto {isArticleView
+          ? 'bottom-[var(--fmm-reader-toast-bottom)]'
+          : 'bottom-[calc(var(--fmm-mobile-nav-height)+1.25rem+env(safe-area-inset-bottom))] md:bottom-5'}"
         aria-live="polite"
         aria-atomic="false"
       >

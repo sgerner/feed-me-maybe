@@ -29,12 +29,18 @@ export type ExtractReaderSpeechOptions = {
 
 export type ScrollViewportLike = {
   scrollTop?: number;
+  scrollHeight?: number;
   clientHeight?: number;
   getBoundingClientRect?: () => {
     top: number;
     height: number;
     bottom?: number;
   };
+};
+
+export type InitialSpeechBlockOptions = {
+  completed?: boolean;
+  readingProgress?: number;
 };
 
 export type ReaderSpeechShortcutAction =
@@ -517,17 +523,58 @@ export function extractReaderSpeechBlocks(
   return blocks;
 }
 
+export function isScrollViewportAtCompletion(
+  scrollContainer?: ScrollViewportLike | null,
+  readingProgress?: number,
+): boolean {
+  if (typeof readingProgress === 'number' && readingProgress >= 100) {
+    return true;
+  }
+  if (
+    !scrollContainer ||
+    typeof scrollContainer.scrollTop !== 'number' ||
+    typeof scrollContainer.scrollHeight !== 'number'
+  ) {
+    return false;
+  }
+
+  const viewportHeight =
+    scrollContainer.clientHeight ||
+    scrollContainer.getBoundingClientRect?.().height ||
+    0;
+  if (viewportHeight <= 0) {
+    return false;
+  }
+
+  const maxScroll = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
+  if (maxScroll <= 0) {
+    return false;
+  }
+
+  return (
+    scrollContainer.scrollTop >= maxScroll - 2 ||
+    Math.round((scrollContainer.scrollTop / maxScroll) * 100) >= 100
+  );
+}
+
 /**
  * Selects the starting block index for speech playback based on `#main-content`.
- * Starts at index 0 (including `article.title`) when `#main-content` is unscrolled at
- * the top, and selects the first visible block spanning or immediately below the
- * viewport vertical center when scrolled partway through the article.
+ * Starts at index 0 (including `article.title`) when the title remains near the top
+ * or when scroll progress reaches completion, and selects the first visible prose
+ * block below the top reading margin when scrolled partway through the article.
  */
 export function findInitialSpeechBlockIndex(
   blocks: readonly Pick<ReaderSpeechBlock, 'element'>[],
   scrollContainer?: ScrollViewportLike | null,
+  options: InitialSpeechBlockOptions = {},
 ): number {
   if (blocks.length === 0) return 0;
+  if (
+    options.completed ||
+    isScrollViewportAtCompletion(scrollContainer, options.readingProgress)
+  ) {
+    return 0;
+  }
   if (
     !scrollContainer ||
     typeof scrollContainer.getBoundingClientRect !== 'function'
@@ -543,7 +590,8 @@ export function findInitialSpeechBlockIndex(
     return 0;
   }
   const viewportBottom = containerRect.bottom ?? viewportTop + viewportHeight;
-  const centerY = viewportTop + viewportHeight / 2;
+  const topReadingMargin = Math.min(40, Math.round(viewportHeight * 0.1));
+  const readingTop = viewportTop + topReadingMargin;
 
   const seenElements = new Set<HTMLElement>();
   const candidates: Array<{
@@ -579,8 +627,15 @@ export function findInitialSpeechBlockIndex(
 
   const scrollTop = scrollContainer.scrollTop;
   if (
+    candidates[0].index === 0 &&
+    candidates[0].bottom > readingTop &&
+    candidates[0].top < viewportBottom
+  ) {
+    return 0;
+  }
+  if (
     typeof scrollTop === 'number' &&
-    scrollTop <= 24 &&
+    scrollTop <= 80 &&
     candidates[0].top >= viewportTop - 8
   ) {
     return 0;
@@ -593,12 +648,12 @@ export function findInitialSpeechBlockIndex(
     return 0;
   }
 
-  const centeredOrBelow = visible.find((item) => item.bottom >= centerY);
-  if (centeredOrBelow) {
-    return centeredOrBelow.index;
+  const firstBelowTopMargin = visible.find((item) => item.bottom > readingTop);
+  if (firstBelowTopMargin) {
+    return firstBelowTopMargin.index;
   }
 
-  return visible[visible.length - 1].index;
+  return visible[0].index;
 }
 
 export function isSpeechSkipIgnoredTarget(target: unknown): boolean {

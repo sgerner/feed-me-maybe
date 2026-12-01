@@ -242,11 +242,15 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(unlikedToggle?.getAttribute('aria-pressed')).toBe('false');
     expect(unlikedToggle?.textContent?.trim()).toBe('Like');
 
-    const listenToggle = unreadUnsavedDoc.querySelector(
+    const listenBtn = unreadUnsavedDoc.querySelector(
       'button[aria-label="Listen to article"]',
     );
-    expect(listenToggle?.getAttribute('aria-pressed')).toBe('false');
-    expect(listenToggle?.textContent?.trim()).toBe('Listen');
+    expect(listenBtn).not.toBeNull();
+    expect(listenBtn?.hasAttribute('aria-pressed')).toBe(false);
+    expect(listenBtn?.textContent?.trim()).toBe('Listen');
+    expect(
+      unreadUnsavedDoc.querySelector('button[aria-label="Stop reading aloud"]'),
+    ).toBeNull();
 
     const idleToolbarListen = unreadUnsavedDoc.querySelector(
       'button[aria-label="Read article aloud"]',

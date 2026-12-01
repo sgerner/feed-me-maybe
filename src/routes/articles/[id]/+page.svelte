@@ -23,6 +23,7 @@
     extractReaderSpeechBlocks,
     findInitialSpeechBlockIndex,
     formatSpeechRate,
+    isScrollViewportAtCompletion,
     MAX_SPEECH_RATE,
     MIN_SPEECH_RATE,
     parseStoredSpeechRate,
@@ -248,6 +249,8 @@
   let speechResumeCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let activeSpeechElement: HTMLElement | null = null;
   let lastSpeechContentSignature = '';
+  let speechCompletedNaturally = false;
+  let speechCompletedScrollTop: number | null = null;
 
   const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
   const MAX_READING_PROGRESS_ENTRIES = 200;
@@ -442,6 +445,8 @@
       lightboxOpen = false;
       lightboxIndex = 0;
       iframeLoading = true;
+      speechCompletedNaturally = false;
+      speechCompletedScrollTop = null;
       stopSpeech();
       if (hadPreviousArticle) {
         void restoreArticleScrollProgress(nextArticleId);
@@ -753,8 +758,14 @@
     if (main) {
       const mainRect = main.getBoundingClientRect();
       const targetRect = targetEl.getBoundingClientRect();
+      const actionBar =
+        document.querySelector<HTMLElement>('.reader-action-bar');
+      const barTop = actionBar?.getBoundingClientRect().top;
       const topComfort = mainRect.top + 72;
-      const bottomComfort = mainRect.bottom - 116;
+      const bottomComfort =
+        typeof barTop === 'number' && barTop > mainRect.top
+          ? Math.min(mainRect.bottom - 116, barTop - 16)
+          : mainRect.bottom - 116;
       if (
         !force &&
         targetRect.top >= topComfort &&
@@ -774,7 +785,11 @@
           main.scrollTop + (targetRect.top - mainRect.top) - targetOffset,
         ),
       );
-      main.scrollTo({ top: nextTop, behavior });
+      if (typeof main.scrollTo === 'function') {
+        main.scrollTo({ top: nextTop, behavior });
+      } else {
+        main.scrollTop = nextTop;
+      }
     } else {
       targetEl.scrollIntoView({ behavior, block: 'center' });
     }
@@ -873,6 +888,12 @@
       if (nextIndex < speechBlocks.length) {
         speakBlockAt(nextIndex);
       } else {
+        const main =
+          typeof document !== 'undefined'
+            ? document.querySelector<HTMLElement>('#main-content, main')
+            : null;
+        speechCompletedNaturally = true;
+        speechCompletedScrollTop = main ? main.scrollTop : null;
         stopSpeech();
       }
     };
@@ -920,8 +941,33 @@
     lastSpeechContentSignature = currentSpeechSignature();
     speechBlocks = blocks;
     const main = document.querySelector<HTMLElement>('#main-content, main');
-    const initialIndex = findInitialSpeechBlockIndex(blocks, main);
-    speakBlockAt(initialIndex);
+    const scrolledAwayAfterCompletion =
+      speechCompletedNaturally &&
+      speechCompletedScrollTop !== null &&
+      main !== null &&
+      main.scrollTop < speechCompletedScrollTop - 48;
+    const restartingFromCompletion =
+      (speechCompletedNaturally && !scrolledAwayAfterCompletion) ||
+      isScrollViewportAtCompletion(main, readingProgress);
+    speechCompletedNaturally = false;
+    speechCompletedScrollTop = null;
+
+    const initialIndex = findInitialSpeechBlockIndex(blocks, main, {
+      completed: restartingFromCompletion,
+      readingProgress,
+    });
+    if (restartingFromCompletion && !blocks[initialIndex]?.element && main) {
+      const prefersReducedMotion = Boolean(
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
+      );
+      const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
+      if (typeof main.scrollTo === 'function') {
+        main.scrollTo({ top: 0, behavior });
+      } else {
+        main.scrollTop = 0;
+      }
+    }
+    speakBlockAt(initialIndex, { forceScroll: restartingFromCompletion });
   }
 
   function pauseSpeech(): void {
@@ -2913,7 +2959,7 @@
           class="absolute bottom-full left-1/2 z-40 mb-2 flex w-[min(24rem,calc(100vw-1rem))] -translate-x-1/2 flex-col items-stretch justify-start gap-1.5 overflow-y-auto overscroll-contain rounded-sm border p-2 shadow-2xl backdrop-blur-xl"
           role="group"
           aria-label="Additional reader controls"
-          style="max-height: max(5rem, min(28rem, calc(100dvh - 6rem - env(safe-area-inset-top) - env(safe-area-inset-bottom)))); background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+          style="max-height: max(5rem, min(28rem, calc(100dvh - var(--fmm-reader-toast-bottom, 6rem) - 1rem - env(safe-area-inset-top)))); background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
         >
           <div class="flex w-full items-center gap-1">
             <ToggleButton
@@ -3035,32 +3081,23 @@
               aria-label="Read aloud controls"
             >
               <div class="flex w-full items-center gap-1">
-                <ToggleButton
-                  class="action-btn min-h-11 flex-1 rounded-full px-3"
-                  pressedClass="!text-primary-300 !bg-primary-500/10 !border-primary-500/30"
-                  onclick={() => {
-                    closeReaderMore();
-                    if (speechState === 'idle') {
+                {#if speechState === 'idle'}
+                  <button
+                    type="button"
+                    class="action-btn min-h-11 flex-1 rounded-full px-3"
+                    onclick={() => {
+                      closeReaderMore();
                       startSpeech();
-                    } else {
-                      stopSpeech();
-                    }
-                  }}
-                  pressed={speechState !== 'idle'}
-                  label="Listen"
-                  accessibleLabel="Listen to article"
-                  labelClass="ml-1.5"
-                  title={speechState !== 'idle'
-                    ? 'Stop reading aloud (Shift+P)'
-                    : 'Listen to article (p)'}
-                >
-                  {#snippet icon()}
+                    }}
+                    aria-label="Listen to article"
+                    title="Listen to article (p)"
+                  >
                     <svg
                       xmlns="http://www.w3.org/2000/svg"
                       width="16"
                       height="16"
                       viewBox="0 0 24 24"
-                      fill={speechState !== 'idle' ? 'currentColor' : 'none'}
+                      fill="none"
                       stroke="currentColor"
                       stroke-width="2"
                       stroke-linecap="round"
@@ -3070,10 +3107,9 @@
                         d="M19.07 4.93a10 10 0 0 1 0 14.14"
                       /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg
                     >
-                  {/snippet}
-                </ToggleButton>
-
-                {#if speechState !== 'idle'}
+                    <span class="ml-1.5">Listen</span>
+                  </button>
+                {:else}
                   <button
                     type="button"
                     class="action-btn min-h-11 flex-1 rounded-full px-3"
@@ -3114,6 +3150,28 @@
                       >
                       <span class="ml-1.5">Resume</span>
                     {/if}
+                  </button>
+
+                  <button
+                    type="button"
+                    class="action-btn min-h-11 flex-1 rounded-full px-3"
+                    onclick={() => {
+                      closeReaderMore();
+                      stopSpeech();
+                    }}
+                    aria-label="Stop reading aloud"
+                    title="Stop reading aloud (Shift+P)"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="currentColor"
+                      aria-hidden="true"
+                      ><rect x="6" y="6" width="12" height="12" rx="2" /></svg
+                    >
+                    <span class="ml-1.5">Stop</span>
                   </button>
                 {/if}
               </div>
@@ -3354,18 +3412,16 @@
     list-style-type: decimal;
   }
 
-  @media (max-width: 767px) {
-    :global(#main-content:has(.reader-action-bar-tts)) {
-      padding-bottom: calc(
-        (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) +
-          0.75rem
-      );
-      scroll-padding-bottom: calc(
-        (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) +
-          1.25rem
-      );
-    }
+  :global(#main-content:has(.reader-action-bar-tts)) {
+    padding-bottom: calc(
+      (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) + 0.75rem
+    );
+    scroll-padding-bottom: calc(
+      (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) + 1.25rem
+    );
+  }
 
+  @media (max-width: 767px) {
     .reader-article,
     .reader-article:hover {
       border: 0;
@@ -3380,8 +3436,20 @@
     :global(#main-content:has(.reader-action-bar)) {
       padding-top: max(2rem, env(safe-area-inset-top));
       padding-inline: 2rem;
-      padding-bottom: 2rem;
-      scroll-padding-bottom: 6rem;
+      padding-bottom: calc(4.75rem + env(safe-area-inset-bottom));
+      scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+    }
+
+    :global(#main-content:has(.reader-action-bar-tts)) {
+      padding-bottom: calc(8rem + env(safe-area-inset-bottom));
+      scroll-padding-bottom: calc(8.75rem + env(safe-area-inset-bottom));
+    }
+  }
+
+  @media (min-width: 1024px) {
+    :global(#main-content:has(.reader-action-bar-tts)) {
+      padding-bottom: calc(4.75rem + env(safe-area-inset-bottom));
+      scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
     }
   }
 </style>
