@@ -7,6 +7,7 @@ import {
   cancelQueuedCrawlWorkForFeeds,
   enqueueFeedFetch,
 } from './feed/job-queue';
+import { reconcileResumedFeeds } from './feed/resume';
 import {
   findExistingRedditFeedId,
   normalizeFeedUrl,
@@ -153,6 +154,13 @@ export function exportOpml(): string {
   return xml;
 }
 
+export class OpmlValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OpmlValidationError';
+  }
+}
+
 export interface OpmlOutline {
   text?: string;
   xmlUrl?: string;
@@ -172,9 +180,361 @@ export interface OpmlOutline {
   fmmCustomTitle?: string;
 }
 
+export type UpdatedOpmlFeedSummary = {
+  id: string;
+  enabled: boolean;
+  title: string | null;
+  openMode: string | null;
+};
+
+export type OpmlImportSummary = {
+  imported: number;
+  added: number;
+  updated: number;
+  unchanged: number;
+  errors: string[];
+};
+
+export type OpmlDetailedImportSummary = OpmlImportSummary & {
+  updatedFeeds: UpdatedOpmlFeedSummary[];
+};
+
+const XML_NAME_RE = /^[\p{L}_:][\p{L}\p{N}._:-]*/u;
+const PREDEFINED_XML_ENTITIES = new Set(['amp', 'lt', 'gt', 'quot', 'apos']);
+
+function isXmlWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+
+function readXmlName(src: string, pos: number): string {
+  const match = XML_NAME_RE.exec(src.slice(pos));
+  return match ? match[0] : '';
+}
+
+function validateXmlEntityAt(src: string, pos: number): number {
+  const maxEnd = Math.min(src.length, pos + 32);
+  const semi = src.indexOf(';', pos + 1);
+  if (semi === -1 || semi >= maxEnd) {
+    throw new OpmlValidationError(
+      'This file is not valid XML and could not be read as OPML. Re-export your subscriptions as an .opml file from your feed reader and try again.',
+    );
+  }
+  const ref = src.slice(pos + 1, semi);
+  if (/^#x[0-9a-fA-F]+$/.test(ref)) {
+    const cp = Number.parseInt(ref.slice(2), 16);
+    if (cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      throw new OpmlValidationError(
+        'This file is not valid XML and could not be read as OPML. Re-export your subscriptions as an .opml file from your feed reader and try again.',
+      );
+    }
+    return semi + 1;
+  }
+  if (/^#[0-9]+$/.test(ref)) {
+    const cp = Number.parseInt(ref.slice(1), 10);
+    if (cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      throw new OpmlValidationError(
+        'This file is not valid XML and could not be read as OPML. Re-export your subscriptions as an .opml file from your feed reader and try again.',
+      );
+    }
+    return semi + 1;
+  }
+  if (!PREDEFINED_XML_ENTITIES.has(ref)) {
+    throw new OpmlValidationError(
+      'This file is not valid XML and could not be read as OPML. Re-export your subscriptions as an .opml file from your feed reader and try again.',
+    );
+  }
+  return semi + 1;
+}
+
+function skipDoctypeDeclaration(src: string, start: number): number {
+  let pos = start;
+  let bracketDepth = 0;
+  let quote: string | null = null;
+  while (pos < src.length) {
+    const ch = src[pos];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '[') {
+      bracketDepth += 1;
+    } else if (ch === ']') {
+      if (bracketDepth === 0) return -1;
+      bracketDepth -= 1;
+    } else if (ch === '>' && bracketDepth === 0) {
+      return pos + 1;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+function classifyNonOpmlDocument(trimmed: string): void {
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown> | null;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        ((typeof parsed.version === 'string' &&
+          parsed.version.toLowerCase().includes('jsonfeed')) ||
+          Array.isArray(parsed.items))
+      ) {
+        throw new OpmlValidationError(
+          'This file is a single JSON Feed rather than an OPML subscription list. Use Add feed to subscribe to an individual feed URL, or upload an .opml export file.',
+        );
+      }
+    } catch (err) {
+      if (err instanceof OpmlValidationError) throw err;
+    }
+    throw new OpmlValidationError(
+      'This file is JSON, not an OPML XML document. Export an .opml subscription list from your feed reader and try again.',
+    );
+  }
+
+  let pos = 0;
+  while (pos < trimmed.length) {
+    while (pos < trimmed.length && isXmlWhitespace(trimmed[pos])) pos += 1;
+    if (trimmed.startsWith('<?', pos)) {
+      const end = trimmed.indexOf('?>', pos + 2);
+      if (end === -1) break;
+      pos = end + 2;
+      continue;
+    }
+    if (trimmed.startsWith('<!--', pos)) {
+      const end = trimmed.indexOf('-->', pos + 4);
+      if (end === -1) break;
+      pos = end + 3;
+      continue;
+    }
+    if (/^<!doctype\b/i.test(trimmed.slice(pos, pos + 10))) {
+      if (/^<!doctype\s+html\b/i.test(trimmed.slice(pos, pos + 32))) {
+        throw new OpmlValidationError(
+          'This file is an HTML web page, not an OPML subscription list. Export an .opml file from your feed reader, or paste the site URL into Add feed.',
+        );
+      }
+      const nextPos = skipDoctypeDeclaration(trimmed, pos + 9);
+      if (nextPos === -1) break;
+      pos = nextPos;
+      continue;
+    }
+    break;
+  }
+
+  if (trimmed[pos] === '<' && trimmed[pos + 1] !== '/') {
+    const firstTag = readXmlName(trimmed, pos + 1).toLowerCase();
+    if (firstTag === 'html') {
+      throw new OpmlValidationError(
+        'This file is an HTML web page, not an OPML subscription list. Export an .opml file from your feed reader, or paste the site URL into Add feed.',
+      );
+    }
+    if (
+      firstTag === 'rss' ||
+      firstTag === 'feed' ||
+      firstTag === 'rdf' ||
+      firstTag === 'rdf:rdf' ||
+      firstTag === 'channel' ||
+      firstTag.endsWith(':feed') ||
+      firstTag.endsWith(':rss') ||
+      firstTag.endsWith(':rdf')
+    ) {
+      throw new OpmlValidationError(
+        'This file is a single RSS or Atom feed rather than an OPML subscription list. Use Add feed to subscribe to an individual feed URL, or upload an .opml export file.',
+      );
+    }
+  }
+}
+
+function assertWellFormedXml(src: string): string {
+  const malformed = () =>
+    new OpmlValidationError(
+      'This file is not valid XML and could not be read as OPML. Re-export your subscriptions as an .opml file from your feed reader and try again.',
+    );
+
+  const stack: string[] = [];
+  let rootTag: string | null = null;
+  let rootClosed = false;
+  let seenDoctype = false;
+  let i = 0;
+
+  while (i < src.length) {
+    if (src[i] !== '<') {
+      const nextLt = src.indexOf('<', i);
+      const end = nextLt === -1 ? src.length : nextLt;
+      const chunk = src.slice(i, end);
+      if (stack.length === 0) {
+        for (let k = 0; k < chunk.length; k += 1) {
+          if (!isXmlWhitespace(chunk[k])) throw malformed();
+        }
+      } else {
+        if (chunk.includes(']]>')) throw malformed();
+        let cursor = i;
+        while (cursor < end) {
+          const amp = src.indexOf('&', cursor);
+          if (amp === -1 || amp >= end) break;
+          cursor = validateXmlEntityAt(src, amp);
+        }
+      }
+      i = end;
+      continue;
+    }
+
+    if (src.startsWith('<?', i)) {
+      const end = src.indexOf('?>', i + 2);
+      if (end === -1) throw malformed();
+      const target = readXmlName(src, i + 2);
+      if (!target) throw malformed();
+      i = end + 2;
+      continue;
+    }
+
+    if (src.startsWith('<!--', i)) {
+      const end = src.indexOf('-->', i + 4);
+      if (end === -1) throw malformed();
+      if (src.slice(i + 4, end).includes('--')) throw malformed();
+      i = end + 3;
+      continue;
+    }
+
+    if (src.startsWith('<![CDATA[', i)) {
+      if (stack.length === 0) throw malformed();
+      const end = src.indexOf(']]>', i + 9);
+      if (end === -1) throw malformed();
+      i = end + 3;
+      continue;
+    }
+
+    if (/^<!doctype\b/i.test(src.slice(i, i + 10))) {
+      if (rootTag !== null || seenDoctype) throw malformed();
+      const afterDoctype = i + 9;
+      if (afterDoctype >= src.length || !isXmlWhitespace(src[afterDoctype])) {
+        throw malformed();
+      }
+      const nextPos = skipDoctypeDeclaration(src, afterDoctype);
+      if (nextPos === -1) throw malformed();
+      seenDoctype = true;
+      i = nextPos;
+      continue;
+    }
+
+    if (src.startsWith('<!', i)) {
+      throw malformed();
+    }
+
+    if (src.startsWith('</', i)) {
+      if (stack.length === 0) throw malformed();
+      const closeName = readXmlName(src, i + 2);
+      if (!closeName) throw malformed();
+      let pos = i + 2 + closeName.length;
+      while (pos < src.length && isXmlWhitespace(src[pos])) pos += 1;
+      if (src[pos] !== '>') throw malformed();
+      const expected = stack.pop();
+      if (expected !== closeName) throw malformed();
+      if (stack.length === 0) rootClosed = true;
+      i = pos + 1;
+      continue;
+    }
+
+    if (rootClosed) throw malformed();
+    const tagName = readXmlName(src, i + 1);
+    if (!tagName) throw malformed();
+    if (rootTag === null) rootTag = tagName;
+
+    let pos = i + 1 + tagName.length;
+    const seenAttrs = new Set<string>();
+    while (true) {
+      let hadWhitespace = false;
+      while (pos < src.length && isXmlWhitespace(src[pos])) {
+        hadWhitespace = true;
+        pos += 1;
+      }
+      if (pos >= src.length) throw malformed();
+
+      if (src[pos] === '>') {
+        stack.push(tagName);
+        i = pos + 1;
+        break;
+      }
+      if (src[pos] === '/' && src[pos + 1] === '>') {
+        if (stack.length === 0) rootClosed = true;
+        i = pos + 2;
+        break;
+      }
+
+      if (!hadWhitespace) throw malformed();
+      const attrName = readXmlName(src, pos);
+      if (!attrName) throw malformed();
+      if (seenAttrs.has(attrName)) throw malformed();
+      seenAttrs.add(attrName);
+      pos += attrName.length;
+
+      while (pos < src.length && isXmlWhitespace(src[pos])) pos += 1;
+      if (src[pos] !== '=') throw malformed();
+      pos += 1;
+      while (pos < src.length && isXmlWhitespace(src[pos])) pos += 1;
+
+      const quote = src[pos];
+      if (quote !== '"' && quote !== "'") throw malformed();
+      pos += 1;
+
+      while (pos < src.length && src[pos] !== quote) {
+        if (src[pos] === '&') {
+          pos = validateXmlEntityAt(src, pos);
+        } else {
+          pos += 1;
+        }
+      }
+      if (pos >= src.length) throw malformed();
+      pos += 1;
+    }
+  }
+
+  if (!rootTag || stack.length > 0) {
+    throw malformed();
+  }
+  return rootTag;
+}
+
 export function parseOpml(xml: string): OpmlOutline[] {
+  const trimmed = xml.replace(/^\uFEFF/, '').trim();
+  if (!trimmed) {
+    throw new OpmlValidationError(
+      'This OPML file is empty. Export a non-empty .opml subscription list from your feed reader and try again.',
+    );
+  }
+
+  classifyNonOpmlDocument(trimmed);
+  const rootTag = assertWellFormedXml(trimmed);
+  const rootLower = rootTag.toLowerCase();
+  if (rootLower !== 'opml' && rootLower !== 'outline') {
+    throw new OpmlValidationError(
+      'This XML file is not an OPML subscription list (expected an <opml> document). Export an .opml file from your feed reader and try again.',
+    );
+  }
+
   const outlines: OpmlOutline[] = [];
-  const document = new DOMParser().parseFromString(xml, 'text/xml');
+  const document = new DOMParser().parseFromString(
+    trimmed,
+    'text/xml',
+  ) as unknown as Element;
+
+  if (rootLower === 'opml') {
+    const rootElement = Array.from(document.children ?? []).find(
+      (el) => el.localName.toLowerCase() === 'opml',
+    );
+    const hasBody = Boolean(
+      rootElement &&
+      Array.from(rootElement.children).some(
+        (child) => child.localName.toLowerCase() === 'body',
+      ),
+    );
+    if (!hasBody) {
+      throw new OpmlValidationError(
+        'This OPML file is missing a <body> section. Re-export your subscriptions as an .opml file from your feed reader and try again.',
+      );
+    }
+  }
 
   function getAttr(element: Element, name: string): string | undefined {
     for (const attribute of Array.from(element.attributes)) {
@@ -185,7 +545,7 @@ export function parseOpml(xml: string): OpmlOutline[] {
     return undefined;
   }
 
-  function visit(element: Element, inheritedCategory = ''): void {
+  function visit(element: Element, inheritedCategory?: string): void {
     for (const child of Array.from(element.children)) {
       if (child.localName.toLowerCase() !== 'outline') {
         visit(child, inheritedCategory);
@@ -194,8 +554,16 @@ export function parseOpml(xml: string): OpmlOutline[] {
 
       const xmlUrl = getAttr(child, 'xmlUrl');
       const text = getAttr(child, 'text') || getAttr(child, 'title');
-      const category = getAttr(child, 'category') || inheritedCategory;
-      if (xmlUrl) {
+      const rawCategory = getAttr(child, 'category');
+      const category =
+        rawCategory !== undefined ? rawCategory.trim() : inheritedCategory;
+      const hasOutlineChildren = Array.from(child.children).some(
+        (grandChild) => grandChild.localName.toLowerCase() === 'outline',
+      );
+      if (
+        xmlUrl !== undefined &&
+        (xmlUrl.trim() !== '' || !hasOutlineChildren)
+      ) {
         const description = getAttr(child, 'description');
         const fmmIconUrl = getAttr(child, 'fmmIconUrl');
         const fmmUseProxy = getAttr(child, 'fmmUseProxy');
@@ -228,11 +596,17 @@ export function parseOpml(xml: string): OpmlOutline[] {
         });
       }
 
-      visit(child, text || inheritedCategory);
+      visit(child, text?.trim() ? text : inheritedCategory);
     }
   }
 
   visit(document as unknown as Element);
+
+  if (outlines.length === 0 || outlines.every((o) => !o.xmlUrl?.trim())) {
+    throw new OpmlValidationError(
+      'No feed subscriptions were found in this OPML file. Choose an .opml export that contains at least one feed outline, or add a feed URL directly.',
+    );
+  }
 
   return outlines;
 }
@@ -267,20 +641,34 @@ function resolveUpdatedHttpUrl(
   return trimmed === existingUrl ? existingUrl : safe;
 }
 
-export function importOpml(xml: string): {
-  imported: number;
-  errors: string[];
-} {
+export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
   const db = getDb();
   const outlines = parseOpml(xml);
-  const changedFeedIds = new Set<string>();
+  const addedFeedIds = new Set<string>();
+  const updatedFeedIds = new Set<string>();
+  const unchangedFeedIds = new Set<string>();
+  const updatedFeedMap = new Map<string, UpdatedOpmlFeedSummary>();
   let shouldWakePoller = false;
   const errors: string[] = [];
+
+  type OutlineOutcome =
+    | { status: 'skipped'; wakePoller: false }
+    | { status: 'added'; feedId: string; wakePoller: boolean }
+    | {
+        status: 'updated';
+        feedId: string;
+        wakePoller: boolean;
+        updatedFeed: UpdatedOpmlFeedSummary;
+      }
+    | { status: 'unchanged'; feedId: string; wakePoller: false };
+
   const importTx = db.transaction(() => {
     for (const outline of outlines) {
-      if (!outline.xmlUrl) continue;
+      if (outline.xmlUrl === undefined) continue;
+      const rawUrlLabel =
+        outline.xmlUrl.trim() || outline.text || '(missing URL)';
       try {
-        const outcome = db.transaction(() => {
+        const outcome = db.transaction((): OutlineOutcome => {
           const safeUrl = safeHttpUrl(outline.xmlUrl);
           if (!safeUrl) throw new Error('Feed URL must use http or https');
           const feedUrl = normalizeFeedUrl(validatePublicUrl(safeUrl).href);
@@ -309,7 +697,7 @@ export function importOpml(xml: string): {
               )
               .get(existingId) as ExistingOpmlFeedRow | undefined;
             if (!existing) {
-              return { feedId: null, wakePoller: false };
+              return { status: 'skipped', wakePoller: false };
             }
 
             const isFullFmmOutline =
@@ -368,7 +756,12 @@ export function importOpml(xml: string): {
             );
 
             const existingCategory = existing.category ?? '';
-            const nextCategory = outline.category || '';
+            const nextCategory =
+              outline.category !== undefined
+                ? outline.category
+                : isFullFmmOutline
+                  ? ''
+                  : existingCategory;
 
             const existingEnabled = existing.enabled ? 1 : 0;
             const nextEnabled =
@@ -500,7 +893,11 @@ export function importOpml(xml: string): {
             }
 
             if (updates.length === 0) {
-              return { feedId: null, wakePoller: false };
+              return {
+                status: 'unchanged',
+                feedId: existing.id,
+                wakePoller: false,
+              };
             }
 
             const reEnabled = !existingEnabled && Boolean(nextEnabled);
@@ -524,7 +921,11 @@ export function importOpml(xml: string): {
               .prepare(`UPDATE feeds SET ${updates.join(', ')} WHERE id = ?`)
               .run(...values);
             if (!result.changes) {
-              return { feedId: null, wakePoller: false };
+              return {
+                status: 'unchanged',
+                feedId: existing.id,
+                wakePoller: false,
+              };
             }
 
             if (disabledNow) {
@@ -533,13 +934,26 @@ export function importOpml(xml: string): {
               cancelQueuedCrawlWorkForFeeds([existing.id], db);
             }
 
-            const needsPollerWake =
-              (useProxyChanged || reEnabled) && Boolean(nextEnabled);
-            if (needsPollerWake) {
+            let needsPollerWake = false;
+            if (reEnabled && Boolean(nextEnabled)) {
+              reconcileResumedFeeds([existing.id], { now, db });
+              needsPollerWake = true;
+            } else if (useProxyChanged && Boolean(nextEnabled)) {
               enqueueFeedFetch(existing.id, { force: true, now });
+              needsPollerWake = true;
             }
 
-            return { feedId: existing.id, wakePoller: needsPollerWake };
+            return {
+              status: 'updated',
+              feedId: existing.id,
+              wakePoller: needsPollerWake,
+              updatedFeed: {
+                id: existing.id,
+                enabled: Boolean(nextEnabled),
+                title: nextTitle || null,
+                openMode: nextOpenMode,
+              },
+            };
           }
 
           const id = crypto.randomUUID();
@@ -603,22 +1017,58 @@ export function importOpml(xml: string): {
           if (enabled) {
             enqueueFeedFetch(id, { now });
           }
-          return { feedId: id, wakePoller: Boolean(enabled) };
+          return {
+            status: 'added',
+            feedId: id,
+            wakePoller: Boolean(enabled),
+          };
         })();
-        if (outcome.feedId) {
-          changedFeedIds.add(outcome.feedId);
+
+        if (outcome.status === 'added') {
+          addedFeedIds.add(outcome.feedId);
           if (outcome.wakePoller) shouldWakePoller = true;
+        } else if (outcome.status === 'updated') {
+          if (!addedFeedIds.has(outcome.feedId)) {
+            updatedFeedIds.add(outcome.feedId);
+            unchangedFeedIds.delete(outcome.feedId);
+            updatedFeedMap.set(outcome.feedId, outcome.updatedFeed);
+          }
+          if (outcome.wakePoller) shouldWakePoller = true;
+        } else if (outcome.status === 'unchanged') {
+          if (
+            !addedFeedIds.has(outcome.feedId) &&
+            !updatedFeedIds.has(outcome.feedId)
+          ) {
+            unchangedFeedIds.add(outcome.feedId);
+          }
         }
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : 'Unknown error';
-        errors.push(`Error importing ${outline.xmlUrl}: ${message}`);
+        errors.push(`Error importing ${rawUrlLabel}: ${message}`);
       }
     }
   });
   importTx();
   if (shouldWakePoller) wakePoller();
 
-  return { imported: changedFeedIds.size, errors };
+  const added = addedFeedIds.size;
+  const updated = updatedFeedIds.size;
+  const unchanged = unchangedFeedIds.size;
+
+  return {
+    imported: added + updated,
+    added,
+    updated,
+    unchanged,
+    errors,
+    updatedFeeds: [...updatedFeedMap.values()],
+  };
+}
+
+export function importOpml(xml: string): OpmlImportSummary {
+  const { imported, added, updated, unchanged, errors } =
+    importOpmlDetailed(xml);
+  return { imported, added, updated, unchanged, errors };
 }
 
 function safeHttpUrl(value: unknown): string | null {

@@ -3,10 +3,11 @@
   import { tick } from 'svelte';
   import { enhance } from '$app/forms';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
+  import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { importOpmlWithToasts } from '#lib/feeds.ts';
+  import { importOpmlWithToasts, type OpmlImportResult } from '#lib/feeds.ts';
 
   let { data, form } = $props();
   let rankingProvider = $state<'jev' | 'subq'>('jev');
@@ -69,12 +70,51 @@
   }
 
   let importingOpml = $state(false);
+  let dataPrivacyOpen = $state(false);
+  let opmlImportResult = $state<OpmlImportResult | null>(null);
+  let opmlImportError = $state('');
+  let opmlErrorsOpen = $state(false);
+  let opmlErrorsDetailsEl = $state<HTMLDetailsElement | null>(null);
+
+  function dismissOpmlSummary() {
+    opmlImportResult = null;
+    opmlImportError = '';
+    opmlErrorsOpen = false;
+  }
 
   function importOpml() {
     importOpmlWithToasts({
+      userScope: String(data.userId || 'admin'),
       isBusy: () => importingOpml,
       setBusy: (busy) => {
         importingOpml = busy;
+      },
+      onStart: () => {
+        opmlImportResult = null;
+        opmlImportError = '';
+        opmlErrorsOpen = false;
+      },
+      onError: (message) => {
+        dataPrivacyOpen = true;
+        opmlImportError = message;
+      },
+      onResult: (result) => {
+        dataPrivacyOpen = true;
+        opmlImportResult = result;
+        opmlErrorsOpen =
+          result.added + result.updated === 0 && result.errors.length > 0;
+      },
+      onInspectErrors: async () => {
+        dataPrivacyOpen = true;
+        opmlErrorsOpen = true;
+        await tick();
+        opmlErrorsDetailsEl?.scrollIntoView?.({
+          behavior: 'smooth',
+          block: 'nearest',
+        });
+        (
+          opmlErrorsDetailsEl?.querySelector('summary') as HTMLElement | null
+        )?.focus();
       },
       onImported: refreshAll,
     });
@@ -397,7 +437,11 @@
     </div>
   </details>
 
-  <details class="glass-card p-5" in:fly={{ y: 12, duration: 300, delay: 140 }}>
+  <details
+    bind:open={dataPrivacyOpen}
+    class="glass-card p-5"
+    in:fly={{ y: 12, duration: 300, delay: 140 }}
+  >
     <summary
       class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-4"
     >
@@ -505,6 +549,13 @@
             Export OPML
           </a>
         </div>
+        <OpmlImportSummary
+          result={opmlImportResult}
+          errorMessage={opmlImportError}
+          bind:errorsOpen={opmlErrorsOpen}
+          bind:detailsEl={opmlErrorsDetailsEl}
+          onDismiss={dismissOpmlSummary}
+        />
       </section>
     </div>
   </details>

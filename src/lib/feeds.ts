@@ -1,6 +1,10 @@
-import { addToast } from '#lib/stores/toast.svelte.ts';
+import { addToast, type ToastAction } from '#lib/stores/toast.svelte.ts';
 import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
+import {
+  reconcileCachedFeed,
+  refreshOfflineArticleBodies,
+} from '#lib/offline/index.ts';
 
 let syncRequest: Promise<boolean> | null = null;
 let lastSilentSyncAt = 0;
@@ -20,9 +24,20 @@ function prefersReducedNetworkActivity() {
   return connection?.saveData === true;
 }
 
+export type UpdatedOpmlFeed = {
+  id: string;
+  enabled: boolean;
+  title: string | null;
+  openMode: string | null;
+};
+
 export type OpmlImportResult = {
   imported: number;
+  added: number;
+  updated: number;
+  unchanged: number;
   errors: string[];
+  updatedFeeds?: UpdatedOpmlFeed[];
 };
 
 export type OpmlImportOptions = {
@@ -35,10 +50,99 @@ export type OpmlImportOptions = {
 };
 
 export type OpmlToastImportOptions = {
+  userScope?: string;
   isBusy?: () => boolean;
   setBusy?: (busy: boolean) => void;
+  onStart?: () => void;
+  onResult?: (result: OpmlImportResult) => void | Promise<void>;
+  onError?: (message: string) => void | Promise<void>;
+  onInspectErrors?: () => void | Promise<void>;
   onImported?: (result: OpmlImportResult) => void | Promise<void>;
 };
+
+function toNonNegativeInt(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0
+    ? value
+    : 0;
+}
+
+function parseUpdatedFeeds(raw: unknown): UpdatedOpmlFeed[] {
+  if (!Array.isArray(raw)) return [];
+  const parsed: UpdatedOpmlFeed[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const candidate = entry as {
+      id?: unknown;
+      enabled?: unknown;
+      title?: unknown;
+      openMode?: unknown;
+    };
+    if (typeof candidate.id !== 'string' || !candidate.id) continue;
+    parsed.push({
+      id: candidate.id,
+      enabled: Boolean(candidate.enabled),
+      title: typeof candidate.title === 'string' ? candidate.title : null,
+      openMode:
+        typeof candidate.openMode === 'string' ? candidate.openMode : null,
+    });
+  }
+  return parsed;
+}
+
+export function formatOpmlImportSummary(result: OpmlImportResult): {
+  message: string;
+  tone: 'success' | 'warning' | 'error' | 'info';
+} {
+  const failedCount = result.errors.length;
+  const changedCount = result.added + result.updated;
+  const countsParts = [
+    `${result.added} added`,
+    `${result.updated} updated`,
+    `${result.unchanged} unchanged`,
+    ...(failedCount > 0 ? [`${failedCount} failed`] : []),
+  ];
+  const countsSummary = countsParts.join(', ');
+
+  if (failedCount > 0 && changedCount > 0) {
+    return {
+      message: `OPML import partially succeeded: ${countsSummary}.`,
+      tone: 'warning',
+    };
+  }
+  if (failedCount > 0) {
+    return {
+      message: `OPML import failed: ${countsSummary}.`,
+      tone: 'error',
+    };
+  }
+  if (changedCount > 0) {
+    return {
+      message: `OPML imported: ${countsSummary}.`,
+      tone: 'success',
+    };
+  }
+  return {
+    message: `No changes needed: ${countsSummary}.`,
+    tone: 'info',
+  };
+}
+
+export async function reconcileOpmlOfflineCache(
+  userScope: string | undefined,
+  result: OpmlImportResult,
+): Promise<void> {
+  if (result.added + result.updated <= 0 && result.imported <= 0) return;
+  const scope = userScope?.trim() || 'admin';
+  for (const feed of result.updatedFeeds ?? []) {
+    await reconcileCachedFeed(scope, feed.id, {
+      type: 'update',
+      enabled: feed.enabled,
+      title: feed.title,
+      openMode: feed.openMode,
+    }).catch(() => undefined);
+  }
+  await refreshOfflineArticleBodies(scope).catch(() => false);
+}
 
 export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
   if (typeof document === 'undefined' || options.isBusy?.()) return;
@@ -83,25 +187,43 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
 
       const raw = (await response.json()) as {
         imported?: unknown;
+        added?: unknown;
+        updated?: unknown;
+        unchanged?: unknown;
         errors?: unknown;
+        updatedFeeds?: unknown;
       } | null;
       if (!raw || typeof raw !== 'object') {
         throw new Error('Invalid OPML import response');
       }
 
+      const hasStructuredCounts =
+        raw.added !== undefined ||
+        raw.updated !== undefined ||
+        raw.unchanged !== undefined;
+      const rawImported = toNonNegativeInt(raw.imported);
+      const added = hasStructuredCounts
+        ? toNonNegativeInt(raw.added)
+        : rawImported;
+      const updated = toNonNegativeInt(raw.updated);
+      const unchanged = toNonNegativeInt(raw.unchanged);
       const imported =
-        typeof raw.imported === 'number' &&
-        Number.isInteger(raw.imported) &&
-        raw.imported > 0
-          ? raw.imported
-          : 0;
+        raw.imported !== undefined ? rawImported : added + updated;
       const errors = Array.isArray(raw.errors)
         ? raw.errors.filter(
             (message): message is string => typeof message === 'string',
           )
         : [];
+      const updatedFeeds = parseUpdatedFeeds(raw.updatedFeeds);
 
-      await options.onSuccess?.({ imported, errors });
+      await options.onSuccess?.({
+        imported,
+        added,
+        updated,
+        unchanged,
+        errors,
+        ...(updatedFeeds.length > 0 ? { updatedFeeds } : {}),
+      });
     } catch (error) {
       await options.onNetworkError?.(error);
     } finally {
@@ -119,28 +241,32 @@ export function importOpmlWithToasts(
   openOpmlImportPicker({
     isBusy: options.isBusy,
     setBusy: options.setBusy,
-    onHttpError: (message) => {
-      addToast(message || 'Could not import OPML.', 'error');
+    onStart: options.onStart,
+    onHttpError: async (message) => {
+      const resolved = message || 'Could not import OPML.';
+      await options.onError?.(resolved);
+      addToast(resolved, 'error');
     },
-    onNetworkError: () => {
-      addToast('Could not import OPML. Please try again.', 'error');
+    onNetworkError: async () => {
+      const resolved = 'Could not import OPML. Please try again.';
+      await options.onError?.(resolved);
+      addToast(resolved, 'error');
     },
     onSuccess: async (result) => {
-      const importedMessage =
-        result.imported > 0
-          ? `Imported ${result.imported} feed${result.imported === 1 ? '' : 's'}.`
-          : 'No new feeds were imported.';
+      await options.onResult?.(result);
 
-      if (result.errors.length > 0) {
-        addToast(
-          `${importedMessage} ${result.errors[0]}`,
-          result.imported > 0 ? 'warning' : 'error',
-        );
-      } else {
-        addToast(importedMessage, result.imported > 0 ? 'success' : 'info');
-      }
+      const summary = formatOpmlImportSummary(result);
+      const action: ToastAction | undefined =
+        result.errors.length > 0 && options.onInspectErrors
+          ? {
+              label: 'View errors',
+              run: options.onInspectErrors,
+            }
+          : undefined;
+      addToast(summary.message, summary.tone, 3000, action);
 
-      if (result.imported > 0) {
+      if (result.added + result.updated > 0 || result.imported > 0) {
+        await reconcileOpmlOfflineCache(options.userScope, result);
         await options.onImported?.(result);
       }
     },

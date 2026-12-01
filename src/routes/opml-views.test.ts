@@ -1,0 +1,617 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+import { parseHTML } from 'linkedom';
+import { compile, preprocess } from 'svelte/compiler';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import type { OpmlImportResult } from '#lib/feeds.ts';
+
+type OpmlViewsMocks = {
+  refreshAll: ReturnType<typeof vi.fn>;
+  goto: ReturnType<typeof vi.fn>;
+  fetchWithCsrf: ReturnType<typeof vi.fn>;
+  importOpmlWithToasts: ReturnType<typeof vi.fn>;
+  openOpmlImportPicker: ReturnType<typeof vi.fn>;
+  reconcileOpmlOfflineCache: ReturnType<typeof vi.fn>;
+  pageData: Record<string, unknown>;
+};
+
+declare global {
+  var __opmlViewsTestMocks: OpmlViewsMocks | undefined;
+}
+
+interface ViewsBundleModule {
+  mount: (
+    component: unknown,
+    options: { target: Element; props?: Record<string, unknown> },
+  ) => Record<string, unknown>;
+  unmount: (component: Record<string, unknown>) => Promise<void> | void;
+  flushSync: (fn?: () => void) => void;
+  tick: () => Promise<void>;
+  SettingsPage: unknown;
+  OnboardingPage: unknown;
+}
+
+const GLOBAL_DOM_KEYS = [
+  'window',
+  'document',
+  'Element',
+  'HTMLElement',
+  'HTMLMediaElement',
+  'SVGElement',
+  'Node',
+  'Text',
+  'Comment',
+  'DocumentFragment',
+  'Event',
+  'CustomEvent',
+  'MutationObserver',
+  'localStorage',
+  'getComputedStyle',
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
+] as const;
+
+function installLinkedomDom() {
+  const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
+  for (const key of GLOBAL_DOM_KEYS) {
+    savedDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  }
+
+  const parsed = parseHTML(
+    '<!doctype html><html><head></head><body><div id="app"></div></body></html>',
+  );
+  const { window, document, Event, CustomEvent } = parsed;
+  let activeEl: Element | null = document.body;
+
+  Object.defineProperty(document, 'activeElement', {
+    configurable: true,
+    get() {
+      return activeEl;
+    },
+  });
+
+  const setActiveEl = (el: Element | null) => {
+    activeEl = el;
+  };
+
+  window.HTMLElement.prototype.focus = function (this: HTMLElement) {
+    if (!this.isConnected || this.hasAttribute('disabled')) return;
+    setActiveEl(this);
+  };
+
+  if (window.HTMLSelectElement?.prototype) {
+    Object.defineProperty(window.HTMLSelectElement.prototype, 'value', {
+      configurable: true,
+      get(this: HTMLSelectElement) {
+        return this.getAttribute('value') ?? '';
+      },
+      set(this: HTMLSelectElement, next: string) {
+        this.setAttribute('value', String(next ?? ''));
+      },
+    });
+  }
+
+  Object.defineProperty(window.Node.prototype, 'firstChild', {
+    configurable: true,
+    get(this: { childNodes?: unknown[] } | null) {
+      return this?.childNodes?.[0] ?? null;
+    },
+  });
+  Object.defineProperty(window.Node.prototype, 'nextSibling', {
+    configurable: true,
+    get(this: { parentNode?: { childNodes: unknown[] } | null } | null) {
+      const parent = this?.parentNode;
+      if (!parent) return null;
+      const siblings = parent.childNodes;
+      const index = siblings.indexOf(this);
+      return index >= 0 ? (siblings[index + 1] ?? null) : null;
+    },
+  });
+
+  const eventTargetProto = Object.getPrototypeOf(window.Node.prototype) as {
+    addEventListener: (
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | AddEventListenerOptions,
+    ) => void;
+    removeEventListener: (
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | EventListenerOptions,
+    ) => void;
+  };
+  const origAdd = eventTargetProto.addEventListener;
+  const origRemove = eventTargetProto.removeEventListener;
+  const listenerMap = new WeakMap<
+    EventListener,
+    WeakMap<object, EventListener>
+  >();
+
+  eventTargetProto.addEventListener = function (
+    this: object,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions,
+  ) {
+    if (typeof listener !== 'function') {
+      return origAdd.call(this, type, listener, options);
+    }
+    let byTarget = listenerMap.get(listener);
+    if (!byTarget) {
+      byTarget = new WeakMap();
+      listenerMap.set(listener, byTarget);
+    }
+    let wrapped = byTarget.get(this);
+    if (!wrapped) {
+      wrapped = (ev: Event) => listener.call(this, ev);
+      byTarget.set(this, wrapped);
+    }
+    const capture =
+      typeof options === 'object' ? Boolean(options?.capture) : options;
+    return origAdd.call(this, type, wrapped, capture);
+  };
+
+  eventTargetProto.removeEventListener = function (
+    this: object,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | EventListenerOptions,
+  ) {
+    const wrapped =
+      typeof listener === 'function'
+        ? (listenerMap.get(listener)?.get(this) ?? listener)
+        : listener;
+    const capture =
+      typeof options === 'object' ? Boolean(options?.capture) : options;
+    return origRemove.call(this, type, wrapped, capture);
+  };
+
+  const storage = new Map<string, string>();
+  const localStorageStub = {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      storage.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      storage.delete(key);
+    },
+  };
+
+  const computedStyleStub = () => ({
+    getPropertyValue: () => '',
+    opacity: '1',
+    transform: 'none',
+  });
+  (
+    window as unknown as { getComputedStyle: typeof computedStyleStub }
+  ).getComputedStyle = computedStyleStub;
+  (
+    window.Element.prototype as unknown as {
+      animate?: () => {
+        cancel: () => void;
+        finish: () => void;
+        onfinish: null;
+        finished: Promise<void>;
+      };
+      scrollIntoView?: () => void;
+    }
+  ).animate ??= () => ({
+    cancel() {},
+    finish() {},
+    onfinish: null,
+    finished: Promise.resolve(),
+  });
+  (
+    window.Element.prototype as unknown as { scrollIntoView?: () => void }
+  ).scrollIntoView ??= () => {};
+
+  Object.assign(globalThis, {
+    window,
+    document,
+    Element: window.Element,
+    HTMLElement: window.HTMLElement,
+    HTMLMediaElement:
+      (window as unknown as { HTMLMediaElement?: unknown }).HTMLMediaElement ??
+      class HTMLMediaElement {},
+    SVGElement: window.SVGElement,
+    Node: window.Node,
+    Text: window.Text,
+    Comment: window.Comment,
+    DocumentFragment: window.DocumentFragment,
+    Event,
+    CustomEvent,
+    MutationObserver: parsed.MutationObserver,
+    localStorage: localStorageStub,
+    getComputedStyle: computedStyleStub,
+    requestAnimationFrame: (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) =>
+      clearTimeout(id),
+  });
+
+  const target = document.getElementById('app') as unknown as HTMLElement;
+
+  return {
+    document: document as unknown as Document,
+    target,
+    restore() {
+      for (const key of GLOBAL_DOM_KEYS) {
+        const desc = savedDescriptors.get(key);
+        if (desc) {
+          Object.defineProperty(globalThis, key, desc);
+        } else {
+          Reflect.deleteProperty(globalThis, key);
+        }
+      }
+    },
+  };
+}
+
+describe('OPML structured summary and full error disclosure across /settings and /onboarding', () => {
+  let tempDir = '';
+  let bundlePath = '';
+  let bundleMod: ViewsBundleModule | null = null;
+  let mocks: OpmlViewsMocks;
+  const cleanupFns: Array<() => Promise<void> | void> = [];
+
+  beforeAll(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'fmm-opml-views-test-'));
+    bundlePath = join(tempDir, 'opml-views-bundle.mjs');
+    const settingsPath = resolve(
+      process.cwd(),
+      'src/routes/settings/+page.svelte',
+    );
+    const onboardingPath = resolve(
+      process.cwd(),
+      'src/routes/onboarding/+page.svelte',
+    );
+
+    const wrapperSource = `
+      import { mount, unmount, flushSync, tick } from 'svelte';
+      import SettingsPage from ${JSON.stringify(settingsPath)};
+      import OnboardingPage from ${JSON.stringify(onboardingPath)};
+      export { mount, unmount, flushSync, tick, SettingsPage, OnboardingPage };
+    `;
+
+    const result = await build({
+      stdin: {
+        contents: wrapperSource,
+        resolveDir: process.cwd(),
+        loader: 'ts',
+      },
+      bundle: true,
+      write: false,
+      format: 'esm',
+      platform: 'browser',
+      conditions: ['browser', 'svelte'],
+      plugins: [
+        {
+          name: 'sveltekit-and-feeds-stubs',
+          setup(builder) {
+            builder.onResolve(
+              {
+                filter:
+                  /^(\$app\/(navigation|forms|state)|#lib\/feeds\.ts|#lib\/client\/csrf\.ts|#lib\/stores\/toast\.svelte\.ts|#lib\/components\/ThemeChooser\.svelte)$/,
+              },
+              (args) => ({
+                path: args.path,
+                namespace: 'opml-test-stub',
+              }),
+            );
+            builder.onLoad(
+              { filter: /.*/, namespace: 'opml-test-stub' },
+              (args) => {
+                if (args.path === '$app/navigation') {
+                  return {
+                    contents: `
+                      export const refreshAll = (...a) => globalThis.__opmlViewsTestMocks.refreshAll(...a);
+                      export const goto = (...a) => globalThis.__opmlViewsTestMocks.goto(...a);
+                    `,
+                    loader: 'js',
+                  };
+                }
+                if (args.path === '$app/forms') {
+                  return {
+                    contents: `export const enhance = () => ({ destroy() {} });`,
+                    loader: 'js',
+                  };
+                }
+                if (args.path === '$app/state') {
+                  return {
+                    contents: `
+                      export const page = {
+                        get data() {
+                          return globalThis.__opmlViewsTestMocks.pageData;
+                        }
+                      };
+                    `,
+                    loader: 'js',
+                  };
+                }
+                if (args.path === '#lib/client/csrf.ts') {
+                  return {
+                    contents: `export const fetchWithCsrf = (...a) => globalThis.__opmlViewsTestMocks.fetchWithCsrf(...a);`,
+                    loader: 'js',
+                  };
+                }
+                if (args.path === '#lib/stores/toast.svelte.ts') {
+                  return {
+                    contents: `export const addToast = () => {};`,
+                    loader: 'js',
+                  };
+                }
+                if (args.path === '#lib/feeds.ts') {
+                  return {
+                    contents: `
+                      export const importOpmlWithToasts = (...a) => globalThis.__opmlViewsTestMocks.importOpmlWithToasts(...a);
+                      export const openOpmlImportPicker = (...a) => globalThis.__opmlViewsTestMocks.openOpmlImportPicker(...a);
+                      export const reconcileOpmlOfflineCache = (...a) => globalThis.__opmlViewsTestMocks.reconcileOpmlOfflineCache(...a);
+                    `,
+                    loader: 'js',
+                  };
+                }
+                return {
+                  contents: `export default function ThemeChooserStub() {}`,
+                  loader: 'js',
+                };
+              },
+            );
+            builder.onLoad({ filter: /\.svelte$/ }, async (args) => {
+              const source = readFileSync(args.path, 'utf8');
+              const preprocessed = await preprocess(source, vitePreprocess(), {
+                filename: args.path,
+              });
+              const compiled = compile(preprocessed.code, {
+                filename: args.path,
+                generate: 'client',
+                css: 'injected',
+              });
+              return {
+                contents: compiled.js.code.replaceAll('<!>', '<!---->'),
+                loader: 'js',
+              };
+            });
+          },
+        },
+      ],
+    });
+
+    writeFileSync(bundlePath, result.outputFiles[0].text, 'utf8');
+  });
+
+  beforeEach(() => {
+    mocks = {
+      refreshAll: vi.fn().mockResolvedValue(undefined),
+      goto: vi.fn().mockResolvedValue(undefined),
+      fetchWithCsrf: vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ success: true }),
+      }),
+      importOpmlWithToasts: vi.fn(),
+      openOpmlImportPicker: vi.fn(),
+      reconcileOpmlOfflineCache: vi.fn().mockResolvedValue(undefined),
+      pageData: { feedCategories: ['Tech'], userId: 'admin' },
+    };
+    globalThis.__opmlViewsTestMocks = mocks;
+  });
+
+  afterEach(async () => {
+    while (cleanupFns.length > 0) {
+      const fn = cleanupFns.pop();
+      await fn?.();
+    }
+    vi.unstubAllGlobals();
+  });
+
+  afterAll(() => {
+    globalThis.__opmlViewsTestMocks = undefined;
+    if (tempDir) {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  async function ensureBundleLoaded(): Promise<ViewsBundleModule> {
+    if (!bundleMod) {
+      bundleMod = (await import(
+        pathToFileURL(bundlePath).href
+      )) as ViewsBundleModule;
+    }
+    return bundleMod;
+  }
+
+  async function flushUi(mod: ViewsBundleModule) {
+    mod.flushSync();
+    for (let i = 0; i < 4; i++) {
+      await mod.tick();
+      await Promise.resolve();
+    }
+    mod.flushSync();
+  }
+
+  it('shows structured counts, untruncated error disclosure, and offline refresh wiring on /settings', async () => {
+    const dom = installLinkedomDom();
+    cleanupFns.push(() => dom.restore());
+    const mod = await ensureBundleLoaded();
+
+    const instance = mod.mount(mod.SettingsPage, {
+      target: dom.target,
+      props: {
+        data: {
+          userId: 'admin',
+          pollInterval: 30,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+        },
+        form: null,
+      },
+    });
+    cleanupFns.push(() => mod.unmount(instance));
+    await flushUi(mod);
+
+    const importBtn = Array.from(dom.target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import OPML',
+    );
+    expect(importBtn).toBeDefined();
+    importBtn!.click();
+    await flushUi(mod);
+
+    expect(mocks.importOpmlWithToasts).toHaveBeenCalledTimes(1);
+    const opts = mocks.importOpmlWithToasts.mock.calls[0]?.[0] as {
+      userScope?: string;
+      onStart?: () => void;
+      onResult?: (res: OpmlImportResult) => void;
+      onError?: (msg: string) => void;
+      onInspectErrors?: () => Promise<void>;
+      onImported?: (res: OpmlImportResult) => Promise<void>;
+    };
+    expect(opts.userScope).toBe('admin');
+
+    const errors = [
+      'Error importing https://err-1.example/rss: Feed URL must use http or https',
+      'Error importing http://10.0.0.1/rss: Blocked private IP',
+      'Error importing https://err-3.example/rss: Malformed URL',
+    ];
+    const summaryResult: OpmlImportResult = {
+      imported: 4,
+      added: 3,
+      updated: 1,
+      unchanged: 2,
+      errors,
+    };
+    opts.onStart?.();
+    opts.onResult?.(summaryResult);
+    await opts.onImported?.(summaryResult);
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+    await flushUi(mod);
+
+    expect(dom.target.textContent).toContain('3 added');
+    expect(dom.target.textContent).toContain('1 updated');
+    expect(dom.target.textContent).toContain('2 unchanged');
+    expect(dom.target.textContent).toContain('3 failed');
+
+    const opmlSection = dom.target.querySelector(
+      'section[aria-labelledby="opml-heading"]',
+    );
+    const errorDetails = opmlSection?.querySelector(
+      'details',
+    ) as HTMLDetailsElement | null;
+    expect(errorDetails).not.toBeNull();
+    expect(errorDetails?.textContent).toContain(
+      '3 failed subscriptions — view error details',
+    );
+    expect(
+      Array.from(errorDetails!.querySelectorAll('li')).map((el) =>
+        el.textContent?.trim(),
+      ),
+    ).toEqual(errors);
+
+    await opts.onInspectErrors?.();
+    await flushUi(mod);
+    expect(
+      Boolean(errorDetails?.open || errorDetails?.hasAttribute('open')),
+    ).toBe(true);
+    expect(dom.document.activeElement).toBe(
+      errorDetails?.querySelector('summary'),
+    );
+  });
+
+  it('shows validation errors, partial import structured counts, untruncated error disclosure, and offline cache sync on /onboarding', async () => {
+    const dom = installLinkedomDom();
+    cleanupFns.push(() => dom.restore());
+    const mod = await ensureBundleLoaded();
+
+    const instance = mod.mount(mod.OnboardingPage, {
+      target: dom.target,
+    });
+    cleanupFns.push(() => mod.unmount(instance));
+    await flushUi(mod);
+
+    const findImportButton = () =>
+      Array.from(dom.target.querySelectorAll('button')).find(
+        (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import OPML',
+      );
+
+    // 1. Invalid upload surfaces actionable HTTP 400 error on Step 1 instead of empty info state
+    findImportButton()!.click();
+    await flushUi(mod);
+    const firstCall = mocks.openOpmlImportPicker.mock.calls[0]?.[0] as {
+      onStart?: () => void;
+      onHttpError?: (msg?: string) => void;
+      onSuccess?: (res: OpmlImportResult) => Promise<void>;
+    };
+    firstCall.onStart?.();
+    firstCall.onHttpError?.(
+      'This file is an HTML web page, not an OPML subscription list. Export an .opml file from your feed reader, or paste the site URL into Add feed.',
+    );
+    await flushUi(mod);
+    expect(dom.target.textContent).toContain('Step 1 of 2');
+    expect(
+      dom.target.querySelector('#opml-error')?.textContent?.trim(),
+    ).toContain('HTML web page, not an OPML subscription list');
+
+    // 2. Partial import with added + updated + unchanged + multiple errors reconciles offline cache, advances to Step 2, and renders every error in a disclosure panel
+    findImportButton()!.click();
+    await flushUi(mod);
+    const secondCall = mocks.openOpmlImportPicker.mock.calls[1]?.[0] as {
+      onStart?: () => void;
+      onSuccess?: (res: OpmlImportResult) => Promise<void>;
+    };
+    const partialResult: OpmlImportResult = {
+      imported: 3,
+      added: 2,
+      updated: 1,
+      unchanged: 5,
+      errors: [
+        'Error importing ftp://legacy.example/feed: Feed URL must use http or https',
+        'Error importing http://192.168.1.10/rss: Blocked private address',
+      ],
+      updatedFeeds: [
+        {
+          id: 'updated-1',
+          enabled: true,
+          title: 'Updated Feed',
+          openMode: 'app',
+        },
+      ],
+    };
+    secondCall.onStart?.();
+    await secondCall.onSuccess?.(partialResult);
+    await flushUi(mod);
+
+    expect(mocks.reconcileOpmlOfflineCache).toHaveBeenCalledWith(
+      'admin',
+      partialResult,
+    );
+    expect(dom.target.textContent).toContain('Step 2 of 2');
+    expect(dom.target.textContent).toContain('2 added');
+    expect(dom.target.textContent).toContain('1 updated');
+    expect(dom.target.textContent).toContain('5 unchanged');
+    expect(dom.target.textContent).toContain('2 failed');
+
+    const detailsEl = dom.target.querySelector('details');
+    expect(detailsEl).not.toBeNull();
+    expect(detailsEl?.textContent).toContain(
+      '2 failed subscriptions — view error details',
+    );
+    expect(
+      Array.from(detailsEl!.querySelectorAll('li')).map((li) =>
+        li.textContent?.trim(),
+      ),
+    ).toEqual(partialResult.errors);
+  });
+});
