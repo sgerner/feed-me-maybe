@@ -141,4 +141,114 @@ describe('poller scheduling and startup reclaim', () => {
     await vi.advanceTimersByTimeAsync(2 * 60_000);
     expect(fetched).toEqual(['feed-2m']);
   });
+
+  it('refills unread AI backlog in bounded 25-item waves across poll cycles and skips read unsaved items', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const processor = await import('#lib/server/ai/processor.ts');
+    const { getNextQueuedJobAt } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const { pollFeeds } = await import('./poller');
+    const db = getDb();
+    const now = Date.now();
+    const prevSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    const processSpy = vi
+      .spyOn(processor, 'processArticle')
+      .mockImplementation(async (articleId: string) => {
+        const activeCount = db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+          )
+          .pluck()
+          .get() as number;
+        expect(activeCount).toBeLessThanOrEqual(25);
+        db.prepare(
+          `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
+           VALUES (?, ?, 'ready', ?, ?)`,
+        ).run(`meta-${articleId}`, articleId, now, now);
+      });
+
+    try {
+      const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'poller-ai-cfg',
+        'test-provider',
+        'test-model',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, poll_interval_mins, last_fetch_at, created_at, updated_at) VALUES (?, ?, 1, 60, ?, ?, ?)',
+      ).run('feed-waves', 'https://waves.example/rss', now, now, now);
+
+      const ins = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-waves', ?, ?, 'Summary body', '<p>Summary body</p>', ?, ?, ?, ?, ?)`,
+      );
+      db.transaction(() => {
+        // 50 unread stories + 10 read+saved stories = 60 eligible stories across 3 waves (25 + 25 + 10)
+        for (let i = 0; i < 60; i += 1) {
+          const isSavedArchive = i >= 50;
+          ins.run(
+            `elig-${i}`,
+            `https://waves.example/e-${i}`,
+            `Eligible ${i}`,
+            isSavedArchive ? 1 : 0,
+            isSavedArchive ? 1 : 0,
+            now - i,
+            now,
+            now,
+          );
+        }
+        // 20 read unsaved archive stories = must never be queued
+        for (let i = 0; i < 20; i += 1) {
+          ins.run(
+            `read-arch-${i}`,
+            `https://waves.example/r-${i}`,
+            `Read Archive ${i}`,
+            1,
+            0,
+            now - 100 - i,
+            now,
+            now,
+          );
+        }
+      })();
+
+      const resumed = reconcileResumedFeeds(['feed-waves'], {
+        now,
+        enqueueFetch: false,
+      });
+      expect(resumed.aiJobsQueued).toBe(25);
+
+      for (let cycle = 0; cycle < 6; cycle += 1) {
+        await pollFeeds(now + cycle * 1_000);
+      }
+
+      expect(processSpy).toHaveBeenCalledTimes(60);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id LIKE 'read-arch-%'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+      // Once all 60 eligible items are enriched, no immediate AI jobs remain queued
+      expect(getNextQueuedJobAt(now + 10_000)).toBe(now + 60 * 60_000);
+    } finally {
+      processSpy.mockRestore();
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
+    }
+  });
 });

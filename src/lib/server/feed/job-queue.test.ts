@@ -2336,4 +2336,146 @@ describe('feed job queue', () => {
       'job-completed-newest',
     );
   });
+
+  it('defers jev_process behind active ai_process in worker claims and schedule queries until AI finishes or is disabled', async () => {
+    const {
+      enqueueAiProcess,
+      enqueueJevProcess,
+      getJob,
+      getNextQueuedJobAt,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 130_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-ai-hold', 'https://ai-hold.example/rss', 'AI Hold', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-ai-hold', 'feed-ai-hold', 'https://ai-hold.example/1', 'Held Story', 'Summary text', '<p>Summary text</p>', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const events: string[] = [];
+    aiMocks.processArticle.mockImplementation(async (articleId?: string) => {
+      events.push(`ai:${articleId}`);
+    });
+    jevMocks.processJevArticle.mockImplementation(
+      async (articleId?: string) => {
+        events.push(`jev:${articleId}`);
+        if (articleId) {
+          db.prepare('UPDATE articles SET jev_score = 0.8 WHERE id = ?').run(
+            articleId,
+          );
+        }
+      },
+    );
+
+    const aiJob = enqueueAiProcess('art-ai-hold', {
+      feedId: 'feed-ai-hold',
+      now,
+    })!;
+    const jevJob = enqueueJevProcess('art-ai-hold', {
+      feedId: 'feed-ai-hold',
+      feedback: true,
+      now,
+    })!;
+
+    // Even though feedback jev_process has equal/higher priority, it waits for ai_process
+    await runDueJobs({ now: now + 10, maxJobs: 4 });
+    expect(getJob(aiJob.id)?.status).toBe('completed');
+    expect(getJob(jevJob.id)?.status).toBe('completed');
+    expect(events).toEqual(['ai:art-ai-hold', 'jev:art-ai-hold']);
+
+    // When ai_process hits a 429 cooldown, queued jev_process for the same article stays deferred and getNextQueuedJobAt reflects retryAt
+    events.length = 0;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-ai-release', 'feed-ai-hold', 'https://ai-hold.example/2', 'Release Story', 'Summary text', '<p>Summary text</p>', ?, ?, ?)`,
+    ).run(now + 20, now + 20, now + 20);
+    const retryAt = now + 120_000;
+    aiMocks.processArticle.mockRejectedValueOnce(
+      new ProviderHttpError('Rate limited', 429, retryAt),
+    );
+    const aiRetry = enqueueAiProcess('art-ai-release', {
+      feedId: 'feed-ai-hold',
+      now: now + 20,
+    })!;
+    const jevHeld = enqueueJevProcess('art-ai-release', {
+      feedId: 'feed-ai-hold',
+      feedback: true,
+      now: now + 20,
+    })!;
+
+    await runDueJobs({ now: now + 30, maxJobs: 4 });
+    expect(getJob(aiRetry.id)?.status).toBe('queued');
+    expect(getJob(jevHeld.id)?.status).toBe('queued');
+    expect(jevMocks.processJevArticle).toHaveBeenCalledTimes(1);
+    expect(getNextQueuedJobAt(now + 30)).toBe(retryAt);
+
+    // Turning AI off releases the active ai_process hold immediately so jev_process runs
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ai_enabled', 'false', ?)
+       ON CONFLICT(key) DO UPDATE SET value = 'false', updated_at = excluded.updated_at`,
+    ).run(now + 40);
+    expect(getNextQueuedJobAt(now + 40)).toBe(now + 20);
+    await runDueJobs({ now: now + 40, maxJobs: 2 });
+    expect(getJob(jevHeld.id)?.status).toBe('completed');
+    expect(events).toEqual(['jev:art-ai-release']);
+  });
+
+  it('uses idx_jobs_active_article_lookup for active crawl and AI guard subqueries', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const guardQueries = [
+      `EXPLAIN QUERY PLAN
+       SELECT a.id FROM articles a
+       WHERE NOT EXISTS (
+         SELECT 1 FROM jobs ai
+         WHERE ai.type = 'ai_process'
+           AND ai.status IN ('queued', 'processing')
+           AND CASE WHEN json_valid(ai.payload) = 1
+                    THEN json_extract(ai.payload, '$.articleId') END = +a.id
+       )`,
+      `EXPLAIN QUERY PLAN
+       SELECT q.article_id FROM ranking_refresh_queue q
+       WHERE NOT EXISTS (
+         SELECT 1 FROM jobs crawl
+         WHERE crawl.type = 'article_crawl'
+           AND crawl.status IN ('queued', 'processing')
+           AND CASE WHEN json_valid(crawl.payload) = 1
+                    THEN json_extract(crawl.payload, '$.articleId') END = +q.article_id
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM jobs ai
+         WHERE ai.type = 'ai_process'
+           AND ai.status IN ('queued', 'processing')
+           AND CASE WHEN json_valid(ai.payload) = 1
+                    THEN json_extract(ai.payload, '$.articleId') END = +q.article_id
+       )`,
+      `EXPLAIN QUERY PLAN
+       SELECT id FROM jobs
+       WHERE status = 'queued'
+         AND NOT EXISTS (
+           SELECT 1 FROM jobs active_ai
+           WHERE active_ai.type = 'ai_process'
+             AND active_ai.status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(active_ai.payload) = 1
+                      THEN json_extract(active_ai.payload, '$.articleId') END =
+                 CASE WHEN json_valid(jobs.payload) = 1
+                      THEN json_extract(jobs.payload, '$.articleId') END
+         )`,
+    ];
+
+    for (const sql of guardQueries) {
+      const planRows = db.prepare(sql).all() as Array<{ detail: string }>;
+      const planText = planRows.map((row) => row.detail).join('\n');
+      expect(planText).toContain('idx_jobs_active_article_lookup');
+    }
+  });
 });

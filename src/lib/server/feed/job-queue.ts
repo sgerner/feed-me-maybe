@@ -21,6 +21,7 @@ const MAX_CONCURRENT_FEED_FETCHES = 3;
 export const DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS = 2;
 const MAX_CONCURRENT_ARTICLE_CRAWLS = 3;
 export const DEFAULT_AI_PROCESS_MAX_ATTEMPTS = 3;
+export const DEFAULT_AI_BACKFILL_BATCH_SIZE = 25;
 export const DEFAULT_JEV_PROCESS_MAX_ATTEMPTS = 4;
 export const DEFAULT_JEV_QUEUE_CAPACITY = 4;
 export const DEFAULT_JEV_BACKFILL_BATCH_SIZE = 4;
@@ -1163,12 +1164,41 @@ export function enqueueJevBackfill(
                AND CASE WHEN json_valid(crawl.payload) = 1
                         THEN json_extract(crawl.payload, '$.articleId') END = +a.id
            )
-           AND (? = 0 OR NOT EXISTS (
-             SELECT 1 FROM jobs ai
-             WHERE ai.type = 'ai_process'
-               AND ai.status IN ('queued', 'processing')
-               AND CASE WHEN json_valid(ai.payload) = 1
-                        THEN json_extract(ai.payload, '$.articleId') END = +a.id
+           AND (? = 0 OR (
+             NOT EXISTS (
+               SELECT 1 FROM jobs ai
+               WHERE ai.type = 'ai_process'
+                 AND ai.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(ai.payload) = 1
+                          THEN json_extract(ai.payload, '$.articleId') END = +a.id
+             )
+             AND (
+               NOT EXISTS (
+                 SELECT 1 FROM jobs ai_wave
+                 WHERE ai_wave.type = 'ai_process'
+                   AND ai_wave.status IN ('queued', 'processing')
+               )
+               OR NOT EXISTS (
+                 SELECT 1 FROM articles a_ai
+                 LEFT JOIN article_ai_metadata am ON am.article_id = a_ai.id
+                 WHERE a_ai.id = a.id
+                   AND (COALESCE(a_ai.read, 0) = 0 OR COALESCE(a_ai.saved, 0) = 1)
+                   AND (COALESCE(TRIM(a_ai.summary), '') != '' OR COALESCE(TRIM(a_ai.content), '') != '')
+                   AND (
+                     am.analysis_status = 'pending'
+                     OR (
+                       am.article_id IS NULL
+                       AND NOT EXISTS (
+                         SELECT 1 FROM jobs ai_prior
+                         WHERE ai_prior.type = 'ai_process'
+                           AND ai_prior.status IN ('completed', 'failed')
+                           AND CASE WHEN json_valid(ai_prior.payload) = 1
+                                    THEN json_extract(ai_prior.payload, '$.articleId') END = +a_ai.id
+                       )
+                     )
+                   )
+               )
+             )
            ))
            AND NOT EXISTS (
              SELECT 1 FROM jobs j
@@ -1232,20 +1262,45 @@ export function enqueueJevBackfill(
 }
 
 export function enqueueAiBackfill(
-  options: { now?: number; limit?: number } = {},
+  options: {
+    now?: number;
+    limit?: number;
+    includeFailed?: boolean;
+    onlyWhenIdle?: boolean;
+  } = {},
 ): number {
   if (!isAiProcessingConfigured()) return 0;
 
-  const requestedLimit = Math.floor(options.limit ?? 25);
+  const requestedLimit = Math.floor(
+    options.limit ?? DEFAULT_AI_BACKFILL_BATCH_SIZE,
+  );
   const limit = Number.isFinite(requestedLimit)
     ? Math.max(0, Math.min(100, requestedLimit))
     : 0;
   if (limit === 0) return 0;
 
+  const includeFailed = options.includeFailed !== false;
+  const onlyWhenIdle = options.onlyWhenIdle === true;
   const db = getDb();
   const now = options.now ?? Date.now();
   return db
     .transaction(() => {
+      if (onlyWhenIdle && getProviderCooldown(AI_PROCESS_JOB_TYPE, db) > now) {
+        return 0;
+      }
+
+      const active = db
+        .prepare(
+          `SELECT COUNT(*) AS count FROM jobs
+           WHERE type = ? AND status IN ('queued', 'processing')`,
+        )
+        .get(AI_PROCESS_JOB_TYPE) as { count: number };
+      const activeCount = Number(active.count || 0);
+      if (onlyWhenIdle && activeCount > 0) return 0;
+
+      const effectiveLimit = Math.max(0, limit - activeCount);
+      if (effectiveLimit === 0) return 0;
+
       const candidates = db
         .prepare(
           `SELECT a.id, a.feed_id, a.summary, a.content, am.analysis_status
@@ -1257,9 +1312,32 @@ export function enqueueAiBackfill(
              AND COALESCE(a.hidden, 0) = 0
              AND COALESCE(a.rejected, 0) = 0
              AND COALESCE(a.thumbs_down, 0) = 0
+             AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
              AND (
-               am.article_id IS NULL
-               OR am.analysis_status IN ('pending', 'failed', 'skipped')
+               (? = 1 AND (
+                 am.article_id IS NULL
+                 OR am.analysis_status IN ('pending', 'failed', 'skipped')
+               ))
+               OR (? = 0 AND (
+                 am.analysis_status = 'pending'
+                 OR (
+                   am.article_id IS NULL
+                   AND NOT EXISTS (
+                     SELECT 1 FROM jobs ai_done
+                     WHERE ai_done.type = ?
+                       AND (
+                         ai_done.status = 'failed'
+                         OR (
+                           ai_done.status = 'completed'
+                           AND CASE WHEN json_valid(ai_done.result) = 1
+                                    THEN json_extract(ai_done.result, '$.processed') END = 1
+                         )
+                       )
+                       AND CASE WHEN json_valid(ai_done.payload) = 1
+                                THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
+                   )
+                 )
+               ))
              )
              AND NOT EXISTS (
                SELECT 1 FROM jobs ai
@@ -1278,7 +1356,13 @@ export function enqueueAiBackfill(
            ORDER BY a.fetched_at DESC, a.id DESC
            LIMIT ?`,
         )
-        .all(AI_PROCESS_JOB_TYPE, limit * 3) as Array<{
+        .all(
+          includeFailed ? 1 : 0,
+          includeFailed ? 1 : 0,
+          AI_PROCESS_JOB_TYPE,
+          AI_PROCESS_JOB_TYPE,
+          effectiveLimit * 3,
+        ) as Array<{
         id: string;
         feed_id: string;
         summary: string | null;
@@ -1319,11 +1403,20 @@ export function enqueueAiBackfill(
           resetMetadata.run(article.id);
         }
         queued += 1;
-        if (queued >= limit) break;
+        if (queued >= effectiveLimit) break;
       }
       return queued;
     })
     .immediate();
+}
+
+export function refillAiBackfillWave(options: { now?: number } = {}): number {
+  return enqueueAiBackfill({
+    now: options.now,
+    limit: DEFAULT_AI_BACKFILL_BATCH_SIZE,
+    includeFailed: false,
+    onlyWhenIdle: true,
+  });
 }
 
 export function getJob(jobId: string): JobRecord | null {
@@ -1580,6 +1673,28 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
                            THEN json_extract(jobs.payload, '$.articleId') END
               )
             )
+            AND (
+              type != ?
+              OR ? = 0
+              OR NOT EXISTS (
+                SELECT 1 FROM articles a
+                JOIN feeds f ON f.id = a.feed_id
+                WHERE a.id = CASE
+                  WHEN json_valid(jobs.payload) = 1
+                  THEN json_extract(jobs.payload, '$.articleId')
+                END
+                AND f.enabled = 1
+              )
+              OR NOT EXISTS (
+                SELECT 1 FROM jobs active_ai
+                WHERE active_ai.type = ?
+                  AND active_ai.status IN ('queued', 'processing')
+                  AND CASE WHEN json_valid(active_ai.payload) = 1
+                           THEN json_extract(active_ai.payload, '$.articleId') END =
+                      CASE WHEN json_valid(jobs.payload) = 1
+                           THEN json_extract(jobs.payload, '$.articleId') END
+              )
+            )
           UNION ALL
           SELECT MIN(CASE WHEN ? = 1 THEN MAX(not_before, ?) ELSE ? END) AS scheduled_at
           FROM ranking_refresh_queue
@@ -1592,7 +1707,52 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
               WHERE crawl.type = ?
                 AND crawl.status IN ('queued', 'processing')
                 AND CASE WHEN json_valid(crawl.payload) = 1
-                         THEN json_extract(crawl.payload, '$.articleId') END = ranking_refresh_queue.article_id
+                         THEN json_extract(crawl.payload, '$.articleId') END = +ranking_refresh_queue.article_id
+            )
+            AND (
+              ? = 0
+              OR NOT EXISTS (
+                SELECT 1 FROM articles a
+                JOIN feeds f ON f.id = a.feed_id
+                WHERE a.id = ranking_refresh_queue.article_id
+                  AND f.enabled = 1
+              )
+              OR (
+                NOT EXISTS (
+                  SELECT 1 FROM jobs ai
+                  WHERE ai.type = ?
+                    AND ai.status IN ('queued', 'processing')
+                    AND CASE WHEN json_valid(ai.payload) = 1
+                             THEN json_extract(ai.payload, '$.articleId') END = +ranking_refresh_queue.article_id
+                )
+                AND (
+                  NOT EXISTS (
+                    SELECT 1 FROM jobs ai_wave
+                    WHERE ai_wave.type = ?
+                      AND ai_wave.status IN ('queued', 'processing')
+                  )
+                  OR NOT EXISTS (
+                    SELECT 1 FROM articles a
+                    LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+                    WHERE a.id = ranking_refresh_queue.article_id
+                      AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+                      AND (COALESCE(TRIM(a.summary), '') != '' OR COALESCE(TRIM(a.content), '') != '')
+                      AND (
+                        am.analysis_status = 'pending'
+                        OR (
+                          am.article_id IS NULL
+                          AND NOT EXISTS (
+                            SELECT 1 FROM jobs ai_prior
+                            WHERE ai_prior.type = ?
+                              AND ai_prior.status IN ('completed', 'failed')
+                              AND CASE WHEN json_valid(ai_prior.payload) = 1
+                                       THEN json_extract(ai_prior.payload, '$.articleId') END = +a.id
+                          )
+                        )
+                      )
+                  )
+                )
+              )
             )
           UNION ALL
           SELECT MIN(
@@ -1619,6 +1779,9 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
       AI_PROCESS_JOB_TYPE,
       JEV_PROCESS_JOB_TYPE,
       ARTICLE_CRAWL_JOB_TYPE,
+      JEV_PROCESS_JOB_TYPE,
+      aiConfigured ? 1 : 0,
+      AI_PROCESS_JOB_TYPE,
       rankingProviderConfigured ? 1 : 0,
       jevCooldown,
       now,
@@ -1626,6 +1789,10 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
       JEV_PROCESS_JOB_TYPE,
       DEFAULT_JEV_QUEUE_CAPACITY,
       ARTICLE_CRAWL_JOB_TYPE,
+      aiConfigured ? 1 : 0,
+      AI_PROCESS_JOB_TYPE,
+      AI_PROCESS_JOB_TYPE,
+      AI_PROCESS_JOB_TYPE,
       ARTICLE_CRAWL_LEASE_MS,
       AI_PROCESS_LEASE_MS,
       JEV_PROCESS_LEASE_MS,
@@ -1757,6 +1924,26 @@ function claimNextJob(
                            THEN json_extract(jobs.payload, '$.articleId') END
               )
             )
+            AND (
+              type != ?
+              OR ? = 0
+              OR NOT EXISTS (
+                SELECT 1 FROM articles a
+                JOIN feeds f ON f.id = a.feed_id
+                WHERE a.id = CASE WHEN json_valid(jobs.payload) = 1
+                                  THEN json_extract(jobs.payload, '$.articleId') END
+                  AND f.enabled = 1
+              )
+              OR NOT EXISTS (
+                SELECT 1 FROM jobs active_ai
+                WHERE active_ai.type = ?
+                  AND active_ai.status IN ('queued', 'processing')
+                  AND CASE WHEN json_valid(active_ai.payload) = 1
+                           THEN json_extract(active_ai.payload, '$.articleId') END =
+                      CASE WHEN json_valid(jobs.payload) = 1
+                           THEN json_extract(jobs.payload, '$.articleId') END
+              )
+            )
             AND (type != ? OR NOT EXISTS (
               SELECT 1 FROM ranking_refresh_queue q
               WHERE q.article_id = CASE WHEN json_valid(jobs.payload) = 1
@@ -1800,6 +1987,9 @@ function claimNextJob(
         AI_PROCESS_JOB_TYPE,
         JEV_PROCESS_JOB_TYPE,
         ARTICLE_CRAWL_JOB_TYPE,
+        JEV_PROCESS_JOB_TYPE,
+        isAiProcessingConfigured() ? 1 : 0,
+        AI_PROCESS_JOB_TYPE,
         JEV_PROCESS_JOB_TYPE,
         now,
         FEED_FETCH_JOB_TYPE,
@@ -2306,6 +2496,8 @@ async function runDueJobsInternal(
   const recovered = recoverAbandonedJobs(initialNow);
   const { flushRankingRefreshQueue } =
     await import('#lib/server/ranking-freshness.ts');
+  // Refill bounded 25-item AI waves before preference refresh flushes and Jev backfill.
+  refillAiBackfillWave({ now: initialNow });
   // Preference refreshes use their own durable lane and claim Jev capacity
   // before ordinary unscored-article backfill.
   await flushRankingRefreshQueue(initialNow, DEFAULT_JEV_QUEUE_CAPACITY);
@@ -2366,6 +2558,9 @@ async function runDueJobsInternal(
       if (canClaimFeed() || canClaimCrawl() || canClaimAi() || canClaimJev()) {
         const now = getNow();
         if (canClaimScoring()) {
+          if (!activeAi) {
+            refillAiBackfillWave({ now });
+          }
           await flushRankingRefreshQueue(now, DEFAULT_JEV_QUEUE_CAPACITY);
           if (jevExecutions < DEFAULT_JEV_JOBS_PER_RUN) {
             enqueueJevBackfill({ now });

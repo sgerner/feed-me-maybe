@@ -5,6 +5,7 @@ import {
   getNextQueuedJobAt,
   reclaimInterruptedProcessingJobs,
   recoverAbandonedJobs,
+  refillAiBackfillWave,
   runDueJobs,
   type JobRecord,
   type RunJobsResult,
@@ -161,10 +162,12 @@ async function runPollCycle(now: number): Promise<PollCycleResult> {
     }
   }
 
+  refillAiBackfillWave({ now });
   const worker = await runDueJobs({
     now,
     maxJobs: Math.max(DEFAULT_JOB_BATCH_SIZE, dueJobs.length),
   });
+  refillAiBackfillWave({ now });
 
   return {
     checked: feeds.length,
