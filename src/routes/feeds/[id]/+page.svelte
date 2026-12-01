@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
@@ -12,6 +14,7 @@
   import { page as pageStore } from '$app/state';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { reconcileCachedFeed } from '#lib/offline/index.ts';
+  import { createFocusGuard } from '#lib/utils/focus.ts';
 
   type FeedArticle = {
     id: string;
@@ -94,6 +97,7 @@
   let cssSelector = $state('');
 
   let syncing = $state(false);
+  let refreshButtonEl = $state<HTMLButtonElement | null>(null);
 
   const currentSort = $derived<ArticleSort>(pageData.sort || 'ranked');
   const currentUnreadOnly = $derived(Boolean(pageData.unreadOnly));
@@ -191,18 +195,28 @@
 
   async function handleSync() {
     if (syncing) return;
+    const focusGuard = createFocusGuard(refreshButtonEl);
+    let shouldRestoreRefreshFocus = focusGuard.hadFocus;
     syncing = true;
     try {
       const result = await syncFeed(pageData.feedId);
+      shouldRestoreRefreshFocus = focusGuard.shouldRestore();
       if (result === 'completed') {
         if (pageData.page > 1) {
-          await goto(`/feeds/${pageData.feedId}`, { replace: false });
+          await goto(`/feeds/${pageData.feedId}`, {
+            replace: false,
+            ...(shouldRestoreRefreshFocus ? { reset: false } : {}),
+          });
         } else {
           await refreshAll();
         }
       }
     } finally {
       syncing = false;
+      if (shouldRestoreRefreshFocus) {
+        await tick();
+        focusGuard.restore(() => refreshButtonEl);
+      }
     }
   }
 
@@ -436,15 +450,14 @@
     {/snippet}
 
     {#snippet actions()}
-      <button
-        type="button"
-        class="btn preset-filled-surface-200-800 h-10 px-3"
+      <SpinnerButton
+        bind:buttonEl={refreshButtonEl}
+        baseClass="btn preset-filled-surface-200-800 inline-flex h-10 items-center justify-center gap-2 px-3"
+        busy={syncing}
+        label="Refresh feed"
+        busyLabel="Refreshing…"
         onclick={handleSync}
-        disabled={syncing}
-        aria-busy={syncing}
-      >
-        {syncing ? 'Refreshing…' : 'Refresh feed'}
-      </button>
+      />
       <ToggleButton
         class="btn flex h-10 w-10 items-center justify-center p-0 lg:w-auto lg:gap-2 lg:px-3.5"
         pressedClass="border border-primary-400/45 bg-primary-500/20 text-primary-100"

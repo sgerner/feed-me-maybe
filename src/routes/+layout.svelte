@@ -19,6 +19,7 @@
   import FeedSubscriptionForm from '#lib/components/FeedSubscriptionForm.svelte';
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
   import ModalHeader from '#lib/components/ModalHeader.svelte';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
     createShortcutDispatcher,
@@ -1176,39 +1177,35 @@
               </a>
             {/if}
 
-            <button
-              class="nav-item mt-4 hidden w-full items-center gap-3 bg-transparent text-left md:flex"
+            <SpinnerButton
+              baseClass="nav-item mt-4 hidden w-full items-center gap-3 bg-transparent text-left md:flex"
+              iconClass="flex h-5 w-5 items-center justify-center"
+              spinnerClass="animate-spin text-primary-500"
+              busy={syncing}
+              label="Sync now"
+              busyLabel="Syncing..."
               onclick={handleManualSync}
-              disabled={syncing}
-              aria-busy={syncing}
-              type="button"
             >
-              <span class="flex h-5 w-5 items-center justify-center">
-                {#if syncing}
-                  <div
-                    class="h-4 w-4 animate-spin rounded-full border-2 border-primary-500 border-t-transparent"
-                  ></div>
-                {:else}
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="18"
-                    height="18"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    ><path
-                      d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
-                    /><path d="M3 3v5h5" /><path
-                      d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"
-                    /><path d="M16 16h5v5" /></svg
-                  >
-                {/if}
-              </span>
-              <span>{syncing ? 'Syncing...' : 'Sync now'}</span>
-            </button>
+              {#snippet icon()}
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                  ><path
+                    d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
+                  /><path d="M3 3v5h5" /><path
+                    d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"
+                  /><path d="M16 16h5v5" /></svg
+                >
+              {/snippet}
+            </SpinnerButton>
           </nav>
 
           <nav
