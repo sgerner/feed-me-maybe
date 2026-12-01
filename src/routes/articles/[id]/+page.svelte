@@ -46,6 +46,7 @@
   import { extractArticleImages } from '#lib/utils/article-images.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
+  import { openUrlInBackgroundTab } from '#lib/client/article-card.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     executeArticleTriage,
@@ -1446,6 +1447,11 @@
     if (key === 'v') {
       event.preventDefault();
       window.open(article.url, '_blank', 'noopener,noreferrer');
+      return true;
+    }
+    if (key === 'b') {
+      event.preventDefault();
+      openUrlInBackgroundTab(article.url);
       return true;
     }
     if (key === 'd') {

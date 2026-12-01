@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   canTriggerSingleKeyShortcut,
@@ -387,6 +389,73 @@ describe('keyboard-shortcuts utilities', () => {
       expect(saveEvent.preventDefault).toHaveBeenCalledOnce();
       expect(savedKeys).toEqual(['s']);
       expect(onChordNavigate).not.toHaveBeenCalled();
+    });
+
+    it('routes g b to /saved within G_CHORD_TIMEOUT_MS while allowing standalone and post-timeout b background-tab shortcuts', () => {
+      const navigatedRoutes: string[] = [];
+      const backgroundOpens: string[] = [];
+      const dispatcher = createShortcutDispatcher({
+        chordRoutes: routes,
+        onChordNavigate: (route) => navigatedRoutes.push(route),
+      });
+      dispatcher.registerViewHandler({
+        onShortcut: (event) => {
+          if (!canTriggerSingleKeyShortcut(event) || event.shiftKey) {
+            return false;
+          }
+          if (event.key === 'b') {
+            event.preventDefault();
+            backgroundOpens.push(event.key);
+            return true;
+          }
+          return false;
+        },
+      });
+
+      // 1. Standalone 'b' opens background tab without navigating to /saved
+      const standaloneB = createKeyEvent('b');
+      expect(dispatcher.handleKeydown(standaloneB)).toBe(true);
+      expect(standaloneB.preventDefault).toHaveBeenCalledOnce();
+      expect(backgroundOpens).toEqual(['b']);
+      expect(navigatedRoutes).toEqual([]);
+
+      // 2. 'g' followed by 'b' within timeout navigates to /saved without firing view 'b'
+      expect(dispatcher.handleKeydown(createKeyEvent('g'))).toBe(true);
+      vi.advanceTimersByTime(G_CHORD_TIMEOUT_MS - 10);
+      const chordB = createKeyEvent('b');
+      expect(dispatcher.handleKeydown(chordB)).toBe(true);
+      expect(chordB.preventDefault).toHaveBeenCalledOnce();
+      expect(navigatedRoutes).toEqual(['/saved']);
+      expect(backgroundOpens).toEqual(['b']);
+
+      // 3. 'g' followed by 'b' after G_CHORD_TIMEOUT_MS expires triggers view 'b'
+      expect(dispatcher.handleKeydown(createKeyEvent('g'))).toBe(true);
+      vi.advanceTimersByTime(G_CHORD_TIMEOUT_MS);
+      const expiredChordB = createKeyEvent('b');
+      expect(dispatcher.handleKeydown(expiredChordB)).toBe(true);
+      expect(expiredChordB.preventDefault).toHaveBeenCalledOnce();
+      expect(backgroundOpens).toEqual(['b', 'b']);
+      expect(navigatedRoutes).toEqual(['/saved']);
+
+      // 4. Shifted 'B' neither matches g b nor triggers unshifted b
+      expect(
+        dispatcher.handleKeydown(createKeyEvent('B', { shiftKey: true })),
+      ).toBe(false);
+      expect(backgroundOpens).toEqual(['b', 'b']);
+
+      const shortcutsModal = readFileSync(
+        resolve(process.cwd(), 'src/lib/components/KeyboardShortcuts.svelte'),
+        'utf8',
+      );
+      expect(shortcutsModal).toContain(
+        "{ key: 'g b', description: 'Go to Saved' }",
+      );
+      expect(shortcutsModal).toContain(
+        "{ key: 'b', description: 'Open original link in background tab' }",
+      );
+      expect(shortcutsModal).toContain(
+        "{ key: 'b', description: 'Open publisher page in background tab' }",
+      );
     });
 
     it('honors Escape for closing open menus and exiting reader when single-key shortcuts are disabled while enforcing guards', () => {

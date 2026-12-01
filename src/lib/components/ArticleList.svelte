@@ -55,10 +55,12 @@
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     createOverflowMenuDismissalGuard,
+    getOverflowFallbackMenuHeight,
     getThumbnailKey,
-    hasSelectedText,
     isBrokenThumbnailElement,
+    openUrlInBackgroundTab,
     resolveCardBodyClickAction,
+    resolveCardLinkClickAction,
     resolveOverflowMenuPlacement,
     shouldPreventCardBodyMiddleMouseDown,
     shouldShowCardThumbnail,
@@ -134,6 +136,7 @@
     feed_site_url?: string | null;
     saved?: boolean | null;
     hidden?: boolean | null;
+    rejected?: boolean | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
   };
@@ -303,12 +306,96 @@
     return '';
   }
 
+  async function recordExternalArticleOpen(article: Article): Promise<void> {
+    if (
+      article.hidden ||
+      article.rejected ||
+      article.thumbs_down ||
+      isBoostReview
+    ) {
+      return;
+    }
+
+    const offline = navigator.onLine === false;
+    const hideOnOpen = Boolean(pageStore.data.globalSettings?.hideOnOpen);
+    const willHideOnOpen =
+      !offline && hideOnOpen && !article.saved && !isBoostReview;
+    const shouldRemoveOpened =
+      !savedOnly && (willHideOnOpen || isUnreadOnlyView);
+    const articleIndex = shouldRemoveOpened
+      ? articles.findIndex((a: Article) => a.id === article.id)
+      : -1;
+    const previousArticle =
+      shouldRemoveOpened && articleIndex >= 0 ? articles[articleIndex] : null;
+
+    if (shouldRemoveOpened && previousArticle) {
+      const card = document.getElementById(`article-${article.id}`);
+      const focusedInCard = card?.contains(document.activeElement);
+      articles = articles.filter((a: Article) => a.id !== article.id);
+      if (focusedInCard) {
+        await tick();
+        const next = articles[Math.min(articleIndex, articles.length - 1)];
+        const nextLink = next
+          ? document.getElementById(`article-${next.id}`)?.querySelector('a')
+          : emptyState;
+        if (
+          document.activeElement === document.body ||
+          card?.contains(document.activeElement)
+        ) {
+          nextLink?.focus();
+        }
+      }
+      if (liveOnlyArticleIds.has(article.id)) {
+        onLiveArticleVisibilityChanged?.(article.id, false);
+      } else {
+        if (!offline) {
+          removedFromPage++;
+        }
+        onSnapshotCountDelta?.(-1);
+      }
+      void tick().then(maybeLoadMore);
+    } else if (!article.read) {
+      articles = articles.map((item: Article) =>
+        item.id === article.id ? { ...item, read: true } : item,
+      );
+    }
+
+    if (offline) {
+      await enqueueOfflineMutation(offlineScope(), {
+        articleId: article.id,
+        type: 'read',
+      }).catch(() => undefined);
+      return;
+    }
+
+    try {
+      const res = await fetchWithCsrf('/api/interactions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ articleId: article.id, type: 'open' }),
+        keepalive: true,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      void invalidate('app:reader-counts');
+    } catch (err) {
+      console.error('Failed to record open interaction', err);
+      await enqueueOfflineMutation(offlineScope(), {
+        articleId: article.id,
+        type: 'read',
+      }).catch(() => undefined);
+    }
+  }
+
   async function openArticle(
     article: Article,
-    options: { forceTab?: boolean } = {},
+    options: {
+      forceTab?: boolean;
+      background?: boolean;
+      modeOverride?: string;
+    } = {},
   ) {
-    const forceTab = Boolean(options.forceTab);
-    if (navigator.onLine === false) {
+    const forceTab = Boolean(options.forceTab || options.background);
+    if (navigator.onLine === false && !forceTab) {
       if (openCachedArticle) {
         const nextReadArticle = article.read
           ? article
@@ -349,84 +436,30 @@
       return;
     }
 
-    // Determine mode: feed override or global default
+    // Determine mode: explicit override, feed override, or global default
     const globalMode = pageStore.data.globalSettings?.articleOpenMode || 'app';
-    const hideOnOpen = Boolean(pageStore.data.globalSettings?.hideOnOpen);
-    const mode = forceTab ? 'tab' : article.feed_open_mode || globalMode;
-    const willHideOnOpen = hideOnOpen && !article.saved && !isBoostReview;
-    const shouldRemoveOpened =
-      !savedOnly && mode === 'tab' && (willHideOnOpen || isUnreadOnlyView);
-    const articleIndex = shouldRemoveOpened
-      ? articles.findIndex((a: Article) => a.id === article.id)
-      : -1;
-    const previousArticle =
-      shouldRemoveOpened && articleIndex >= 0 ? articles[articleIndex] : null;
+    const mode = forceTab
+      ? 'tab'
+      : options.modeOverride || article.feed_open_mode || globalMode;
 
     writeScrollRestoreState();
-    if (mode !== 'tab') {
-      writeReaderQueue();
-    }
-
-    if (openingTimeout) clearTimeout(openingTimeout);
-    openingArticle = {
-      id: article.id,
-      label: mode === 'tab' ? 'Opening in new tab...' : 'Loading article...',
-    };
 
     if (mode === 'tab') {
-      window.open(article.url, '_blank', 'noopener,noreferrer');
-      openingTimeout = setTimeout(() => {
-        if (openingArticle?.id === article.id) {
-          openingArticle = null;
-        }
-      }, 1200);
-
-      if (shouldRemoveOpened && previousArticle) {
-        const card = document.getElementById(`article-${article.id}`);
-        const focusedInCard = card?.contains(document.activeElement);
-        articles = articles.filter((a: Article) => a.id !== article.id);
-        if (focusedInCard) {
-          await tick();
-          const next = articles[Math.min(articleIndex, articles.length - 1)];
-          const nextLink = next
-            ? document.getElementById(`article-${next.id}`)?.querySelector('a')
-            : emptyState;
-          if (
-            document.activeElement === document.body ||
-            card?.contains(document.activeElement)
-          ) {
-            nextLink?.focus();
-          }
-        }
-        if (liveOnlyArticleIds.has(article.id)) {
-          onLiveArticleVisibilityChanged?.(article.id, false);
-        } else {
-          removedFromPage++;
-          onSnapshotCountDelta?.(-1);
-        }
-      } else if (!article.read) {
-        articles = articles.map((item: Article) =>
-          item.id === article.id ? { ...item, read: true } : item,
-        );
+      if (openingArticle) {
+        openingArticle = null;
       }
-
-      try {
-        const res = await fetchWithCsrf('/api/interactions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ articleId: article.id, type: 'open' }),
-          keepalive: true,
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        void invalidate('app:reader-counts');
-      } catch (err) {
-        console.error('Failed to record open interaction', err);
-        await enqueueOfflineMutation(offlineScope(), {
-          articleId: article.id,
-          type: 'read',
-        }).catch(() => undefined);
+      if (options.background) {
+        openUrlInBackgroundTab(article.url);
+      } else {
+        window.open(article.url, '_blank', 'noopener,noreferrer');
       }
+      await recordExternalArticleOpen(article);
     } else {
+      writeReaderQueue();
+      openingArticle = {
+        id: article.id,
+        label: 'Loading article...',
+      };
       isRestoringScroll = true;
       // The app shell keeps the <main> element mounted between routes, so
       // SvelteKit's document-level scroll handling does not reset this
@@ -482,7 +515,6 @@
   let currentlyVisibleArticleIds = new SvelteSet<string>();
   let articleVisibilityObserver: IntersectionObserver | null = null;
   let openingArticle = $state<{ id: string; label: string } | null>(null);
-  let openingTimeout: ReturnType<typeof setTimeout> | null = null;
   let isRestoringScroll = $state(false);
   let scrollWriteTimeout: ReturnType<typeof setTimeout> | null = null;
 
@@ -981,6 +1013,11 @@
       void openArticle(focusedArticle, { forceTab: true });
       return true;
     }
+    if (e.key === 'b') {
+      e.preventDefault();
+      void openArticle(focusedArticle, { forceTab: true, background: true });
+      return true;
+    }
     if (e.key === 'h' && !savedOnly) {
       e.preventDefault();
       void interact(focusedArticle.id, 'hide');
@@ -1066,6 +1103,13 @@
     );
   }
 
+  function readerAppHref(article: Article): string {
+    return buildReaderArticleHref(article.id, {
+      mode: 'app',
+      from: currentStreamOrigin(),
+    });
+  }
+
   function articleHref(article: Article): string {
     const mode = articleMode(article);
     return mode === 'tab'
@@ -1076,33 +1120,33 @@
         });
   }
 
-  function handleArticleLinkClick(event: MouseEvent, article: Article): void {
-    if (
-      event.detail > 0 &&
-      typeof window !== 'undefined' &&
-      hasSelectedText(window.getSelection?.())
-    ) {
+  function handleArticleLinkActivation(
+    event: MouseEvent,
+    article: Article,
+  ): void {
+    const resolution = resolveCardLinkClickAction(event, {
+      selection:
+        typeof window !== 'undefined' &&
+        typeof window.getSelection === 'function'
+          ? window.getSelection()
+          : null,
+      now: Date.now(),
+      lastSwipeTime,
+      articleOpenMode: articleMode(article),
+    });
+
+    if (resolution.action === 'ignore') return;
+    if (resolution.action === 'prevent-default') {
       event.preventDefault();
       return;
     }
-
-    // Keep modified clicks and the context menu fully native so users can
-    // still open an article in another tab or copy its link.
-    if (
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey
-    ) {
-      if (articleMode(article) !== 'tab') {
+    if (resolution.action === 'allow-new-tab') {
+      if (resolution.writeQueue) {
         writeReaderQueue();
       }
-      return;
-    }
-
-    if (Date.now() - lastSwipeTime < 300) {
-      event.preventDefault();
+      if (resolution.recordExternalOpen) {
+        void recordExternalArticleOpen(article);
+      }
       return;
     }
 
@@ -1130,6 +1174,9 @@
         writeReaderQueue();
       }
       window.open(articleHref(article), '_blank', 'noopener,noreferrer');
+      if (resolution.recordExternalOpen) {
+        void recordExternalArticleOpen(article);
+      }
       return;
     }
 
@@ -1215,6 +1262,7 @@
 
   function computeOverflowPlacementForDetails(
     details: HTMLDetailsElement,
+    includeReaderLink = false,
   ): OverflowMenuPlacement {
     const summary = details.querySelector<HTMLElement>('summary');
     const menu = details.querySelector<HTMLElement>('[role="group"]');
@@ -1223,8 +1271,11 @@
       scrollContainerEl ??
       details.closest('main');
     const triggerRect = (summary ?? details).getBoundingClientRect();
-    const fallbackMenuHeight =
-      savedOnly || window.innerWidth >= 768 ? 106 : 154;
+    const fallbackMenuHeight = getOverflowFallbackMenuHeight({
+      savedOnly,
+      isDesktop: window.innerWidth >= 768,
+      includeReaderLink,
+    });
     const menuHeight =
       menu?.getBoundingClientRect().height ||
       menu?.offsetHeight ||
@@ -1245,31 +1296,34 @@
 
   function prepareOverflowPointerDown(
     event: PointerEvent,
-    articleId: string,
+    article: Article,
   ): void {
     lastMenuPointerDownScrollTop = scrollContainerEl?.scrollTop ?? null;
     lastMenuPointerDownAt = performance.now();
     const details = event.currentTarget as HTMLDetailsElement | null;
     if (!details || details.open) return;
-    const placement = computeOverflowPlacementForDetails(details);
-    if (overflowMenuPlacements[articleId] !== placement) {
+    const placement = computeOverflowPlacementForDetails(
+      details,
+      articleMode(article) === 'tab',
+    );
+    if (overflowMenuPlacements[article.id] !== placement) {
       overflowMenuPlacements = {
         ...overflowMenuPlacements,
-        [articleId]: placement,
+        [article.id]: placement,
       };
     }
   }
 
-  function handleOverflowToggle(event: Event, articleId: string): void {
+  function handleOverflowToggle(event: Event, article: Article): void {
     const details = event.currentTarget as HTMLDetailsElement | null;
     if (!details) return;
 
     if (!details.open) {
-      if (openOverflowArticleId === articleId) {
+      if (openOverflowArticleId === article.id) {
         openOverflowArticleId = null;
       }
-      if (overflowMenuPlacements[articleId] !== undefined) {
-        const { [articleId]: _removed, ...rest } = overflowMenuPlacements;
+      if (overflowMenuPlacements[article.id] !== undefined) {
+        const { [article.id]: _removed, ...rest } = overflowMenuPlacements;
         overflowMenuPlacements = rest;
       }
       return;
@@ -1284,12 +1338,15 @@
         }
       });
 
-    openOverflowArticleId = articleId;
-    const placement = computeOverflowPlacementForDetails(details);
+    openOverflowArticleId = article.id;
+    const placement = computeOverflowPlacementForDetails(
+      details,
+      articleMode(article) === 'tab',
+    );
 
     overflowMenuPlacements = {
       ...overflowMenuPlacements,
-      [articleId]: placement,
+      [article.id]: placement,
     };
   }
 
@@ -1791,10 +1848,6 @@
         clearTimeout(scrollWriteTimeout);
         scrollWriteTimeout = null;
       }
-      if (openingTimeout) {
-        clearTimeout(openingTimeout);
-        openingTimeout = null;
-      }
       observer.disconnect();
       articleVisibilityObserver?.disconnect();
       articleVisibilityObserver = null;
@@ -2164,12 +2217,8 @@
                   : undefined}
                 class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none"
                 onfocus={() => (focusedIndex = i)}
-                onauxclick={(e) => {
-                  if (e.button === 1 && articleMode(article) !== 'tab') {
-                    writeReaderQueue();
-                  }
-                }}
-                onclick={(e) => handleArticleLinkClick(e, article)}
+                onauxclick={(e) => handleArticleLinkActivation(e, article)}
+                onclick={(e) => handleArticleLinkActivation(e, article)}
               >
                 {#if article.title_highlight}
                   <!-- eslint-disable-next-line svelte/no-at-html-tags -->
@@ -2426,9 +2475,8 @@
                 <details
                   class="relative"
                   data-article-overflow
-                  onpointerdown={(e) =>
-                    prepareOverflowPointerDown(e, article.id)}
-                  ontoggle={(e) => handleOverflowToggle(e, article.id)}
+                  onpointerdown={(e) => prepareOverflowPointerDown(e, article)}
+                  ontoggle={(e) => handleOverflowToggle(e, article)}
                   use:disclosureMenu={{
                     groupSelector: '[data-article-overflow]',
                     onOpenChange: (open) => {
@@ -2465,6 +2513,48 @@
                     aria-label="Article actions"
                     style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
                   >
+                    {#if articleMode(article) === 'tab'}
+                      <a
+                        href={readerAppHref(article)}
+                        class="article-menu-item no-underline"
+                        aria-label="Open in reader {article.title}"
+                        onauxclick={(e) => {
+                          if (e.button === 1 && !e.altKey) {
+                            closeDisclosureMenu(e.currentTarget);
+                            writeReaderQueue();
+                          }
+                        }}
+                        onclick={(e) => {
+                          if (e.button !== 0 || e.altKey) return;
+                          closeDisclosureMenu(e.currentTarget);
+                          if (e.metaKey || e.ctrlKey || e.shiftKey) {
+                            writeReaderQueue();
+                            return;
+                          }
+                          e.preventDefault();
+                          void openArticle(article, { modeOverride: 'app' });
+                        }}
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                          ><path
+                            d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"
+                          /><path
+                            d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"
+                          /></svg
+                        >
+                        Open in reader
+                      </a>
+                    {/if}
                     {#if !savedOnly}
                       <button
                         type="button"
@@ -2656,7 +2746,8 @@
     user-select: none;
   }
 
-  .article-card :global(button) {
+  .article-card :global(button),
+  .article-card :global(a) {
     touch-action: manipulation;
   }
 
@@ -2670,6 +2761,7 @@
     padding: 0.5rem 0.75rem;
     color: var(--color-surface-100);
     text-align: left;
+    text-decoration: none;
     font-size: 0.875rem;
   }
 
