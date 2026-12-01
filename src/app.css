@@ -243,12 +243,12 @@ body {
 
 .article-feed-grid > div:has([data-article-overflow][open]),
 .article-card-wrapper:has([data-article-overflow][open]) {
-  z-index: 30;
+  z-index: 35;
   overflow: visible;
 }
 
 .article-card:has([data-article-overflow][open]) {
-  z-index: 30;
+  z-index: 35;
   contain: none;
   content-visibility: visible;
 }
