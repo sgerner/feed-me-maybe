@@ -249,6 +249,53 @@
   let activeSpeechElement: HTMLElement | null = null;
   let lastSpeechContentSignature = '';
 
+  type TtsTransportIconKind = 'prev' | 'play-pause' | 'next' | 'stop' | 'jump';
+  type TtsButtonIconSpec =
+    | { kind: 'speaker'; size: number; filled?: boolean }
+    | { kind: 'transport'; icon: TtsTransportIconKind; size: number }
+    | {
+        kind: 'rate';
+        direction: 'down' | 'up';
+        size: number;
+        strokeWidth: number;
+      };
+  type TtsActionButtonSpec = {
+    className: string;
+    ariaLabel: string;
+    title: string;
+    onclick: () => void;
+    disabled?: boolean;
+    icon?: TtsButtonIconSpec;
+    label?: string;
+    labelClass?: string;
+  };
+  type ReaderMainScrollOptions = {
+    resolveOffset: (mainRect: DOMRect, targetEl: HTMLElement) => number;
+    comfortBand?: { top: number; bottom: number };
+    force?: boolean;
+    clampToMaxScroll?: boolean;
+    fallbackBlock: ScrollLogicalPosition;
+  };
+
+  const isSpeechActive = $derived(speechState !== 'idle');
+  const isSpeaking = $derived(speechState === 'speaking');
+  const isAtFirstSpeechBlock = $derived(currentSpeechBlockIndex <= 0);
+  const isAtLastSpeechBlock = $derived(
+    currentSpeechBlockIndex >= speechBlocks.length - 1,
+  );
+  const isAtMinSpeechRate = $derived(speechRate <= MIN_SPEECH_RATE);
+  const isAtMaxSpeechRate = $derived(speechRate >= MAX_SPEECH_RATE);
+  const formattedSpeechRate = $derived(formatSpeechRate(speechRate));
+  const speechToggleAriaLabel = $derived(
+    isSpeaking ? 'Pause reading aloud' : 'Resume reading aloud',
+  );
+  const speechToggleTitle = $derived(
+    isSpeaking ? 'Pause reading aloud (p)' : 'Resume reading aloud (p)',
+  );
+  const overflowJumpLabel = $derived(
+    `Jump (${currentSpeechBlockIndex + 1}/${speechBlocks.length})`,
+  );
+
   const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
   const MAX_READING_PROGRESS_ENTRIES = 200;
 
@@ -730,9 +777,9 @@
     }
   }
 
-  function scrollSpeechElementIntoView(
+  function scrollReaderElementIntoMain(
     targetEl: HTMLElement,
-    force = false,
+    options: ReaderMainScrollOptions,
   ): void {
     if (typeof document === 'undefined') return;
 
@@ -753,31 +800,43 @@
     if (main) {
       const mainRect = main.getBoundingClientRect();
       const targetRect = targetEl.getBoundingClientRect();
-      const topComfort = mainRect.top + 72;
-      const bottomComfort = mainRect.bottom - 116;
       if (
-        !force &&
-        targetRect.top >= topComfort &&
-        targetRect.bottom <= bottomComfort
+        options.comfortBand &&
+        !options.force &&
+        targetRect.top >= mainRect.top + options.comfortBand.top &&
+        targetRect.bottom <= mainRect.bottom - options.comfortBand.bottom
       ) {
         return;
       }
-      const targetOffset = Math.max(
-        72,
-        Math.min(160, Math.round(mainRect.height * 0.28)),
+      const offset = options.resolveOffset(mainRect, targetEl);
+      const unclampedTop = Math.max(
+        0,
+        main.scrollTop + (targetRect.top - mainRect.top) - offset,
       );
-      const maxScroll = Math.max(0, main.scrollHeight - main.clientHeight);
-      const nextTop = Math.min(
-        maxScroll,
-        Math.max(
-          0,
-          main.scrollTop + (targetRect.top - mainRect.top) - targetOffset,
-        ),
-      );
+      const nextTop = options.clampToMaxScroll
+        ? Math.min(
+            Math.max(0, main.scrollHeight - main.clientHeight),
+            unclampedTop,
+          )
+        : unclampedTop;
       main.scrollTo({ top: nextTop, behavior });
     } else {
-      targetEl.scrollIntoView({ behavior, block: 'center' });
+      targetEl.scrollIntoView({ behavior, block: options.fallbackBlock });
     }
+  }
+
+  function scrollSpeechElementIntoView(
+    targetEl: HTMLElement,
+    force = false,
+  ): void {
+    scrollReaderElementIntoMain(targetEl, {
+      comfortBand: { top: 72, bottom: 116 },
+      force,
+      clampToMaxScroll: true,
+      fallbackBlock: 'center',
+      resolveOffset: (mainRect) =>
+        Math.max(72, Math.min(160, Math.round(mainRect.height * 0.28))),
+    });
   }
 
   function highlightSpeechBlock(
@@ -1041,6 +1100,14 @@
     }
   }
 
+  function stepSpeechRateDown(): void {
+    adjustSpeechRate(-SPEECH_RATE_STEP);
+  }
+
+  function stepSpeechRateUp(): void {
+    adjustSpeechRate(SPEECH_RATE_STEP);
+  }
+
   $effect(() => {
     const signature = currentSpeechSignature();
     const active = untrack(() => speechState !== 'idle');
@@ -1170,33 +1237,11 @@
     );
     if (!targetEl) return false;
 
-    let ancestor = targetEl.parentElement;
-    while (ancestor && ancestor !== readerArticleEl) {
-      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
-        ancestor.open = true;
-      }
-      ancestor = ancestor.parentElement;
-    }
-
-    const main = document.querySelector<HTMLElement>('#main-content, main');
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
-
-    if (main) {
-      const mainRect = main.getBoundingClientRect();
-      const targetRect = targetEl.getBoundingClientRect();
-      const scrollMarginTop =
-        Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) || 40;
-      const nextTop = Math.max(
-        0,
-        main.scrollTop + (targetRect.top - mainRect.top) - scrollMarginTop,
-      );
-      main.scrollTo({ top: nextTop, behavior });
-    } else {
-      targetEl.scrollIntoView({ behavior, block: 'start' });
-    }
+    scrollReaderElementIntoMain(targetEl, {
+      fallbackBlock: 'start',
+      resolveOffset: (_mainRect, el) =>
+        Number.parseFloat(getComputedStyle(el).scrollMarginTop) || 40,
+    });
 
     if (outlineHeadings.some((heading) => heading.id === normalizedId)) {
       activeHeadingId = normalizedId;
@@ -2452,224 +2497,205 @@
 
   <div
     class="reader-action-bar"
-    class:reader-action-bar-tts={isReaderMode && speechState !== 'idle'}
+    class:reader-action-bar-tts={isReaderMode && isSpeechActive}
     role="group"
     aria-label="Article reader actions"
     data-no-reader-swipe
     in:fly={{ y: 16, duration: 220 }}
   >
-    {#if isReaderMode && speechState !== 'idle'}
+    {#snippet ttsSpeakerIcon(size: number, filled: boolean)}
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill={filled ? 'currentColor' : 'none'}
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+        ><path d="M11 5 6 9H2v6h4l5 4z" /><path
+          d="M15.54 8.46a5 5 0 0 1 0 7.07"
+        /><path d="M19.07 4.93a10 10 0 0 1 0 14.14" /></svg
+      >
+    {/snippet}
+
+    {#snippet ttsTransportIcon(kind: TtsTransportIconKind, size: number)}
+      {#if kind === 'play-pause' || kind === 'stop'}
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width={size}
+          height={size}
+          viewBox="0 0 24 24"
+          fill="currentColor"
+          aria-hidden="true"
+        >
+          {#if kind === 'stop'}
+            <rect x="6" y="6" width="12" height="12" rx="2" />
+          {:else if isSpeaking}
+            <rect x="6" y="5" width="4" height="14" rx="1" />
+            <rect x="14" y="5" width="4" height="14" rx="1" />
+          {:else}
+            <polygon points="6 4 20 12 6 20 6 4" />
+          {/if}
+        </svg>
+      {:else}
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width={size}
+          height={size}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          {#if kind === 'prev'}
+            <polygon points="19 20 9 12 19 4 19 20" />
+            <line x1="5" y1="19" x2="5" y2="5" />
+          {:else if kind === 'next'}
+            <polygon points="5 4 15 12 5 20 5 4" />
+            <line x1="19" y1="5" x2="19" y2="19" />
+          {:else}
+            <circle cx="12" cy="12" r="7" />
+            <circle cx="12" cy="12" r="2" />
+            <line x1="12" y1="2" x2="12" y2="5" />
+            <line x1="12" y1="19" x2="12" y2="22" />
+            <line x1="2" y1="12" x2="5" y2="12" />
+            <line x1="19" y1="12" x2="22" y2="12" />
+          {/if}
+        </svg>
+      {/if}
+    {/snippet}
+
+    {#snippet ttsRateIcon(
+      direction: 'down' | 'up',
+      size: number,
+      strokeWidth: number,
+    )}
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width={strokeWidth}
+        stroke-linecap="round"
+        aria-hidden="true"
+      >
+        {#if direction === 'up'}
+          <path d="M12 5v14" />
+        {/if}
+        <path d="M5 12h14" />
+      </svg>
+    {/snippet}
+
+    {#snippet ttsActionButton(spec: TtsActionButtonSpec)}
+      <button
+        type="button"
+        class={spec.className}
+        disabled={spec.disabled}
+        onclick={spec.onclick}
+        aria-label={spec.ariaLabel}
+        title={spec.title}
+      >
+        {#if spec.icon?.kind === 'speaker'}
+          {@render ttsSpeakerIcon(spec.icon.size, Boolean(spec.icon.filled))}
+        {:else if spec.icon?.kind === 'transport'}
+          {@render ttsTransportIcon(spec.icon.icon, spec.icon.size)}
+        {:else if spec.icon?.kind === 'rate'}
+          {@render ttsRateIcon(
+            spec.icon.direction,
+            spec.icon.size,
+            spec.icon.strokeWidth,
+          )}
+        {/if}
+        {#if spec.label !== undefined}
+          <span class={spec.labelClass || undefined}>{spec.label}</span>
+        {/if}
+      </button>
+    {/snippet}
+
+    {#snippet ttsRateStatus(className: string, tooltip?: string)}
+      <span class={className} role="status" aria-live="polite" title={tooltip}>
+        <span class="sr-only">Speech speed </span>{formattedSpeechRate}
+      </span>
+    {/snippet}
+
+    {#if isReaderMode && isSpeechActive}
       <div
         class="reader-tts-controls"
         role="group"
         aria-label="Speech playback controls"
       >
-        <button
-          type="button"
-          class="reader-bar-btn"
-          disabled={currentSpeechBlockIndex <= 0}
-          onclick={() => skipSpeechBlock(-1)}
-          aria-label="Previous spoken block"
-          title="Previous spoken block (←)"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="16"
-            height="16"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-            ><polygon points="19 20 9 12 19 4 19 20" /><line
-              x1="5"
-              y1="19"
-              x2="5"
-              y2="5"
-            /></svg
-          >
-        </button>
+        {@render ttsActionButton({
+          className: 'reader-bar-btn',
+          disabled: isAtFirstSpeechBlock,
+          onclick: () => skipSpeechBlock(-1),
+          ariaLabel: 'Previous spoken block',
+          title: 'Previous spoken block (←)',
+          icon: { kind: 'transport', icon: 'prev', size: 16 },
+        })}
 
-        <button
-          type="button"
-          class="reader-bar-btn reader-bar-btn-active"
-          onclick={toggleSpeech}
-          aria-label={speechState === 'speaking'
-            ? 'Pause reading aloud'
-            : 'Resume reading aloud'}
-          title={speechState === 'speaking'
-            ? 'Pause reading aloud (p)'
-            : 'Resume reading aloud (p)'}
-        >
-          {#if speechState === 'speaking'}
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="currentColor"
-              aria-hidden="true"
-              ><rect x="6" y="5" width="4" height="14" rx="1" /><rect
-                x="14"
-                y="5"
-                width="4"
-                height="14"
-                rx="1"
-              /></svg
-            >
-          {:else}
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="currentColor"
-              aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" /></svg
-            >
-          {/if}
-        </button>
+        {@render ttsActionButton({
+          className: 'reader-bar-btn reader-bar-btn-active',
+          onclick: toggleSpeech,
+          ariaLabel: speechToggleAriaLabel,
+          title: speechToggleTitle,
+          icon: { kind: 'transport', icon: 'play-pause', size: 16 },
+        })}
 
-        <button
-          type="button"
-          class="reader-bar-btn"
-          disabled={currentSpeechBlockIndex >= speechBlocks.length - 1}
-          onclick={() => skipSpeechBlock(1)}
-          aria-label="Next spoken block"
-          title="Next spoken block (→)"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="16"
-            height="16"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-            ><polygon points="5 4 15 12 5 20 5 4" /><line
-              x1="19"
-              y1="5"
-              x2="19"
-              y2="19"
-            /></svg
-          >
-        </button>
+        {@render ttsActionButton({
+          className: 'reader-bar-btn',
+          disabled: isAtLastSpeechBlock,
+          onclick: () => skipSpeechBlock(1),
+          ariaLabel: 'Next spoken block',
+          title: 'Next spoken block (→)',
+          icon: { kind: 'transport', icon: 'next', size: 16 },
+        })}
 
-        <button
-          type="button"
-          class="reader-bar-btn"
-          onclick={stopSpeech}
-          aria-label="Stop reading aloud"
-          title="Stop reading aloud (Shift+P)"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="15"
-            height="15"
-            viewBox="0 0 24 24"
-            fill="currentColor"
-            aria-hidden="true"
-            ><rect x="6" y="6" width="12" height="12" rx="2" /></svg
-          >
-        </button>
+        {@render ttsActionButton({
+          className: 'reader-bar-btn',
+          onclick: stopSpeech,
+          ariaLabel: 'Stop reading aloud',
+          title: 'Stop reading aloud (Shift+P)',
+          icon: { kind: 'transport', icon: 'stop', size: 15 },
+        })}
 
-        <button
-          type="button"
-          class="reader-bar-btn"
-          onclick={jumpToSpokenBlock}
-          aria-label="Jump to spoken block"
-          title="Jump to spoken block"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="16"
-            height="16"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-            ><circle cx="12" cy="12" r="7" /><circle
-              cx="12"
-              cy="12"
-              r="2"
-            /><line x1="12" y1="2" x2="12" y2="5" /><line
-              x1="12"
-              y1="19"
-              x2="12"
-              y2="22"
-            /><line x1="2" y1="12" x2="5" y2="12" /><line
-              x1="19"
-              y1="12"
-              x2="22"
-              y2="12"
-            /></svg
-          >
-        </button>
+        {@render ttsActionButton({
+          className: 'reader-bar-btn',
+          onclick: jumpToSpokenBlock,
+          ariaLabel: 'Jump to spoken block',
+          title: 'Jump to spoken block',
+          icon: { kind: 'transport', icon: 'jump', size: 16 },
+        })}
 
-        <button
-          type="button"
-          class="reader-bar-btn"
-          disabled={speechRate <= MIN_SPEECH_RATE}
-          onclick={() => adjustSpeechRate(-SPEECH_RATE_STEP)}
-          aria-label="Decrease speech speed"
-          title="Decrease speech speed (,)"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2.5"
-            stroke-linecap="round"
-            aria-hidden="true"
-          >
-            <path d="M5 12h14" />
-          </svg>
-        </button>
+        {@render ttsActionButton({
+          className: 'reader-bar-btn',
+          disabled: isAtMinSpeechRate,
+          onclick: stepSpeechRateDown,
+          ariaLabel: 'Decrease speech speed',
+          title: 'Decrease speech speed (,)',
+          icon: { kind: 'rate', direction: 'down', size: 14, strokeWidth: 2.5 },
+        })}
 
-        <span
-          class="reader-tts-rate"
-          role="status"
-          aria-live="polite"
-          title={`Speech speed: ${formatSpeechRate(speechRate)}`}
-        >
-          <span class="sr-only">Speech speed </span>{formatSpeechRate(
-            speechRate,
-          )}
-        </span>
+        {@render ttsRateStatus(
+          'reader-tts-rate',
+          `Speech speed: ${formattedSpeechRate}`,
+        )}
 
-        <button
-          type="button"
-          class="reader-bar-btn"
-          disabled={speechRate >= MAX_SPEECH_RATE}
-          onclick={() => adjustSpeechRate(SPEECH_RATE_STEP)}
-          aria-label="Increase speech speed"
-          title="Increase speech speed (.)"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2.5"
-            stroke-linecap="round"
-            aria-hidden="true"
-          >
-            <path d="M12 5v14" />
-            <path d="M5 12h14" />
-          </svg>
-        </button>
+        {@render ttsActionButton({
+          className: 'reader-bar-btn',
+          disabled: isAtMaxSpeechRate,
+          onclick: stepSpeechRateUp,
+          ariaLabel: 'Increase speech speed',
+          title: 'Increase speech speed (.)',
+          icon: { kind: 'rate', direction: 'up', size: 14, strokeWidth: 2.5 },
+        })}
 
         <div class="reader-bar-divider" aria-hidden="true"></div>
       </div>
@@ -2819,30 +2845,14 @@
         {/snippet}
       </ToggleButton>
 
-      {#if isReaderMode && speechState === 'idle'}
-        <button
-          type="button"
-          class="reader-bar-btn"
-          onclick={startSpeech}
-          aria-label="Read article aloud"
-          title="Listen to article (p)"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-            ><path d="M11 5 6 9H2v6h4l5 4z" /><path
-              d="M15.54 8.46a5 5 0 0 1 0 7.07"
-            /><path d="M19.07 4.93a10 10 0 0 1 0 14.14" /></svg
-          >
-        </button>
+      {#if isReaderMode && !isSpeechActive}
+        {@render ttsActionButton({
+          className: 'reader-bar-btn',
+          onclick: startSpeech,
+          ariaLabel: 'Read article aloud',
+          title: 'Listen to article (p)',
+          icon: { kind: 'speaker', size: 18 },
+        })}
       {/if}
 
       {#if isReaderMode}
@@ -3040,182 +3050,104 @@
                   pressedClass="!text-primary-300 !bg-primary-500/10 !border-primary-500/30"
                   onclick={() => {
                     closeReaderMore();
-                    if (speechState === 'idle') {
-                      startSpeech();
-                    } else {
+                    if (isSpeechActive) {
                       stopSpeech();
+                    } else {
+                      startSpeech();
                     }
                   }}
-                  pressed={speechState !== 'idle'}
+                  pressed={isSpeechActive}
                   label="Listen"
                   accessibleLabel="Listen to article"
                   labelClass="ml-1.5"
-                  title={speechState !== 'idle'
+                  title={isSpeechActive
                     ? 'Stop reading aloud (Shift+P)'
                     : 'Listen to article (p)'}
                 >
                   {#snippet icon()}
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      width="16"
-                      height="16"
-                      viewBox="0 0 24 24"
-                      fill={speechState !== 'idle' ? 'currentColor' : 'none'}
-                      stroke="currentColor"
-                      stroke-width="2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      aria-hidden="true"
-                      ><path d="M11 5 6 9H2v6h4l5 4z" /><path
-                        d="M19.07 4.93a10 10 0 0 1 0 14.14"
-                      /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg
-                    >
+                    {@render ttsSpeakerIcon(16, isSpeechActive)}
                   {/snippet}
                 </ToggleButton>
 
-                {#if speechState !== 'idle'}
-                  <button
-                    type="button"
-                    class="action-btn min-h-11 flex-1 rounded-full px-3"
-                    onclick={toggleSpeech}
-                    aria-label={speechState === 'speaking'
-                      ? 'Pause reading aloud'
-                      : 'Resume reading aloud'}
-                    title={speechState === 'speaking'
-                      ? 'Pause reading aloud (p)'
-                      : 'Resume reading aloud (p)'}
-                  >
-                    {#if speechState === 'speaking'}
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        width="15"
-                        height="15"
-                        viewBox="0 0 24 24"
-                        fill="currentColor"
-                        aria-hidden="true"
-                        ><rect x="6" y="5" width="4" height="14" rx="1" /><rect
-                          x="14"
-                          y="5"
-                          width="4"
-                          height="14"
-                          rx="1"
-                        /></svg
-                      >
-                      <span class="ml-1.5">Pause</span>
-                    {:else}
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        width="15"
-                        height="15"
-                        viewBox="0 0 24 24"
-                        fill="currentColor"
-                        aria-hidden="true"
-                        ><polygon points="6 4 20 12 6 20 6 4" /></svg
-                      >
-                      <span class="ml-1.5">Resume</span>
-                    {/if}
-                  </button>
+                {#if isSpeechActive}
+                  {@render ttsActionButton({
+                    className: 'action-btn min-h-11 flex-1 rounded-full px-3',
+                    onclick: toggleSpeech,
+                    ariaLabel: speechToggleAriaLabel,
+                    title: speechToggleTitle,
+                    icon: { kind: 'transport', icon: 'play-pause', size: 15 },
+                    label: isSpeaking ? 'Pause' : 'Resume',
+                    labelClass: 'ml-1.5',
+                  })}
                 {/if}
               </div>
 
-              {#if speechState !== 'idle'}
+              {#if isSpeechActive}
                 <div class="flex w-full items-center gap-1">
-                  <button
-                    type="button"
-                    class="action-btn min-h-11 flex-1 rounded-full px-2.5"
-                    disabled={currentSpeechBlockIndex <= 0}
-                    onclick={() => skipSpeechBlock(-1)}
-                    aria-label="Previous spoken block"
-                    title="Previous spoken block (←)"
-                  >
-                    <span>Previous</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="action-btn min-h-11 flex-1 rounded-full px-2.5"
-                    disabled={currentSpeechBlockIndex >=
-                      speechBlocks.length - 1}
-                    onclick={() => skipSpeechBlock(1)}
-                    aria-label="Next spoken block"
-                    title="Next spoken block (→)"
-                  >
-                    <span>Next</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="action-btn min-h-11 flex-[1.3] rounded-full px-2.5"
-                    onclick={() => {
+                  {@render ttsActionButton({
+                    className: 'action-btn min-h-11 flex-1 rounded-full px-2.5',
+                    disabled: isAtFirstSpeechBlock,
+                    onclick: () => skipSpeechBlock(-1),
+                    ariaLabel: 'Previous spoken block',
+                    title: 'Previous spoken block (←)',
+                    label: 'Previous',
+                  })}
+                  {@render ttsActionButton({
+                    className: 'action-btn min-h-11 flex-1 rounded-full px-2.5',
+                    disabled: isAtLastSpeechBlock,
+                    onclick: () => skipSpeechBlock(1),
+                    ariaLabel: 'Next spoken block',
+                    title: 'Next spoken block (→)',
+                    label: 'Next',
+                  })}
+                  {@render ttsActionButton({
+                    className:
+                      'action-btn min-h-11 flex-[1.3] rounded-full px-2.5',
+                    onclick: () => {
                       closeReaderMore();
                       jumpToSpokenBlock();
-                    }}
-                    aria-label={`Jump (${currentSpeechBlockIndex + 1}/${speechBlocks.length}) to spoken block`}
-                    title="Jump to spoken block"
-                  >
-                    <span
-                      >Jump ({currentSpeechBlockIndex +
-                        1}/{speechBlocks.length})</span
-                    >
-                  </button>
+                    },
+                    ariaLabel: `${overflowJumpLabel} to spoken block`,
+                    title: 'Jump to spoken block',
+                    label: overflowJumpLabel,
+                  })}
                 </div>
               {/if}
 
               <div class="flex w-full items-center gap-1">
-                <button
-                  type="button"
-                  class="action-btn min-h-11 flex-1 rounded-full px-3"
-                  disabled={speechRate <= MIN_SPEECH_RATE}
-                  onclick={() => adjustSpeechRate(-SPEECH_RATE_STEP)}
-                  aria-label="Slower speech speed"
-                  title="Decrease speech speed (,)"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M5 12h14" />
-                  </svg>
-                  <span class="ml-1">Slower</span>
-                </button>
-                <span
-                  class="inline-flex min-h-11 min-w-14 items-center justify-center rounded-full border border-white/10 bg-white/5 px-2.5 text-xs font-semibold tabular-nums text-primary-300"
-                  role="status"
-                  aria-live="polite"
-                >
-                  <span class="sr-only">Speech speed </span>{formatSpeechRate(
-                    speechRate,
-                  )}
-                </span>
-                <button
-                  type="button"
-                  class="action-btn min-h-11 flex-1 rounded-full px-3"
-                  disabled={speechRate >= MAX_SPEECH_RATE}
-                  onclick={() => adjustSpeechRate(SPEECH_RATE_STEP)}
-                  aria-label="Faster speech speed"
-                  title="Increase speech speed (.)"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M12 5v14" />
-                    <path d="M5 12h14" />
-                  </svg>
-                  <span class="ml-1">Faster</span>
-                </button>
+                {@render ttsActionButton({
+                  className: 'action-btn min-h-11 flex-1 rounded-full px-3',
+                  disabled: isAtMinSpeechRate,
+                  onclick: stepSpeechRateDown,
+                  ariaLabel: 'Slower speech speed',
+                  title: 'Decrease speech speed (,)',
+                  icon: {
+                    kind: 'rate',
+                    direction: 'down',
+                    size: 14,
+                    strokeWidth: 2,
+                  },
+                  label: 'Slower',
+                  labelClass: 'ml-1',
+                })}
+                {@render ttsRateStatus(
+                  'inline-flex min-h-11 min-w-14 items-center justify-center rounded-full border border-white/10 bg-white/5 px-2.5 text-xs font-semibold tabular-nums text-primary-300',
+                )}
+                {@render ttsActionButton({
+                  className: 'action-btn min-h-11 flex-1 rounded-full px-3',
+                  disabled: isAtMaxSpeechRate,
+                  onclick: stepSpeechRateUp,
+                  ariaLabel: 'Faster speech speed',
+                  title: 'Increase speech speed (.)',
+                  icon: {
+                    kind: 'rate',
+                    direction: 'up',
+                    size: 14,
+                    strokeWidth: 2,
+                  },
+                  label: 'Faster',
+                  labelClass: 'ml-1',
+                })}
               </div>
             </div>
           {/if}
