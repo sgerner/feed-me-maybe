@@ -3,108 +3,15 @@ import {
   canSwipeCardLeft,
   clampCardSwipeOffset,
   closeOpenOverflowMenus,
-  DEFAULT_OVERFLOW_MENU_HEIGHT,
   getCardSwipeIndicator,
   MAX_SWIPE_OFFSET,
-  OVERFLOW_MENU_MARGIN,
   resolveCardSwipeAction,
-  shouldFlipOverflowMenu,
   SWIPE_ACTION_THRESHOLD,
   SWIPE_LONG_LEFT_THRESHOLD,
   type OverflowMenuElementLike,
 } from './article-card-ui';
 
 describe('article-card-ui utilities', () => {
-  describe('shouldFlipOverflowMenu', () => {
-    it('flips downward when an upward menu would clip inside #main-content and space exists below', () => {
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: 180,
-          triggerBottom: 220,
-          menuHeight: 152,
-          containerTop: 56,
-          containerBottom: 844,
-          obstructionTop: 780,
-        }),
-      ).toBe(true);
-    });
-
-    it('keeps upward placement when enough room exists above the trigger', () => {
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: 220,
-          triggerBottom: 260,
-          menuHeight: 152,
-          containerTop: 56,
-          containerBottom: 844,
-          obstructionTop: 780,
-        }),
-      ).toBe(false);
-    });
-
-    it('keeps upward placement near .mobile-core-nav at the bottom of #main-content', () => {
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: 720,
-          triggerBottom: 760,
-          menuHeight: 152,
-          containerTop: 56,
-          containerBottom: 844,
-          obstructionTop: 780,
-        }),
-      ).toBe(false);
-
-      // Even in a short viewport where both directions are tight, a trigger right above
-      // .mobile-core-nav keeps upward placement when more space exists above than below.
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: 170,
-          triggerBottom: 210,
-          menuHeight: 152,
-          containerTop: 56,
-          containerBottom: 300,
-          obstructionTop: 236,
-        }),
-      ).toBe(false);
-    });
-
-    it('falls back to default menu height, clamps negative containerTop, and ignores non-obstructing bounds', () => {
-      // menuHeight <= 0 uses DEFAULT_OVERFLOW_MENU_HEIGHT (160) + OVERFLOW_MENU_MARGIN (8) = 168
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: DEFAULT_OVERFLOW_MENU_HEIGHT + OVERFLOW_MENU_MARGIN - 1,
-          triggerBottom: 207,
-          menuHeight: 0,
-          containerTop: -24,
-          containerBottom: 800,
-          obstructionTop: null,
-        }),
-      ).toBe(true);
-
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: DEFAULT_OVERFLOW_MENU_HEIGHT + OVERFLOW_MENU_MARGIN,
-          triggerBottom: 208,
-          menuHeight: 0,
-          containerTop: -24,
-          containerBottom: 800,
-          obstructionTop: 0,
-        }),
-      ).toBe(false);
-
-      // Explicit custom margin and omitted containerTop
-      expect(
-        shouldFlipOverflowMenu({
-          triggerTop: 109,
-          triggerBottom: 149,
-          menuHeight: 100,
-          containerBottom: 600,
-          margin: 12,
-        }),
-      ).toBe(true);
-    });
-  });
-
   describe('closeOpenOverflowMenus', () => {
     it('closes all open menus except the excluded menu', () => {
       const peerA: OverflowMenuElementLike = { open: true };

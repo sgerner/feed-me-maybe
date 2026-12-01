@@ -4,8 +4,6 @@ export const SWIPE_ACTION_THRESHOLD = 60;
 export const SWIPE_LONG_LEFT_THRESHOLD = 140;
 export const MAX_SWIPE_OFFSET = 180;
 export const SWIPE_DAMPING = 0.8;
-export const DEFAULT_OVERFLOW_MENU_HEIGHT = 160;
-export const OVERFLOW_MENU_MARGIN = 8;
 
 export type CardSwipeDirection =
   'none' | 'undecided' | 'horizontal' | 'vertical';
@@ -28,16 +26,6 @@ export type CardSwipeIndicator =
       opacity: number;
     };
 
-export type OverflowMenuPlacementInput = {
-  triggerTop: number;
-  triggerBottom: number;
-  menuHeight: number;
-  containerTop?: number;
-  containerBottom: number;
-  obstructionTop?: number | null;
-  margin?: number;
-};
-
 export type OverflowMenuElementLike = {
   open: boolean;
   removeAttribute?: (name: string) => void;
@@ -46,29 +34,6 @@ export type OverflowMenuElementLike = {
 export type OverflowMenuRootLike = {
   querySelectorAll: (selector: string) => Iterable<OverflowMenuElementLike>;
 };
-
-export function shouldFlipOverflowMenu(
-  input: OverflowMenuPlacementInput,
-): boolean {
-  const effectiveTop = Math.max(0, input.containerTop ?? 0);
-  const effectiveBottom =
-    input.obstructionTop != null && input.obstructionTop > effectiveTop
-      ? Math.min(input.containerBottom, input.obstructionTop)
-      : input.containerBottom;
-  const resolvedMenuHeight =
-    input.menuHeight > 0 ? input.menuHeight : DEFAULT_OVERFLOW_MENU_HEIGHT;
-  const margin = input.margin ?? OVERFLOW_MENU_MARGIN;
-  const requiredSpace = resolvedMenuHeight + margin;
-
-  const spaceAbove = input.triggerTop - effectiveTop;
-  const spaceBelow = effectiveBottom - input.triggerBottom;
-
-  if (spaceAbove >= requiredSpace) {
-    return false;
-  }
-
-  return spaceBelow > spaceAbove;
-}
 
 export function closeOpenOverflowMenus(
   root: OverflowMenuRootLike | null | undefined,

@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyMatchCountDelta,
-  buildPinnedSearchHref,
   buildPinnedSearchQuery,
   buildSearchQuery,
   buildUnreadSearchQuery,
@@ -146,30 +145,20 @@ describe('single is: state token handling', () => {
 });
 
 describe('pinned saved search links and active search matching', () => {
-  it('builds is:unread links for unscoped pinned searches and preserves explicit state operators', () => {
+  it('builds is:unread queries for unscoped pinned searches and preserves explicit state operators', () => {
+    expect(buildPinnedSearchQuery('   ')).toBe('');
     expect(buildPinnedSearchQuery('quantum')).toBe('quantum is:unread');
-    expect(buildPinnedSearchHref({ query: 'quantum', sort: 'relevance' })).toBe(
-      '/search?q=quantum+is%3Aunread&sort=relevance',
+    expect(buildPinnedSearchQuery('quantum is:unread')).toBe(
+      'quantum is:unread',
     );
-
-    expect(
-      buildPinnedSearchHref({ query: 'quantum is:unread', sort: 'recent' }),
-    ).toBe('/search?q=quantum+is%3Aunread&sort=recent');
-    expect(
-      buildPinnedSearchHref({ query: 'quantum is:saved', sort: 'relevance' }),
-    ).toBe('/search?q=quantum+is%3Asaved&sort=relevance');
-    expect(
-      buildPinnedSearchHref({ query: 'quantum is:read', sort: 'recent' }),
-    ).toBe('/search?q=quantum+is%3Aread&sort=recent');
-    expect(
-      buildPinnedSearchHref({ query: 'quantum is:hidden', sort: 'relevance' }),
-    ).toBe('/search?q=quantum+is%3Ahidden&sort=relevance');
-    expect(
-      buildPinnedSearchHref({
-        query: 'quantum is:rejected',
-        sort: 'relevance',
-      }),
-    ).toBe('/search?q=quantum+is%3Arejected&sort=relevance');
+    expect(buildPinnedSearchQuery('quantum is:saved')).toBe('quantum is:saved');
+    expect(buildPinnedSearchQuery('quantum is:read')).toBe('quantum is:read');
+    expect(buildPinnedSearchQuery('quantum is:hidden')).toBe(
+      'quantum is:hidden',
+    );
+    expect(buildPinnedSearchQuery('quantum is:rejected')).toBe(
+      'quantum is:rejected',
+    );
     expect(buildPinnedSearchQuery('quantum "is:saved"')).toBe(
       'quantum "is:saved" is:unread',
     );

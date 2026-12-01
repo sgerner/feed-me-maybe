@@ -621,10 +621,6 @@ function readAtomRootTag(
   };
 }
 
-export function hasAtomRootElement(xml: string): boolean {
-  return readAtomRootTag(xml) !== null;
-}
-
 function hasClosedRootElement(
   xml: string,
   rootStart: number,

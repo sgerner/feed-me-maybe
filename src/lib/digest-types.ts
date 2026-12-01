@@ -145,7 +145,7 @@ export const EMPTY_DIGEST_INCLUSION_COUNTS: DigestInclusionCounts = {
   deduplicatedArticles: 0,
 };
 
-export function createEmptyDigest(now = Date.now()): WeeklyDigestResult {
+function createEmptyDigest(now = Date.now()): WeeklyDigestResult {
   return {
     headline: 'Calm Daily Briefing',
     summary: '',

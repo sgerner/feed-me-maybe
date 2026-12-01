@@ -129,12 +129,12 @@ describe('private environment configuration and guarded loader', () => {
       REDDIT_USER_AGENT: 'dotenv-agent/2.0',
     }));
 
-    const { isPasswordSet, verifyPassword } =
-      await import('./auth/password.ts');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { verifyPassword } = await import('./auth/password.ts');
     const { getConfiguredProxyBaseUrl } = await import('./proxy.ts');
 
-    expect(isPasswordSet()).toBe(true);
     expect(verifyPassword('dotenv-password')).toBe(true);
+    expect(verifyPassword('wrong-password')).toBe(false);
     expect(getConfiguredProxyBaseUrl()).toBe(
       'https://dotenv-proxy.example.workers.dev/',
     );
@@ -144,7 +144,9 @@ describe('private environment configuration and guarded loader', () => {
     expect(verifyPassword('rotated-runtime-password')).toBe(true);
 
     touchEnv('APP_PASSWORD', '');
-    expect(isPasswordSet()).toBe(false);
+    expect(verifyPassword('rotated-runtime-password')).toBe(false);
+    expect(verifyPassword('')).toBe(false);
+    expect(errorSpy).toHaveBeenCalled();
 
     touchEnv('PROXY_BASE_URL', 'https://runtime-proxy.example.workers.dev');
     expect(getConfiguredProxyBaseUrl()).toBe(

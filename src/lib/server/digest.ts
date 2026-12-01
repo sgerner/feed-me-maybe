@@ -31,23 +31,14 @@ import {
   type DigestInclusionCounts,
   type DigestSynthesisStatus,
   type WeeklyDigestResult as SharedWeeklyDigestResult,
-  type WeeklyDigestStats,
   type WeeklyDigestStory as SharedWeeklyDigestStory,
   type WeeklyDigestTheme as SharedWeeklyDigestTheme,
 } from '#lib/digest-types.ts';
 
-export { WEEKLY_DIGEST_LIMIT };
-export type {
-  DigestArticle,
-  DigestCluster,
-  DigestHistoryEntry,
-  DigestInclusionCounts,
-  DigestSynthesisStatus,
-  WeeklyDigestStats,
-};
-export type WeeklyDigestTheme = SharedWeeklyDigestTheme<FeedArticleRow>;
-export type WeeklyDigestStory = SharedWeeklyDigestStory<FeedArticleRow>;
-export type CalmDailyBriefing = SharedCalmDailyBriefing<FeedArticleRow>;
+export type { DigestArticle, DigestCluster };
+type WeeklyDigestTheme = SharedWeeklyDigestTheme<FeedArticleRow>;
+type WeeklyDigestStory = SharedWeeklyDigestStory<FeedArticleRow>;
+type CalmDailyBriefing = SharedCalmDailyBriefing<FeedArticleRow>;
 export type WeeklyDigestResult = SharedWeeklyDigestResult<FeedArticleRow> & {
   clusters: DigestCluster[];
 };
@@ -790,8 +781,6 @@ export function normalizeCalmBriefingResponse(
     uncertainty,
   };
 }
-
-export const normalizeDigestResponse = normalizeCalmBriefingResponse;
 
 function pickDigestSelection(articles: FeedArticleRow[]): FeedArticleRow[] {
   const selected: FeedArticleRow[] = [];
@@ -2060,16 +2049,6 @@ export async function getWeeklyDigestArticles(
       },
     );
   });
-}
-
-export function getWeeklyDigestSelectionPreview(
-  articles: FeedArticleRow[],
-): WeeklyDigestArticleContext[] {
-  const { representatives, clusters } = deduplicateDigestArticles(articles);
-  const clusterMap = clusterLookup(clusters);
-  return pickDigestSelection(representatives).map((article) =>
-    buildArticleContext(article, clusterMap),
-  );
 }
 
 function findNeighborsInIds(

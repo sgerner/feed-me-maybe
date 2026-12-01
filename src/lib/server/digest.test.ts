@@ -290,8 +290,7 @@ describe('weekly digest', () => {
 
   it('resolves missing summaries from ready AI metadata and stripped content excerpts, invalidates cache on upgrades, and hides raw HTML', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { getWeeklyDigestArticles, getWeeklyDigestSelectionPreview } =
-      await import('./digest');
+    const { getWeeklyDigestArticles } = await import('./digest');
     const db = getDb();
     const now = Date.now();
 
@@ -442,14 +441,10 @@ describe('weekly digest', () => {
       afterReadyAi.allArticles.find((article) => article.id === 'crawl-upgrade')
         ?.summary,
     ).toBe('Grounded AI metadata summary.');
-
-    const preview = getWeeklyDigestSelectionPreview(afterReadyAi.allArticles);
-    expect(preview.find((item) => item.id === 'crawl-upgrade')?.summary).toBe(
-      'Grounded AI metadata summary.',
-    );
-    expect(preview.find((item) => item.id === 'html-summary')?.summary).toBe(
-      'Direct RSS summary & notes.',
-    );
+    expect(
+      afterReadyAi.allArticles.find((article) => article.id === 'html-summary')
+        ?.summary,
+    ).toBe('Direct RSS summary & notes.');
   });
 
   it('keeps epoch milliseconds from overpowering digest relevance scores', async () => {
@@ -944,9 +939,12 @@ describe('weekly digest', () => {
   });
 
   it('accepts case-insensitive status, null uncertainty, fenced JSON, and interleaves diverse feeds', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
     const {
       extractDigestJson,
-      getWeeklyDigestSelectionPreview,
+      getWeeklyDigestArticles,
       normalizeCalmBriefingResponse,
     } = await import('./digest');
 
@@ -979,54 +977,95 @@ describe('weekly digest', () => {
       status: 'new',
     });
 
-    const now = Date.now();
-    const preview = getWeeklyDigestSelectionPreview([
-      ...[1, 2, 3].map((i) => ({
-        id: `a-${i}`,
-        feed_id: 'feed-a',
-        url: `https://a.example/${i}`,
-        title: `Unique alpha topic ${i}`,
-        author: null,
-        summary: '',
-        image_url: null,
-        categories: '[]',
-        published_at: now - i,
-        fetched_at: now - i,
-        read: 0,
-        saved: 0,
-        hidden: 0,
-        thumbs_up: 0,
-        thumbs_down: 0,
-        heuristic_score: 100 - i,
-        combined_score: 100 - i,
-        feed_title: 'Feed A',
-        feed_url: 'https://a.example/rss',
-        feed_open_mode: 'app',
-      })),
-      {
-        id: 'b-1',
-        feed_id: 'feed-b',
-        url: 'https://b.example/1',
-        title: 'Distinct beta topic',
-        author: null,
-        summary: '',
-        image_url: null,
-        categories: '[]',
-        published_at: now - 10,
-        fetched_at: now - 10,
-        read: 0,
-        saved: 0,
-        hidden: 0,
-        thumbs_up: 0,
-        thumbs_down: 0,
-        heuristic_score: 60,
-        combined_score: 60,
-        feed_title: 'Feed B',
-        feed_url: 'https://b.example/rss',
-        feed_open_mode: 'app',
-      },
-    ]);
-    expect(preview.slice(0, 2).map((item) => item.id)).toEqual(['a-1', 'b-1']);
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    const completeChat = vi.fn(async () =>
+      JSON.stringify({
+        headline: 'Interleaved Briefing',
+        summary: 'Diverse feeds interleaved.',
+        takeaways: ['Alpha and Beta covered.'],
+        topSignal: [{ articleId: 'a-1', reason: 'Alpha lead.', status: 'new' }],
+        worthYourTime: [
+          { articleId: 'b-1', reason: 'Beta highlight.', status: 'new' },
+        ],
+        whatChanged: [],
+        uncertainty: [],
+        themes: [],
+      }),
+    );
+    const clientSpy = vi
+      .spyOn(runtimeModule, 'getConfiguredAiClient')
+      .mockResolvedValue({ completeChat } as never);
+    try {
+      const db = getDb();
+      const now = Date.now();
+      const creds = encrypt(JSON.stringify({ apiKey: 'interleave-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'interleave-cfg',
+        'openai',
+        'gpt-4o-mini',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run('feed-a', 'https://a.example/rss', 'Feed A', now, now);
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run('feed-b', 'https://b.example/rss', 'Feed B', now, now);
+
+      const insert = db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, categories, published_at, fetched_at,
+            read, saved, hidden, heuristic_score, combined_score, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '', '[]', ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+      );
+      for (const i of [1, 2, 3]) {
+        insert.run(
+          `a-${i}`,
+          'feed-a',
+          `https://a.example/${i}`,
+          `Unique alpha topic ${i}`,
+          now - i,
+          now - i,
+          100 - i,
+          100 - i,
+          now,
+          now,
+        );
+      }
+      insert.run(
+        'b-1',
+        'feed-b',
+        'https://b.example/1',
+        'Distinct beta topic',
+        now - 10,
+        now - 10,
+        60,
+        60,
+        now,
+        now,
+      );
+
+      const digest = await getWeeklyDigestArticles({ now, forceRefresh: true });
+      expect(digest.aiGenerated).toBe(true);
+      expect(completeChat).toHaveBeenCalledTimes(1);
+      const userPrompt = String(
+        (completeChat.mock.calls[0] as unknown[] | undefined)?.[1] ?? '',
+      );
+      const promptedIds = [...userPrompt.matchAll(/^- ID: ([^\s|]+)/gm)].map(
+        (match) => match[1],
+      );
+      expect(promptedIds.slice(0, 2)).toEqual(['a-1', 'b-1']);
+    } finally {
+      clientSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
   });
 
   it('skips AI during provider cooldown, honors AbortSignal, and avoids overwriting AI cache with fallback', async () => {
@@ -1158,7 +1197,7 @@ describe('weekly digest', () => {
   it('excludes cleared articles and explicitly hidden read articles while keeping hide_on_open read articles, and keeps cache across read/score updates', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { getWeeklyDigestArticles } = await import('./digest');
-    const { createEmptyDigest } = await import('#lib/digest-types.ts');
+    const { EMPTY_DIGEST } = await import('#lib/digest-types.ts');
     const db = getDb();
     const now = Date.now();
 
@@ -1256,12 +1295,11 @@ describe('weekly digest', () => {
     expect(second.inclusionCounts.read).toBe(2);
     expect(second.inclusionCounts.saved).toBe(1);
 
-    const empty = createEmptyDigest(now);
-    expect(empty.aiEnabled).toBe(false);
-    expect(empty.aiGenerated).toBe(false);
-    expect(empty.synthesisStatus).toBe('empty');
-    expect(empty.inclusionCounts.eligibleArticles).toBe(0);
-    expect('clusters' in empty).toBe(false);
+    expect(EMPTY_DIGEST.aiEnabled).toBe(false);
+    expect(EMPTY_DIGEST.aiGenerated).toBe(false);
+    expect(EMPTY_DIGEST.synthesisStatus).toBe('empty');
+    expect(EMPTY_DIGEST.inclusionCounts.eligibleArticles).toBe(0);
+    expect('clusters' in EMPTY_DIGEST).toBe(false);
   });
 
   it('batches explicit-hide checks into at most one user_interactions query on warm 30-day requests', async () => {

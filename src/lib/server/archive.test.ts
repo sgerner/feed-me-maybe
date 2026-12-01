@@ -2,7 +2,6 @@ import dns from 'node:dns/promises';
 import { performance } from 'node:perf_hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  extractWithCssSelector,
   fetchArchivedArticle,
   fetchPublisherArticle,
   hasRootHtmlBackgroundColor,
@@ -459,20 +458,6 @@ describe('archive fetching safety and challenge detection', () => {
         </body>
       </html>`;
 
-    // Deduplicates overlapping nested matches when both outer and inner match
-    const direct = extractWithCssSelector(
-      nonStandardHtml,
-      'https://93.184.216.34/posts/1',
-      '.custom-story-shell, .custom-story-body',
-    );
-    expect(direct?.content).toContain(
-      'Custom CSS selector extracted paragraph one',
-    );
-    expect(direct?.content).toContain('https://93.184.216.34/docs/guide');
-    expect(
-      direct?.content.match(/Custom CSS selector extracted paragraph one/g),
-    ).toHaveLength(1);
-
     const fetchMock = vi.fn(
       async () =>
         new Response(nonStandardHtml, {
@@ -481,6 +466,24 @@ describe('archive fetching safety and challenge detection', () => {
         }),
     );
     vi.stubGlobal('fetch', fetchMock);
+
+    // Deduplicates overlapping nested matches when both outer and inner match
+    const nestedDeduplicated = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/1',
+      undefined,
+      '.custom-story-shell, .custom-story-body',
+    );
+    expect(nestedDeduplicated?.content).toContain(
+      'Custom CSS selector extracted paragraph one',
+    );
+    expect(nestedDeduplicated?.content).toContain(
+      'https://93.184.216.34/docs/guide',
+    );
+    expect(
+      nestedDeduplicated?.content.match(
+        /Custom CSS selector extracted paragraph one/g,
+      ),
+    ).toHaveLength(1);
 
     const withMatchingSelector = await fetchPublisherArticle(
       'https://93.184.216.34/posts/1',
@@ -534,7 +537,7 @@ describe('archive fetching safety and challenge detection', () => {
     expect(linkedomTracker.parseHtmlCalls).toBe(0);
   });
 
-  it('deduplicates nested CSS matches in one parse, strips title tags, resolves relative URLs, and preserves code literals', () => {
+  it('deduplicates nested CSS matches in one parse, strips title tags, resolves relative URLs, and preserves code literals', async () => {
     const html = `<!doctype html>
       <html>
         <head><title>Release <b>Notes</b> &amp; Guide</title></head>
@@ -553,33 +556,47 @@ describe('archive fetching safety and challenge detection', () => {
         </body>
       </html>`;
 
-    linkedomTracker.parseHtmlCalls = 0;
-    expect(
-      extractWithCssSelector(
-        html,
-        'https://93.184.216.34/blog/v2/post',
-        'div[',
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(html, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
       ),
-    ).toBeNull();
-    expect(linkedomTracker.parseHtmlCalls).toBe(0);
+    );
 
     linkedomTracker.parseHtmlCalls = 0;
-    expect(
-      extractWithCssSelector(
-        html,
-        'https://93.184.216.34/blog/v2/post',
-        'div:nth-child(abc)',
-      ),
-    ).toBeNull();
-    expect(linkedomTracker.parseHtmlCalls).toBe(1);
-
-    linkedomTracker.parseHtmlCalls = 0;
-    const extracted = extractWithCssSelector(
-      html,
+    const malformedFallback = await fetchPublisherArticle(
       'https://93.184.216.34/blog/v2/post',
+      undefined,
+      'div[',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(malformedFallback?.content).toContain(
+      'user-content-readability-page-1',
+    );
+
+    linkedomTracker.parseHtmlCalls = 0;
+    const invalidNthFallback = await fetchPublisherArticle(
+      'https://93.184.216.34/blog/v2/post',
+      undefined,
+      'div:nth-child(abc)',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(invalidNthFallback?.content).toContain(
+      'user-content-readability-page-1',
+    );
+
+    linkedomTracker.parseHtmlCalls = 0;
+    const extracted = await fetchPublisherArticle(
+      'https://93.184.216.34/blog/v2/post',
+      undefined,
       '.story-shell, .story-section, .story-leaf, .story-callout',
     );
     expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(extracted?.content).not.toContain('user-content-readability-page-1');
     expect(extracted?.title).toBe('Release  Notes  & Guide');
     expect(
       extracted?.content.match(/Nested paragraph content kept once/g),
@@ -954,13 +971,6 @@ describe('archive fetching safety and challenge detection', () => {
         </body>
       </html>`;
 
-    const selectorResult = extractWithCssSelector(
-      metaEdgeCasesHtml,
-      'https://93.184.216.34/posts/edge',
-      '.story',
-    );
-    expect(selectorResult?.title).toBe('İstanbul & Beyond');
-
     vi.stubGlobal(
       'fetch',
       vi.fn(
@@ -992,9 +1002,19 @@ describe('archive fetching safety and challenge detection', () => {
           <article class="story"><p>${body}</p></article>
         </body>
       </html>`;
-    const titleResult = extractWithCssSelector(
-      uppercaseTitleHtml,
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(uppercaseTitleHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const titleResult = await fetchPublisherArticle(
       'https://93.184.216.34/posts/title',
+      undefined,
       '.story',
     );
     expect(titleResult?.title).toBe('Breaking "Story" <2026>');
@@ -1011,9 +1031,19 @@ describe('archive fetching safety and challenge detection', () => {
           <article class="story"><p>${body}</p></article>
         </body>
       </html>`;
-    const singleQuoteResult = extractWithCssSelector(
-      singleQuoteAndBrokenPriorMetaHtml,
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(singleQuoteAndBrokenPriorMetaHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const singleQuoteResult = await fetchPublisherArticle(
       'https://93.184.216.34/posts/single-quote',
+      undefined,
       '.story',
     );
     expect(singleQuoteResult?.title).toBe('Single Quoted Title');
@@ -1037,11 +1067,23 @@ describe('archive fetching safety and challenge detection', () => {
       `</title></head><body><article><h1>Story</h1><p>${body}</p></article></body></html>`;
 
     // Warm up HTML parser & Readability once before measuring per-input runtime
-    extractWithCssSelector(
-      `<!doctype html><html><body><article><p>${body}</p></article></body></html>`,
+    const warmupHtml = `<!doctype html><html><body><article><h1>Warmup</h1><p>${body}</p></article></body></html>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(warmupHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    await fetchPublisherArticle(
       'https://93.184.216.34/warmup',
+      undefined,
       'article',
     );
+    await fetchPublisherArticle('https://93.184.216.34/warmup');
 
     for (const html of [
       unclosedMetaHtml,
@@ -1049,19 +1091,6 @@ describe('archive fetching safety and challenge detection', () => {
       unclosedTitleHtml,
       unclosedTagInTitleHtml,
     ]) {
-      const selectorStart = performance.now();
-      const selectorExtracted = extractWithCssSelector(
-        html,
-        'https://93.184.216.34/story',
-        'article',
-      );
-      const selectorElapsedMs = performance.now() - selectorStart;
-
-      expect(selectorExtracted?.content).toContain(
-        'Readable paragraph sentence.',
-      );
-      expect(selectorElapsedMs).toBeLessThan(200);
-
       vi.stubGlobal(
         'fetch',
         vi.fn(
@@ -1072,6 +1101,19 @@ describe('archive fetching safety and challenge detection', () => {
             }),
         ),
       );
+
+      const selectorStart = performance.now();
+      const selectorExtracted = await fetchPublisherArticle(
+        'https://93.184.216.34/story',
+        undefined,
+        'article',
+      );
+      const selectorElapsedMs = performance.now() - selectorStart;
+
+      expect(selectorExtracted?.content).toContain(
+        'Readable paragraph sentence.',
+      );
+      expect(selectorElapsedMs).toBeLessThan(200);
 
       const publisherStart = performance.now();
       const publisherExtracted = await fetchPublisherArticle(

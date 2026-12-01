@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   createOverflowMenuDismissalGuard,
+  DEFAULT_OVERFLOW_MENU_GAP_PX,
   getThumbnailKey,
   hasSelectedText,
   isBrokenThumbnailElement,
@@ -422,6 +423,51 @@ describe('resolveOverflowMenuPlacement', () => {
         mobileNavHeight: 64,
       }),
     ).toBe('up');
+  });
+
+  it('clamps negative bounds, applies default and custom gaps, and breaks tight-viewport ties toward larger clearance', () => {
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: 100 + DEFAULT_OVERFLOW_MENU_GAP_PX - 1,
+        triggerBottom: 147,
+        menuHeight: 100,
+        containerTop: -24,
+        viewportHeight: 800,
+      }),
+    ).toBe('down');
+
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: 100 + DEFAULT_OVERFLOW_MENU_GAP_PX,
+        triggerBottom: 148,
+        menuHeight: 100,
+        containerTop: -24,
+        viewportHeight: 800,
+      }),
+    ).toBe('up');
+
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: 111,
+        triggerBottom: 151,
+        menuHeight: 100,
+        viewportHeight: 600,
+        gap: 12,
+      }),
+    ).toBe('down');
+
+    // Tight viewport where neither side fits: chooses "down" only when bottomClearance > topClearance
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: 120,
+        triggerBottom: 160,
+        menuHeight: 152,
+        containerTop: 56,
+        containerBottom: 300,
+        viewportHeight: 300,
+        mobileNavHeight: 64,
+      }),
+    ).toBe('down');
   });
 });
 
