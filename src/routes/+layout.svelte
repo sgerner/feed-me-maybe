@@ -171,6 +171,7 @@
       if (matched) {
         cachedArticle = {
           ...matched,
+          summary: matched.summary || article.summary || null,
           read: Boolean(article.read || matched.read),
         };
       }

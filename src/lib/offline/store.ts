@@ -447,7 +447,7 @@ function boundDigestArticleRecord(
   return next;
 }
 
-function getDigestArticleScore(article: DigestPayloadRecord): number {
+function getDigestArticleScore(article: DigestPayloadRecord): number | null {
   for (const key of ['rank_score', 'offline_rank_score']) {
     const raw = article[key];
     if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
@@ -464,7 +464,7 @@ function getDigestArticleScore(article: DigestPayloadRecord): number {
   if (typeof heuristic === 'number' && Number.isFinite(heuristic)) {
     return heuristic;
   }
-  return -Infinity;
+  return null;
 }
 
 function isDigestPayloadEmpty(payload: OfflineJsonValue): boolean {
@@ -497,6 +497,18 @@ function isAiDigestRecord(item: Pick<CachedDigest, 'payload'>): boolean {
   return isAiDigestPayload(item.payload);
 }
 
+function isFallbackDigestPayload(payload: OfflineJsonValue): boolean {
+  const record = asObjectRecord(payload);
+  if (!record || isAiDigestPayload(record)) return false;
+  if (record.synthesisStatus === 'fallback') return true;
+  if (record.synthesisStatus === 'heuristic') return false;
+  return record.aiEnabled === true;
+}
+
+function isFallbackDigestRecord(item: Pick<CachedDigest, 'payload'>): boolean {
+  return isFallbackDigestPayload(item.payload);
+}
+
 function getDigestWindowDays(payload: OfflineJsonValue): number | null {
   const record = asObjectRecord(payload);
   const days = record?.windowDays;
@@ -516,6 +528,13 @@ function boundStoryArray(
     for (const [key, value] of Object.entries(story)) {
       if (key === 'article') continue;
       nextStory[key] = cloneOfflineJsonValue(value);
+    }
+    if (Array.isArray(story.relatedArticleIds)) {
+      for (const rawId of story.relatedArticleIds) {
+        if (typeof rawId === 'string' && rawId) {
+          referencedIds.add(rawId);
+        }
+      }
     }
     const article = asObjectRecord(story.article);
     if (!article) {
@@ -669,9 +688,16 @@ function boundOfflineDigestPayload(
       );
 
     const ranked = [...indexed].sort((a, b) => {
-      const scoreDiff =
-        getDigestArticleScore(b.article) - getDigestArticleScore(a.article);
-      return scoreDiff !== 0 ? scoreDiff : a.index - b.index;
+      const aScore = getDigestArticleScore(a.article);
+      const bScore = getDigestArticleScore(b.article);
+      if (aScore !== null && bScore !== null) {
+        if (bScore !== aScore) return bScore - aScore;
+      } else if (aScore !== null) {
+        return -1;
+      } else if (bScore !== null) {
+        return 1;
+      }
+      return a.index - b.index;
     });
 
     const keptIds = new Set<string>();
@@ -731,8 +757,9 @@ function boundOfflineDigestPayload(
 }
 
 function sortCachedDigests(a: CachedDigest, b: CachedDigest): number {
-  const aiDiff = Number(isAiDigestRecord(b)) - Number(isAiDigestRecord(a));
-  if (aiDiff !== 0) return aiDiff;
+  const fallbackDiff =
+    Number(isFallbackDigestRecord(a)) - Number(isFallbackDigestRecord(b));
+  if (fallbackDiff !== 0) return fallbackDiff;
   return b.updatedAt - a.updatedAt || a.key.localeCompare(b.key);
 }
 
@@ -769,37 +796,53 @@ export async function cacheDigest(
         item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
     );
     const boundedPayload = boundOfflineDigestPayload(digest.payload);
-    const incomingIsAi = isAiDigestPayload(boundedPayload);
+    const incomingIsFallback = isFallbackDigestPayload(boundedPayload);
     const incomingWindowDays = getDigestWindowDays(boundedPayload);
 
-    // Do not let a non-AI fallback response shadow an existing AI briefing for the same window.
+    const existingByKey = new Map(existing.map((item) => [item.key, item]));
+    const sameWindowExisting =
+      incomingWindowDays !== null
+        ? existing
+            .filter(
+              (item) =>
+                getDigestWindowDays(item.payload) === incomingWindowDays,
+            )
+            .sort(sortCachedDigests)
+        : [];
+
+    // Do not let a transient fallback response shadow an existing AI briefing for the same window.
     if (
-      !incomingIsAi &&
-      incomingWindowDays !== null &&
-      existing.some(
-        (item) =>
-          isAiDigestRecord(item) &&
-          getDigestWindowDays(item.payload) === incomingWindowDays,
-      )
+      incomingIsFallback &&
+      sameWindowExisting.some((item) => isAiDigestRecord(item))
     ) {
       return;
     }
 
-    const existingByKey = new Map(existing.map((item) => [item.key, item]));
-    const merged = new Map(existingByKey);
     const targetKey = scopedKey(scope, digest.id);
-    const previous = merged.get(targetKey);
+    const previousAtKey = existingByKey.get(targetKey);
 
-    // Prevent overwriting an existing AI briefing at the same key with a non-AI payload.
-    if (previous && isAiDigestRecord(previous) && !incomingIsAi) {
+    // Prevent overwriting an existing AI briefing at the same key with a transient fallback payload.
+    if (
+      previousAtKey &&
+      isAiDigestRecord(previousAtKey) &&
+      incomingIsFallback
+    ) {
       return;
     }
 
-    const maxExistingUpdatedAt = existing.reduce(
+    const previous = previousAtKey ?? sameWindowExisting[0];
+    const merged = new Map(existingByKey);
+    for (const duplicate of sameWindowExisting) {
+      if (duplicate.key !== targetKey) {
+        merged.delete(duplicate.key);
+      }
+    }
+
+    const maxExistingUpdatedAt = [...merged.values()].reduce(
       (max, item) => Math.max(max, item.updatedAt),
       0,
     );
-    const timestamp = incomingIsAi
+    const timestamp = !incomingIsFallback
       ? Math.max(now(), maxExistingUpdatedAt + 1)
       : now();
 
@@ -818,26 +861,28 @@ export async function cacheDigest(
       .sort(sortCachedDigests)
       .slice(0, digestLimit);
 
-    const aiKept = prioritized.filter(isAiDigestRecord);
-    const nonAiKept = prioritized.filter((item) => !isAiDigestRecord(item));
-    if (aiKept.length > 0 && nonAiKept.length > 0) {
-      const minAiUpdatedAt = aiKept.reduce(
+    const primaryKept = prioritized.filter(
+      (item) => !isFallbackDigestRecord(item),
+    );
+    const fallbackKept = prioritized.filter(isFallbackDigestRecord);
+    if (primaryKept.length > 0 && fallbackKept.length > 0) {
+      const minPrimaryUpdatedAt = primaryKept.reduce(
         (min, item) => Math.min(min, item.updatedAt),
         Infinity,
       );
-      let ceiling = minAiUpdatedAt - 1;
-      for (let i = 0; i < nonAiKept.length; i += 1) {
-        if (nonAiKept[i].updatedAt > ceiling) {
-          nonAiKept[i] = {
-            ...nonAiKept[i],
+      let ceiling = minPrimaryUpdatedAt - 1;
+      for (let i = 0; i < fallbackKept.length; i += 1) {
+        if (fallbackKept[i].updatedAt > ceiling) {
+          fallbackKept[i] = {
+            ...fallbackKept[i],
             updatedAt: ceiling,
           };
         }
-        ceiling = nonAiKept[i].updatedAt - 1;
+        ceiling = fallbackKept[i].updatedAt - 1;
       }
     }
 
-    const kept = [...aiKept, ...nonAiKept];
+    const kept = [...primaryKept, ...fallbackKept];
     const keptKeys = new Set(kept.map((item) => item.key));
     const deleteKeys = existing
       .filter((item) => !keptKeys.has(item.key))

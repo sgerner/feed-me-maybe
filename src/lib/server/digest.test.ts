@@ -288,10 +288,13 @@ describe('weekly digest', () => {
     ]);
   });
 
-  it('resolves missing summaries from ready AI metadata and stripped content excerpts, invalidates cache on upgrades, and hides raw HTML', async () => {
+  it('prefers ready AI summaries over stub RSS summaries, falls back to direct RSS summaries and stripped content excerpts, and ignores pending AI metadata', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { getWeeklyDigestArticles, getWeeklyDigestSelectionPreview } =
-      await import('./digest');
+    const {
+      getWeeklyDigestArticles,
+      getWeeklyDigestSelectionPreview,
+      projectDigestResponse,
+    } = await import('./digest');
     const db = getDb();
     const now = Date.now();
 
@@ -341,6 +344,20 @@ describe('weekly digest', () => {
       now,
       now,
     );
+    insertArticle.run(
+      'stub-comments',
+      'https://summary.example.com/stub-comments',
+      'Aggregator link post with stub comments summary',
+      '<p>Comments</p>',
+      '<article><p>Body excerpt behind stub link.</p></article>',
+      0,
+      now - 3_000,
+      now - 3_000,
+      88,
+      88,
+      now,
+      now,
+    );
 
     const initial = await getWeeklyDigestArticles(now);
     expect(initial.cacheHit).toBe(false);
@@ -365,19 +382,17 @@ describe('weekly digest', () => {
       )?.reason,
     ).toContain('Full text story awaiting crawl');
 
-    // Direct RSS summary takes precedence over AI metadata and strips HTML
-    db.prepare(
-      `INSERT INTO article_ai_metadata
-         (id, article_id, summary, analysis_status, processed_at, created_at)
-       VALUES (?, 'html-summary', 'AI summary should not override direct summary', 'ready', ?, ?)`,
-    ).run('ai-html-summary', now, now);
-
-    // Non-ready AI metadata on crawl-upgrade must be ignored and must NOT invalidate cache
+    // Non-ready AI metadata must be ignored and must NOT invalidate cache
     db.prepare(
       `INSERT INTO article_ai_metadata
          (id, article_id, summary, analysis_status, created_at)
        VALUES (?, 'crawl-upgrade', 'Unverified pending AI summary', 'pending', ?)`,
     ).run('ai-crawl-upgrade', now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, created_at)
+       VALUES (?, 'stub-comments', 'Pending AI summary should not replace yet', 'pending', ?)`,
+    ).run('ai-stub-comments', now);
 
     const stillCached = await getWeeklyDigestArticles(now + 500);
     expect(stillCached.cacheHit).toBe(true);
@@ -419,17 +434,23 @@ describe('weekly digest', () => {
     expect(crawledArticle).not.toHaveProperty('content_excerpt');
     expect(crawledArticle).not.toHaveProperty('ai_summary');
 
+    // Without ready AI metadata, direct RSS summary overrides body content and strips HTML
     const rssHtmlArticle = afterCrawl.allArticles.find(
       (article) => article.id === 'html-summary',
     );
     expect(rssHtmlArticle?.summary).toBe('Direct RSS summary & notes.');
 
-    // 3) Ready AI metadata overrides crawled content excerpt and invalidates cache
+    // 3) Ready AI metadata overrides both stub RSS summaries (<p>Comments</p>) and crawled content excerpts, invalidating cache
     db.prepare(
       `UPDATE article_ai_metadata
        SET summary = ?, analysis_status = 'ready', processed_at = ?
        WHERE article_id = 'crawl-upgrade'`,
     ).run('Grounded AI metadata summary.', now + 2_000);
+    db.prepare(
+      `UPDATE article_ai_metadata
+       SET summary = ?, analysis_status = 'ready', processed_at = ?
+       WHERE article_id = 'stub-comments'`,
+    ).run('Analyzed AI summary replacing stub comments link.', now + 2_000);
 
     const afterReadyAi = await getWeeklyDigestArticles(now + 2_000);
     expect(afterReadyAi.cacheHit).toBe(false);
@@ -439,13 +460,31 @@ describe('weekly digest', () => {
       )?.reason,
     ).toBe('Grounded AI metadata summary.');
     expect(
+      afterReadyAi.briefing.topSignal.find(
+        (story) => story.article.id === 'stub-comments',
+      )?.reason,
+    ).toBe('Analyzed AI summary replacing stub comments link.');
+    expect(
       afterReadyAi.allArticles.find((article) => article.id === 'crawl-upgrade')
         ?.summary,
     ).toBe('Grounded AI metadata summary.');
+    expect(
+      afterReadyAi.allArticles.find((article) => article.id === 'stub-comments')
+        ?.summary,
+    ).toBe('Analyzed AI summary replacing stub comments link.');
+
+    const projected = projectDigestResponse(afterReadyAi);
+    expect(
+      projected.allArticles.find((article) => article.id === 'stub-comments')
+        ?.summary,
+    ).toBe('Analyzed AI summary replacing stub comments link.');
 
     const preview = getWeeklyDigestSelectionPreview(afterReadyAi.allArticles);
     expect(preview.find((item) => item.id === 'crawl-upgrade')?.summary).toBe(
       'Grounded AI metadata summary.',
+    );
+    expect(preview.find((item) => item.id === 'stub-comments')?.summary).toBe(
+      'Analyzed AI summary replacing stub comments link.',
     );
     expect(preview.find((item) => item.id === 'html-summary')?.summary).toBe(
       'Direct RSS summary & notes.',
@@ -1246,13 +1285,20 @@ describe('weekly digest', () => {
     expect(first.allArticles.map((a) => a.id)).not.toContain('cleared-story');
     expect(first.activeFeeds).toHaveLength(4);
 
-    // Marking an article read/saved and changing its score should NOT thrash the digest cache
+    // Score-only updates keep the digest cache warm, while read/saved triage on a prompted story invalidates it
     db.prepare(
-      'UPDATE articles SET read = 1, saved = 1, heuristic_score = 99, combined_score = 99 WHERE id = ?',
+      'UPDATE articles SET heuristic_score = 99, combined_score = 99 WHERE id = ?',
     ).run('eligible-1');
 
+    const afterScoreOnly = await getWeeklyDigestArticles({ now: now + 500 });
+    expect(afterScoreOnly.cacheHit).toBe(true);
+
+    db.prepare('UPDATE articles SET read = 1, saved = 1 WHERE id = ?').run(
+      'eligible-1',
+    );
+
     const second = await getWeeklyDigestArticles({ now: now + 1000 });
-    expect(second.cacheHit).toBe(true);
+    expect(second.cacheHit).toBe(false);
     expect(second.inclusionCounts.read).toBe(2);
     expect(second.inclusionCounts.saved).toBe(1);
 
@@ -1474,6 +1520,18 @@ describe('weekly digest', () => {
         expect(
           body.allArticles.map((a: { id: string }) => a.id).sort(),
         ).toEqual(expectedEligibleIds);
+
+        // Verify getCachedDigestNeighbors also batches explicit-hide checks without calling hasExplicitHide
+        interactionQueries = 0;
+        const { getCachedDigestNeighbors } = await import('./digest');
+        const neighbors = getCachedDigestNeighbors('auto-hide-open', 30);
+        expect(explicitHideSpy).not.toHaveBeenCalled();
+        expect(interactionQueries).toBeLessThanOrEqual(1);
+        expect(neighbors.previous !== null || neighbors.next !== null).toBe(
+          true,
+        );
+        expect(neighbors.previous).not.toBe('manual-hide-active');
+        expect(neighbors.next).not.toBe('manual-hide-active');
       } finally {
         prepareSpy.mockRestore();
       }
@@ -1482,7 +1540,7 @@ describe('weekly digest', () => {
     }
   });
 
-  it('projects GET /api/digest articles to 10 UI fields, caps theme articles to 3, omits clusters, and shrinks payload bytes by >75%', async () => {
+  it('projects GET /api/digest articles to 12 compact fields with 300-char summaries and finite rank_score, caps theme articles to 3, omits clusters, and shrinks payload bytes by >75%', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { getWeeklyDigestArticles } = await import('./digest');
     const { GET } = await import('../../routes/api/digest/+server');
@@ -1593,8 +1651,10 @@ describe('weekly digest', () => {
       'hidden',
       'id',
       'published_at',
+      'rank_score',
       'read',
       'saved',
+      'summary',
       'title',
       'url',
     ];
@@ -1615,8 +1675,19 @@ describe('weekly digest', () => {
     ];
     expect(embeddedArticles.length).toBeGreaterThan(80);
     for (const article of embeddedArticles) {
+      const typed = article as {
+        feed_id: string;
+        rank_score: number;
+        summary: string;
+      };
       expect(Object.keys(article as object).sort()).toEqual(expectedKeys);
-      expect((article as { feed_id: string }).feed_id).toBe('feed-proj');
+      expect(typed.feed_id).toBe('feed-proj');
+      expect(typeof typed.rank_score).toBe('number');
+      expect(Number.isFinite(typed.rank_score)).toBe(true);
+      expect(typeof typed.summary).toBe('string');
+      expect(typed.summary.length).toBeGreaterThan(0);
+      expect(typed.summary.length).toBeLessThanOrEqual(300);
+      expect('content' in (article as object)).toBe(false);
     }
 
     const unprojectedBytes = Buffer.byteLength(JSON.stringify(unprojected));
@@ -1784,32 +1855,23 @@ describe('weekly digest', () => {
       expect(initial.totalArticles).toBe(60);
       expect(completeChat).toHaveBeenCalledTimes(1);
 
-      // 1. Add low-ranked tail article (outside top 60), lower-ranked duplicate of top-01 on feed-21,
-      //    update fetched_at on top-02, and change read/saved/score on top-03.
+      // 1. Add low-ranked unclustered tail article (outside top 60), update fetched_at on top-02,
+      //    update score without changing selection on top-03, and triage tail-61 -> cache stays warm!
       db.prepare(
         `INSERT INTO articles
            (id, feed_id, url, title, summary, read, saved, hidden,
             published_at, fetched_at, heuristic_score, combined_score,
             categories, created_at, updated_at)
          VALUES (?, 'feed-22', 'https://example.com/tail-61',
-                 'Low ranked peripheral tail item', 'Tail summary', 0, 0, 0,
+                 'Low ranked peripheral tail item', 'Tail summary', 1, 1, 0,
                  ?, ?, 5, 5, '["misc"]', ?, ?)`,
       ).run('tail-61', now - 8 * 3600_000, now, now, now);
-      db.prepare(
-        `INSERT INTO articles
-           (id, feed_id, url, title, summary, read, saved, hidden,
-            published_at, fetched_at, heuristic_score, combined_score,
-            categories, created_at, updated_at)
-         VALUES (?, 'feed-21', 'https://example.com/top-1?utm_source=syndicated',
-                 'Syndicated copy of top 1', 'Duplicate summary', 0, 0, 0,
-                 ?, ?, 15, 15, '["tech"]', ?, ?)`,
-      ).run('dup-01', now - 2 * 3600_000, now, now, now);
       db.prepare('UPDATE articles SET fetched_at = ? WHERE id = ?').run(
         now + 30_000,
         'top-02',
       );
       db.prepare(
-        'UPDATE articles SET read = 1, saved = 1, heuristic_score = 88, combined_score = 88 WHERE id = ?',
+        'UPDATE articles SET heuristic_score = 88, combined_score = 88 WHERE id = ?',
       ).run('top-03');
 
       const afterPoll = await getWeeklyDigestArticles({
@@ -1821,28 +1883,20 @@ describe('weekly digest', () => {
       expect(afterPoll.synthesisStatus).toBe('ai');
       expect(completeChat).toHaveBeenCalledTimes(1);
       // Live rehydration checks
-      expect(afterPoll.totalArticles).toBe(62);
-      expect(afterPoll.allArticles).toHaveLength(62);
+      expect(afterPoll.totalArticles).toBe(61);
+      expect(afterPoll.allArticles).toHaveLength(61);
       expect(afterPoll.inclusionCounts).toEqual(
         expect.objectContaining({
-          eligibleArticles: 62,
+          eligibleArticles: 61,
           read: 1,
           saved: 1,
-          duplicateArticles: 1,
+          duplicateArticles: 0,
           deduplicatedArticles: 61,
         }),
       );
       expect(
-        afterPoll.activeFeeds.some((feed) => feed.title === 'Feed 21'),
-      ).toBe(true);
-      expect(
         afterPoll.activeFeeds.some((feed) => feed.title === 'Feed 22'),
       ).toBe(true);
-      expect(
-        afterPoll.clusters.find(
-          (cluster) => cluster.representativeId === 'top-01',
-        )?.articleIds,
-      ).toEqual(['top-01', 'dup-01']);
 
       // 2. Rotate API key via POST /api/ai/config on the same provider, model, and base URL -> cache stays valid!
       const rotateRes = await postAiConfig({
@@ -1868,7 +1922,135 @@ describe('weekly digest', () => {
       expect(afterKeyRotation.synthesisStatus).toBe('ai');
       expect(completeChat).toHaveBeenCalledTimes(1);
 
-      // 3. Modifying title, summary, or categories on a prompted story invalidates the cache.
+      // 3. Ready AI summary > 180 chars replaces stub RSS summary, and editing past character 180 preserves cacheHit: true!
+      const longAiPrefix =
+        `${'Grounded technical analysis of regional transmission capacity and interconnection queues across the western grid, detailing transformer lead times and tariff reforms for storage operators. '}`.slice(
+          0,
+          185,
+        );
+      db.prepare('UPDATE articles SET summary = ? WHERE id = ?').run(
+        '<p>Comments</p>',
+        'top-01',
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+           (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES ('ai-top-01', 'top-01', ?, 'ready', ?, ?)`,
+      ).run(`${longAiPrefix}Initial tail segment alpha.`, now, now);
+
+      const afterReadyLongAi = await getWeeklyDigestArticles({
+        now: now + 140_000,
+        windowDays: 7,
+      });
+      expect(afterReadyLongAi.cacheHit).toBe(false);
+      expect(completeChat).toHaveBeenCalledTimes(2);
+
+      db.prepare(
+        "UPDATE article_ai_metadata SET summary = ? WHERE article_id = 'top-01'",
+      ).run(
+        `${longAiPrefix}Revised unprompted tail segment beta past 180 characters.`,
+      );
+      const afterTailSummaryEdit = await getWeeklyDigestArticles({
+        now: now + 150_000,
+        windowDays: 7,
+      });
+      expect(afterTailSummaryEdit.cacheHit).toBe(true);
+      expect(completeChat).toHaveBeenCalledTimes(2);
+
+      // 4. Toggling read or saved on a prompted story invalidates weekly_digest_cache.
+      db.prepare('UPDATE articles SET read = 1 WHERE id = ?').run('top-03');
+      const afterPromptedRead = await getWeeklyDigestArticles({
+        now: now + 160_000,
+        windowDays: 7,
+      });
+      expect(afterPromptedRead.cacheHit).toBe(false);
+      expect(completeChat).toHaveBeenCalledTimes(3);
+
+      db.prepare('UPDATE articles SET saved = 1 WHERE id = ?').run('top-03');
+      const afterPromptedSaved = await getWeeklyDigestArticles({
+        now: now + 165_000,
+        windowDays: 7,
+      });
+      expect(afterPromptedSaved.cacheHit).toBe(false);
+      expect(completeChat).toHaveBeenCalledTimes(4);
+
+      // 5. Folding a corroborating sibling into a prompted story's cluster invalidates cache AND expands promptedArticleIds!
+      completeChat.mockImplementationOnce(async () =>
+        JSON.stringify({
+          headline: 'Corroborated Briefing',
+          summary: 'Includes sibling coverage from second feed.',
+          takeaways: ['Two feeds corroborated the lead story.'],
+          topSignal: [
+            {
+              articleId: 'dup-01',
+              reason: 'Corroborating sibling ID printed in Related IDs.',
+              status: 'ongoing',
+            },
+          ],
+          worthYourTime: [
+            {
+              articleId: 'top-02',
+              reason: 'Detailed analysis.',
+              status: 'ongoing',
+            },
+          ],
+          whatChanged: [
+            {
+              articleId: 'tail-61',
+              reason: 'Unprompted tail ID must still be filtered out.',
+              status: 'new',
+            },
+          ],
+          uncertainty: [],
+          themes: [
+            {
+              name: 'Cross Feed',
+              summary: 'Cluster sibling accepted in theme.',
+              articleIds: ['dup-01', 'top-02'],
+            },
+          ],
+        }),
+      );
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, read, saved, hidden,
+            published_at, fetched_at, heuristic_score, combined_score,
+            categories, created_at, updated_at)
+         VALUES (?, 'feed-21', 'https://example.com/top-1?utm_source=syndicated',
+                 'Syndicated copy of top 1', 'Duplicate summary', 0, 0, 0,
+                 ?, ?, 15, 15, '["tech"]', ?, ?)`,
+      ).run('dup-01', now - 2 * 3600_000, now, now, now);
+
+      const afterClusterFold = await getWeeklyDigestArticles({
+        now: now + 170_000,
+        windowDays: 7,
+      });
+      expect(afterClusterFold.cacheHit).toBe(false);
+      expect(afterClusterFold.aiGenerated).toBe(true);
+      expect(afterClusterFold.synthesisStatus).toBe('ai');
+      expect(completeChat).toHaveBeenCalledTimes(5);
+      expect(
+        afterClusterFold.activeFeeds.some((feed) => feed.title === 'Feed 21'),
+      ).toBe(true);
+      expect(
+        afterClusterFold.clusters.find(
+          (cluster) => cluster.representativeId === 'top-01',
+        )?.articleIds,
+      ).toEqual(['top-01', 'dup-01']);
+      expect(afterClusterFold.briefing.topSignal[0]?.article.id).toBe('dup-01');
+      expect(afterClusterFold.briefing.topSignal[0]?.relatedArticleIds).toEqual(
+        ['top-01', 'dup-01'],
+      );
+      expect(
+        afterClusterFold.briefing.whatChanged.some(
+          (story) => story.article.id === 'tail-61',
+        ),
+      ).toBe(false);
+      expect(
+        afterClusterFold.themes[0]?.articles.map((item) => item.id),
+      ).toEqual(['dup-01', 'top-02']);
+
+      // 6. Modifying title or first 180 chars of summary on a prompted story invalidates the cache.
       db.prepare('UPDATE articles SET title = ? WHERE id = ?').run(
         'Revised headline for top story 1',
         'top-01',
@@ -1878,7 +2060,7 @@ describe('weekly digest', () => {
         windowDays: 7,
       });
       expect(afterTitleEdit.cacheHit).toBe(false);
-      expect(completeChat).toHaveBeenCalledTimes(2);
+      expect(completeChat).toHaveBeenCalledTimes(6);
 
       db.prepare('UPDATE articles SET summary = ? WHERE id = ?').run(
         'Updated factual summary for story 2.',
@@ -1889,9 +2071,9 @@ describe('weekly digest', () => {
         windowDays: 7,
       });
       expect(afterSummaryEdit.cacheHit).toBe(false);
-      expect(completeChat).toHaveBeenCalledTimes(3);
+      expect(completeChat).toHaveBeenCalledTimes(7);
 
-      // 4. Changing model_id, custom_base_url, provider_id, or ai_enabled invalidates the cache.
+      // 7. Changing model_id, custom_base_url, provider_id, or ai_enabled invalidates the cache.
       await postAiConfig({
         request: new Request('http://localhost/api/ai/config', {
           method: 'POST',
@@ -1909,7 +2091,7 @@ describe('weekly digest', () => {
         windowDays: 7,
       });
       expect(afterModelChange.cacheHit).toBe(false);
-      expect(completeChat).toHaveBeenCalledTimes(4);
+      expect(completeChat).toHaveBeenCalledTimes(8);
 
       await postAiConfig({
         request: new Request('http://localhost/api/ai/config', {
@@ -1929,7 +2111,7 @@ describe('weekly digest', () => {
         windowDays: 7,
       });
       expect(afterBaseUrlChange.cacheHit).toBe(false);
-      expect(completeChat).toHaveBeenCalledTimes(5);
+      expect(completeChat).toHaveBeenCalledTimes(9);
 
       db.prepare(
         'UPDATE provider_configs SET provider_id = ? WHERE enabled = 1',
@@ -1939,7 +2121,7 @@ describe('weekly digest', () => {
         windowDays: 7,
       });
       expect(afterProviderChange.cacheHit).toBe(false);
-      expect(completeChat).toHaveBeenCalledTimes(6);
+      expect(completeChat).toHaveBeenCalledTimes(10);
 
       await postAiConfig({
         request: new Request('http://localhost/api/ai/config', {
@@ -1957,7 +2139,7 @@ describe('weekly digest', () => {
       expect(afterDisableAi.aiEnabled).toBe(false);
       expect(afterDisableAi.aiGenerated).toBe(false);
       expect(afterDisableAi.synthesisStatus).toBe('heuristic');
-      expect(completeChat).toHaveBeenCalledTimes(6);
+      expect(completeChat).toHaveBeenCalledTimes(10);
     } finally {
       clientSpy.mockRestore();
       providerSpy.mockRestore();

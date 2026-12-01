@@ -3,12 +3,14 @@ export type DigestArticle = {
   feed_id: string;
   url: string;
   title: string;
+  summary: string | null;
   feed_title: string | null;
   published_at: number | null;
   fetched_at: number | null;
   read: number;
   saved: number;
   hidden: number;
+  rank_score: number;
 };
 
 export type DigestCluster = {

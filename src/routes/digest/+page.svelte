@@ -97,6 +97,7 @@
       feed_id?: string | null;
       url: string;
       title: string;
+      summary?: string | null;
       feed_title?: string | null;
       published_at?: number | null;
       fetched_at?: number | null;
@@ -124,18 +125,24 @@
       const cached = await getCachedArticles(offlineScope()).catch(() => []);
       const found = cached.find((item) => item.id === article.id);
       await openCachedArticle(
-        found ?? {
-          id: article.id,
-          ...(article.feed_id ? { feed_id: article.feed_id } : {}),
-          url: article.url,
-          title: article.title,
-          feed_title: article.feed_title ?? null,
-          published_at: article.published_at ?? null,
-          fetched_at: article.fetched_at ?? null,
-          read: isTrue(article.read),
-          saved: isTrue(article.saved),
-          hidden: isTrue(article.hidden),
-        },
+        found
+          ? {
+              ...found,
+              summary: found.summary || (article.summary ?? null),
+            }
+          : {
+              id: article.id,
+              ...(article.feed_id ? { feed_id: article.feed_id } : {}),
+              url: article.url,
+              title: article.title,
+              summary: article.summary ?? null,
+              feed_title: article.feed_title ?? null,
+              published_at: article.published_at ?? null,
+              fetched_at: article.fetched_at ?? null,
+              read: isTrue(article.read),
+              saved: isTrue(article.saved),
+              hidden: isTrue(article.hidden),
+            },
       );
     }
   }
@@ -415,7 +422,7 @@
       const nextDays = data.windowDays || selectedDays;
       if (data.synthesisStatus !== 'empty' && data.totalArticles > 0) {
         void cacheDigest(offlineScope(), {
-          id: `briefing-${nextDays}-${data.generatedAt}`,
+          id: `briefing-${nextDays}`,
           generatedAt: data.generatedAt,
           payload: data as unknown as OfflineJsonValue,
         }).catch(() => undefined);
@@ -450,7 +457,7 @@
           const payload = item.payload as Partial<WeeklyDigest>;
           return (
             payload.windowDays === selectedDays &&
-            (payload.aiGenerated === true || payload.synthesisStatus === 'ai')
+            inferDigestSynthesisStatus(payload) !== 'fallback'
           );
         }) ??
         cached.find((item) => {
