@@ -260,4 +260,172 @@ describe('offline PWA contract', () => {
     expect(results.textContent).toContain('AI Lead Story');
     expect(results.textContent).not.toContain('Fallback Story');
   });
+
+  it('queues offline actions in static/offline.js with distinct UUID-formatted IDs', async () => {
+    const { parseHTML } = await import('linkedom');
+    const offlineHtml = readFileSync(
+      resolve(root, 'static/offline.html'),
+      'utf8',
+    );
+    const offlineScript = readFileSync(
+      resolve(root, 'static/offline.js'),
+      'utf8',
+    );
+    const {
+      document,
+      Element,
+      HTMLElement,
+      HTMLAnchorElement,
+      HTMLInputElement,
+      Node,
+      DOMParser,
+    } = parseHTML(offlineHtml);
+    const results = document.getElementById('results')!;
+
+    const articles = [
+      {
+        key: 'admin\u0000art-1',
+        id: 'art-1',
+        scope: 'admin',
+        cacheVersion: 'v1',
+        title: 'Offline Action Story',
+        summary: 'Cached summary for offline queueing.',
+        url: 'https://example.com/art-1',
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: false,
+      },
+    ];
+    const queuedOutbox: Array<Record<string, unknown>> = [];
+
+    const makeReq = <T>(result: T) => {
+      const req: { result: T; onsuccess?: () => void } = { result };
+      queueMicrotask(() => {
+        if (typeof req.onsuccess === 'function') req.onsuccess();
+      });
+      return req;
+    };
+
+    const fakeIndexedDB = {
+      open: () => {
+        const req: Record<string, unknown> = {
+          result: {
+            objectStoreNames: { contains: () => true },
+            transaction: () => {
+              const tx: Record<string, unknown> = {
+                objectStore: (name: string) => ({
+                  get: (key: string) =>
+                    makeReq(
+                      key === 'active-scope' ? { value: 'admin' } : undefined,
+                    ),
+                  getAll: () =>
+                    makeReq(
+                      name === 'articles'
+                        ? articles
+                        : name === 'outbox'
+                          ? [...queuedOutbox]
+                          : [],
+                    ),
+                  put: (record: Record<string, unknown>) => {
+                    if (name === 'outbox') queuedOutbox.push(record);
+                  },
+                  delete: () => undefined,
+                }),
+              };
+              queueMicrotask(() => {
+                queueMicrotask(() => {
+                  if (typeof tx.oncomplete === 'function') tx.oncomplete();
+                });
+              });
+              return tx;
+            },
+          },
+        };
+        queueMicrotask(() => {
+          if (typeof req.onsuccess === 'function') req.onsuccess();
+        });
+        return req;
+      },
+    };
+
+    const runScript = new Function(
+      'window',
+      'document',
+      'location',
+      'navigator',
+      'indexedDB',
+      'Element',
+      'HTMLElement',
+      'HTMLAnchorElement',
+      'HTMLInputElement',
+      'Node',
+      'DOMParser',
+      'URL',
+      'URLSearchParams',
+      offlineScript,
+    );
+    const fakeLocation = {
+      pathname: '/',
+      search: '',
+      origin: 'http://localhost:4173',
+      reload: () => undefined,
+    };
+    const SafeURL = class extends URL {
+      constructor(input: string | URL, base?: string | URL) {
+        super(input, base ?? 'http://localhost:4173');
+      }
+    };
+    const fakeWindow = {
+      location: fakeLocation,
+      addEventListener: () => undefined,
+    };
+    runScript(
+      fakeWindow,
+      document,
+      fakeLocation,
+      { onLine: false },
+      fakeIndexedDB,
+      Element,
+      HTMLElement,
+      HTMLAnchorElement,
+      HTMLInputElement,
+      Node,
+      DOMParser,
+      SafeURL,
+      URLSearchParams,
+    );
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    const saveButton = [...results.querySelectorAll('button')].find(
+      (btn) => btn.textContent === 'Save',
+    );
+    expect(saveButton).toBeDefined();
+    saveButton!.click();
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(queuedOutbox).toHaveLength(1);
+    const queued = queuedOutbox[0]!;
+    expect(queued).toMatchObject({
+      scope: 'admin',
+      articleId: 'art-1',
+      type: 'save',
+      sequence: 1,
+      attempts: 0,
+      state: 'pending',
+    });
+    expect(queued.id).toMatch(
+      /^offline-mutation-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(queued.idempotencyKey).toMatch(
+      /^offline-idempotency-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(String(queued.id).slice('offline-mutation-'.length)).not.toBe(
+      String(queued.idempotencyKey).slice('offline-idempotency-'.length),
+    );
+    expect(typeof queued.queuedAt).toBe('number');
+    expect(queued.nextAttemptAt).toBe(queued.queuedAt);
+  });
 });

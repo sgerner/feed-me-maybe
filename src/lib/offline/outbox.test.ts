@@ -27,6 +27,15 @@ vi.mock('./db', async (importOriginal) => {
     async putMetaValue(key: string, value: string | number) {
       dbMemory.meta.set(key, value);
     },
+    async replaceRecords(
+      name: string,
+      records: OfflineMutation[],
+      removedIds: string[] = [],
+    ) {
+      if (name !== 'outbox') return;
+      for (const id of removedIds) dbMemory.outbox.delete(id);
+      for (const item of records) dbMemory.outbox.set(item.id, item);
+    },
     async settleOutboxReplay(updated: OfflineMutation[], removedIds: string[]) {
       for (const id of removedIds) dbMemory.outbox.delete(id);
       for (const item of updated) {
@@ -40,6 +49,7 @@ import {
   buildInteractionRequest,
   calculateRetryDelay,
   coalesceMutations,
+  enqueueOfflineMutation,
   replayOfflineMutations,
   requeueBlockedMutations,
   replayMutationBatch,
@@ -211,6 +221,27 @@ describe('offline mutation outbox', () => {
     expect(result[1]).toEqual(pending);
     expect(result[2]).toMatchObject({ state: 'pending', id: conflict.id });
     expect(result[2].idempotencyKey).not.toBe('conflict-key');
+    expect(result[2].idempotencyKey).toMatch(
+      /^offline-idempotency-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+  });
+
+  it('queues mutations with distinct UUID-formatted mutation and idempotency IDs', async () => {
+    const queued = await enqueueOfflineMutation('test-user', {
+      articleId: 'article-uuid-1',
+      type: 'save',
+      queuedAt: 4_200,
+    });
+
+    expect(queued.id).toMatch(
+      /^offline-mutation-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(queued.idempotencyKey).toMatch(
+      /^offline-idempotency-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(queued.id.slice('offline-mutation-'.length)).not.toBe(
+      queued.idempotencyKey.slice('offline-idempotency-'.length),
+    );
   });
 
   it('builds a replay request with a stable idempotency identity', () => {

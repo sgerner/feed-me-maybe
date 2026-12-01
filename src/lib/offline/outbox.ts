@@ -234,8 +234,7 @@ export async function replayMutationBatch(
 }
 
 function createId(prefix: string): string {
-  const uuid = globalThis.crypto?.randomUUID?.();
-  return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
+  return `${prefix}-${crypto.randomUUID()}`;
 }
 
 export function requeueBlockedMutations(
