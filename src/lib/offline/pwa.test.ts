@@ -1,6 +1,12 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import {
+  collectOfflinePrecacheAllowlist,
+  normalizeSvelteKitPrecacheUrl,
+  transformOfflinePrecacheManifest,
+  type ViteManifestChunk,
+} from '../../../vite.config.ts';
 
 const root = process.cwd();
 
@@ -42,21 +48,252 @@ describe('offline PWA contract', () => {
   it('keeps the custom worker authenticated-navigation safe', () => {
     const viteConfig = readFileSync(resolve(root, 'vite.config.ts'), 'utf8');
     const serviceWorker = readFileSync(resolve(root, 'src/sw.ts'), 'utf8');
+    const layoutSvelte = readFileSync(
+      resolve(root, 'src/routes/+layout.svelte'),
+      'utf8',
+    );
 
     expect(viteConfig).toContain("strategies: 'buildSW'");
     expect(viteConfig).toContain("swSrc: 'src/sw.ts'");
     expect(viteConfig).toContain("filename: 'service-worker.js'");
     expect(viteConfig).toContain("base: '/'");
     expect(viteConfig).toContain("scope: '/'");
+    expect(viteConfig).toContain('injectRegister: null');
+    expect(viteConfig).toContain('manifestTransforms:');
     expect(serviceWorker).toContain('precacheAndRoute(self.__WB_MANIFEST)');
+    expect(serviceWorker).toContain(
+      "url.pathname.startsWith('/_app/immutable/')",
+    );
+    expect(serviceWorker).toContain('!getCacheKeyForURL(url.href)');
+    expect(serviceWorker).toContain(
+      "cacheName: 'feed-me-maybe-immutable-chunks-v1'",
+    );
     expect(serviceWorker).toContain("request.destination === 'image'");
     expect(serviceWorker).toContain('FEED_ME_MAYBE_CLEAR_PRIVATE_DATA');
     expect(serviceWorker).toContain("'sync'");
     expect(serviceWorker).toContain("request.mode === 'navigate'");
     expect(serviceWorker).toContain("matchPrecache('/offline')");
     expect(serviceWorker).toContain('return await fetch(request)');
+    expect(serviceWorker).toContain(
+      "const PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'];",
+    );
     expect(serviceWorker).toContain('PRIVATE_CACHE_NAMES.includes(name)');
     expect(serviceWorker).not.toContain('startsWith(PRIVATE_CACHE_PREFIX)');
+    expect(serviceWorker).toContain(
+      "routePath !== '/' && routePath !== '/inbox' && routePath !== '/saved'",
+    );
+
+    expect(layoutSvelte).toContain(
+      "if (typeof window === 'undefined' || !sessionId) return;",
+    );
+    expect(layoutSvelte).toContain(".register('/service-worker.js'");
+    expect(layoutSvelte).toContain("scope: '/'");
+  });
+
+  it('filters precache entries to the offline shell, /offline fallback, and header icons', () => {
+    expect(normalizeSvelteKitPrecacheUrl('client/offline.html')).toBe(
+      'offline',
+    );
+    expect(normalizeSvelteKitPrecacheUrl('client/offline.js')).toBe(
+      'offline.js',
+    );
+    expect(normalizeSvelteKitPrecacheUrl('client/index.html')).toBe('/');
+    expect(normalizeSvelteKitPrecacheUrl('prerendered/fallback.html')).toBe(
+      null,
+    );
+
+    const sampleAppJs = `
+export const server_loads = [0];
+
+export const dictionary = {
+  "/": [~3],
+  "/articles/[id]": [~4],
+  "/digest": [~5],
+  "/inbox": [~8],
+  "/login": [~9],
+  "/saved": [~12],
+  "/search": [13],
+  "/settings": [~14,[2]]
+};
+`;
+
+    const sampleManifest: Record<string, ViteManifestChunk> = {
+      'node_modules/@sveltejs/kit/src/runtime/client/entry.js': {
+        file: '_app/immutable/entry/start.abc.js',
+        isEntry: true,
+        imports: ['node_modules/@sveltejs/kit/src/runtime/client/payload.js'],
+        dynamicImports: [
+          'node_modules/@sveltejs/kit/src/runtime/client/client-entry.js',
+        ],
+      },
+      'node_modules/@sveltejs/kit/src/runtime/client/payload.js': {
+        file: '_app/immutable/entry/payload.abc.js',
+        isEntry: true,
+      },
+      'node_modules/@sveltejs/kit/src/runtime/client/client-entry.js': {
+        file: '_app/immutable/chunks/client-entry.abc.js',
+        isDynamicEntry: true,
+        imports: ['_shared.js'],
+      },
+      '.svelte-kit/generated/build/client-optimized/app.js': {
+        file: '_app/immutable/entry/app.abc.js',
+        isEntry: true,
+        dynamicImports: [
+          '.svelte-kit/generated/build/client-optimized/nodes/0.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/1.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/2.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/3.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/4.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/5.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/8.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/9.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/12.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/13.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/14.js',
+          '.svelte-kit/generated/build/shared/error-template.js',
+        ],
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/0.js': {
+        file: '_app/immutable/nodes/0.abc.js',
+        isEntry: true,
+        imports: ['_shared.js'],
+        css: ['_app/immutable/assets/0.abc.css'],
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/1.js': {
+        file: '_app/immutable/nodes/1.abc.js',
+        isEntry: true,
+        imports: ['_shared.js'],
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/2.js': {
+        file: '_app/immutable/nodes/2.abc.js',
+        isEntry: true,
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/3.js': {
+        file: '_app/immutable/nodes/3.abc.js',
+        isEntry: true,
+        imports: ['_stream.js'],
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/4.js': {
+        file: '_app/immutable/nodes/4.abc.js',
+        isEntry: true,
+        css: ['_app/immutable/assets/4.abc.css'],
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/5.js': {
+        file: '_app/immutable/nodes/5.abc.js',
+        isEntry: true,
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/8.js': {
+        file: '_app/immutable/nodes/8.abc.js',
+        isEntry: true,
+        imports: ['_stream.js'],
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/9.js': {
+        file: '_app/immutable/nodes/9.abc.js',
+        isEntry: true,
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/12.js': {
+        file: '_app/immutable/nodes/12.abc.js',
+        isEntry: true,
+        imports: ['_stream.js'],
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/13.js': {
+        file: '_app/immutable/nodes/13.abc.js',
+        isEntry: true,
+        imports: ['_search-only.js'],
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/14.js': {
+        file: '_app/immutable/nodes/14.abc.js',
+        isEntry: true,
+      },
+      '.svelte-kit/generated/build/shared/error-template.js': {
+        file: '_app/immutable/chunks/error-template.abc.js',
+        isDynamicEntry: true,
+      },
+      '_shared.js': {
+        file: '_app/immutable/chunks/shared.abc.js',
+      },
+      '_stream.js': {
+        file: '_app/immutable/chunks/stream.abc.js',
+        css: ['_app/immutable/assets/StreamHeader.abc.css'],
+      },
+      '_search-only.js': {
+        file: '_app/immutable/chunks/search-only.abc.js',
+      },
+    };
+
+    const allowlist = collectOfflinePrecacheAllowlist(
+      sampleAppJs,
+      sampleManifest,
+    );
+    const transformed = transformOfflinePrecacheManifest(
+      [
+        { url: 'client/_app/immutable/entry/start.abc.js', revision: null },
+        { url: 'client/_app/immutable/entry/payload.abc.js', revision: null },
+        {
+          url: 'client/_app/immutable/chunks/client-entry.abc.js',
+          revision: null,
+        },
+        { url: 'client/_app/immutable/entry/app.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/0.abc.js', revision: null },
+        { url: 'client/_app/immutable/assets/0.abc.css', revision: null },
+        { url: 'client/_app/immutable/nodes/1.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/3.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/8.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/12.abc.js', revision: null },
+        { url: 'client/_app/immutable/chunks/shared.abc.js', revision: null },
+        { url: 'client/_app/immutable/chunks/stream.abc.js', revision: null },
+        {
+          url: 'client/_app/immutable/assets/StreamHeader.abc.css',
+          revision: null,
+        },
+        { url: 'client/_app/immutable/nodes/4.abc.js', revision: null },
+        { url: 'client/_app/immutable/assets/4.abc.css', revision: null },
+        { url: 'client/_app/immutable/nodes/9.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/13.abc.js', revision: null },
+        {
+          url: 'client/_app/immutable/chunks/search-only.abc.js',
+          revision: null,
+        },
+        {
+          url: 'client/_app/immutable/chunks/error-template.abc.js',
+          revision: null,
+        },
+        { url: 'client/offline.html', revision: 'rev-offline' },
+        { url: 'client/offline.js', revision: 'rev-offline-js' },
+        { url: 'client/brand-mark.svg', revision: 'rev-svg' },
+        { url: 'client/favicon-32x32.png', revision: 'rev-32' },
+        { url: 'client/favicon-16x16.png', revision: 'rev-16' },
+        { url: 'client/favicon.ico', revision: 'rev-ico' },
+        { url: 'client/apple-touch-icon.png', revision: 'rev-apple' },
+        { url: 'client/android-chrome-192x192.png', revision: 'rev-192' },
+        { url: 'client/android-chrome-512x512.png', revision: 'rev-512' },
+        { url: 'client/manifest.webmanifest', revision: 'rev-manifest' },
+        { url: 'client/registerSW.js', revision: 'rev-reg' },
+      ],
+      allowlist,
+    );
+
+    expect(transformed.map((entry) => entry.url)).toEqual([
+      '_app/immutable/entry/start.abc.js',
+      '_app/immutable/entry/payload.abc.js',
+      '_app/immutable/chunks/client-entry.abc.js',
+      '_app/immutable/entry/app.abc.js',
+      '_app/immutable/nodes/0.abc.js',
+      '_app/immutable/assets/0.abc.css',
+      '_app/immutable/nodes/1.abc.js',
+      '_app/immutable/nodes/3.abc.js',
+      '_app/immutable/nodes/8.abc.js',
+      '_app/immutable/nodes/12.abc.js',
+      '_app/immutable/chunks/shared.abc.js',
+      '_app/immutable/chunks/stream.abc.js',
+      '_app/immutable/assets/StreamHeader.abc.css',
+      'offline',
+      'offline.js',
+      'brand-mark.svg',
+      'favicon-32x32.png',
+      'favicon-16x16.png',
+      'favicon.ico',
+    ]);
   });
 
   it('isolates browser sync listeners from worker-imported offline modules', () => {
@@ -94,7 +331,15 @@ describe('offline PWA contract', () => {
     ) as { include?: string[] };
     const appHtml = readFileSync(resolve(root, 'src/app.html'), 'utf8');
 
-    expect(appHtml).toContain('%sveltekit.assets%/registerSW.js');
+    expect(existsSync(resolve(root, 'static/favicon.png'))).toBe(false);
+    expect(appHtml).not.toContain('registerSW.js');
+    expect(appHtml).not.toContain('favicon.png');
+    expect(appHtml).toContain('%sveltekit.assets%/brand-mark.svg');
+    expect(appHtml).toContain('%sveltekit.assets%/favicon-32x32.png');
+    expect(appHtml).toContain('%sveltekit.assets%/favicon-16x16.png');
+    expect(appHtml).toContain('%sveltekit.assets%/favicon.ico');
+    expect(appHtml).toContain('/apple-touch-icon.png');
+    expect(appHtml).toContain('/manifest.json');
     expect(offlinePage).toContain('<script src="/offline.js"></script>');
     expect(offlinePage).not.toContain('openDatabase');
     expect(offlinePage).toContain('<a href="/">All</a>');

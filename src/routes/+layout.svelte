@@ -342,11 +342,24 @@
     window.location.assign('/login');
   }
 
-  // Start the small, account-scoped outbox only after the shell is painted.
-  // It sleeps while offline/hidden and wakes on an explicit online event or
-  // Background Sync, keeping the PWA responsive and battery-conscious.
+  // Start the small, account-scoped outbox and register the service worker
+  // only after sign-in and initial paint. It sleeps while offline/hidden and
+  // wakes on an explicit online event or Background Sync, keeping /login free
+  // of worker traffic and keeping the PWA responsive and battery-conscious.
   $effect(() => {
     if (typeof window === 'undefined' || !sessionId) return;
+
+    if (!import.meta.env.DEV && 'serviceWorker' in navigator) {
+      void navigator.serviceWorker
+        .register('/service-worker.js', {
+          scope: '/',
+          type: 'classic',
+          updateViaCache: 'imports',
+        })
+        .catch((error) =>
+          console.debug('Service worker registration unavailable', error),
+        );
+    }
 
     const scope = userId;
     let disposed = false;

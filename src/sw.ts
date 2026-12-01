@@ -8,6 +8,7 @@ import { CacheableResponsePlugin } from '@vite-pwa/workbox-swkit/cacheable-respo
 import { ExpirationPlugin } from '@vite-pwa/workbox-swkit/expiration';
 import {
   cleanupOutdatedCaches,
+  getCacheKeyForURL,
   matchPrecache,
   precacheAndRoute,
 } from '@vite-pwa/workbox-swkit/precaching';
@@ -135,6 +136,27 @@ registerRoute(
       return Response.error();
     }
   },
+  'GET',
+);
+
+// Cache visited lazy-loaded client chunks outside the core offline precache
+// shell so previously opened routes continue resolving inside the live shell.
+registerRoute(
+  ({ url }) =>
+    url.origin === self.location.origin &&
+    url.pathname.startsWith('/_app/immutable/') &&
+    !getCacheKeyForURL(url.href),
+  new CacheFirst({
+    cacheName: 'feed-me-maybe-immutable-chunks-v1',
+    plugins: [
+      new CacheableResponsePlugin({ statuses: [200] }),
+      new ExpirationPlugin({
+        maxEntries: 64,
+        maxAgeSeconds: 30 * 24 * 60 * 60,
+        purgeOnQuotaError: true,
+      }),
+    ],
+  }),
   'GET',
 );
 
