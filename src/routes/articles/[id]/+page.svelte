@@ -43,7 +43,10 @@
     stripHtmlToText,
     type ReaderHeading,
   } from '#lib/utils/format.ts';
-  import { extractArticleImages } from '#lib/utils/article-images.ts';
+  import {
+    extractArticleImages,
+    extractFirstContentImageSrc,
+  } from '#lib/utils/article-images.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -1294,27 +1297,7 @@
 
   // Check if the hero image is already the first thing in the content to avoid duplicates
   function contentFirstImg(): string | null {
-    const sourceContent = activeBodyContent;
-    if (!sourceContent) return null;
-
-    const imgTagMatch = sourceContent.match(/<img\b[^>]*>/i);
-    if (imgTagMatch) {
-      const tag = imgTagMatch[0];
-      const srcAttr = tag.match(/\bsrc=["']([^"']+)["']/i)?.[1];
-      const lazyAttr = tag.match(
-        /\bdata-(?:src|lazy-src|original)=["']([^"']+)["']/i,
-      )?.[1];
-      const candidate =
-        srcAttr && !/^(?:data:|blob:|about:)/i.test(srcAttr.trim())
-          ? srcAttr
-          : lazyAttr || srcAttr;
-      if (candidate) return candidate;
-    }
-
-    const markdownMatch = sourceContent.match(
-      /!\[[^\]]*]\(([^)\s]+)(?:\s+"[^"]*")?\)/,
-    );
-    return markdownMatch ? markdownMatch[1] : null;
+    return extractFirstContentImageSrc(activeBodyContent);
   }
 
   function shouldShowHero(): boolean {
