@@ -15,6 +15,7 @@ import {
 } from './archive';
 import { createTestDb } from './db/test-db';
 import { POST as postArticleContent } from '../../routes/api/articles/[id]/content/+server';
+import { load as loadArticlePage } from '../../routes/articles/[id]/+page.server';
 import { load as loadLoginPage } from '../../routes/login/+page.server';
 
 const linkedomTracker = vi.hoisted(() => ({ parseHtmlCalls: 0 }));
@@ -130,10 +131,214 @@ describe('archive fetching safety and challenge detection', () => {
       ),
     ).toBe(true);
     expect(
+      isJinaErrorPayload(
+        'Title: Story\r\nwarning:   Target URL returned error 451\r\nMarkdown Content:\r\nUnavailable',
+      ),
+    ).toBe(true);
+    expect(
+      isJinaErrorPayload(
+        'Title: Story\r\nWarning: Cached snapshot\r\nWARNING:\tUpstream 502 Bad Gateway\r\nMarkdown Content:\r\nBody',
+      ),
+    ).toBe(true);
+    expect(
+      isJinaErrorPayload(
+        'Title: HTTP Guide\r\nWarning:   \r\nMarkdown Content:\r\nStatus 404, 403 forbidden, and 500 errors are explained below.',
+      ),
+    ).toBe(false);
+    expect(
+      isJinaErrorPayload(
+        'Title: HTTP Guide\nWarning: Rendered from cached copy (5000 words, port 4040)\nMarkdown Content:\nStatus 404, 429, and 503 responses in normal prose.',
+      ),
+    ).toBe(false);
+
+    const jinaPayload = [
+      'Title: Large Archive Check',
+      'URL Source: https://93.184.216.34/large',
+      'Markdown Content:',
+      'This archived article body has enough normal prose to exceed the short feed summary.',
+      '',
+      'Warning:' + ' '.repeat(16_000) + 'inert',
+    ].join('\n');
+    expect(isJinaErrorPayload(jinaPayload)).toBe(false);
+
+    expect(
       isGarbageContent(
         '<p>Target URL returned error 404: Page not found on this server</p>',
       ),
     ).toBe(true);
+  });
+
+  it('scans space-padded Jina Warning lines in linear time during GET /articles/[id]?mode=archive without stalling GET /login', async () => {
+    const jinaPayload = [
+      'Title: Large Archive Check',
+      'URL Source: https://93.184.216.34/large',
+      'Markdown Content:',
+      'This archived article body has enough normal prose to exceed the short feed summary.',
+      '',
+      'Warning:' + ' '.repeat(16_000) + 'inert',
+    ].join('\n');
+    const headerPaddedPayload = [
+      'Title: Header Padded Archive Check',
+      'URL Source: https://93.184.216.34/header-padded',
+      'Warning:' + ' '.repeat(32_000) + 'inert',
+      'Markdown Content:',
+      'This archived article body has enough normal prose to exceed the short feed summary.',
+    ].join('\r\n');
+    const millionSpacePayload =
+      'Title: Megabyte Check\nWarning:' +
+      ' '.repeat(1_000_000) +
+      'inert\nMarkdown Content:\nBody';
+
+    const scanStart = performance.now();
+    expect(isJinaErrorPayload(jinaPayload)).toBe(false);
+    expect(isJinaErrorPayload(headerPaddedPayload)).toBe(false);
+    expect(isJinaErrorPayload(millionSpacePayload)).toBe(false);
+    expect(
+      isJinaErrorPayload(
+        'Warning:' + ' '.repeat(64_000) + 'Access Denied\r\nBody',
+      ),
+    ).toBe(true);
+    const scanElapsedMs = performance.now() - scanStart;
+    expect(scanElapsedMs).toBeLessThan(100);
+
+    const testDb = createTestDb('feed-me-maybe-jina-warning-linear-');
+    try {
+      const { getDb } = await import('./db/index');
+      const db = getDb();
+      const now = Date.now();
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        'feed-jina-linear',
+        'https://93.184.216.34/rss',
+        'Jina Linear Feed',
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)`,
+      ).run(
+        'art-jina-header',
+        'feed-jina-linear',
+        'https://93.184.216.34/header-padded',
+        'Short Header Title',
+        'Short summary.',
+        now,
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)`,
+      ).run(
+        'art-jina-large',
+        'feed-jina-linear',
+        'https://93.184.216.34/large',
+        'Short Feed Title',
+        'Short summary.',
+        now,
+        now,
+        now,
+      );
+
+      let scheduledLoginElapsedMs = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url === 'https://r.jina.ai/https://93.184.216.34/header-padded') {
+            const loginTickStart = performance.now();
+            setImmediate(() => {
+              scheduledLoginElapsedMs = performance.now() - loginTickStart;
+            });
+            return new Response(headerPaddedPayload, {
+              status: 200,
+              headers: { 'content-type': 'text/plain; charset=utf-8' },
+            });
+          }
+          if (url === 'https://r.jina.ai/https://93.184.216.34/large') {
+            return new Response(jinaPayload, {
+              status: 200,
+              headers: { 'content-type': 'text/plain; charset=utf-8' },
+            });
+          }
+          return new Response('Not found', {
+            status: 404,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }),
+      );
+
+      const headerRouteStart = performance.now();
+      const [headerPageData, headerLoginData] = await Promise.all([
+        loadArticlePage({
+          locals: { sessionId: 'sess-jina-linear' },
+          params: { id: 'art-jina-header' },
+          url: new URL(
+            'http://localhost/articles/art-jina-header?mode=archive',
+          ),
+        } as unknown as Parameters<typeof loadArticlePage>[0]),
+        loadLoginPage({
+          cookies: { get: () => undefined },
+          url: new URL('http://localhost/login'),
+        } as unknown as Parameters<typeof loadLoginPage>[0]),
+      ]);
+      const headerRouteElapsedMs = performance.now() - headerRouteStart;
+
+      const headerLoaded = headerPageData as {
+        article: Record<string, unknown>;
+        archiveFailed: boolean;
+      };
+      expect(headerLoaded.archiveFailed).toBe(false);
+      expect(headerLoaded.article.title).toBe('Header Padded Archive Check');
+      expect(headerLoginData).toEqual({ returnTo: '/' });
+      expect(scheduledLoginElapsedMs).toBeLessThan(100);
+      expect(headerRouteElapsedMs).toBeLessThan(200);
+
+      const loginStart = performance.now();
+      const loginPromise = Promise.resolve(
+        loadLoginPage({
+          cookies: { get: () => undefined },
+          url: new URL('http://localhost/login'),
+        } as unknown as Parameters<typeof loadLoginPage>[0]),
+      ).then((data) => ({
+        data,
+        elapsedMs: performance.now() - loginStart,
+      }));
+
+      const routeStart = performance.now();
+      const [archivePageData, loginOutcome] = await Promise.all([
+        loadArticlePage({
+          locals: { sessionId: 'sess-jina-linear' },
+          params: { id: 'art-jina-large' },
+          url: new URL('http://localhost/articles/art-jina-large?mode=archive'),
+        } as unknown as Parameters<typeof loadArticlePage>[0]),
+        loginPromise,
+      ]);
+      const routeElapsedMs = performance.now() - routeStart;
+
+      const loaded = archivePageData as {
+        article: Record<string, unknown>;
+        archiveFailed: boolean;
+      };
+      expect(loaded.archiveFailed).toBe(false);
+      expect(loaded.article.archive_url).toBe(
+        'https://r.jina.ai/https://93.184.216.34/large',
+      );
+      expect(loaded.article.title).toBe('Large Archive Check');
+      expect(String(loaded.article.content)).toContain(
+        'This archived article body has enough normal prose to exceed the short feed summary.',
+      );
+      expect(loginOutcome.data).toEqual({ returnTo: '/' });
+      expect(loginOutcome.elapsedMs).toBeLessThan(50);
+      expect(routeElapsedMs).toBeLessThan(1_000);
+    } finally {
+      testDb.cleanup();
+    }
   });
 
   it('inspects only the root <html> background-color style across quote, CSS, comment, and unclosed-tag edge cases', async () => {
