@@ -70,8 +70,12 @@ body {
   transform: translateY(0);
 }
 
-:where(button, input, select, textarea):disabled {
+:where(button, input, select, textarea):is(:disabled, [aria-disabled='true']) {
   cursor: not-allowed;
+}
+
+.btn[aria-disabled='true']:hover {
+  filter: none;
 }
 
 /* =====================================================================
@@ -310,7 +314,7 @@ body {
     transform var(--fmm-duration-fast) var(--fmm-ease-standard);
 }
 
-.card-action-btn:active:not(:disabled) {
+.card-action-btn:active:not(:disabled):not([aria-disabled='true']) {
   background: rgb(255 255 255 / 12%);
   color: #ffffff;
   transform: scale(0.92);
@@ -321,7 +325,8 @@ body {
   outline-offset: 1px;
 }
 
-.card-action-btn:disabled {
+.card-action-btn:is(:disabled, [aria-disabled='true']) {
+  cursor: not-allowed;
   opacity: 0.45;
 }
 
@@ -338,20 +343,20 @@ body {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .card-action-btn:hover:not(:disabled) {
+  .card-action-btn:hover:not(:disabled):not([aria-disabled='true']) {
     background: rgb(9 9 11 / 50%);
     color: #ffffff;
   }
 
-  .card-action-btn-saved:hover:not(:disabled) {
+  .card-action-btn-saved:hover:not(:disabled):not([aria-disabled='true']) {
     color: var(--color-secondary-200);
   }
 
-  .card-action-btn-liked:hover:not(:disabled) {
+  .card-action-btn-liked:hover:not(:disabled):not([aria-disabled='true']) {
     color: var(--color-primary-200);
   }
 
-  .card-action-btn-disliked:hover:not(:disabled) {
+  .card-action-btn-disliked:hover:not(:disabled):not([aria-disabled='true']) {
     color: var(--color-error-200);
   }
 }
@@ -605,15 +610,20 @@ body {
   border-radius: 9999px;
 }
 
+.action-btn:is(:disabled, [aria-disabled='true']) {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
 @media (hover: hover) and (pointer: fine) {
-  .action-btn:hover {
+  .action-btn:hover:not(:disabled):not([aria-disabled='true']) {
     background: color-mix(in oklch, var(--color-primary-500) 14%, transparent);
     border-color: var(--color-primary-400);
     color: var(--color-primary-300);
   }
 }
 
-.action-btn:active:not(:disabled) {
+.action-btn:active:not(:disabled):not([aria-disabled='true']) {
   transform: translate3d(0, 1px, 0);
 }
 
@@ -709,7 +719,7 @@ body {
     transform var(--fmm-duration-fast) var(--fmm-ease-standard);
 }
 
-.reader-bar-btn:active:not(:disabled) {
+.reader-bar-btn:active:not(:disabled):not([aria-disabled='true']) {
   background: color-mix(in oklch, var(--color-surface-100) 8%, transparent);
   color: var(--color-surface-50);
   transform: scale(0.94);
@@ -720,7 +730,8 @@ body {
   outline-offset: -3px;
 }
 
-.reader-bar-btn:disabled {
+.reader-bar-btn:is(:disabled, [aria-disabled='true']) {
+  cursor: not-allowed;
   opacity: 0.45;
 }
 
@@ -760,22 +771,22 @@ body {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .reader-bar-btn:hover:not(:disabled) {
+  .reader-bar-btn:hover:not(:disabled):not([aria-disabled='true']) {
     background: color-mix(in oklch, var(--color-surface-100) 10%, transparent);
     color: var(--color-surface-50);
   }
 
-  .reader-bar-btn-saved:hover:not(:disabled) {
+  .reader-bar-btn-saved:hover:not(:disabled):not([aria-disabled='true']) {
     background: color-mix(in oklch, var(--color-success-500) 14%, transparent);
     color: var(--color-success-300);
   }
 
-  .reader-bar-btn-active:hover:not(:disabled) {
+  .reader-bar-btn-active:hover:not(:disabled):not([aria-disabled='true']) {
     background: color-mix(in oklch, var(--color-primary-500) 14%, transparent);
     color: var(--color-primary-200);
   }
 
-  .reader-bar-btn-read:hover:not(:disabled) {
+  .reader-bar-btn-read:hover:not(:disabled):not([aria-disabled='true']) {
     background: color-mix(in oklch, var(--color-primary-500) 20%, transparent);
     color: var(--color-primary-200);
   }
@@ -1044,7 +1055,7 @@ main::-webkit-scrollbar-thumb,
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .btn-icon:hover {
+  .btn-icon:hover:not(:disabled):not([aria-disabled='true']) {
     background-color: color-mix(
       in oklch,
       var(--color-surface-100) 10%,
@@ -1053,7 +1064,7 @@ main::-webkit-scrollbar-thumb,
   }
 }
 
-.btn-icon:active:not(:disabled) {
+.btn-icon:active:not(:disabled):not([aria-disabled='true']) {
   transform: scale(0.94);
 }
 
@@ -1596,10 +1607,10 @@ body:has([data-reader-more][open]) .app-toasts {
   .glass-card-hover:hover,
   .stat-card:hover,
   .nav-item:hover,
-  .action-btn:active:not(:disabled),
-  .reader-bar-btn:active:not(:disabled),
-  .card-action-btn:active:not(:disabled),
-  .btn-icon:active:not(:disabled) {
+  .action-btn:active:not(:disabled):not([aria-disabled='true']),
+  .reader-bar-btn:active:not(:disabled):not([aria-disabled='true']),
+  .card-action-btn:active:not(:disabled):not([aria-disabled='true']),
+  .btn-icon:active:not(:disabled):not([aria-disabled='true']) {
     transform: none;
   }
 

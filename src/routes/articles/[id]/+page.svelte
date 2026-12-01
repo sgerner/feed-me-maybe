@@ -5,7 +5,13 @@
   import {
     closeDisclosureMenu,
     disclosureMenu,
+    isDisclosureOpen,
   } from '#lib/utils/disclosure-menu.ts';
+  import {
+    createFocusGuard,
+    focusElement,
+    type FocusGuard,
+  } from '#lib/utils/focus.ts';
   import {
     attachFocusTrap,
     handleFocusTrapKeydown,
@@ -136,7 +142,15 @@
   let lightboxBackdropEl = $state<HTMLDivElement | null>(null);
   let lightboxPreviouslyFocused: HTMLElement | null = null;
   let readerMoreOpen = $state(false);
+  let readerMoreDetailsEl = $state<HTMLDetailsElement | null>(null);
   let readerMoreSummaryEl = $state<HTMLElement | null>(null);
+  let fetchFullTextButtonEl = $state<HTMLButtonElement | null>(null);
+  let ttsControlsEl = $state<HTMLDivElement | null>(null);
+  let ttsToggleButtonEl = $state<HTMLButtonElement | null>(null);
+  let readAloudButtonEl = $state<HTMLButtonElement | null>(null);
+  let moreListenButtonEl = $state<HTMLButtonElement | null>(null);
+  let moreSpeechToggleButtonEl = $state<HTMLButtonElement | null>(null);
+  let moreSpeechNavGroupEl = $state<HTMLDivElement | null>(null);
   let readingProgress = $state(0);
   let fetchedContent = $state<string | null>(null);
   let fetchingContent = $state(false);
@@ -248,6 +262,18 @@
   let speechResumeCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let activeSpeechElement: HTMLElement | null = null;
   let lastSpeechContentSignature = '';
+  let pendingSpeechStartGuard: FocusGuard | null = null;
+  let isReaderDestroyed = false;
+
+  const atFirstSpeechBlock = $derived(currentSpeechBlockIndex <= 0);
+  const atLastSpeechBlock = $derived(
+    currentSpeechBlockIndex >= speechBlocks.length - 1,
+  );
+  const atMinSpeechRate = $derived(speechRate <= MIN_SPEECH_RATE);
+  const atMaxSpeechRate = $derived(speechRate >= MAX_SPEECH_RATE);
+  const fetchFullTextInactive = $derived(
+    fetchingContent || Boolean(fetchedContent) || fullTextConfirmed,
+  );
 
   const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
   const MAX_READING_PROGRESS_ENTRIES = 200;
@@ -442,7 +468,7 @@
       lightboxOpen = false;
       lightboxIndex = 0;
       iframeLoading = true;
-      stopSpeech();
+      stopSpeech({ restoreFocus: false });
       if (hadPreviousArticle) {
         void restoreArticleScrollProgress(nextArticleId);
       }
@@ -550,6 +576,7 @@
   }
 
   onMount(() => {
+    isReaderDestroyed = false;
     try {
       referrerStream = extractSameOriginReferrer(
         document.referrer,
@@ -620,11 +647,12 @@
     });
 
     return () => {
+      isReaderDestroyed = true;
       unregisterShortcuts?.();
       main?.removeEventListener('scroll', updateProgress);
       loadFullTextController?.abort();
       loadFullTextController = null;
-      stopSpeech();
+      stopSpeech({ restoreFocus: false });
     };
   });
 
@@ -797,7 +825,35 @@
     }
   }
 
-  function stopSpeech(): void {
+  function isReaderMoreCurrentlyOpen(): boolean {
+    return (
+      readerMoreOpen ||
+      Boolean(readerMoreDetailsEl && isDisclosureOpen(readerMoreDetailsEl))
+    );
+  }
+
+  function stopSpeech(options: { restoreFocus?: boolean } = {}): void {
+    const inFlightStartGuard = pendingSpeechStartGuard;
+    pendingSpeechStartGuard = null;
+    const shouldRestoreFocus =
+      options.restoreFocus !== false && !isReaderDestroyed;
+    const ttsBarGuard = shouldRestoreFocus
+      ? createFocusGuard(ttsControlsEl)
+      : null;
+    const moreToggleGuard = shouldRestoreFocus
+      ? createFocusGuard(moreSpeechToggleButtonEl)
+      : null;
+    const moreNavGuard = shouldRestoreFocus
+      ? createFocusGuard(moreSpeechNavGroupEl)
+      : null;
+    const hadSpeechControlFocus = Boolean(
+      ttsBarGuard?.hadFocus ||
+      moreToggleGuard?.hadFocus ||
+      moreNavGuard?.hadFocus ||
+      inFlightStartGuard?.shouldRestore(),
+    );
+    const stoppedArticleId = article.id;
+
     speechSessionToken += 1;
     clearSpeechResumeTimer();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -811,6 +867,27 @@
     speechBlocks = [];
     currentSpeechBlockIndex = 0;
     clearActiveSpeechHighlight();
+
+    if (shouldRestoreFocus && hadSpeechControlFocus) {
+      void tick().then(() => {
+        if (
+          isReaderDestroyed ||
+          article.id !== stoppedArticleId ||
+          speechState !== 'idle'
+        ) {
+          return;
+        }
+        const activeGuard =
+          [ttsBarGuard, moreToggleGuard, moreNavGuard, inFlightStartGuard].find(
+            (guard) => guard?.shouldRestore(),
+          ) ?? null;
+        if (!activeGuard) return;
+        const restoreTargets = isReaderMoreCurrentlyOpen()
+          ? [() => moreListenButtonEl, () => readAloudButtonEl]
+          : [() => readAloudButtonEl];
+        activeGuard.restore(restoreTargets);
+      });
+    }
   }
 
   function speakBlockAt(
@@ -917,11 +994,36 @@
       return;
     }
 
+    const startedArticleId = article.id;
+    const startFocusGuard = createFocusGuard(readAloudButtonEl);
+    if (startFocusGuard.hadFocus) {
+      pendingSpeechStartGuard = startFocusGuard;
+    }
+
     lastSpeechContentSignature = currentSpeechSignature();
     speechBlocks = blocks;
     const main = document.querySelector<HTMLElement>('#main-content, main');
     const initialIndex = findInitialSpeechBlockIndex(blocks, main);
     speakBlockAt(initialIndex);
+
+    if (startFocusGuard.hadFocus && speechState !== 'idle') {
+      void tick().then(() => {
+        if (pendingSpeechStartGuard !== startFocusGuard) {
+          return;
+        }
+        pendingSpeechStartGuard = null;
+        if (
+          isReaderDestroyed ||
+          article.id !== startedArticleId ||
+          speechState === 'idle'
+        ) {
+          return;
+        }
+        if (startFocusGuard.shouldRestore()) {
+          focusElement(() => ttsToggleButtonEl);
+        }
+      });
+    }
   }
 
   function pauseSpeech(): void {
@@ -1737,6 +1839,22 @@
     }
   }
 
+  function runGuardedButtonClick(
+    event: MouseEvent & { currentTarget: EventTarget & HTMLButtonElement },
+    inactive: boolean,
+    action: () => void,
+  ): void {
+    if (
+      inactive ||
+      event.currentTarget.getAttribute('aria-disabled') === 'true'
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    action();
+  }
+
   async function loadFullText() {
     if (fetchingContent) return;
     if (fetchedContent || fullTextConfirmed) {
@@ -1745,6 +1863,7 @@
       return;
     }
     const requestedId = article.id;
+    const focusGuard = createFocusGuard(fetchFullTextButtonEl);
     loadFullTextController?.abort();
     const controller = new AbortController();
     loadFullTextController = controller;
@@ -1770,11 +1889,10 @@
           fullTextConfirmed = true;
           fetchContentError = '';
           addToast('Full article text is already loaded', 'info');
-          return;
+        } else {
+          throw new Error(result.error);
         }
-        throw new Error(result.error);
-      }
-      if (result.content) {
+      } else if (result.content) {
         fetchedContent = result.content;
         fullTextConfirmed = true;
         showSummaryInstead = false;
@@ -1801,6 +1919,17 @@
       }
       if (article.id === requestedId) {
         fetchingContent = false;
+      }
+    }
+    if (
+      !controller.signal.aborted &&
+      !isReaderDestroyed &&
+      article.id === requestedId &&
+      focusGuard.hadFocus
+    ) {
+      await tick();
+      if (!isReaderDestroyed && article.id === requestedId) {
+        focusGuard.restore(() => fetchFullTextButtonEl);
       }
     }
   }
@@ -1960,12 +2089,17 @@
 
       <div class="flex flex-wrap items-center gap-2 px-4 pt-4 md:px-8 md:pt-6">
         <button
+          bind:this={fetchFullTextButtonEl}
           type="button"
-          class="btn preset-tonal"
-          onclick={loadFullText}
-          disabled={fetchingContent ||
-            Boolean(fetchedContent) ||
-            fullTextConfirmed}
+          class="btn preset-tonal {fetchFullTextInactive
+            ? 'cursor-not-allowed opacity-65'
+            : ''}"
+          aria-disabled={fetchFullTextInactive}
+          aria-busy={fetchingContent}
+          onclick={(event) =>
+            runGuardedButtonClick(event, fetchFullTextInactive, () => {
+              void loadFullText();
+            })}
         >
           {fetchingContent
             ? 'Fetching full text…'
@@ -2460,6 +2594,7 @@
   >
     {#if isReaderMode && speechState !== 'idle'}
       <div
+        bind:this={ttsControlsEl}
         class="reader-tts-controls"
         role="group"
         aria-label="Speech playback controls"
@@ -2467,8 +2602,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          disabled={currentSpeechBlockIndex <= 0}
-          onclick={() => skipSpeechBlock(-1)}
+          aria-disabled={atFirstSpeechBlock}
+          onclick={(event) =>
+            runGuardedButtonClick(event, atFirstSpeechBlock, () =>
+              skipSpeechBlock(-1),
+            )}
           aria-label="Previous spoken block"
           title="Previous spoken block (←)"
         >
@@ -2493,6 +2631,7 @@
         </button>
 
         <button
+          bind:this={ttsToggleButtonEl}
           type="button"
           class="reader-bar-btn reader-bar-btn-active"
           onclick={toggleSpeech}
@@ -2534,8 +2673,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          disabled={currentSpeechBlockIndex >= speechBlocks.length - 1}
-          onclick={() => skipSpeechBlock(1)}
+          aria-disabled={atLastSpeechBlock}
+          onclick={(event) =>
+            runGuardedButtonClick(event, atLastSpeechBlock, () =>
+              skipSpeechBlock(1),
+            )}
           aria-label="Next spoken block"
           title="Next spoken block (→)"
         >
@@ -2562,7 +2704,7 @@
         <button
           type="button"
           class="reader-bar-btn"
-          onclick={stopSpeech}
+          onclick={() => stopSpeech()}
           aria-label="Stop reading aloud"
           title="Stop reading aloud (Shift+P)"
         >
@@ -2616,8 +2758,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          disabled={speechRate <= MIN_SPEECH_RATE}
-          onclick={() => adjustSpeechRate(-SPEECH_RATE_STEP)}
+          aria-disabled={atMinSpeechRate}
+          onclick={(event) =>
+            runGuardedButtonClick(event, atMinSpeechRate, () =>
+              adjustSpeechRate(-SPEECH_RATE_STEP),
+            )}
           aria-label="Decrease speech speed"
           title="Decrease speech speed (,)"
         >
@@ -2650,8 +2795,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          disabled={speechRate >= MAX_SPEECH_RATE}
-          onclick={() => adjustSpeechRate(SPEECH_RATE_STEP)}
+          aria-disabled={atMaxSpeechRate}
+          onclick={(event) =>
+            runGuardedButtonClick(event, atMaxSpeechRate, () =>
+              adjustSpeechRate(SPEECH_RATE_STEP),
+            )}
           aria-label="Increase speech speed"
           title="Increase speech speed (.)"
         >
@@ -2749,8 +2897,9 @@
       <ToggleButton
         class="reader-bar-btn"
         pressedClass="reader-bar-btn-saved"
+        busy={pendingAction === 'save'}
         disabled={Boolean(pendingAction)}
-        onclick={() => interact('save')}
+        onclick={() => void interact('save')}
         pressed={saved}
         label="Save article"
         iconOnly
@@ -2778,6 +2927,7 @@
       <ToggleButton
         class="reader-bar-btn"
         pressedClass="reader-bar-btn-read"
+        busy={pendingAction === 'read' || pendingAction === 'unread'}
         disabled={Boolean(pendingAction)}
         onclick={() => void toggleRead()}
         pressed={read}
@@ -2821,6 +2971,7 @@
 
       {#if isReaderMode && speechState === 'idle'}
         <button
+          bind:this={readAloudButtonEl}
           type="button"
           class="reader-bar-btn"
           onclick={startSpeech}
@@ -2876,6 +3027,7 @@
       {/if}
 
       <details
+        bind:this={readerMoreDetailsEl}
         class="reader-bar-more"
         data-reader-more
         bind:open={readerMoreOpen}
@@ -2919,6 +3071,7 @@
             <ToggleButton
               class="action-btn min-h-11 flex-1 rounded-full px-3"
               pressedClass="!text-primary-300 !bg-primary-500/10 !border-primary-500/30"
+              busy={pendingAction === 'thumbs_up'}
               disabled={Boolean(pendingAction) || reactionsLocked}
               onclick={() => {
                 closeReaderMore();
@@ -2951,11 +3104,17 @@
               class="action-btn min-h-11 flex-1 rounded-full px-3 {disliked
                 ? '!text-error-300 !bg-error-500/10 !border-error-500/30'
                 : ''}"
-              disabled={Boolean(pendingAction) || reactionsLocked}
-              onclick={() => {
-                closeReaderMore();
-                void interact('thumbs_down');
-              }}
+              aria-disabled={Boolean(pendingAction) || reactionsLocked}
+              aria-busy={pendingAction === 'thumbs_down'}
+              onclick={(event) =>
+                runGuardedButtonClick(
+                  event,
+                  Boolean(pendingAction) || reactionsLocked,
+                  () => {
+                    closeReaderMore();
+                    void interact('thumbs_down');
+                  },
+                )}
               aria-label="Dislike and hide article"
               title="Dislike and hide"
             >
@@ -3036,6 +3195,7 @@
             >
               <div class="flex w-full items-center gap-1">
                 <ToggleButton
+                  bind:buttonEl={moreListenButtonEl}
                   class="action-btn min-h-11 flex-1 rounded-full px-3"
                   pressedClass="!text-primary-300 !bg-primary-500/10 !border-primary-500/30"
                   onclick={() => {
@@ -3075,6 +3235,7 @@
 
                 {#if speechState !== 'idle'}
                   <button
+                    bind:this={moreSpeechToggleButtonEl}
                     type="button"
                     class="action-btn min-h-11 flex-1 rounded-full px-3"
                     onclick={toggleSpeech}
@@ -3119,12 +3280,18 @@
               </div>
 
               {#if speechState !== 'idle'}
-                <div class="flex w-full items-center gap-1">
+                <div
+                  bind:this={moreSpeechNavGroupEl}
+                  class="flex w-full items-center gap-1"
+                >
                   <button
                     type="button"
                     class="action-btn min-h-11 flex-1 rounded-full px-2.5"
-                    disabled={currentSpeechBlockIndex <= 0}
-                    onclick={() => skipSpeechBlock(-1)}
+                    aria-disabled={atFirstSpeechBlock}
+                    onclick={(event) =>
+                      runGuardedButtonClick(event, atFirstSpeechBlock, () =>
+                        skipSpeechBlock(-1),
+                      )}
                     aria-label="Previous spoken block"
                     title="Previous spoken block (←)"
                   >
@@ -3133,9 +3300,11 @@
                   <button
                     type="button"
                     class="action-btn min-h-11 flex-1 rounded-full px-2.5"
-                    disabled={currentSpeechBlockIndex >=
-                      speechBlocks.length - 1}
-                    onclick={() => skipSpeechBlock(1)}
+                    aria-disabled={atLastSpeechBlock}
+                    onclick={(event) =>
+                      runGuardedButtonClick(event, atLastSpeechBlock, () =>
+                        skipSpeechBlock(1),
+                      )}
                     aria-label="Next spoken block"
                     title="Next spoken block (→)"
                   >
@@ -3163,8 +3332,11 @@
                 <button
                   type="button"
                   class="action-btn min-h-11 flex-1 rounded-full px-3"
-                  disabled={speechRate <= MIN_SPEECH_RATE}
-                  onclick={() => adjustSpeechRate(-SPEECH_RATE_STEP)}
+                  aria-disabled={atMinSpeechRate}
+                  onclick={(event) =>
+                    runGuardedButtonClick(event, atMinSpeechRate, () =>
+                      adjustSpeechRate(-SPEECH_RATE_STEP),
+                    )}
                   aria-label="Slower speech speed"
                   title="Decrease speech speed (,)"
                 >
@@ -3195,8 +3367,11 @@
                 <button
                   type="button"
                   class="action-btn min-h-11 flex-1 rounded-full px-3"
-                  disabled={speechRate >= MAX_SPEECH_RATE}
-                  onclick={() => adjustSpeechRate(SPEECH_RATE_STEP)}
+                  aria-disabled={atMaxSpeechRate}
+                  onclick={(event) =>
+                    runGuardedButtonClick(event, atMaxSpeechRate, () =>
+                      adjustSpeechRate(SPEECH_RATE_STEP),
+                    )}
                   aria-label="Faster speech speed"
                   title="Increase speech speed (.)"
                 >
@@ -3259,11 +3434,13 @@
             class="action-btn min-h-11 w-full rounded-full px-3 !inline-flex {canRestore
               ? '!text-success-400 hover:!text-success-300'
               : 'hover:!text-error-400'}"
-            disabled={Boolean(pendingAction)}
-            onclick={() => {
-              closeReaderMore();
-              void interact('hide');
-            }}
+            aria-disabled={Boolean(pendingAction)}
+            aria-busy={pendingAction === 'hide'}
+            onclick={(event) =>
+              runGuardedButtonClick(event, Boolean(pendingAction), () => {
+                closeReaderMore();
+                void interact('hide');
+              })}
             aria-label={canRestore ? 'Restore article' : 'Hide article'}
             title={canRestore ? 'Restore Article' : 'Hide Article'}
           >

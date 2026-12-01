@@ -314,6 +314,44 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(likedToggle?.textContent?.trim()).toBe('Like');
     expect(activeDoc.querySelector('[aria-label="Unsave article"]')).toBeNull();
     expect(activeDoc.querySelector('[aria-label="Remove like"]')).toBeNull();
+
+    // Reader controls expose aria-disabled/aria-busy instead of native disabled
+    const fetchFullTextBtn = Array.from(
+      unreadUnsavedDoc.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Fetch full text');
+    expect(fetchFullTextBtn).toBeDefined();
+    expect(fetchFullTextBtn?.hasAttribute('disabled')).toBe(false);
+    expect(fetchFullTextBtn?.getAttribute('aria-disabled')).toBe('false');
+    expect(fetchFullTextBtn?.getAttribute('aria-busy')).toBe('false');
+
+    for (const selector of [
+      'button[aria-label="Save article"]',
+      'button[aria-label="Read article"]',
+      'button[aria-label="Like article"]',
+      'button[aria-label="Dislike and hide article"]',
+      'button[aria-label="Listen to article"]',
+      'button[aria-label="Slower speech speed"]',
+      'button[aria-label="Faster speech speed"]',
+      'button[aria-label="Hide article"]',
+    ]) {
+      const btn = unreadUnsavedDoc.querySelector(selector);
+      expect(btn, `Expected ${selector} to exist`).not.toBeNull();
+      expect(
+        btn?.hasAttribute('disabled'),
+        `Expected ${selector} not to render native disabled`,
+      ).toBe(false);
+      expect(btn?.getAttribute('aria-disabled')).toBe('false');
+    }
+    expect(
+      unreadUnsavedDoc
+        .querySelector('button[aria-label="Save article"]')
+        ?.getAttribute('aria-busy'),
+    ).toBe('false');
+    expect(
+      unreadUnsavedDoc
+        .querySelector('button[aria-label="Read article"]')
+        ?.getAttribute('aria-busy'),
+    ).toBe('false');
   });
 
   it('omits aria-pressed on Restore article across manual hides, auto-hides, and dislikes', () => {
@@ -326,6 +364,7 @@ describe('ArticleList and Reader accessible toggle controls', () => {
         explicitly_hidden: true,
         thumbs_down: false,
         rejected: false,
+        locked: true,
       },
       {
         label: 'auto-hide',
@@ -333,6 +372,7 @@ describe('ArticleList and Reader accessible toggle controls', () => {
         explicitly_hidden: false,
         thumbs_down: false,
         rejected: false,
+        locked: false,
       },
       {
         label: 'dislike',
@@ -340,6 +380,7 @@ describe('ArticleList and Reader accessible toggle controls', () => {
         explicitly_hidden: false,
         thumbs_down: true,
         rejected: true,
+        locked: true,
       },
     ];
 
@@ -368,12 +409,24 @@ describe('ArticleList and Reader accessible toggle controls', () => {
         `Missing Restore button for ${scenario.label}`,
       ).not.toBeNull();
       expect(restoreBtn?.hasAttribute('aria-pressed')).toBe(false);
+      expect(restoreBtn?.hasAttribute('disabled')).toBe(false);
+      expect(restoreBtn?.getAttribute('aria-disabled')).toBe('false');
       expect(restoreBtn?.textContent?.trim()).toBe('Restore');
+
+      const likeBtn = doc.querySelector('button[aria-label="Like article"]');
+      expect(likeBtn?.hasAttribute('disabled')).toBe(false);
+      expect(likeBtn?.getAttribute('aria-disabled')).toBe(
+        scenario.locked ? 'true' : 'false',
+      );
 
       const dislikeBtn = doc.querySelector(
         'button[aria-label="Dislike and hide article"]',
       );
       expect(dislikeBtn?.hasAttribute('aria-pressed')).toBe(false);
+      expect(dislikeBtn?.hasAttribute('disabled')).toBe(false);
+      expect(dislikeBtn?.getAttribute('aria-disabled')).toBe(
+        scenario.locked ? 'true' : 'false',
+      );
     }
   });
 
