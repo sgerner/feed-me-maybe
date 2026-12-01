@@ -1,15 +1,20 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import { getFeedSyncAnnouncement, type FeedSyncOutcome } from '#lib/feeds.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
 
   let {
     onSync,
     syncing,
+    disabled = false,
+    statusMessage = '',
     mobileOnly = false,
     children,
   }: {
-    onSync: () => Promise<void>;
+    onSync: () => Promise<FeedSyncOutcome | boolean | void>;
     syncing: boolean;
+    disabled?: boolean;
+    statusMessage?: string;
     mobileOnly?: boolean;
     children: Snippet;
   } = $props();
@@ -20,15 +25,22 @@
   let touchStartY = 0;
   let touchStartedAtTop = false;
 
+  const liveAnnouncement = $derived(statusMessage || syncAnnouncement);
+
   function isAtTop() {
     return (document.querySelector('main')?.scrollTop ?? 0) <= 0;
   }
 
   async function sync() {
+    if (disabled) {
+      syncAnnouncement = 'Feed is paused. Enable it to sync.';
+      return;
+    }
+    if (syncing) return;
     syncAnnouncement = 'Syncing feeds.';
     try {
-      await onSync();
-      syncAnnouncement = 'Feed sync finished.';
+      const outcome = await onSync();
+      syncAnnouncement = getFeedSyncAnnouncement(outcome);
     } catch {
       syncAnnouncement = 'Feed sync failed.';
       addToast('Sync failed', 'error');
@@ -36,6 +48,10 @@
   }
 
   function handleTouchStart(e: TouchEvent) {
+    if (disabled) {
+      resetPull();
+      return;
+    }
     if (
       mobileOnly &&
       typeof window !== 'undefined' &&
@@ -53,7 +69,7 @@
   }
 
   function handleTouchMove(e: TouchEvent) {
-    if (!touchStartedAtTop || !isAtTop()) {
+    if (disabled || !touchStartedAtTop || !isAtTop()) {
       if (isPulling || pullDistance > 0) resetPull();
       return;
     }
@@ -77,7 +93,7 @@
   }
 
   function handleTouchEnd() {
-    if (isPulling && pullDistance >= 60) {
+    if (!disabled && isPulling && pullDistance >= 60) {
       void sync();
     }
     resetPull();
@@ -91,7 +107,7 @@
 </script>
 
 <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">
-  {syncAnnouncement}
+  {liveAnnouncement}
 </p>
 
 <div

@@ -57,7 +57,9 @@ import {
   getCachedDigests,
   getCachedSavedArticles,
   reconcileCachedFeed,
+  reconcileCachedFeeds,
   refreshOfflineArticleBodies,
+  syncOfflineFeedAction,
 } from './store';
 import type { CachedArticle, OfflineJsonValue, OfflineMutation } from './types';
 
@@ -632,5 +634,175 @@ describe('offline article cache', () => {
     expect(
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
+  });
+
+  it('reconciles batch enable, disable, set_category, and delete across multiple feeds in a single replaceRecords pass', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'f1-unread',
+        feed_id: 'feed-1',
+        feed_category: 'Old',
+        feed_enabled: true,
+        url: 'https://example.com/f1-unread',
+        title: 'F1 Unread',
+        read: false,
+        saved: false,
+      },
+      {
+        id: 'f1-saved',
+        feed_id: 'feed-1',
+        feed_category: 'Old',
+        feed_enabled: true,
+        url: 'https://example.com/f1-saved',
+        title: 'F1 Saved',
+        read: false,
+        saved: true,
+      },
+      {
+        id: 'f2-unread',
+        feed_id: 'feed-2',
+        feed_category: 'Old',
+        feed_enabled: true,
+        url: 'https://example.com/f2-unread',
+        title: 'F2 Unread',
+        read: false,
+        saved: false,
+      },
+      {
+        id: 'f3-untouched',
+        feed_id: 'feed-3',
+        feed_category: 'Keep',
+        feed_enabled: true,
+        url: 'https://example.com/f3',
+        title: 'F3 Untouched',
+        read: false,
+        saved: false,
+      },
+    ]);
+
+    const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+    try {
+      // 1. Category-only update preserves feed_enabled and unsaved items in 1 pass
+      replaceSpy.mockClear();
+      await reconcileCachedFeeds('reader', ['feed-1', 'feed-2'], {
+        type: 'update',
+        category: 'Security',
+      });
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      const afterCategory = await getCachedArticles('reader');
+      expect(afterCategory.map((a) => a.id).sort()).toEqual([
+        'f1-saved',
+        'f1-unread',
+        'f2-unread',
+        'f3-untouched',
+      ]);
+      expect(
+        afterCategory.find((a) => a.id === 'f1-unread')?.feed_category,
+      ).toBe('Security');
+      expect(
+        afterCategory.find((a) => a.id === 'f2-unread')?.feed_category,
+      ).toBe('Security');
+      expect(
+        afterCategory.find((a) => a.id === 'f1-unread')?.feed_enabled,
+      ).toBe(true);
+      expect(
+        afterCategory.find((a) => a.id === 'f3-untouched')?.feed_category,
+      ).toBe('Keep');
+
+      // 2. Batch disable drops unsaved items across target feeds while preserving saved items in 1 pass
+      replaceSpy.mockClear();
+      await reconcileCachedFeeds('reader', ['feed-1', 'feed-2'], {
+        type: 'update',
+        enabled: false,
+      });
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      const afterDisable = await getCachedArticles('reader');
+      expect(afterDisable.map((a) => a.id).sort()).toEqual([
+        'f1-saved',
+        'f3-untouched',
+      ]);
+      expect(afterDisable.find((a) => a.id === 'f1-saved')?.feed_enabled).toBe(
+        false,
+      );
+
+      // 3. Batch enable marks remaining target items enabled in 1 pass
+      replaceSpy.mockClear();
+      await reconcileCachedFeeds('reader', ['feed-1', 'feed-2'], {
+        type: 'update',
+        enabled: true,
+      });
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      expect(
+        (await getCachedArticles('reader')).find((a) => a.id === 'f1-saved')
+          ?.feed_enabled,
+      ).toBe(true);
+
+      // 4. Batch delete purges all target feed items (including saved) in 1 pass
+      replaceSpy.mockClear();
+      await reconcileCachedFeeds('reader', ['feed-1', 'feed-2'], {
+        type: 'delete',
+      });
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      expect((await getCachedArticles('reader')).map((a) => a.id)).toEqual([
+        'f3-untouched',
+      ]);
+    } finally {
+      replaceSpy.mockRestore();
+    }
+  });
+
+  it('triggers background refreshOfflineArticleBodies when resuming paused feeds online', async () => {
+    vi.stubGlobal('navigator', { onLine: true });
+    try {
+      const fetchImpl = vi.fn(async () =>
+        Response.json({
+          articles: [
+            {
+              id: 'resumed-story',
+              feed_id: 'feed-paused',
+              feed_category: 'Tech',
+              url: 'https://example.com/resumed',
+              title: 'Resumed Story',
+              read: false,
+            },
+          ],
+          savedArticles: [],
+        }),
+      );
+
+      await syncOfflineFeedAction(
+        'reader',
+        ['feed-paused'],
+        { type: 'update', enabled: true },
+        { resumed: true, fetchImpl },
+      );
+
+      await vi.waitFor(async () => {
+        expect(fetchImpl).toHaveBeenCalledTimes(1);
+        const cached = await getCachedArticles('reader');
+        expect(cached.map((a) => a.id)).toContain('resumed-story');
+      });
+
+      // Does not trigger snapshot fetch when resumed is false or offline
+      fetchImpl.mockClear();
+      await syncOfflineFeedAction(
+        'reader',
+        ['feed-paused'],
+        { type: 'update', enabled: true },
+        { resumed: false, fetchImpl },
+      );
+      expect(fetchImpl).not.toHaveBeenCalled();
+
+      vi.stubGlobal('navigator', { onLine: false });
+      await syncOfflineFeedAction(
+        'reader',
+        ['feed-paused'],
+        { type: 'update', enabled: true },
+        { resumed: true, fetchImpl },
+      );
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

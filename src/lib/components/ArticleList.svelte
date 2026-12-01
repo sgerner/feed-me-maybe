@@ -1333,7 +1333,11 @@
       );
       const matching = cached.filter((article) => {
         if (seen.has(article.id)) return false;
-        if (!savedOnly && !matchesOfflineVisibility(article)) return false;
+        if (
+          !savedOnly &&
+          !matchesOfflineVisibility(article, { category: categoryFilter })
+        )
+          return false;
         if (feedId && article.feed_id !== feedId) return false;
         if (isUnreadOnlyView && article.read === true) return false;
         seen.add(article.id);

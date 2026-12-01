@@ -11,7 +11,12 @@ vi.mock('#lib/client/csrf.ts', () => ({ fetchWithCsrf: mocks.fetchWithCsrf }));
 vi.mock('#lib/stores/toast.svelte.ts', () => ({ addToast: mocks.addToast }));
 
 import {
+  buildFeedFirstPageHref,
+  formatClearFeedResultToast,
+  formatSavedBookmarkDeleteWarning,
+  getFeedSyncAnnouncement,
   importOpmlWithToasts,
+  isErroredFeed,
   openOpmlImportPicker,
   syncFeed,
   syncFeeds,
@@ -366,5 +371,171 @@ describe('feed sync 401 redirect handling', () => {
     expect(ok).toBe(false);
     expect(mocks.addToast).not.toHaveBeenCalled();
     expect(mocks.goto).not.toHaveBeenCalled();
+  });
+});
+
+describe('unified feed sync, URL, dialog, and health helpers', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal('navigator', { onLine: true });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('returns skipped with an info toast when POST /api/feeds/[id]/refresh returns a completed skipped job', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: {
+            id: 'job-skipped-1',
+            status: 'completed',
+            result: {
+              skipped: true,
+              reason: 'feed_disabled',
+              error: 'Feed is disabled',
+            },
+          },
+        },
+        { status: 202 },
+      ),
+    );
+
+    const outcome = await syncFeed('feed-paused');
+    expect(outcome).toBe('skipped');
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Feed sync skipped because this feed is paused',
+      'info',
+    );
+  });
+
+  it('returns skipped with an info toast when polling resolves a queued job with skipped: true', async () => {
+    vi.useFakeTimers();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: {
+            id: 'job-skipped-poll',
+            status: 'queued',
+          },
+        },
+        { status: 202 },
+      ),
+    );
+    const pollFetch = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        job: {
+          id: 'job-skipped-poll',
+          status: 'completed',
+          result: {
+            skipped: true,
+            reason: 'feed_disabled',
+          },
+        },
+      }),
+    );
+    vi.stubGlobal('fetch', pollFetch);
+
+    const pending = syncFeed('feed-paused');
+    await vi.advanceTimersByTimeAsync(800);
+    const outcome = await pending;
+
+    expect(outcome).toBe('skipped');
+    expect(pollFetch).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Feed sync skipped because this feed is paused',
+      'info',
+    );
+  });
+
+  it('builds first-page feed href preserving unread, non-default sort, and showHidden while dropping page', () => {
+    expect(
+      buildFeedFirstPageHref('feed-1', {
+        unreadOnly: true,
+        sort: 'newest',
+        showHiddenContent: true,
+        currentSearch: '?page=3&unread=1&sort=newest&showHidden=1',
+      }),
+    ).toBe('/feeds/feed-1?unread=1&sort=newest&showHidden=1');
+
+    expect(
+      buildFeedFirstPageHref('feed-1', {
+        unreadOnly: false,
+        sort: 'ranked',
+        showHiddenContent: false,
+        currentSearch: '?page=4',
+      }),
+    ).toBe('/feeds/feed-1');
+
+    expect(
+      buildFeedFirstPageHref('feed-1', {
+        currentSearch: '?page=2&unread=1&sort=oldest&showHidden=1',
+      }),
+    ).toBe('/feeds/feed-1?unread=1&sort=oldest&showHidden=1');
+  });
+
+  it('formats saved bookmark delete warnings, clear item toasts, sync announcements, and active-only errored feeds', () => {
+    expect(formatSavedBookmarkDeleteWarning(0, 1)).toBe('');
+    expect(formatSavedBookmarkDeleteWarning(1, 1)).toBe(
+      'Warning: This will permanently delete 1 saved bookmark stored in this feed.',
+    );
+    expect(formatSavedBookmarkDeleteWarning(3, 2)).toBe(
+      'Warning: This will permanently delete 3 saved bookmarks stored in these feeds.',
+    );
+
+    expect(
+      formatClearFeedResultToast({ cleared: 0, preservedSaved: 0 }),
+    ).toEqual({
+      message: 'No unsaved stories to clear',
+      type: 'info',
+    });
+    expect(
+      formatClearFeedResultToast({ cleared: 0, preservedSaved: 2 }),
+    ).toEqual({
+      message: 'No unsaved stories to clear · 2 saved bookmarks preserved',
+      type: 'info',
+    });
+    expect(
+      formatClearFeedResultToast({ cleared: 1, preservedSaved: 1 }),
+    ).toEqual({
+      message: 'Cleared 1 story · 1 saved bookmark preserved',
+      type: 'success',
+    });
+    expect(
+      formatClearFeedResultToast({ cleared: 5, preservedSaved: 0 }),
+    ).toEqual({
+      message: 'Cleared 5 stories',
+      type: 'success',
+    });
+
+    expect(getFeedSyncAnnouncement('completed')).toBe('Feed sync finished.');
+    expect(getFeedSyncAnnouncement('skipped')).toBe(
+      'Feed sync skipped because this feed is paused.',
+    );
+    expect(getFeedSyncAnnouncement('pending')).toBe('Feed sync is queued.');
+    expect(getFeedSyncAnnouncement('failed')).toBe('Feed sync failed.');
+    expect(getFeedSyncAnnouncement(false)).toBe('Feed sync failed.');
+
+    expect(
+      isErroredFeed({
+        enabled: 1,
+        error_count: 2,
+        health_status: 'error',
+      }),
+    ).toBe(true);
+    expect(
+      isErroredFeed({
+        enabled: 0,
+        error_count: 5,
+        health_status: 'error',
+        last_fetch_status: 'error',
+      }),
+    ).toBe(false);
   });
 });

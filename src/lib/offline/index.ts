@@ -8,6 +8,10 @@ export {
   getCachedArticles,
   getCachedDigests,
   reconcileCachedFeed,
+  reconcileCachedFeeds,
+  refreshOfflineArticleBodies,
+  syncOfflineFeedAction,
+  type ReconcileCachedFeedAction,
 } from './store';
 export {
   enqueueOfflineMutation,

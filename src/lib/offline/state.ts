@@ -2,14 +2,41 @@ import type { OfflineArticle, OfflineMutationType } from './types';
 
 export type OfflineVisibilityFilter = 'visible' | 'hidden' | 'rejected';
 
+export type OfflineVisibilityOptions = {
+  filter?: OfflineVisibilityFilter;
+  category?: string | null;
+};
+
 export function matchesOfflineVisibility(
   article: Pick<
     OfflineArticle,
-    'hidden' | 'thumbs_down' | 'feed_enabled' | 'cleared_at' | 'saved'
+    | 'hidden'
+    | 'thumbs_down'
+    | 'feed_enabled'
+    | 'feed_category'
+    | 'cleared_at'
+    | 'saved'
   >,
-  filter: OfflineVisibilityFilter = 'visible',
+  filterOrOptions:
+    OfflineVisibilityFilter | OfflineVisibilityOptions = 'visible',
 ): boolean {
+  const filter =
+    typeof filterOrOptions === 'string'
+      ? filterOrOptions
+      : (filterOrOptions.filter ?? 'visible');
+  const category =
+    typeof filterOrOptions === 'string'
+      ? ''
+      : (filterOrOptions.category?.trim() ?? '');
+
   if (article.cleared_at != null && article.saved !== true) return false;
+  if (
+    category &&
+    article.feed_category !== undefined &&
+    (article.feed_category?.trim() ?? '') !== category
+  ) {
+    return false;
+  }
   if (filter === 'hidden') return article.hidden === true;
   if (filter === 'rejected') return article.thumbs_down === true;
   if (article.feed_enabled === false || article.feed_enabled === 0)

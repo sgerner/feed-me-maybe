@@ -4,7 +4,14 @@
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { importOpmlWithToasts } from '#lib/feeds.ts';
+  import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
+  import FeedIcon from '#lib/components/FeedIcon.svelte';
+  import {
+    formatSavedBookmarkDeleteWarning,
+    importOpmlWithToasts,
+    isErroredFeed,
+  } from '#lib/feeds.ts';
+  import { syncOfflineFeedAction } from '#lib/offline/index.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import {
     hasShortcutModifiers,
@@ -31,7 +38,7 @@
 
   type StatusFilter = 'all' | 'active' | 'paused' | 'errored';
 
-  let { data }: { data: { feeds: Feed[] } } = $props();
+  let { data }: { data: { feeds: Feed[]; userId?: string } } = $props();
   let query = $state('');
   let statusFilter = $state<StatusFilter>('all');
   let selectedIds = $state<string[]>([]);
@@ -40,12 +47,13 @@
   let confirmingBatchDelete = $state(false);
   let feedsHeadingEl = $state<HTMLHeadingElement | null>(null);
   let batchDeleteButtonEl = $state<HTMLButtonElement | null>(null);
-  let batchCancelButtonEl = $state<HTMLButtonElement | null>(null);
   let importingOpml = $state(false);
   let editingCategoryFeedId = $state<string | null>(null);
   let editingCategoryValue = $state('');
+  let editingCategoryInputEl = $state<HTMLInputElement | null>(null);
   let savingCategory = $state(false);
 
+  const offlineScope = $derived(String(data.userId || 'admin'));
   const openAddFeed = getContext<() => void>('openAddFeed');
 
   $effect(() => {
@@ -60,34 +68,13 @@
   });
 
   $effect(() => {
-    if (!confirmingBatchDelete) return;
+    if (!editingCategoryFeedId) return;
 
-    const handleKeydown = (event: KeyboardEvent) => {
-      if (
-        event.key !== 'Escape' ||
-        event.defaultPrevented ||
-        hasShortcutModifiers(event)
-      ) {
-        return;
-      }
-      if (batchPending || isModalTargetOrOpen(event.target)) return;
-      event.preventDefault();
-      void cancelBatchDelete();
-    };
-
-    document.addEventListener('keydown', handleKeydown);
+    document.addEventListener('keydown', handleCategoryEditKeydown);
     return () => {
-      document.removeEventListener('keydown', handleKeydown);
+      document.removeEventListener('keydown', handleCategoryEditKeydown);
     };
   });
-
-  function isErroredFeed(feed: Feed): boolean {
-    return (
-      feed.health_status === 'error' ||
-      Number(feed.error_count || 0) > 0 ||
-      feed.last_fetch_status === 'error'
-    );
-  }
 
   function matchesStatusFilter(feed: Feed, filter: StatusFilter): boolean {
     if (filter === 'active') return Boolean(feed.enabled);
@@ -189,18 +176,20 @@
     confirmingBatchDelete = false;
   }
 
-  async function requestBatchDelete() {
+  function requestBatchDelete() {
     if (selectedIds.length === 0 || batchPending) return;
     confirmingBatchDelete = true;
-    await tick();
-    batchCancelButtonEl?.focus();
   }
 
   async function cancelBatchDelete() {
     if (batchPending) return;
     confirmingBatchDelete = false;
-    await tick();
-    batchDeleteButtonEl?.focus();
+    try {
+      await tick();
+      batchDeleteButtonEl?.focus();
+    } catch {
+      // Ignore focus restoration errors.
+    }
   }
 
   async function runBatchAction(
@@ -209,16 +198,26 @@
     if (selectedIds.length === 0 || batchPending) return;
     confirmingBatchDelete = false;
 
+    const targetFeedIds = [...selectedIds];
+    const targetCategory = batchCategory.trim();
+    const hadPausedSelection =
+      action === 'enable' &&
+      targetFeedIds.some((id) => {
+        const match = data.feeds.find((feed) => feed.id === id);
+        return match ? !match.enabled : true;
+      });
+
+    let completedBatch = false;
     let completedDelete = false;
     let failedDelete = false;
     batchPending = true;
     try {
       const payload: Record<string, unknown> = {
-        feedIds: selectedIds,
+        feedIds: targetFeedIds,
         action,
       };
       if (action === 'set_category') {
-        payload.category = batchCategory.trim();
+        payload.category = targetCategory;
       }
       const res = await fetchWithCsrf('/api/feeds/batch', {
         method: 'POST',
@@ -229,7 +228,20 @@
       if (!res.ok) {
         throw new Error(result?.error || 'Batch update failed');
       }
-      const count = Number(result?.updated ?? selectedIds.length);
+
+      const offlineAction =
+        action === 'enable'
+          ? ({ type: 'update', enabled: true } as const)
+          : action === 'disable'
+            ? ({ type: 'update', enabled: false } as const)
+            : action === 'set_category'
+              ? ({ type: 'update', category: targetCategory } as const)
+              : ({ type: 'delete' } as const);
+      await syncOfflineFeedAction(offlineScope, targetFeedIds, offlineAction, {
+        resumed: hadPausedSelection,
+      }).catch(() => undefined);
+
+      const count = Number(result?.updated ?? targetFeedIds.length);
       const label =
         action === 'enable'
           ? `Enabled ${count} ${count === 1 ? 'feed' : 'feeds'}`
@@ -240,8 +252,8 @@
               : `Deleted ${count} ${count === 1 ? 'feed' : 'feeds'}`;
       addToast(label, 'success');
       clearSelection();
+      completedBatch = true;
       completedDelete = action === 'delete';
-      await refreshAll();
     } catch (error) {
       failedDelete = action === 'delete';
       addToast(
@@ -252,42 +264,99 @@
       batchPending = false;
     }
 
-    if (completedDelete) {
-      await tick();
-      feedsHeadingEl?.focus();
-    } else if (failedDelete) {
-      await tick();
-      batchDeleteButtonEl?.focus();
+    if (completedBatch) {
+      try {
+        await refreshAll();
+      } catch {
+        // Isolate post-mutation refresh failures from batch status.
+      }
+    }
+
+    try {
+      if (completedDelete) {
+        await tick();
+        feedsHeadingEl?.focus();
+      } else if (failedDelete) {
+        await tick();
+        batchDeleteButtonEl?.focus();
+      }
+    } catch {
+      // Ignore focus restoration errors.
     }
   }
 
-  function startCategoryEdit(feed: Feed) {
-    editingCategoryFeedId = feed.id;
-    editingCategoryValue = feed.category?.trim() || '';
+  function focusCategoryEditTrigger(feedId: string) {
+    const trigger = document.getElementById(
+      `edit-category-${feedId}`,
+    ) as HTMLButtonElement | null;
+    trigger?.focus();
   }
 
-  function cancelCategoryEdit() {
+  async function startCategoryEdit(feed: Feed) {
+    editingCategoryFeedId = feed.id;
+    editingCategoryValue = feed.category?.trim() || '';
+    try {
+      await tick();
+      editingCategoryInputEl?.focus();
+      editingCategoryInputEl?.select?.();
+    } catch {
+      // Ignore focus errors.
+    }
+  }
+
+  async function cancelCategoryEdit() {
+    if (savingCategory) return;
+    const targetFeedId = editingCategoryFeedId;
     editingCategoryFeedId = null;
     editingCategoryValue = '';
+    if (!targetFeedId) return;
+    try {
+      await tick();
+      focusCategoryEditTrigger(targetFeedId);
+    } catch {
+      // Ignore focus restoration errors.
+    }
+  }
+
+  function handleCategoryEditKeydown(event: KeyboardEvent) {
+    if (
+      editingCategoryFeedId === null ||
+      confirmingBatchDelete ||
+      event.key !== 'Escape' ||
+      event.defaultPrevented ||
+      hasShortcutModifiers(event)
+    ) {
+      return;
+    }
+    if (savingCategory || isModalTargetOrOpen(event.target)) return;
+    event.preventDefault();
+    void cancelCategoryEdit();
   }
 
   async function saveCategoryEdit(feedId: string, event: Event) {
     event.preventDefault();
     if (savingCategory) return;
+    const nextCategory = editingCategoryValue.trim();
     savingCategory = true;
+    let saved = false;
     try {
       const res = await fetchWithCsrf(`/api/feeds/${feedId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ category: editingCategoryValue.trim() }),
+        body: JSON.stringify({ category: nextCategory }),
       });
       const result = await res.json().catch(() => null);
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to update category');
       }
+      await syncOfflineFeedAction(offlineScope, [feedId], {
+        type: 'update',
+        category: nextCategory,
+      }).catch(() => undefined);
       addToast('Category updated', 'success');
-      cancelCategoryEdit();
-      await refreshAll();
+      editingCategoryFeedId = null;
+      editingCategoryValue = '';
+      saved = true;
     } catch (error) {
       addToast(
         error instanceof Error ? error.message : 'Failed to update category',
@@ -295,6 +364,19 @@
       );
     } finally {
       savingCategory = false;
+    }
+
+    if (!saved) return;
+    try {
+      await refreshAll();
+    } catch {
+      // Isolate post-mutation refresh failures from save status.
+    }
+    try {
+      await tick();
+      focusCategoryEditTrigger(feedId);
+    } catch {
+      // Ignore focus restoration errors.
     }
   }
 
@@ -313,6 +395,7 @@
   }
 
   function statusLabel(feed: Feed): string {
+    if (!feed.enabled) return 'Paused';
     switch (feed.health_status) {
       case 'disabled':
         return 'Paused';
@@ -329,7 +412,6 @@
       case 'healthy':
         return 'Healthy';
       default:
-        if (!feed.enabled) return 'Paused';
         if (feed.error_count > 0 || feed.last_fetch_status === 'error')
           return 'Needs attention';
         if (feed.last_fetch_status === 'fetching') return 'Syncing';
@@ -340,6 +422,7 @@
   }
 
   function statusClass(feed: Feed): string {
+    if (!feed.enabled) return 'text-surface-300 bg-surface-200/10';
     switch (feed.health_status) {
       case 'disabled':
         return 'text-surface-300 bg-surface-200/10';
@@ -355,7 +438,6 @@
       case 'never':
         return 'text-surface-300 bg-white/10';
       default:
-        if (!feed.enabled) return 'text-surface-300 bg-surface-200/10';
         if (feed.error_count > 0 || feed.last_fetch_status === 'error') {
           return 'text-error-300 bg-error-500/10';
         }
@@ -569,60 +651,20 @@
     </div>
 
     {#if confirmingBatchDelete}
-      <div
-        class="glass-card mb-6 flex flex-col gap-3 border border-error-500/30 bg-error-500/10 p-4 md:flex-row md:items-center md:justify-between"
-        role="alertdialog"
-        aria-labelledby="confirm-batch-delete-heading"
-        aria-describedby={selectedSavedCount > 0
-          ? 'confirm-batch-delete-description confirm-batch-delete-warning'
-          : 'confirm-batch-delete-description'}
-      >
-        <div class="text-sm text-surface-100">
-          <h2
-            id="confirm-batch-delete-heading"
-            class="text-sm font-semibold text-error-300"
-          >
-            Confirm feed deletion
-          </h2>
-          <p id="confirm-batch-delete-description" class="mt-1">
-            Delete {selectedIds.length} selected {selectedIds.length === 1
-              ? 'feed'
-              : 'feeds'}? All of their articles will be removed.
-          </p>
-          {#if selectedSavedCount > 0}
-            <p
-              id="confirm-batch-delete-warning"
-              class="mt-1 text-xs font-medium text-warning-300"
-            >
-              Warning: This will permanently delete {selectedSavedCount} saved {selectedSavedCount ===
-              1
-                ? 'bookmark'
-                : 'bookmarks'} stored in {selectedIds.length === 1
-                ? 'this feed'
-                : 'these feeds'}.
-            </p>
-          {/if}
-        </div>
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            class="btn preset-tonal-error px-3 py-1.5 text-xs"
-            onclick={() => void runBatchAction('delete')}
-            disabled={batchPending}
-          >
-            Confirm delete
-          </button>
-          <button
-            type="button"
-            class="btn preset-tonal px-3 py-1.5 text-xs"
-            bind:this={batchCancelButtonEl}
-            onclick={cancelBatchDelete}
-            disabled={batchPending}
-          >
-            Cancel
-          </button>
-        </div>
-      </div>
+      <FeedConfirmDialog
+        idPrefix="confirm-batch-delete"
+        tone="danger"
+        heading="Confirm feed deletion"
+        description={`Delete ${selectedIds.length} selected ${selectedIds.length === 1 ? 'feed' : 'feeds'}? All of their articles will be removed.`}
+        warning={formatSavedBookmarkDeleteWarning(
+          selectedSavedCount,
+          selectedIds.length,
+        )}
+        confirmLabel="Confirm delete"
+        busy={batchPending}
+        onConfirm={() => void runBatchAction('delete')}
+        onCancel={cancelBatchDelete}
+      />
     {/if}
   {/if}
 
@@ -696,21 +738,7 @@
                       href="/feeds/{feed.id}"
                       class="flex min-w-0 items-center gap-3 no-underline"
                     >
-                      <span
-                        class="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-md bg-white/5 ring-1 ring-white/10"
-                      >
-                        {#if feed.icon_url}
-                          <img
-                            src={feed.icon_url}
-                            alt=""
-                            class="h-full w-full object-contain"
-                            loading="lazy"
-                            decoding="async"
-                          />
-                        {:else}
-                          <span class="text-lg text-primary-300">✦</span>
-                        {/if}
-                      </span>
+                      <FeedIcon src={feed.icon_url} variant="card" />
                       <div class="min-w-0">
                         <h3
                           class="truncate font-semibold text-surface-100 transition-colors group-hover:text-primary-300"
@@ -741,7 +769,9 @@
                         type="text"
                         class="input glass-input min-w-0 flex-1 py-1 text-xs"
                         list="feed-categories"
+                        bind:this={editingCategoryInputEl}
                         bind:value={editingCategoryValue}
+                        onkeydown={handleCategoryEditKeydown}
                         placeholder="Category (empty for Unsorted)"
                         aria-label="Category for {feedLabel(feed)}"
                         disabled={savingCategory}
@@ -772,9 +802,10 @@
                           · {feed.saved_count} saved{/if}
                       </span>
                       <button
+                        id="edit-category-{feed.id}"
                         type="button"
                         class="btn preset-tonal inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center px-2.5 py-1 text-xs"
-                        onclick={() => startCategoryEdit(feed)}
+                        onclick={() => void startCategoryEdit(feed)}
                       >
                         Edit category
                       </button>
@@ -818,7 +849,7 @@
                   </div>
                 </a>
 
-                {#if feed.last_error}
+                {#if Boolean(feed.enabled) && feed.last_error}
                   <p class="mt-3 line-clamp-2 text-xs text-error-300">
                     {feed.last_error}
                   </p>

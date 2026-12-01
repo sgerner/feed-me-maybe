@@ -50,6 +50,7 @@ export interface OfflineArticle {
   feed_title?: string | null;
   feed_url?: string | null;
   feed_site_url?: string | null;
+  feed_category?: string | null;
   feed_open_mode?: string | null;
   feed_enabled?: boolean | number | null;
   cleared_at?: number | null;

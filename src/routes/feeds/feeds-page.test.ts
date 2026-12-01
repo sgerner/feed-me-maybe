@@ -20,6 +20,8 @@ import {
   hasShortcutModifiers,
   isModalTargetOrOpen,
 } from '#lib/utils/keyboard-shortcuts.ts';
+import { isBrokenThumbnailElement } from '#lib/client/article-card.ts';
+import { formatSavedBookmarkDeleteWarning, isErroredFeed } from '#lib/feeds.ts';
 import FeedsPage from './+page.svelte';
 
 type TestFeed = {
@@ -46,10 +48,14 @@ type FeedsPageMocks = {
   refreshAll: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   importOpmlWithToasts: ReturnType<typeof vi.fn>;
+  syncOfflineFeedAction: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   openAddFeed: ReturnType<typeof vi.fn>;
   hasShortcutModifiers: typeof hasShortcutModifiers;
   isModalTargetOrOpen: typeof isModalTargetOrOpen;
+  isBrokenThumbnailElement: typeof isBrokenThumbnailElement;
+  formatSavedBookmarkDeleteWarning: typeof formatSavedBookmarkDeleteWarning;
+  isErroredFeed: typeof isErroredFeed;
 };
 
 declare global {
@@ -60,6 +66,7 @@ const repoRoot = process.cwd();
 let tempDir = '';
 let svelteClient: typeof import('svelte');
 let FeedsPageComponent: Parameters<typeof import('svelte').mount>[0];
+let FeedIconComponent: Parameters<typeof import('svelte').mount>[0];
 let resetActiveElement: () => void = () => {};
 
 function makeFeedsFixture() {
@@ -452,9 +459,13 @@ function sampleFeeds(
     id: item.id,
     url: item.url,
     title: item.title ?? `Feed ${idx + 1}`,
-    category: item.category ?? 'Tech',
+    category: item.category === undefined ? 'Tech' : item.category,
+    icon_url: item.icon_url ?? null,
     enabled: item.enabled ?? 1,
     error_count: item.error_count ?? 0,
+    last_fetch_status: item.last_fetch_status ?? null,
+    last_fetch_at: item.last_fetch_at ?? null,
+    last_error: item.last_error ?? null,
     health_status: item.health_status ?? 'healthy',
     unread_count: item.unread_count ?? 1,
     saved_count: item.saved_count ?? 0,
@@ -548,77 +559,127 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const refreshAll = (...args) => globalThis.__feedsPageTestMocks.refreshAll(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
+        'export const syncOfflineFeedAction = (...args) => globalThis.__feedsPageTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedsPageTestMocks.addToast(...args);',
         'export const hasShortcutModifiers = (...args) => globalThis.__feedsPageTestMocks.hasShortcutModifiers(...args);',
         'export const isModalTargetOrOpen = (...args) => globalThis.__feedsPageTestMocks.isModalTargetOrOpen(...args);',
+        'export const isBrokenThumbnailElement = (...args) => globalThis.__feedsPageTestMocks.isBrokenThumbnailElement(...args);',
+        'export const formatSavedBookmarkDeleteWarning = (...args) => globalThis.__feedsPageTestMocks.formatSavedBookmarkDeleteWarning(...args);',
+        'export const isErroredFeed = (...args) => globalThis.__feedsPageTestMocks.isErroredFeed(...args);',
       ].join('\n'),
       'utf8',
     );
     const stubsUrl = pathToFileURL(stubsPath).href;
 
-    const componentPath = path.join(repoRoot, 'src/routes/feeds/+page.svelte');
-    const rawSource = fs.readFileSync(componentPath, 'utf8');
-    const preprocessed = await preprocess(rawSource, vitePreprocess(), {
-      filename: componentPath,
-    });
-    const compiled = compile(preprocessed.code, {
-      filename: componentPath,
-      generate: 'client',
-    });
+    const compileSvelteToMjs = async (
+      relPath: string,
+      outFile: string,
+      extraRewrites: Record<string, string> = {},
+    ) => {
+      const fullPath = path.join(repoRoot, relPath);
+      const rawSource = fs.readFileSync(fullPath, 'utf8');
+      const preprocessed = await preprocess(rawSource, vitePreprocess(), {
+        filename: fullPath,
+      });
+      const compiled = compile(preprocessed.code, {
+        filename: fullPath,
+        generate: 'client',
+      });
 
-    const rewrittenCode = compiled.js.code
-      .replace(
-        /from\s+['"]svelte\/internal\/init-operations['"]/g,
-        `from ${JSON.stringify(svelteInitOpsUrl)}`,
-      )
-      .replace(
-        /import\s+['"]svelte\/internal\/init-operations['"]/g,
-        `import ${JSON.stringify(svelteInitOpsUrl)}`,
-      )
-      .replace(
-        /import\s+['"]svelte\/internal\/disclose-version['"]/g,
-        `import ${JSON.stringify(svelteDiscloseUrl)}`,
-      )
-      .replace(
-        /from\s+['"]svelte\/internal\/client['"]/g,
-        `from ${JSON.stringify(svelteInternalClientUrl)}`,
-      )
-      .replace(
-        /from\s+['"]svelte['"]/g,
-        `from ${JSON.stringify(svelteClientUrl)}`,
-      )
-      .replace(
-        /from\s+['"]svelte\/reactivity['"]/g,
-        `from ${JSON.stringify(svelteReactivityUrl)}`,
-      )
-      .replace(
-        /from\s+['"]svelte\/transition['"]/g,
-        `from ${JSON.stringify(stubsUrl)}`,
-      )
-      .replace(
-        /from\s+['"]\$app\/navigation['"]/g,
-        `from ${JSON.stringify(stubsUrl)}`,
-      )
-      .replace(
-        /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
-        `from ${JSON.stringify(stubsUrl)}`,
-      )
-      .replace(
-        /from\s+['"]#lib\/feeds\.ts['"]/g,
-        `from ${JSON.stringify(stubsUrl)}`,
-      )
-      .replace(
-        /from\s+['"]#lib\/stores\/toast\.svelte\.ts['"]/g,
-        `from ${JSON.stringify(stubsUrl)}`,
-      )
-      .replace(
-        /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,
-        `from ${JSON.stringify(stubsUrl)}`,
-      );
+      let rewrittenCode = compiled.js.code
+        .replace(
+          /from\s+['"]svelte\/internal\/init-operations['"]/g,
+          `from ${JSON.stringify(svelteInitOpsUrl)}`,
+        )
+        .replace(
+          /import\s+['"]svelte\/internal\/init-operations['"]/g,
+          `import ${JSON.stringify(svelteInitOpsUrl)}`,
+        )
+        .replace(
+          /import\s+['"]svelte\/internal\/disclose-version['"]/g,
+          `import ${JSON.stringify(svelteDiscloseUrl)}`,
+        )
+        .replace(
+          /from\s+['"]svelte\/internal\/client['"]/g,
+          `from ${JSON.stringify(svelteInternalClientUrl)}`,
+        )
+        .replace(
+          /from\s+['"]svelte['"]/g,
+          `from ${JSON.stringify(svelteClientUrl)}`,
+        )
+        .replace(
+          /from\s+['"]svelte\/reactivity['"]/g,
+          `from ${JSON.stringify(svelteReactivityUrl)}`,
+        )
+        .replace(
+          /from\s+['"]svelte\/transition['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]\$app\/navigation['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/client\/article-card\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/feeds\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/offline\/index\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/stores\/toast\.svelte\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        );
 
-    const compiledPath = path.join(tempDir, 'FeedsPage.mjs');
-    fs.writeFileSync(compiledPath, rewrittenCode, 'utf8');
-    const mod = (await import(pathToFileURL(compiledPath).href)) as {
+      for (const [specifier, targetUrl] of Object.entries(extraRewrites)) {
+        const escaped = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        rewrittenCode = rewrittenCode.replace(
+          new RegExp(`from\\s+['"]${escaped}['"]`, 'g'),
+          `from ${JSON.stringify(targetUrl)}`,
+        );
+      }
+
+      const compiledPath = path.join(tempDir, outFile);
+      fs.writeFileSync(compiledPath, rewrittenCode, 'utf8');
+      return pathToFileURL(compiledPath).href;
+    };
+
+    const feedConfirmDialogUrl = await compileSvelteToMjs(
+      'src/lib/components/FeedConfirmDialog.svelte',
+      'FeedConfirmDialog.mjs',
+    );
+    const feedIconUrl = await compileSvelteToMjs(
+      'src/lib/components/FeedIcon.svelte',
+      'FeedIcon.mjs',
+    );
+    const feedsPageUrl = await compileSvelteToMjs(
+      'src/routes/feeds/+page.svelte',
+      'FeedsPage.mjs',
+      {
+        '#lib/components/FeedConfirmDialog.svelte': feedConfirmDialogUrl,
+        '#lib/components/FeedIcon.svelte': feedIconUrl,
+      },
+    );
+
+    const iconMod = (await import(feedIconUrl)) as {
+      default: Parameters<typeof import('svelte').mount>[0];
+    };
+    FeedIconComponent = iconMod.default;
+
+    const mod = (await import(feedsPageUrl)) as {
       default: Parameters<typeof import('svelte').mount>[0];
     };
     FeedsPageComponent = mod.default;
@@ -644,10 +705,14 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         json: async () => ({ updated: 1 }),
       }),
       importOpmlWithToasts: vi.fn(),
+      syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
       openAddFeed: vi.fn(),
       hasShortcutModifiers,
       isModalTargetOrOpen,
+      isBrokenThumbnailElement,
+      formatSavedBookmarkDeleteWarning,
+      isErroredFeed,
     };
     globalThis.__feedsPageTestMocks = mocks;
   });
@@ -916,5 +981,264 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(target.querySelector('[role="alertdialog"]')).toBeNull();
     expect(deleteButton.disabled).toBe(false);
     expect(document.activeElement).toBe(deleteButton);
+  });
+
+  it('reconciles offline cache in one batch pass across enable, disable, set_category, and delete and isolates refreshAll rejections', async () => {
+    const target = mountFeedsPage(
+      sampleFeeds([
+        { id: 'feed-paused', url: 'https://p.example/rss', enabled: 0 },
+        { id: 'feed-active', url: 'https://a.example/rss', enabled: 1 },
+      ]),
+    );
+
+    const selectShown = findButtonByText(target, 'Select shown');
+    selectShown.click();
+    await flushUi();
+
+    // 1. Batch enable (one selected feed was paused -> resumed: true)
+    mocks.refreshAll.mockRejectedValueOnce(
+      new Error('transient refresh error'),
+    );
+    findButtonByText(target, 'Enable').click();
+    await flushUi();
+
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledTimes(1);
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'admin',
+      ['feed-paused', 'feed-active'],
+      { type: 'update', enabled: true },
+      { resumed: true },
+    );
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'Enabled 1 feed',
+      'success',
+    );
+    expect(mocks.addToast).not.toHaveBeenCalledWith(expect.anything(), 'error');
+
+    // 2. Batch disable
+    findButtonByText(target, 'Select shown').click();
+    await flushUi();
+    findButtonByText(target, 'Pause').click();
+    await flushUi();
+
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledTimes(2);
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'admin',
+      ['feed-paused', 'feed-active'],
+      { type: 'update', enabled: false },
+      { resumed: false },
+    );
+
+    // 3. Batch set_category
+    findButtonByText(target, 'Select shown').click();
+    await flushUi();
+    const batchCategoryInput = target.querySelector(
+      'input[aria-label="Category for selected feeds"]',
+    ) as HTMLInputElement;
+    batchCategoryInput.value = 'Security';
+    batchCategoryInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    const batchForm = batchCategoryInput.closest('form') as HTMLFormElement;
+    batchForm.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledTimes(3);
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'admin',
+      ['feed-paused', 'feed-active'],
+      { type: 'update', category: 'Security' },
+      { resumed: false },
+    );
+
+    // 4. Batch delete
+    findButtonByText(target, 'Select shown').click();
+    await flushUi();
+    findButtonByText(target, 'Delete').click();
+    await flushUi();
+    findButtonByText(target, 'Confirm delete').click();
+    await flushUi();
+
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledTimes(4);
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'admin',
+      ['feed-paused', 'feed-active'],
+      { type: 'delete' },
+      { resumed: false },
+    );
+  });
+
+  it('requires Boolean(feed.enabled) for Errored filter counts and card last_error display', async () => {
+    const target = mountFeedsPage(
+      sampleFeeds([
+        {
+          id: 'paused-err',
+          url: 'https://paused.example/rss',
+          title: 'Paused Stale Error Feed',
+          enabled: 0,
+          error_count: 4,
+          health_status: 'error',
+          last_fetch_status: 'error',
+          last_error: 'Stale paused upstream 502 error',
+        },
+        {
+          id: 'active-err',
+          url: 'https://active.example/rss',
+          title: 'Active Errored Feed',
+          enabled: 1,
+          error_count: 2,
+          health_status: 'error',
+          last_fetch_status: 'error',
+          last_error: 'Live upstream 500 error',
+        },
+      ]),
+    );
+
+    expect(target.textContent).not.toContain('Stale paused upstream 502 error');
+    expect(target.textContent).toContain('Live upstream 500 error');
+
+    const erroredTab = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.replace(/\s+/g, ' ').includes('Errored'),
+    ) as HTMLButtonElement;
+    expect(erroredTab.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'Errored (1)',
+    );
+
+    erroredTab.click();
+    await flushUi();
+
+    expect(target.textContent).toContain('Active Errored Feed');
+    expect(target.textContent).not.toContain('Paused Stale Error Feed');
+  });
+
+  it('focuses inline category input on open, cancels on Escape, and restores focus to Edit category after cancel or save', async () => {
+    const target = mountFeedsPage();
+
+    const editBtn = document.getElementById(
+      'edit-category-feed-1',
+    ) as HTMLButtonElement;
+    expect(editBtn).not.toBeNull();
+
+    editBtn.click();
+    await flushUi();
+
+    const categoryInput = target.querySelector(
+      'input[aria-label="Category for Alpha News"]',
+    ) as HTMLInputElement;
+    expect(categoryInput).not.toBeNull();
+    expect(document.activeElement).toBe(categoryInput);
+
+    // Press Escape inside inline category input -> cancels and restores focus to Edit category
+    const esc = dispatchEscape(categoryInput);
+    await flushUi();
+
+    expect(esc.defaultPrevented).toBe(true);
+    expect(
+      target.querySelector('input[aria-label="Category for Alpha News"]'),
+    ).toBeNull();
+    const restoredBtnAfterCancel = document.getElementById(
+      'edit-category-feed-1',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(restoredBtnAfterCancel);
+
+    // Reopen and save -> reconciles offline cache, isolates refreshAll error, and restores focus to Edit category
+    restoredBtnAfterCancel.click();
+    await flushUi();
+
+    const reopenedInput = target.querySelector(
+      'input[aria-label="Category for Alpha News"]',
+    ) as HTMLInputElement;
+    expect(document.activeElement).toBe(reopenedInput);
+    reopenedInput.value = 'Infrastructure';
+    reopenedInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        feed: { id: 'feed-1', category: 'Infrastructure' },
+      }),
+    });
+    mocks.refreshAll.mockRejectedValueOnce(new Error('refresh failure'));
+
+    const form = reopenedInput.closest('form') as HTMLFormElement;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledWith(
+      'admin',
+      ['feed-1'],
+      { type: 'update', category: 'Infrastructure' },
+    );
+    expect(mocks.addToast).toHaveBeenCalledWith('Category updated', 'success');
+    const restoredBtnAfterSave = document.getElementById(
+      'edit-category-feed-1',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(restoredBtnAfterSave);
+  });
+
+  it('replaces broken or zero-width feed icons with fallback glyph in cards and RSS icon in sidebar', async () => {
+    const target = mountFeedsPage(
+      sampleFeeds([
+        {
+          id: 'icon-err',
+          url: 'https://icon-err.example/rss',
+          title: 'Broken Icon Feed',
+          icon_url: 'https://icon-err.example/favicon.ico',
+        },
+        {
+          id: 'icon-zero',
+          url: 'https://icon-zero.example/rss',
+          title: 'Zero Width Icon Feed',
+          icon_url: 'https://icon-zero.example/empty.png',
+        },
+      ]),
+    );
+
+    const imgs = Array.from(target.querySelectorAll('img'));
+    expect(imgs).toHaveLength(2);
+
+    // Trigger onerror on first feed icon
+    imgs[0].dispatchEvent(new Event('error'));
+    // Trigger onload with naturalWidth === 0 on second feed icon
+    Object.defineProperty(imgs[1], 'naturalWidth', {
+      value: 0,
+      configurable: true,
+    });
+    imgs[1].dispatchEvent(new Event('load'));
+    await flushUi();
+
+    expect(target.querySelectorAll('img')).toHaveLength(0);
+    expect(
+      Array.from(target.querySelectorAll('span[aria-hidden="true"]')).filter(
+        (el) => el.textContent === '✦',
+      ),
+    ).toHaveLength(2);
+
+    // Also verify sidebar variant renders RSS SVG on zero-width/broken icon
+    await svelteClient.unmount(mountedInstance!);
+    mountedInstance = null;
+    target.innerHTML = '';
+
+    mountedInstance = svelteClient.mount(FeedIconComponent, {
+      target,
+      props: {
+        src: 'https://sidebar.example/broken.ico',
+        variant: 'sidebar',
+      },
+    });
+    svelteClient.flushSync();
+
+    const sidebarImg = target.querySelector('img') as HTMLImageElement;
+    expect(sidebarImg).not.toBeNull();
+    sidebarImg.dispatchEvent(new Event('error'));
+    await flushUi();
+
+    expect(target.querySelector('img')).toBeNull();
+    expect(target.querySelector('svg')).not.toBeNull();
   });
 });
