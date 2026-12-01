@@ -846,4 +846,132 @@ describe('preference learning model', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('matches single-article scoring and respects interaction and history exemptions in applyPreferenceModelToArticles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyPreferenceModelToArticle, applyPreferenceModelToArticles } =
+      await import('./preferences');
+    const db = getDb();
+    db.prepare('DELETE FROM user_preference_memory').run();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-batch-pref', 'https://example.com/bp.xml', 'BP', now, now);
+
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'bp-neg-topic',
+      'topic:tabloid',
+      'topic',
+      'negative',
+      2.5,
+      5,
+      now,
+      '',
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'bp-neg-obit',
+      'negative_filter:obituary',
+      'negative_filter',
+      'negative',
+      2.0,
+      5,
+      now,
+      '',
+      now,
+    );
+
+    const seedArticle = (id: string, saved = 0) => {
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, categories, saved, hidden, state_version, jev_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0.8, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-batch-pref',
+        `https://example.com/${id}`,
+        `Obituary: Tabloid ${id}`,
+        JSON.stringify(['tabloid']),
+        saved,
+        now,
+        now,
+        now,
+      );
+    };
+
+    seedArticle('bp-single');
+    seedArticle('bp-batch-hide');
+    seedArticle('bp-exempt-saved', 1);
+    seedArticle('bp-exempt-interaction');
+    seedArticle('bp-exempt-history');
+
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('bp-ui-1', 'bp-exempt-interaction', 'restore', now, '{}');
+    db.prepare(
+      'INSERT INTO article_state_history (id, operation_id, idempotency_key, article_id, action, before_state, after_state, created_at, undone_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)',
+    ).run(
+      'bp-ash-1',
+      'op-1',
+      'idem-1',
+      'bp-exempt-history',
+      'unhide',
+      '{}',
+      '{}',
+      now,
+    );
+
+    applyPreferenceModelToArticle('bp-single');
+    applyPreferenceModelToArticles([
+      'bp-batch-hide',
+      'bp-exempt-saved',
+      'bp-exempt-interaction',
+      'bp-exempt-history',
+    ]);
+
+    const singleRow = db
+      .prepare(
+        'SELECT heuristic_score, combined_score, hidden, state_version FROM articles WHERE id = ?',
+      )
+      .get('bp-single') as {
+      heuristic_score: number;
+      combined_score: number;
+      hidden: number;
+      state_version: number;
+    };
+    const batchHideRow = db
+      .prepare(
+        'SELECT heuristic_score, combined_score, hidden, state_version FROM articles WHERE id = ?',
+      )
+      .get('bp-batch-hide') as typeof singleRow;
+
+    expect(batchHideRow).toEqual(singleRow);
+    expect(batchHideRow.hidden).toBe(1);
+    expect(batchHideRow.state_version).toBe(1);
+
+    for (const exemptId of [
+      'bp-exempt-saved',
+      'bp-exempt-interaction',
+      'bp-exempt-history',
+    ]) {
+      const row = db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get(exemptId) as { hidden: number };
+      expect(row.hidden).toBe(0);
+    }
+
+    // Re-running on already hidden row does not emit a duplicate hide interaction
+    applyPreferenceModelToArticles(['bp-batch-hide']);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM user_interactions WHERE article_id = 'bp-batch-hide' AND interaction_type = 'hide'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+  });
 });

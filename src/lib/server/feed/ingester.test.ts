@@ -59,6 +59,17 @@ describe('feed ingester identity and duplicate handling', () => {
       now,
     );
     db.prepare(
+      'INSERT INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'wh-etag-rollback',
+      'https://hooks.example.com/ingested',
+      'Ingested Hook',
+      null,
+      JSON.stringify(['article.ingested']),
+      now,
+      now,
+    );
+    db.prepare(
       "CREATE TRIGGER fail_etag_ingest BEFORE INSERT ON articles WHEN NEW.guid = 'etag-second' BEGIN SELECT RAISE(ABORT, 'simulated article failure'); END",
     ).run();
 
@@ -1152,6 +1163,401 @@ describe('feed ingester identity and duplicate handling', () => {
     } finally {
       vi.unstubAllGlobals();
       dnsSpy.mockRestore();
+    }
+  });
+
+  it('batches 200-item commits, gates disabled webhooks, flushes same-batch duplicate URLs, and uses idx_jobs_crawl_article_id on full-text polls', async () => {
+    const originalJevApiKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-ranking-key';
+    vi.resetModules();
+    vi.doUnmock('#lib/server/preferences.ts');
+
+    try {
+      const { getDb, closeDb } = await import('#lib/server/db/index.ts');
+      const { commitFetchedFeedResult, ingestFeed } =
+        await import('./ingester');
+      const { fetchFeed } = await import('./fetcher');
+      const { settleArticleCrawlJob, DEFAULT_JEV_QUEUE_CAPACITY } =
+        await import('./job-queue');
+      const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+      const actualFetcher =
+        await vi.importActual<typeof import('./fetcher')>('./fetcher');
+      const db = getDb();
+
+      try {
+        const now = Date.now();
+        db.prepare(
+          'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+        ).run(
+          'feed-batch-200',
+          'https://example.com/batch-200.xml',
+          'Batch Full Text',
+          now,
+          now,
+        );
+
+        // Seed unmatched/disabled webhooks to verify SELECT * FROM articles and dispatchWebhookEvent are skipped
+        db.prepare(
+          'INSERT INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+        ).run(
+          'wh-saved-only',
+          'https://hooks.example.com/saved',
+          'Saved Only',
+          null,
+          JSON.stringify(['article.saved']),
+          now,
+          now,
+        );
+        db.prepare(
+          'INSERT INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)',
+        ).run(
+          'wh-ingested-disabled',
+          'https://hooks.example.com/ingested-off',
+          'Ingested Disabled',
+          null,
+          JSON.stringify(['article.ingested']),
+          now,
+          now,
+        );
+
+        // Seed preference memory: strong positive topic 'systems' and auto-hide negative topic 'sponsored_spam' + obituary filter
+        db.prepare(
+          'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(
+          'pref-pos-systems',
+          'topic:systems',
+          'topic',
+          'positive',
+          1.0,
+          4,
+          now,
+          '',
+          now,
+        );
+        db.prepare(
+          'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(
+          'pref-neg-spam',
+          'topic:sponsored_spam',
+          'topic',
+          'negative',
+          2.5,
+          5,
+          now,
+          '',
+          now,
+        );
+        db.prepare(
+          'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(
+          'pref-neg-obit',
+          'negative_filter:obituary',
+          'negative_filter',
+          'negative',
+          2.0,
+          5,
+          now,
+          '',
+          now,
+        );
+
+        // Warm PRAGMA cache on initial empty commit so steady-state commit statements are measured cleanly
+        commitFetchedFeedResult({
+          feedId: 'feed-batch-200',
+          fetchResult: { success: true, items: [] },
+        });
+
+        const items200 = Array.from({ length: 200 }, (_, i) => {
+          const isAutoHidden = i === 5 || i === 155;
+          return actualFetcher.attachLazySanitizedBodies(
+            {
+              guid: `batch-guid-${i}`,
+              url: `https://example.com/posts/${i}`,
+              title: isAutoHidden
+                ? `Obituary: Sponsored Spam ${i}`
+                : `Systems Engineering Deep Dive ${i}`,
+              author: `Author ${i % 8}`,
+              categories: isAutoHidden ? ['sponsored_spam'] : ['systems'],
+            },
+            {
+              rawSummary: `<p>Teaser summary ${i}</p>`,
+              summaryBase: `https://example.com/posts/${i}`,
+              rawContent: `<p>Teaser summary ${i}</p>`,
+              contentBase: `https://example.com/posts/${i}`,
+            },
+          );
+        });
+
+        vi.mocked(dispatchWebhookEvent).mockClear();
+        const commitSql: string[] = [];
+        const origPrepare = db.prepare.bind(db);
+        const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+          sql: string,
+        ) => {
+          const stmt = origPrepare(sql);
+          return new Proxy(stmt, {
+            get(target, prop, receiver) {
+              const val = Reflect.get(target, prop, receiver);
+              if (prop === 'run' || prop === 'get' || prop === 'all') {
+                return (...args: unknown[]) => {
+                  commitSql.push(sql);
+                  return (val as (...a: unknown[]) => unknown).apply(
+                    target,
+                    args,
+                  );
+                };
+              }
+              return typeof val === 'function' ? val.bind(target) : val;
+            },
+          });
+        }) as typeof db.prepare);
+
+        const commitRes = commitFetchedFeedResult({
+          feedId: 'feed-batch-200',
+          fetchResult: {
+            success: true,
+            title: 'Batch Full Text Updated',
+            etag: '"batch-etag-1"',
+            items: items200,
+          },
+        });
+        prepareSpy.mockRestore();
+
+        expect(commitRes).toMatchObject({
+          success: true,
+          articlesFound: 200,
+          articlesNew: 200,
+        });
+        expect(commitSql.length).toBeLessThanOrEqual(35);
+        expect(
+          commitSql.some((sql) => sql.includes('SELECT * FROM articles')),
+        ).toBe(false);
+        expect(commitSql.some((sql) => sql.includes('PRAGMA table_info'))).toBe(
+          false,
+        );
+        expect(
+          commitSql.filter((sql) => sql.trim().startsWith('UPDATE feeds SET')),
+        ).toHaveLength(1);
+        expect(dispatchWebhookEvent).not.toHaveBeenCalled();
+
+        // Verify FTS5 rows, preference scores, auto-hidden articles + interactions, crawl jobs, and capped Jev jobs
+        expect(
+          db.prepare('SELECT COUNT(*) FROM article_search').pluck().get(),
+        ).toBe(200);
+        const ftsMatchCount = db
+          .prepare(
+            "SELECT COUNT(*) FROM article_search WHERE article_search MATCH 'Engineering'",
+          )
+          .pluck()
+          .get();
+        expect(ftsMatchCount).toBe(198);
+
+        const visibleScore = db
+          .prepare(
+            "SELECT heuristic_score, hidden FROM articles WHERE guid = 'batch-guid-0'",
+          )
+          .get() as { heuristic_score: number; hidden: number };
+        expect(visibleScore.hidden).toBe(0);
+        expect(visibleScore.heuristic_score).toBeGreaterThan(50);
+
+        const hiddenRows = db
+          .prepare(
+            'SELECT guid, hidden, heuristic_score FROM articles WHERE hidden = 1 ORDER BY guid ASC',
+          )
+          .all() as Array<{
+          guid: string;
+          hidden: number;
+          heuristic_score: number;
+        }>;
+        expect(hiddenRows.map((r) => r.guid)).toEqual([
+          'batch-guid-155',
+          'batch-guid-5',
+        ]);
+        expect(hiddenRows.every((r) => r.heuristic_score <= 32)).toBe(true);
+        expect(
+          db
+            .prepare(
+              "SELECT COUNT(*) FROM user_interactions WHERE interaction_type = 'hide'",
+            )
+            .pluck()
+            .get(),
+        ).toBe(2);
+
+        expect(
+          db
+            .prepare(
+              "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+            )
+            .pluck()
+            .get(),
+        ).toBe(198);
+        expect(
+          db
+            .prepare(
+              "SELECT COUNT(*) FROM jobs WHERE type = 'jev_process' AND status = 'queued'",
+            )
+            .pluck()
+            .get(),
+        ).toBe(DEFAULT_JEV_QUEUE_CAPACITY);
+
+        // Verify idx_jobs_crawl_article_id and idx_jobs_active_article_lookup query plans without sqlite_stat1
+        const crawlPlanDetails = (
+          db
+            .prepare(
+              `EXPLAIN QUERY PLAN
+               SELECT je.value AS article_id
+               FROM json_each(?) je
+               WHERE EXISTS (
+                 SELECT 1 FROM jobs j
+                 WHERE j.type = 'article_crawl'
+                   AND CASE WHEN json_valid(j.payload) = 1
+                            THEN json_extract(j.payload, '$.articleId') END = je.value
+               )`,
+            )
+            .all('["sample-id"]') as Array<{ detail: string }>
+        ).map((r) => r.detail);
+        expect(
+          crawlPlanDetails.some((detail) =>
+            detail.includes('idx_jobs_crawl_article_id'),
+          ),
+        ).toBe(true);
+
+        const activePlanDetails = (
+          db
+            .prepare(
+              `EXPLAIN QUERY PLAN
+               SELECT * FROM jobs
+               WHERE type = ?
+                 AND status = ?
+                 AND status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(payload) = 1
+                          THEN json_extract(payload, '$.articleId') END = ?
+               ORDER BY created_at ASC, id ASC
+               LIMIT 1`,
+            )
+            .all('article_crawl', 'queued', 'sample-id') as Array<{
+            detail: string;
+          }>
+        ).map((r) => r.detail);
+        expect(
+          activePlanDetails.some((detail) =>
+            detail.includes('idx_jobs_active_article_lookup'),
+          ),
+        ).toBe(true);
+
+        // Simulate Readability crawl completion on the first 100 items and poll unchanged 100-item full-text feed
+        const first100Articles = db
+          .prepare(
+            'SELECT id, guid FROM articles WHERE feed_id = ? ORDER BY fetched_at DESC LIMIT 100',
+          )
+          .all('feed-batch-200') as Array<{ id: string; guid: string }>;
+        db.transaction(() => {
+          const setFullContent = db.prepare(
+            'UPDATE articles SET content = ? WHERE id = ?',
+          );
+          for (const art of first100Articles) {
+            setFullContent.run(
+              `<article><p>${'Full Readability extracted prose word '.repeat(80)}</p></article>`,
+              art.id,
+            );
+            settleArticleCrawlJob(art.id, 'completed', {
+              feedId: 'feed-batch-200',
+            });
+          }
+        })();
+
+        const pollItems100 = items200.slice(0, 100);
+        vi.mocked(fetchFeed).mockResolvedValueOnce({
+          success: true,
+          title: 'Batch Full Text Updated',
+          items: pollItems100,
+        });
+
+        const pollSql: string[] = [];
+        const pollSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+          sql: string,
+        ) => {
+          const stmt = origPrepare(sql);
+          return new Proxy(stmt, {
+            get(target, prop, receiver) {
+              const val = Reflect.get(target, prop, receiver);
+              if (prop === 'run' || prop === 'get' || prop === 'all') {
+                return (...args: unknown[]) => {
+                  pollSql.push(sql);
+                  return (val as (...a: unknown[]) => unknown).apply(
+                    target,
+                    args,
+                  );
+                };
+              }
+              return typeof val === 'function' ? val.bind(target) : val;
+            },
+          });
+        }) as typeof db.prepare);
+
+        const pollRes = await ingestFeed({ feedId: 'feed-batch-200' });
+        pollSpy.mockRestore();
+
+        expect(pollRes).toMatchObject({
+          success: true,
+          articlesFound: 100,
+          articlesNew: 0,
+        });
+        expect(pollSql.length).toBeLessThanOrEqual(15);
+
+        // Verify same-batch duplicate URL flush + webhook delivery when article.ingested webhook is enabled
+        db.prepare(
+          "UPDATE webhooks SET enabled = 1 WHERE id = 'wh-ingested-disabled'",
+        ).run();
+        vi.mocked(dispatchWebhookEvent).mockClear();
+
+        const sameBatchDupRes = commitFetchedFeedResult({
+          feedId: 'feed-batch-200',
+          fetchResult: {
+            success: true,
+            items: [
+              {
+                guid: 'dup-same-batch-1',
+                url: 'https://example.com/same-batch-story?utm_source=rss',
+                title: 'Same Batch Story',
+                summary: 'Short stub',
+                content: '<p>Short stub</p>',
+                categories: [],
+              },
+              {
+                guid: 'dup-same-batch-2',
+                url: 'https://example.com/same-batch-story',
+                title: 'Same Batch Story',
+                summary: 'Upgraded summary',
+                content: `<p>${'Expanded body text after flush '.repeat(10)}</p>`,
+                author: 'Flushed Author',
+                categories: ['systems'],
+              },
+            ],
+          },
+        });
+        expect(sameBatchDupRes.articlesNew).toBe(1);
+        const reconciledDup = db
+          .prepare(
+            "SELECT author, content FROM articles WHERE guid = 'dup-same-batch-1'",
+          )
+          .get() as { author: string; content: string };
+        expect(reconciledDup.author).toBe('Flushed Author');
+        expect(reconciledDup.content).toContain(
+          'Expanded body text after flush',
+        );
+        expect(dispatchWebhookEvent).toHaveBeenCalledTimes(1);
+      } finally {
+        closeDb();
+      }
+    } finally {
+      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = originalJevApiKey;
+      vi.doMock('#lib/server/preferences.ts', () => ({
+        applyPreferenceModelToArticle: vi.fn(),
+        updateHeuristicScore: vi.fn(),
+      }));
+      vi.resetModules();
     }
   });
 });

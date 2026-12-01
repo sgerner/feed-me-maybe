@@ -1593,30 +1593,27 @@ export function updateHeuristicScore(articleId: string): void {
   refreshCombinedScore(articleId);
 }
 
-/** Batch-recompute heuristic_score and combined_score for a set of articles. */
-export function updateHeuristicScores(articleIds: string[]): void {
-  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
-  if (!uniqueIds.length) return;
-  if (uniqueIds.length === 1) {
-    updateHeuristicScore(uniqueIds[0]);
-    return;
-  }
+const AUTO_HIDE_INTERACTION_CHUNK_SIZE = 150;
 
+type BatchScoringRow = ArticleContext & {
+  read: number;
+  saved: number;
+  hidden: number;
+  rejected: number;
+  thumbs_up: number;
+  thumbs_down: number;
+  jev_score: number | null;
+  has_ai_analysis: number;
+  ai_relevance_score: number;
+  quality_score: number;
+  novelty_score: number;
+};
+
+function computeAndApplyBatchScores(
+  uniqueIds: string[],
+  now: number,
+): Array<{ row: BatchScoringRow; preferenceState: PreferenceState }> {
   const db = getDb();
-  const now = Date.now();
-
-  type BatchScoringRow = ArticleContext & {
-    read: number;
-    saved: number;
-    thumbs_up: number;
-    thumbs_down: number;
-    jev_score: number | null;
-    has_ai_analysis: number;
-    ai_relevance_score: number;
-    quality_score: number;
-    novelty_score: number;
-  };
-
   const rows: BatchScoringRow[] = [];
   for (
     let offset = 0;
@@ -1627,7 +1624,7 @@ export function updateHeuristicScores(articleIds: string[]): void {
     const chunkRows = db
       .prepare(
         `
-        SELECT a.id, a.read, a.saved, a.thumbs_up, a.thumbs_down, a.jev_score,
+        SELECT a.id, a.read, a.saved, a.hidden, a.rejected, a.thumbs_up, a.thumbs_down, a.jev_score,
                a.title, a.summary, substr(a.content, 1, 8000) AS content,
                substr(a.author, 1, 512) AS author, a.categories,
                CASE WHEN am.analysis_status = 'ready' THEN 1 ELSE 0 END AS has_ai_analysis,
@@ -1646,7 +1643,7 @@ export function updateHeuristicScores(articleIds: string[]): void {
       .all(...chunk) as BatchScoringRow[];
     rows.push(...chunkRows);
   }
-  if (!rows.length) return;
+  if (!rows.length) return [];
 
   const explicitlyHidden = getExplicitlyHiddenArticleIds(
     rows.map((row) => row.id),
@@ -1693,6 +1690,11 @@ export function updateHeuristicScores(articleIds: string[]): void {
     heuristicScore: number;
     combinedScore: number | null;
   }> = [];
+  const scoredRows: Array<{
+    row: BatchScoringRow;
+    preferenceState: PreferenceState;
+  }> = [];
+
   for (const row of rows) {
     const features = featuresByArticle.get(row.id) || [];
     const preferenceState = computePreferenceStateFromFeatures(
@@ -1727,6 +1729,7 @@ export function updateHeuristicScores(articleIds: string[]): void {
       hasAiAnalysis: row.has_ai_analysis === 1,
     });
     updates.push({ id: row.id, heuristicScore, combinedScore });
+    scoredRows.push({ row, preferenceState });
   }
 
   for (let offset = 0; offset < updates.length; offset += 200) {
@@ -1746,6 +1749,145 @@ export function updateHeuristicScores(articleIds: string[]): void {
            combined_score = scores.combined_score
        FROM scores
        WHERE articles.id = scores.id`,
+    ).run(...params);
+  }
+
+  return scoredRows;
+}
+
+/** Batch-recompute heuristic_score and combined_score for a set of articles. */
+export function updateHeuristicScores(articleIds: string[]): void {
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return;
+  if (uniqueIds.length === 1) {
+    updateHeuristicScore(uniqueIds[0]);
+    return;
+  }
+
+  computeAndApplyBatchScores(uniqueIds, Date.now());
+}
+
+/** Batch-apply heuristic/combined scoring and preference-model auto-hide to a set of articles. */
+export function applyPreferenceModelToArticles(articleIds: string[]): void {
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return;
+
+  const db = getDb();
+  const now = Date.now();
+  const scoredRows = computeAndApplyBatchScores(uniqueIds, now);
+  if (!scoredRows.length) return;
+
+  const rowOrder = new Map<string, number>();
+  for (let index = 0; index < uniqueIds.length; index++) {
+    rowOrder.set(uniqueIds[index], index);
+  }
+
+  const autoHideCandidates = scoredRows
+    .filter(
+      ({ row, preferenceState }) =>
+        !row.saved &&
+        !row.hidden &&
+        !row.rejected &&
+        !row.thumbs_up &&
+        !row.thumbs_down &&
+        shouldAutoHideFromPreferenceState(preferenceState),
+    )
+    .map(({ row }) => row.id)
+    .sort((a, b) => (rowOrder.get(a) ?? 0) - (rowOrder.get(b) ?? 0));
+
+  if (!autoHideCandidates.length) return;
+
+  const exemptIds = new Set<string>();
+  for (
+    let offset = 0;
+    offset < autoHideCandidates.length;
+    offset += SQLITE_IN_CHUNK_SIZE
+  ) {
+    const chunk = autoHideCandidates.slice(
+      offset,
+      offset + SQLITE_IN_CHUNK_SIZE,
+    );
+    const placeholders = chunk.map(() => '?').join(', ');
+    const interactionExemptRows = db
+      .prepare(
+        `SELECT DISTINCT article_id FROM user_interactions
+         WHERE article_id IN (${placeholders})
+           AND interaction_type IN ('restore', 'unhide', 'unreject', 'boost', 'thumbs_up')
+           AND COALESCE(json_extract(
+             CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+             '$.undone_at'
+           ), 0) = 0`,
+      )
+      .all(...chunk) as Array<{ article_id: string }>;
+    for (const row of interactionExemptRows) {
+      exemptIds.add(row.article_id);
+    }
+
+    const historyExemptRows = db
+      .prepare(
+        `SELECT DISTINCT article_id FROM article_state_history
+         WHERE article_id IN (${placeholders})
+           AND action IN ('restore', 'unhide', 'unreject', 'boost', 'thumbs_up')
+           AND undone_at IS NULL`,
+      )
+      .all(...chunk) as Array<{ article_id: string }>;
+    for (const row of historyExemptRows) {
+      exemptIds.add(row.article_id);
+    }
+  }
+
+  const targetHideIds = autoHideCandidates.filter((id) => !exemptIds.has(id));
+  if (!targetHideIds.length) return;
+
+  const hideNow = Date.now();
+  const newlyHiddenIds: string[] = [];
+  for (
+    let offset = 0;
+    offset < targetHideIds.length;
+    offset += SQLITE_IN_CHUNK_SIZE
+  ) {
+    const chunk = targetHideIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
+    const updatedRows = db
+      .prepare(
+        `UPDATE articles
+         SET hidden = 1,
+             hidden_at = COALESCE(hidden_at, ?),
+             state_version = state_version + 1,
+             updated_at = ?
+         WHERE id IN (${chunk.map(() => '?').join(', ')})
+           AND hidden = 0
+         RETURNING id`,
+      )
+      .all(hideNow, hideNow, ...chunk) as Array<{ id: string }>;
+    const updatedSet = new Set(updatedRows.map((row) => row.id));
+    for (const id of chunk) {
+      if (updatedSet.has(id)) newlyHiddenIds.push(id);
+    }
+  }
+
+  for (
+    let offset = 0;
+    offset < newlyHiddenIds.length;
+    offset += AUTO_HIDE_INTERACTION_CHUNK_SIZE
+  ) {
+    const chunk = newlyHiddenIds.slice(
+      offset,
+      offset + AUTO_HIDE_INTERACTION_CHUNK_SIZE,
+    );
+    const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?)').join(', ');
+    const params: Array<string | number> = [];
+    for (const articleId of chunk) {
+      params.push(
+        crypto.randomUUID(),
+        articleId,
+        'hide',
+        hideNow,
+        '{"auto":true,"reason":"preference_model"}',
+      );
+    }
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ${valuesSql}`,
     ).run(...params);
   }
 }

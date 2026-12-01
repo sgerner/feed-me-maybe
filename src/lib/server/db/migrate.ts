@@ -752,6 +752,18 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 14,
+    name: 'article_crawl_job_lookup_index',
+    apply: (db) => {
+      db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_jobs_crawl_article_id
+         ON jobs (CASE WHEN json_valid(payload) = 1
+                       THEN json_extract(payload, '$.articleId') END)
+         WHERE type = 'article_crawl'`,
+      ).run();
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

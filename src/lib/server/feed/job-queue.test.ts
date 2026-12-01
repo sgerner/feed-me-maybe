@@ -2336,4 +2336,85 @@ describe('feed job queue', () => {
       'job-completed-newest',
     );
   });
+
+  it('deduplicates active work, reuses outer transactions, and caps Jev capacity in batch enqueue helpers', async () => {
+    const {
+      enqueueArticleCrawlBatch,
+      enqueueAiProcessBatch,
+      enqueueJevProcessBatch,
+      DEFAULT_JEV_QUEUE_CAPACITY,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 130_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+    ).run('feed-batch-jq', 'https://example.com/jq.xml', now, now);
+
+    const articleIds: string[] = [];
+    for (let i = 0; i < 8; i++) {
+      const id = `jq-batch-${i}`;
+      articleIds.push(id);
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, hidden, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-batch-jq',
+        `https://example.com/${id}`,
+        `Story ${i}`,
+        i === 7 ? 1 : 0,
+        now,
+        now,
+        now,
+      );
+    }
+
+    const counts = db.transaction(() => ({
+      crawlFirst: enqueueArticleCrawlBatch(articleIds, {
+        feedId: 'feed-batch-jq',
+        now,
+      }),
+      crawlDup: enqueueArticleCrawlBatch(articleIds, {
+        feedId: 'feed-batch-jq',
+        now,
+      }),
+      aiFirst: enqueueAiProcessBatch(articleIds, {
+        feedId: 'feed-batch-jq',
+        now,
+      }),
+      aiDup: enqueueAiProcessBatch(articleIds, {
+        feedId: 'feed-batch-jq',
+        now,
+      }),
+    }))();
+
+    expect(counts).toEqual({
+      crawlFirst: 7,
+      crawlDup: 0,
+      aiFirst: 7,
+      aiDup: 0,
+    });
+
+    const jevFirst = enqueueJevProcessBatch(articleIds, {
+      feedId: 'feed-batch-jq',
+      now,
+    });
+    const jevAtCap = enqueueJevProcessBatch(articleIds, {
+      feedId: 'feed-batch-jq',
+      now,
+    });
+    expect(jevFirst).toBe(DEFAULT_JEV_QUEUE_CAPACITY);
+    expect(jevAtCap).toBe(0);
+
+    const jevArticles = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'jev_process' ORDER BY created_at ASC, rowid ASC",
+      )
+      .pluck()
+      .all();
+    expect(jevArticles).toEqual(
+      articleIds.slice(0, DEFAULT_JEV_QUEUE_CAPACITY),
+    );
+  });
 });
