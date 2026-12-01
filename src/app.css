@@ -1283,6 +1283,11 @@ main::-webkit-scrollbar-thumb,
     box-shadow var(--fmm-duration-fast) ease-out,
     color var(--fmm-duration-fast) ease-out;
 }
+.reader-article [data-tts-active='true']:focus-visible,
+.prose-glass [data-tts-active='true']:focus-visible {
+  outline: 2px solid var(--fmm-focus-ring);
+  outline-offset: -2px;
+}
 
 /* ── Feed Sort & Filter Tabs ── */
 .feed-sort-tabs {

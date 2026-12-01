@@ -5,14 +5,21 @@ import { describe, expect, it } from 'vitest';
 import { renderContent } from './format';
 import {
   clampSpeechRate,
+  clearActiveSpeechBlockState,
   DEFAULT_SPEECH_RATE,
   extractReaderSpeechBlocks,
   findInitialSpeechBlockIndex,
+  formatPausedSpeechStatus,
+  formatSpeechJumpMenuLabels,
+  formatSpeechJumpToolbarLabel,
   formatSpeechRate,
+  formatSpokenBlockDescription,
   isSpeechSkipIgnoredTarget,
   MAX_SPEECH_CHUNK_LENGTH,
   parseStoredSpeechRate,
+  READER_SPEECH_DESCRIPTION_ID,
   resolveReaderSpeechShortcut,
+  setActiveSpeechBlockState,
   splitTextIntoSpeechChunks,
   type ReaderSpeechShortcutContext,
 } from './reader-tts';
@@ -155,6 +162,96 @@ describe('extractReaderSpeechBlocks', () => {
     const sliced = splitTextIntoSpeechChunks(unbroken);
     expect(sliced.map((s) => s.length)).toEqual([1799, 1799, 502]);
     expect(sliced.join('')).toBe(unbroken);
+  });
+});
+
+describe('spoken block ARIA state and label helpers', () => {
+  it('syncs aria-current="step" and token-safe aria-describedby without clobbering existing tokens or aria-current="location"', () => {
+    const { document } = parseHTML(
+      `<article>
+        <p id="plain-p">Plain paragraph.</p>
+        <p id="annotated-p" aria-describedby="fn-1 note-2">Annotated paragraph.</p>
+        <a id="outline-link" href="#sec-1" aria-current="location">Section 1</a>
+      </article>`,
+    );
+    const plainP = document.getElementById('plain-p')!;
+    const annotatedP = document.getElementById('annotated-p')!;
+    const outlineLink = document.getElementById('outline-link')!;
+
+    setActiveSpeechBlockState(plainP);
+    setActiveSpeechBlockState(plainP);
+    expect(plainP.getAttribute('data-tts-active')).toBe('true');
+    expect(plainP.getAttribute('aria-current')).toBe('step');
+    expect(plainP.getAttribute('aria-describedby')).toBe(
+      READER_SPEECH_DESCRIPTION_ID,
+    );
+
+    clearActiveSpeechBlockState(plainP);
+    expect(plainP.hasAttribute('data-tts-active')).toBe(false);
+    expect(plainP.hasAttribute('aria-current')).toBe(false);
+    expect(plainP.hasAttribute('aria-describedby')).toBe(false);
+
+    setActiveSpeechBlockState(annotatedP);
+    expect(annotatedP.getAttribute('aria-current')).toBe('step');
+    expect(annotatedP.getAttribute('aria-describedby')).toBe(
+      `fn-1 note-2 ${READER_SPEECH_DESCRIPTION_ID}`,
+    );
+
+    clearActiveSpeechBlockState(annotatedP);
+    expect(annotatedP.hasAttribute('data-tts-active')).toBe(false);
+    expect(annotatedP.hasAttribute('aria-current')).toBe(false);
+    expect(annotatedP.getAttribute('aria-describedby')).toBe('fn-1 note-2');
+
+    clearActiveSpeechBlockState(outlineLink);
+    expect(outlineLink.getAttribute('aria-current')).toBe('location');
+  });
+
+  it('formats active descriptions, silences live status while speaking, and includes block counts in jump labels', () => {
+    expect(formatSpokenBlockDescription('idle', 0, 5)).toBe('');
+    expect(formatSpokenBlockDescription('speaking', 0, 5)).toBe(
+      'Currently reading aloud, block 1 of 5',
+    );
+    expect(formatSpokenBlockDescription('paused', 2, 5)).toBe(
+      'Paused reading aloud, block 3 of 5',
+    );
+
+    expect(
+      formatPausedSpeechStatus('speaking', 1, 4, {
+        text: 'Spoken paragraph',
+        isTitle: false,
+      }),
+    ).toBe('');
+    expect(
+      formatPausedSpeechStatus('idle', 1, 4, {
+        text: 'Spoken paragraph',
+        isTitle: false,
+      }),
+    ).toBe('');
+    expect(
+      formatPausedSpeechStatus('paused', 1, 4, {
+        text: 'Core Principles',
+        isTitle: false,
+      }),
+    ).toBe('Paused reading aloud, block 2 of 4: Core Principles');
+
+    const longText = 'word '.repeat(30).trim();
+    const truncatedStatus = formatPausedSpeechStatus('paused', 0, 3, {
+      text: longText,
+      isTitle: false,
+    });
+    expect(truncatedStatus).toMatch(
+      /^Paused reading aloud, block 1 of 3: word .*…$/,
+    );
+
+    expect(formatSpeechJumpToolbarLabel(0, 0)).toBe('Jump to spoken block');
+    expect(formatSpeechJumpToolbarLabel(1, 8)).toBe(
+      'Jump to spoken block (2 of 8)',
+    );
+    expect(formatSpeechJumpMenuLabels(1, 8)).toEqual({
+      visibleLabel: 'Jump (2/8)',
+      ariaLabel: 'Jump (2/8) to spoken block',
+      title: 'Jump to spoken block (2 of 8)',
+    });
   });
 });
 
@@ -424,9 +521,12 @@ describe('resolveReaderSpeechShortcut and target guards', () => {
     ).toBeNull();
   });
 
-  it('styles [data-tts-active="true"] in app.css and documents speech shortcuts in KeyboardShortcuts.svelte', () => {
+  it('styles [data-tts-active="true"] with an inset :focus-visible outline in app.css and documents speech shortcuts in KeyboardShortcuts.svelte', () => {
     const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
     expect(css).toMatch(/\.prose-glass \[data-tts-active=['"]true['"]\]/);
+    expect(css).toMatch(
+      /\.prose-glass \[data-tts-active=['"]true['"]\]:focus-visible\s*\{[^}]*outline-offset:\s*-2px;/,
+    );
 
     const shortcutsModal = readFileSync(
       resolve(process.cwd(), 'src/lib/components/KeyboardShortcuts.svelte'),

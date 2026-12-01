@@ -6,6 +6,7 @@
     closeDisclosureMenu,
     disclosureMenu,
   } from '#lib/utils/disclosure-menu.ts';
+  import { focusContentElement, focusElement } from '#lib/utils/focus.ts';
   import {
     attachFocusTrap,
     handleFocusTrapKeydown,
@@ -19,14 +20,21 @@
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     clampSpeechRate,
+    clearActiveSpeechBlockState,
     DEFAULT_SPEECH_RATE,
     extractReaderSpeechBlocks,
     findInitialSpeechBlockIndex,
+    formatPausedSpeechStatus,
+    formatSpeechJumpMenuLabels,
+    formatSpeechJumpToolbarLabel,
     formatSpeechRate,
+    formatSpokenBlockDescription,
     MAX_SPEECH_RATE,
     MIN_SPEECH_RATE,
     parseStoredSpeechRate,
+    READER_SPEECH_DESCRIPTION_ID,
     resolveReaderSpeechShortcut,
+    setActiveSpeechBlockState,
     SPEECH_RATE_STEP,
     SPEECH_RATE_STORAGE_KEY,
     type ReaderSpeechBlock,
@@ -244,10 +252,25 @@
   let speechBlocks = $state<ReaderSpeechBlock[]>([]);
   let currentSpeechBlockIndex = $state(0);
   let speechRate = $state(DEFAULT_SPEECH_RATE);
+  let pausedSpeechStatus = $state('');
   let speechSessionToken = 0;
   let speechResumeCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let activeSpeechElement: HTMLElement | null = null;
   let lastSpeechContentSignature = '';
+
+  const activeSpeechDescription = $derived(
+    formatSpokenBlockDescription(
+      speechState,
+      currentSpeechBlockIndex,
+      speechBlocks.length,
+    ),
+  );
+  const toolbarSpeechJumpLabel = $derived(
+    formatSpeechJumpToolbarLabel(currentSpeechBlockIndex, speechBlocks.length),
+  );
+  const menuSpeechJumpLabels = $derived(
+    formatSpeechJumpMenuLabels(currentSpeechBlockIndex, speechBlocks.length),
+  );
 
   const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
   const MAX_READING_PROGRESS_ENTRIES = 200;
@@ -720,12 +743,17 @@
 
   function clearActiveSpeechHighlight(): void {
     if (activeSpeechElement) {
-      activeSpeechElement.removeAttribute('data-tts-active');
+      clearActiveSpeechBlockState(
+        activeSpeechElement,
+        READER_SPEECH_DESCRIPTION_ID,
+      );
       activeSpeechElement = null;
     }
     if (readerArticleEl) {
-      for (const el of readerArticleEl.querySelectorAll('[data-tts-active]')) {
-        el.removeAttribute('data-tts-active');
+      for (const el of readerArticleEl.querySelectorAll(
+        '[data-tts-active], [aria-current="step"]',
+      )) {
+        clearActiveSpeechBlockState(el, READER_SPEECH_DESCRIPTION_ID);
       }
     }
   }
@@ -784,13 +812,18 @@
     index: number,
     options: { scroll?: boolean; forceScroll?: boolean } = {},
   ): void {
-    const nextEl = speechBlocks[index]?.element ?? null;
+    const candidateEl = speechBlocks[index]?.element ?? null;
+    const nextEl =
+      candidateEl && candidateEl.isConnected !== false ? candidateEl : null;
     if (activeSpeechElement && activeSpeechElement !== nextEl) {
-      activeSpeechElement.removeAttribute('data-tts-active');
+      clearActiveSpeechBlockState(
+        activeSpeechElement,
+        READER_SPEECH_DESCRIPTION_ID,
+      );
     }
     activeSpeechElement = nextEl;
     if (nextEl) {
-      nextEl.setAttribute('data-tts-active', 'true');
+      setActiveSpeechBlockState(nextEl, READER_SPEECH_DESCRIPTION_ID);
       if (options.scroll !== false) {
         scrollSpeechElementIntoView(nextEl, Boolean(options.forceScroll));
       }
@@ -810,6 +843,7 @@
     speechState = 'idle';
     speechBlocks = [];
     currentSpeechBlockIndex = 0;
+    pausedSpeechStatus = '';
     clearActiveSpeechHighlight();
   }
 
@@ -836,6 +870,7 @@
     const block = speechBlocks[index];
     currentSpeechBlockIndex = index;
     speechState = 'speaking';
+    pausedSpeechStatus = '';
 
     const shouldScroll =
       Boolean(options.forceScroll) || block.element !== previousEl;
@@ -854,17 +889,25 @@
     utterance.onstart = () => {
       if (token !== speechSessionToken) return;
       speechState = 'speaking';
+      pausedSpeechStatus = '';
     };
     utterance.onpause = () => {
       if (token !== speechSessionToken) return;
       if (speechState === 'speaking') {
         speechState = 'paused';
+        pausedSpeechStatus = formatPausedSpeechStatus(
+          'paused',
+          currentSpeechBlockIndex,
+          speechBlocks.length,
+          speechBlocks[currentSpeechBlockIndex],
+        );
       }
     };
     utterance.onresume = () => {
       if (token !== speechSessionToken) return;
       if (speechState === 'paused') {
         speechState = 'speaking';
+        pausedSpeechStatus = '';
       }
     };
     utterance.onend = () => {
@@ -928,6 +971,12 @@
     if (speechState !== 'speaking') return;
     clearSpeechResumeTimer();
     speechState = 'paused';
+    pausedSpeechStatus = formatPausedSpeechStatus(
+      'paused',
+      currentSpeechBlockIndex,
+      speechBlocks.length,
+      speechBlocks[currentSpeechBlockIndex],
+    );
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.pause();
@@ -957,6 +1006,7 @@
     try {
       synth.resume();
       speechState = 'speaking';
+      pausedSpeechStatus = '';
     } catch {
       speakBlockAt(currentSpeechBlockIndex);
       return;
@@ -1001,19 +1051,30 @@
       }
       currentSpeechBlockIndex = targetIndex;
       highlightSpeechBlock(targetIndex, { scroll: true });
+      pausedSpeechStatus = formatPausedSpeechStatus(
+        'paused',
+        targetIndex,
+        speechBlocks.length,
+        speechBlocks[targetIndex],
+      );
     }
   }
 
-  function jumpToSpokenBlock(): void {
-    if (speechState === 'idle' || speechBlocks.length === 0) return;
+  function jumpToSpokenBlock(): boolean {
+    if (speechState === 'idle' || speechBlocks.length === 0) return false;
+    const blockEl = speechBlocks[currentSpeechBlockIndex]?.element ?? null;
     const activeEl =
-      speechBlocks[currentSpeechBlockIndex]?.element ?? activeSpeechElement;
-    if (activeEl) {
-      highlightSpeechBlock(currentSpeechBlockIndex, {
-        scroll: true,
-        forceScroll: true,
-      });
-    }
+      blockEl && blockEl.isConnected !== false
+        ? blockEl
+        : activeSpeechElement && activeSpeechElement.isConnected !== false
+          ? activeSpeechElement
+          : null;
+    if (!activeEl) return false;
+    highlightSpeechBlock(currentSpeechBlockIndex, {
+      scroll: true,
+      forceScroll: true,
+    });
+    return focusContentElement(activeEl, { preventScroll: true });
   }
 
   function adjustSpeechRate(delta: number): void {
@@ -1467,11 +1528,12 @@
     return false;
   }
 
-  function closeReaderMore(): void {
+  function closeReaderMore(options: { focusSummary?: boolean } = {}): void {
     const target =
       readerMoreSummaryEl ??
       document.querySelector<HTMLDetailsElement>('[data-reader-more]');
     closeDisclosureMenu(target, {
+      focusSummary: options.focusSummary,
       onOpenChange: (open) => {
         readerMoreOpen = open;
       },
@@ -2301,6 +2363,20 @@
           {/key}
         {/if}
       </div>
+
+      <span id={READER_SPEECH_DESCRIPTION_ID} class="sr-only" data-tts-ignore
+        >{activeSpeechDescription}</span
+      >
+      <div
+        id="reader-tts-status"
+        class="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-tts-ignore
+      >
+        {speechState === 'paused' ? pausedSpeechStatus : ''}
+      </div>
     </article>
   {/if}
 
@@ -2580,9 +2656,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          onclick={jumpToSpokenBlock}
-          aria-label="Jump to spoken block"
-          title="Jump to spoken block"
+          onclick={() => {
+            jumpToSpokenBlock();
+          }}
+          aria-label={toolbarSpeechJumpLabel}
+          title={toolbarSpeechJumpLabel}
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -3145,16 +3223,15 @@
                     type="button"
                     class="action-btn min-h-11 flex-[1.3] rounded-full px-2.5"
                     onclick={() => {
-                      closeReaderMore();
-                      jumpToSpokenBlock();
+                      closeReaderMore({ focusSummary: false });
+                      if (!jumpToSpokenBlock()) {
+                        focusElement(readerMoreSummaryEl);
+                      }
                     }}
-                    aria-label={`Jump (${currentSpeechBlockIndex + 1}/${speechBlocks.length}) to spoken block`}
-                    title="Jump to spoken block"
+                    aria-label={menuSpeechJumpLabels.ariaLabel}
+                    title={menuSpeechJumpLabels.title}
                   >
-                    <span
-                      >Jump ({currentSpeechBlockIndex +
-                        1}/{speechBlocks.length})</span
-                    >
+                    <span>{menuSpeechJumpLabels.visibleLabel}</span>
                   </button>
                 </div>
               {/if}
@@ -3225,7 +3302,7 @@
             target="_blank"
             rel="noopener noreferrer"
             class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
-            onclick={closeReaderMore}
+            onclick={() => closeReaderMore()}
             aria-label={mode === 'archive'
               ? 'Source (archived)'
               : 'Source (original)'}

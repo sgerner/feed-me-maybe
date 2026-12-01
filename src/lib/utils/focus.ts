@@ -3,7 +3,21 @@ export type FocusableElement = {
   contains?: (other: Node | null) => boolean;
   isConnected?: boolean;
   tagName?: string;
+  disabled?: boolean;
   getAttribute?: (name: string) => string | null;
+  hasAttribute?: (name: string) => boolean;
+  setAttribute?: (name: string, value: string) => void;
+  removeAttribute?: (name: string) => void;
+  addEventListener?: (
+    type: string,
+    listener: () => void,
+    options?: boolean | AddEventListenerOptions,
+  ) => void;
+  removeEventListener?: (
+    type: string,
+    listener: () => void,
+    options?: boolean | EventListenerOptions,
+  ) => void;
 };
 
 export type QueryableElement = FocusableElement & {
@@ -93,12 +107,109 @@ export function isFocusWithin(
   return false;
 }
 
+const NATIVE_FORM_CONTROLS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA']);
+
+const temporaryTabIndexElements = new WeakSet<FocusableElement>();
+
+function hasAttributeCompat(el: FocusableElement, name: string): boolean {
+  if (typeof el.hasAttribute === 'function') {
+    return el.hasAttribute(name);
+  }
+  if (typeof el.getAttribute === 'function') {
+    return el.getAttribute(name) !== null;
+  }
+  return false;
+}
+
+function isDisabledFormControl(
+  el: FocusableElement,
+  upperTag: string,
+): boolean {
+  if (!NATIVE_FORM_CONTROLS.has(upperTag)) return false;
+  if (el.disabled === true) return true;
+  return hasAttributeCompat(el, 'disabled');
+}
+
+function isNativelyFocusableElement(
+  el: FocusableElement,
+  upperTag: string,
+): boolean {
+  if (NATIVE_FORM_CONTROLS.has(upperTag)) {
+    return !isDisabledFormControl(el, upperTag);
+  }
+  if (upperTag === 'SUMMARY' || upperTag === 'IFRAME') {
+    return true;
+  }
+  if (upperTag === 'A' || upperTag === 'AREA') {
+    if (
+      typeof el.hasAttribute !== 'function' &&
+      typeof el.getAttribute !== 'function'
+    ) {
+      return true;
+    }
+    return hasAttributeCompat(el, 'href');
+  }
+  if (typeof el.getAttribute === 'function') {
+    const contentEditable = el.getAttribute('contenteditable');
+    if (
+      contentEditable === '' ||
+      contentEditable === 'true' ||
+      contentEditable === 'plaintext-only'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function focusElement(
   target: FocusTargetResolver,
   options?: FocusOptions,
 ): boolean {
   const resolved = resolveTarget(target);
   if (!resolved) return false;
+  resolved.focus(options);
+  return true;
+}
+
+export function focusContentElement(
+  target: FocusTargetResolver,
+  options?: FocusOptions,
+): boolean {
+  const resolved = resolveTarget(target);
+  if (!resolved) return false;
+
+  const upperTag =
+    typeof resolved.tagName === 'string' ? resolved.tagName.toUpperCase() : '';
+  if (isDisabledFormControl(resolved, upperTag)) {
+    return false;
+  }
+
+  const hasAuthorTabIndex =
+    !temporaryTabIndexElements.has(resolved) &&
+    hasAttributeCompat(resolved, 'tabindex');
+
+  if (
+    !hasAuthorTabIndex &&
+    !isNativelyFocusableElement(resolved, upperTag) &&
+    !temporaryTabIndexElements.has(resolved)
+  ) {
+    temporaryTabIndexElements.add(resolved);
+    resolved.setAttribute?.('tabindex', '-1');
+    const cleanup = () => {
+      temporaryTabIndexElements.delete(resolved);
+      resolved.removeEventListener?.('blur', cleanup);
+      const currentTabIndex =
+        typeof resolved.getAttribute === 'function'
+          ? resolved.getAttribute('tabindex')
+          : '-1';
+      if (currentTabIndex === '-1') {
+        resolved.removeAttribute?.('tabindex');
+      }
+    };
+    resolved.addEventListener?.('blur', cleanup, { once: true });
+  }
+
   resolved.focus(options);
   return true;
 }

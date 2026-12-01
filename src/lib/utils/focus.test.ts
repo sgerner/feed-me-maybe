@@ -3,6 +3,7 @@ import {
   createFocusGuard,
   findArticleCardAnchor,
   findElementById,
+  focusContentElement,
   focusFirstAvailable,
   isBodyOrMissingFocus,
   isFocusWithin,
@@ -15,6 +16,7 @@ type MockElement = FocusableElement & {
   id?: string;
   children?: MockElement[];
   querySelector?: (selector: string) => unknown;
+  dispatchEventType?: (type: string) => void;
 };
 
 function createMockDom() {
@@ -39,14 +41,25 @@ function createMockDom() {
     options: {
       id?: string;
       isConnected?: boolean;
+      disabled?: boolean;
+      attributes?: Record<string, string>;
       children?: MockElement[];
       queryMap?: Record<string, MockElement | null>;
     } = {},
   ): MockElement {
     const children = options.children ?? [];
+    const attrs = new Map<string, string>(
+      Object.entries(options.attributes ?? {}),
+    );
+    if (options.disabled) {
+      attrs.set('disabled', '');
+    }
+    const listeners = new Map<string, Set<{ fn: () => void; once: boolean }>>();
+
     const el: MockElement = {
       id: options.id,
       tagName,
+      disabled: options.disabled,
       isConnected: options.isConnected ?? true,
       children,
       focus: vi.fn(() => {
@@ -54,6 +67,51 @@ function createMockDom() {
           doc.activeElement = el;
         }
       }),
+      getAttribute: vi.fn((name: string) => attrs.get(name) ?? null),
+      hasAttribute: vi.fn((name: string) => attrs.has(name)),
+      setAttribute: vi.fn((name: string, value: string) => {
+        attrs.set(name, value);
+      }),
+      removeAttribute: vi.fn((name: string) => {
+        attrs.delete(name);
+      }),
+      addEventListener: vi.fn(
+        (
+          type: string,
+          listener: () => void,
+          listenerOptions?: boolean | AddEventListenerOptions,
+        ) => {
+          const once =
+            typeof listenerOptions === 'object' && listenerOptions !== null
+              ? Boolean(listenerOptions.once)
+              : false;
+          let set = listeners.get(type);
+          if (!set) {
+            set = new Set();
+            listeners.set(type, set);
+          }
+          set.add({ fn: listener, once });
+        },
+      ),
+      removeEventListener: vi.fn((type: string, listener: () => void) => {
+        const set = listeners.get(type);
+        if (!set) return;
+        for (const entry of Array.from(set)) {
+          if (entry.fn === listener) {
+            set.delete(entry);
+          }
+        }
+      }),
+      dispatchEventType: (type: string) => {
+        const set = listeners.get(type);
+        if (!set) return;
+        for (const entry of Array.from(set)) {
+          if (entry.once) {
+            set.delete(entry);
+          }
+          entry.fn();
+        }
+      },
       contains: (other: unknown) => {
         if (!other || typeof other !== 'object') return false;
         if (other === el) return true;
@@ -101,6 +159,91 @@ describe('focus utilities', () => {
       expect(isFocusWithin(form, doc)).toBe(true);
       expect(isFocusWithin(input, doc)).toBe(true);
       expect(isFocusWithin(outside, doc)).toBe(false);
+    });
+  });
+
+  describe('focusContentElement', () => {
+    it('sets temporary tabindex="-1" on non-interactive prose blocks and removes it once on blur', () => {
+      const { doc, makeElement } = createMockDom();
+      const paragraph = makeElement('P');
+      const heading = makeElement('H2');
+      const listItem = makeElement('LI');
+
+      for (const proseEl of [paragraph, heading, listItem]) {
+        expect(proseEl.hasAttribute?.('tabindex')).toBe(false);
+        expect(focusContentElement(proseEl, { preventScroll: true })).toBe(
+          true,
+        );
+        expect(doc.activeElement).toBe(proseEl);
+        expect(proseEl.getAttribute?.('tabindex')).toBe('-1');
+        expect(proseEl.focus).toHaveBeenCalledWith({ preventScroll: true });
+
+        // Calling again before blur keeps a single temporary tabindex="-1"
+        expect(focusContentElement(proseEl, { preventScroll: true })).toBe(
+          true,
+        );
+        expect(proseEl.getAttribute?.('tabindex')).toBe('-1');
+
+        proseEl.dispatchEventType?.('blur');
+        expect(proseEl.hasAttribute?.('tabindex')).toBe(false);
+
+        // Subsequent blur does not throw or re-mutate tabindex if later set externally
+        proseEl.setAttribute?.('tabindex', '0');
+        proseEl.dispatchEventType?.('blur');
+        expect(proseEl.getAttribute?.('tabindex')).toBe('0');
+      }
+    });
+
+    it('preserves native focusability and existing tabindex on links, summaries, buttons, and pre[tabindex="0"]', () => {
+      const { doc, makeElement } = createMockDom();
+      const link = makeElement('A', {
+        attributes: { href: 'https://example.com' },
+      });
+      const summary = makeElement('SUMMARY');
+      const button = makeElement('BUTTON');
+      const codeBlock = makeElement('PRE', {
+        attributes: { tabindex: '0' },
+      });
+      const existingDialogTarget = makeElement('DIV', {
+        attributes: { tabindex: '-1' },
+      });
+
+      for (const el of [link, summary, button]) {
+        expect(focusContentElement(el, { preventScroll: true })).toBe(true);
+        expect(doc.activeElement).toBe(el);
+        expect(el.hasAttribute?.('tabindex')).toBe(false);
+        expect(el.setAttribute).not.toHaveBeenCalled();
+        el.dispatchEventType?.('blur');
+        expect(el.hasAttribute?.('tabindex')).toBe(false);
+      }
+
+      expect(focusContentElement(codeBlock)).toBe(true);
+      expect(codeBlock.getAttribute?.('tabindex')).toBe('0');
+      codeBlock.dispatchEventType?.('blur');
+      expect(codeBlock.getAttribute?.('tabindex')).toBe('0');
+
+      expect(focusContentElement(existingDialogTarget)).toBe(true);
+      expect(existingDialogTarget.getAttribute?.('tabindex')).toBe('-1');
+      existingDialogTarget.dispatchEventType?.('blur');
+      expect(existingDialogTarget.getAttribute?.('tabindex')).toBe('-1');
+    });
+
+    it('treats href-less anchors as non-interactive and skips disconnected or disabled elements', () => {
+      const { makeElement } = createMockDom();
+      const placeholderAnchor = makeElement('A');
+      const disconnectedP = makeElement('P', { isConnected: false });
+      const disabledButton = makeElement('BUTTON', { disabled: true });
+
+      expect(focusContentElement(placeholderAnchor)).toBe(true);
+      expect(placeholderAnchor.getAttribute?.('tabindex')).toBe('-1');
+      placeholderAnchor.dispatchEventType?.('blur');
+      expect(placeholderAnchor.hasAttribute?.('tabindex')).toBe(false);
+
+      expect(focusContentElement(disconnectedP)).toBe(false);
+      expect(disconnectedP.hasAttribute?.('tabindex')).toBe(false);
+
+      expect(focusContentElement(disabledButton)).toBe(false);
+      expect(disabledButton.hasAttribute?.('tabindex')).toBe(false);
     });
   });
 

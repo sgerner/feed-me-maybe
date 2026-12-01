@@ -11,6 +11,7 @@ export const MAX_SPEECH_RATE = 2;
 export const DEFAULT_SPEECH_RATE = 1;
 export const SPEECH_RATE_STEP = 0.25;
 export const MAX_SPEECH_CHUNK_LENGTH = 1800;
+export const READER_SPEECH_DESCRIPTION_ID = 'reader-tts-active-block-state';
 
 export type SpeechPlaybackState = 'idle' | 'speaking' | 'paused';
 
@@ -515,6 +516,148 @@ export function extractReaderSpeechBlocks(
   );
 
   return blocks;
+}
+
+const MAX_PAUSED_PREVIEW_LENGTH = 80;
+
+function splitAriaTokenList(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(/\s+/u)
+    .map((token) => token.trim())
+    .filter(Boolean);
+}
+
+function resolveValidBlockPosition(
+  index: number,
+  total: number,
+): { current: number; count: number } | null {
+  if (
+    !Number.isFinite(index) ||
+    !Number.isFinite(total) ||
+    total <= 0 ||
+    index < 0 ||
+    index >= total
+  ) {
+    return null;
+  }
+  return {
+    current: Math.floor(index) + 1,
+    count: Math.floor(total),
+  };
+}
+
+function truncateSpeechPreview(rawText: string): string {
+  const normalized = normalizeSpeechText(rawText);
+  if (!normalized) return '';
+  if (normalized.length <= MAX_PAUSED_PREVIEW_LENGTH) {
+    return normalized;
+  }
+  return `${normalized.slice(0, MAX_PAUSED_PREVIEW_LENGTH - 1).trimEnd()}…`;
+}
+
+export function formatSpokenBlockDescription(
+  state: SpeechPlaybackState,
+  index: number,
+  total: number,
+): string {
+  if (state === 'idle') return '';
+  const position = resolveValidBlockPosition(index, total);
+  if (!position) return '';
+  const prefix =
+    state === 'paused' ? 'Paused reading aloud' : 'Currently reading aloud';
+  return `${prefix}, block ${position.current} of ${position.count}`;
+}
+
+export function formatPausedSpeechStatus(
+  state: SpeechPlaybackState,
+  index: number,
+  total: number,
+  block?: Pick<ReaderSpeechBlock, 'text' | 'isTitle'> | null,
+): string {
+  if (state !== 'paused') return '';
+  const position = resolveValidBlockPosition(index, total);
+  if (!position) return '';
+  const base = `Paused reading aloud, block ${position.current} of ${position.count}`;
+  const preview = block?.text ? truncateSpeechPreview(block.text) : '';
+  return preview ? `${base}: ${preview}` : base;
+}
+
+export function formatSpeechJumpToolbarLabel(
+  index: number,
+  total: number,
+): string {
+  const position = resolveValidBlockPosition(index, total);
+  if (!position) return 'Jump to spoken block';
+  return `Jump to spoken block (${position.current} of ${position.count})`;
+}
+
+export function formatSpeechJumpMenuLabels(
+  index: number,
+  total: number,
+): {
+  visibleLabel: string;
+  ariaLabel: string;
+  title: string;
+} {
+  const position = resolveValidBlockPosition(index, total);
+  if (!position) {
+    return {
+      visibleLabel: 'Jump',
+      ariaLabel: 'Jump to spoken block',
+      title: 'Jump to spoken block',
+    };
+  }
+  const compact = `${position.current}/${position.count}`;
+  return {
+    visibleLabel: `Jump (${compact})`,
+    ariaLabel: `Jump (${compact}) to spoken block`,
+    title: `Jump to spoken block (${position.current} of ${position.count})`,
+  };
+}
+
+export function setActiveSpeechBlockState(
+  element: Element | null | undefined,
+  descriptionId = READER_SPEECH_DESCRIPTION_ID,
+): void {
+  if (!element) return;
+  element.setAttribute('data-tts-active', 'true');
+  element.setAttribute('aria-current', 'step');
+
+  const trimmedId = descriptionId.trim();
+  if (!trimmedId) return;
+
+  const tokens = splitAriaTokenList(element.getAttribute('aria-describedby'));
+  if (!tokens.includes(trimmedId)) {
+    tokens.push(trimmedId);
+  }
+  element.setAttribute('aria-describedby', tokens.join(' '));
+}
+
+export function clearActiveSpeechBlockState(
+  element: Element | null | undefined,
+  descriptionId = READER_SPEECH_DESCRIPTION_ID,
+): void {
+  if (!element) return;
+  element.removeAttribute('data-tts-active');
+  if (element.getAttribute('aria-current') === 'step') {
+    element.removeAttribute('aria-current');
+  }
+
+  const trimmedId = descriptionId.trim();
+  if (!trimmedId) return;
+
+  const existing = element.getAttribute('aria-describedby');
+  if (existing === null) return;
+
+  const remaining = splitAriaTokenList(existing).filter(
+    (token) => token !== trimmedId,
+  );
+  if (remaining.length > 0) {
+    element.setAttribute('aria-describedby', remaining.join(' '));
+  } else {
+    element.removeAttribute('aria-describedby');
+  }
 }
 
 /**
