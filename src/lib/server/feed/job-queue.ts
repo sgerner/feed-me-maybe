@@ -949,13 +949,14 @@ export function enqueueAiProcess(
   }
   const article = db
     .prepare(
-      `SELECT a.hidden, a.rejected, a.thumbs_down, a.cleared_at, f.enabled AS feed_enabled
+      `SELECT a.read, a.hidden, a.rejected, a.thumbs_down, a.cleared_at, f.enabled AS feed_enabled
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        WHERE a.id = ?`,
     )
     .get(articleId) as
     | {
+        read: number | null;
         hidden: number | null;
         rejected: number | null;
         thumbs_down: number | null;
@@ -967,6 +968,7 @@ export function enqueueAiProcess(
     article &&
     (!article.feed_enabled ||
       article.cleared_at != null ||
+      article.read ||
       article.hidden ||
       article.rejected ||
       article.thumbs_down)
@@ -1254,6 +1256,7 @@ export function enqueueAiBackfill(
            LEFT JOIN article_ai_metadata am ON am.article_id = a.id
            WHERE f.enabled = 1
              AND a.cleared_at IS NULL
+             AND COALESCE(a.read, 0) = 0
              AND COALESCE(a.hidden, 0) = 0
              AND COALESCE(a.rejected, 0) = 0
              AND COALESCE(a.thumbs_down, 0) = 0
@@ -1763,6 +1766,26 @@ function claimNextJob(
                 THEN json_extract(jobs.payload, '$.articleId') END
                 AND q.not_before > ?
             ))
+            AND (
+              type != ?
+              OR ? = 0
+              OR NOT EXISTS (
+                SELECT 1 FROM jobs active_ai
+                WHERE active_ai.type = ?
+                  AND (
+                    active_ai.status = 'processing'
+                    OR (
+                      active_ai.status = 'queued'
+                      AND active_ai.attempts < active_ai.max_attempts
+                      AND (active_ai.scheduled_at IS NULL OR active_ai.scheduled_at <= ?)
+                    )
+                  )
+                  AND CASE WHEN json_valid(active_ai.payload) = 1
+                           THEN json_extract(active_ai.payload, '$.articleId') END =
+                      CASE WHEN json_valid(jobs.payload) = 1
+                           THEN json_extract(jobs.payload, '$.articleId') END
+              )
+            )
           ORDER BY CASE
                      WHEN type = ? THEN 0
                      WHEN type = ? THEN 1
@@ -1801,6 +1824,13 @@ function claimNextJob(
         JEV_PROCESS_JOB_TYPE,
         ARTICLE_CRAWL_JOB_TYPE,
         JEV_PROCESS_JOB_TYPE,
+        now,
+        JEV_PROCESS_JOB_TYPE,
+        getProviderCooldown(AI_PROCESS_JOB_TYPE) <= now &&
+          isAiProcessingConfigured()
+          ? 1
+          : 0,
+        AI_PROCESS_JOB_TYPE,
         now,
         FEED_FETCH_JOB_TYPE,
         ARTICLE_CRAWL_JOB_TYPE,
@@ -2165,13 +2195,14 @@ async function executeJob(
     if (!articleId) throw new Error('AI process job is missing articleId');
     const article = getDb()
       .prepare(
-        `SELECT a.hidden, a.rejected, a.thumbs_down, a.cleared_at, f.enabled AS feed_enabled
+        `SELECT a.read, a.hidden, a.rejected, a.thumbs_down, a.cleared_at, f.enabled AS feed_enabled
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          WHERE a.id = ?`,
       )
       .get(articleId) as
       | {
+          read: number;
           hidden: number;
           rejected: number;
           thumbs_down: number;
@@ -2183,6 +2214,7 @@ async function executeJob(
       article &&
       (!article.feed_enabled ||
         article.cleared_at != null ||
+        article.read ||
         article.hidden ||
         article.rejected ||
         article.thumbs_down)

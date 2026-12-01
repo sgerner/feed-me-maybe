@@ -333,4 +333,193 @@ describe('POST /api/articles/[id]/content', () => {
         .get('art-equal-length'),
     ).toEqual({ content: '<p>Original story body.</p>' });
   });
+
+  it('keeps ready AI on matching 1,600-char prefixes, scopes ranking refresh to the target unread article without bumping feedback revision, and skips read items', async () => {
+    const routeModule = await import('./+server');
+    expect(Object.keys(routeModule)).toEqual(['POST']);
+
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { getRankingFeedbackRevision } =
+      await import('#lib/server/ranking-freshness.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-eq-manual', 'https://example.com/rss', 'Manual Feed', now, now);
+
+    const prefix1700 =
+      'Deep systems architecture analysis lead paragraph. '.repeat(34);
+    const body2300 = `${prefix1700}${'Additional ranking context paragraph. '.repeat(18)}`;
+    expect(prefix1700.length).toBeGreaterThan(1600);
+    expect(prefix1700.length).toBeLessThan(2100);
+    expect(body2300.length).toBeGreaterThan(2200);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, heuristic_score, jev_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-eq-manual', ?, ?, 'Lead summary', ?, ?, 50, 0.87, 80, ?, ?, ?)`,
+    );
+    const insertAi = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
+       VALUES (?, ?, 'Ready AI summary', 0.9, 0.8, 0.8, 'ready', ?, ?)`,
+    );
+
+    insertArticle.run(
+      'art-prefix-rank-change',
+      'https://example.com/p-rank',
+      'Prefix Match Rank Change',
+      `<p>${prefix1700}</p>`,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertAi.run('m-p-rank', 'art-prefix-rank-change', now, now);
+
+    insertArticle.run(
+      'art-prefix-both-same',
+      'https://example.com/p-same',
+      'Prefix Match Both Same',
+      `<p>${body2300}</p>`,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertAi.run('m-p-same', 'art-prefix-both-same', now, now);
+
+    insertArticle.run(
+      'art-read-manual',
+      'https://example.com/p-read',
+      'Read Manual Fetch',
+      '<p>Short stub before reading</p>',
+      1,
+      now,
+      now,
+      now,
+    );
+    insertAi.run('m-p-read', 'art-read-manual', now, now);
+
+    insertArticle.run(
+      'art-sibling-untouched',
+      'https://example.com/p-sibling',
+      'Sibling Article',
+      '<p>Sibling text</p>',
+      0,
+      now,
+      now,
+      now,
+    );
+    insertAi.run('m-p-sib', 'art-sibling-untouched', now, now);
+
+    const revBefore = getRankingFeedbackRevision();
+
+    // 1. Unchanged 1,600-char prefix, changed 2,200-char excerpt -> keeps ready AI, refreshes ranking ONLY for target
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Prefix Match Rank Change',
+      content: `<article><p>${body2300} Publisher conclusion paragraph.</p></article>`,
+      imageUrl: undefined,
+    });
+    const res1 = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-prefix-rank-change' },
+    } as Parameters<typeof POST>[0]);
+    expect(res1.status).toBe(200);
+    expect(getRankingFeedbackRevision()).toBe(revBefore);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .pluck()
+        .get('art-prefix-rank-change'),
+    ).toBe('ready');
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .pluck()
+        .get('art-prefix-rank-change'),
+    ).toBeNull();
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .pluck()
+        .get('art-sibling-untouched'),
+    ).toBe(0.87);
+    expect(
+      db.prepare('SELECT article_id FROM ranking_refresh_queue').pluck().all(),
+    ).toEqual(['art-prefix-rank-change']);
+
+    // 2. Unchanged 2,200-char excerpt -> keeps BOTH ready AI and jev_score
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Prefix Match Both Same',
+      content: `<article><p>${body2300} Extra appendix past 2,200 chars.</p></article>`,
+      imageUrl: undefined,
+    });
+    const res2 = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-prefix-both-same' },
+    } as Parameters<typeof POST>[0]);
+    expect(res2.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .pluck()
+        .get('art-prefix-both-same'),
+    ).toBe('ready');
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .pluck()
+        .get('art-prefix-both-same'),
+    ).toBe(0.87);
+
+    // 3. Read article -> saves full text & FTS5, skips AI and ranking refreshes
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Read Manual Fetch',
+      content:
+        '<article><p>Complete publisher text Manualreadftstoken extracted after opening.</p></article>',
+      imageUrl: undefined,
+    });
+    const res3 = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-read-manual' },
+    } as Parameters<typeof POST>[0]);
+    expect(res3.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .pluck()
+        .get('art-read-manual'),
+    ).toBe('ready');
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .pluck()
+        .get('art-read-manual'),
+    ).toBe(0.87);
+    expect(
+      db
+        .prepare(
+          "SELECT article_id FROM article_search WHERE article_search MATCH 'Manualreadftstoken'",
+        )
+        .all(),
+    ).toEqual([{ article_id: 'art-read-manual' }]);
+
+    // Zero AI jobs queued across all 3 cases, and only art-prefix-rank-change in ranking_refresh_queue
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'ai_process'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db.prepare('SELECT article_id FROM ranking_refresh_queue').pluck().all(),
+    ).toEqual(['art-prefix-rank-change']);
+  });
 });

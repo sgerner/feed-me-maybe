@@ -662,4 +662,264 @@ describe('article enrichment', () => {
         .get(),
     ).toBe('Freshly analyzed short blurb');
   });
+
+  it('compares normalized AI prompt inputs and 2,200-character ranking excerpts across case, HTML wrappers, and truncation bounds', async () => {
+    const {
+      MAX_RANKING_EXCERPT_CHARS,
+      areArticlePromptInputsEquivalent,
+      areArticleRankingInputsEquivalent,
+      areRankingExcerptsEquivalent,
+    } = await import('./prompts');
+
+    expect(MAX_RANKING_EXCERPT_CHARS).toBe(2200);
+
+    const lead1600 = 'Lead paragraph word '.repeat(82).slice(0, 1600);
+    const mid600 = 'Middle section detail '.repeat(30).slice(0, 600);
+    expect(lead1600).toHaveLength(1600);
+    expect(mid600).toHaveLength(600);
+
+    expect(
+      areArticlePromptInputsEquivalent(
+        {
+          title: '  <h1>Breaking: Systems &amp; Compilers</h1> ',
+          author: '<b>Jane Doe</b>',
+          publishedAge: 'today',
+          categories: ['Systems', 'Compilers'],
+          summary: '<p>Concise summary</p>',
+          content: `<div class="rss-excerpt">${lead1600} Rss tail A</div>`,
+        },
+        {
+          title: 'breaking: systems & compilers',
+          author: 'Jane Doe',
+          publishedAge: 'today',
+          categories: JSON.stringify(['Systems', 'Compilers']),
+          summary: '<span>Concise   summary</span>',
+          content: `<article><section>${lead1600}${mid600} Crawled publisher tail B</section></article>`,
+        },
+      ),
+    ).toBe(true);
+
+    // Substantive change inside 1,600-character window is detected
+    expect(
+      areArticlePromptInputsEquivalent(
+        {
+          title: 'Systems Report',
+          summary: 'Stub',
+          content: 'Read more on our website.',
+        },
+        {
+          title: 'Systems Report',
+          summary: 'Stub',
+          content: `${lead1600} Full article body`,
+        },
+      ),
+    ).toBe(false);
+
+    // Ranking excerpt compares 2,200-char plain-text prefix
+    expect(
+      areRankingExcerptsEquivalent(
+        `<p>${lead1600}${mid600} Tail version 1</p>`,
+        `<article>${lead1600}${mid600} Tail version 2 with footnotes</article>`,
+      ),
+    ).toBe(true);
+    expect(
+      areRankingExcerptsEquivalent(
+        `<p>${lead1600}</p>`,
+        `<article>${lead1600}${mid600}</article>`,
+      ),
+    ).toBe(false);
+    expect(
+      areArticleRankingInputsEquivalent(
+        {
+          title: 'TITLE CASE',
+          summary: 'Raw summary version 1',
+          aiSummary: 'Stable AI summary',
+          content: `${lead1600}${mid600} Tail A`,
+        },
+        {
+          title: 'title case',
+          summary: 'Raw summary version 2',
+          aiSummary: 'Stable AI summary',
+          content: `${lead1600}${mid600} Tail B`,
+        },
+      ),
+    ).toBe(true);
+  });
+
+  it('reuses an article own analysis before calling analyzeArticleWithMeta and skips LLM calls and jev_score resets on read items', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-self',
+      url: 'https://example.com/self.xml',
+      now,
+    });
+
+    const body2400 =
+      'Detailed kernel memory allocator benchmark analysis. '.repeat(50);
+    expect(body2400.length).toBeGreaterThan(2200);
+
+    insertTestArticle(db, {
+      id: 'self-art',
+      feedId: 'feed-self',
+      url: 'https://example.com/self-art',
+      title: 'Allocator Benchmarks',
+      summary: 'Benchmark overview',
+      content: `<p>${body2400} Initial tail</p>`,
+      now,
+    });
+
+    const analyzeWithMetaMock = vi.fn(async (input: { title: string }) => ({
+      analysis: {
+        summary: `LLM summary for ${input.title}`,
+        topics: ['memory'],
+        entities: ['Linux'],
+        contentType: 'analysis',
+        relevanceScore: 0.9,
+        noveltyScore: 0.8,
+        qualityScore: 0.85,
+        signals: ['data_driven'],
+      },
+      model: 'mock-gpt',
+      usage: { total_tokens: 120 },
+    }));
+    vi.mocked(getConfiguredAiClient).mockResolvedValue({
+      analyzeArticle: vi.fn(),
+      analyzeArticleWithMeta: analyzeWithMetaMock,
+    } as never);
+
+    // 1. Initial analysis calls analyzeArticleWithMeta once
+    const firstRun = await processArticle('self-art');
+    expect(firstRun).toMatchObject({ model: 'mock-gpt' });
+    expect(analyzeWithMetaMock).toHaveBeenCalledTimes(1);
+
+    // Simulate Jev scoring completing
+    db.prepare(
+      'UPDATE articles SET jev_score = 0.88, ranking_refreshed_at = ? WHERE id = ?',
+    ).run(now, 'self-art');
+    db.prepare('DELETE FROM ranking_refresh_queue WHERE article_id = ?').run(
+      'self-art',
+    );
+
+    // 2. Re-running on ready status or after reset to pending with equivalent prompt self-reuses without calling LLM or clearing jev_score
+    db.prepare(
+      `UPDATE articles SET title = ?, content = ? WHERE id = 'self-art'`,
+    ).run(
+      '  <h1>allocator benchmarks</h1> ',
+      `<article><div>${body2400} Expanded tail past 2200 chars</div></article>`,
+    );
+    db.prepare(
+      `UPDATE article_ai_metadata SET analysis_status = 'pending', processed_at = NULL WHERE article_id = 'self-art'`,
+    ).run();
+
+    const secondRun = await processArticle('self-art');
+    expect(secondRun).toEqual({ cached: true });
+    expect(analyzeWithMetaMock).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = 'self-art'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'LLM summary for Allocator Benchmarks',
+    });
+    expect(
+      db
+        .prepare("SELECT jev_score FROM articles WHERE id = 'self-art'")
+        .pluck()
+        .get(),
+    ).toBe(0.88);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id = 'self-art'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // 3. Already-read article skips AI analysis before calling LLM
+    insertTestArticle(db, {
+      id: 'already-read-art',
+      feedId: 'feed-self',
+      url: 'https://example.com/already-read',
+      title: 'Already Read',
+      content: 'Readable body text for already-read item.',
+      read: true,
+      jevScore: 0.75,
+      now,
+    });
+    await processArticle('already-read-art');
+    expect(analyzeWithMetaMock).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare("SELECT jev_score FROM articles WHERE id = 'already-read-art'")
+        .pluck()
+        .get(),
+    ).toBe(0.75);
+
+    // 4. Mid-flight read article commits AI metadata without resetting jev_score or queueing ranking refresh
+    insertTestArticle(db, {
+      id: 'midflight-read-art',
+      feedId: 'feed-self',
+      url: 'https://example.com/midflight-read',
+      title: 'Midflight Read',
+      content: 'Readable body text for midflight read item.',
+      jevScore: 0.81,
+      now,
+    });
+    analyzeWithMetaMock.mockImplementationOnce(async () => {
+      db.prepare('UPDATE articles SET read = 1 WHERE id = ?').run(
+        'midflight-read-art',
+      );
+      return {
+        analysis: {
+          summary: 'Midflight summary',
+          topics: ['systems'],
+          entities: ['Linux'],
+          contentType: 'news',
+          relevanceScore: 0.7,
+          noveltyScore: 0.65,
+          qualityScore: 0.8,
+          signals: ['technical_depth'],
+        },
+        model: 'mock-gpt',
+        usage: { total_tokens: 130 },
+      };
+    });
+
+    await processArticle('midflight-read-art');
+    expect(analyzeWithMetaMock).toHaveBeenCalledTimes(2);
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = 'midflight-read-art'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Midflight summary',
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT jev_score FROM articles WHERE id = 'midflight-read-art'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0.81);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id = 'midflight-read-art'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+  });
 });
