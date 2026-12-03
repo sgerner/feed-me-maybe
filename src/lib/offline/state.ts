@@ -1,4 +1,8 @@
-import type { OfflineArticle, OfflineMutationType } from './types';
+import type {
+  OfflineArticle,
+  OfflineHideReason,
+  OfflineMutationType,
+} from './types';
 
 export type OfflineVisibilityFilter = 'visible' | 'hidden' | 'rejected';
 
@@ -14,6 +18,17 @@ export type ArticleVisibilityFlags = {
   rejected?: boolean | number | null;
   hide_reason?: OfflineArticle['hide_reason'];
 };
+
+export function isValidOfflineHideReason(
+  value: unknown,
+): value is OfflineHideReason {
+  return (
+    value === 'preference_model' ||
+    value === 'manual_hide' ||
+    value === 'rejected' ||
+    value === 'hide_on_open'
+  );
+}
 
 export function isRejectedOfflineArticle(
   article: Pick<
@@ -44,6 +59,24 @@ export function canRecordArticleOpen(
   >,
 ): boolean {
   return !isHiddenOrRejectedOfflineArticle(article);
+}
+
+export function resolveOfflineHideReason(
+  article: Pick<
+    OfflineArticle,
+    'hide_reason' | 'thumbs_down' | 'rejected' | 'hidden'
+  >,
+): OfflineHideReason | null {
+  if (!article.hidden && !article.thumbs_down && !article.rejected) {
+    return null;
+  }
+  if (article.thumbs_down || article.rejected) {
+    return 'rejected';
+  }
+  if (isValidOfflineHideReason(article.hide_reason)) {
+    return article.hide_reason;
+  }
+  return 'manual_hide';
 }
 
 export function matchesOfflineVisibility(
@@ -117,6 +150,7 @@ export function applyMutationToArticle<T extends ArticleVisibilityFlags>(
         return {
           ...article,
           hidden: true,
+          explicitly_hidden: true,
           rejected: true,
           thumbs_down: true,
           hide_reason: 'rejected',
@@ -142,7 +176,8 @@ export function applyMutationToArticle<T extends ArticleVisibilityFlags>(
       };
     case 'thumbs_up': {
       const shouldUnhide =
-        wasRejected || article.hide_reason === 'preference_model';
+        (wasRejected && !article.explicitly_hidden) ||
+        article.hide_reason === 'preference_model';
       return {
         ...article,
         thumbs_up: true,
@@ -151,7 +186,9 @@ export function applyMutationToArticle<T extends ArticleVisibilityFlags>(
         rejected: false,
         ...(shouldUnhide
           ? { hidden: false, explicitly_hidden: false, hide_reason: null }
-          : {}),
+          : wasRejected && article.explicitly_hidden
+            ? { hide_reason: 'manual_hide' }
+            : {}),
       };
     }
     case 'unthumbs_up':
@@ -175,7 +212,6 @@ export function applyMutationToArticle<T extends ArticleVisibilityFlags>(
         thumbs_up: false,
         boosted: false,
         hidden: true,
-        explicitly_hidden: false,
         hide_reason: 'rejected',
       };
     case 'restore':

@@ -1,5 +1,6 @@
 export {
   activateOfflineUser,
+  applyMutationsToCachedArticles,
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
@@ -14,6 +15,7 @@ export {
 export {
   dismissBlockedOfflineMutations,
   enqueueOfflineMutation,
+  enqueueOfflineMutations,
   getOfflineSyncStatus,
   OFFLINE_OUTBOX_CHANGE_EVENT,
   retryBlockedOfflineMutations,
@@ -26,7 +28,9 @@ export {
   canRecordArticleOpen,
   isHiddenOrRejectedOfflineArticle,
   isRejectedOfflineArticle,
+  isValidOfflineHideReason,
   matchesOfflineVisibility,
+  resolveOfflineHideReason,
 } from './state';
 export type {
   OfflineArticle,

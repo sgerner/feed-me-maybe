@@ -1878,6 +1878,7 @@ export type ReconcileAutoHiddenOptions = {
   feedIds?: string[];
   now?: number;
   db?: Database.Database;
+  skipScoreUpdate?: boolean;
 };
 
 export function reconcileAutoHiddenArticlesWithDetails(
@@ -2045,17 +2046,6 @@ export function reconcileAutoHiddenArticlesWithDetails(
   }
 
   const applyReconciliation = () => {
-    forEachChunk(unhiddenArticleIds, SQLITE_IN_CHUNK_SIZE, (chunk) => {
-      db.prepare(
-        `UPDATE articles
-         SET hidden = 0,
-             hidden_at = NULL,
-             state_version = state_version + 1,
-             updated_at = ?
-         WHERE id IN (${chunk.map(() => '?').join(', ')})`,
-      ).run(now, ...chunk);
-    });
-
     const allRetractArticleIds = [
       ...unhiddenArticleIds,
       ...retractedProtectedArticleIds,
@@ -2070,7 +2060,28 @@ export function reconcileAutoHiddenArticlesWithDetails(
     });
 
     if (unhiddenArticleIds.length > 0) {
-      updateHeuristicScores(unhiddenArticleIds, { now, db });
+      if (options?.skipScoreUpdate) {
+        forEachChunk(unhiddenArticleIds, SQLITE_IN_CHUNK_SIZE, (chunk) => {
+          db.prepare(
+            `UPDATE articles
+             SET hidden = 0,
+                 hidden_at = NULL,
+                 state_version = state_version + 1,
+                 updated_at = ?
+             WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+          ).run(now, ...chunk);
+        });
+      } else {
+        const unhiddenRows = loadBatchScoringRowsByIds(
+          unhiddenArticleIds,
+          db,
+        ).map((row) => ({ ...row, hidden: 0 }));
+        const { updates } = computeLoadedArticleScores(unhiddenRows, {
+          now,
+          db,
+        });
+        persistCalculatedArticleScores(updates, db, { unhideAt: now });
+      }
     }
   };
 
@@ -2435,24 +2446,33 @@ function computeLoadedArticleScores(
 function persistCalculatedArticleScores(
   updates: readonly CalculatedArticleScore[],
   db: Database.Database,
+  options?: { unhideAt?: number },
 ): void {
   if (!updates.length) return;
+  const isRecoveryUnhide = options?.unhideAt !== undefined;
+  const cteName = isRecoveryUnhide ? 'recovered' : 'scores';
+  const unhideAssignment = isRecoveryUnhide
+    ? 'hidden = 0, hidden_at = NULL, state_version = state_version + 1, updated_at = ?, '
+    : '';
   forEachChunk(updates, 200, (chunk) => {
     const valuesSql = chunk.map(() => '(?, ?, ?)').join(', ');
-    const params = chunk.flatMap((u) => [
+    const scoreParams = chunk.flatMap((u) => [
       u.id,
       u.heuristicScore,
       u.combinedScore,
     ]);
+    const params = isRecoveryUnhide
+      ? [...scoreParams, options.unhideAt]
+      : scoreParams;
     db.prepare(
-      `WITH scores(id, heuristic_score, combined_score) AS (
+      `WITH ${cteName}(id, heuristic_score, combined_score) AS (
          VALUES ${valuesSql}
        )
        UPDATE articles
-       SET heuristic_score = scores.heuristic_score,
-           combined_score = scores.combined_score
-       FROM scores
-       WHERE articles.id = scores.id`,
+       SET ${unhideAssignment}heuristic_score = ${cteName}.heuristic_score,
+           combined_score = ${cteName}.combined_score
+       FROM ${cteName}
+       WHERE articles.id = ${cteName}.id`,
     ).run(...params);
   });
 }

@@ -279,7 +279,7 @@ function restoreArchivedPreferencesWhere(
     .all(...params) as ArchivedPreferenceRow[];
   const restoredCount = restoreArchivedRowsToMemory(db, archivedRows, now);
   if (restoredCount > 0) {
-    reconcileAutoHiddenArticles();
+    reconcileAutoHiddenArticles({ now, db, skipScoreUpdate: true });
     refreshRankingAfterGlobalProfileMutation();
   }
   return restoredCount;
@@ -303,7 +303,7 @@ export function applySettingsMutation(
     const now = Date.now();
     db.transaction(() => {
       archiveAndDeletePreferencesWhere(db, '', [], 'reset_training', now);
-      reconcileAutoHiddenArticles();
+      reconcileAutoHiddenArticles({ now, db, skipScoreUpdate: true });
 
       // Preserve active manual hides and hide-on-open state markers so recovery
       // provenance and heuristic hide penalties survive a training reset, while
@@ -387,7 +387,7 @@ export function applySettingsMutation(
           );
 
       if (deletedChanges > 0) {
-        reconcileAutoHiddenArticles();
+        reconcileAutoHiddenArticles({ now, db, skipScoreUpdate: true });
         refreshRankingAfterGlobalProfileMutation();
       }
     }).immediate();

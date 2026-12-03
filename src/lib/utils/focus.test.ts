@@ -6,12 +6,19 @@ import {
   findElementById,
   focusContentElement,
   focusFirstAvailable,
+  focusFirstConnected,
+  guardAriaDisabled,
   guardAriaDisabledClick,
+  guardAriaDisabledKeydown,
+  handoffFocus,
   handleEscapeKeydown,
+  isActivationKey,
   isAriaDisabled,
   isBodyOrMissingFocus,
+  isConnectedFocusable,
   isFocusWithin,
   restorePaginationFocus,
+  runWithFocusHandoff,
   type FocusableElement,
   type FocusDocumentLike,
 } from './focus';
@@ -47,6 +54,7 @@ function createMockDom() {
       id?: string;
       isConnected?: boolean;
       disabled?: boolean;
+      inert?: boolean;
       hidden?: boolean;
       attributes?: Record<string, string>;
       closestMap?: Record<string, MockElement | null>;
@@ -65,6 +73,7 @@ function createMockDom() {
       tagName,
       isConnected: options.isConnected ?? true,
       disabled: options.disabled,
+      inert: options.inert,
       hidden: options.hidden,
       attributes,
       children,
@@ -73,8 +82,10 @@ function createMockDom() {
         if (
           el.isConnected !== false &&
           el.disabled !== true &&
+          el.inert !== true &&
           el.hidden !== true &&
           currentAttrs.disabled === undefined &&
+          currentAttrs.inert === undefined &&
           currentAttrs.hidden === undefined
         ) {
           doc.activeElement = el;
@@ -562,26 +573,179 @@ describe('focus utilities', () => {
         currentTarget: busyButton,
         preventDefault: vi.fn(),
         stopPropagation: vi.fn(),
+        stopImmediatePropagation: vi.fn(),
       };
       expect(guardAriaDisabledClick(blockedByAttr, false)).toBe(true);
       expect(blockedByAttr.preventDefault).toHaveBeenCalledOnce();
       expect(blockedByAttr.stopPropagation).toHaveBeenCalledOnce();
+      expect(blockedByAttr.stopImmediatePropagation).toHaveBeenCalledOnce();
 
       const blockedByState = {
         currentTarget: activeButton,
         preventDefault: vi.fn(),
         stopPropagation: vi.fn(),
+        stopImmediatePropagation: vi.fn(),
       };
-      expect(guardAriaDisabledClick(blockedByState, true)).toBe(true);
+      expect(guardAriaDisabled(blockedByState, true)).toBe(true);
       expect(blockedByState.preventDefault).toHaveBeenCalledOnce();
+      expect(blockedByState.stopImmediatePropagation).toHaveBeenCalledOnce();
 
       const allowed = {
         currentTarget: activeButton,
         preventDefault: vi.fn(),
         stopPropagation: vi.fn(),
+        stopImmediatePropagation: vi.fn(),
       };
       expect(guardAriaDisabledClick(allowed, false)).toBe(false);
       expect(allowed.preventDefault).not.toHaveBeenCalled();
+    });
+
+    it('blocks unmodified Enter and Space keydowns on aria-disabled controls while preserving Tab, Escape, and modified shortcuts', () => {
+      const { makeElement } = createMockDom();
+      const disabledButton = makeElement('BUTTON', {
+        attributes: { 'aria-disabled': 'true' },
+      });
+      const activeButton = makeElement('BUTTON', {
+        attributes: { 'aria-disabled': 'false' },
+      });
+
+      const makeKeyEvent = (
+        key: string,
+        target: MockElement,
+        overrides: Partial<Parameters<typeof guardAriaDisabledKeydown>[0]> = {},
+      ) => ({
+        key,
+        currentTarget: target,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        isComposing: false,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+        stopImmediatePropagation: vi.fn(),
+        ...overrides,
+      });
+
+      expect(isActivationKey({ key: 'Enter' })).toBe(true);
+      expect(isActivationKey({ key: ' ' })).toBe(true);
+      expect(isActivationKey({ key: 'Spacebar' })).toBe(true);
+      expect(isActivationKey({ key: 'Tab' })).toBe(false);
+      expect(isActivationKey({ key: 'Escape' })).toBe(false);
+      expect(isActivationKey({ key: 'Enter', ctrlKey: true })).toBe(false);
+      expect(isActivationKey({ key: 'Enter', isComposing: true })).toBe(false);
+
+      const enterOnDisabled = makeKeyEvent('Enter', disabledButton);
+      expect(guardAriaDisabledKeydown(enterOnDisabled, false)).toBe(true);
+      expect(enterOnDisabled.preventDefault).toHaveBeenCalledOnce();
+      expect(enterOnDisabled.stopPropagation).toHaveBeenCalledOnce();
+      expect(enterOnDisabled.stopImmediatePropagation).toHaveBeenCalledOnce();
+
+      const spaceOnInactive = makeKeyEvent(' ', activeButton);
+      expect(guardAriaDisabledKeydown(spaceOnInactive, true)).toBe(true);
+      expect(spaceOnInactive.preventDefault).toHaveBeenCalledOnce();
+
+      // Never trap keyboard focus or block Escape dismissal
+      const tabOnDisabled = makeKeyEvent('Tab', disabledButton);
+      expect(guardAriaDisabledKeydown(tabOnDisabled, true)).toBe(false);
+      expect(tabOnDisabled.preventDefault).not.toHaveBeenCalled();
+
+      const escapeOnDisabled = makeKeyEvent('Escape', disabledButton);
+      expect(guardAriaDisabledKeydown(escapeOnDisabled, true)).toBe(false);
+      expect(escapeOnDisabled.preventDefault).not.toHaveBeenCalled();
+
+      // Custom key list (e.g. <select> arrow keys while saving)
+      const arrowDownOnSelect = makeKeyEvent('ArrowDown', disabledButton);
+      expect(
+        guardAriaDisabledKeydown(arrowDownOnSelect, false, {
+          keys: ['ArrowDown', 'Enter', ' '],
+        }),
+      ).toBe(true);
+      expect(arrowDownOnSelect.preventDefault).toHaveBeenCalledOnce();
+
+      // Active control passes Enter through
+      const enterOnActive = makeKeyEvent('Enter', activeButton);
+      expect(guardAriaDisabledKeydown(enterOnActive, false)).toBe(false);
+      expect(enterOnActive.preventDefault).not.toHaveBeenCalled();
+    });
+
+    it('supports isConnectedFocusable, focusFirstConnected, handoffFocus, and runWithFocusHandoff', async () => {
+      const { doc, makeElement } = createMockDom();
+      const disconnected = makeElement('BUTTON', { isConnected: false });
+      const nativeDisabled = makeElement('BUTTON', { disabled: true });
+      const inertEl = makeElement('BUTTON', { inert: true });
+      const insideInert = makeElement('BUTTON', {
+        closestMap: { '[inert]': inertEl },
+      });
+      const ariaDisabled = makeElement('BUTTON', {
+        attributes: { 'aria-disabled': 'true' },
+      });
+      const outside = makeElement('BUTTON', { id: 'outside' });
+      const fallback = makeElement('MAIN');
+
+      expect(isConnectedFocusable(disconnected)).toBe(false);
+      expect(isConnectedFocusable(nativeDisabled)).toBe(false);
+      expect(isConnectedFocusable(inertEl)).toBe(false);
+      expect(isConnectedFocusable(insideInert)).toBe(false);
+      expect(isConnectedFocusable(ariaDisabled)).toBe(true);
+
+      const focused = focusFirstConnected([
+        disconnected,
+        nativeDisabled,
+        inertEl,
+        insideInert,
+        () => ariaDisabled,
+        fallback,
+      ]);
+      expect(focused).toBe(ariaDisabled);
+      expect(doc.activeElement).toBe(ariaDisabled);
+
+      let mountedTarget: MockElement | null = null;
+      const flush = vi.fn(async () => {
+        mountedTarget = fallback;
+      });
+      const result = await runWithFocusHandoff(
+        async () => 'done',
+        [disconnected, () => mountedTarget],
+        { flush },
+      );
+      expect(result).toBe('done');
+      expect(flush).toHaveBeenCalledOnce();
+      expect(doc.activeElement).toBe(fallback);
+
+      // preserveWithin skips focus handoff if user moved focus outside the preserved region
+      outside.focus();
+      await runWithFocusHandoff(async () => 'preserved', [fallback], {
+        preserveWithin: ariaDisabled,
+        doc,
+      });
+      expect(doc.activeElement).toBe(outside);
+
+      const defaultFlushed = await handoffFocus([ariaDisabled]);
+      expect(defaultFlushed).toBe(ariaDisabled);
+      expect(doc.activeElement).toBe(ariaDisabled);
+
+      // guard option skips handoff when guard never had focus or when user moved focus elsewhere during flush
+      outside.focus();
+      const unownedGuard = createFocusGuard(ariaDisabled, { doc });
+      expect(unownedGuard.hadFocus).toBe(false);
+      expect(await handoffFocus([fallback], { guard: unownedGuard, doc })).toBe(
+        null,
+      );
+      expect(doc.activeElement).toBe(outside);
+
+      ariaDisabled.focus();
+      const activeGuard = createFocusGuard(ariaDisabled, { doc });
+      expect(
+        await handoffFocus([fallback], {
+          guard: activeGuard,
+          doc,
+          flush: () => {
+            outside.focus();
+          },
+        }),
+      ).toBe(null);
+      expect(doc.activeElement).toBe(outside);
     });
 
     it('invokes Escape callback only on unmodified, non-prevented Escape events when enabled', () => {

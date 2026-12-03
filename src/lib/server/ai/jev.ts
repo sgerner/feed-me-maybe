@@ -3,7 +3,12 @@ import {
   MAX_JSON_RESPONSE_BYTES,
   readResponseText,
 } from '#lib/server/network.ts';
-import { ProviderHttpError, retryAtFromHeader } from './provider-error';
+import {
+  DEFAULT_MAX_RETRY_DELAY_MS,
+  parseRetryValue,
+  ProviderHttpError,
+  retryAtFromHeader,
+} from './provider-error';
 import fs from 'node:fs';
 import { buildRankingPreferenceInput } from '#lib/server/ai/preference-input.ts';
 import { getDb } from '#lib/server/db/index.ts';
@@ -437,11 +442,26 @@ async function requestRankingScore(
   );
 
   if (!response.ok) {
+    const now = Date.now();
     await response.body?.cancel();
     throw new ProviderHttpError(
       `${providerName} API returned HTTP ${response.status}`,
       response.status,
-      retryAtFromHeader(response.headers.get('retry-after')),
+      retryAtFromHeader(
+        response.headers.get('retry-after'),
+        now,
+        DEFAULT_MAX_RETRY_DELAY_MS,
+      ) ??
+        parseRetryValue(
+          response.headers.get('x-ratelimit-reset'),
+          now,
+          DEFAULT_MAX_RETRY_DELAY_MS,
+        ) ??
+        parseRetryValue(
+          response.headers.get('ratelimit-reset'),
+          now,
+          DEFAULT_MAX_RETRY_DELAY_MS,
+        ),
     );
   }
 

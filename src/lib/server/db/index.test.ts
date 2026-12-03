@@ -307,7 +307,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual(Array.from({ length: 17 }, (_, i) => i + 1));
+      expect(versions).toEqual(Array.from({ length: 18 }, (_, i) => i + 1));
       expect(db.pragma('table_info(articles)')).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ name: 'comments_url' }),
@@ -325,7 +325,23 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_recovery_uncleared_order');
+      expect(articleIndexes).toContain(
+        'idx_articles_feed_recovery_uncleared_order',
+      );
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const interactionIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'user_interactions'",
+        )
+        .pluck()
+        .all();
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_active',
+      );
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_manual',
+      );
       const jobIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
@@ -340,6 +356,35 @@ describe('Database initialization', () => {
           .pluck()
           .all(),
       ).toEqual(versions);
+
+      // Verify Migration 16 applies cleanly on databases upgrading from v15
+      db.exec(`
+        DELETE FROM schema_migrations WHERE version = 16;
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_articles_feed_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_active;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_manual;
+      `);
+      initializeDatabase();
+      expect(
+        db
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual(Array.from({ length: 18 }, (_, i) => i + 1));
+      expect(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_articles_recovery_uncleared_order', 'idx_articles_feed_recovery_uncleared_order', 'idx_user_interactions_visibility_active', 'idx_user_interactions_visibility_manual') ORDER BY name",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([
+        'idx_articles_feed_recovery_uncleared_order',
+        'idx_articles_recovery_uncleared_order',
+        'idx_user_interactions_visibility_active',
+        'idx_user_interactions_visibility_manual',
+      ]);
 
       // Live DB stays in WAL mode with header bytes 2, 2.
       expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
@@ -612,7 +657,7 @@ describe('Database initialization', () => {
     ]);
   });
 
-  it('backfills raw_mass and caps unbounded strength to 1.0 in migration 16', async () => {
+  it('backfills raw_mass and caps unbounded strength to 1.0 in migration 17', async () => {
     const { getDb } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
     const db = getDb();
@@ -645,7 +690,7 @@ describe('Database initialization', () => {
       '',
       now,
     );
-    db.prepare('DELETE FROM schema_migrations WHERE version = 16').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 17').run();
     db.prepare(
       "UPDATE app_settings SET value = 'false' WHERE key = 'ranking_rebuild_pending'",
     ).run();
@@ -675,7 +720,7 @@ describe('Database initialization', () => {
     expect(rebuildPending?.value).toBe('true');
   });
 
-  it('backfills articles.boosted from active boost interactions during migration 17', async () => {
+  it('backfills articles.boosted from active boost interactions during migration 18', async () => {
     const { getDb } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
     const db = getDb();
@@ -747,7 +792,7 @@ describe('Database initialization', () => {
       '{}',
     );
 
-    db.prepare('DELETE FROM schema_migrations WHERE version = 17').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 18').run();
     initializeDatabase();
 
     expect(
