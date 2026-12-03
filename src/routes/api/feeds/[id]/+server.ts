@@ -277,6 +277,30 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         }
       }
       if (urlChanged) {
+        let crossesOrigin: boolean;
+        try {
+          crossesOrigin = new URL(url).origin !== new URL(existing.url).origin;
+        } catch {
+          crossesOrigin = true;
+        }
+        if (crossesOrigin) {
+          const existingCols = new Set(
+            (
+              db.prepare('PRAGMA table_info(feeds)').all() as Array<{
+                name: string;
+              }>
+            ).map((col) => col.name),
+          );
+          for (const credCol of [
+            'auth_username',
+            'auth_password',
+            'cookie_header',
+          ] as const) {
+            if (existingCols.has(credCol) && body[credCol] === undefined) {
+              updates.push(`${credCol} = ''`);
+            }
+          }
+        }
         updates.push(
           'url = ?',
           'etag = ?',

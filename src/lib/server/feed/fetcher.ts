@@ -21,6 +21,7 @@ export type FeedFormat = 'rss' | 'atom' | 'json';
 
 export interface DiscoveredFeedLinkResult {
   url: string;
+  redirectedFromUrl?: string;
   linkTitle?: string;
   mimeType: string;
   format: FeedFormat;
@@ -1455,8 +1456,18 @@ export async function fetchFeed(
           if (!candidateResult.success || !candidateResult.subscriptionUrl) {
             return null;
           }
+          const normalizedCandidateHref = normalizeFeedSourceUrl(candidate.url);
+          const normalizedSubscriptionHref = normalizeFeedSourceUrl(
+            candidateResult.subscriptionUrl,
+          );
+          const redirectedFromUrl =
+            candidateResult.permanentRedirect === true &&
+            normalizedSubscriptionHref !== normalizedCandidateHref
+              ? normalizedCandidateHref
+              : undefined;
           return {
             url: candidateResult.subscriptionUrl,
+            ...(redirectedFromUrl ? { redirectedFromUrl } : {}),
             linkTitle: candidate.linkTitle,
             mimeType: candidate.mimeType,
             format:

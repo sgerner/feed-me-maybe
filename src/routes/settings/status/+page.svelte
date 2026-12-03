@@ -72,7 +72,9 @@
   }>();
 
   function suspensionBadgeLabel(reason: string): string {
-    return reason === 'gone_410' ? 'Retired (410)' : 'Auto-paused';
+    if (reason === 'gone_410') return 'Retired (410)';
+    if (reason === 'auth_redirect') return 'Reauth needed';
+    return 'Auto-paused';
   }
 
   function suspensionSummary(feed: {
@@ -85,7 +87,9 @@
         ? 'HTTP 410 Gone'
         : feed.poll_suspended_reason === 'duplicate_redirect'
           ? 'Duplicate redirect'
-          : `${feed.error_count} failed ${feed.error_count === 1 ? 'attempt' : 'attempts'}`;
+          : feed.poll_suspended_reason === 'auth_redirect'
+            ? 'Cross-origin redirect'
+            : `${feed.error_count} failed ${feed.error_count === 1 ? 'attempt' : 'attempts'}`;
     return feed.last_error ? `${prefix} · ${feed.last_error}` : prefix;
   }
 

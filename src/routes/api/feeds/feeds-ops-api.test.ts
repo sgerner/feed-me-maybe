@@ -1196,4 +1196,83 @@ describe('feed settings, refresh, and batch APIs', () => {
       scheduledAt: retryAt,
     });
   });
+
+  it('clears stored sensitive credential columns on cross-origin URL PATCH while preserving them on same-origin URL PATCH', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    const existingCols = new Set(
+      (
+        db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
+      ).map((col) => col.name),
+    );
+    for (const col of ['auth_username', 'auth_password', 'cookie_header']) {
+      if (!existingCols.has(col)) {
+        db.exec(`ALTER TABLE feeds ADD COLUMN ${col} TEXT DEFAULT ''`);
+      }
+    }
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, auth_username, auth_password, cookie_header, created_at, updated_at)
+       VALUES ('feed-patch-cred', 'https://origin-one.example/v1.xml', 'Cred Feed', 1, 'alice', 'enc-pw', 'enc-cookie', ?, ?)`,
+    ).run(now, now);
+
+    // 1. Same-origin URL update preserves stored credentials
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://origin-one.example/v2.xml',
+      title: 'Cred Feed V2',
+      items: [],
+    });
+    const sameOriginPatch = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'https://origin-one.example/v2.xml' },
+        { id: 'feed-patch-cred' },
+      ),
+    );
+    expect(sameOriginPatch.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT url, auth_username, auth_password, cookie_header FROM feeds WHERE id = ?',
+        )
+        .get('feed-patch-cred'),
+    ).toEqual({
+      url: 'https://origin-one.example/v2.xml',
+      auth_username: 'alice',
+      auth_password: 'enc-pw',
+      cookie_header: 'enc-cookie',
+    });
+
+    // 2. Cross-origin URL update without explicit credentials clears stored credentials
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://origin-two.example/feed.xml',
+      title: 'Moved Origin Feed',
+      items: [],
+    });
+    const crossOriginPatch = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'https://origin-two.example/feed.xml' },
+        { id: 'feed-patch-cred' },
+      ),
+    );
+    expect(crossOriginPatch.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT url, auth_username, auth_password, cookie_header FROM feeds WHERE id = ?',
+        )
+        .get('feed-patch-cred'),
+    ).toEqual({
+      url: 'https://origin-two.example/feed.xml',
+      auth_username: '',
+      auth_password: '',
+      cookie_header: '',
+    });
+  });
 });

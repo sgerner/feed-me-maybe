@@ -146,16 +146,17 @@ export function cacheDiscoveredFeedPreview(input: {
   }
 
   const singleStream = discovered.candidates.length === 1;
-  const discoveredFromHtml = Boolean(discovered.fetchResult.discoveredFeeds);
   for (const candidate of discovered.candidates) {
     const candidateFeedTitle = coerceText(candidate.fetchResult.title);
     const defaultTitle =
       candidateFeedTitle ||
       (candidate.title !== candidate.url ? candidate.title : '');
-    const redirectedFromUrl =
-      singleStream && !discoveredFromHtml && candidate.url !== requestedUrl
-        ? requestedUrl
-        : null;
+    const redirectedFromUrl = candidate.redirectedFromUrl ?? null;
+    const aliasUrls: string[] = [];
+    if (singleStream) aliasUrls.push(requestedUrl);
+    if (redirectedFromUrl && !aliasUrls.includes(redirectedFromUrl)) {
+      aliasUrls.push(redirectedFromUrl);
+    }
     upsertCachedStream(
       {
         sourceType: 'rss',
@@ -171,7 +172,7 @@ export function cacheDiscoveredFeedPreview(input: {
       },
       {
         proxyBaseUrl,
-        aliasUrls: singleStream ? [requestedUrl] : [],
+        aliasUrls,
         nowMs,
       },
     );
@@ -457,6 +458,9 @@ export function buildFeedPreviewCandidates(
 
     return {
       url: candidate.url,
+      ...(candidate.redirectedFromUrl
+        ? { redirectedFromUrl: candidate.redirectedFromUrl }
+        : {}),
       title: cleanPreviewText(candidate.title, 160) || candidate.url,
       description: cleanPreviewText(
         candidate.description ?? candidate.fetchResult.description,

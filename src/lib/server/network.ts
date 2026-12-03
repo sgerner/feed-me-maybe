@@ -384,6 +384,22 @@ export type SafeFetchOptions = {
   allowedContentTypes?: readonly string[];
 };
 
+function stripSensitiveAuthHeaders(init: RequestInit): RequestInit {
+  if (!init.headers) return init;
+  const headers = new Headers(init.headers);
+  if (
+    !headers.has('authorization') &&
+    !headers.has('cookie') &&
+    !headers.has('proxy-authorization')
+  ) {
+    return init;
+  }
+  headers.delete('authorization');
+  headers.delete('cookie');
+  headers.delete('proxy-authorization');
+  return { ...init, headers };
+}
+
 export async function fetchSafe(
   targetUrl: string,
   init: RequestInit = {},
@@ -395,21 +411,28 @@ export async function fetchSafe(
 }> {
   const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   let target = await resolvePublicNetworkUrl(targetUrl);
-  const proxy = options.proxyBaseUrl
-    ? validatePublicUrl(options.proxyBaseUrl).href
+  const proxyUrl = options.proxyBaseUrl
+    ? validatePublicUrl(options.proxyBaseUrl)
     : undefined;
-  let requestInit = init;
+  let requestInit =
+    proxyUrl && proxyUrl.origin !== target.url.origin
+      ? stripSensitiveAuthHeaders(init)
+      : init;
   let allPermanentRedirects = true;
 
   for (let redirectCount = 0; ; redirectCount += 1) {
-    const request = proxy
+    const request = proxyUrl
       ? await resolvePublicNetworkUrl(
-          buildProxyRequestUrl(proxy, target.url.href),
+          buildProxyRequestUrl(proxyUrl.href, target.url.href),
         )
       : target;
+    const effectiveInit =
+      request.url.origin !== target.url.origin
+        ? stripSensitiveAuthHeaders(requestInit)
+        : requestInit;
     const response = await fetchPinned(
       request.url,
-      requestInit,
+      effectiveInit,
       request.addresses,
     );
 
@@ -432,11 +455,7 @@ export async function fetchSafe(
         new URL(location, target.url),
       );
       if (target.url.origin !== nextTarget.url.origin) {
-        const headers = new Headers(requestInit.headers);
-        headers.delete('authorization');
-        headers.delete('cookie');
-        headers.delete('proxy-authorization');
-        requestInit = { ...requestInit, headers };
+        requestInit = stripSensitiveAuthHeaders(requestInit);
       }
       target = nextTarget;
       continue;

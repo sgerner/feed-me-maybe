@@ -1506,4 +1506,52 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(importOpmlButton.getAttribute('aria-disabled')).toBe('false');
     expect(importOpmlButton.getAttribute('aria-busy')).toBe('false');
   });
+
+  it('matches redirected_from_url in feed search and renders migration provenance and Reauth needed status badges', async () => {
+    const target = mountFeedsPage([
+      {
+        id: 'feed-migrated',
+        url: 'https://new-publisher.example/feed.xml',
+        redirected_from_url: 'https://legacy-publisher.example/rss.xml',
+        title: 'Publisher Dispatch',
+        category: 'Tech',
+        enabled: 1,
+        error_count: 0,
+        last_fetch_status: 'success',
+        health_status: 'healthy',
+        unread_count: 4,
+        saved_count: 0,
+        visible_count: 10,
+      },
+      {
+        id: 'feed-reauth',
+        url: 'https://private-origin.example/member.xml',
+        title: 'Private Dispatch',
+        category: 'Tech',
+        enabled: 1,
+        error_count: 1,
+        poll_suspended_reason: 'auth_redirect',
+        last_fetch_status: 'error',
+        last_error: 'Feed permanently redirects to a new origin',
+        health_status: 'suspended',
+        unread_count: 1,
+        saved_count: 0,
+        visible_count: 3,
+      },
+    ]);
+
+    expect(target.textContent).toContain(
+      'Migrated from legacy-publisher.example',
+    );
+    expect(target.textContent).toContain('Reauth needed');
+
+    const searchInput = target.querySelector(
+      'input[type="search"]',
+    ) as HTMLInputElement;
+    setInputValue(searchInput, 'legacy-publisher.example');
+    await flushUi();
+
+    expect(target.textContent).toContain('Publisher Dispatch');
+    expect(target.textContent).not.toContain('Private Dispatch');
+  });
 });

@@ -8,6 +8,7 @@ export type FeedPreviewSampleItem = {
 
 export type FeedPreviewCandidate = {
   url: string;
+  redirectedFromUrl?: string;
   title: string;
   description: string;
   siteUrl: string;

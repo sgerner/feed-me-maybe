@@ -753,7 +753,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 14,
+    version: 222,
     name: 'feed_redirect_and_poll_suspension_lifecycle',
     apply: (db) => {
       ensureColumn(db, 'feeds', 'poll_suspended_reason', 'TEXT');

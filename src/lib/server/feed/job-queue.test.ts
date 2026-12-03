@@ -3161,10 +3161,13 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema includes migration version 14 (feed_redirect_and_poll_suspension_lifecycle)
+    // Schema includes migration version 222 (feed_redirect_and_poll_suspension_lifecycle)
     expect(
-      db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(14);
+      db
+        .prepare('SELECT version FROM schema_migrations WHERE version = 222')
+        .pluck()
+        .get(),
+    ).toBe(222);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(

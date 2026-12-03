@@ -193,7 +193,7 @@
       if (!matchesStatusFilter(feed, statusFilter)) return false;
       const needle = query.trim().toLowerCase();
       if (!needle) return true;
-      return [feed.title, feed.url, feed.category]
+      return [feed.title, feed.url, feed.category, feed.redirected_from_url]
         .filter(Boolean)
         .some((value) => String(value).toLowerCase().includes(needle));
     }),
@@ -540,6 +540,7 @@
     }
     if (feed.health_status === 'queued') return 'Queued';
     if (feed.poll_suspended_reason === 'gone_410') return 'Retired (410)';
+    if (feed.poll_suspended_reason === 'auth_redirect') return 'Reauth needed';
     if (feed.poll_suspended_reason?.trim()) return 'Auto-paused';
     switch (feed.health_status) {
       case 'error':
@@ -593,6 +594,15 @@
         if (feed.last_fetch_status === 'success')
           return 'text-success-300 bg-success-500/10';
         return 'text-surface-300 bg-white/10';
+    }
+  }
+
+  function safeHostname(rawUrl?: string | null): string {
+    if (!rawUrl) return '';
+    try {
+      return new URL(rawUrl).hostname;
+    } catch {
+      return rawUrl;
     }
   }
 
@@ -944,8 +954,16 @@
                 {feedLabel(feed)}
               </h3>
               <p class="truncate text-xs text-surface-300">
-                {new URL(feed.url).hostname}
+                {safeHostname(feed.url)}
               </p>
+              {#if feed.redirected_from_url}
+                <p
+                  class="truncate text-[11px] text-surface-400"
+                  title="Migrated from {feed.redirected_from_url}"
+                >
+                  Migrated from {safeHostname(feed.redirected_from_url)}
+                </p>
+              {/if}
             </div>
           </a>
         </div>

@@ -50,7 +50,34 @@ import crypto from 'node:crypto';
 
 export const MAX_CONSECUTIVE_POLL_ERRORS = 10;
 export type PollSuspendedReason =
-  'gone_410' | 'error_limit' | 'duplicate_redirect';
+  'gone_410' | 'error_limit' | 'duplicate_redirect' | 'auth_redirect';
+
+const SENSITIVE_FEED_CREDENTIAL_COLUMNS = [
+  'auth_username',
+  'auth_password',
+  'cookie_header',
+] as const;
+
+function feedHasStoredSensitiveCredentials(
+  db: ReturnType<typeof getDb>,
+  feedId: string,
+): boolean {
+  const existingCols = new Set(
+    (
+      db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
+    ).map((col) => col.name),
+  );
+  const presentCols = SENSITIVE_FEED_CREDENTIAL_COLUMNS.filter((col) =>
+    existingCols.has(col),
+  );
+  if (presentCols.length === 0) return false;
+
+  const row = db
+    .prepare(`SELECT ${presentCols.join(', ')} FROM feeds WHERE id = ?`)
+    .get(feedId) as Record<string, unknown> | undefined;
+  if (!row) return false;
+  return presentCols.some((col) => Boolean(String(row[col] ?? '').trim()));
+}
 
 function cancelNonForcedFeedFetchJobs(feedId: string): void {
   getDb()
@@ -417,6 +444,43 @@ export async function ingestFeed(
       };
     };
 
+    const suspendCrossOriginAuthRedirect = (
+      targetUrl: string,
+    ): IngestResult => {
+      const authRedirectError = `Feed permanently redirects to a new origin (${targetUrl}); update the URL and re-enter credentials in Feed Settings to authorize forwarding.`;
+      const increment = options.countFailure === false ? 0 : 1;
+      const nextErrorCount =
+        Math.max(0, Number(feedRecord.error_count || 0)) + increment;
+      const now = Date.now();
+      db.prepare(
+        'UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ?',
+      ).run('error', authRedirectError, now, logId);
+      db.prepare(
+        `UPDATE feeds
+         SET last_fetch_status = 'error',
+             last_error = ?,
+             error_count = ?,
+             last_http_status = ?,
+             poll_suspended_reason = 'auth_redirect',
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        authRedirectError,
+        nextErrorCount,
+        fetchResult.httpStatus ?? 200,
+        now,
+        feedId,
+      );
+      cancelNonForcedFeedFetchJobs(feedId);
+      return {
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        error: authRedirectError,
+        permanentFailure: true,
+      };
+    };
+
     let migratedRedirect: { url: string; redirectedFromUrl: string } | null =
       null;
 
@@ -434,7 +498,7 @@ export async function ingestFeed(
       }
     } else {
       const targetUrl =
-        fetchResult.subscriptionUrl && fetchResult.permanentRedirect !== false
+        fetchResult.subscriptionUrl && fetchResult.permanentRedirect === true
           ? normalizeFeedUrl(fetchResult.subscriptionUrl)
           : canonicalUrl;
       const permanentlyRedirected = targetUrl !== canonicalUrl;
@@ -445,6 +509,16 @@ export async function ingestFeed(
           .get(targetUrl, feedId) as { id: string } | undefined;
         if (duplicateFeed) {
           return suspendDuplicateRedirect(targetUrl);
+        }
+        let crossesOrigin: boolean;
+        try {
+          crossesOrigin =
+            new URL(targetUrl).origin !== new URL(canonicalUrl).origin;
+        } catch {
+          crossesOrigin = true;
+        }
+        if (crossesOrigin && feedHasStoredSensitiveCredentials(db, feedId)) {
+          return suspendCrossOriginAuthRedirect(targetUrl);
         }
         migratedRedirect = {
           url: targetUrl,

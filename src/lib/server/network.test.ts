@@ -363,4 +363,117 @@ describe('safe server-side networking', () => {
     const response = await fetch(`http://127.0.0.1:${server.port}/health`);
     expect(await response.text()).toBe('loopback-ok');
   });
+
+  it('strips Authorization, Cookie, and Proxy-Authorization on cross-origin redirects and cross-origin proxy routing while preserving same-origin hops', async () => {
+    vi.spyOn(dns, 'lookup').mockImplementation(
+      async () => [{ address: '8.8.8.8', family: 4 }] as never,
+    );
+
+    const readSentHeaders = (callInit: RequestInit | undefined) => {
+      const headers = new Headers(callInit?.headers);
+      return {
+        authorization: headers.get('authorization'),
+        cookie: headers.get('cookie'),
+        proxyAuthorization: headers.get('proxy-authorization'),
+        accept: headers.get('accept'),
+      };
+    };
+
+    const basicHeader = [
+      'Basic',
+      Buffer.from('acct:tok').toString('base64'),
+    ].join(' ');
+
+    // 1. Same-origin 301 keeps credentials, then cross-origin 301 -> bounce-back 302 strips and keeps stripped
+    const redirectFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://origin-a.example/v2/rss.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://origin-b.example/feed.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://origin-a.example/final.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }));
+    vi.stubGlobal('fetch', redirectFetch);
+
+    const chainRes = await fetchSafe(
+      'https://origin-a.example/v1/rss.xml',
+      {
+        headers: {
+          Authorization: basicHeader,
+          Cookie: 'sid=secret-cookie',
+          'Proxy-Authorization': basicHeader,
+          Accept: 'application/rss+xml',
+        },
+      },
+      { maxRedirects: 3 },
+    );
+    await chainRes.response.body?.cancel();
+
+    expect(readSentHeaders(redirectFetch.mock.calls[0]?.[1])).toEqual({
+      authorization: basicHeader,
+      cookie: 'sid=secret-cookie',
+      proxyAuthorization: basicHeader,
+      accept: 'application/rss+xml',
+    });
+    expect(readSentHeaders(redirectFetch.mock.calls[1]?.[1])).toEqual({
+      authorization: basicHeader,
+      cookie: 'sid=secret-cookie',
+      proxyAuthorization: basicHeader,
+      accept: 'application/rss+xml',
+    });
+    expect(readSentHeaders(redirectFetch.mock.calls[2]?.[1])).toEqual({
+      authorization: null,
+      cookie: null,
+      proxyAuthorization: null,
+      accept: 'application/rss+xml',
+    });
+    expect(readSentHeaders(redirectFetch.mock.calls[3]?.[1])).toEqual({
+      authorization: null,
+      cookie: null,
+      proxyAuthorization: null,
+      accept: 'application/rss+xml',
+    });
+
+    // 2. Routing through a cross-origin proxyBaseUrl strips sensitive headers immediately
+    const proxyFetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('proxied', { status: 200 }));
+    vi.stubGlobal('fetch', proxyFetch);
+
+    const proxiedRes = await fetchSafe(
+      'https://private-feed.example/rss.xml',
+      {
+        headers: {
+          Authorization: basicHeader,
+          Cookie: 'sid=secret-cookie',
+          Accept: 'application/rss+xml',
+        },
+      },
+      {
+        maxRedirects: 2,
+        proxyBaseUrl: 'https://relay-proxy.example/fetch',
+      },
+    );
+    await proxiedRes.response.body?.cancel();
+
+    expect(readSentHeaders(proxyFetch.mock.calls[0]?.[1])).toEqual({
+      authorization: null,
+      cookie: null,
+      proxyAuthorization: null,
+      accept: 'application/rss+xml',
+    });
+  });
 });

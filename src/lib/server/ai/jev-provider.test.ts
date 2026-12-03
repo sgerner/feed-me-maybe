@@ -214,7 +214,6 @@ describe('selected ranking provider', () => {
       process.env.SUBQ_API_KEY = '';
       expect(isJevConfigured()).toBe(false);
       expect(isSubqConfigured()).toBe(false);
-      closeDb();
     } finally {
       closeResetDb?.();
       vi.doUnmock('$app/env/private');

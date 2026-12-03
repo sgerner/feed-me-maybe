@@ -7,6 +7,7 @@ import {
   cancelQueuedCrawlWorkForFeeds,
   enqueueFeedFetch,
 } from './feed/job-queue';
+import { reconcileResumedFeeds } from './feed/resume';
 import {
   findExistingRedditFeedId,
   normalizeFeedUrl,
@@ -51,17 +52,37 @@ type ExistingOpmlFeedRow = {
   css_selector: string | null;
   open_mode: string | null;
   poll_interval_mins: number | null;
+  poll_suspended_reason: string | null;
 };
 
+export function redactUrlCredentials(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return rawUrl;
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.username && !parsed.password) return rawUrl;
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.href;
+  } catch {
+    return rawUrl.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, '$1');
+  }
+}
+
 function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
-  const xmlUrl = getExportUrl(feed);
+  const xmlUrl = redactUrlCredentials(getExportUrl(feed));
+  const title = feed.title || xmlUrl;
+  const exportTitle = title.includes('@') ? redactUrlCredentials(title) : title;
   const attrs: string[] = [
-    `text="${escapeXml(feed.title || xmlUrl)}"`,
+    `text="${escapeXml(exportTitle)}"`,
     'type="rss"',
     `xmlUrl="${escapeXml(xmlUrl)}"`,
   ];
   if (feed.site_url) {
-    attrs.push(`htmlUrl="${escapeXml(feed.site_url)}"`);
+    const cleanSiteUrl = redactUrlCredentials(feed.site_url.trim());
+    if (cleanSiteUrl) {
+      attrs.push(`htmlUrl="${escapeXml(cleanSiteUrl)}"`);
+    }
   }
   if (feed.description) {
     attrs.push(`description="${escapeXml(feed.description)}"`);
@@ -274,6 +295,7 @@ export function importOpml(xml: string): {
   const db = getDb();
   const outlines = parseOpml(xml);
   const changedFeedIds = new Set<string>();
+  const needsResumeReconcile = new Set<string>();
   let shouldWakePoller = false;
   const errors: string[] = [];
   const importTx = db.transaction(() => {
@@ -295,7 +317,15 @@ export function importOpml(xml: string): {
                 db
                   .prepare('SELECT id FROM feeds WHERE url = ?')
                   .get(storedUrl) as { id: string } | undefined
-              )?.id ?? null);
+              )?.id ??
+              (
+                db
+                  .prepare(
+                    'SELECT id FROM feeds WHERE redirected_from_url = ? LIMIT 1',
+                  )
+                  .get(storedUrl) as { id: string } | undefined
+              )?.id ??
+              null);
 
           const now = Date.now();
           if (existingId) {
@@ -303,7 +333,7 @@ export function importOpml(xml: string): {
               .prepare(
                 `SELECT id, url, title, custom_title, description, site_url, icon_url,
                         category, enabled, use_proxy, fetch_full_text, css_selector,
-                        open_mode, poll_interval_mins
+                        open_mode, poll_interval_mins, poll_suspended_reason
                  FROM feeds
                  WHERE id = ?`,
               )
@@ -499,22 +529,28 @@ export function importOpml(xml: string): {
               values.push(nextPollIntervalMins);
             }
 
-            if (updates.length === 0) {
-              return { feedId: null, wakePoller: false };
-            }
-
             const reEnabled = !existingEnabled && Boolean(nextEnabled);
+            const resumedSuspended =
+              Boolean(existing.poll_suspended_reason?.trim()) &&
+              outline.fmmEnabled !== undefined &&
+              Boolean(nextEnabled);
             const disabledNow = Boolean(existingEnabled) && !nextEnabled;
             const useProxyChanged = nextUseProxy !== existingUseProxy;
             const fullTextDisabledNow =
               Boolean(existingFetchFullText) && !nextFetchFullText;
 
-            if (useProxyChanged || reEnabled) {
+            if (useProxyChanged || reEnabled || resumedSuspended) {
               updates.push(
                 'error_count = 0',
                 'last_error = NULL',
+                'poll_suspended_reason = NULL',
+                'last_http_status = NULL',
                 "last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END",
               );
+            }
+
+            if (updates.length === 0) {
+              return { feedId: null, wakePoller: false };
             }
 
             updates.push('updated_at = ?');
@@ -528,14 +564,21 @@ export function importOpml(xml: string): {
             }
 
             if (disabledNow) {
+              needsResumeReconcile.delete(existing.id);
               cancelQueuedArticleWorkForFeeds([existing.id], db);
             } else if (fullTextDisabledNow) {
               cancelQueuedCrawlWorkForFeeds([existing.id], db);
             }
 
             const needsPollerWake =
-              (useProxyChanged || reEnabled) && Boolean(nextEnabled);
-            if (needsPollerWake) {
+              (useProxyChanged || reEnabled || resumedSuspended) &&
+              Boolean(nextEnabled);
+            if (reEnabled) {
+              needsResumeReconcile.add(existing.id);
+            } else if (
+              (useProxyChanged || resumedSuspended) &&
+              Boolean(nextEnabled)
+            ) {
               enqueueFeedFetch(existing.id, { force: true, now });
             }
 
@@ -611,8 +654,16 @@ export function importOpml(xml: string): {
         }
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : 'Unknown error';
-        errors.push(`Error importing ${outline.xmlUrl}: ${message}`);
+        errors.push(
+          `Error importing ${redactUrlCredentials(outline.xmlUrl)}: ${message}`,
+        );
       }
+    }
+    if (needsResumeReconcile.size > 0) {
+      reconcileResumedFeeds([...needsResumeReconcile], {
+        now: Date.now(),
+        db,
+      });
     }
   });
   importTx();

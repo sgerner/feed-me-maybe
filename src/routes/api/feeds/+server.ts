@@ -9,7 +9,6 @@ import { validateCssSelector } from '#lib/server/archive.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import {
   discoverAndValidateFeedSource,
-  findExistingRedditFeedId,
   getAllFeedHealth,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
@@ -17,7 +16,6 @@ import {
   deleteCachedFeedPreview,
   findExistingSubscribedFeedId,
   getCachedFeedPreview,
-  isFeedUrlAlreadySubscribed,
   type CachedPreviewStream,
 } from '#lib/server/feed-preview.ts';
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
@@ -281,7 +279,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
 
     for (const candidateUrl of dedupedUrls) {
-      if (isFeedUrlAlreadySubscribed(candidateUrl, db)) {
+      if (findExistingSubscribedFeedId(candidateUrl, db)) {
         return Response.json(
           { error: 'Feed URL already exists', field: 'url' },
           { status: 409 },
@@ -339,10 +337,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           sourceType: discovered.sourceType,
           normalizedUrl: discovered.normalizedUrl,
           redirectedFromUrl:
-            discovered.sourceType === 'rss' &&
-            !discovered.fetchResult.discoveredFeeds &&
-            discovered.normalizedUrl !== candidateUrl
-              ? candidateUrl
+            discovered.sourceType === 'rss'
+              ? (discovered.candidates[0]?.redirectedFromUrl ?? null)
               : null,
           sourceMetadata: discovered.sourceMetadata,
           useProxy: discovered.useProxy,
@@ -435,10 +431,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
   const id = crypto.randomUUID();
 
-  const existing = isRedditUrl(url)
-    ? findExistingRedditFeedId(normalizeRedditUrl(url).normalizedUrl, db)
-    : db.prepare('SELECT id FROM feeds WHERE url = ?').get(url);
-  if (existing) {
+  if (findExistingSubscribedFeedId(url, db)) {
     return Response.json(
       { error: 'Feed URL already exists', field: 'url' },
       { status: 409 },
@@ -506,6 +499,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         {
           candidates: discovered.candidates.map((candidate) => ({
             url: candidate.url,
+            ...(candidate.redirectedFromUrl
+              ? { redirectedFromUrl: candidate.redirectedFromUrl }
+              : {}),
             title: candidate.title,
             type: candidate.type,
             format: candidate.format,
@@ -541,10 +537,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       sourceType: discovered.sourceType,
       normalizedUrl: discovered.normalizedUrl,
       redirectedFromUrl:
-        discovered.sourceType === 'rss' &&
-        !discovered.fetchResult.discoveredFeeds &&
-        discovered.normalizedUrl !== url
-          ? url
+        discovered.sourceType === 'rss'
+          ? (discovered.candidates[0]?.redirectedFromUrl ?? null)
           : null,
       sourceMetadata: discovered.sourceMetadata,
       useProxy: discovered.useProxy,

@@ -407,6 +407,18 @@
     </p>
   {/if}
 
+  {#if candidate.redirectedFromUrl}
+    <p
+      class="mt-1.5 truncate text-xs text-surface-400"
+      title="Redirected from {candidate.redirectedFromUrl}"
+    >
+      Redirected from
+      <span class="text-surface-300"
+        >{formatDisplaySiteUrl(candidate.redirectedFromUrl)}</span
+      >
+    </p>
+  {/if}
+
   {#if candidate.siteUrl}
     <div class="mt-1.5 flex items-center gap-1.5 text-xs">
       <span class="text-surface-400">Site:</span>

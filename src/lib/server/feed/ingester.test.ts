@@ -1527,4 +1527,108 @@ describe('feed ingester identity and duplicate handling', () => {
       { id: 'stale-fetching-null-log', status: 'error' },
     ]);
   });
+
+  it('suspends cross-origin permanent redirects with auth_redirect when feed credential columns hold values while allowing same-origin redirects', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const existingCols = new Set(
+      (
+        db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
+      ).map((col) => col.name),
+    );
+    for (const col of ['auth_username', 'auth_password', 'cookie_header']) {
+      if (!existingCols.has(col)) {
+        db.exec(`ALTER TABLE feeds ADD COLUMN ${col} TEXT DEFAULT ''`);
+      }
+    }
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, auth_username, auth_password, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?, ?, ?), (?, ?, ?, 1, ?, ?, ?, ?)`,
+    ).run(
+      'feed-cred-same-origin',
+      'https://private-a.example/v1/rss.xml',
+      'Same Origin Private',
+      'subscriber',
+      'enc-secret',
+      now,
+      now,
+      'feed-cred-cross-origin',
+      'https://private-a.example/member.xml',
+      'Cross Origin Private',
+      'subscriber',
+      'enc-secret',
+      now,
+      now,
+    );
+
+    // 1. Same-origin 301 with stored credentials migrates feeds.url cleanly
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://private-a.example/v2/rss.xml',
+      items: [
+        {
+          guid: 'priv-1',
+          url: 'https://private-a.example/posts/1',
+          title: 'Private Dispatch',
+          categories: [],
+        },
+      ],
+    });
+    const sameOriginRes = await ingestFeed({ feedId: 'feed-cred-same-origin' });
+    expect(sameOriginRes.success).toBe(true);
+    expect(
+      db
+        .prepare(
+          'SELECT url, redirected_from_url, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get('feed-cred-same-origin'),
+    ).toEqual({
+      url: 'https://private-a.example/v2/rss.xml',
+      redirected_from_url: 'https://private-a.example/v1/rss.xml',
+      poll_suspended_reason: null,
+    });
+
+    // 2. Cross-origin 308 with stored credentials refuses automatic URL rebinding and suspends with auth_redirect
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://other-host.example/member.xml',
+      items: [
+        {
+          guid: 'priv-2',
+          url: 'https://other-host.example/posts/2',
+          title: 'Untrusted Target Item',
+          categories: [],
+        },
+      ],
+    });
+    const crossOriginRes = await ingestFeed({
+      feedId: 'feed-cred-cross-origin',
+    });
+    expect(crossOriginRes).toMatchObject({
+      success: false,
+      permanentFailure: true,
+      articlesNew: 0,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT url, redirected_from_url, poll_suspended_reason, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get('feed-cred-cross-origin'),
+    ).toEqual({
+      url: 'https://private-a.example/member.xml',
+      redirected_from_url: null,
+      poll_suspended_reason: 'auth_redirect',
+      last_fetch_status: 'error',
+    });
+  });
 });

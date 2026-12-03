@@ -42,7 +42,6 @@ const mockAddToast = vi.fn();
 
 let domDocument: Document;
 let domWindow: Window & typeof globalThis;
-let stubbedGlobals: Array<[string, unknown]> = [];
 let focusedElement: Element | null = null;
 let compiledWarnings: unknown[] = [];
 let compiledCss = '';
@@ -77,7 +76,7 @@ function createFixtures(): WebhookFixture[] {
 function stubDomGlobals(): void {
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
-  stubbedGlobals = [
+  for (const key of [
     'window',
     'document',
     'navigator',
@@ -107,18 +106,8 @@ function stubDomGlobals(): void {
     'DocumentFragment',
     'Event',
     'CustomEvent',
-  ].map((key) => [key, winRecord[key] ?? class extends BaseHtmlElement {}]);
-  if (typeof globalThis.requestAnimationFrame !== 'function') {
-    stubbedGlobals.push(
-      [
-        'requestAnimationFrame',
-        (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0),
-      ],
-      ['cancelAnimationFrame', (id: number) => clearTimeout(id)],
-    );
-  }
-  for (const [key, value] of stubbedGlobals) {
-    vi.stubGlobal(key, value);
+  ]) {
+    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
   }
   if (typeof globalThis.requestAnimationFrame !== 'function') {
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
@@ -287,10 +276,6 @@ beforeAll(async () => {
 beforeEach(() => {
   stubDomGlobals();
   vi.clearAllMocks();
-  for (const [key, value] of stubbedGlobals) {
-    vi.stubGlobal(key, value);
-  }
-  mockRefreshAll.mockImplementation(async () => undefined);
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });

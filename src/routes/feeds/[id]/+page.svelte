@@ -394,7 +394,7 @@
         {/if}
       {/if}
 
-      {#if !feed.enabled || feed.poll_suspended_reason || feed.use_proxy || feed.fetch_full_text || pageData.showHiddenContent}
+      {#if !feed.enabled || feed.poll_suspended_reason || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || pageData.showHiddenContent}
         <div class="mt-3 flex flex-wrap items-center gap-2">
           {#if !feed.enabled}
             <span
@@ -408,11 +408,25 @@
               style="background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--color-error-300); border-radius: 2px;"
               >Retired (410)</span
             >
+          {:else if feed.poll_suspended_reason === 'auth_redirect'}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              >Reauth needed</span
+            >
           {:else if feed.poll_suspended_reason}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
               >Auto-paused</span
+            >
+          {/if}
+          {#if feed.redirected_from_url}
+            <span
+              class="inline-flex max-w-full items-center gap-1 truncate px-2 py-0.5 text-[10px] font-medium"
+              style="background: color-mix(in oklch, var(--color-surface-400) 14%, transparent); color: var(--color-surface-200); border-radius: 2px;"
+              title="Migrated from {feed.redirected_from_url}"
+              >Migrated from {feed.redirected_from_url}</span
             >
           {/if}
           {#if feed.use_proxy}

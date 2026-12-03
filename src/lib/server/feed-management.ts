@@ -566,6 +566,7 @@ export function dispatchAllFeedsRefresh(options: { force: boolean }): {
 
 export type DiscoveredFeedCandidate = {
   url: string;
+  redirectedFromUrl?: string;
   title: string;
   format: FeedFormat;
   type: FeedFormat;
@@ -725,8 +726,14 @@ export async function discoverAndValidateFeedSource(input: {
       const candidateUrl = normalizeFeedUrl(entry.url);
       if (seenUrls.has(candidateUrl)) continue;
       seenUrls.add(candidateUrl);
+      const redirectedFromUrl = entry.redirectedFromUrl
+        ? normalizeFeedUrl(entry.redirectedFromUrl)
+        : undefined;
       candidates.push({
         url: candidateUrl,
+        ...(redirectedFromUrl && redirectedFromUrl !== candidateUrl
+          ? { redirectedFromUrl }
+          : {}),
         title: resolveDiscoveredCandidateTitle(
           entry.linkTitle,
           entry.fetchResult.title,
@@ -741,12 +748,19 @@ export async function discoverAndValidateFeedSource(input: {
       });
     }
   } else {
+    const normalizedRequestedUrl = normalizeFeedUrl(url);
     const normalizedCandidateUrl = normalizeFeedUrl(result.subscriptionUrl);
+    const redirectedFromUrl =
+      result.permanentRedirect === true &&
+      normalizedCandidateUrl !== normalizedRequestedUrl
+        ? normalizedRequestedUrl
+        : undefined;
     const format = result.format ?? 'rss';
     const coercedTitle = coerceText(result.title);
     candidates = [
       {
         url: normalizedCandidateUrl,
+        ...(redirectedFromUrl ? { redirectedFromUrl } : {}),
         title: coercedTitle || normalizedCandidateUrl,
         format,
         type: format,
