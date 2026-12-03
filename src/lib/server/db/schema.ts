@@ -91,6 +91,7 @@ export const articles = sqliteTable(
     thumbsUp: integer('thumbs_up', { mode: 'boolean' })
       .notNull()
       .default(false),
+    boosted: integer('boosted', { mode: 'boolean' }).notNull().default(false),
     thumbsDown: integer('thumbs_down', { mode: 'boolean' })
       .notNull()
       .default(false),
@@ -335,6 +336,7 @@ export const userPreferenceMemory = sqliteTable(
     type: text('type').notNull(), // topic, entity, signal, author, content_type, negative_filter
     polarity: text('polarity').notNull().default('positive'), // positive, negative
     strength: real('strength').notNull().default(0.5),
+    rawMass: real('raw_mass'),
     evidenceCount: integer('evidence_count').notNull().default(1),
     lastReinforced: integer('last_reinforced', { mode: 'timestamp' }).notNull(),
     explanation: text('explanation').default(''),
@@ -354,6 +356,7 @@ export const userPreferenceMemoryArchive = sqliteTable(
     type: text('type').notNull(),
     polarity: text('polarity').notNull(),
     strength: real('strength').notNull(),
+    rawMass: real('raw_mass'),
     evidenceCount: integer('evidence_count').notNull(),
     lastReinforced: integer('last_reinforced', { mode: 'timestamp' }).notNull(),
     explanation: text('explanation').default(''),

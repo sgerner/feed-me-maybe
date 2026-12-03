@@ -143,8 +143,10 @@ function hasCachedArticleChanged(
     Boolean(previous.read) !== Boolean(next.read) ||
     Boolean(previous.saved) !== Boolean(next.saved) ||
     Boolean(previous.hidden) !== Boolean(next.hidden) ||
+    (previous.hide_reason ?? null) !== (next.hide_reason ?? null) ||
     Boolean(previous.thumbs_up) !== Boolean(next.thumbs_up) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
+    (previous.rejected ?? null) !== (next.rejected ?? null) ||
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
     (previous.combined_score ?? null) !== (next.combined_score ?? null) ||
     (previous.offline_rank_score ?? null) !== (next.offline_rank_score ?? null)
@@ -152,16 +154,34 @@ function hasCachedArticleChanged(
 }
 
 function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
+  const hidden = Boolean(article.hidden);
+  const thumbsDown = Boolean(article.thumbs_down);
+  const rejected =
+    article.rejected !== undefined && article.rejected !== null
+      ? Boolean(article.rejected)
+      : undefined;
+  const normalizedHideReason =
+    article.hide_reason !== undefined
+      ? thumbsDown || rejected
+        ? 'rejected'
+        : hidden
+          ? article.hide_reason
+          : null
+      : undefined;
   return {
     ...article,
     ...(article.feed_enabled !== undefined && article.feed_enabled !== null
       ? { feed_enabled: Boolean(article.feed_enabled) }
       : {}),
+    ...(rejected !== undefined ? { rejected } : {}),
+    ...(normalizedHideReason !== undefined
+      ? { hide_reason: normalizedHideReason }
+      : {}),
     read: Boolean(article.read),
     saved: Boolean(article.saved),
-    hidden: Boolean(article.hidden),
+    hidden,
     thumbs_up: Boolean(article.thumbs_up),
-    thumbs_down: Boolean(article.thumbs_down),
+    thumbs_down: thumbsDown,
   };
 }
 
@@ -1052,15 +1072,23 @@ export async function applyMutationToCachedArticle(
   userScope: string,
   articleId: string,
   type: OfflineMutationType,
+  fallbackArticle?: OfflineArticle,
 ): Promise<void> {
   return serialize(async () => {
-    const scope = normalizeOfflineScope(userScope);
+    const scope = fallbackArticle
+      ? await activateOfflineUserInternal(userScope)
+      : normalizeOfflineScope(userScope);
     const articles = await getScopedArticles(scope);
     const article = articles.find((item) => item.id === articleId);
-    if (!article) return;
+    const base = article
+      ? fallbackArticle?.hide_reason !== undefined
+        ? { ...article, hide_reason: fallbackArticle.hide_reason }
+        : article
+      : fallbackArticle;
+    if (!base) return;
     const updated = makeCachedArticle(
       scope,
-      applyMutationToArticle(article, type),
+      applyMutationToArticle(base, type),
       article,
     );
     if (updated === article) return;

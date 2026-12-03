@@ -115,8 +115,9 @@ describe('private environment configuration and guarded loader', () => {
     expect(readPrivateEnv('JEV_API_KEY')).toBe('');
   });
 
-  it('applies runtime mutations immediately in password, proxy, and Reddit modules', async () => {
+  it('applies runtime mutations immediately in password, session, proxy, and Reddit modules', async () => {
     touchEnv('APP_PASSWORD', undefined);
+    touchEnv('COOKIE_SECURE', undefined);
     touchEnv('PROXY_BASE_URL', undefined);
     touchEnv('REDDIT_BASE_URL', undefined);
     touchEnv('REDDIT_USER_AGENT', undefined);
@@ -124,6 +125,7 @@ describe('private environment configuration and guarded loader', () => {
     vi.resetModules();
     vi.doMock('$app/env/private', () => ({
       APP_PASSWORD: 'dotenv-password',
+      COOKIE_SECURE: 'true',
       PROXY_BASE_URL: 'https://dotenv-proxy.example.workers.dev',
       REDDIT_BASE_URL: '',
       REDDIT_USER_AGENT: 'dotenv-agent/2.0',
@@ -131,13 +133,27 @@ describe('private environment configuration and guarded loader', () => {
 
     const { isPasswordSet, verifyPassword } =
       await import('./auth/password.ts');
+    const { shouldUseSecureCookies } = await import('./auth/session.ts');
     const { getConfiguredProxyBaseUrl } = await import('./proxy.ts');
 
     expect(isPasswordSet()).toBe(true);
     expect(verifyPassword('dotenv-password')).toBe(true);
+    expect(
+      shouldUseSecureCookies({ url: 'http://192.168.1.50:3000/login' }),
+    ).toBe(true);
     expect(getConfiguredProxyBaseUrl()).toBe(
       'https://dotenv-proxy.example.workers.dev/',
     );
+
+    touchEnv('COOKIE_SECURE', 'false');
+    expect(
+      shouldUseSecureCookies({ url: 'https://feed.example.com/login' }),
+    ).toBe(false);
+
+    touchEnv('COOKIE_SECURE', '');
+    expect(
+      shouldUseSecureCookies({ url: 'http://192.168.1.50:3000/login' }),
+    ).toBe(false);
 
     touchEnv('APP_PASSWORD', 'rotated-runtime-password');
     expect(verifyPassword('dotenv-password')).toBe(false);

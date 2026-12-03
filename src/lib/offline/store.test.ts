@@ -49,6 +49,7 @@ const memory = vi.hoisted(() => {
 vi.mock('./db', () => memory);
 
 import {
+  applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
   cacheSavedArticles,
@@ -59,7 +60,13 @@ import {
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
 } from './store';
-import type { CachedArticle, OfflineJsonValue, OfflineMutation } from './types';
+import { matchesOfflineVisibility } from './state';
+import {
+  OFFLINE_CACHE_VERSION,
+  type CachedArticle,
+  type OfflineJsonValue,
+  type OfflineMutation,
+} from './types';
 
 function cachedArticle(id: string, updatedAt: number): CachedArticle {
   return {
@@ -333,6 +340,140 @@ describe('offline article cache', () => {
     expect(replaceSpy.mock.calls[1][1]).toHaveLength(0);
     expect(replaceSpy.mock.calls[1][2]).toHaveLength(0);
     replaceSpy.mockRestore();
+  });
+
+  it('persists hide_reason on cached articles and clears hide_on_open when marked unread offline', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'open-hidden-cached',
+        url: 'https://example.com/open-hidden',
+        title: 'Open Hidden Cached',
+        read: true,
+        hidden: true,
+        saved: true,
+        hide_reason: 'hide_on_open',
+      },
+      {
+        id: 'model-hidden-cached',
+        url: 'https://example.com/model-hidden',
+        title: 'Model Hidden Cached',
+        read: true,
+        hidden: true,
+        saved: true,
+        hide_reason: 'preference_model',
+      },
+    ]);
+
+    await applyMutationToCachedArticle(
+      'reader',
+      'open-hidden-cached',
+      'unread',
+    );
+    await applyMutationToCachedArticle(
+      'reader',
+      'model-hidden-cached',
+      'unread',
+    );
+
+    const cached = await getCachedArticles('reader');
+    const openItem = cached.find((item) => item.id === 'open-hidden-cached');
+    const modelItem = cached.find((item) => item.id === 'model-hidden-cached');
+
+    expect(openItem).toMatchObject({
+      read: false,
+      hidden: false,
+      hide_reason: null,
+    });
+    expect(modelItem).toMatchObject({
+      read: false,
+      hidden: true,
+      hide_reason: 'preference_model',
+    });
+  });
+
+  it('reverts IndexedDB visibility and hide_reason when undoing /recovery restores without changing OFFLINE_CACHE_VERSION', async () => {
+    expect(OFFLINE_CACHE_VERSION).toBe('v1');
+
+    await cacheArticles('reader', [
+      {
+        id: 'rec-manual',
+        feed_id: 'feed-1',
+        url: 'https://example.com/rec-manual',
+        title: 'Manual hidden story',
+        read: false,
+        hidden: true,
+        hide_reason: 'manual_hide',
+      },
+    ]);
+
+    // Restore both a cached hidden story and an uncached rejected recovery story
+    await applyMutationToCachedArticle('reader', 'rec-manual', 'restore');
+    await applyMutationToCachedArticle('reader', 'rec-rejected', 'restore', {
+      id: 'rec-rejected',
+      feed_id: 'feed-1',
+      url: 'https://example.com/rec-rejected',
+      title: 'Rejected recovery story',
+      read: false,
+      hidden: false,
+      thumbs_down: false,
+    });
+
+    const afterRestore = await getCachedArticles('reader');
+    expect(
+      afterRestore
+        .filter((item) => matchesOfflineVisibility(item, 'visible'))
+        .map((item) => item.id)
+        .sort(),
+    ).toEqual(['rec-manual', 'rec-rejected']);
+
+    // Undo the restore -> hide_reason and hidden/thumbs_down flags revert in IndexedDB
+    await applyMutationToCachedArticle('reader', 'rec-manual', 'hide', {
+      id: 'rec-manual',
+      feed_id: 'feed-1',
+      url: 'https://example.com/rec-manual',
+      title: 'Manual hidden story',
+      hidden: true,
+      hide_reason: 'manual_hide',
+    });
+    await applyMutationToCachedArticle(
+      'reader',
+      'rec-rejected',
+      'thumbs_down',
+      {
+        id: 'rec-rejected',
+        feed_id: 'feed-1',
+        url: 'https://example.com/rec-rejected',
+        title: 'Rejected recovery story',
+        hidden: true,
+        thumbs_down: true,
+        hide_reason: 'rejected',
+      },
+    );
+
+    const afterUndo = await getCachedArticles('reader');
+    expect(
+      afterUndo.filter((item) => matchesOfflineVisibility(item, 'visible')),
+    ).toEqual([]);
+    expect(
+      afterUndo
+        .filter((item) => matchesOfflineVisibility(item, 'hidden'))
+        .map((item) => item.id)
+        .sort(),
+    ).toEqual(['rec-manual', 'rec-rejected']);
+    expect(
+      afterUndo
+        .filter((item) => matchesOfflineVisibility(item, 'rejected'))
+        .map((item) => item.id),
+    ).toEqual(['rec-rejected']);
+    expect(afterUndo.find((item) => item.id === 'rec-manual')).toMatchObject({
+      hidden: true,
+      hide_reason: 'manual_hide',
+    });
+    expect(afterUndo.find((item) => item.id === 'rec-rejected')).toMatchObject({
+      hidden: true,
+      thumbs_down: true,
+      hide_reason: 'rejected',
+    });
   });
 
   it('writes only the incoming digest record and deletes evicted keys beyond 8 briefings', async () => {

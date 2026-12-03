@@ -557,9 +557,15 @@ describe('selected ranking provider', () => {
         decayMissingFromEpoch: true,
       }),
     ).toBeCloseTo(0.4, 2);
-    expect(getDecayedStrength(1.4, now, { decayMissingFromEpoch: true })).toBe(
-      1,
-    );
+    expect(
+      getDecayedStrength(1.4, now, { now, decayMissingFromEpoch: true }),
+    ).toBe(1);
+    expect(
+      getDecayedStrength(1.4, now - fortyFiveDaysMs, {
+        now,
+        decayMissingFromEpoch: true,
+      }),
+    ).toBeCloseTo(0.5, 5);
     expect(getDecayedStrength(-0.2, now, { decayMissingFromEpoch: true })).toBe(
       0,
     );
@@ -867,5 +873,340 @@ describe('selected ranking provider', () => {
       { id: 'cache-art-1', jev_score: 0.75 },
       { id: 'cache-art-2', jev_score: 0.75 },
     ]);
+  });
+
+  it('excludes reset_training provenance markers from Jev reader profile stats and avoided sources', async () => {
+    await insertArticle('jev-target');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { processJevArticle } = await import('./jev');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'avoided-feed',
+      'https://example.com/avoided.xml',
+      'Avoided Feed',
+      now,
+      now,
+    );
+    for (let i = 1; i <= 3; i++) {
+      const artId = `reset-hidden-${i}`;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, hidden, hidden_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'avoided-feed', ?, ?, 1, ?, ?, ?, ?)`,
+      ).run(
+        artId,
+        `https://example.com/${artId}`,
+        `Hidden ${i}`,
+        now,
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(`reset-hide-${i}`, artId, 'hide', now, '{}');
+    }
+
+    expect(applySettingsMutation('reset_training', 'true').success).toBe(true);
+
+    let capturedBody = '';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      capturedBody = String(init?.body ?? '');
+      return new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.64 } } }),
+        { status: 200 },
+      );
+    });
+
+    expect(await processJevArticle('jev-target')).toEqual({
+      model: 'jev-latest',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('jev-target'),
+    ).toEqual({ jev_score: 0.64 });
+    expect(capturedBody).not.toContain('Avoided Feed');
+    const parsedPayload = JSON.parse(capturedBody) as {
+      state: { reader_profile: Record<string, unknown> };
+    };
+    expect(parsedPayload.state.reader_profile).toEqual({});
+  });
+
+  it('retracts preferred_sources credit when an opened article is marked unread and restores it on undo or reopen', async () => {
+    await insertArticle('unread-candidate-1');
+    await insertArticle('unread-candidate-2');
+    await insertArticle('unread-candidate-3');
+    await insertArticle('unread-candidate-4');
+    await insertArticle('unread-candidate-5');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { refreshRankingAfterGlobalProfileMutation } =
+      await import('#lib/server/ranking-freshness.ts');
+    const { processJevArticle } = await import('./jev');
+    const { recordInteraction } = await import('../interactions');
+    const { applyArticleState, undoArticleState } =
+      await import('../article-state');
+    const db = getDb();
+    const now = Date.now();
+
+    refreshRankingAfterGlobalProfileMutation();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'transient-open-feed',
+      'https://example.com/transient-open.xml',
+      'Transient Open Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'transient-open-story',
+      'transient-open-feed',
+      'https://example.com/transient-story',
+      'Transient Open Story',
+      now,
+      now,
+      now,
+    );
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(
+        async () =>
+          new Response(
+            JSON.stringify({ answers: { would_open: { noul: 0.8 } } }),
+            { status: 200 },
+          ),
+      );
+
+    const preferredSourcesAtCall = (callIndex: number) => {
+      const payload = JSON.parse(
+        String(fetchSpy.mock.calls[callIndex][1]?.body),
+      );
+      return (
+        (
+          payload.state.reader_profile as
+            | {
+                preferred_sources?: Array<{
+                  source: string;
+                  interactions: number;
+                }>;
+              }
+            | undefined
+        )?.preferred_sources ?? []
+      );
+    };
+
+    // 1. Opening credits Transient Open Feed in preferred_sources
+    recordInteraction('transient-open-story', 'open');
+    await processJevArticle('unread-candidate-1');
+    expect(preferredSourcesAtCall(0)).toContainEqual({
+      source: 'Transient Open Feed',
+      interactions: 1,
+    });
+
+    // 2. Marking unread via applyArticleState removes preferred_sources credit
+    const unreadOp = applyArticleState({
+      articleIds: ['transient-open-story'],
+      action: 'unread',
+    });
+    await processJevArticle('unread-candidate-2');
+    expect(preferredSourcesAtCall(1)).not.toContainEqual({
+      source: 'Transient Open Feed',
+      interactions: 1,
+    });
+
+    // 3. Undoing unread restores preferred_sources credit
+    undoArticleState({ operationId: unreadOp.operationId });
+    await processJevArticle('unread-candidate-3');
+    expect(preferredSourcesAtCall(2)).toContainEqual({
+      source: 'Transient Open Feed',
+      interactions: 1,
+    });
+
+    // 4. Marking unread via recordInteraction also removes preferred_sources credit
+    recordInteraction('transient-open-story', 'unread');
+    await processJevArticle('unread-candidate-4');
+    expect(preferredSourcesAtCall(3)).not.toContainEqual({
+      source: 'Transient Open Feed',
+      interactions: 1,
+    });
+
+    // 5. Re-opening restores preferred_sources credit
+    recordInteraction('transient-open-story', 'open');
+    await processJevArticle('unread-candidate-5');
+    expect(preferredSourcesAtCall(4)).toContainEqual({
+      source: 'Transient Open Feed',
+      interactions: 1,
+    });
+  });
+
+  it('retains positive AI preference in reader profile after eight boosts and three rejects', async () => {
+    await insertArticle('asymmetric-ai-candidate');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { updatePreferenceMemoryFromInteraction } =
+      await import('#lib/server/preferences.ts');
+    const { refreshRankingAfterGlobalProfileMutation } =
+      await import('#lib/server/ranking-freshness.ts');
+    const { processJevArticle } = await import('./jev');
+    const db = getDb();
+    const now = Date.now();
+
+    for (let i = 1; i <= 11; i++) {
+      const id = `jev-asym-${i}`;
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'provider-feed',
+        `https://example.com/${id}`,
+        `Story ${i}`,
+        'Summary',
+        'Content',
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        "INSERT INTO article_ai_metadata (id, article_id, summary, topics, entities, content_type, ai_relevance_score, novelty_score, quality_score, likely_user_interest, signals, explanation, analysis_status, processed_at, created_at) VALUES (?, ?, 'Summary', ?, '[]', 'news', 0.8, 0.5, 0.7, 'high', '[]', '', 'ready', ?, ?)",
+      ).run(`meta-${id}`, id, JSON.stringify(['AI']), now, now);
+    }
+
+    for (let i = 1; i <= 8; i++) {
+      updatePreferenceMemoryFromInteraction(`jev-asym-${i}`, 'boost');
+    }
+    for (let i = 9; i <= 11; i++) {
+      updatePreferenceMemoryFromInteraction(`jev-asym-${i}`, 'thumbs_down');
+    }
+
+    refreshRankingAfterGlobalProfileMutation();
+    let sentState: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        state: Record<string, unknown>;
+      };
+      sentState = body.state;
+      return new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.84 } } }),
+        { status: 200 },
+      );
+    });
+
+    expect(await processJevArticle('asymmetric-ai-candidate')).toEqual({
+      model: 'jev-latest',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .pluck()
+        .get('asymmetric-ai-candidate'),
+    ).toBe(0.84);
+    const profile = (
+      sentState as unknown as {
+        reader_profile: {
+          positive_preferences: Array<{
+            type: string;
+            value: string;
+            strength: number;
+            evidence_count: number;
+          }>;
+          negative_preferences?: Array<{
+            type: string;
+            value: string;
+            strength: number;
+            evidence_count: number;
+          }>;
+        };
+      }
+    ).reader_profile;
+
+    const aiPositive = profile.positive_preferences.find(
+      (p) => p.type === 'topic' && p.value === 'ai',
+    );
+    const aiNegative = (profile.negative_preferences ?? []).find(
+      (p) => p.type === 'topic' && p.value === 'ai',
+    );
+    expect(aiPositive).toEqual({
+      type: 'topic',
+      value: 'ai',
+      strength: 1,
+      evidence_count: 8,
+    });
+    expect(aiNegative).toBeUndefined();
+  });
+
+  it('invalidates cached reader profile when undone interaction count or timestamp changes', async () => {
+    await insertArticle('undo-cache-cand-1');
+    await insertArticle('undo-cache-cand-2');
+    await insertArticle('undo-cache-cand-3');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { refreshRankingAfterGlobalProfileMutation } =
+      await import('#lib/server/ranking-freshness.ts');
+    const { processJevArticle } = await import('./jev');
+    const db = getDb();
+    const now = Date.now();
+
+    refreshRankingAfterGlobalProfileMutation();
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+       VALUES ('undo-source-art', 'provider-feed', 'https://example.com/undo-src', 'Go 1.24', ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-undo-1', 'undo-source-art', 'save', ?, '{}')`,
+    ).run(now);
+
+    const sentProfiles: Array<{
+      preferred_sources?: Array<{ source: string; interactions: number }>;
+    }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        state: {
+          reader_profile?: {
+            preferred_sources?: Array<{ source: string; interactions: number }>;
+          };
+        };
+      };
+      sentProfiles.push(body.state.reader_profile ?? {});
+      return new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.7 } } }),
+        { status: 200 },
+      );
+    });
+
+    await processJevArticle('undo-cache-cand-1');
+    expect(sentProfiles[0].preferred_sources).toEqual([
+      { source: 'Provider feed', interactions: 1 },
+    ]);
+
+    // Mark interaction undone in-place without inserting rows or bumping revision
+    db.prepare(
+      "UPDATE user_interactions SET metadata = json_set(metadata, '$.undone_at', ?) WHERE id = 'ui-undo-1'",
+    ).run(now + 100);
+
+    const prepareSpy = vi.spyOn(db, 'prepare');
+    await processJevArticle('undo-cache-cand-2');
+    expect(sentProfiles[1].preferred_sources ?? []).toEqual([]);
+    const scansAfterUndo = prepareSpy.mock.calls.filter(([sql]) =>
+      String(sql).includes('COUNT(DISTINCT a.id) AS interaction_count'),
+    ).length;
+    expect(scansAfterUndo).toBe(2);
+
+    // Updating undone_at timestamp alone also invalidates cache signature
+    db.prepare(
+      "UPDATE user_interactions SET metadata = json_set(metadata, '$.undone_at', ?) WHERE id = 'ui-undo-1'",
+    ).run(now + 500);
+    await processJevArticle('undo-cache-cand-3');
+    const scansAfterTimestampUpdate = prepareSpy.mock.calls.filter(([sql]) =>
+      String(sql).includes('COUNT(DISTINCT a.id) AS interaction_count'),
+    ).length;
+    expect(scansAfterTimestampUpdate).toBe(4);
   });
 });

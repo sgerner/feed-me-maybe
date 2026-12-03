@@ -84,4 +84,127 @@ describe('offline article visibility', () => {
       mutationDedupeKey('article-1', 'unread'),
     );
   });
+
+  it('clears automatic open hiding on unread while preserving model, manual, rejected, and cleared hides', () => {
+    const openHidden = {
+      id: 'open-hidden',
+      url: 'https://example.com/open-hidden',
+      title: 'Open hidden story',
+      read: true,
+      hidden: true,
+      thumbs_up: false,
+      thumbs_down: false,
+      cleared_at: null,
+      hide_reason: 'hide_on_open' as const,
+    };
+    const unreadOpen = applyMutationToArticle(openHidden, 'unread');
+    expect(unreadOpen).toMatchObject({
+      read: false,
+      hidden: false,
+      hide_reason: null,
+    });
+    expect(matchesOfflineVisibility(unreadOpen)).toBe(true);
+
+    // Explicit offline hide before unread switches provenance to manual_hide and preserves hidden: true
+    const explicitlyHidden = applyMutationToArticle(openHidden, 'hide');
+    expect(explicitlyHidden).toMatchObject({
+      hidden: true,
+      hide_reason: 'manual_hide',
+    });
+    expect(applyMutationToArticle(explicitlyHidden, 'unread')).toMatchObject({
+      read: false,
+      hidden: true,
+      hide_reason: 'manual_hide',
+    });
+
+    // Model, manual, rejected, and cleared hides stay hidden when marked unread
+    expect(
+      applyMutationToArticle(
+        {
+          ...openHidden,
+          id: 'model-hidden',
+          hide_reason: 'preference_model',
+        },
+        'unread',
+      ),
+    ).toMatchObject({
+      read: false,
+      hidden: true,
+      hide_reason: 'preference_model',
+    });
+
+    expect(
+      applyMutationToArticle(
+        {
+          ...openHidden,
+          id: 'rejected-hidden',
+          thumbs_down: true,
+          hide_reason: 'rejected',
+        },
+        'unread',
+      ),
+    ).toMatchObject({
+      read: false,
+      hidden: true,
+      thumbs_down: true,
+      hide_reason: 'rejected',
+    });
+
+    expect(
+      applyMutationToArticle(
+        {
+          ...openHidden,
+          id: 'cleared-hidden',
+          cleared_at: 12345,
+          hide_reason: 'cleared',
+        },
+        'unread',
+      ),
+    ).toMatchObject({
+      read: false,
+      hidden: true,
+      cleared_at: 12345,
+      hide_reason: 'cleared',
+    });
+  });
+
+  it('clears hidden on thumbs_up for rejected cached articles while preserving explicit hidden state', () => {
+    expect(
+      applyMutationToArticle(
+        {
+          id: 'rejected-cached',
+          url: 'https://example.com/rejected',
+          title: 'Rejected Story',
+          hidden: true,
+          thumbs_up: false,
+          thumbs_down: true,
+          rejected: true,
+        },
+        'thumbs_up',
+      ),
+    ).toMatchObject({
+      hidden: false,
+      thumbs_up: true,
+      thumbs_down: false,
+      rejected: false,
+    });
+
+    expect(
+      applyMutationToArticle(
+        {
+          id: 'hidden-cached',
+          url: 'https://example.com/hidden',
+          title: 'Hidden Story',
+          hidden: true,
+          thumbs_up: false,
+          thumbs_down: false,
+        },
+        'thumbs_up',
+      ),
+    ).toMatchObject({
+      hidden: true,
+      thumbs_up: true,
+      thumbs_down: false,
+    });
+  });
 });

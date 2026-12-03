@@ -50,6 +50,36 @@ export function calculateCombinedScore(signals: ScoreSignals): number | null {
   return Math.round(clamp(heuristic * 0.6 + aiComposite * 100 * 0.4, 0, 100));
 }
 
+export const AI_COMPOSITE_SQL =
+  'MAX(0.0, MIN(1.0, COALESCE(am.ai_relevance_score, 0) * 0.7 + COALESCE(am.quality_score, 0) * 0.2 + COALESCE(am.novelty_score, 0) * 0.1))';
+
+/**
+ * SQL equivalent of {@link calculateCombinedScore} for single-pass bulk
+ * updates. Callers supply SQL expressions for the heuristic score, Jev score,
+ * whether an `article_ai_metadata` row is `'ready'`, and its `[0, 1]`
+ * composite score.
+ */
+export function buildCombinedScoreSql(signals: {
+  heuristicExpr: string;
+  jevScoreExpr: string;
+  hasAiExpr: string;
+  aiCompositeExpr: string;
+}): string {
+  const clampedHeuristic = `MAX(0.0, MIN(100.0, COALESCE(${signals.heuristicExpr}, 50.0)))`;
+  const jevArticleAi = `(CASE WHEN (${signals.hasAiExpr}) THEN (${signals.aiCompositeExpr}) ELSE 0.5 END)`;
+  return `CASE
+    WHEN (${signals.jevScoreExpr}) IS NOT NULL THEN CAST(ROUND(MAX(0.0, MIN(100.0,
+      (${signals.jevScoreExpr}) * 100.0 * ${JEV_SCORE_WEIGHT} +
+      ${clampedHeuristic} * ${HEURISTIC_SCORE_WEIGHT} +
+      ${jevArticleAi} * 100.0 * ${ARTICLE_AI_SCORE_WEIGHT}
+    ))) AS INTEGER)
+    WHEN (${signals.hasAiExpr}) THEN CAST(ROUND(MAX(0.0, MIN(100.0,
+      ${clampedHeuristic} * 0.6 + (${signals.aiCompositeExpr}) * 100.0 * 0.4
+    ))) AS INTEGER)
+    ELSE NULL
+  END`;
+}
+
 /** Recompute the active ranking score after either model or user-state data changes. */
 export function refreshCombinedScore(articleId: string): number | null {
   const db = getDb();
@@ -98,4 +128,39 @@ export function refreshCombinedScore(articleId: string): number | null {
     articleId,
   );
   return combined;
+}
+
+/**
+ * Clear all cached provider scores and recompute fallback combined scores in
+ * a single set-based pass matching `calculateCombinedScore`.
+ */
+export function clearProviderScoresAndRefreshCombinedScores(): void {
+  const db = getDb();
+  db.prepare(
+    `UPDATE articles
+     SET jev_score = NULL,
+         jev_processed_at = NULL,
+         jev_error = '',
+         combined_score = computed.next_combined_score
+     FROM (
+       SELECT
+         a.rowid AS target_rowid,
+         CASE
+           WHEN am.analysis_status = 'ready' THEN ROUND(
+             MAX(0.0, MIN(100.0,
+               MAX(0.0, MIN(100.0, COALESCE(a.heuristic_score, 50.0))) * 0.6 +
+               MAX(0.0, MIN(1.0,
+                 COALESCE(am.ai_relevance_score, 0.0) * 0.7 +
+                 COALESCE(am.quality_score, 0.0) * 0.2 +
+                 COALESCE(am.novelty_score, 0.0) * 0.1
+               )) * 100.0 * 0.4
+             ))
+           )
+           ELSE NULL
+         END AS next_combined_score
+       FROM articles a
+       LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+     ) AS computed
+     WHERE articles.rowid = computed.target_rowid`,
+  ).run();
 }

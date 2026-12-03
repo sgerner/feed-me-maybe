@@ -318,5 +318,50 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
       'bm-02',
       'bm-01',
     ]);
+
+    // Verify rejected + feed_id parity across /saved page load, paginated /api/articles?saved=1, and id lookup
+    db.prepare('UPDATE articles SET rejected = 1 WHERE id IN (?, ?)').run(
+      'bm-30',
+      'bm-05',
+    );
+    const savedInitial = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<Record<string, unknown>>;
+    };
+    expect(savedInitial.articles.find((a) => a.id === 'bm-30')).toMatchObject({
+      id: 'bm-30',
+      feed_id: 'feed-paused',
+      rejected: 1,
+    });
+
+    const savedPage2AfterRejectRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: page2Url,
+    } as never);
+    const savedPage2AfterReject = (await savedPage2AfterRejectRes.json()) as {
+      articles: Array<Record<string, unknown>>;
+    };
+    expect(savedPage2AfterReject.articles[0]).toMatchObject({
+      id: 'bm-05',
+      feed_id: 'feed-active',
+      rejected: 1,
+    });
+
+    const savedByIdRes = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/api/articles?saved=1&id=bm-05'),
+    } as never);
+    const savedById = (await savedByIdRes.json()) as {
+      articles: Array<Record<string, unknown>>;
+    };
+    expect(savedById.articles).toEqual([
+      expect.objectContaining({
+        id: 'bm-05',
+        feed_id: 'feed-active',
+        rejected: 1,
+      }),
+    ]);
   });
 });
