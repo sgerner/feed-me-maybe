@@ -101,6 +101,7 @@ export function recordInteraction(
       // Repeated clicks on an already active reaction should not multiply
       // preference evidence. A different reaction still replaces the current
       // state through the normal path below.
+      let wasAlreadyThumbsUp = false;
       if (type === 'thumbs_up' || type === 'thumbs_down' || type === 'boost') {
         const current = db
           .prepare(
@@ -114,6 +115,7 @@ export function recordInteraction(
               hidden: number;
             }
           | undefined;
+        wasAlreadyThumbsUp = current?.thumbs_up === 1;
         if (
           (type === 'thumbs_up' &&
             current?.thumbs_up === 1 &&
@@ -232,14 +234,18 @@ export function recordInteraction(
               '{"boost":true}',
             );
           }
-          pendingWebhook = 'article.thumbs_up';
+          if (!wasAlreadyThumbsUp) {
+            pendingWebhook = 'article.thumbs_up';
+          }
           break;
         }
         case 'thumbs_up': {
           db.prepare(
             'UPDATE articles SET thumbs_up = 1, thumbs_down = 0, rejected = 0, rejected_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
           ).run(now, articleId);
-          pendingWebhook = 'article.thumbs_up';
+          if (!wasAlreadyThumbsUp) {
+            pendingWebhook = 'article.thumbs_up';
+          }
           break;
         }
         case 'unthumbs_up':
@@ -254,11 +260,13 @@ export function recordInteraction(
           break;
         case 'open': {
           // Open implies read
-          db.prepare(
-            'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 0',
-          ).run(now, now, articleId);
+          const updated = db
+            .prepare(
+              'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 0',
+            )
+            .run(now, now, articleId);
 
-          if (firstOpen) pendingWebhook = 'article.read';
+          if (firstOpen && updated.changes > 0) pendingWebhook = 'article.read';
 
           // Handle "Hide on Open" global setting
           const hideSetting = db

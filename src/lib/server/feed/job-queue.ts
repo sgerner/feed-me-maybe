@@ -1,8 +1,14 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
+import {
+  DEFAULT_MAX_RETRY_DELAY_MS,
+  ProviderHttpError,
+} from '#lib/server/ai/provider-error.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
-import { SafeFetchError } from '#lib/server/network.ts';
+import {
+  isPermanentSafeFetchError,
+  SafeFetchError,
+} from '#lib/server/network.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
@@ -40,7 +46,7 @@ export const AI_PROCESS_LEASE_MS = 5 * 60 * 1000;
 export const JEV_PROCESS_LEASE_MS = 5 * 60 * 1000;
 export const WEBHOOK_DELIVER_LEASE_MS = 2 * 60 * 1000;
 export const DEFAULT_RETRY_BASE_MS = 30 * 1000;
-export const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
+export const MAX_RETRY_DELAY_MS = DEFAULT_MAX_RETRY_DELAY_MS;
 const FAILED_JEV_BACKFILL_COOLDOWN_MS = MAX_RETRY_DELAY_MS;
 
 export type JobStatus = 'queued' | 'processing' | 'completed' | 'failed';
@@ -54,6 +60,8 @@ export type FeedFetchJobPayload = {
 export type ArticleCrawlJobPayload = {
   articleId: string;
   feedId?: string;
+  force?: boolean;
+  interactive?: boolean;
 };
 
 export type AiProcessJobPayload = {
@@ -146,6 +154,24 @@ export type RunJobsResult = {
   retried: number;
   failed: number;
   recovered: RecoveryResult;
+};
+
+type DbConnection = ReturnType<typeof getDb>;
+
+type QueuedJobInsertOptions = {
+  id?: string;
+  type: string;
+  payload: JobPayload;
+  maxAttempts: number;
+  scheduledAt?: number | null;
+  now: number;
+};
+
+type ArticleVisibility = {
+  feedId: string;
+  jevScore: number | null;
+  feedFetchFullText: boolean;
+  isVisible: boolean;
 };
 
 function parseJsonObject(
@@ -262,8 +288,8 @@ function readActiveJobByStatus(
       `
         SELECT * FROM jobs
         WHERE type = ?
-          AND status = ?
           AND status IN ('queued', 'processing')
+          AND status = ?
           AND CASE WHEN json_valid(payload) = 1
                    THEN json_extract(payload, '${payloadPath}') END = ?
         ORDER BY created_at ASC, id ASC
@@ -307,10 +333,67 @@ function leaseMsForJobType(type: string): number {
   return FEED_FETCH_LEASE_MS;
 }
 
-function getPayloadId(row: RawJobRow, key: string): string | null {
-  const payload = parseJsonObject(row.payload);
-  const value = payload[key];
-  return typeof value === 'string' && value ? value : null;
+function getFeedFetchPayloadId(
+  type: string,
+  payload: JobPayload | Record<string, unknown>,
+): string | null {
+  const feedId = (payload as Record<string, unknown>).feedId;
+  return type === FEED_FETCH_JOB_TYPE && typeof feedId === 'string' && feedId
+    ? feedId
+    : null;
+}
+
+function getWebhookDeliveryPayloadId(
+  type: string,
+  payload: JobPayload | Record<string, unknown>,
+): string {
+  if (type !== WEBHOOK_DELIVER_JOB_TYPE) return '';
+  const deliveryId = (payload as Record<string, unknown>).deliveryId;
+  return typeof deliveryId === 'string' && deliveryId ? deliveryId : '';
+}
+
+function isAiCooldownJobType(type: string): boolean {
+  return type === AI_PROCESS_JOB_TYPE || type === JEV_PROCESS_JOB_TYPE;
+}
+
+function clampQueuedJobSchedules(
+  db: ReturnType<typeof getDb>,
+  now: number,
+): void {
+  const maxRetryAt = now + MAX_RETRY_DELAY_MS;
+  db.prepare(
+    `
+      UPDATE jobs
+      SET scheduled_at = CASE
+            WHEN scheduled_at > ? THEN ?
+            ELSE scheduled_at
+          END,
+          result = CASE
+            WHEN json_valid(result) = 1
+              AND CAST(json_extract(result, '$.retryAt') AS INTEGER) > ?
+            THEN json_set(result, '$.retryAt', ?)
+            ELSE result
+          END
+      WHERE status = 'queued'
+        AND type IN (?, ?)
+        AND (
+          scheduled_at > ?
+          OR (
+            json_valid(result) = 1
+            AND CAST(json_extract(result, '$.retryAt') AS INTEGER) > ?
+          )
+        )
+    `,
+  ).run(
+    maxRetryAt,
+    maxRetryAt,
+    maxRetryAt,
+    maxRetryAt,
+    AI_PROCESS_JOB_TYPE,
+    JEV_PROCESS_JOB_TYPE,
+    maxRetryAt,
+    maxRetryAt,
+  );
 }
 
 function parseRetryAt(value: unknown): number | undefined {
@@ -340,6 +423,572 @@ function isSupersedingFeedPayload(
   return supersede === true || supersede === 1;
 }
 
+function markJobCompleted(
+  db: DbConnection,
+  jobId: string,
+  expectedStatus: 'queued' | 'processing',
+  result: Record<string, unknown>,
+  now: number,
+  options: {
+    attempts?: number;
+    guardAttempt?: {
+      attempts: number;
+      startedAt: number | null;
+      exactStartedAt?: boolean;
+    };
+  } = {},
+): boolean {
+  const serializedResult = JSON.stringify(result);
+  if (expectedStatus === 'processing' && options.guardAttempt) {
+    const {
+      attempts,
+      startedAt,
+      exactStartedAt = false,
+    } = options.guardAttempt;
+    const updateResult = db
+      .prepare(
+        `
+          UPDATE jobs
+          SET status = 'completed',
+              attempts = COALESCE(?, attempts),
+              result = ?,
+              error_message = '',
+              completed_at = ?,
+              started_at = NULL,
+              scheduled_at = NULL
+          WHERE id = ?
+            AND status = 'processing'
+            AND attempts = ?
+            AND (? = 0 AND ? IS NULL OR started_at IS ?)
+        `,
+      )
+      .run(
+        options.attempts ?? null,
+        serializedResult,
+        now,
+        jobId,
+        attempts,
+        exactStartedAt ? 1 : 0,
+        startedAt,
+        startedAt,
+      );
+    return updateResult.changes === 1;
+  }
+
+  const updateResult = db
+    .prepare(
+      `
+        UPDATE jobs
+        SET status = 'completed',
+            attempts = COALESCE(?, attempts),
+            result = ?,
+            error_message = '',
+            completed_at = ?,
+            started_at = NULL,
+            scheduled_at = NULL
+        WHERE id = ? AND status = ?
+      `,
+    )
+    .run(
+      options.attempts ?? null,
+      serializedResult,
+      now,
+      jobId,
+      expectedStatus,
+    );
+  return updateResult.changes === 1;
+}
+
+function settleProcessingJobOutcome(
+  db: DbConnection,
+  options: {
+    id: string;
+    type: string;
+    attempts: number;
+    expectedAttempts: number;
+    expectedStartedAt: number | null;
+    exactStartedAt?: boolean;
+    leaseToken?: symbol;
+    maxAttempts: number;
+    payload: JobPayload | Record<string, unknown>;
+    exhausted: boolean;
+    message: string;
+    now: number;
+    scheduleFloor: number;
+    coalescedScheduleFloor?: (mergedAttempts: number) => number;
+    retryAt?: number;
+    requeueResult?: Record<string, unknown>;
+    webhookMeta?: {
+      hasResponseMeta: boolean;
+      responseStatus: number | null;
+      durationMs: number | null;
+    };
+  },
+): 'retried' | 'superseded' | 'failed' | 'stale' {
+  const {
+    id,
+    type,
+    attempts,
+    expectedAttempts,
+    expectedStartedAt,
+    exactStartedAt = false,
+    leaseToken,
+    maxAttempts,
+    payload,
+    exhausted,
+    message,
+    now,
+    scheduleFloor,
+    coalescedScheduleFloor,
+    retryAt,
+    requeueResult,
+    webhookMeta,
+  } = options;
+  const exactGuardFlag = exactStartedAt ? 1 : 0;
+  const releaseToken = () => {
+    if (leaseToken !== undefined) {
+      releaseJobLeaseToken({ id, leaseToken });
+    } else {
+      activeJobLeaseTokens.delete(id);
+    }
+  };
+  const feedId = getFeedFetchPayloadId(type, payload);
+  const webhookDeliveryId = getWebhookDeliveryPayloadId(type, payload);
+
+  const queuedSuccessors = feedId
+    ? (
+        db
+          .prepare(
+            `
+              SELECT * FROM jobs
+              WHERE type = ?
+                AND status IN ('queued', 'processing')
+                AND status = 'queued'
+                AND id != ?
+                AND CASE WHEN json_valid(payload) = 1
+                         THEN json_extract(payload, '$.feedId') END = ?
+              ORDER BY created_at ASC, id ASC
+            `,
+          )
+          .all(FEED_FETCH_JOB_TYPE, id, feedId) as RawJobRow[]
+      ).map(toJobRecord)
+    : [];
+
+  const supersedingSuccessors = queuedSuccessors.filter((candidate) =>
+    isSupersedingFeedPayload(candidate.payload),
+  );
+  const nonSupersedingSuccessors = queuedSuccessors.filter(
+    (candidate) => !isSupersedingFeedPayload(candidate.payload),
+  );
+
+  if (exhausted) {
+    const failedUpdate = db
+      .prepare(
+        `
+          UPDATE jobs
+          SET status = 'failed',
+              attempts = ?,
+              error_message = ?,
+              completed_at = ?,
+              started_at = NULL
+          WHERE id = ?
+            AND status = 'processing'
+            AND attempts = ?
+            AND (? = 0 AND ? IS NULL OR started_at IS ?)
+        `,
+      )
+      .run(
+        attempts,
+        message,
+        now,
+        id,
+        expectedAttempts,
+        exactGuardFlag,
+        expectedStartedAt,
+        expectedStartedAt,
+      );
+    if (failedUpdate.changes !== 1) {
+      return 'stale';
+    }
+    releaseToken();
+
+    for (const duplicate of nonSupersedingSuccessors) {
+      db.prepare(
+        `
+          UPDATE jobs
+          SET status = 'failed',
+              attempts = MAX(attempts, ?),
+              error_message = ?,
+              completed_at = ?,
+              started_at = NULL,
+              scheduled_at = NULL
+          WHERE id = ? AND status = 'queued'
+        `,
+      ).run(attempts, message, now, duplicate.id);
+    }
+
+    if (webhookDeliveryId) {
+      if (webhookMeta?.hasResponseMeta) {
+        db.prepare(
+          `
+            UPDATE webhook_deliveries
+            SET status = 'failed',
+                attempts = ?,
+                response_status = ?,
+                duration_ms = COALESCE(?, duration_ms),
+                error_message = ?,
+                next_retry_at = NULL,
+                completed_at = MAX(COALESCE(completed_at, 0), ?),
+                updated_at = MAX(updated_at, ?)
+            WHERE id = ?
+              AND (job_id IS NULL OR job_id = ?)
+              AND (
+                status IN ('queued', 'retrying')
+                OR (status = 'processing' AND attempts = ?)
+              )
+          `,
+        ).run(
+          attempts,
+          webhookMeta.responseStatus,
+          webhookMeta.durationMs,
+          message,
+          now,
+          now,
+          webhookDeliveryId,
+          id,
+          expectedAttempts,
+        );
+      } else {
+        db.prepare(
+          `
+            UPDATE webhook_deliveries
+            SET status = 'failed',
+                attempts = ?,
+                error_message = ?,
+                next_retry_at = NULL,
+                completed_at = MAX(COALESCE(completed_at, 0), ?),
+                updated_at = MAX(updated_at, ?)
+            WHERE id = ?
+              AND (job_id IS NULL OR job_id = ?)
+              AND (
+                status IN ('queued', 'retrying')
+                OR (status = 'processing' AND attempts = ?)
+              )
+          `,
+        ).run(
+          attempts,
+          message,
+          now,
+          now,
+          webhookDeliveryId,
+          id,
+          expectedAttempts,
+        );
+      }
+    }
+    return 'failed';
+  }
+
+  if (supersedingSuccessors.length > 0) {
+    const supersededResult = { supersededBy: supersedingSuccessors[0].id };
+    const completedProcessing = markJobCompleted(
+      db,
+      id,
+      'processing',
+      supersededResult,
+      now,
+      {
+        attempts,
+        guardAttempt: {
+          attempts: expectedAttempts,
+          startedAt: expectedStartedAt,
+          exactStartedAt,
+        },
+      },
+    );
+    if (!completedProcessing) {
+      return 'stale';
+    }
+    releaseToken();
+    for (const duplicate of nonSupersedingSuccessors) {
+      markJobCompleted(db, duplicate.id, 'queued', supersededResult, now);
+    }
+    return 'superseded';
+  }
+
+  if (nonSupersedingSuccessors.length > 0) {
+    const [target, ...extraDuplicates] = nonSupersedingSuccessors;
+    const mergedAttempts = Math.max(target.attempts, attempts);
+    const rawMergedRetryAt = mergeRetryAt(target.result.retryAt, retryAt);
+    const mergedRetryAt =
+      rawMergedRetryAt !== undefined ? Math.round(rawMergedRetryAt) : undefined;
+    const mergedScheduledAt = Math.max(
+      coalescedScheduleFloor
+        ? coalescedScheduleFloor(mergedAttempts)
+        : scheduleFloor,
+      target.scheduledAt ?? 0,
+      mergedRetryAt ?? 0,
+    );
+    const mergedPayload =
+      isForcedFeedPayload(payload) || isForcedFeedPayload(target.payload)
+        ? { ...target.payload, force: true }
+        : target.payload;
+    const mergedResult = {
+      ...target.result,
+      ...(mergedRetryAt !== undefined ? { retryAt: mergedRetryAt } : {}),
+    };
+    const coalescedResult = {
+      coalescedInto: target.id,
+      ...(mergedRetryAt !== undefined ? { retryAt: mergedRetryAt } : {}),
+    };
+
+    const coalescedProcessing = markJobCompleted(
+      db,
+      id,
+      'processing',
+      coalescedResult,
+      now,
+      {
+        attempts,
+        guardAttempt: {
+          attempts: expectedAttempts,
+          startedAt: expectedStartedAt,
+          exactStartedAt,
+        },
+      },
+    );
+    if (!coalescedProcessing) {
+      return 'stale';
+    }
+    releaseToken();
+
+    db.prepare(
+      `
+        UPDATE jobs
+        SET attempts = MAX(attempts, ?),
+            max_attempts = MAX(max_attempts, ?),
+            scheduled_at = ?,
+            error_message = ?,
+            payload = ?,
+            result = ?
+        WHERE id = ? AND status = 'queued'
+      `,
+    ).run(
+      attempts,
+      maxAttempts,
+      mergedScheduledAt,
+      message,
+      JSON.stringify(mergedPayload),
+      JSON.stringify(mergedResult),
+      target.id,
+    );
+
+    for (const duplicate of extraDuplicates) {
+      markJobCompleted(db, duplicate.id, 'queued', coalescedResult, now);
+    }
+    return 'retried';
+  }
+
+  const requeuedUpdate =
+    requeueResult !== undefined
+      ? db
+          .prepare(
+            `
+              UPDATE jobs
+              SET status = 'queued',
+                  attempts = ?,
+                  error_message = ?,
+                  scheduled_at = ?,
+                  started_at = NULL,
+                  result = ?
+              WHERE id = ?
+                AND status = 'processing'
+                AND attempts = ?
+                AND (? = 0 AND ? IS NULL OR started_at IS ?)
+            `,
+          )
+          .run(
+            attempts,
+            message,
+            scheduleFloor,
+            JSON.stringify(requeueResult),
+            id,
+            expectedAttempts,
+            exactGuardFlag,
+            expectedStartedAt,
+            expectedStartedAt,
+          )
+      : db
+          .prepare(
+            `
+              UPDATE jobs
+              SET status = 'queued',
+                  attempts = ?,
+                  error_message = ?,
+                  scheduled_at = ?,
+                  started_at = NULL
+              WHERE id = ?
+                AND status = 'processing'
+                AND attempts = ?
+                AND (? = 0 AND ? IS NULL OR started_at IS ?)
+            `,
+          )
+          .run(
+            attempts,
+            message,
+            scheduleFloor,
+            id,
+            expectedAttempts,
+            exactGuardFlag,
+            expectedStartedAt,
+            expectedStartedAt,
+          );
+  if (requeuedUpdate.changes !== 1) {
+    return 'stale';
+  }
+  releaseToken();
+
+  if (webhookDeliveryId) {
+    if (webhookMeta?.hasResponseMeta) {
+      db.prepare(
+        `
+          UPDATE webhook_deliveries
+          SET status = 'retrying',
+              attempts = ?,
+              response_status = ?,
+              duration_ms = COALESCE(?, duration_ms),
+              error_message = ?,
+              next_retry_at = ?,
+              completed_at = NULL,
+              updated_at = MAX(updated_at, ?)
+          WHERE id = ?
+            AND (job_id IS NULL OR job_id = ?)
+            AND (
+              status IN ('queued', 'retrying')
+              OR (status = 'processing' AND attempts = ?)
+            )
+        `,
+      ).run(
+        attempts,
+        webhookMeta.responseStatus,
+        webhookMeta.durationMs,
+        message,
+        scheduleFloor,
+        now,
+        webhookDeliveryId,
+        id,
+        expectedAttempts,
+      );
+    } else {
+      db.prepare(
+        `
+          UPDATE webhook_deliveries
+          SET status = 'retrying',
+              attempts = ?,
+              error_message = ?,
+              next_retry_at = ?,
+              completed_at = NULL,
+              updated_at = MAX(updated_at, ?)
+          WHERE id = ?
+            AND (job_id IS NULL OR job_id = ?)
+            AND (
+              status IN ('queued', 'retrying')
+              OR (status = 'processing' AND attempts = ?)
+            )
+        `,
+      ).run(
+        attempts,
+        message,
+        scheduleFloor,
+        now,
+        webhookDeliveryId,
+        id,
+        expectedAttempts,
+      );
+    }
+  }
+  return 'retried';
+}
+
+function prepareQueuedJobInsert(db: DbConnection) {
+  const stmt = db.prepare(
+    `
+      INSERT INTO jobs (
+        id, type, status, payload, result, error_message, attempts,
+        max_attempts, scheduled_at, created_at
+      ) VALUES (?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)
+    `,
+  );
+  return (options: QueuedJobInsertOptions): string => {
+    const id = options.id ?? crypto.randomUUID();
+    const scheduledAt =
+      options.scheduledAt === undefined ? options.now : options.scheduledAt;
+    stmt.run(
+      id,
+      options.type,
+      JSON.stringify(options.payload),
+      options.maxAttempts,
+      scheduledAt,
+      options.now,
+    );
+    return id;
+  };
+}
+
+function insertQueuedJobRecord(
+  db: DbConnection,
+  options: QueuedJobInsertOptions,
+): JobRecord {
+  const id = prepareQueuedJobInsert(db)(options);
+  return readJob(id) as JobRecord;
+}
+
+function readArticleVisibility(
+  db: DbConnection,
+  articleId: string,
+): ArticleVisibility | null {
+  const row = db
+    .prepare(
+      `
+        SELECT a.feed_id,
+               a.jev_score,
+               a.hidden,
+               a.rejected,
+               a.thumbs_down,
+               a.cleared_at,
+               f.enabled AS feed_enabled,
+               f.fetch_full_text AS feed_fetch_full_text
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        WHERE a.id = ?
+      `,
+    )
+    .get(articleId) as
+    | {
+        feed_id: string;
+        jev_score: number | null;
+        hidden: number | null;
+        rejected: number | null;
+        thumbs_down: number | null;
+        cleared_at: number | null;
+        feed_enabled: number | null;
+        feed_fetch_full_text: number | null;
+      }
+    | undefined;
+  if (!row) return null;
+  return {
+    feedId: row.feed_id,
+    jevScore: row.jev_score ?? null,
+    feedFetchFullText: Boolean(row.feed_fetch_full_text),
+    isVisible:
+      Boolean(row.feed_enabled) &&
+      row.cleared_at == null &&
+      !row.hidden &&
+      !row.rejected &&
+      !row.thumbs_down,
+  };
+}
+
 function recoverProcessingJobsInternal(
   now: number,
   options: { ignoreLease: boolean },
@@ -348,6 +997,7 @@ function recoverProcessingJobsInternal(
   const db = getDb();
   const recovered = db
     .transaction(() => {
+      clampQueuedJobSchedules(db, now);
       const candidates = db
         .prepare(
           `
@@ -380,17 +1030,28 @@ function recoverProcessingJobsInternal(
           : rawAttempts;
         const maxAttempts = Number(job.max_attempts || 0);
         const exhausted = attempts >= maxAttempts;
+        const capRetryAt = isAiCooldownJobType(job.type);
+        const maxRetryAt = now + MAX_RETRY_DELAY_MS;
         const jobResult = parseJsonObject(job.result);
-        const jobRetryAt = parseRetryAt(jobResult.retryAt);
-        const scheduledAt = Math.max(
+        const rawJobRetryAt = parseRetryAt(jobResult.retryAt);
+        const jobRetryAt =
+          rawJobRetryAt !== undefined
+            ? capRetryAt
+              ? Math.min(Math.round(rawJobRetryAt), maxRetryAt)
+              : Math.round(rawJobRetryAt)
+            : undefined;
+        const uncappedScheduledAt = Math.max(
           ignoreLease ? now : now + getRetryDelayMs(attempts),
           jobRetryAt ?? 0,
         );
+        const scheduledAt = capRetryAt
+          ? Math.min(uncappedScheduledAt, maxRetryAt)
+          : uncappedScheduledAt;
         const message = ignoreLease
           ? `Reclaimed interrupted ${job.type} job on startup`
           : `Recovered abandoned ${job.type} job after its lease expired`;
-        const feedId =
-          job.type === FEED_FETCH_JOB_TYPE ? getPayloadId(job, 'feedId') : null;
+        const jobPayload = parseJsonObject(job.payload);
+        const feedId = getFeedFetchPayloadId(job.type, jobPayload);
         if (feedId) {
           feedIds.add(feedId);
           const prevStart = abandonedFeedStarts.get(feedId);
@@ -400,279 +1061,34 @@ function recoverProcessingJobsInternal(
           if (exhausted) exhaustedFeeds.set(feedId, startedAt);
         }
 
-        if (feedId) {
-          const queuedSuccessors = (
-            db
-              .prepare(
-                `
-                SELECT * FROM jobs
-                WHERE type = ?
-                  AND status = 'queued'
-                  AND id != ?
-                  AND CASE WHEN json_valid(payload) = 1
-                           THEN json_extract(payload, '$.feedId') END = ?
-                ORDER BY created_at ASC, id ASC
-              `,
-              )
-              .all(FEED_FETCH_JOB_TYPE, job.id, feedId) as RawJobRow[]
-          ).map(toJobRecord);
-
-          const supersedingSuccessors = queuedSuccessors.filter((candidate) =>
-            isSupersedingFeedPayload(candidate.payload),
-          );
-          const nonSupersedingSuccessors = queuedSuccessors.filter(
-            (candidate) => !isSupersedingFeedPayload(candidate.payload),
-          );
-
-          if (exhausted) {
-            db.prepare(
-              `
-              UPDATE jobs
-              SET status = 'failed', attempts = ?, error_message = ?, completed_at = ?, started_at = NULL
-              WHERE id = ? AND status = 'processing'
-            `,
-            ).run(attempts, message, now, job.id);
-            for (const duplicate of nonSupersedingSuccessors) {
-              db.prepare(
-                `
-                UPDATE jobs
-                SET status = 'failed',
-                    attempts = MAX(attempts, ?),
-                    error_message = ?,
-                    completed_at = ?,
-                    started_at = NULL,
-                    scheduled_at = NULL
-                WHERE id = ? AND status = 'queued'
-              `,
-              ).run(attempts, message, now, duplicate.id);
-            }
-            jobsFailed += 1;
-            continue;
-          }
-
-          if (supersedingSuccessors.length > 0) {
-            supersededFeeds.add(feedId);
-            for (const duplicate of nonSupersedingSuccessors) {
-              db.prepare(
-                `
-                UPDATE jobs
-                SET status = 'completed',
-                    result = ?,
-                    error_message = '',
-                    completed_at = ?,
-                    started_at = NULL,
-                    scheduled_at = NULL
-                WHERE id = ? AND status = 'queued'
-              `,
-              ).run(
-                JSON.stringify({ supersededBy: supersedingSuccessors[0].id }),
-                now,
-                duplicate.id,
-              );
-            }
-            db.prepare(
-              `
-              UPDATE jobs
-              SET status = 'completed',
-                  attempts = ?,
-                  result = ?,
-                  error_message = '',
-                  completed_at = ?,
-                  started_at = NULL,
-                  scheduled_at = NULL
-              WHERE id = ? AND status = 'processing'
-            `,
-            ).run(
-              attempts,
-              JSON.stringify({ supersededBy: supersedingSuccessors[0].id }),
-              now,
-              job.id,
-            );
-            jobsRequeued += 1;
-            continue;
-          }
-
-          if (nonSupersedingSuccessors.length > 0) {
-            const [target, ...extraDuplicates] = nonSupersedingSuccessors;
-            const jobPayload = parseJsonObject(job.payload);
-            const mergedAttempts = Math.max(target.attempts, attempts);
-            const mergedRetryAt = mergeRetryAt(
-              target.result.retryAt,
-              jobRetryAt,
-            );
-            const mergedScheduledAt = Math.max(
-              ignoreLease ? now : now + getRetryDelayMs(mergedAttempts),
-              target.scheduledAt ?? 0,
-              mergedRetryAt ?? 0,
-            );
-            const mergedPayload =
-              isForcedFeedPayload(jobPayload) ||
-              isForcedFeedPayload(target.payload)
-                ? { ...target.payload, force: true }
-                : target.payload;
-            const mergedResult = {
-              ...target.result,
-              ...(mergedRetryAt !== undefined
-                ? { retryAt: mergedRetryAt }
-                : {}),
-            };
-
-            db.prepare(
-              `
-              UPDATE jobs
-              SET attempts = MAX(attempts, ?),
-                  max_attempts = MAX(max_attempts, ?),
-                  scheduled_at = ?,
-                  error_message = ?,
-                  payload = ?,
-                  result = ?
-              WHERE id = ? AND status = 'queued'
-            `,
-            ).run(
-              attempts,
-              maxAttempts,
-              mergedScheduledAt,
-              message,
-              JSON.stringify(mergedPayload),
-              JSON.stringify(mergedResult),
-              target.id,
-            );
-
-            for (const duplicate of extraDuplicates) {
-              db.prepare(
-                `
-                UPDATE jobs
-                SET status = 'completed',
-                    result = ?,
-                    error_message = '',
-                    completed_at = ?,
-                    started_at = NULL,
-                    scheduled_at = NULL
-                WHERE id = ? AND status = 'queued'
-              `,
-              ).run(
-                JSON.stringify({
-                  coalescedInto: target.id,
-                  ...(mergedRetryAt !== undefined
-                    ? { retryAt: mergedRetryAt }
-                    : {}),
-                }),
-                now,
-                duplicate.id,
-              );
-            }
-
-            db.prepare(
-              `
-              UPDATE jobs
-              SET status = 'completed',
-                  attempts = ?,
-                  result = ?,
-                  error_message = '',
-                  completed_at = ?,
-                  started_at = NULL,
-                  scheduled_at = NULL
-              WHERE id = ? AND status = 'processing'
-            `,
-            ).run(
-              attempts,
-              JSON.stringify({
-                coalescedInto: target.id,
-                ...(mergedRetryAt !== undefined
-                  ? { retryAt: mergedRetryAt }
-                  : {}),
-              }),
-              now,
-              job.id,
-            );
-            jobsRequeued += 1;
-            continue;
-          }
+        const disposition = settleProcessingJobOutcome(db, {
+          id: job.id,
+          type: job.type,
+          attempts,
+          expectedAttempts: rawAttempts,
+          expectedStartedAt: job.started_at,
+          exactStartedAt: true,
+          maxAttempts,
+          payload: jobPayload,
+          exhausted,
+          message,
+          now,
+          scheduleFloor: scheduledAt,
+          coalescedScheduleFloor: (mergedAttempts) =>
+            ignoreLease ? now : now + getRetryDelayMs(mergedAttempts),
+          retryAt: jobRetryAt,
+          ...(rawJobRetryAt !== undefined && jobRetryAt !== undefined
+            ? { requeueResult: { ...jobResult, retryAt: jobRetryAt } }
+            : {}),
+        });
+        if (disposition === 'stale') {
+          continue;
         }
-
-        if (exhausted) {
-          activeJobLeaseTokens.delete(job.id);
-          const failedUpdate = db
-            .prepare(
-              `
-              UPDATE jobs
-              SET status = 'failed', attempts = ?, error_message = ?, completed_at = ?, started_at = NULL
-              WHERE id = ?
-                AND status = 'processing'
-                AND attempts = ?
-                AND started_at IS ?
-            `,
-            )
-            .run(attempts, message, now, job.id, rawAttempts, job.started_at);
-          if (failedUpdate.changes !== 1) continue;
-          if (job.type === WEBHOOK_DELIVER_JOB_TYPE) {
-            const deliveryId = getPayloadId(job, 'deliveryId');
-            if (deliveryId) {
-              db.prepare(
-                `
-                UPDATE webhook_deliveries
-                SET status = 'failed', attempts = ?, error_message = ?, next_retry_at = NULL,
-                    completed_at = ?, updated_at = ?
-                WHERE id = ?
-                  AND (job_id IS NULL OR job_id = ?)
-                  AND (status IN ('queued', 'retrying') OR (status = 'processing' AND attempts = ?))
-              `,
-              ).run(
-                attempts,
-                message,
-                now,
-                now,
-                deliveryId,
-                job.id,
-                rawAttempts,
-              );
-            }
-          }
+        if (disposition === 'failed') {
           jobsFailed += 1;
         } else {
-          activeJobLeaseTokens.delete(job.id);
-          const requeuedUpdate = db
-            .prepare(
-              `
-              UPDATE jobs
-              SET status = 'queued', attempts = ?, error_message = ?, scheduled_at = ?, started_at = NULL
-              WHERE id = ?
-                AND status = 'processing'
-                AND attempts = ?
-                AND started_at IS ?
-            `,
-            )
-            .run(
-              attempts,
-              message,
-              scheduledAt,
-              job.id,
-              rawAttempts,
-              job.started_at,
-            );
-          if (requeuedUpdate.changes !== 1) continue;
-          if (job.type === WEBHOOK_DELIVER_JOB_TYPE) {
-            const deliveryId = getPayloadId(job, 'deliveryId');
-            if (deliveryId) {
-              db.prepare(
-                `
-                UPDATE webhook_deliveries
-                SET status = 'retrying', attempts = ?, error_message = ?, next_retry_at = ?,
-                    completed_at = NULL, updated_at = ?
-                WHERE id = ?
-                  AND (job_id IS NULL OR job_id = ?)
-                  AND (status IN ('queued', 'retrying') OR (status = 'processing' AND attempts = ?))
-              `,
-              ).run(
-                attempts,
-                message,
-                scheduledAt,
-                now,
-                deliveryId,
-                job.id,
-                rawAttempts,
-              );
-            }
+          if (disposition === 'superseded' && feedId) {
+            supersededFeeds.add(feedId);
           }
           jobsRequeued += 1;
         }
@@ -898,17 +1314,31 @@ function enqueueJob(
   const db = getDb();
   const now = options.now ?? Date.now();
   const maxAttempts = options.maxAttempts ?? 3;
+  const capSchedule = isAiCooldownJobType(type);
+  const maxScheduledAt = now + MAX_RETRY_DELAY_MS;
   const scheduledAt =
-    options.scheduledAt === undefined ? now : options.scheduledAt;
+    options.scheduledAt === undefined
+      ? now
+      : options.scheduledAt === null
+        ? null
+        : capSchedule
+          ? Math.min(options.scheduledAt, maxScheduledAt)
+          : options.scheduledAt;
 
   const enqueueTx = db.transaction(() => {
     const feedPayload =
       type === FEED_FETCH_JOB_TYPE
         ? (payload as FeedFetchJobPayload)
         : undefined;
+    const crawlPayload =
+      type === ARTICLE_CRAWL_JOB_TYPE
+        ? (payload as ArticleCrawlJobPayload)
+        : undefined;
     const forceRefresh = feedPayload?.force === true;
     const supersedeProcessing = feedPayload?.supersedeProcessing === true;
     const explicitJevRefresh = type === JEV_PROCESS_JOB_TYPE;
+    const urgentCrawl =
+      crawlPayload?.interactive === true || crawlPayload?.force === true;
 
     const existingQueued = readActiveJobByStatus(type, key, value, 'queued');
     if (existingQueued) {
@@ -916,25 +1346,43 @@ function enqueueJob(
       // transient error, but must still honor an upstream Retry-After deadline.
       if (
         scheduledAt !== null &&
-        (forceRefresh || supersedeProcessing || explicitJevRefresh)
+        (forceRefresh ||
+          supersedeProcessing ||
+          explicitJevRefresh ||
+          urgentCrawl)
       ) {
-        const retryFloor = supersedeProcessing
-          ? 0
-          : (parseRetryAt(existingQueued.result.retryAt) ?? 0);
-        const nextScheduledAt = Math.max(
+        const rawRetryFloor = supersedeProcessing
+          ? undefined
+          : parseRetryAt(existingQueued.result.retryAt);
+        const boundedRetryFloor =
+          rawRetryFloor !== undefined
+            ? capSchedule
+              ? Math.min(Math.round(rawRetryFloor), maxScheduledAt)
+              : Math.round(rawRetryFloor)
+            : undefined;
+        const uncappedNextScheduledAt = Math.max(
           Math.min(existingQueued.scheduledAt ?? scheduledAt, scheduledAt),
-          retryFloor,
+          boundedRetryFloor ?? 0,
         );
+        const nextScheduledAt = capSchedule
+          ? Math.min(uncappedNextScheduledAt, maxScheduledAt)
+          : uncappedNextScheduledAt;
         const nextPayload: Record<string, unknown> = {
           ...existingQueued.payload,
         };
         if (forceRefresh) nextPayload.force = true;
         if (supersedeProcessing) nextPayload.supersedeProcessing = true;
         if (explicitJevRefresh) delete nextPayload.backfill;
+        if (crawlPayload?.force) nextPayload.force = true;
+        if (crawlPayload?.interactive) nextPayload.interactive = true;
         const nextResult: Record<string, unknown> = {
           ...existingQueued.result,
         };
-        if (supersedeProcessing) delete nextResult.retryAt;
+        if (supersedeProcessing) {
+          delete nextResult.retryAt;
+        } else if (boundedRetryFloor !== undefined) {
+          nextResult.retryAt = boundedRetryFloor;
+        }
 
         db.prepare(
           `
@@ -949,6 +1397,34 @@ function enqueueJob(
           nextScheduledAt,
           JSON.stringify(nextPayload),
           JSON.stringify(nextResult),
+          existingQueued.id,
+        );
+      } else if (
+        capSchedule &&
+        ((existingQueued.scheduledAt !== null &&
+          existingQueued.scheduledAt > maxScheduledAt) ||
+          (parseRetryAt(existingQueued.result.retryAt) ?? 0) > maxScheduledAt)
+      ) {
+        db.prepare(
+          `
+            UPDATE jobs
+            SET scheduled_at = CASE
+                  WHEN scheduled_at > ? THEN ?
+                  ELSE scheduled_at
+                END,
+                result = CASE
+                  WHEN json_valid(result) = 1
+                    AND CAST(json_extract(result, '$.retryAt') AS INTEGER) > ?
+                  THEN json_set(result, '$.retryAt', ?)
+                  ELSE result
+                END
+            WHERE id = ? AND status = 'queued'
+          `,
+        ).run(
+          maxScheduledAt,
+          maxScheduledAt,
+          maxScheduledAt,
+          maxScheduledAt,
           existingQueued.id,
         );
       }
@@ -970,16 +1446,13 @@ function enqueueJob(
       }
     }
 
-    const id = crypto.randomUUID();
-    db.prepare(
-      `
-        INSERT INTO jobs (
-          id, type, status, payload, result, error_message, attempts,
-          max_attempts, scheduled_at, created_at
-        ) VALUES (?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)
-      `,
-    ).run(id, type, JSON.stringify(payload), maxAttempts, scheduledAt, now);
-    return readJob(id) as JobRecord;
+    return insertQueuedJobRecord(db, {
+      type,
+      payload,
+      maxAttempts,
+      scheduledAt,
+      now,
+    });
   });
 
   return enqueueTx.immediate();
@@ -1043,30 +1516,16 @@ export function supersedeWebhookDeliveryJobs(
     const deleteQueued = db.prepare(
       "DELETE FROM jobs WHERE id = ? AND status = 'queued'",
     );
-    const completeProcessing = db.prepare(
-      `
-        UPDATE jobs
-        SET status = 'completed',
-            result = ?,
-            error_message = '',
-            completed_at = ?,
-            started_at = NULL,
-            scheduled_at = NULL
-        WHERE id = ? AND status = 'processing'
-      `,
-    );
-    const serializedResult = JSON.stringify({ supersededBy });
+    const supersededResult = { supersededBy };
 
     for (const row of activeRows) {
       activeJobLeaseTokens.delete(row.id);
       if (row.status === 'queued') {
         changes += deleteQueued.run(row.id).changes;
-      } else {
-        changes += completeProcessing.run(
-          serializedResult,
-          now,
-          row.id,
-        ).changes;
+      } else if (
+        markJobCompleted(db, row.id, 'processing', supersededResult, now)
+      ) {
+        changes += 1;
       }
     }
     return changes;
@@ -1096,27 +1555,18 @@ export function enqueueWebhookReplayJob(
   const runEnqueueReplay = (): JobRecord => {
     const id = crypto.randomUUID();
     supersedeWebhookDeliveryJobs({ deliveryId }, { supersededBy: id, now });
-    const payload: WebhookDeliverJobPayload = {
-      deliveryId,
-      webhookId,
-      replay: true,
-    };
-    db.prepare(
-      `
-        INSERT INTO jobs (
-          id, type, status, payload, result, error_message, attempts,
-          max_attempts, scheduled_at, created_at
-        ) VALUES (?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)
-      `,
-    ).run(
+    return insertQueuedJobRecord(db, {
       id,
-      WEBHOOK_DELIVER_JOB_TYPE,
-      JSON.stringify(payload),
+      type: WEBHOOK_DELIVER_JOB_TYPE,
+      payload: {
+        deliveryId,
+        webhookId,
+        replay: true,
+      },
       maxAttempts,
       scheduledAt,
       now,
-    );
-    return readJob(id) as JobRecord;
+    });
   };
 
   return db.inTransaction
@@ -1159,7 +1609,13 @@ export function enqueueWebhookDelivery(
 
 export function enqueueArticleCrawl(
   articleId: string,
-  options: { feedId?: string; now?: number } = {},
+  options: {
+    feedId?: string;
+    now?: number;
+    scheduledAt?: number | null;
+    force?: boolean;
+    interactive?: boolean;
+  } = {},
 ): JobRecord | null {
   const db = getDb();
   const article = db
@@ -1183,23 +1639,31 @@ export function enqueueArticleCrawl(
     | undefined;
   if (
     !article ||
-    !article.feed_enabled ||
-    !article.feed_fetch_full_text ||
     article.cleared_at != null ||
-    article.hidden ||
     article.rejected ||
-    article.thumbs_down
+    article.thumbs_down ||
+    (!options.force &&
+      !options.interactive &&
+      (!article.feed_enabled ||
+        !article.feed_fetch_full_text ||
+        article.hidden))
   ) {
     return null;
   }
 
   return enqueueJob(
     ARTICLE_CRAWL_JOB_TYPE,
-    { articleId, feedId: options.feedId ?? article.feed_id },
+    {
+      articleId,
+      feedId: options.feedId ?? article.feed_id,
+      ...(options.force ? { force: true } : {}),
+      ...(options.interactive ? { interactive: true } : {}),
+    },
     'articleId',
     articleId,
     {
       now: options.now,
+      scheduledAt: options.scheduledAt,
       maxAttempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
     },
   );
@@ -2152,13 +2616,31 @@ export function cancelQueuedWorkForClearedArticles(
   return jobResult.changes + refreshResult.changes;
 }
 
-export function getProviderCooldown(type: string, db = getDb()): number {
+export function getProviderCooldown(
+  type: string,
+  dbOrNow?: ReturnType<typeof getDb> | number,
+  maybeNow?: number,
+): number {
+  const db =
+    typeof dbOrNow === 'number' || dbOrNow === undefined ? getDb() : dbOrNow;
+  const now = typeof dbOrNow === 'number' ? dbOrNow : (maybeNow ?? Date.now());
+  const key = `provider_cooldown_${type}`;
   const row = db
     .prepare(
       'SELECT CAST(value AS INTEGER) AS due FROM app_settings WHERE key = ?',
     )
-    .get(`provider_cooldown_${type}`) as { due: number } | undefined;
-  return row?.due ?? 0;
+    .get(key) as { due: number } | undefined;
+  const due = Number(row?.due ?? 0);
+  if (!Number.isFinite(due) || due <= 0) return 0;
+  const maxDue = now + MAX_RETRY_DELAY_MS;
+  if (due > maxDue) {
+    const updateStmt = db.prepare(
+      'UPDATE app_settings SET value = ?, updated_at = ? WHERE key = ?',
+    ) as { run?: (...args: unknown[]) => unknown } | undefined;
+    updateStmt?.run?.(String(maxDue), now, key);
+    return maxDue;
+  }
+  return due;
 }
 
 export function setProviderCooldown(
@@ -2166,21 +2648,25 @@ export function setProviderCooldown(
   retryAt: number,
   now = Date.now(),
 ): void {
+  if (!Number.isFinite(retryAt) || retryAt <= 0) return;
+  const maxRetryAt = now + MAX_RETRY_DELAY_MS;
+  const boundedRetryAt = Math.min(Math.round(retryAt), maxRetryAt);
   getDb()
     .prepare(
       `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET
-       value = MAX(CAST(app_settings.value AS INTEGER), CAST(excluded.value AS INTEGER)),
+       value = CAST(MIN(MAX(CAST(app_settings.value AS INTEGER), CAST(excluded.value AS INTEGER)), ?) AS TEXT),
        updated_at = excluded.updated_at`,
     )
-    .run(`provider_cooldown_${type}`, String(retryAt), now);
+    .run(`provider_cooldown_${type}`, String(boundedRetryAt), now, maxRetryAt);
 }
 
 export function getNextQueuedJobAt(now = Date.now()): number | null {
   const db = getDb();
+  clampQueuedJobSchedules(db, now);
   const rankingProviderConfigured = isRankingProviderConfigured();
   const aiConfigured = isAiProcessingConfigured();
-  const jevCooldown = getProviderCooldown(JEV_PROCESS_JOB_TYPE, db);
+  const jevCooldown = getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now);
   const row = db
     .prepare(
       `
@@ -2259,7 +2745,7 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
       `,
     )
     .get(
-      getProviderCooldown(AI_PROCESS_JOB_TYPE, db),
+      getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now),
       jevCooldown,
       rankingProviderConfigured ? 1 : 0,
       JEV_PROCESS_JOB_TYPE,
@@ -2435,14 +2921,16 @@ function claimNextJob(
       )
       .get(
         now,
-        allowJev && getProviderCooldown(JEV_PROCESS_JOB_TYPE) <= now ? 1 : 0,
+        allowJev && getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now) <= now
+          ? 1
+          : 0,
         JEV_PROCESS_JOB_TYPE,
         allowFeed ? 1 : 0,
         FEED_FETCH_JOB_TYPE,
         allowCrawl ? 1 : 0,
         ARTICLE_CRAWL_JOB_TYPE,
         allowAi &&
-          getProviderCooldown(AI_PROCESS_JOB_TYPE) <= now &&
+          getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) <= now &&
           isAiProcessingConfigured()
           ? 1
           : 0,
@@ -2520,27 +3008,13 @@ function completeJob(
   if (!isActiveJobAttempt(job, db)) {
     return false;
   }
-  const updateResult = db
-    .prepare(
-      `
-        UPDATE jobs
-        SET status = 'completed', result = ?, error_message = '',
-            completed_at = ?, started_at = NULL, scheduled_at = NULL
-        WHERE id = ?
-          AND status = 'processing'
-          AND attempts = ?
-          AND (? IS NULL OR started_at IS ?)
-      `,
-    )
-    .run(
-      JSON.stringify(result),
-      now,
-      job.id,
-      job.attempts,
-      job.startedAt,
-      job.startedAt,
-    );
-  if (updateResult.changes !== 1) {
+  const completed = markJobCompleted(db, job.id, 'processing', result, now, {
+    guardAttempt: {
+      attempts: job.attempts,
+      startedAt: job.startedAt,
+    },
+  });
+  if (!completed) {
     return false;
   }
   releaseJobLeaseToken(job);
@@ -2584,18 +3058,23 @@ function failOrRetryJob(
       ? error.message
       : String(error || 'Unknown job error');
   const message = redactSecrets(rawMessage);
+  const capRetryAt = isAiCooldownJobType(job.type);
+  const maxRetryAt = now + MAX_RETRY_DELAY_MS;
   const chain = collectErrorChain(error);
   const providerRejection = chain.find(
     (item): item is ProviderHttpError => item instanceof ProviderHttpError,
   );
   if (
-    (job.type === AI_PROCESS_JOB_TYPE || job.type === JEV_PROCESS_JOB_TYPE) &&
+    capRetryAt &&
     providerRejection &&
     [400, 401, 402, 403, 404, 429].includes(providerRejection.status)
   ) {
     setProviderCooldown(
       job.type,
-      Math.max(now + 60_000, providerRejection.retryAt ?? 0),
+      Math.min(
+        Math.max(now + 60_000, providerRejection.retryAt ?? 0),
+        maxRetryAt,
+      ),
       now,
     );
   }
@@ -2611,326 +3090,71 @@ function failOrRetryJob(
     job.attempts >= job.maxAttempts ||
     permanentFlag ||
     Boolean(providerRejection?.permanent) ||
-    (networkError instanceof SafeFetchError &&
-      networkError.code !== 'dns_failure');
-  const webhookDeliveryId =
-    job.type === WEBHOOK_DELIVER_JOB_TYPE
-      ? typeof (job.payload as Record<string, unknown>).deliveryId === 'string'
-        ? ((job.payload as Record<string, unknown>).deliveryId as string)
-        : ''
-      : '';
+    isPermanentSafeFetchError(networkError);
   const errorMeta =
-    error && typeof error === 'object'
-      ? (error as Record<string, unknown>)
-      : null;
+    chain.find((item): item is Record<string, unknown> =>
+      Boolean(item && typeof item === 'object'),
+    ) ?? null;
   const webhookStatus =
     typeof errorMeta?.status === 'number' ? errorMeta.status : null;
   const webhookDurationMs =
     typeof errorMeta?.durationMs === 'number' ? errorMeta.durationMs : null;
 
   const retryAt = providerRejection?.retryAt;
-  const feedRetryAt = error instanceof FeedJobError ? error.retryAt : undefined;
-  const customRetryAt =
-    typeof errorMeta?.retryAt === 'number' ? errorMeta.retryAt : undefined;
-  const effectiveRetryAt = retryAt ?? feedRetryAt ?? customRetryAt;
-  const scheduledAt = Math.max(
+  const feedJobError = chain.find(
+    (item): item is FeedJobError => item instanceof FeedJobError,
+  );
+  const chainRetryAt = chain
+    .map((item) =>
+      item && typeof item === 'object'
+        ? parseRetryAt((item as { retryAt?: unknown }).retryAt)
+        : undefined,
+    )
+    .find((value): value is number => value !== undefined);
+  const rawRetryAt = retryAt ?? feedJobError?.retryAt ?? chainRetryAt;
+  const effectiveRetryAt =
+    rawRetryAt !== undefined && Number.isFinite(rawRetryAt) && rawRetryAt > 0
+      ? capRetryAt
+        ? Math.min(Math.round(rawRetryAt), maxRetryAt)
+        : Math.round(rawRetryAt)
+      : undefined;
+  const uncappedScheduledAt = Math.max(
     now + getRetryDelayMs(job.attempts),
     effectiveRetryAt ?? 0,
   );
+  const scheduledAt = capRetryAt
+    ? Math.min(uncappedScheduledAt, maxRetryAt)
+    : uncappedScheduledAt;
 
   const outcomeTx = db.transaction((): 'retried' | 'failed' | 'superseded' => {
     if (!isActiveJobAttempt(job, db)) {
       return 'superseded';
     }
-    const feedId =
-      job.type === FEED_FETCH_JOB_TYPE &&
-      typeof job.payload.feedId === 'string' &&
-      job.payload.feedId
-        ? job.payload.feedId
-        : null;
-
-    const queuedSuccessors = feedId
-      ? (
-          db
-            .prepare(
-              `
-                SELECT * FROM jobs
-                WHERE type = ?
-                  AND status = 'queued'
-                  AND id != ?
-                  AND CASE WHEN json_valid(payload) = 1
-                           THEN json_extract(payload, '$.feedId') END = ?
-                ORDER BY created_at ASC, id ASC
-              `,
-            )
-            .all(FEED_FETCH_JOB_TYPE, job.id, feedId) as RawJobRow[]
-        ).map(toJobRecord)
-      : [];
-
-    const supersedingSuccessors = queuedSuccessors.filter((candidate) =>
-      isSupersedingFeedPayload(candidate.payload),
-    );
-    const nonSupersedingSuccessors = queuedSuccessors.filter(
-      (candidate) => !isSupersedingFeedPayload(candidate.payload),
-    );
-
-    if (exhausted) {
-      const failedUpdate = db
-        .prepare(
-          `
-            UPDATE jobs
-            SET status = 'failed', error_message = ?, completed_at = ?, started_at = NULL
-            WHERE id = ?
-              AND status = 'processing'
-              AND attempts = ?
-              AND (? IS NULL OR started_at IS ?)
-          `,
-        )
-        .run(message, now, job.id, job.attempts, job.startedAt, job.startedAt);
-      if (failedUpdate.changes !== 1) {
-        return 'superseded';
-      }
-      releaseJobLeaseToken(job);
-
-      for (const duplicate of nonSupersedingSuccessors) {
-        db.prepare(
-          `
-            UPDATE jobs
-            SET status = 'failed',
-                attempts = MAX(attempts, ?),
-                error_message = ?,
-                completed_at = ?,
-                started_at = NULL,
-                scheduled_at = NULL
-            WHERE id = ? AND status = 'queued'
-          `,
-        ).run(job.attempts, message, now, duplicate.id);
-      }
-
-      if (webhookDeliveryId) {
-        db.prepare(
-          `
-            UPDATE webhook_deliveries
-            SET status = 'failed', attempts = ?, response_status = ?,
-                duration_ms = COALESCE(?, duration_ms), error_message = ?,
-                next_retry_at = NULL,
-                completed_at = MAX(COALESCE(completed_at, 0), ?),
-                updated_at = MAX(updated_at, ?)
-            WHERE id = ?
-              AND (job_id IS NULL OR job_id = ?)
-              AND (status IN ('queued', 'retrying') OR (status = 'processing' AND attempts = ?))
-          `,
-        ).run(
-          job.attempts,
-          webhookStatus,
-          webhookDurationMs,
-          message,
-          now,
-          now,
-          webhookDeliveryId,
-          job.id,
-          job.attempts,
-        );
-      }
-      return 'failed';
-    }
-
-    if (supersedingSuccessors.length > 0) {
-      for (const duplicate of nonSupersedingSuccessors) {
-        db.prepare(
-          `
-            UPDATE jobs
-            SET status = 'completed',
-                result = ?,
-                error_message = '',
-                completed_at = ?,
-                started_at = NULL,
-                scheduled_at = NULL
-            WHERE id = ? AND status = 'queued'
-          `,
-        ).run(
-          JSON.stringify({ supersededBy: supersedingSuccessors[0].id }),
-          now,
-          duplicate.id,
-        );
-      }
-      const supersededUpdate = db
-        .prepare(
-          `
-            UPDATE jobs
-            SET status = 'completed',
-                result = ?,
-                error_message = '',
-                completed_at = ?,
-                started_at = NULL,
-                scheduled_at = NULL
-            WHERE id = ?
-              AND status = 'processing'
-              AND attempts = ?
-              AND (? IS NULL OR started_at IS ?)
-          `,
-        )
-        .run(
-          JSON.stringify({ supersededBy: supersedingSuccessors[0].id }),
-          now,
-          job.id,
-          job.attempts,
-          job.startedAt,
-          job.startedAt,
-        );
-      if (supersededUpdate.changes !== 1) {
-        return 'superseded';
-      }
-      releaseJobLeaseToken(job);
-      return 'retried';
-    }
-
-    if (nonSupersedingSuccessors.length > 0) {
-      const [target, ...extraDuplicates] = nonSupersedingSuccessors;
-      const mergedRetryAt = mergeRetryAt(
-        target.result.retryAt,
-        effectiveRetryAt,
-      );
-      const mergedScheduledAt = Math.max(
-        target.scheduledAt ?? 0,
-        scheduledAt,
-        mergedRetryAt ?? 0,
-      );
-      const mergedPayload =
-        isForcedFeedPayload(job.payload) || isForcedFeedPayload(target.payload)
-          ? { ...target.payload, force: true }
-          : target.payload;
-      const mergedResult = {
-        ...target.result,
-        ...(mergedRetryAt !== undefined ? { retryAt: mergedRetryAt } : {}),
-      };
-
-      db.prepare(
-        `
-          UPDATE jobs
-          SET attempts = MAX(attempts, ?),
-              max_attempts = MAX(max_attempts, ?),
-              scheduled_at = ?,
-              error_message = ?,
-              payload = ?,
-              result = ?
-          WHERE id = ? AND status = 'queued'
-        `,
-      ).run(
-        job.attempts,
-        job.maxAttempts,
-        mergedScheduledAt,
-        message,
-        JSON.stringify(mergedPayload),
-        JSON.stringify(mergedResult),
-        target.id,
-      );
-
-      for (const duplicate of extraDuplicates) {
-        db.prepare(
-          `
-            UPDATE jobs
-            SET status = 'completed',
-                result = ?,
-                error_message = '',
-                completed_at = ?,
-                started_at = NULL,
-                scheduled_at = NULL
-            WHERE id = ? AND status = 'queued'
-          `,
-        ).run(
-          JSON.stringify({
-            coalescedInto: target.id,
-            ...(mergedRetryAt !== undefined ? { retryAt: mergedRetryAt } : {}),
-          }),
-          now,
-          duplicate.id,
-        );
-      }
-
-      const coalescedUpdate = db
-        .prepare(
-          `
-            UPDATE jobs
-            SET status = 'completed',
-                result = ?,
-                error_message = '',
-                completed_at = ?,
-                started_at = NULL,
-                scheduled_at = NULL
-            WHERE id = ?
-              AND status = 'processing'
-              AND attempts = ?
-              AND (? IS NULL OR started_at IS ?)
-          `,
-        )
-        .run(
-          JSON.stringify({
-            coalescedInto: target.id,
-            ...(mergedRetryAt !== undefined ? { retryAt: mergedRetryAt } : {}),
-          }),
-          now,
-          job.id,
-          job.attempts,
-          job.startedAt,
-          job.startedAt,
-        );
-      if (coalescedUpdate.changes !== 1) {
-        return 'superseded';
-      }
-      releaseJobLeaseToken(job);
-      return 'retried';
-    }
-
-    const retryUpdate = db
-      .prepare(
-        `
-          UPDATE jobs
-          SET status = 'queued', error_message = ?, scheduled_at = ?, started_at = NULL, result = ?
-          WHERE id = ?
-            AND status = 'processing'
-            AND attempts = ?
-            AND (? IS NULL OR started_at IS ?)
-        `,
-      )
-      .run(
-        message,
-        scheduledAt,
-        JSON.stringify({ retryAt: effectiveRetryAt }),
-        job.id,
-        job.attempts,
-        job.startedAt,
-        job.startedAt,
-      );
-    if (retryUpdate.changes !== 1) {
+    const disposition = settleProcessingJobOutcome(db, {
+      id: job.id,
+      type: job.type,
+      attempts: job.attempts,
+      expectedAttempts: job.attempts,
+      expectedStartedAt: job.startedAt,
+      leaseToken: job.leaseToken,
+      maxAttempts: job.maxAttempts,
+      payload: job.payload,
+      exhausted,
+      message,
+      now,
+      scheduleFloor: scheduledAt,
+      retryAt: effectiveRetryAt,
+      requeueResult: { retryAt: effectiveRetryAt },
+      webhookMeta: {
+        hasResponseMeta: true,
+        responseStatus: webhookStatus,
+        durationMs: webhookDurationMs,
+      },
+    });
+    if (disposition === 'stale') {
       return 'superseded';
     }
-    releaseJobLeaseToken(job);
-    if (webhookDeliveryId) {
-      db.prepare(
-        `
-          UPDATE webhook_deliveries
-          SET status = 'retrying', attempts = ?, response_status = ?,
-              duration_ms = COALESCE(?, duration_ms), error_message = ?,
-              next_retry_at = ?, completed_at = NULL,
-              updated_at = MAX(updated_at, ?)
-          WHERE id = ?
-            AND (job_id IS NULL OR job_id = ?)
-            AND (status IN ('queued', 'retrying') OR (status = 'processing' AND attempts = ?))
-        `,
-      ).run(
-        job.attempts,
-        webhookStatus,
-        webhookDurationMs,
-        message,
-        scheduledAt,
-        now,
-        webhookDeliveryId,
-        job.id,
-        job.attempts,
-      );
-    }
-    return 'retried';
+    return disposition === 'failed' ? 'failed' : 'retried';
   });
 
   return outcomeTx.immediate();
@@ -2976,11 +3200,24 @@ async function executeJob(
     }
     const { crawlAndSaveArticleFullText } =
       await import('#lib/server/feed/article-crawl.ts');
-    const outcome = await crawlAndSaveArticleFullText(articleId, { now });
+    const outcome = await crawlAndSaveArticleFullText(articleId, {
+      ...(payload.interactive === true || payload.interactive === 1
+        ? { interactive: true }
+        : {}),
+      now,
+    });
     if (outcome.status === 'failed') {
+      const retryable =
+        'retryable' in outcome &&
+        (outcome as { retryable?: unknown }).retryable === true;
+      const outcomeRetryAt =
+        'retryAt' in outcome
+          ? parseRetryAt((outcome as { retryAt?: unknown }).retryAt)
+          : undefined;
       throw new FeedJobError(
         outcome.error || 'Failed to extract full text from publisher',
-        true,
+        !retryable,
+        outcomeRetryAt !== undefined ? Math.round(outcomeRetryAt) : undefined,
       );
     }
     return {
@@ -2996,30 +3233,8 @@ async function executeJob(
     const articleId =
       typeof payload.articleId === 'string' ? payload.articleId : '';
     if (!articleId) throw new Error('AI process job is missing articleId');
-    const article = getDb()
-      .prepare(
-        `SELECT a.hidden, a.rejected, a.thumbs_down, a.cleared_at, f.enabled AS feed_enabled
-         FROM articles a
-         JOIN feeds f ON f.id = a.feed_id
-         WHERE a.id = ?`,
-      )
-      .get(articleId) as
-      | {
-          hidden: number;
-          rejected: number;
-          thumbs_down: number;
-          cleared_at: number | null;
-          feed_enabled: number;
-        }
-      | undefined;
-    if (
-      article &&
-      (!article.feed_enabled ||
-        article.cleared_at != null ||
-        article.hidden ||
-        article.rejected ||
-        article.thumbs_down)
-    ) {
+    const article = readArticleVisibility(getDb(), articleId);
+    if (article && !article.isVisible) {
       return { articleId, processed: false, skipped: true };
     }
     const { processArticle } = await import('#lib/server/ai/processor.ts');
@@ -3035,32 +3250,11 @@ async function executeJob(
     const articleId =
       typeof payload.articleId === 'string' ? payload.articleId : '';
     if (!articleId) throw new Error('Jev process job is missing articleId');
-    const article = getDb()
-      .prepare(
-        `SELECT a.jev_score, a.hidden, a.rejected, a.thumbs_down, a.cleared_at, f.enabled AS feed_enabled
-         FROM articles a
-         JOIN feeds f ON f.id = a.feed_id
-         WHERE a.id = ?`,
-      )
-      .get(articleId) as
-      | {
-          jev_score: number | null;
-          hidden: number;
-          rejected: number;
-          thumbs_down: number;
-          cleared_at: number | null;
-          feed_enabled: number;
-        }
-      | undefined;
+    const article = readArticleVisibility(getDb(), articleId);
     if (
-      !article ||
-      !article.feed_enabled ||
-      article.cleared_at != null ||
-      article.hidden ||
-      article.rejected ||
-      article.thumbs_down ||
+      !article?.isVisible ||
       ((payload.backfill === true || payload.feedback === true) &&
-        article.jev_score != null)
+        article.jevScore != null)
     ) {
       return { articleId, processed: false, skipped: true };
     }
@@ -3110,7 +3304,8 @@ export function isClaimableFeedFetchJob(
   now = Date.now(),
 ): boolean {
   if (!jobId) return false;
-  const row = getDb()
+  const db = getDb();
+  const row = db
     .prepare(
       `
         SELECT 1 FROM jobs

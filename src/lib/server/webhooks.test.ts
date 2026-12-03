@@ -1805,4 +1805,337 @@ describe('Webhooks', () => {
       errorLog.mockRestore();
     }
   });
+
+  it('preserves #196 Retry-After deadlines (including >1h delays, decimals, and HTTP-dates) and recovers interrupted retries across restarts', async () => {
+    const db = getDb();
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const hookId = await createWebhook(
+        'Restart & Retry-After Hook',
+        WEBHOOK_URL,
+        ['article.saved'],
+        'restart-retry-secret',
+      );
+
+      // 1. Multi-hour Retry-After (7200s = 2h) must NOT be clamped to the 1h AI cooldown cap,
+      // must survive startup recovery while queued, and must refund Attempt 2 if interrupted mid-retry.
+      let notifyAttempt2Started!: () => void;
+      const attempt2Started = new Promise<void>((resolve) => {
+        notifyAttempt2Started = resolve;
+      });
+      let releaseInterruptedAttempt2!: (res: Response) => void;
+      const seenDeliveryHeaders: string[] = [];
+      let callCount = 0;
+
+      fetchMock.mockImplementation(
+        async (_input: string | URL, init?: RequestInit) => {
+          seenDeliveryHeaders.push(
+            new Headers(init?.headers).get('x-feed-me-maybe-delivery') || '',
+          );
+          callCount += 1;
+          if (callCount === 1) {
+            return new Response('Rate Limited', {
+              status: 429,
+              headers: { 'Retry-After': '7200' },
+            });
+          }
+          if (callCount === 2) {
+            notifyAttempt2Started();
+            return await new Promise<Response>((resolve) => {
+              releaseInterruptedAttempt2 = resolve;
+            });
+          }
+          return new Response('Delivered After Restart', { status: 200 });
+        },
+      );
+
+      const beforeDispatch = Date.now();
+      const dispatched = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: beforeDispatch,
+        payload: {
+          article: {
+            id: 'multi-hour-retry-art',
+            title: 'Two Hour Retry-After Story',
+            url: 'https://example.com/two-hour-retry',
+          },
+        },
+      });
+      const deliveryId = dispatched.deliveryIds[0]!;
+      const twoHoursMs = 7_200 * 1_000;
+
+      const after429 = db
+        .prepare(
+          'SELECT job_id, status, attempts, response_status, next_retry_at FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(deliveryId) as {
+        job_id: string;
+        status: string;
+        attempts: number;
+        response_status: number;
+        next_retry_at: number;
+      };
+      expect(after429).toMatchObject({
+        status: 'retrying',
+        attempts: 1,
+        response_status: 429,
+      });
+      // Full 2-hour Retry-After preserved (well above 1-hour AI cooldown cap)
+      expect(after429.next_retry_at).toBeGreaterThanOrEqual(
+        beforeDispatch + twoHoursMs - 1_000,
+      );
+
+      // Process restarts at +30m while the 2-hour retry is queued: scheduled_at / next_retry_at stay intact.
+      expect(
+        reclaimInterruptedProcessingJobs(beforeDispatch + 30 * 60_000)
+          .jobsRequeued,
+      ).toBe(0);
+      await runDueJobs({
+        now: beforeDispatch + 65 * 60_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      expect(callCount).toBe(1);
+
+      // At +2h + 5s, Attempt 2 starts and is interrupted mid-flight by a process restart.
+      const attempt2StartNow = after429.next_retry_at + 5_000;
+      const inFlightAttempt2 = runDueJobs({
+        now: attempt2StartNow,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      await attempt2Started;
+
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(deliveryId),
+      ).toEqual({ status: 'processing', attempts: 2 });
+
+      const restartAt = attempt2StartNow + 2_000;
+      expect(reclaimInterruptedProcessingJobs(restartAt).jobsRequeued).toBe(1);
+
+      const refundedAfterRestart = db
+        .prepare(
+          'SELECT status, attempts, next_retry_at FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(deliveryId) as {
+        status: string;
+        attempts: number;
+        next_retry_at: number;
+      };
+      expect(refundedAfterRestart).toMatchObject({
+        status: 'retrying',
+        attempts: 1,
+      });
+      expect(
+        db
+          .prepare('SELECT status, attempts FROM jobs WHERE id = ?')
+          .get(after429.job_id),
+      ).toEqual({
+        status: 'queued',
+        attempts: 1,
+      });
+
+      // Stale pre-restart Attempt 2 failure settles late and is ignored; post-restart worker delivers Attempt 2 cleanly.
+      releaseInterruptedAttempt2(
+        new Response('Connection Reset', { status: 502 }),
+      );
+      await inFlightAttempt2;
+
+      await runDueJobs({
+        now: refundedAfterRestart.next_retry_at + 1_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status, error_message, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(deliveryId),
+      ).toEqual({
+        status: 'delivered',
+        attempts: 2,
+        response_status: 200,
+        error_message: '',
+        next_retry_at: null,
+      });
+      expect(seenDeliveryHeaders).toEqual([deliveryId, deliveryId, deliveryId]);
+
+      // 2. Verify decimal delay-seconds ('45.5' > 30s attempt-1 backoff floor) and future HTTP-date Retry-After headers.
+      const httpDateTarget = new Date(Date.now() + 90_000);
+      fetchMock
+        .mockResolvedValueOnce(
+          new Response('Slow Down Decimal', {
+            status: 429,
+            headers: { 'Retry-After': '45.5' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response('Slow Down HTTP-Date', {
+            status: 503,
+            headers: { 'Retry-After': httpDateTarget.toUTCString() },
+          }),
+        );
+
+      const decimalStart = Date.now();
+      const decimalDispatch = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: decimalStart,
+        payload: {
+          article: {
+            id: 'decimal-retry-art',
+            title: 'Decimal Retry Story',
+            url: 'https://example.com/decimal-retry',
+          },
+        },
+      });
+      const decimalRetryAt = db
+        .prepare('SELECT next_retry_at FROM webhook_deliveries WHERE id = ?')
+        .pluck()
+        .get(decimalDispatch.deliveryIds[0]!) as number;
+      expect(decimalRetryAt).toBeGreaterThanOrEqual(decimalStart + 45_400);
+      expect(decimalRetryAt).toBeLessThan(decimalStart + 48_000);
+
+      const dateDispatch = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: Date.now(),
+        payload: {
+          article: {
+            id: 'date-retry-art',
+            title: 'HTTP Date Retry Story',
+            url: 'https://example.com/date-retry',
+          },
+        },
+      });
+      const dateRetryAt = db
+        .prepare('SELECT next_retry_at FROM webhook_deliveries WHERE id = ?')
+        .pluck()
+        .get(dateDispatch.deliveryIds[0]!) as number;
+      const truncatedTargetMs =
+        Math.floor(httpDateTarget.getTime() / 1_000) * 1_000;
+      expect(dateRetryAt).toBeGreaterThanOrEqual(truncatedTargetMs);
+      expect(dateRetryAt).toBeLessThanOrEqual(truncatedTargetMs + 2_000);
+
+      deleteWebhook(hookId);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it('deduplicates webhook events by idempotencyKey and avoids duplicate producer events on repeated interactions', async () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('idem-feed', 'https://example.com/idem.xml', 'Idem Feed', now, now);
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, read, saved, thumbs_up, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?)',
+    ).run(
+      'idem-art-1',
+      'idem-feed',
+      'https://example.com/idem-1',
+      'Idempotent Story 1',
+      now,
+      now,
+      now,
+    );
+
+    const hookA = await createWebhook('Idem Hook A', `${WEBHOOK_URL}/a`, [
+      'article.ingested',
+      'article.read',
+      'article.saved',
+      'article.thumbs_up',
+      'article.manual_save',
+    ]);
+    const hookB = await createWebhook('Idem Hook B', `${WEBHOOK_URL}/b`, [
+      'article.ingested',
+    ]);
+
+    // 1. Direct idempotencyKey deduplication across multiple subscribed webhooks
+    const firstIngest = await dispatchWebhookEvent({
+      type: 'article.ingested',
+      idempotencyKey: 'article.ingested:idem-art-1',
+      timestamp: now,
+      payload: {
+        article: {
+          id: 'idem-art-1',
+          title: 'Idempotent Story 1',
+          url: 'https://example.com/idem-1',
+        },
+      },
+    });
+    expect(firstIngest.queued).toBe(2);
+    expect(firstIngest.deliveryIds).toHaveLength(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const duplicateIngest = await dispatchWebhookEvent({
+      type: 'article.ingested',
+      idempotencyKey: 'article.ingested:idem-art-1',
+      timestamp: now + 1_000,
+      payload: {
+        article: {
+          id: 'idem-art-1',
+          title: 'Idempotent Story 1',
+          url: 'https://example.com/idem-1',
+        },
+      },
+    });
+    expect(duplicateIngest.queued).toBe(0);
+    expect(duplicateIngest.deliveryIds).toEqual(firstIngest.deliveryIds);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 2. Producer transition idempotency:
+    // - explicit 'read' followed by 'open' emits article.read only once
+    // - 'thumbs_up' followed by 'boost' emits article.thumbs_up only once
+    // - applyArticleState 'save' replayed with same key or repeated on already-saved article emits article.saved only once
+    fetchMock.mockClear();
+    recordInteraction('idem-art-1', 'read');
+    await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    recordInteraction('idem-art-1', 'open');
+    await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    recordInteraction('idem-art-1', 'thumbs_up');
+    await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    recordInteraction('idem-art-1', 'boost');
+    await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const { applyArticleState } = await import('./article-state');
+    applyArticleState({
+      articleIds: ['idem-art-1'],
+      action: 'save',
+      idempotencyKey: 'state-save-idem-1',
+    });
+    await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Replay same idempotencyKey + repeat save action with a new key on already-saved article
+    applyArticleState({
+      articleIds: ['idem-art-1'],
+      action: 'save',
+      idempotencyKey: 'state-save-idem-1',
+    });
+    applyArticleState({
+      articleIds: ['idem-art-1'],
+      action: 'save',
+      idempotencyKey: 'state-save-idem-2',
+    });
+    await runDueJobs({ types: [WEBHOOK_DELIVER_JOB_TYPE] });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Explicit manual external save (no idempotencyKey) still dispatches on each intentional click
+    await dispatchManualArticleSave('idem-art-1');
+    await dispatchManualArticleSave('idem-art-1');
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    deleteWebhook(hookA);
+    deleteWebhook(hookB);
+  });
 });

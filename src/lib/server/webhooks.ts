@@ -5,7 +5,9 @@ import { decrypt, encrypt } from '#lib/server/ai/crypto.ts';
 import {
   assertPublicNetworkUrl,
   fetchSafe,
+  isPermanentSafeFetchError,
   isPrivateIpAddress,
+  retryAtFromHeader,
   SafeFetchError,
   validatePublicUrl,
 } from '#lib/server/network.ts';
@@ -360,6 +362,7 @@ export type WebhookEvent = {
   type: WebhookEventType;
   timestamp: number;
   payload: any;
+  idempotencyKey?: string;
 };
 
 export type WebhookTestResult = {
@@ -499,24 +502,21 @@ function buildWebhookRequestBody(
   });
 }
 
-function parseRetryAfterHeader(
-  headerValue: string | null,
-  now: number,
-): number | undefined {
-  if (!headerValue) return undefined;
-  const trimmed = headerValue.trim();
-  if (!trimmed) return undefined;
-  if (/^\d+$/.test(trimmed)) {
-    const seconds = Number.parseInt(trimmed, 10);
-    if (Number.isFinite(seconds) && seconds >= 0) {
-      return now + seconds * 1000;
-    }
-  }
-  const parsedDate = Date.parse(trimmed);
-  if (Number.isFinite(parsedDate) && parsedDate > now) {
-    return parsedDate;
-  }
-  return undefined;
+function deriveWebhookDeliveryId(
+  webhookId: string,
+  idempotencyKey: string,
+): string {
+  const bytes = Buffer.from(
+    crypto
+      .createHash('sha256')
+      .update(`webhook-delivery:v1:${webhookId}:${idempotencyKey}`)
+      .digest()
+      .subarray(0, 16),
+  );
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
 function getUnambiguousLegacyWebhookTargets(
@@ -692,6 +692,10 @@ export function enqueueWebhookEvent(
 ): EnqueueWebhookEventResult {
   const db = getDb();
   const now = Date.now();
+  const idempotencyKey =
+    typeof event.idempotencyKey === 'string' && event.idempotencyKey.trim()
+      ? event.idempotencyKey.trim()
+      : null;
   const payloadEvent: WebhookEvent = {
     type: event.type,
     timestamp: event.timestamp || now,
@@ -722,6 +726,9 @@ export function enqueueWebhookEvent(
       }> = [];
       let queued = 0;
 
+      const selectExistingDelivery = db.prepare(
+        'SELECT id FROM webhook_deliveries WHERE id = ? AND webhook_id = ?',
+      );
       const insertQueuedDelivery = db.prepare(
         `INSERT INTO webhook_deliveries (
           id, webhook_id, job_id, event_type, payload, status,
@@ -743,7 +750,16 @@ export function enqueueWebhookEvent(
         if (!parseWebhookEvents(hook.events).includes(payloadEvent.type)) {
           continue;
         }
-        const deliveryId = crypto.randomUUID();
+        const deliveryId = idempotencyKey
+          ? deriveWebhookDeliveryId(hook.id, idempotencyKey)
+          : crypto.randomUUID();
+        if (
+          idempotencyKey &&
+          selectExistingDelivery.get(deliveryId, hook.id) !== undefined
+        ) {
+          deliveryIds.push(deliveryId);
+          continue;
+        }
         const activityAt = nextWebhookActivityTimestamp(db, hook.id, now);
         const unreadableError = getUnreadableCredentialError(hook);
         if (unreadableError) {
@@ -875,7 +891,7 @@ async function sendWebhook(
   } catch (err) {
     const durationMs = Math.max(0, Date.now() - startedAt);
     const permanent =
-      !(err instanceof SafeFetchError) || err.code !== 'dns_failure';
+      !(err instanceof SafeFetchError) || isPermanentSafeFetchError(err);
     throw new WebhookDeliveryError(
       err instanceof Error ? err.message : 'Invalid webhook destination URL',
       { permanent, durationMs },
@@ -920,8 +936,7 @@ async function sendWebhook(
     ));
   } catch (err) {
     const durationMs = Math.max(0, Date.now() - startedAt);
-    const permanent =
-      err instanceof SafeFetchError && err.code !== 'dns_failure';
+    const permanent = isPermanentSafeFetchError(err);
     throw new WebhookDeliveryError(
       err instanceof Error ? err.message : 'Webhook request failed',
       { permanent, durationMs },
@@ -934,7 +949,7 @@ async function sendWebhook(
     const status = response.status;
     const isRetryable = status === 429 || status >= 500;
     const retryAt = isRetryable
-      ? parseRetryAfterHeader(response.headers.get('retry-after'), Date.now())
+      ? retryAtFromHeader(response.headers.get('retry-after'), Date.now())
       : undefined;
     throw new WebhookDeliveryError(
       `HTTP ${status}: ${response.statusText || 'Request failed'}`,

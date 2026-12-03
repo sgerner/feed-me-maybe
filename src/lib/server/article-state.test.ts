@@ -772,6 +772,31 @@ describe('article state foundation', () => {
         ?.hideReason,
     ).toBe('preference_model');
 
+    // Same-millisecond explicit hide over auto-hide breaks ties by rowid DESC and reverts cleanly when undone
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'i-pref-same-ms-hide',
+      'pref-false-positive',
+      'hide',
+      now - 100_000,
+      '{}',
+    );
+    expect(
+      listRecoveryArticles({ reason: 'actionable' }).articles.find(
+        (a) => a.id === 'pref-false-positive',
+      )?.hideReason,
+    ).toBe('manual_hide');
+    db.prepare('UPDATE user_interactions SET metadata = ? WHERE id = ?').run(
+      JSON.stringify({ undone_at: now }),
+      'i-pref-same-ms-hide',
+    );
+    expect(
+      listRecoveryArticles({ reason: 'actionable' }).articles.find(
+        (a) => a.id === 'pref-false-positive',
+      )?.hideReason,
+    ).toBe('preference_model');
+
     // Open-hidden filter paginates all 55 hide_on_open articles cleanly
     const openPage1 = listRecoveryArticles({
       reason: 'hide_on_open',
@@ -783,6 +808,7 @@ describe('article state foundation', () => {
     ).toBe(true);
     expect(openPage1.nextCursor).toBeTruthy();
 
+    // Direct callers omitting includeCounts still receive reasonCounts and feeds
     const openPage2 = listRecoveryArticles({
       reason: 'hide_on_open',
       limit: 50,
@@ -790,6 +816,108 @@ describe('article state foundation', () => {
     });
     expect(openPage2.articles).toHaveLength(5);
     expect(openPage2.nextCursor).toBeNull();
+    expect(openPage2.reasonCounts.hide_on_open).toBe(55);
+    expect(openPage2.feeds.map((f) => f.id)).toEqual(['feed-state']);
+
+    // Cursor requests with includeCounts=0 omit reasonCounts and feeds while returning identical page items
+    const openPage2NoCountsRes = await getStateRecovery({
+      url: new URL(
+        `http://localhost/api/article-state/recovery?reason=hide_on_open&limit=50&includeCounts=0&cursor=${encodeURIComponent(openPage1.nextCursor!)}`,
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(openPage2NoCountsRes.status).toBe(200);
+    const openPage2NoCounts = (await openPage2NoCountsRes.json()) as Record<
+      string,
+      unknown
+    > & {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(openPage2NoCounts.articles.map((a) => a.id)).toEqual(
+      openPage2.articles.map((a) => a.id),
+    );
+    expect(openPage2NoCounts.nextCursor).toBeNull();
+    expect('reasonCounts' in openPage2NoCounts).toBe(false);
+    expect('feeds' in openPage2NoCounts).toBe(false);
+
+    // Multi-page append requests with includeCounts=0 preserve exact cursor ordering and id DESC tie-breaking
+    const tiedTimestamp = now - 500;
+    for (const [id, reasonMeta] of [
+      ['tie-rec-c', '{"auto":true,"reason":"preference_model"}'],
+      ['tie-rec-b', '{"auto":true,"reason":"hide_on_open"}'],
+      ['tie-rec-a', '{}'],
+    ] as const) {
+      db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, hidden, hidden_at, rejected, thumbs_down, rejected_at,
+           fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-state', ?, ?, 1, ?, 0, 0, NULL, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        `Tie ${id}`,
+        tiedTimestamp,
+        tiedTimestamp,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(`i-${id}`, id, 'hide', tiedTimestamp, reasonMeta);
+    }
+
+    for (const reasonFilter of ['actionable', 'all', 'hide_on_open'] as const) {
+      const withCountsIds: string[] = [];
+      const withCountsCursors: Array<string | null> = [];
+      let cursorWithCounts: string | undefined;
+      do {
+        const res = await getStateRecovery({
+          url: new URL(
+            `http://localhost/api/article-state/recovery?reason=${reasonFilter}&limit=2${cursorWithCounts ? `&cursor=${encodeURIComponent(cursorWithCounts)}` : ''}`,
+          ),
+          locals: { sessionId: 'sess' },
+        } as never);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          articles: Array<{ id: string }>;
+          nextCursor: string | null;
+        };
+        withCountsIds.push(...body.articles.map((a) => a.id));
+        withCountsCursors.push(body.nextCursor);
+        cursorWithCounts = body.nextCursor ?? undefined;
+      } while (cursorWithCounts && withCountsCursors.length < 6);
+
+      const appendIds: string[] = [];
+      const appendCursors: Array<string | null> = [];
+      let cursorAppend: string | undefined;
+      let pageIndex = 0;
+      do {
+        const isAppend = pageIndex > 0;
+        const res = await getStateRecovery({
+          url: new URL(
+            `http://localhost/api/article-state/recovery?reason=${reasonFilter}&limit=2${isAppend ? '&includeCounts=0' : ''}${cursorAppend ? `&cursor=${encodeURIComponent(cursorAppend)}` : ''}`,
+          ),
+          locals: { sessionId: 'sess' },
+        } as never);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as Record<string, unknown> & {
+          articles: Array<{ id: string }>;
+          nextCursor: string | null;
+        };
+        if (isAppend) {
+          expect('reasonCounts' in body).toBe(false);
+          expect('feeds' in body).toBe(false);
+        }
+        appendIds.push(...body.articles.map((a) => a.id));
+        appendCursors.push(body.nextCursor);
+        cursorAppend = body.nextCursor ?? undefined;
+        pageIndex += 1;
+      } while (cursorAppend && appendCursors.length < 6);
+
+      expect(appendIds).toEqual(withCountsIds);
+      expect(appendCursors).toEqual(withCountsCursors);
+    }
   });
 
   it('filters recovery by paused feeds and normalized FTS5 search queries with cursor pagination', async () => {
@@ -954,11 +1082,14 @@ describe('article state foundation', () => {
 
     const searchPage2Res = await getStateRecovery({
       url: new URL(
-        `http://localhost/api/article-state/recovery?reason=all&q=neutrino&limit=5&cursor=${encodeURIComponent(searchPage1.nextCursor!)}`,
+        `http://localhost/api/article-state/recovery?reason=all&q=neutrino&limit=5&includeCounts=0&cursor=${encodeURIComponent(searchPage1.nextCursor!)}`,
       ),
       locals: { sessionId: 'sess' },
     } as never);
-    const searchPage2 = (await searchPage2Res.json()) as {
+    const searchPage2 = (await searchPage2Res.json()) as Record<
+      string,
+      unknown
+    > & {
       articles: Array<{ id: string }>;
       nextCursor: string | null;
     };
@@ -967,8 +1098,10 @@ describe('article state foundation', () => {
       'rec-open',
     ]);
     expect(searchPage2.nextCursor).toBeNull();
+    expect('reasonCounts' in searchPage2).toBe(false);
+    expect('feeds' in searchPage2).toBe(false);
 
-    // Search matches author, summary, feed_title, and category
+    // Search matches author, summary, feed_title, and category (with and without includeCounts=0)
     for (const [query, expectedIds] of [
       ['Chandrasekhar', ['rec-author-content']],
       ['magnetosphere', ['rec-author-content']],
@@ -988,6 +1121,21 @@ describe('article state foundation', () => {
       expect(res.status).toBe(200);
       const data = (await res.json()) as { articles: Array<{ id: string }> };
       expect(data.articles.map((a) => a.id)).toEqual(expectedIds);
+
+      const noCountsRes = await getStateRecovery({
+        url: new URL(
+          `http://localhost/api/article-state/recovery?feedId=feed-paused&includeCounts=0&q=${encodeURIComponent(query)}`,
+        ),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(noCountsRes.status).toBe(200);
+      const noCountsData = (await noCountsRes.json()) as Record<
+        string,
+        unknown
+      > & { articles: Array<{ id: string }> };
+      expect(noCountsData.articles.map((a) => a.id)).toEqual(expectedIds);
+      expect('reasonCounts' in noCountsData).toBe(false);
+      expect('feeds' in noCountsData).toBe(false);
     }
 
     // Invalid reason returns 400
@@ -1473,6 +1621,497 @@ describe('article state foundation', () => {
       type: 'article.read',
       payload: { article: expect.objectContaining({ id: readIds[499] }) },
     });
+  });
+
+  it('scopes feed selector counts to active reason and search operators, keeps recovery constrained to hidden/rejected items, and paginates 65 preference_model restores cleanly', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, listRecoveryArticles } =
+      await import('./article-state');
+    const { GET: getStateRecovery } =
+      await import('../../routes/api/article-state/recovery/+server');
+    const { GET: getOfflineArticles } =
+      await import('../../routes/api/offline/articles/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    const insertFeed = db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    );
+    insertFeed.run(
+      'feed-alpha',
+      'https://alpha.example/rss.xml',
+      'Alpha Tech',
+      'Tech',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-open-only',
+      'https://open.example/rss.xml',
+      'Open Only Feed',
+      'Tech',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-culture',
+      'https://culture.example/rss.xml',
+      'Culture Weekly',
+      'Culture',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, categories, published_at, read, saved,
+         hidden, hidden_at, rejected, thumbs_down, rejected_at,
+         fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertInteraction = db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    );
+
+    // Non-hidden unread and saved articles in Tech must NEVER leak into recovery search
+    insertArticle.run(
+      'visible-unread-tech',
+      'feed-alpha',
+      'https://alpha.example/visible-unread',
+      'Visible Unread Tech Story',
+      '["Tech"]',
+      Date.parse('2026-06-01T00:00:00Z'),
+      0,
+      0,
+      0,
+      null,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'visible-saved-tech',
+      'feed-alpha',
+      'https://alpha.example/visible-saved',
+      'Visible Saved Tech Story',
+      '["Tech"]',
+      Date.parse('2026-06-01T00:00:00Z'),
+      0,
+      1,
+      0,
+      null,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+
+    // 65 preference_model items in feed-alpha (Tech)
+    db.transaction(() => {
+      for (let i = 0; i < 65; i += 1) {
+        const id = `alpha-pref-${i.toString().padStart(2, '0')}`;
+        const ts = now - i * 100;
+        insertArticle.run(
+          id,
+          'feed-alpha',
+          `https://alpha.example/${id}`,
+          `Alpha Compiler Note ${i}`,
+          '["Systems"]',
+          Date.parse('2026-05-15T00:00:00Z') - i * 1000,
+          0,
+          i === 0 ? 1 : 0,
+          1,
+          ts,
+          0,
+          0,
+          null,
+          ts,
+          now,
+          now,
+        );
+        insertInteraction.run(
+          `i-${id}`,
+          id,
+          'hide',
+          ts,
+          '{"auto":true,"reason":"preference_model"}',
+        );
+      }
+    })();
+
+    // 3 hide_on_open items in feed-open-only (Tech)
+    for (let i = 0; i < 3; i += 1) {
+      const id = `open-only-${i}`;
+      const ts = now - 10_000 - i * 100;
+      insertArticle.run(
+        id,
+        'feed-open-only',
+        `https://open.example/${id}`,
+        `Opened Tech Brief ${i}`,
+        '["Briefs"]',
+        Date.parse('2026-04-10T00:00:00Z'),
+        1,
+        0,
+        1,
+        ts,
+        0,
+        0,
+        null,
+        ts,
+        now,
+        now,
+      );
+      insertInteraction.run(
+        `i-${id}`,
+        id,
+        'hide',
+        ts,
+        '{"auto":true,"reason":"hide_on_open"}',
+      );
+    }
+
+    // 2 manual_hide items in feed-culture (Culture)
+    for (let i = 0; i < 2; i += 1) {
+      const id = `culture-manual-${i}`;
+      const ts = now - 20_000 - i * 100;
+      insertArticle.run(
+        id,
+        'feed-culture',
+        `https://culture.example/${id}`,
+        `Culture Essay ${i}`,
+        '["Essays"]',
+        Date.parse('2026-03-01T00:00:00Z'),
+        0,
+        0,
+        1,
+        ts,
+        0,
+        0,
+        null,
+        ts,
+        now,
+        now,
+      );
+      insertInteraction.run(`i-${id}`, id, 'hide', ts, '{}');
+    }
+
+    // Feed counts match active reason: feed-open-only shows 0 under actionable and 3 under hide_on_open/all
+    const actionableList = listRecoveryArticles({
+      reason: 'actionable',
+      limit: 50,
+    });
+    expect(actionableList.feeds).toEqual([
+      { id: 'feed-alpha', title: 'Alpha Tech', enabled: true, count: 65 },
+      { id: 'feed-culture', title: 'Culture Weekly', enabled: true, count: 2 },
+      {
+        id: 'feed-open-only',
+        title: 'Open Only Feed',
+        enabled: true,
+        count: 0,
+      },
+    ]);
+
+    const openOnlyUnderActionable = listRecoveryArticles({
+      reason: 'actionable',
+      feedId: 'feed-open-only',
+    });
+    expect(openOnlyUnderActionable.articles).toEqual([]);
+    expect(openOnlyUnderActionable.reasonCounts).toEqual({
+      actionable: 0,
+      all: 3,
+      preference_model: 0,
+      manual_hide: 0,
+      rejected: 0,
+      hide_on_open: 3,
+    });
+
+    // Search operators: category:, feed:, from:, before:, after:, is:unread, is:saved
+    const categoryTech = listRecoveryArticles({
+      reason: 'actionable',
+      q: 'category:Tech',
+      limit: 50,
+    });
+    expect(categoryTech.reasonCounts).toEqual({
+      actionable: 65,
+      all: 68,
+      preference_model: 65,
+      manual_hide: 0,
+      rejected: 0,
+      hide_on_open: 3,
+    });
+    expect(categoryTech.feeds).toEqual([
+      { id: 'feed-alpha', title: 'Alpha Tech', enabled: true, count: 65 },
+      {
+        id: 'feed-open-only',
+        title: 'Open Only Feed',
+        enabled: true,
+        count: 0,
+      },
+    ]);
+
+    const feedAlpha = listRecoveryArticles({
+      reason: 'actionable',
+      q: 'feed:Alpha',
+      limit: 50,
+    });
+    expect(feedAlpha.reasonCounts.actionable).toBe(65);
+    expect(feedAlpha.feeds).toEqual([
+      { id: 'feed-alpha', title: 'Alpha Tech', enabled: true, count: 65 },
+    ]);
+
+    const savedHidden = listRecoveryArticles({
+      reason: 'all',
+      q: 'is:saved',
+    });
+    expect(savedHidden.articles.map((a) => a.id)).toEqual(['alpha-pref-00']);
+
+    const unreadAfterMay = listRecoveryArticles({
+      reason: 'all',
+      q: 'is:unread after:2026-05-01',
+      limit: 100,
+    });
+    expect(unreadAfterMay.articles).toHaveLength(65);
+    expect(
+      unreadAfterMay.articles.some((a) => a.id === 'visible-unread-tech'),
+    ).toBe(false);
+
+    const badOperator = await getStateRecovery({
+      url: new URL('http://localhost/api/article-state/recovery?q=is%3Abogus'),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(badOperator.status).toBe(400);
+
+    // Offline snapshot endpoint preserves hide_reason across savedArticles and recoveryArticles
+    const offlineRes = await getOfflineArticles({
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(offlineRes.status).toBe(200);
+    const offlineJson = (await offlineRes.json()) as {
+      savedArticles: Array<{ id: string; hide_reason: string | null }>;
+      recoveryArticles: Array<{ id: string; hide_reason: string | null }>;
+    };
+    expect(
+      offlineJson.savedArticles.find((a) => a.id === 'alpha-pref-00')
+        ?.hide_reason,
+    ).toBe('preference_model');
+    expect(
+      offlineJson.savedArticles.find((a) => a.id === 'visible-saved-tech')
+        ?.hide_reason,
+    ).toBeNull();
+    expect(
+      offlineJson.recoveryArticles.some(
+        (a) => a.hide_reason === 'preference_model',
+      ),
+    ).toBe(true);
+
+    // Restoring the first 50 of 65 preference_model items allows nextCursor to load the remaining 15
+    const page1 = listRecoveryArticles({
+      reason: 'preference_model',
+      limit: 50,
+    });
+    expect(page1.articles).toHaveLength(50);
+    expect(page1.nextCursor).toBeTruthy();
+
+    applyArticleState({
+      articleIds: page1.articles.map((a) => a.id),
+      action: 'restore',
+    });
+
+    const refilledNoCountsRes = await getStateRecovery({
+      url: new URL(
+        `http://localhost/api/article-state/recovery?reason=preference_model&limit=50&includeCounts=0&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+      ),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(refilledNoCountsRes.status).toBe(200);
+    const refilledNoCounts = (await refilledNoCountsRes.json()) as Record<
+      string,
+      unknown
+    > & {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    const refilled = listRecoveryArticles({
+      reason: 'preference_model',
+      limit: 50,
+      cursor: page1.nextCursor!,
+    });
+    expect(refilled.articles).toHaveLength(15);
+    expect(refilled.nextCursor).toBeNull();
+    expect(refilled.reasonCounts.preference_model).toBe(15);
+    expect(refilledNoCounts.articles.map((a) => a.id)).toEqual(
+      refilled.articles.map((a) => a.id),
+    );
+    expect(refilledNoCounts.nextCursor).toBe(refilled.nextCursor);
+    expect('reasonCounts' in refilledNoCounts).toBe(false);
+    expect('feeds' in refilledNoCounts).toBe(false);
+
+    // Operator + keyword search append pages with includeCounts=0 match includeCounts=1 cursor ordering
+    const operatorWithCountsIds: string[] = [];
+    const operatorWithCountsCursors: Array<string | null> = [];
+    let operatorCursor: string | undefined;
+    do {
+      const page = listRecoveryArticles({
+        reason: 'preference_model',
+        q: 'category:Tech Compiler',
+        limit: 4,
+        cursor: operatorCursor,
+      });
+      operatorWithCountsIds.push(...page.articles.map((a) => a.id));
+      operatorWithCountsCursors.push(page.nextCursor);
+      operatorCursor = page.nextCursor ?? undefined;
+    } while (operatorCursor);
+
+    const operatorAppendIds: string[] = [];
+    const operatorAppendCursors: Array<string | null> = [];
+    let operatorAppendCursor: string | undefined;
+    let operatorPageIdx = 0;
+    do {
+      const res = await getStateRecovery({
+        url: new URL(
+          `http://localhost/api/article-state/recovery?reason=preference_model&q=${encodeURIComponent('category:Tech Compiler')}&limit=4${operatorPageIdx > 0 ? '&includeCounts=0' : ''}${operatorAppendCursor ? `&cursor=${encodeURIComponent(operatorAppendCursor)}` : ''}`,
+        ),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Record<string, unknown> & {
+        articles: Array<{ id: string }>;
+        nextCursor: string | null;
+      };
+      if (operatorPageIdx > 0) {
+        expect('reasonCounts' in body).toBe(false);
+        expect('feeds' in body).toBe(false);
+      }
+      operatorAppendIds.push(...body.articles.map((a) => a.id));
+      operatorAppendCursors.push(body.nextCursor);
+      operatorAppendCursor = body.nextCursor ?? undefined;
+      operatorPageIdx += 1;
+    } while (operatorAppendCursor);
+    expect(operatorAppendIds).toEqual(operatorWithCountsIds);
+    expect(operatorAppendCursors).toEqual(operatorWithCountsCursors);
+
+    // Lightweight cursor pagination with includeCounts: false omits facet counts while returning identical page items
+    const pageWithoutCounts = listRecoveryArticles({
+      reason: 'preference_model',
+      limit: 10,
+      includeCounts: false,
+    });
+    expect(pageWithoutCounts.articles.map((a) => a.id)).toEqual(
+      refilled.articles.slice(0, 10).map((a) => a.id),
+    );
+    expect(pageWithoutCounts.nextCursor).toBeTruthy();
+    expect(pageWithoutCounts.reasonCounts).toBeUndefined();
+    expect(pageWithoutCounts.feeds).toBeUndefined();
+
+    // Zero-count reason short-circuits cleanly while still returning scoped facets
+    const zeroRejectedInOpenFeed = listRecoveryArticles({
+      reason: 'rejected',
+      feedId: 'feed-open-only',
+    });
+    expect(zeroRejectedInOpenFeed.articles).toEqual([]);
+    expect(zeroRejectedInOpenFeed.nextCursor).toBeNull();
+    expect(zeroRejectedInOpenFeed.reasonCounts).toEqual({
+      actionable: 0,
+      all: 3,
+      preference_model: 0,
+      manual_hide: 0,
+      rejected: 0,
+      hide_on_open: 3,
+    });
+
+    // Verify SQLite EXPLAIN QUERY PLAN uses MATERIALIZE classified_query and the new partial B-tree indexes
+    const origPrepare = db.prepare.bind(db);
+    const queryPlans: Array<{ kind: string; details: string[] }> = [];
+    const eqpSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const trimmed = sql.trim();
+      const stmt = origPrepare(sql);
+      if (
+        !trimmed.startsWith('EXPLAIN') &&
+        (trimmed.includes('classified_query') ||
+          trimmed.includes('LIMIT -1 OFFSET 0'))
+      ) {
+        const eqpStmt = origPrepare(`EXPLAIN QUERY PLAN ${sql}`);
+        const kind = trimmed.includes('classified_query') ? 'facets' : 'rows';
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (prop === 'all' || prop === 'get') {
+              return (...args: unknown[]) => {
+                const details = (
+                  eqpStmt.all(...args) as Array<{ detail: string }>
+                ).map((entry) => entry.detail);
+                queryPlans.push({ kind, details });
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }
+      return stmt;
+    }) as typeof db.prepare);
+
+    try {
+      listRecoveryArticles({ reason: 'actionable', limit: 5 });
+      listRecoveryArticles({
+        reason: 'actionable',
+        limit: 5,
+        cursor: pageWithoutCounts.nextCursor!,
+        includeCounts: false,
+      });
+      listRecoveryArticles({
+        reason: 'actionable',
+        feedId: 'feed-alpha',
+        limit: 5,
+        cursor: pageWithoutCounts.nextCursor!,
+        includeCounts: false,
+      });
+    } finally {
+      eqpSpy.mockRestore();
+    }
+
+    const facetPlan = queryPlans.find((entry) => entry.kind === 'facets');
+    expect(facetPlan?.details.join('\n')).toContain(
+      'MATERIALIZE classified_query',
+    );
+    expect(facetPlan?.details.join('\n')).toContain(
+      'idx_articles_recovery_uncleared_order',
+    );
+    expect(facetPlan?.details.join('\n')).toContain(
+      'idx_user_interactions_visibility_manual',
+    );
+    expect(facetPlan?.details.join('\n')).toContain(
+      'idx_user_interactions_visibility_active',
+    );
+
+    const rowPlans = queryPlans.filter((entry) => entry.kind === 'rows');
+    expect(rowPlans).toHaveLength(3);
+    // Global cursor page range-seeks idx_articles_recovery_uncleared_order (<expr><?) with co-routine streaming and no full ORDER BY temp sort
+    expect(rowPlans[1].details.join('\n')).toContain('CO-ROUTINE');
+    expect(rowPlans[1].details.join('\n')).toContain(
+      'SEARCH a USING INDEX idx_articles_recovery_uncleared_order (<expr><?)',
+    );
+    expect(rowPlans[1].details.join('\n')).not.toContain(
+      'USE TEMP B-TREE FOR ORDER BY',
+    );
+    // Feed-scoped cursor page range-seeks idx_articles_feed_recovery_uncleared_order (feed_id=? AND <expr><?) with no full ORDER BY temp sort
+    expect(rowPlans[2].details.join('\n')).toContain('CO-ROUTINE');
+    expect(rowPlans[2].details.join('\n')).toContain(
+      'SEARCH a USING INDEX idx_articles_feed_recovery_uncleared_order (feed_id=? AND <expr><?)',
+    );
+    expect(rowPlans[2].details.join('\n')).not.toContain(
+      'USE TEMP B-TREE FOR ORDER BY',
+    );
   });
 
   it('replays offline save, read, hide, and restore with HTTP 200 after SSR opens and preference_model auto-hides', async () => {

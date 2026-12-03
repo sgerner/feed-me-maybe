@@ -1540,6 +1540,7 @@ export function commitFetchedFeedResult(options: {
       type: 'article.ingested',
       timestamp: Date.now(),
       payload: webhookPayload,
+      idempotencyKey: `article.ingested:${articleId}`,
     }).catch((error) => {
       recordAppError({
         source: 'feed.ingester.webhook',
