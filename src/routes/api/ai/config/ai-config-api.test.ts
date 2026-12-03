@@ -744,4 +744,129 @@ describe('AI configuration API', () => {
       decryptProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
     ).toEqual({ apiKey: 'sk-rotated-during-outage' });
   });
+
+  it('retryFailed preserves current ready metadata despite old failed jobs while recovering upgrade-stale ready rows and interactive hide_on_open articles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const saveCfg = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-retry-test' },
+    });
+    expect(saveCfg.status).toBe(200);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-retry',
+      'https://example.com/retry.xml',
+      'Retry Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, content, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES ('retry-current-ready', 'feed-retry', 'https://example.com/rcr', 'Current Ready', 'Body', 0, 0, ?, ?, ?),
+              ('retry-stale-ready', 'feed-retry', 'https://example.com/rsr', 'Upgrade Stale Ready', 'Full Body', 0, 0, ?, ?, ?),
+              ('retry-ho-failed', 'feed-retry', 'https://example.com/rhf', 'Opened Unanalyzed Failed', 'Full Body', 0, 1, ?, ?, ?),
+              ('retry-exp-hide', 'feed-retry', 'https://example.com/reh', 'Explicit Hide Failed', 'Full Body', 0, 1, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('m-rcr', 'retry-current-ready', 'Up-to-date summary', '["go"]', 0.85, 'ready', ?, ?),
+              ('m-rsr', 'retry-stale-ready', 'Pre-upgrade summary', '["go"]', 0.75, 'ready', ?, ?),
+              ('m-rhf', 'retry-ho-failed', '', '[]', 0, 'failed', NULL, ?),
+              ('m-reh', 'retry-exp-hide', '', '[]', 0, 'failed', NULL, ?)`,
+    ).run(now, now, now - 500, now - 500, now - 100, now - 100);
+
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('i-rhf-open', 'retry-ho-failed', 'open', ?, '{}'),
+              ('i-rhf-hide', 'retry-ho-failed', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}'),
+              ('i-reh-open', 'retry-exp-hide', 'open', ?, '{}'),
+              ('i-reh-hide', 'retry-exp-hide', 'hide', ?, '{}')`,
+    ).run(now - 200, now - 200, now - 200, now - 150);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('fail-rcr', 'ai_process', 'failed', ?, NULL, 3, 3, ?, ?),
+              ('fail-rsr', 'ai_process', 'failed', ?, NULL, 3, 3, ?, ?),
+              ('crawl-rsr', 'article_crawl', 'completed', ?, '{"upgraded":true,"source":"manual","contentLength":900}', 1, 3, ?, ?),
+              ('crawl-rhf', 'article_crawl', 'completed', ?, '{"upgraded":true,"source":"app_open","contentLength":900}', 1, 3, ?, ?),
+              ('crawl-reh', 'article_crawl', 'completed', ?, '{"upgraded":true,"source":"app_open","contentLength":900}', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'retry-current-ready',
+        feedId: 'feed-retry',
+      }),
+      now - 300,
+      now - 400,
+      JSON.stringify({
+        articleId: 'retry-stale-ready',
+        feedId: 'feed-retry',
+      }),
+      now - 50,
+      now - 80,
+      JSON.stringify({
+        articleId: 'retry-stale-ready',
+        feedId: 'feed-retry',
+      }),
+      now - 100,
+      now - 120,
+      JSON.stringify({
+        articleId: 'retry-ho-failed',
+        feedId: 'feed-retry',
+      }),
+      now - 100,
+      now - 120,
+      JSON.stringify({
+        articleId: 'retry-exp-hide',
+        feedId: 'feed-retry',
+      }),
+      now - 100,
+      now - 120,
+    );
+
+    const retryRes = await post({ retryFailed: true });
+    expect(retryRes.status).toBe(200);
+    const payload = (await retryRes.json()) as { queued: number };
+    expect(payload.queued).toBe(2);
+
+    const queued = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') AS article_id, json_extract(payload, '$.interactive') AS interactive FROM jobs WHERE type = 'ai_process' AND status = 'queued' ORDER BY article_id",
+      )
+      .all() as Array<{ article_id: string; interactive: number | null }>;
+    expect(queued).toEqual([
+      { article_id: 'retry-ho-failed', interactive: 1 },
+      { article_id: 'retry-stale-ready', interactive: null },
+    ]);
+
+    // Current ready metadata is untouched; upgrade-stale ready metadata stays 'ready' with processed_at = null
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('retry-current-ready'),
+    ).toEqual({
+      summary: 'Up-to-date summary',
+      analysis_status: 'ready',
+      processed_at: now,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('retry-stale-ready'),
+    ).toEqual({
+      summary: 'Pre-upgrade summary',
+      analysis_status: 'ready',
+      processed_at: null,
+    });
+  });
 });

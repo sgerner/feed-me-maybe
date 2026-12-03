@@ -81,7 +81,8 @@ type ResumeArticleCandidateRow = {
   ai_analysis_status: string | null;
   ai_needs_upgrade_reanalysis: number;
   has_any_crawl_job: number;
-  has_active_or_failed_ai_job: number;
+  has_active_ai_job: number;
+  has_failed_ai_job: number;
   has_completed_jev_job: number;
   has_active_or_blocked_jev_job: number;
 };
@@ -325,10 +326,17 @@ export function reconcileResumedFeeds(
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs ai
                  WHERE ai.type = 'ai_process'
-                   AND ai.status IN ('queued', 'processing', 'failed')
+                   AND ai.status IN ('queued', 'processing')
                    AND CASE WHEN json_valid(ai.payload) = 1
                             THEN json_extract(ai.payload, '$.articleId') END = +a.id
-               ) THEN 1 ELSE 0 END AS has_active_or_failed_ai_job,
+               ) THEN 1 ELSE 0 END AS has_active_ai_job,
+               CASE WHEN am.article_id IS NULL AND EXISTS (
+                 SELECT 1 FROM jobs ai_failed
+                 WHERE ai_failed.type = 'ai_process'
+                   AND ai_failed.status = 'failed'
+                   AND CASE WHEN json_valid(ai_failed.payload) = 1
+                            THEN json_extract(ai_failed.payload, '$.articleId') END = +a.id
+               ) THEN 1 ELSE 0 END AS has_failed_ai_job,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs jev_done
                  WHERE jev_done.type = 'jev_process'
@@ -386,6 +394,14 @@ export function reconcileResumedFeeds(
           analysis_error = '',
           processed_at = NULL
       WHERE article_id = ? AND analysis_status = 'skipped'
+    `,
+  );
+  const markUpgradeReadyAiStale = db.prepare(
+    `
+      UPDATE article_ai_metadata
+      SET analysis_error = '',
+          processed_at = NULL
+      WHERE article_id = ? AND analysis_status = 'ready'
     `,
   );
   const upsertRefreshQueue = db.prepare(
@@ -487,20 +503,25 @@ export function reconcileResumedFeeds(
     }
 
     const feedAiCount = perFeedAiQueued.get(row.feed_id) ?? 0;
+    const needsInitialOrRetryAi =
+      row.ai_article_id === null
+        ? row.has_failed_ai_job === 0
+        : row.ai_analysis_status === 'pending' ||
+          row.ai_analysis_status === 'skipped' ||
+          row.ai_needs_upgrade_reanalysis === 1;
     if (
       aiConfigured &&
       (row.read === 0 || row.saved === 1) &&
       (!isHidden || row.saved === 1) &&
       feedAiCount < MAX_PER_FEED_BACKGROUND_JOBS &&
-      row.has_active_or_failed_ai_job === 0 &&
-      (row.ai_article_id === null ||
-        row.ai_analysis_status === 'pending' ||
-        row.ai_analysis_status === 'skipped' ||
-        row.ai_needs_upgrade_reanalysis === 1) &&
+      row.has_active_ai_job === 0 &&
+      needsInitialOrRetryAi &&
       hasArticleAnalysisText(row.summary, row.content)
     ) {
       if (row.ai_analysis_status === 'skipped') {
         resetSkippedAiMetadata.run(row.id);
+      } else if (row.ai_needs_upgrade_reanalysis === 1) {
+        markUpgradeReadyAiStale.run(row.id);
       }
       insertQueuedJob.run(
         crypto.randomUUID(),

@@ -1586,4 +1586,149 @@ describe('article state foundation', () => {
       payload: { article: expect.objectContaining({ id: readIds[499] }) },
     });
   });
+
+  it('owns AI job cancellation, pending->skipped settlement, ready preservation, and restart across state transitions and undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'state-ai-cfg',
+      'test-provider',
+      'test-model',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+
+    // 1. thumbs_up queues ai_process for an eligible unanalyzed article
+    db.prepare(
+      "UPDATE articles SET content = 'Substantial article body' WHERE id IN ('state-a', 'state-b')",
+    ).run();
+    recordInteraction('state-a', 'thumbs_up');
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'state-a'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued' });
+
+    // 2. Explicit hide cancels queued ai_process and settles pending metadata -> skipped
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-state-a', 'state-a', '', '[]', 0, 'pending', NULL, ?)`,
+    ).run(now);
+    const hideRes = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'hide',
+      idempotencyKey: 'hide-state-a-ai',
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT id FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'state-a' AND status = 'queued'",
+        )
+        .get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('state-a'),
+    ).toEqual({ analysis_status: 'skipped' });
+
+    // 3. Undoing explicit hide restarts skipped AI work automatically
+    undoArticleState(hideRes.operationId);
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'state-a'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued' });
+
+    // 4. Unsaving a hidden ready bookmark that had an upgrade re-analysis job cancels the queued job while keeping ready metadata intact; saving again restarts upgrade re-analysis
+    db.prepare('UPDATE articles SET saved = 1, hidden = 1 WHERE id = ?').run(
+      'state-b',
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-state-b', 'state-b', 'Ready bookmark summary', '["rust"]', 0.9, 'ready', ?, ?)`,
+    ).run(now - 100, now - 100);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('crawl-state-b', 'article_crawl', 'completed', ?, '{"upgraded":true,"source":"manual","contentLength":800}', 1, 3, ?, ?),
+              ('ai-state-b', 'ai_process', 'queued', ?, NULL, 0, 3, NULL, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'state-b',
+        feedId: 'feed-state',
+        reason: 'manual',
+      }),
+      now,
+      now - 10,
+      JSON.stringify({
+        articleId: 'state-b',
+        feedId: 'feed-state',
+      }),
+      now,
+    );
+
+    applyArticleState({
+      articleIds: ['state-b'],
+      action: 'unsave',
+      idempotencyKey: 'unsave-state-b-ai',
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT id FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'state-b' AND status = 'queued'",
+        )
+        .get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('state-b'),
+    ).toEqual({
+      summary: 'Ready bookmark summary',
+      analysis_status: 'ready',
+    });
+
+    applyArticleState({
+      articleIds: ['state-b'],
+      action: 'save',
+      idempotencyKey: 'resave-state-b-ai',
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'state-b'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued' });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('state-b'),
+    ).toEqual({
+      summary: 'Ready bookmark summary',
+      analysis_status: 'ready',
+      processed_at: null,
+    });
+  });
 });

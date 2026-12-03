@@ -339,7 +339,7 @@ describe('POST /api/articles/[id]/content', () => {
     ).toEqual({ content: '<p>Original story body.</p>' });
   });
 
-  it('preserves ready AI metadata, deletes queued jev_process, and queues interactive ai_process for hide_on_open articles', async () => {
+  it('preserves already-ready AI metadata and jev_score on unsaved hide_on_open reloads while enriching unanalyzed hide_on_open articles and saved bookmarks', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
     const db = getDb();
@@ -355,8 +355,10 @@ describe('POST /api/articles/[id]/content', () => {
       now,
     );
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 1, 1, 0, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, jev_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, 1, 0, 0.88, 79, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, 1, 1, 0, 0.77, 72, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, 1, 1, 1, 0.91, 84, ?, ?, ?)`,
     ).run(
       'art-hidden-open',
       'feed-hidden-open',
@@ -367,11 +369,30 @@ describe('POST /api/articles/[id]/content', () => {
       now,
       now,
       now,
+      'art-hidden-unready',
+      'feed-hidden-open',
+      'https://example.com/hidden-unready',
+      'Opened Unanalyzed Story',
+      'Teaser',
+      '<p>Teaser</p>',
+      now,
+      now,
+      now,
+      'art-hidden-saved',
+      'feed-hidden-open',
+      'https://example.com/hidden-saved',
+      'Saved Hidden Story',
+      'Teaser',
+      '<p>Teaser</p>',
+      now,
+      now,
+      now,
     );
     db.prepare(
       `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
-       VALUES ('meta-hidden-open', 'art-hidden-open', 'Preserved summary', '["systems","sqlite"]', 0.85, 'ready', ?, ?)`,
-    ).run(now, now);
+       VALUES ('meta-hidden-open', 'art-hidden-open', 'Preserved summary', '["systems","sqlite"]', 0.85, 'ready', ?, ?),
+              ('meta-hidden-saved', 'art-hidden-saved', 'Saved ready summary', '["bookmarks"]', 0.9, 'ready', ?, ?)`,
+    ).run(now, now, now, now);
     db.prepare(
       `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
        VALUES ('stale-jev-1', 'jev_process', 'queued', ?, 0, 4, ?)`,
@@ -396,6 +417,7 @@ describe('POST /api/articles/[id]/content', () => {
     } as Parameters<typeof POST>[0]);
     expect(response.status).toBe(200);
 
+    // Already-ready unsaved hide_on_open article keeps ready metadata, processed_at, and jev_score intact without redundant ai_process or ranking_refresh_queue work
     expect(
       db
         .prepare(
@@ -406,24 +428,102 @@ describe('POST /api/articles/[id]/content', () => {
       summary: 'Preserved summary',
       topics: '["systems","sqlite"]',
       analysis_status: 'ready',
-      processed_at: null,
+      processed_at: now,
     });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('art-hidden-open'),
+    ).toEqual({ jev_score: 0.88 });
     expect(
       db.prepare("SELECT id FROM jobs WHERE id = 'stale-jev-1'").get(),
     ).toBeUndefined();
     expect(
       db
         .prepare(
-          "SELECT status, json_extract(result, '$.upgraded') AS upgraded FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
         )
         .get('art-hidden-open'),
-    ).toEqual({ status: 'completed', upgraded: 1 });
+    ).toBeUndefined();
+    const settledReadyCrawl = db
+      .prepare(
+        "SELECT status, completed_at, json_extract(result, '$.upgraded') AS upgraded FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+      )
+      .get('art-hidden-open') as {
+      status: string;
+      completed_at: number;
+      upgraded: number;
+    };
+    expect(settledReadyCrawl.status).toBe('completed');
+    expect(settledReadyCrawl.upgraded).toBe(1);
+    expect(settledReadyCrawl.completed_at).toBeGreaterThan(now);
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .get('art-hidden-open'),
+    ).toBeUndefined();
+
+    // Unanalyzed hide_on_open article DOES queue interactive initial ai_process enrichment while preserving jev_score
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Opened Unanalyzed Story',
+      content:
+        '<p>Full extracted publisher body for an unanalyzed hide_on_open article.</p>',
+      imageUrl: undefined,
+    });
+    const unreadyRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-hidden-unready' },
+    } as Parameters<typeof POST>[0]);
+    expect(unreadyRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('art-hidden-unready'),
+    ).toEqual({ jev_score: 0.77 });
     expect(
       db
         .prepare(
           "SELECT status, json_extract(payload, '$.interactive') AS interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
         )
-        .get('art-hidden-open'),
+        .get('art-hidden-unready'),
+    ).toEqual({ status: 'queued', interactive: 1 });
+
+    // Saved hidden bookmark ALWAYS queues upgrade re-enrichment while keeping ready metadata readable (processed_at = null) and preserving jev_score
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Saved Hidden Story',
+      content:
+        '<p>Full extracted publisher body for a saved bookmark that is also hidden.</p>',
+      imageUrl: undefined,
+    });
+    const savedRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-hidden-saved' },
+    } as Parameters<typeof POST>[0]);
+    expect(savedRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('art-hidden-saved'),
+    ).toEqual({ jev_score: 0.91 });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hidden-saved'),
+    ).toEqual({
+      summary: 'Saved ready summary',
+      analysis_status: 'ready',
+      processed_at: null,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT status, json_extract(payload, '$.interactive') AS interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .get('art-hidden-saved'),
     ).toEqual({ status: 'queued', interactive: 1 });
   });
 });

@@ -10,6 +10,7 @@ import {
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
+  hasExplicitHide,
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
 import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
@@ -52,10 +53,10 @@ function shouldSkipArticleAnalysis(
     return true;
   }
   if (!article.hidden) return false;
+  if (article.saved) return false;
+  if (hasExplicitHide(article.id)) return true;
   return !(
-    Boolean(article.saved) ||
-    Boolean(options.interactive) ||
-    hasInteractiveCrawlUpgrade(article.id)
+    Boolean(options.interactive) || hasInteractiveCrawlUpgrade(article.id)
   );
 }
 
@@ -281,6 +282,13 @@ export async function processArticle(
   const article = selectArticle.get(articleId) as
     ArticleAnalysisRow | undefined;
   if (!article || shouldSkipArticleAnalysis(article, options)) {
+    if (article) {
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_status = 'skipped', analysis_error = '', processed_at = ?
+         WHERE article_id = ? AND analysis_status = 'pending'`,
+      ).run(Date.now(), articleId);
+    }
     return;
   }
   if (!hasArticleAnalysisText(article.summary, article.content)) {
@@ -363,7 +371,16 @@ export async function processArticle(
       if (!isAiProcessingConfigured()) return false;
       const current = selectArticle.get(articleId) as
         ArticleAnalysisRow | undefined;
-      if (!current || shouldSkipArticleAnalysis(current, options)) return false;
+      if (!current || shouldSkipArticleAnalysis(current, options)) {
+        if (current) {
+          db.prepare(
+            `UPDATE article_ai_metadata
+             SET analysis_status = 'skipped', analysis_error = '', processed_at = ?
+             WHERE article_id = ? AND analysis_status = 'pending'`,
+          ).run(now, articleId);
+        }
+        return false;
+      }
       if (
         current.content !== article.content ||
         current.summary !== article.summary
@@ -372,6 +389,19 @@ export async function processArticle(
           'Article content changed while AI analysis was running',
         );
       }
+      const latestCrawl = db
+        .prepare(
+          `SELECT MAX(COALESCE(completed_at, created_at)) AS max_at
+           FROM jobs
+           WHERE type = 'article_crawl'
+             AND status = 'completed'
+             AND CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.articleId') END = ?
+             AND CASE WHEN json_valid(result) = 1
+                      THEN json_extract(result, '$.upgraded') END = 1`,
+        )
+        .get(articleId) as { max_at: number | null } | undefined;
+      const processedAt = Math.max(now, Number(latestCrawl?.max_at || 0));
       const existing = db
         .prepare('SELECT id FROM article_ai_metadata WHERE article_id = ?')
         .get(articleId);
@@ -395,7 +425,7 @@ export async function processArticle(
           likelyInterest,
           signalsJson,
           explanation,
-          now,
+          processedAt,
           articleId,
         );
       } else {
@@ -421,7 +451,7 @@ export async function processArticle(
           likelyInterest,
           signalsJson,
           explanation,
-          now,
+          processedAt,
           now,
         );
       }

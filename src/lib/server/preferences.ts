@@ -1319,10 +1319,11 @@ export function isArticleExemptFromAutoHide(articleId: string): boolean {
   const db = getDb();
   const article = db
     .prepare(
-      'SELECT saved, hidden, rejected, thumbs_up, thumbs_down FROM articles WHERE id = ?',
+      'SELECT read, saved, hidden, rejected, thumbs_up, thumbs_down FROM articles WHERE id = ?',
     )
     .get(articleId) as
     | {
+        read: number;
         saved: number;
         hidden: number;
         rejected: number;
@@ -1332,6 +1333,7 @@ export function isArticleExemptFromAutoHide(articleId: string): boolean {
     | undefined;
   if (
     !article ||
+    article.read ||
     article.saved ||
     article.hidden ||
     article.rejected ||

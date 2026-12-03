@@ -17,7 +17,10 @@ import {
   normalizeFtsSearchQuery,
   SearchQueryError,
 } from '#lib/server/search.ts';
-import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
+import {
+  enqueueAiForEligibleArticles,
+  settleIneligibleArticleAiWork,
+} from '#lib/server/feed/job-queue.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
 export const ARTICLE_STATE_ACTIONS = [
@@ -1338,6 +1341,7 @@ export function applyArticleState(
       input.action === 'unreject' ||
       input.action === 'restore' ||
       input.action === 'boost' ||
+      input.action === 'thumbs_up' ||
       input.action === 'state_change'
     ) {
       const aiCandidateIds = output
@@ -1356,6 +1360,27 @@ export function applyArticleState(
         if (aiQueued > 0) {
           shouldWakePoller = true;
         }
+      }
+    }
+    if (
+      input.action === 'hide' ||
+      input.action === 'unsave' ||
+      input.action === 'reject' ||
+      input.action === 'state_change'
+    ) {
+      const settleIds = output
+        .filter(
+          (change) =>
+            change.changed &&
+            (input.action !== 'state_change' ||
+              change.after.hidden ||
+              change.after.rejected ||
+              change.after.thumbsDown ||
+              (change.before.saved && !change.after.saved)),
+        )
+        .map((change) => change.articleId);
+      if (settleIds.length) {
+        settleIneligibleArticleAiWork(settleIds, { now, db });
       }
     }
     return output;
@@ -1718,6 +1743,7 @@ export function undoArticleState(
       }
     }
     if (changedRestored.length) {
+      settleIneligibleArticleAiWork(changedRestored, { now, db });
       const aiQueued = enqueueAiForEligibleArticles(changedRestored, { now });
       if (aiQueued > 0) {
         shouldWakePoller = true;

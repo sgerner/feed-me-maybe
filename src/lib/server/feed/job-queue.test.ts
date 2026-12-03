@@ -3893,4 +3893,164 @@ describe('feed job queue', () => {
       'jev:art-reclaim-vis',
     ]);
   });
+
+  it('settles stranded pending metadata on lease-expiry terminal failure, feed disable, clear, and recovers archive-upgraded hide_on_open articles without re-queueing explicit hides', async () => {
+    const {
+      recoverAbandonedJobs,
+      cancelQueuedArticleWorkForFeeds,
+      cancelQueuedWorkForClearedArticles,
+      enqueueAiBackfill,
+      enqueueAiProcess,
+      AI_PROCESS_LEASE_MS,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-settle', 'https://example.com/settle.xml', 'Settle Feed', 1, ?, ?),
+              ('feed-clear', 'https://example.com/clear.xml', 'Clear Feed', 1, ?, ?)`,
+    ).run(now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, content, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES ('art-lease-pending', 'feed-settle', 'https://example.com/lease-p', 'Lease Pending', 'Body', 0, 0, ?, ?, ?),
+              ('art-lease-ready', 'feed-settle', 'https://example.com/lease-r', 'Lease Ready', 'Body', 0, 0, ?, ?, ?),
+              ('art-disable-pending', 'feed-settle', 'https://example.com/dis-p', 'Disable Pending', 'Body', 0, 0, ?, ?, ?),
+              ('art-clear-pending', 'feed-clear', 'https://example.com/clr-p', 'Clear Pending', 'Body', 0, 0, ?, ?, ?),
+              ('art-archive-ho', 'feed-clear', 'https://example.com/arc-ho', 'Archive Opened', '<p>Archived full text</p>', 0, 1, ?, ?, ?),
+              ('art-explicit-hide', 'feed-clear', 'https://example.com/exp-hide', 'Explicitly Hidden', '<p>Archived full text</p>', 0, 1, ?, ?, ?)`,
+    ).run(
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-lp', 'art-lease-pending', '', '[]', 0, 'pending', NULL, ?),
+              ('meta-lr', 'art-lease-ready', 'Existing summary', '["go"]', 0.8, 'ready', NULL, ?),
+              ('meta-dp', 'art-disable-pending', '', '[]', 0, 'pending', NULL, ?),
+              ('meta-cp', 'art-clear-pending', '', '[]', 0, 'pending', NULL, ?)`,
+    ).run(now, now, now, now);
+
+    // 1. Abandoned processing ai_process job at max_attempts settles pending -> failed while preserving ready
+    const expiredStart = now - AI_PROCESS_LEASE_MS - 1_000;
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+       VALUES ('job-lp-3of3', 'ai_process', 'processing', ?, 3, 3, ?, ?),
+              ('job-lr-3of3', 'ai_process', 'processing', ?, 3, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-lease-pending',
+        feedId: 'feed-settle',
+      }),
+      expiredStart,
+      expiredStart,
+      JSON.stringify({
+        articleId: 'art-lease-ready',
+        feedId: 'feed-settle',
+      }),
+      expiredStart,
+      expiredStart,
+    );
+
+    expect(recoverAbandonedJobs(now)).toMatchObject({ jobsFailed: 2 });
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-lease-pending'),
+    ).toEqual({ analysis_status: 'failed' });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-lease-ready'),
+    ).toEqual({ summary: 'Existing summary', analysis_status: 'ready' });
+
+    // 2. Feed disable and clear settle pending metadata to skipped so rows are never stranded in pending
+    enqueueAiProcess('art-disable-pending', { feedId: 'feed-settle', now });
+    enqueueAiProcess('art-clear-pending', { feedId: 'feed-clear', now });
+    db.prepare('UPDATE articles SET cleared_at = ? WHERE id = ?').run(
+      now,
+      'art-clear-pending',
+    );
+
+    cancelQueuedArticleWorkForFeeds(['feed-settle']);
+    cancelQueuedWorkForClearedArticles('feed-clear');
+
+    expect(
+      db
+        .prepare(
+          "SELECT article_id, analysis_status FROM article_ai_metadata WHERE article_id IN ('art-disable-pending', 'art-clear-pending') ORDER BY article_id",
+        )
+        .all(),
+    ).toEqual([
+      { article_id: 'art-clear-pending', analysis_status: 'skipped' },
+      { article_id: 'art-disable-pending', analysis_status: 'skipped' },
+    ]);
+
+    // 3. Archive-upgraded hide_on_open unanalyzed article is recovered interactively by enqueueAiBackfill, while explicit hides are skipped
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('int-open-arc', 'art-archive-ho', 'open', ?, '{}'),
+              ('int-hide-arc', 'art-archive-ho', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}'),
+              ('int-open-exp', 'art-explicit-hide', 'open', ?, '{}'),
+              ('int-hide-exp', 'art-explicit-hide', 'hide', ?, '{}')`,
+    ).run(now, now, now, now + 1);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('crawl-arc-ho', 'article_crawl', 'completed', ?, '{"upgraded":true,"source":"archive","contentLength":600}', 1, 3, ?, ?),
+              ('crawl-exp-hide', 'article_crawl', 'completed', ?, '{"upgraded":true,"source":"archive","contentLength":600}', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-archive-ho',
+        feedId: 'feed-clear',
+      }),
+      now + 5,
+      now,
+      JSON.stringify({
+        articleId: 'art-explicit-hide',
+        feedId: 'feed-clear',
+      }),
+      now + 5,
+      now,
+    );
+
+    const backfilled = enqueueAiBackfill({ now: now + 10 });
+    expect(backfilled).toBeGreaterThanOrEqual(1);
+    expect(
+      db
+        .prepare(
+          "SELECT status, json_extract(payload, '$.interactive') AS interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-archive-ho'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued', interactive: 1 });
+    expect(
+      db
+        .prepare(
+          "SELECT id FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-explicit-hide'",
+        )
+        .get(),
+    ).toBeUndefined();
+  });
 });

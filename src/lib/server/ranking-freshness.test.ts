@@ -457,20 +457,76 @@ describe('ranking freshness after explicit feedback', () => {
         ),
       );
       expect(await pending).toBeUndefined();
-      expect(
-        getDb()
-          .prepare('SELECT jev_score FROM articles WHERE id = ?')
-          .get('implicit-race'),
-      ).toEqual({ jev_score: null });
-      expect(
-        getDb()
-          .prepare(
-            'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-          )
-          .get('implicit-race'),
-      ).toBeTruthy();
+      if (type === 'open') {
+        expect(
+          getDb()
+            .prepare('SELECT jev_score FROM articles WHERE id = ?')
+            .get('implicit-race'),
+        ).toEqual({ jev_score: 0.8 });
+        expect(
+          getDb()
+            .prepare(
+              'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+            )
+            .get('implicit-race'),
+        ).toBeUndefined();
+      } else {
+        expect(
+          getDb()
+            .prepare('SELECT jev_score FROM articles WHERE id = ?')
+            .get('implicit-race'),
+        ).toEqual({ jev_score: null });
+        expect(
+          getDb()
+            .prepare(
+              'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+            )
+            .get('implicit-race'),
+        ).toBeTruthy();
+      }
     },
   );
+
+  it('clears jev_score and queues refresh on open when hide_on_open is false', async () => {
+    await article('visible-open-race');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    getDb()
+      .prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
+      )
+      .run(Date.now());
+    let resolveFetch!: (response: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    const { processJevArticle } = await import('./ai/jev');
+    const { recordInteraction } = await import('./interactions');
+    const pending = processJevArticle('visible-open-race');
+    await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'));
+    recordInteraction('visible-open-race', 'open');
+    resolveFetch(
+      new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.99 } } }),
+        { status: 200 },
+      ),
+    );
+    expect(await pending).toBeUndefined();
+    expect(
+      getDb()
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('visible-open-race'),
+    ).toEqual({ jev_score: null });
+    expect(
+      getDb()
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('visible-open-race'),
+    ).toEqual({ article_id: 'visible-open-race' });
+  });
 
   it('defers ordinary queued Jev work behind a feedback cooldown', async () => {
     await article('ordinary-cooldown');
@@ -942,5 +998,102 @@ describe('ranking freshness after explicit feedback', () => {
     expect(deferred.revision).toBe(result.revision + 1);
     expect(deferred.enabledArticleIds).toHaveLength(5);
     expect(wakePoller).not.toHaveBeenCalled();
+  });
+
+  it('defers ranking_refresh_queue and poller wake while ai_process is active, releasing when AI is paused or feed is disabled', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { flushRankingRefreshQueue, markArticleForRankingRefresh } =
+      await import('#lib/server/ranking-freshness.ts');
+    const { AI_PROCESS_LEASE_MS, getNextQueuedJobAt } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'rf-ai-cfg',
+      'test-provider',
+      'test-model',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+
+    await article('rf-ai-wait', { score: 0.75 });
+    expect(markArticleForRankingRefresh('rf-ai-wait', undefined, now)).toBe(
+      true,
+    );
+
+    // Hidden or rejected articles are ignored by markArticleForRankingRefresh
+    await article('rf-hidden', { score: 0.9 });
+    db.prepare('UPDATE articles SET hidden = 1 WHERE id = ?').run('rf-hidden');
+    expect(markArticleForRankingRefresh('rf-hidden', undefined, now)).toBe(
+      false,
+    );
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('rf-hidden'),
+    ).toEqual({ jev_score: 0.9 });
+
+    // Queued ai_process job scheduled in the future defers both getNextQueuedJobAt's ranking_refresh_queue branch and flushRankingRefreshQueue
+    const futureAt = now + 60_000;
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('ai-wait-job', 'ai_process', 'queued', ?, 0, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'rf-ai-wait', feedId: 'fresh-feed' }),
+      futureAt,
+      now,
+    );
+
+    expect(getNextQueuedJobAt(now)).toBe(futureAt);
+    expect(await flushRankingRefreshQueue(now)).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('rf-ai-wait'),
+    ).toEqual({ article_id: 'rf-ai-wait' });
+
+    // Pausing AI releases queued ai_process deferral immediately, while in-flight processing still defers until lease expiry
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ai_enabled', 'false', ?)
+       ON CONFLICT(key) DO UPDATE SET value = 'false', updated_at = excluded.updated_at`,
+    ).run(now);
+    db.prepare(
+      "UPDATE jobs SET status = 'processing', started_at = ? WHERE id = ?",
+    ).run(now, 'ai-wait-job');
+    expect(getNextQueuedJobAt(now)).toBe(now + AI_PROCESS_LEASE_MS);
+    expect(await flushRankingRefreshQueue(now)).toBe(0);
+
+    db.prepare(
+      "UPDATE jobs SET status = 'queued', started_at = NULL WHERE id = ?",
+    ).run('ai-wait-job');
+    expect(getNextQueuedJobAt(now)).toBeLessThanOrEqual(now + 5_000);
+    expect(await flushRankingRefreshQueue(now)).toBe(1);
+
+    // Re-enabling AI and disabling the feed clears stale ranking_refresh_queue entries rather than leaving them deferred
+    db.prepare(
+      "UPDATE app_settings SET value = 'true', updated_at = ? WHERE key = 'ai_enabled'",
+    ).run(now);
+    expect(markArticleForRankingRefresh('rf-ai-wait', undefined, now)).toBe(
+      true,
+    );
+    db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run('fresh-feed');
+    expect(await flushRankingRefreshQueue(now)).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .get('rf-ai-wait'),
+    ).toBeUndefined();
   });
 });

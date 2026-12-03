@@ -261,4 +261,148 @@ describe('pruned route server loads', () => {
     expect(authenticated).not.toHaveProperty('topStories');
     expect(authenticated).not.toHaveProperty('totalArticles');
   });
+
+  it('orders open auto-hide before /articles/[id] extraction to preserve ready AI results, interactively enrich unanalyzed opens, and re-enrich saved bookmarks', async () => {
+    const archiveModule = await import('#lib/server/archive.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { load } = await import('./articles/[id]/+page.server');
+    const db = testDb.db;
+    const now = Date.now();
+
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'route-ai-cfg',
+      'test-provider',
+      'test-model',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+
+    const feedId = insertTestFeed(db, {
+      id: 'open-order-feed',
+      title: 'Open Order Feed',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'open-ready-unsaved',
+      feedId,
+      url: 'https://example.com/open-ready',
+      title: 'Ready Unsaved',
+      summary: 'Teaser',
+      content: '<p>Teaser</p>',
+      jevScore: 0.84,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'open-unready-archive',
+      feedId,
+      url: 'https://example.com/open-unready',
+      title: 'Unready Archive',
+      summary: 'Teaser',
+      content: '<p>Teaser</p>',
+      jevScore: 0.72,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'open-ready-saved',
+      feedId,
+      url: 'https://example.com/open-saved',
+      title: 'Ready Saved Bookmark',
+      summary: 'Teaser',
+      content: '<p>Teaser</p>',
+      saved: 1,
+      jevScore: 0.91,
+      now,
+    });
+
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('m-oru', 'open-ready-unsaved', 'Ready teaser summary', '["web"]', 0.8, 'ready', ?, ?),
+              ('m-ors', 'open-ready-saved', 'Saved bookmark summary', '["web"]', 0.9, 'ready', ?, ?)`,
+    ).run(now, now, now, now);
+
+    vi.spyOn(archiveModule, 'fetchPublisherArticle').mockResolvedValueOnce({
+      title: 'Ready Unsaved',
+      content:
+        '<p>Full extracted publisher body that upgrades the unsaved ready article during app open.</p>',
+      imageUrl: undefined,
+    });
+
+    const readyLoad = (await load({
+      params: { id: 'open-ready-unsaved' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/open-ready-unsaved'),
+    } as never)) as { article: Record<string, unknown> };
+
+    expect(readyLoad.article.hidden).toBe(1);
+    expect(readyLoad.article.ai_summary).toBe('Ready teaser summary');
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('open-ready-unsaved'),
+    ).toEqual({ analysis_status: 'ready' });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('open-ready-unsaved'),
+    ).toEqual({ jev_score: 0.84 });
+    expect(
+      db
+        .prepare(
+          "SELECT id FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'open-ready-unsaved'",
+        )
+        .get(),
+    ).toBeUndefined();
+
+    vi.spyOn(archiveModule, 'fetchArchivedArticle').mockResolvedValue({
+      title: 'Archived Full Story',
+      content:
+        '<p>Full extracted archive body that is substantially longer than the original teaser summary.</p>',
+      archiveUrl: 'https://archive.ph/full',
+      imageUrl: undefined,
+    });
+
+    await load({
+      params: { id: 'open-unready-archive' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/open-unready-archive?mode=archive',
+      ),
+    } as never);
+    expect(
+      db
+        .prepare(
+          "SELECT status, json_extract(payload, '$.interactive') AS interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'open-unready-archive'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued', interactive: 1 });
+
+    const savedLoad = (await load({
+      params: { id: 'open-ready-saved' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/open-ready-saved?mode=archive'),
+    } as never)) as { article: Record<string, unknown> };
+    expect(savedLoad.article.ai_summary).toBe('Saved bookmark summary');
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('open-ready-saved'),
+    ).toEqual({ analysis_status: 'ready', processed_at: null });
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'open-ready-saved'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued' });
+  });
 });

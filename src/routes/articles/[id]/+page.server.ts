@@ -6,8 +6,8 @@ import {
 } from '#lib/constants/article-open-modes.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  commitArticleContentUpgrade,
   crawlAndSaveArticleFullText,
-  updateArticleExtractedContent,
 } from '#lib/server/feed/article-crawl.ts';
 import {
   ARTICLE_CRAWL_JOB_TYPE,
@@ -19,7 +19,29 @@ import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
-import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
+import { stripHtmlToText } from '#lib/utils/format.ts';
+
+function refreshArticleUpgradeState(
+  db: ReturnType<typeof getDb>,
+  article: Record<string, unknown>,
+  articleId: string,
+): void {
+  const refreshed = db
+    .prepare(
+      `
+        SELECT a.heuristic_score, a.jev_score, a.combined_score, a.updated_at,
+               am.summary AS ai_summary
+        FROM articles a
+        LEFT JOIN article_ai_metadata am
+          ON am.article_id = a.id AND am.analysis_status = 'ready'
+        WHERE a.id = ?
+      `,
+    )
+    .get(articleId) as Record<string, unknown> | undefined;
+  if (refreshed) {
+    Object.assign(article, refreshed);
+  }
+}
 
 function resolveEffectiveOpenMode(
   db: ReturnType<typeof getDb>,
@@ -102,41 +124,6 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
 
   article.feed_site_url = safeFeedSiteUrl(article.feed_site_url);
 
-  const effectiveMode = resolveEffectiveOpenMode(
-    db,
-    url.searchParams.get('mode'),
-    article.feed_open_mode,
-  );
-  if (
-    effectiveMode === 'app' &&
-    shouldExtractImmediatelyInAppMode(db, article, params.id)
-  ) {
-    const outcome = await crawlAndSaveArticleFullText(params.id, {
-      interactive: true,
-    });
-    settleArticleCrawlJob(
-      params.id,
-      outcome.status === 'failed' ? 'failed' : 'completed',
-      {
-        feedId: String(article.feed_id || ''),
-        recordIfMissing: true,
-        result: {
-          upgraded: outcome.upgraded,
-          status: outcome.status,
-          source: 'app_open',
-        },
-        ...(outcome.status === 'failed' ? { errorMessage: outcome.error } : {}),
-      },
-    );
-    if (outcome.status === 'upgraded') {
-      article.content = outcome.content;
-      if (!article.image_url && outcome.imageUrl) {
-        article.image_url = outcome.imageUrl;
-      }
-    }
-    wakePoller();
-  }
-
   // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
   // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
   const { neighbors, returnPath } = resolveStreamNeighbors(
@@ -155,14 +142,58 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   }
 
   // Read state and explicit-hide flag after `open` so hidden, state_version,
-  // and read flags reflect any hide-on-open / open updates immediately.
+  // and read flags reflect any hide-on-open / open updates before interactive
+  // extraction decides whether AI / ranking work is needed.
   const readerState = db
     .prepare(
-      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, state_version, updated_at FROM articles WHERE id = ?',
+      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, heuristic_score, jev_score, combined_score, state_version, updated_at FROM articles WHERE id = ?',
     )
     .get(params.id);
   if (readerState) Object.assign(article, readerState);
   article.explicitly_hidden = hasExplicitHide(params.id);
+
+  const effectiveMode = resolveEffectiveOpenMode(
+    db,
+    url.searchParams.get('mode'),
+    article.feed_open_mode,
+  );
+  if (
+    effectiveMode === 'app' &&
+    shouldExtractImmediatelyInAppMode(db, article, params.id)
+  ) {
+    const outcome = await crawlAndSaveArticleFullText(params.id, {
+      interactive: true,
+      source: 'app_open',
+      settleCrawl: true,
+      recordCrawlIfMissing: true,
+    });
+    if (outcome.status !== 'upgraded') {
+      settleArticleCrawlJob(
+        params.id,
+        outcome.status === 'failed' ? 'failed' : 'completed',
+        {
+          feedId: String(article.feed_id || ''),
+          recordIfMissing: true,
+          result: {
+            upgraded: false,
+            status: outcome.status,
+            source: 'app_open',
+          },
+          ...(outcome.status === 'failed'
+            ? { errorMessage: outcome.error }
+            : {}),
+        },
+      );
+    }
+    if (outcome.status === 'upgraded') {
+      article.content = outcome.content;
+      if (!article.image_url && outcome.imageUrl) {
+        article.image_url = outcome.imageUrl;
+      }
+      refreshArticleUpgradeState(db, article, params.id);
+    }
+    wakePoller();
+  }
 
   let archiveFailed = false;
   if (url.searchParams.get('mode') === 'archive') {
@@ -183,24 +214,40 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
 
       if (archivedLength >= existingLength || !existingLength) {
         article.title = archived.title || article.title;
-        const previousContent = article.content;
         article.content = archived.content;
-        if (
-          archivedLength > existingLength ||
-          restoresUserContentIds(
-            archived.content,
-            previousContent,
-            existingLength,
-          )
-        ) {
-          updateArticleExtractedContent(
-            params.id,
-            {
-              content: archived.content,
-              imageUrl: archived.imageUrl,
+        const commitOutcome = commitArticleContentUpgrade(
+          params.id,
+          {
+            content: archived.content,
+            imageUrl: archived.imageUrl,
+            allowFootnoteIdRestore: true,
+            interactive: true,
+            source: 'archive',
+            settleCrawl: true,
+            recordCrawlIfMissing: true,
+          },
+          db,
+        );
+        if (commitOutcome.status === 'upgraded') {
+          article.content = commitOutcome.content;
+          if (!article.image_url && commitOutcome.imageUrl) {
+            article.image_url = commitOutcome.imageUrl;
+          }
+          if (commitOutcome.bodyReplaced) {
+            refreshArticleUpgradeState(db, article, params.id);
+          }
+        } else {
+          settleArticleCrawlJob(params.id, 'completed', {
+            feedId: String(article.feed_id || ''),
+            result: {
+              upgraded: false,
+              status: commitOutcome.status,
+              source: 'archive',
             },
-            db,
-          );
+          });
+        }
+        if (commitOutcome.queuedWork) {
+          wakePoller();
         }
       } else {
         archiveFailed = true;

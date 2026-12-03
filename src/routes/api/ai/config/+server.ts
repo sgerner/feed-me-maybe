@@ -8,6 +8,7 @@ import {
   enqueueAiBackfill,
   enqueueAiProcess,
 } from '#lib/server/feed/job-queue.ts';
+import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
   decryptProviderCredentials,
@@ -105,18 +106,54 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
     const candidates = db
       .prepare(
-        `SELECT article_id, feed_id FROM (
-           SELECT am.article_id, a.feed_id,
+        `SELECT article_id, feed_id, hidden, saved, analysis_status FROM (
+           SELECT am.article_id, a.feed_id, a.hidden, a.saved,
+                  am.analysis_status,
                   COALESCE(am.processed_at, am.created_at) AS failed_at
            FROM article_ai_metadata am
            JOIN articles a ON a.id = am.article_id
            JOIN feeds f ON f.id = a.feed_id
-           WHERE am.analysis_status IN ('failed', 'skipped', 'pending')
-             AND f.enabled = 1
+           WHERE f.enabled = 1
              AND a.cleared_at IS NULL
-             AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
              AND COALESCE(a.rejected, 0) = 0
              AND COALESCE(a.thumbs_down, 0) = 0
+             AND (
+               (
+                 am.analysis_status IN ('failed', 'skipped', 'pending')
+                 AND (
+                   COALESCE(a.hidden, 0) = 0
+                   OR COALESCE(a.saved, 0) = 1
+                   OR EXISTS (
+                     SELECT 1 FROM jobs ic
+                     WHERE ic.type = 'article_crawl'
+                       AND ic.status = 'completed'
+                       AND CASE WHEN json_valid(ic.payload) = 1
+                                THEN json_extract(ic.payload, '$.articleId') END = +a.id
+                       AND CASE WHEN json_valid(ic.result) = 1
+                                THEN json_extract(ic.result, '$.upgraded') END = 1
+                       AND CASE WHEN json_valid(ic.result) = 1
+                                THEN json_extract(ic.result, '$.source') END IN ('app_open', 'manual', 'archive')
+                   )
+                 )
+               )
+               OR (
+                 am.analysis_status = 'ready'
+                 AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+                 AND (
+                   am.processed_at IS NULL
+                   OR EXISTS (
+                     SELECT 1 FROM jobs c
+                     WHERE c.type = 'article_crawl'
+                       AND c.status = 'completed'
+                       AND CASE WHEN json_valid(c.payload) = 1
+                                THEN json_extract(c.payload, '$.articleId') END = +a.id
+                       AND CASE WHEN json_valid(c.result) = 1
+                                THEN json_extract(c.result, '$.upgraded') END = 1
+                       AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+                   )
+                 )
+               )
+             )
              AND NOT EXISTS (
                SELECT 1 FROM jobs active_ai
                WHERE active_ai.type = 'ai_process'
@@ -132,7 +169,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                           THEN json_extract(active_crawl.payload, '$.articleId') END = +a.id
              )
            UNION
-           SELECT a.id AS article_id, a.feed_id,
+           SELECT a.id AS article_id, a.feed_id, a.hidden, a.saved,
+                  am.analysis_status,
                   COALESCE(j.completed_at, j.created_at) AS failed_at
            FROM jobs j
            JOIN articles a ON a.id = CASE
@@ -140,12 +178,49 @@ export const POST: RequestHandler = async ({ request, locals }) => {
              THEN json_extract(j.payload, '$.articleId')
            END
            JOIN feeds f ON f.id = a.feed_id
+           LEFT JOIN article_ai_metadata am ON am.article_id = a.id
            WHERE j.type = 'ai_process' AND j.status = 'failed'
              AND f.enabled = 1
              AND a.cleared_at IS NULL
-             AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
              AND COALESCE(a.rejected, 0) = 0
              AND COALESCE(a.thumbs_down, 0) = 0
+             AND (
+               (
+                 (am.article_id IS NULL OR am.analysis_status IN ('failed', 'skipped', 'pending'))
+                 AND (
+                   COALESCE(a.hidden, 0) = 0
+                   OR COALESCE(a.saved, 0) = 1
+                   OR EXISTS (
+                     SELECT 1 FROM jobs ic
+                     WHERE ic.type = 'article_crawl'
+                       AND ic.status = 'completed'
+                       AND CASE WHEN json_valid(ic.payload) = 1
+                                THEN json_extract(ic.payload, '$.articleId') END = +a.id
+                       AND CASE WHEN json_valid(ic.result) = 1
+                                THEN json_extract(ic.result, '$.upgraded') END = 1
+                       AND CASE WHEN json_valid(ic.result) = 1
+                                THEN json_extract(ic.result, '$.source') END IN ('app_open', 'manual', 'archive')
+                   )
+                 )
+               )
+               OR (
+                 am.analysis_status = 'ready'
+                 AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+                 AND (
+                   am.processed_at IS NULL
+                   OR EXISTS (
+                     SELECT 1 FROM jobs c
+                     WHERE c.type = 'article_crawl'
+                       AND c.status = 'completed'
+                       AND CASE WHEN json_valid(c.payload) = 1
+                                THEN json_extract(c.payload, '$.articleId') END = +a.id
+                       AND CASE WHEN json_valid(c.result) = 1
+                                THEN json_extract(c.result, '$.upgraded') END = 1
+                       AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+                   )
+                 )
+               )
+             )
              AND NOT EXISTS (
                SELECT 1 FROM jobs active_ai
                WHERE active_ai.type = 'ai_process'
@@ -161,22 +236,43 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                           THEN json_extract(active_crawl.payload, '$.articleId') END = +a.id
              )
          )
-         GROUP BY article_id, feed_id
+         GROUP BY article_id, feed_id, hidden, saved, analysis_status
          ORDER BY MAX(failed_at) DESC
          LIMIT 25`,
       )
-      .all() as Array<{ article_id: string; feed_id: string }>;
+      .all() as Array<{
+      article_id: string;
+      feed_id: string;
+      hidden: number | null;
+      saved: number | null;
+      analysis_status: string | null;
+    }>;
 
     let queued = 0;
     for (const article of candidates) {
-      if (!enqueueAiProcess(article.article_id, { feedId: article.feed_id })) {
+      const isHiddenUnsaved = Boolean(article.hidden) && !article.saved;
+      if (isHiddenUnsaved && hasExplicitHide(article.article_id)) continue;
+      if (
+        !enqueueAiProcess(article.article_id, {
+          feedId: article.feed_id,
+          ...(isHiddenUnsaved ? { interactive: true } : {}),
+        })
+      ) {
         continue;
       }
-      db.prepare(
-        `UPDATE article_ai_metadata
-         SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-         WHERE article_id = ? AND analysis_status IN ('failed', 'skipped', 'pending')`,
-      ).run(article.article_id);
+      if (article.analysis_status === 'ready') {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = '', processed_at = NULL
+           WHERE article_id = ? AND analysis_status = 'ready'`,
+        ).run(article.article_id);
+      } else {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
+           WHERE article_id = ? AND analysis_status IN ('failed', 'skipped', 'pending')`,
+        ).run(article.article_id);
+      }
       queued += 1;
     }
     if (queued > 0) wakePoller();

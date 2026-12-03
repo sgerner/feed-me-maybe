@@ -509,9 +509,10 @@ describe('interaction side effects', () => {
     db.prepare(
       `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
        VALUES ('art-ssr-ready', 'feed-preserve-ready', 'https://example.com/ssr-ready', 'SSR Ready Story', 'Teaser', '<p>Teaser</p>', 0, ?, ?, ?),
+              ('art-ssr-unready', 'feed-preserve-ready', 'https://example.com/ssr-unready', 'SSR Unanalyzed Story', 'Teaser', '<p>Teaser</p>', 0, ?, ?, ?),
               ('art-int-save', 'feed-preserve-ready', 'https://example.com/int-save', 'Save Hidden', 'Readable summary', '<p>Body</p>', 1, ?, ?, ?),
               ('art-int-unhide', 'feed-preserve-ready', 'https://example.com/int-unhide', 'Unhide Hidden', 'Readable summary', '<p>Body</p>', 1, ?, ?, ?)`,
-    ).run(now, now, now, now, now, now, now, now, now);
+    ).run(now, now, now, now, now, now, now, now, now, now, now, now);
     db.prepare(
       "UPDATE articles SET hidden = 1 WHERE id IN ('art-int-save', 'art-int-unhide')",
     ).run();
@@ -521,10 +522,16 @@ describe('interaction side effects', () => {
     ).run(now, now);
     db.prepare(
       `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
-       VALUES ('crawl-ssr-ready', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+       VALUES ('crawl-ssr-ready', 'article_crawl', 'queued', ?, 0, 2, ?),
+              ('crawl-ssr-unready', 'article_crawl', 'queued', ?, 0, 2, ?)`,
     ).run(
       JSON.stringify({
         articleId: 'art-ssr-ready',
+        feedId: 'feed-preserve-ready',
+      }),
+      now,
+      JSON.stringify({
+        articleId: 'art-ssr-unready',
         feedId: 'feed-preserve-ready',
       }),
       now,
@@ -536,6 +543,12 @@ describe('interaction side effects', () => {
         title: 'SSR Ready Story',
         content:
           '<p>Full extracted publisher body during SSR open under hide_on_open.</p>',
+        imageUrl: undefined,
+      })
+      .mockResolvedValueOnce({
+        title: 'SSR Unanalyzed Story',
+        content:
+          '<p>Full extracted publisher body for unanalyzed SSR open under hide_on_open.</p>',
         imageUrl: undefined,
       });
 
@@ -551,7 +564,7 @@ describe('interaction side effects', () => {
         };
       };
 
-      // Even after extraction and hide_on_open (hidden = 1), SSR keeps ready summary & DB keeps topics
+      // Under hide_on_open, opening an unsaved article with already-ready AI metadata preserves summary, topics, and processed_at without queueing redundant ai_process work
       expect(loaded.article.hidden).toBe(1);
       expect(loaded.article.ai_summary).toBe('Preserved SSR summary');
       expect(
@@ -564,10 +577,31 @@ describe('interaction side effects', () => {
         summary: 'Preserved SSR summary',
         topics: '["distributed","sqlite"]',
         analysis_status: 'ready',
-        processed_at: null,
+        processed_at: now,
       });
+      expect(
+        db
+          .prepare(
+            "SELECT id FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-ssr-ready'",
+          )
+          .get(),
+      ).toBeUndefined();
 
-      // Reloading SSR again still shows the preserved ready metadata while ai_process is queued
+      // Opening an unanalyzed article under hide_on_open DOES queue interactive initial enrichment
+      await load({
+        params: { id: 'art-ssr-unready' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-ssr-unready?mode=app'),
+      } as never);
+      expect(
+        db
+          .prepare(
+            "SELECT status, json_extract(payload, '$.interactive') AS interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-ssr-unready'",
+          )
+          .get(),
+      ).toEqual({ status: 'queued', interactive: 1 });
+
+      // Reloading SSR again still shows the preserved ready metadata
       const reloaded = (await load({
         params: { id: 'art-ssr-ready' },
         locals: { sessionId: 'sess' },
@@ -579,7 +613,20 @@ describe('interaction side effects', () => {
       };
       expect(reloaded.article.ai_summary).toBe('Preserved SSR summary');
 
-      // recordInteraction save & unhide also queue ai_process
+      // Saving art-ssr-ready later detects its upgraded full text (c.completed_at > am.processed_at), marks processed_at = null while keeping ready readable, and queues ai_process alongside save & unhide
+      recordInteraction('art-ssr-ready', 'save');
+      expect(
+        db
+          .prepare(
+            'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get('art-ssr-ready'),
+      ).toEqual({
+        summary: 'Preserved SSR summary',
+        analysis_status: 'ready',
+        processed_at: null,
+      });
+
       recordInteraction('art-int-save', 'save');
       recordInteraction('art-int-unhide', 'unhide');
 
@@ -595,6 +642,7 @@ describe('interaction side effects', () => {
         'art-int-save',
         'art-int-unhide',
         'art-ssr-ready',
+        'art-ssr-unready',
       ]);
     } finally {
       spy.mockRestore();

@@ -11,7 +11,10 @@ import {
   refreshRankingAfterProfileMutation,
   refreshRankingAfterReversal,
 } from '#lib/server/ranking-freshness.ts';
-import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
+import {
+  enqueueAiForEligibleArticles,
+  settleIneligibleArticleAiWork,
+} from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
@@ -318,8 +321,11 @@ export function recordInteraction(
             supersededTypes.includes('thumbs_down') ||
             supersededTypes.includes('hide'),
         });
+        if (type === 'hide' || type === 'thumbs_down') {
+          settleIneligibleArticleAiWork([articleId], { now, db });
+        }
         const aiQueued =
-          type === 'save' || type === 'boost'
+          type === 'save' || type === 'boost' || type === 'thumbs_up'
             ? enqueueAiForEligibleArticles([articleId], { now })
             : 0;
         return { skipped: false as const, aiQueued };
@@ -364,6 +370,9 @@ export function recordInteraction(
         });
       } else {
         updateHeuristicScore(articleId);
+      }
+      if (type === 'unsave' || type === 'open') {
+        settleIneligibleArticleAiWork([articleId], { now, db });
       }
       const aiQueued =
         type === 'unhide'

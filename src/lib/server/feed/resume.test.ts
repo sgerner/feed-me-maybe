@@ -952,4 +952,128 @@ describe('synchronous feed resume reconciliation', () => {
         .get(),
     ).toBe(0);
   });
+
+  it('restarts pending, skipped, and upgrade-stale ready AI work on feed resume despite prior failed job rows while honoring failed tombstones', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { PATCH: feedPatch } =
+      await import('../../../routes/api/feeds/[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'resume-ai-cfg',
+      'test-provider',
+      'test-model',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+    ).run(
+      'feed-resume-ai',
+      'https://example.com/resume-ai.xml',
+      'Resume AI Feed',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, content, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES ('res-pending', 'feed-resume-ai', 'https://example.com/p', 'Pending With Old Fail', 'Body', 0, 0, ?, ?, ?),
+              ('res-skipped', 'feed-resume-ai', 'https://example.com/s', 'Skipped With Old Fail', 'Body', 0, 0, ?, ?, ?),
+              ('res-upgrade', 'feed-resume-ai', 'https://example.com/u', 'Upgrade Ready With Old Fail', 'Full Body', 0, 0, ?, ?, ?),
+              ('res-tombstone', 'feed-resume-ai', 'https://example.com/t', 'No Metadata Failed Job', 'Body', 0, 0, ?, ?, ?),
+              ('res-failed-meta', 'feed-resume-ai', 'https://example.com/f', 'Failed Metadata', 'Body', 0, 0, ?, ?, ?)`,
+    ).run(
+      now,
+      now,
+      now,
+      now - 1,
+      now,
+      now,
+      now - 2,
+      now,
+      now,
+      now - 3,
+      now,
+      now,
+      now - 4,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('m-res-p', 'res-pending', '', '[]', 0, 'pending', NULL, ?),
+              ('m-res-s', 'res-skipped', '', '[]', 0, 'skipped', NULL, ?),
+              ('m-res-u', 'res-upgrade', 'Initial summary', '["ai"]', 0.8, 'ready', ?, ?),
+              ('m-res-f', 'res-failed-meta', '', '[]', 0, 'failed', NULL, ?)`,
+    ).run(now - 500, now - 500, now - 500, now - 500, now - 500);
+
+    // Every candidate has a historical failed ai_process job row; res-upgrade also has a newer completed article_crawl upgrade
+    for (const articleId of [
+      'res-pending',
+      'res-skipped',
+      'res-upgrade',
+      'res-tombstone',
+      'res-failed-meta',
+    ]) {
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, 'ai_process', 'failed', ?, 3, 3, ?, ?)`,
+      ).run(
+        `old-fail-${articleId}`,
+        JSON.stringify({ articleId, feedId: 'feed-resume-ai' }),
+        now - 400,
+        now - 600,
+      );
+    }
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('crawl-res-upgrade', 'article_crawl', 'completed', ?, '{"upgraded":true,"contentLength":900}', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'res-upgrade',
+        feedId: 'feed-resume-ai',
+        reason: 'manual',
+      }),
+      now - 100,
+      now - 200,
+    );
+
+    const res = await feedPatch(
+      feedPatchEvent('feed-resume-ai', { enabled: true }),
+    );
+    expect(res.status).toBe(200);
+
+    const queuedIds = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'ai_process' AND status = 'queued' ORDER BY article_id",
+      )
+      .all() as Array<{ article_id: string }>;
+    expect(queuedIds.map((r) => r.article_id)).toEqual([
+      'res-pending',
+      'res-skipped',
+      'res-upgrade',
+    ]);
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('res-upgrade'),
+    ).toEqual({
+      summary: 'Initial summary',
+      analysis_status: 'ready',
+      processed_at: null,
+    });
+  });
 });

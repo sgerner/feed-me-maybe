@@ -876,22 +876,6 @@ export function commitFetchedFeedResult(options: {
       }
 
       if (rankingInputChanged) {
-        db.prepare(
-          `UPDATE articles
-           SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
-           WHERE id = ?`,
-        ).run(existing.id);
-        db.prepare(
-          `DELETE FROM jobs
-           WHERE type = 'jev_process' AND status != 'processing'
-             AND json_valid(payload) = 1
-             AND json_extract(payload, '$.articleId') = ?`,
-        ).run(existing.id);
-        db.prepare(
-          `UPDATE article_ai_metadata
-           SET analysis_error = '', processed_at = NULL
-           WHERE article_id = ? AND analysis_status = 'ready'`,
-        ).run(existing.id);
         if (
           shouldUpgradeContent &&
           existingVisible &&
@@ -915,9 +899,19 @@ export function commitFetchedFeedResult(options: {
           existing.rejected = refreshedVisibility?.rejected ? 1 : 0;
           existing.thumbs_down = refreshedVisibility?.thumbs_down ? 1 : 0;
         }
-        updateHeuristicScore(existing.id);
-        refreshCombinedScore(existing.id);
-        if (existingVisible) rankingArticleIds.add(existing.id);
+        if (existingVisible) {
+          db.prepare(
+            `UPDATE articles
+             SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
+             WHERE id = ?`,
+          ).run(existing.id);
+        }
+        db.prepare(
+          `DELETE FROM jobs
+           WHERE type = 'jev_process' AND status != 'processing'
+             AND json_valid(payload) = 1
+             AND json_extract(payload, '$.articleId') = ?`,
+        ).run(existing.id);
       }
 
       const shouldQueueAi =
@@ -937,11 +931,22 @@ export function commitFetchedFeedResult(options: {
         if (aiJob) {
           db.prepare(
             `UPDATE article_ai_metadata
+             SET analysis_error = '', processed_at = NULL
+             WHERE article_id = ? AND analysis_status = 'ready'`,
+          ).run(existing.id);
+          db.prepare(
+            `UPDATE article_ai_metadata
              SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
              WHERE article_id = ? AND analysis_status IN ('failed', 'skipped')`,
           ).run(existing.id);
           aiQueuedArticleIds.add(existing.id);
         }
+      }
+
+      if (rankingInputChanged) {
+        updateHeuristicScore(existing.id);
+        refreshCombinedScore(existing.id);
+        if (existingVisible) rankingArticleIds.add(existing.id);
       }
     };
 

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   getPreferenceFeatureKeysForArticles,
@@ -150,6 +151,7 @@ function getFeedbackTargets(
     .all() as Array<{ article_id: string }>;
   const processingIds = processingRows.map((row) => row.article_id);
 
+  const aiConfigured = isAiProcessingConfigured();
   const recentCutoff = now - RECENT_ARTICLE_WINDOW_MS;
   const unscoredRows = db
     .prepare(
@@ -161,10 +163,29 @@ function getFeedbackTargets(
          AND COALESCE(a.rejected, 0) = 0
          AND COALESCE(a.thumbs_down, 0) = 0
          AND a.fetched_at >= ?
+         AND NOT EXISTS (
+           SELECT 1 FROM jobs crawl
+           WHERE crawl.type = 'article_crawl'
+             AND crawl.status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(crawl.payload) = 1
+                      THEN json_extract(crawl.payload, '$.articleId') END = +a.id
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM jobs ai
+           WHERE ai.type = 'ai_process'
+             AND (
+               ai.status = 'processing'
+               OR (? = 1 AND ai.status = 'queued')
+             )
+             AND CASE WHEN json_valid(ai.payload) = 1
+                      THEN json_extract(ai.payload, '$.articleId') END = +a.id
+         )
        ORDER BY a.fetched_at DESC, a.id DESC
        LIMIT ?`,
     )
-    .all(recentCutoff, RECENT_UNSCORED_LIMIT) as Array<{ id: string }>;
+    .all(recentCutoff, aiConfigured ? 1 : 0, RECENT_UNSCORED_LIMIT) as Array<{
+    id: string;
+  }>;
 
   const affectedRows = db
     .prepare(
@@ -231,17 +252,22 @@ export function markArticleForRankingRefresh(
   articleId: string,
   requestedRevision = getRankingFeedbackRevision(),
   now = Date.now(),
-): void {
+): boolean {
   const db = getDb();
   const article = db
     .prepare(
       `SELECT a.ranking_refreshed_at
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
-       WHERE a.id = ? AND f.enabled = 1`,
+       WHERE a.id = ?
+         AND f.enabled = 1
+         AND a.cleared_at IS NULL
+         AND COALESCE(a.hidden, 0) = 0
+         AND COALESCE(a.rejected, 0) = 0
+         AND COALESCE(a.thumbs_down, 0) = 0`,
     )
     .get(articleId) as { ranking_refreshed_at: number | null } | undefined;
-  if (!article) return;
+  if (!article) return false;
 
   const lastRefresh = Number(article.ranking_refreshed_at || 0);
   const notBefore = Math.max(now, lastRefresh + RANKING_REFRESH_RATE_LIMIT_MS);
@@ -253,6 +279,7 @@ export function markArticleForRankingRefresh(
        requested_revision = MAX(ranking_refresh_queue.requested_revision, excluded.requested_revision),
        not_before = MAX(ranking_refresh_queue.not_before, excluded.not_before)`,
   ).run(articleId, requestedRevision, notBefore, now);
+  return true;
 }
 
 /**
@@ -285,7 +312,16 @@ export function refreshRankingAfterProfileMutations(
   const db = getDb();
   const rows = db
     .prepare(
-      `SELECT a.id, COALESCE(f.enabled, 0) AS enabled
+      `SELECT a.id,
+              CASE
+                WHEN COALESCE(f.enabled, 0) = 1
+                  AND a.cleared_at IS NULL
+                  AND COALESCE(a.hidden, 0) = 0
+                  AND COALESCE(a.rejected, 0) = 0
+                  AND COALESCE(a.thumbs_down, 0) = 0
+                THEN 1
+                ELSE 0
+              END AS enabled
        FROM articles a
        LEFT JOIN feeds f ON f.id = a.feed_id
        WHERE a.id IN (SELECT value FROM json_each(?))`,
@@ -584,6 +620,7 @@ export async function flushRankingRefreshQueue(
   const db = getDb();
   const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
   const rankingProviderConfigured = isRankingProviderConfigured();
+  const aiConfigured = isAiProcessingConfigured();
   // Normally the foreign key removes these with their articles. Clean up
   // leftovers from databases where foreign-key enforcement was disabled so
   // they cannot keep the poller waking on work that can never be processed.
@@ -603,12 +640,24 @@ export async function flushRankingRefreshQueue(
        WHERE (? = 0 OR f.enabled = 0 OR q.not_before <= ?)
          AND (
            f.enabled = 0
-           OR NOT EXISTS (
-             SELECT 1 FROM jobs crawl
-             WHERE crawl.type = 'article_crawl'
-               AND crawl.status IN ('queued', 'processing')
-               AND CASE WHEN json_valid(crawl.payload) = 1
-                        THEN json_extract(crawl.payload, '$.articleId') END = q.article_id
+           OR (
+             NOT EXISTS (
+               SELECT 1 FROM jobs crawl
+               WHERE crawl.type = 'article_crawl'
+                 AND crawl.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(crawl.payload) = 1
+                          THEN json_extract(crawl.payload, '$.articleId') END = +q.article_id
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs ai
+               WHERE ai.type = 'ai_process'
+                 AND (
+                   ai.status = 'processing'
+                   OR (? = 1 AND ai.status = 'queued')
+                 )
+                 AND CASE WHEN json_valid(ai.payload) = 1
+                          THEN json_extract(ai.payload, '$.articleId') END = +q.article_id
+             )
            )
          )
        ORDER BY q.created_at ASC, q.article_id ASC
@@ -617,6 +666,7 @@ export async function flushRankingRefreshQueue(
     .all(
       rankingProviderConfigured ? 1 : 0,
       now,
+      aiConfigured ? 1 : 0,
       Math.max(1, Math.floor(limit)),
     ) as Array<{
     article_id: string;
