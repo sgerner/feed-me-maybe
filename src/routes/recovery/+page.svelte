@@ -19,6 +19,7 @@
   } from '#lib/utils/focus.ts';
   import {
     applyMutationToCachedArticle,
+    cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
     matchesOfflineVisibility,
@@ -854,21 +855,22 @@
         revertedIds.has(item.id),
       );
       const scope = offlineScope();
-      await Promise.all(
+      await cacheArticles(
+        scope,
         revertedItems.map((item) => {
           const reason = effectiveHideReason(item);
-          const revertType =
-            item.rejected || item.thumbsDown || reason === 'rejected'
-              ? 'thumbs_down'
-              : 'hide';
-          return applyMutationToCachedArticle(
-            scope,
-            item.id,
-            revertType,
-            toOfflineRecoveryArticle(item, reason),
-          ).catch(() => undefined);
+          const isRejected = Boolean(
+            item.rejected || item.thumbsDown || reason === 'rejected',
+          );
+          return {
+            ...toOfflineRecoveryArticle(item, reason),
+            hidden: true,
+            thumbs_down: isRejected,
+            rejected: isRejected,
+            hide_reason: isRejected ? 'rejected' : reason,
+          };
         }),
-      );
+      ).catch(() => undefined);
 
       const filtersChanged =
         selectedReason !== restoreFilters.reason ||

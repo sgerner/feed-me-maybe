@@ -406,10 +406,12 @@ export function applySettingsMutation(
               )
               .all() as Array<{ id: string }>;
             if (visibleCandidates.length > 0) {
-              newlyAutoHiddenIds = applyPreferenceModelToArticles(
-                visibleCandidates.map((row) => row.id),
-                { skipHeuristicUpdate: true },
-              );
+              newlyAutoHiddenIds = [
+                ...applyPreferenceModelToArticles(
+                  visibleCandidates.map((row) => row.id),
+                  { skipHeuristicUpdate: true },
+                ),
+              ];
             }
           }
           refreshRankingAfterGlobalProfileMutation({
@@ -460,10 +462,12 @@ export function applySettingsMutation(
               )
               .all() as Array<{ id: string }>;
             if (visibleCandidates.length > 0) {
-              newlyAutoHiddenIds = applyPreferenceModelToArticles(
-                visibleCandidates.map((row) => row.id),
-                { skipHeuristicUpdate: true },
-              );
+              newlyAutoHiddenIds = [
+                ...applyPreferenceModelToArticles(
+                  visibleCandidates.map((row) => row.id),
+                  { skipHeuristicUpdate: true },
+                ),
+              ];
             }
           }
           refreshRankingAfterGlobalProfileMutation({
