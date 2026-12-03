@@ -930,6 +930,16 @@ describe('feed ingester identity and duplicate handling', () => {
       now,
       now,
     );
+    db.prepare(
+      'INSERT INTO webhooks (id, name, url, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'hook-ingested-vis',
+      'Ingested Hook',
+      'https://1.1.1.1/ingested',
+      JSON.stringify(['article.manual_save', 'article.ingested']),
+      now,
+      now,
+    );
 
     vi.mocked(applyPreferenceModelToArticle).mockImplementation((articleId) => {
       const row = db

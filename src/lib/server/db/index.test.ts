@@ -322,7 +322,7 @@ describe('Database initialization', () => {
         .all();
       expect(versions).toEqual([
         ...Array.from({ length: 15 }, (_, i) => i + 1),
-        24,
+        156,
       ]);
       const articleIndexes = db
         .prepare(
@@ -350,10 +350,10 @@ describe('Database initialization', () => {
 
       // Simulate upgrading from legacy webhooks schema (without preset/headers and
       // legacy idx_jobs_prunable_completed without webhook_deliver) while upstream
-      // 1..15 AND coordinated sibling migrations 16..23 + 162 are already recorded,
+      // 1..15 AND coordinated sibling migrations 16..24 + 162/172/222 are already recorded,
       // plus verify a second startup on the combined schema is idempotent.
       db.exec(`
-        DELETE FROM schema_migrations WHERE version = 24;
+        DELETE FROM schema_migrations WHERE version = 156;
         DROP TABLE IF EXISTS webhook_deliveries;
         DROP TABLE IF EXISTS webhooks;
         CREATE TABLE webhooks (
@@ -385,7 +385,7 @@ describe('Database initialization', () => {
       const insertCoordMigration = db.prepare(
         'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
       );
-      for (const v of [16, 17, 18, 19, 20, 21, 22, 23, 162]) {
+      for (const v of [16, 17, 18, 19, 20, 21, 22, 23, 24, 162, 172, 222]) {
         insertCoordMigration.run(v, `coordinated_slot_${v}`, now);
       }
 
@@ -400,7 +400,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 162,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ]);
       expect(
         db
@@ -434,7 +434,7 @@ describe('Database initialization', () => {
       ]);
       db.exec(`
         DELETE FROM webhooks WHERE id = 'v13-hook';
-        DELETE FROM schema_migrations WHERE (version BETWEEN 16 AND 23) OR version = 162;
+        DELETE FROM schema_migrations WHERE (version BETWEEN 16 AND 24) OR version IN (162, 172, 222);
       `);
 
       // Live DB stays in WAL mode with header bytes 2, 2.

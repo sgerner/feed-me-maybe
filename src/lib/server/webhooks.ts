@@ -12,7 +12,11 @@ import {
 import {
   DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS,
   enqueueWebhookDelivery,
+  enqueueWebhookReplayJob,
+  isActiveJobAttempt,
   runDueJobs,
+  runWebhookJobAttempt,
+  supersedeWebhookDeliveryJobs,
   WEBHOOK_DELIVER_JOB_TYPE,
   type JobRecord,
 } from '#lib/server/feed/job-queue.ts';
@@ -822,7 +826,7 @@ export async function dispatchManualArticleSave(
 async function sendWebhook(
   hook: any,
   event: WebhookEvent,
-  deliveryId?: string,
+  deliveryId: string,
 ): Promise<{ status: number; durationMs: number }> {
   const startedAt = Date.now();
   const secret = revealSecret(hook.secret);
@@ -866,7 +870,7 @@ async function sendWebhook(
     'User-Agent': 'feed-me-maybe-webhook/1.0',
     ...(customHeaders || {}),
     'X-Feed-Me-Maybe-Event': payloadEvent.type,
-    'X-Feed-Me-Maybe-Delivery': deliveryId || crypto.randomUUID(),
+    'X-Feed-Me-Maybe-Delivery': deliveryId,
     'X-Feed-Me-Maybe-Timestamp': String(payloadEvent.timestamp),
   };
 
@@ -923,15 +927,30 @@ async function sendWebhook(
 
 export async function executeWebhookDeliveryJob(
   deliveryId: string,
-  job: Pick<JobRecord, 'id' | 'attempts' | 'maxAttempts' | 'payload'>,
+  job: Pick<JobRecord, 'id' | 'attempts' | 'maxAttempts' | 'payload'> & {
+    startedAt?: number | null;
+    leaseToken?: symbol;
+  },
   now = Date.now(),
 ): Promise<Record<string, unknown>> {
   const db = getDb();
+  if (!isActiveJobAttempt(job, db)) {
+    return { deliveryId, skipped: true, reason: 'attempt_superseded' };
+  }
+
   const delivery = db
     .prepare('SELECT * FROM webhook_deliveries WHERE id = ?')
     .get(deliveryId) as RawWebhookDeliveryRow | undefined;
   if (!delivery) {
     return { deliveryId, skipped: true, reason: 'delivery_missing' };
+  }
+  if (
+    (delivery.job_id !== null && delivery.job_id !== job.id) ||
+    (delivery.status !== 'queued' &&
+      delivery.status !== 'retrying' &&
+      delivery.status !== 'processing')
+  ) {
+    return { deliveryId, skipped: true, reason: 'attempt_superseded' };
   }
 
   const hook = db
@@ -944,21 +963,45 @@ export async function executeWebhookDeliveryJob(
   const isReplay =
     Boolean(job.payload && typeof job.payload === 'object') &&
     (job.payload as Record<string, unknown>).replay === true;
-  if (!hook.enabled && !isReplay) {
-    db.prepare(
-      `UPDATE webhook_deliveries
-       SET status = 'failed', attempts = ?, error_message = 'Webhook disabled',
-           next_retry_at = NULL, completed_at = ?, updated_at = ?
-       WHERE id = ?`,
-    ).run(job.attempts, now, now, deliveryId);
+
+  const claimOutcome = db
+    .transaction((): 'claimed' | 'disabled' | 'superseded' => {
+      if (!isActiveJobAttempt(job, db)) {
+        return 'superseded';
+      }
+      if (!hook.enabled && !isReplay) {
+        const disabledUpdate = db
+          .prepare(
+            `UPDATE webhook_deliveries
+             SET status = 'failed', attempts = ?, error_message = 'Webhook disabled',
+                 next_retry_at = NULL, completed_at = ?, updated_at = ?
+             WHERE id = ?
+               AND (job_id IS NULL OR job_id = ?)
+               AND status IN ('queued', 'retrying', 'processing')`,
+          )
+          .run(job.attempts, now, now, deliveryId, job.id);
+        return disabledUpdate.changes === 1 ? 'disabled' : 'superseded';
+      }
+
+      const claimUpdate = db
+        .prepare(
+          `UPDATE webhook_deliveries
+           SET status = 'processing', attempts = ?, job_id = ?, updated_at = ?
+           WHERE id = ?
+             AND (job_id IS NULL OR job_id = ?)
+             AND status IN ('queued', 'retrying', 'processing')`,
+        )
+        .run(job.attempts, job.id, now, deliveryId, job.id);
+      return claimUpdate.changes === 1 ? 'claimed' : 'superseded';
+    })
+    .immediate();
+
+  if (claimOutcome === 'disabled') {
     return { deliveryId, skipped: true, reason: 'webhook_disabled' };
   }
-
-  db.prepare(
-    `UPDATE webhook_deliveries
-     SET status = 'processing', attempts = ?, job_id = ?, updated_at = ?
-     WHERE id = ?`,
-  ).run(job.attempts, job.id, now, deliveryId);
+  if (claimOutcome !== 'claimed') {
+    return { deliveryId, skipped: true, reason: 'attempt_superseded' };
+  }
 
   let parsedEvent: WebhookEvent;
   try {
@@ -972,20 +1015,38 @@ export async function executeWebhookDeliveryJob(
   try {
     const outcome = await sendWebhook(hook, parsedEvent, delivery.id);
     const completedAt = Date.now();
-    db.prepare(
-      `UPDATE webhook_deliveries
-       SET status = 'delivered', attempts = ?, response_status = ?,
-           duration_ms = ?, error_message = '', next_retry_at = NULL,
-           completed_at = ?, updated_at = ?
-       WHERE id = ?`,
-    ).run(
-      job.attempts,
-      outcome.status,
-      outcome.durationMs,
-      completedAt,
-      completedAt,
-      deliveryId,
-    );
+    const settled = db
+      .transaction((): boolean => {
+        if (!isActiveJobAttempt(job, db)) {
+          return false;
+        }
+        const deliveredUpdate = db
+          .prepare(
+            `UPDATE webhook_deliveries
+             SET status = 'delivered', attempts = ?, response_status = ?,
+                 duration_ms = ?, error_message = '', next_retry_at = NULL,
+                 completed_at = ?, updated_at = ?
+             WHERE id = ?
+               AND job_id = ?
+               AND status = 'processing'
+               AND attempts = ?`,
+          )
+          .run(
+            job.attempts,
+            outcome.status,
+            outcome.durationMs,
+            completedAt,
+            completedAt,
+            deliveryId,
+            job.id,
+            job.attempts,
+          );
+        return deliveredUpdate.changes === 1;
+      })
+      .immediate();
+    if (!settled) {
+      return { deliveryId, skipped: true, reason: 'attempt_superseded' };
+    }
     clearLegacyWebhookDiagnosticsOnRecovery(
       hook.id,
       getUnambiguousLegacyWebhookTargets(hook.id, [hook.url]),
@@ -998,14 +1059,30 @@ export async function executeWebhookDeliveryJob(
       delivered: true,
     };
   } catch (err) {
-    recordWebhookDiagnosticFailure({
-      webhookId: hook.id,
-      deliveryId,
-      url: hook.url,
-      event: parsedEvent.type,
-      error: err,
-      attempt: job.attempts,
-    });
+    const stillOwned =
+      isActiveJobAttempt(job, db) &&
+      Boolean(
+        db
+          .prepare(
+            `SELECT 1 FROM webhook_deliveries
+             WHERE id = ?
+               AND job_id = ?
+               AND status = 'processing'
+               AND attempts = ?
+             LIMIT 1`,
+          )
+          .get(deliveryId, job.id, job.attempts),
+      );
+    if (stillOwned) {
+      recordWebhookDiagnosticFailure({
+        webhookId: hook.id,
+        deliveryId,
+        url: hook.url,
+        event: parsedEvent.type,
+        error: err,
+        attempt: job.attempts,
+      });
+    }
     throw err;
   }
 }
@@ -1040,13 +1117,10 @@ export async function replayWebhookDelivery(
   const unreadableError = getUnreadableCredentialError(hook);
   if (unreadableError) {
     db.transaction(() => {
-      db.prepare(
-        `DELETE FROM jobs
-         WHERE type = ?
-           AND status = 'queued'
-           AND json_valid(payload) = 1
-           AND json_extract(payload, '$.deliveryId') = ?`,
-      ).run(WEBHOOK_DELIVER_JOB_TYPE, deliveryId);
+      supersedeWebhookDeliveryJobs(
+        { deliveryId },
+        { supersededBy: 'unreadable_credentials', now },
+      );
       db.prepare(
         `UPDATE webhook_deliveries
          SET status = 'failed', attempts = 0, job_id = NULL,
@@ -1076,28 +1150,29 @@ export async function replayWebhookDelivery(
     return toDeliverySummary(failedRow);
   }
 
-  db.transaction(() => {
-    const job = enqueueWebhookDelivery(deliveryId, webhookId, {
-      replay: true,
-      now,
-      maxAttempts: DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS,
-      scheduledAt: now,
-    });
-    db.prepare(
-      `UPDATE webhook_deliveries
-       SET status = 'queued', attempts = 0, max_attempts = ?,
-           job_id = ?, response_status = NULL, duration_ms = NULL,
-           error_message = '', next_retry_at = NULL, completed_at = NULL,
-           updated_at = ?
-       WHERE id = ?`,
-    ).run(DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS, job.id, now, deliveryId);
-  }).immediate();
+  const replayJobId = db
+    .transaction(() => {
+      const job = enqueueWebhookReplayJob(deliveryId, webhookId, {
+        now,
+        maxAttempts: DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS,
+        scheduledAt: now,
+      });
+      db.prepare(
+        `UPDATE webhook_deliveries
+         SET status = 'queued', attempts = 0, max_attempts = ?,
+             job_id = ?, response_status = NULL, duration_ms = NULL,
+             error_message = '', next_retry_at = NULL, completed_at = NULL,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS, job.id, now, deliveryId);
+      return job.id;
+    })
+    .immediate();
 
-  wakePoller();
-  await runDueJobs({
-    maxJobs: 16,
-    types: [WEBHOOK_DELIVER_JOB_TYPE],
-  });
+  const disposition = await runWebhookJobAttempt(replayJobId);
+  if (disposition === 'retried') {
+    wakePoller();
+  }
 
   const updated = db
     .prepare('SELECT * FROM webhook_deliveries WHERE id = ?')
@@ -1390,11 +1465,14 @@ export function getWebhooks(): PublicWebhookRow[] {
           failedAt: latestDelivery.updated_at,
           event: latestDelivery.event_type,
         };
-      } else if (latestDelivery.status === 'failed' && loggedFailure) {
+      } else if (
+        latestDelivery.status === 'failed' &&
+        (loggedFailure || latestDelivery.updated_at > hook.updated_at)
+      ) {
         activeFailure = {
           message:
             latestDelivery.error_message ||
-            loggedFailure.message ||
+            loggedFailure?.message ||
             'Delivery failed',
           failedAt: latestDelivery.updated_at,
           event: latestDelivery.event_type,
@@ -1598,13 +1676,10 @@ export function deleteWebhook(id: string) {
     ? getUnambiguousLegacyWebhookTargets(id, [existing.url])
     : [];
   db.transaction(() => {
-    db.prepare(
-      `DELETE FROM jobs
-       WHERE type = ?
-         AND status = 'queued'
-         AND json_valid(payload) = 1
-         AND json_extract(payload, '$.webhookId') = ?`,
-    ).run(WEBHOOK_DELIVER_JOB_TYPE, id);
+    supersedeWebhookDeliveryJobs(
+      { webhookId: id },
+      { supersededBy: 'webhook_deleted' },
+    );
     db.prepare('DELETE FROM webhooks WHERE id = ?').run(id);
   }).immediate();
   clearWebhookErrors(id, legacyTargetsToClear);

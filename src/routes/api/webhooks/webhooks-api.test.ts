@@ -328,7 +328,19 @@ describe('webhooks API request bodies', () => {
           .get('api-art-1'),
       ).toBe(0);
 
-      // Replay the failed delivery once remote recovers (200)
+      // Disable the webhook, then replay the delivery while disabled and verify the same delivery ID is sent
+      const disableRes = await PATCH_BY_ID({
+        params: { id: hookId },
+        request: new Request(`http://localhost/api/webhooks/${hookId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: false }),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof PATCH_BY_ID>[0]);
+      expect(disableRes.status).toBe(200);
+
+      // Replay the failed delivery once remote recovers (200), even while disabled
       statusToReturn = 200;
       const replayRes = await REPLAY_DELIVERY({
         params: { id: hookId, deliveryId },
@@ -341,6 +353,13 @@ describe('webhooks API request bodies', () => {
         status: 'delivered',
         response_status: 200,
       });
+      expect(capturedRequests).toHaveLength(2);
+      expect(capturedRequests[0]?.headers.get('x-feed-me-maybe-delivery')).toBe(
+        deliveryId,
+      );
+      expect(capturedRequests[1]?.headers.get('x-feed-me-maybe-delivery')).toBe(
+        deliveryId,
+      );
       expect(capturedRequests.at(-1)?.headers.get('authorization')).toBe(
         'Token api-secret-123',
       );

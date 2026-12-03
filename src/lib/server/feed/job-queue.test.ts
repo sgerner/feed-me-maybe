@@ -3180,13 +3180,13 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // The lookup index (v14), Reddit comments (v15), and durable webhooks (v24) migrations coexist.
+    // The lookup index (v14), Reddit comments (v15), and durable webhooks (v156) migrations coexist.
     expect(
       db
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all(),
-    ).toEqual([...Array.from({ length: 15 }, (_, i) => i + 1), 24]);
+    ).toEqual([...Array.from({ length: 15 }, (_, i) => i + 1), 156]);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(

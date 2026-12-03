@@ -119,6 +119,7 @@ const ARTICLE_INSERT_CHUNK_SIZE = 50;
 const ARTICLE_SELECT_CHUNK_SIZE = 400;
 const ALLOWED_WEBHOOK_EVENTS = new Set([
   'article.saved',
+  'article.manual_save',
   'article.read',
   'article.thumbs_up',
   'article.ingested',

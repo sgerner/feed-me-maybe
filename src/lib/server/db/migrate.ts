@@ -781,7 +781,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 24,
+    version: 156,
     name: 'webhooks_presets_and_durable_deliveries',
     apply: (db) => {
       ensureColumn(db, 'webhooks', 'preset', "TEXT NOT NULL DEFAULT 'json'");
