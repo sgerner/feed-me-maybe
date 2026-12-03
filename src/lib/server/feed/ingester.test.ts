@@ -1,5 +1,6 @@
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -9,9 +10,20 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
-vi.mock('./fetcher', () => ({
-  fetchFeed: vi.fn(),
+vi.mock('node:dns/promises', () => ({
+  default: {
+    lookup: vi
+      .fn()
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }]),
+  },
 }));
+vi.mock('./fetcher', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./fetcher')>();
+  return {
+    ...actual,
+    fetchFeed: vi.fn(),
+  };
+});
 vi.mock('#lib/server/preferences.ts', () => ({
   applyPreferenceModelToArticle: vi.fn(),
   updateHeuristicScore: vi.fn(),
@@ -105,6 +117,10 @@ describe('feed ingester identity and duplicate handling', () => {
         .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
         .get('feed-etag-rollback'),
     ).toEqual({ etag: 'new-etag', last_modified_header: 'new-modified' });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   afterAll(() => {
@@ -880,6 +896,111 @@ describe('feed ingester identity and duplicate handling', () => {
     }
   });
 
+  it('persists external_url and comments_url and backfills empty values on re-ingest while keeping canonical url identity', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-reddit-parity',
+      'https://www.reddit.com/r/programming/.rss',
+      'reddit',
+      now,
+      now,
+    );
+
+    // First ingest simulates an older row before aggregator URLs were extracted.
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 't3_backfill1',
+          url: 'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+          title: 'Link Story',
+          summary: 'Submitted link',
+          categories: ['r/programming'],
+        },
+        {
+          guid: 't3_fresh1',
+          url: 'https://www.reddit.com/r/programming/comments/fresh1/fresh_story/',
+          externalUrl: 'https://publisher.example/fresh-story',
+          commentsUrl:
+            'https://www.reddit.com/r/programming/comments/fresh1/fresh_story/',
+          title: 'Fresh Story',
+          summary: 'Fresh link',
+          categories: ['r/programming'],
+        },
+      ],
+    });
+
+    const first = await ingestFeed({ feedId: 'feed-reddit-parity' });
+    expect(first.success).toBe(true);
+    expect(first.articlesNew).toBe(2);
+
+    const freshRow = db
+      .prepare(
+        'SELECT url, external_url, comments_url FROM articles WHERE guid = ?',
+      )
+      .get('t3_fresh1') as {
+      url: string;
+      external_url: string;
+      comments_url: string;
+    };
+    expect(freshRow).toEqual({
+      url: 'https://www.reddit.com/r/programming/comments/fresh1/fresh_story',
+      external_url: 'https://publisher.example/fresh-story',
+      comments_url:
+        'https://www.reddit.com/r/programming/comments/fresh1/fresh_story/',
+    });
+
+    const originalId = db
+      .prepare('SELECT id FROM articles WHERE guid = ?')
+      .pluck()
+      .get('t3_backfill1') as string;
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 't3_backfill1',
+          url: 'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+          externalUrl: 'https://publisher.example/link-story',
+          commentsUrl:
+            'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+          title: 'Link Story',
+          summary: 'Submitted link',
+          categories: ['r/programming'],
+        },
+      ],
+    });
+
+    const second = await ingestFeed({ feedId: 'feed-reddit-parity' });
+    expect(second.success).toBe(true);
+    expect(second.articlesNew).toBe(0);
+
+    const backfilledRow = db
+      .prepare(
+        'SELECT id, url, external_url, comments_url FROM articles WHERE guid = ?',
+      )
+      .get('t3_backfill1') as {
+      id: string;
+      url: string;
+      external_url: string;
+      comments_url: string;
+    };
+    expect(backfilledRow).toEqual({
+      id: originalId,
+      url: 'https://www.reddit.com/r/programming/comments/backfill1/link_story',
+      external_url: 'https://publisher.example/link-story',
+      comments_url:
+        'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+    });
+  });
+
   it('caps articles.author to 512 characters on insert and author reconciliation', async () => {
     const { commitFetchedFeedResult } = await import('./ingester');
     const { getDb } = await import('#lib/server/db/index.ts');
@@ -1206,6 +1327,544 @@ describe('feed ingester identity and duplicate handling', () => {
     expect(expiredStatuses).toEqual([
       { id: 'fresh-null-log', status: 'error' },
       { id: 'stale-fetching-null-log', status: 'error' },
+    ]);
+  });
+
+  it('handles JSON "null" and non-string originalUrl in Reddit source_metadata and maps SafeFetchError permanentFailure without errorCode', async () => {
+    const reddit = await import('#lib/server/sources/reddit.ts');
+    const { SafeFetchError } = await import('#lib/server/network.ts');
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, source_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-reddit-null-meta',
+      'https://www.reddit.com/r/sveltejs',
+      'reddit',
+      'null',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, source_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-reddit-bad-url-meta',
+      'https://www.reddit.com/r/typescript',
+      'reddit',
+      JSON.stringify({ originalUrl: 12345 }),
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-safe-fetch-err', 'https://example.com/rss', 'rss', now, now);
+
+    const redditSpy = vi.spyOn(reddit, 'fetchRedditSource').mockResolvedValue({
+      success: true,
+      title: 'r/sveltejs',
+      items: [],
+    });
+
+    try {
+      const nullMetaResult = await ingestFeed({
+        feedId: 'feed-reddit-null-meta',
+      });
+      expect(nullMetaResult.success).toBe(true);
+      expect(redditSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          originalUrl: 'https://www.reddit.com/r/sveltejs',
+          normalizedUrl: 'https://www.reddit.com/r/sveltejs',
+        }),
+        expect.anything(),
+      );
+
+      const badUrlMetaResult = await ingestFeed({
+        feedId: 'feed-reddit-bad-url-meta',
+      });
+      expect(badUrlMetaResult.success).toBe(true);
+      expect(redditSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          originalUrl: 'https://www.reddit.com/r/typescript',
+          normalizedUrl: 'https://www.reddit.com/r/typescript',
+        }),
+        expect.anything(),
+      );
+
+      vi.mocked(fetchFeed).mockRejectedValueOnce(
+        new SafeFetchError('Blocked private host', 'private_network'),
+      );
+      const permanentErr = await ingestFeed({ feedId: 'feed-safe-fetch-err' });
+      expect(permanentErr).toEqual({
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        error: 'Blocked private host',
+        permanentFailure: true,
+      });
+      expect(permanentErr).not.toHaveProperty('errorCode');
+
+      vi.mocked(fetchFeed).mockRejectedValueOnce(
+        new SafeFetchError('DNS timeout', 'dns_failure'),
+      );
+      const transientErr = await ingestFeed({ feedId: 'feed-safe-fetch-err' });
+      expect(transientErr).toEqual({
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        error: 'DNS timeout',
+      });
+    } finally {
+      redditSpy.mockRestore();
+    }
+  });
+
+  it('deduplicates entity-titled Reddit posts and comments across bidirectional .rss and .json fallback polls without losing triage state or Markdown', async () => {
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const { fetchFeed } = await import('./fetcher');
+    const actualFetcher =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { renderContent } = await import('#lib/utils/format.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, source_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-reddit-fallback',
+      'https://www.reddit.com/r/rust',
+      'reddit',
+      JSON.stringify({ originalUrl: 'https://www.reddit.com/r/rust' }),
+      now,
+      now,
+    );
+
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>r/rust</title>
+        <entry>
+          <id>t3_post1</id>
+          <title>Rust &amp; TypeScript: Vec&lt;T&gt; &#8212; 2026</title>
+          <link href="https://www.reddit.com/r/rust/comments/post1/rust_typescript/" />
+          <author><name>/u/alice</name></author>
+          <category term="rust" label="r/rust" />
+          <updated>2026-03-01T12:00:00Z</updated>
+          <content type="html">&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;p&gt;Spec: &lt;a href="https://example.com/spec"&gt;https://example.com/spec&lt;/a&gt; with &lt;code&gt;Result&amp;lt;Vec&amp;lt;String&amp;gt;, Error&amp;gt;&lt;/code&gt;&lt;/p&gt;&lt;pre&gt;&lt;code&gt;&amp;lt;script&amp;gt;console.log("demo");&amp;lt;/script&amp;gt;
+&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;</content>
+        </entry>
+        <entry>
+          <id>t1_com1</id>
+          <title>/u/carol on Async &amp; Await &lt;2026&gt;</title>
+          <link href="https://www.reddit.com/r/rust/comments/post0/async_await/com1/" />
+          <author><name>/u/carol</name></author>
+          <category term="rust" label="r/rust" />
+          <updated>2026-03-01T12:05:00Z</updated>
+          <content type="html">&lt;div class="md"&gt;&lt;p&gt;Try &lt;code&gt;Pin&amp;lt;Box&amp;lt;dyn Future&amp;gt;&amp;gt;&lt;/code&gt;&lt;/p&gt;&lt;/div&gt;</content>
+        </entry>
+      </feed>`;
+
+    const jsonListingPayload = {
+      kind: 'Listing',
+      data: {
+        children: [
+          {
+            kind: 't3',
+            data: {
+              id: 'post1',
+              title: 'Rust &amp; TypeScript: Vec&lt;T&gt; &#8212; 2026',
+              permalink: '/r/rust/comments/post1/rust_typescript/',
+              author: 'alice',
+              subreddit: 'rust',
+              link_flair_text: 'Types &amp; Lifetimes',
+              is_self: true,
+              created_utc: 1772366400,
+              selftext_html: null,
+              selftext: [
+                'Spec: &lt;https://example.com/spec&gt; with `Result&lt;Vec&lt;String&gt;, Error&gt;`',
+                '',
+                '```html',
+                '&lt;script&gt;console.log("demo");&lt;/script&gt;',
+                '```',
+              ].join('\n'),
+            },
+          },
+          {
+            kind: 't1',
+            data: {
+              id: 'com1',
+              author: 'carol',
+              subreddit: 'rust',
+              link_title: 'Async &amp; Await &lt;2026&gt;',
+              permalink: '/r/rust/comments/post0/async_await/com1/',
+              created_utc: 1772366700,
+              body_html: null,
+              body: 'Try `Pin&lt;Box&lt;dyn Future&gt;&gt;`',
+            },
+          },
+        ],
+      },
+    };
+
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(atomXml, {
+            status: 200,
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+      );
+      vi.mocked(fetchFeed).mockImplementationOnce((url, opts) =>
+        actualFetcher.fetchFeed(url, opts),
+      );
+
+      const rssFirst = await ingestFeed({ feedId: 'feed-reddit-fallback' });
+      expect(rssFirst).toMatchObject({
+        success: true,
+        articlesFound: 2,
+        articlesNew: 2,
+      });
+
+      db.prepare(
+        "UPDATE articles SET saved = 1, read = 1, thumbs_up = 1 WHERE guid = 't3_post1'",
+      ).run();
+      db.prepare("UPDATE articles SET hidden = 1 WHERE guid = 't1_com1'").run();
+
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: false,
+        items: [],
+        httpStatus: 503,
+        error: 'HTTP error 503',
+      });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify(jsonListingPayload), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        ),
+      );
+
+      const jsonFallback = await ingestFeed({ feedId: 'feed-reddit-fallback' });
+      expect(jsonFallback).toMatchObject({
+        success: true,
+        articlesFound: 2,
+        articlesNew: 0,
+      });
+
+      const rowsAfterFallback = db
+        .prepare(
+          'SELECT guid, title, saved, read, hidden, thumbs_up FROM articles WHERE feed_id = ? ORDER BY guid',
+        )
+        .all('feed-reddit-fallback') as Array<{
+        guid: string;
+        title: string;
+        saved: number;
+        read: number;
+        hidden: number;
+        thumbs_up: number;
+      }>;
+      expect(rowsAfterFallback).toEqual([
+        {
+          guid: 't1_com1',
+          title: '/u/carol on Async & Await <2026>',
+          saved: 0,
+          read: 0,
+          hidden: 1,
+          thumbs_up: 0,
+        },
+        {
+          guid: 't3_post1',
+          title: 'Rust & TypeScript: Vec<T> — 2026',
+          saved: 1,
+          read: 1,
+          hidden: 0,
+          thumbs_up: 1,
+        },
+      ]);
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, source_type, source_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(
+        'feed-json-then-rss',
+        'https://www.reddit.com/r/typescript',
+        'reddit',
+        JSON.stringify({ originalUrl: 'https://www.reddit.com/r/typescript' }),
+        now,
+        now,
+      );
+
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: false,
+        items: [],
+        httpStatus: 502,
+        error: 'HTTP error 502',
+      });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify(jsonListingPayload), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        ),
+      );
+
+      const jsonInitial = await ingestFeed({ feedId: 'feed-json-then-rss' });
+      expect(jsonInitial).toMatchObject({
+        success: true,
+        articlesFound: 2,
+        articlesNew: 2,
+      });
+
+      const jsonStoredPost = db
+        .prepare(
+          "SELECT content, categories FROM articles WHERE feed_id = 'feed-json-then-rss' AND guid = 't3_post1'",
+        )
+        .get() as { content: string; categories: string };
+      expect(JSON.parse(jsonStoredPost.categories)).toEqual([
+        'r/rust',
+        'Types & Lifetimes',
+      ]);
+      const renderedJsonBody = renderContent(
+        jsonStoredPost.content,
+        'https://www.reddit.com/r/rust/comments/post1/rust_typescript/',
+      );
+      expect(renderedJsonBody).toContain('href="https://example.com/spec"');
+      expect(renderedJsonBody).toContain(
+        '<code>Result&lt;Vec&lt;String&gt;, Error&gt;</code>',
+      );
+      expect(renderedJsonBody).toContain(
+        '&lt;script&gt;console.log(&quot;demo&quot;);&lt;/script&gt;',
+      );
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(atomXml, {
+            status: 200,
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+      );
+      vi.mocked(fetchFeed).mockImplementationOnce((url, opts) =>
+        actualFetcher.fetchFeed(url, opts),
+      );
+
+      const rssRecovery = await ingestFeed({ feedId: 'feed-json-then-rss' });
+      expect(rssRecovery).toMatchObject({
+        success: true,
+        articlesFound: 2,
+        articlesNew: 0,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM articles WHERE feed_id = 'feed-json-then-rss'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+      dnsSpy.mockRestore();
+    }
+  });
+
+  it('reconciles standalone legacy reddit_ GUIDs in place, repairs truncated bookmarked bodies once, updates summaries, and preserves saved=1 lock afterward', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-legacy-reddit',
+      'https://www.reddit.com/r/rust',
+      'reddit',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, author, summary, content, categories, saved, read, hidden, fetched_at, created_at, updated_at)
+       VALUES
+         ('legacy-self-row', 'feed-legacy-reddit', 'reddit_self1', 'https://www.reddit.com/r/rust/comments/self1/types/', 'Rust &amp; Generics', 'u/alice', 'See  and use Vec', 'See  and use Vec', '["r/rust","Q&amp;A"]', 1, 1, 0, ?, ?, ?),
+         ('legacy-link-row', 'feed-legacy-reddit', 'reddit_link1', 'https://www.reddit.com/r/rust/comments/link1/news/', 'Release &amp; Notes', 'u/bob', 'Old summary', '', '["r/rust"]', 0, 0, 1, ?, ?, ?),
+         ('legacy-com-row', 'feed-legacy-reddit', 'reddit_com9', 'https://www.reddit.com/r/rust/comments/self1/types/com9/', 'Comment on: Rust &amp; Generics', 'u/carol', 'Short', 'Use Option', '["r/rust"]', 1, 0, 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now);
+
+    const canonicalContent =
+      '<p>See <a href="https://example.com/docs" target="_blank" rel="noopener noreferrer">https://example.com/docs</a> and use <code>Vec&lt;String&gt;</code></p>';
+    const canonicalCommentContent = '<p>Use <code>Option&lt;T&gt;</code></p>';
+
+    const upgradeResult = commitFetchedFeedResult({
+      feedId: 'feed-legacy-reddit',
+      fetchResult: {
+        success: true,
+        title: 'r/rust',
+        items: [
+          {
+            guid: 't3_self1',
+            url: 'https://www.reddit.com/r/rust/comments/self1/types/',
+            title: 'Rust & Generics',
+            author: 'u/alice',
+            summary: canonicalContent,
+            content: canonicalContent,
+            categories: ['r/rust', 'Q&A'],
+          },
+          {
+            guid: 't3_link1',
+            url: 'https://www.reddit.com/r/rust/comments/link1/news/',
+            title: 'Release & Notes',
+            author: 'u/bob',
+            summary: 'Edited link summary',
+            categories: ['r/rust'],
+          },
+          {
+            guid: 't1_com9',
+            url: 'https://www.reddit.com/r/rust/comments/self1/types/com9/',
+            title: '/u/carol on Rust & Generics',
+            author: 'u/carol',
+            summary: canonicalCommentContent,
+            content: canonicalCommentContent,
+            categories: ['r/rust'],
+          },
+        ],
+      },
+    });
+
+    expect(upgradeResult.articlesNew).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM articles WHERE feed_id = 'feed-legacy-reddit'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(3);
+
+    const upgradedSelf = db
+      .prepare(
+        "SELECT id, guid, title, summary, content, categories, saved, read FROM articles WHERE id = 'legacy-self-row'",
+      )
+      .get() as {
+      id: string;
+      guid: string;
+      title: string;
+      summary: string;
+      content: string;
+      categories: string;
+      saved: number;
+      read: number;
+    };
+    expect(upgradedSelf).toEqual({
+      id: 'legacy-self-row',
+      guid: 't3_self1',
+      title: 'Rust & Generics',
+      summary: canonicalContent,
+      content: canonicalContent,
+      categories: '["r/rust","Q&A"]',
+      saved: 1,
+      read: 1,
+    });
+
+    const upgradedLink = db
+      .prepare(
+        "SELECT guid, title, summary, hidden FROM articles WHERE id = 'legacy-link-row'",
+      )
+      .get() as {
+      guid: string;
+      title: string;
+      summary: string;
+      hidden: number;
+    };
+    expect(upgradedLink).toEqual({
+      guid: 't3_link1',
+      title: 'Release & Notes',
+      summary: 'Edited link summary',
+      hidden: 1,
+    });
+
+    const upgradedComment = db
+      .prepare(
+        "SELECT guid, title, content, saved FROM articles WHERE id = 'legacy-com-row'",
+      )
+      .get() as { guid: string; title: string; content: string; saved: number };
+    expect(upgradedComment).toEqual({
+      guid: 't1_com9',
+      title: '/u/carol on Rust & Generics',
+      content: canonicalCommentContent,
+      saved: 1,
+    });
+
+    commitFetchedFeedResult({
+      feedId: 'feed-legacy-reddit',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 't3_self1',
+            url: 'https://www.reddit.com/r/rust/comments/self1/types/',
+            title: 'Rust & Generics',
+            summary: '<p>Upstream edit attempt</p>',
+            content: '<p>' + 'Upstream edited body '.repeat(20) + '</p>',
+            categories: ['r/rust', 'Q&A'],
+          },
+        ],
+      },
+    });
+
+    expect(
+      db
+        .prepare("SELECT content FROM articles WHERE id = 'legacy-self-row'")
+        .pluck()
+        .get(),
+    ).toBe(canonicalContent);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES
+         ('dup-legacy', 'feed-legacy-reddit', 'reddit_dup1', 'https://www.reddit.com/r/rust/comments/dup1/p/', 'Dup Old', 'Old', '', ?, ?, ?),
+         ('dup-canon', 'feed-legacy-reddit', 't3_dup1', 'https://www.reddit.com/r/rust/comments/dup1/p/', 'Dup Canon', 'Canon', '', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const dupResult = commitFetchedFeedResult({
+      feedId: 'feed-legacy-reddit',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 't3_dup1',
+            url: 'https://www.reddit.com/r/rust/comments/dup1/p/',
+            title: 'Dup Canon Updated',
+            summary: 'Updated summary',
+            categories: ['r/rust'],
+          },
+        ],
+      },
+    });
+    expect(dupResult.articlesNew).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT guid, title FROM articles WHERE id IN ('dup-legacy', 'dup-canon') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      { guid: 't3_dup1', title: 'Dup Canon Updated' },
+      { guid: 'reddit_dup1', title: 'Dup Old' },
     ]);
   });
 });

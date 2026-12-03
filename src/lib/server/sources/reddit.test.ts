@@ -13,6 +13,7 @@ import {
   attachLazySanitizedBodies,
   fetchFeed,
 } from '#lib/server/feed/fetcher.ts';
+import { renderContent } from '#lib/utils/format.ts';
 import {
   isRedditUrl,
   normalizeRedditUrl,
@@ -320,8 +321,8 @@ describe('parseRedditPost', () => {
     );
     expect(item.title).toBe('Hello world');
     expect(item.author).toBe('u/alice');
-    expect(item.content).toBe('This is the body.');
-    expect(item.summary).toBe('This is the body.');
+    expect(item.content).toBe('<p>This is the body.</p>');
+    expect(item.summary).toBe('<p>This is the body.</p>');
     expect(item.categories).toEqual(['r/test', 'Discussion']);
     expect(item.publishedAt?.toISOString()).toBe(
       new Date(1710000000 * 1000).toISOString(),
@@ -452,6 +453,131 @@ describe('parseRedditPost', () => {
     );
     expect(anonymousComment.guid).toBe('t1_c100');
     expect(anonymousComment.title).toBe('Comment on: Thread & Topic');
+  });
+
+  it('populates commentsUrl on posts and omits externalUrl when URL matches thread permalink', () => {
+    const linkPost = parseRedditPost({
+      id: 'lp1',
+      title: 'External Link Post',
+      permalink: '/r/programming/comments/lp1/external_link_post/',
+      url: 'https://publisher.example/story',
+      is_self: false,
+      selftext: '',
+    });
+    expect(linkPost.url).toBe(
+      'https://www.reddit.com/r/programming/comments/lp1/external_link_post/',
+    );
+    expect(linkPost.externalUrl).toBe('https://publisher.example/story');
+    expect(linkPost.commentsUrl).toBe(
+      'https://www.reddit.com/r/programming/comments/lp1/external_link_post/',
+    );
+
+    const selfPostWithUrl = parseRedditPost({
+      id: 'sp1',
+      title: 'Self Post With Permalink URL',
+      permalink: '/r/programming/comments/sp1/self_post/',
+      url: 'https://old.reddit.com/r/programming/comments/sp1/self_post',
+      is_self: false,
+      selftext: 'Discussion text',
+    });
+    expect(selfPostWithUrl.externalUrl).toBeUndefined();
+    expect(selfPostWithUrl.commentsUrl).toBe(
+      'https://www.reddit.com/r/programming/comments/sp1/self_post/',
+    );
+  });
+
+  it('decodes HTML entities in post titles, category flairs, selftext_html, and body_html before sanitization', () => {
+    const selfPost = parseRedditPost(
+      {
+        id: 'htmlpost1',
+        title:
+          'Rust &amp; Go: Vec&lt;T&gt; &#8212; &quot;2026&quot; &#39;Guide&#39;',
+        permalink: '/r/rust/comments/htmlpost1/rust_go/',
+        author: 'dana',
+        subreddit: 'rust',
+        link_flair_text: 'Q&amp;A &lt;Types&gt;',
+        is_self: true,
+        selftext: 'Fallback text that should not override selftext_html',
+        selftext_html:
+          '&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;p&gt;Docs: &lt;a href="https://example.com/spec?a=1&amp;amp;b=2"&gt;https://example.com/spec?a=1&amp;amp;b=2&lt;/a&gt; and Vec&amp;lt;String&amp;gt; or &lt;code&gt;Result&amp;lt;Vec&amp;lt;u8&amp;gt;, Error&amp;gt;&lt;/code&gt;&lt;/p&gt;\n&lt;pre&gt;&lt;code&gt;&amp;lt;div class="card"&amp;gt;\n  &amp;lt;script&amp;gt;console.log("safe");&amp;lt;/script&amp;gt;\n&amp;lt;/div&amp;gt;\n&lt;/code&gt;&lt;/pre&gt;&lt;script&gt;alert("xss")&lt;/script&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;',
+      },
+      't3',
+    );
+
+    expect(selfPost.guid).toBe('t3_htmlpost1');
+    expect(selfPost.title).toBe('Rust & Go: Vec<T> — "2026" \'Guide\'');
+    expect(selfPost.categories).toEqual(['r/rust', 'Q&A <Types>']);
+
+    const readerHtml = renderContent(selfPost.content, selfPost.url);
+    expect(readerHtml).toContain('href="https://example.com/spec?a=1&amp;b=2"');
+    expect(readerHtml).toContain('Vec&lt;String&gt;');
+    expect(readerHtml).toContain(
+      '<code>Result&lt;Vec&lt;u8&gt;, Error&gt;</code>',
+    );
+    expect(readerHtml).toContain(
+      '&lt;script&gt;console.log("safe");&lt;/script&gt;',
+    );
+    expect(readerHtml).not.toContain('alert("xss")');
+    expect(readerHtml).not.toMatch(/<script\b/i);
+
+    const htmlComment = parseRedditPost(
+      {
+        id: 'htmlcom1',
+        author: 'erin',
+        subreddit: 'typescript',
+        link_title: 'Type &amp; Value Spaces',
+        permalink: '/r/typescript/comments/p1/type_value/htmlcom1/',
+        body: 'Raw body',
+        body_html:
+          '&lt;div class="md"&gt;&lt;p&gt;Prefer &lt;code&gt;Promise&amp;lt;ReadonlyArray&amp;lt;string&amp;gt;&amp;gt;&lt;/code&gt;&lt;/p&gt;&lt;/div&gt;',
+      },
+      't1',
+    );
+    expect(htmlComment.guid).toBe('t1_htmlcom1');
+    expect(htmlComment.title).toBe('/u/erin on Type & Value Spaces');
+    expect(renderContent(htmlComment.content, htmlComment.url)).toContain(
+      '<code>Promise&lt;ReadonlyArray&lt;string&gt;&gt;</code>',
+    );
+  });
+
+  it('converts raw Markdown via formatContent so autolinks, generic types, and fenced HTML code blocks survive sanitization', () => {
+    const mdPost = parseRedditPost({
+      id: 'mdpost1',
+      title: 'Markdown Fallback &amp; Generics',
+      permalink: '/r/rust/comments/mdpost1/markdown_fallback/',
+      author: 'frank',
+      subreddit: 'rust',
+      is_self: true,
+      selftext_html: null,
+      selftext: [
+        'Spec: &lt;https://example.com/docs?x=1&amp;y=2&gt; and https://example.com/guide',
+        '',
+        'Compare Result&lt;Vec&lt;String&gt;, Error&gt; with `HashMap&lt;String, Option&lt;u8&gt;&gt;`:',
+        '',
+        '```html',
+        '&lt;section class="demo"&gt;',
+        '  &lt;script&gt;window.demo = true;&lt;/script&gt;',
+        '  &lt;CustomCard /&gt;',
+        '&lt;/section&gt;',
+        '```',
+        '',
+        '&lt;script&gt;window.pwned = true;&lt;/script&gt;',
+      ].join('\n'),
+    });
+
+    const rendered = renderContent(mdPost.content, mdPost.url);
+    expect(rendered).toContain('href="https://example.com/docs?x=1&amp;y=2"');
+    expect(rendered).toContain('href="https://example.com/guide"');
+    expect(rendered).toContain('Result&lt;Vec&lt;String&gt;, Error&gt;');
+    expect(rendered).toContain(
+      '<code>HashMap&lt;String, Option&lt;u8&gt;&gt;</code>',
+    );
+    expect(rendered).toContain(
+      '&lt;script&gt;window.demo = true;&lt;/script&gt;',
+    );
+    expect(rendered).toContain('&lt;CustomCard /&gt;');
+    expect(rendered).not.toContain('window.pwned');
+    expect(rendered).not.toMatch(/<script\b/i);
   });
 });
 

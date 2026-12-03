@@ -1,7 +1,7 @@
 const CARD_CONTROL_SELECTOR =
-  'button, summary, [data-article-overflow], [data-card-action-cluster]';
+  'button, summary, [data-article-overflow], [data-card-action-cluster], [data-card-action]';
 const CARD_INTERACTIVE_SELECTOR =
-  'a.article-card-link, a, button, summary, [data-article-overflow], [data-card-action-cluster]';
+  'a.article-card-link, a, button, summary, [data-article-overflow], [data-card-action-cluster], [data-card-action]';
 const OPEN_OVERFLOW_SELECTOR = '[data-article-overflow][open]';
 
 export const DEFAULT_SWIPE_COOLDOWN_MS = 300;

@@ -1,15 +1,19 @@
 import { DOMParser } from 'linkedom';
 import Parser from 'rss-parser';
+import { ensureHttpsWww, isRedditUrl } from '#lib/reddit-comments.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
 import {
   MAX_FEED_RESPONSE_BYTES,
   SafeFetchError,
   fetchSafe,
+  isPermanentSafeFetchError,
   readResponseText,
+  retryAtFromHeader as readRetryAt,
   validatePublicUrl,
 } from '#lib/server/network.ts';
 import {
   coerceText,
+  decodeHtmlEntities,
   normalizeTextArray,
   stripHtml,
 } from '#lib/server/normalization.ts';
@@ -56,6 +60,7 @@ export interface FetchedItem {
   content?: string;
   imageUrl?: string;
   externalUrl?: string;
+  commentsUrl?: string;
   categories: string[];
   publishedAt?: Date;
 }
@@ -415,12 +420,289 @@ function safeHttpUrl(value: unknown, baseUrl: string): string {
   }
 }
 
-export function readRetryAt(value: string | null): number | undefined {
-  if (!value) return undefined;
-  const time = /^\d+$/.test(value)
-    ? Date.now() + Number(value) * 1000
-    : Date.parse(value);
-  return Number.isSafeInteger(time) ? time : undefined;
+export { readRetryAt };
+
+export async function buildHttpErrorFetchResult(
+  response: Response,
+): Promise<FetchResult> {
+  await response.body?.cancel();
+  return {
+    success: false,
+    items: [],
+    error: `HTTP error ${response.status}`,
+    httpStatus: response.status,
+    retryAt: readRetryAt(response.headers.get('retry-after')),
+    ...(response.status === 410 ? { permanentFailure: true } : {}),
+  };
+}
+
+export function buildCaughtFetchErrorResult(
+  err: unknown,
+  fallbackMessage = 'Unknown fetch error',
+): FetchResult {
+  return {
+    success: false,
+    items: [],
+    error: err instanceof Error ? err.message : fallbackMessage,
+    ...(err instanceof SafeFetchError ? { errorCode: err.code } : {}),
+    ...(isPermanentSafeFetchError(err) ? { permanentFailure: true } : {}),
+  };
+}
+
+const SC_OFF_MARKER = '<!-- SC_OFF -->';
+const SC_ON_MARKER = '<!-- SC_ON -->';
+const MAX_ATOM_FOOTER_SCAN_CHARS = 16_384;
+
+function canonicalizeComparableRedditUrl(rawUrl: string): string {
+  const parsed = ensureHttpsWww(rawUrl);
+  let path = parsed.pathname
+    .replace(/\/+$/, '')
+    .replace(/\.(json|rss)$/i, '')
+    .replace(/\/+$/, '');
+  const parts = path.split('/').filter(Boolean);
+  if (
+    parts.length === 3 &&
+    parts[0].toLowerCase() === 'r' &&
+    parts[2].toLowerCase() === 'new'
+  ) {
+    path = `/r/${parts[1]}`;
+  }
+  parsed.pathname = (path || '/').toLowerCase();
+  return parsed.href;
+}
+
+export function isSameRedditTargetUrl(
+  candidateUrl: string,
+  itemUrl: string,
+): boolean {
+  if (!itemUrl) return false;
+  if (candidateUrl === itemUrl) return true;
+  if (isRedditUrl(candidateUrl) && isRedditUrl(itemUrl)) {
+    return (
+      canonicalizeComparableRedditUrl(candidateUrl) ===
+      canonicalizeComparableRedditUrl(itemUrl)
+    );
+  }
+  return false;
+}
+
+function isAsciiFooterWhitespace(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0c ||
+    code === 0x0d
+  );
+}
+
+function findFooterTagEnd(html: string, startIndex: number): number {
+  let quote = 0;
+  for (let i = startIndex; i < html.length; i += 1) {
+    const code = html.charCodeAt(i);
+    if (quote !== 0) {
+      if (code === quote) quote = 0;
+    } else if (code === 0x22 /* " */ || code === 0x27 /* ' */) {
+      quote = code;
+    } else if (code === 0x3e /* > */) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function findFooterAnchorCloseEnd(html: string, closeStart: number): number {
+  if (
+    closeStart + 3 >= html.length ||
+    html.charCodeAt(closeStart) !== 0x3c /* < */ ||
+    html.charCodeAt(closeStart + 1) !== 0x2f /* / */ ||
+    (html.charCodeAt(closeStart + 2) | 32) !== 0x61 /* a */
+  ) {
+    return -1;
+  }
+  let i = closeStart + 3;
+  while (i < html.length && isAsciiFooterWhitespace(html.charCodeAt(i))) {
+    i += 1;
+  }
+  return i < html.length && html.charCodeAt(i) === 0x3e /* > */ ? i : -1;
+}
+
+function readFooterHrefAttribute(attrSlice: string): string | undefined {
+  const len = attrSlice.length;
+  let i = 0;
+  while (i < len) {
+    while (
+      i < len &&
+      (isAsciiFooterWhitespace(attrSlice.charCodeAt(i)) ||
+        attrSlice.charCodeAt(i) === 0x2f) /* / */
+    ) {
+      i += 1;
+    }
+    if (i >= len) break;
+    const nameStart = i;
+    while (
+      i < len &&
+      !isAsciiFooterWhitespace(attrSlice.charCodeAt(i)) &&
+      attrSlice.charCodeAt(i) !== 0x3d /* = */ &&
+      attrSlice.charCodeAt(i) !== 0x2f /* / */
+    ) {
+      i += 1;
+    }
+    const name = attrSlice.slice(nameStart, i).toLowerCase();
+    while (i < len && isAsciiFooterWhitespace(attrSlice.charCodeAt(i))) {
+      i += 1;
+    }
+    let rawValue = '';
+    if (i < len && attrSlice.charCodeAt(i) === 0x3d /* = */) {
+      i += 1;
+      while (i < len && isAsciiFooterWhitespace(attrSlice.charCodeAt(i))) {
+        i += 1;
+      }
+      if (i < len) {
+        const quote = attrSlice.charCodeAt(i);
+        if (quote === 0x22 /* " */ || quote === 0x27 /* ' */) {
+          const quoteChar = quote === 0x22 ? '"' : "'";
+          const valueStart = i + 1;
+          const valueEnd = attrSlice.indexOf(quoteChar, valueStart);
+          if (valueEnd === -1) {
+            rawValue = attrSlice.slice(valueStart);
+            i = len;
+          } else {
+            rawValue = attrSlice.slice(valueStart, valueEnd);
+            i = valueEnd + 1;
+          }
+        } else {
+          const valueStart = i;
+          while (i < len && !isAsciiFooterWhitespace(attrSlice.charCodeAt(i))) {
+            i += 1;
+          }
+          rawValue = attrSlice.slice(valueStart, i);
+        }
+      }
+    }
+    if (name === 'href') {
+      return decodeHtmlEntities(rawValue);
+    }
+  }
+  return undefined;
+}
+
+export function extractRedditAtomFooterLinks(rawHtml: string): {
+  linkHref?: string;
+  commentsHref?: string;
+} {
+  if (!rawHtml) return {};
+
+  const scOnIndex = rawHtml.lastIndexOf(SC_ON_MARKER);
+  let footer: string;
+  if (scOnIndex !== -1) {
+    const start = scOnIndex + SC_ON_MARKER.length;
+    footer = rawHtml.slice(start, start + MAX_ATOM_FOOTER_SCAN_CHARS);
+  } else {
+    if (rawHtml.includes(SC_OFF_MARKER)) return {};
+    footer =
+      rawHtml.length > MAX_ATOM_FOOTER_SCAN_CHARS
+        ? rawHtml.slice(-MAX_ATOM_FOOTER_SCAN_CHARS)
+        : rawHtml;
+  }
+
+  let linkHref: string | undefined;
+  let commentsHref: string | undefined;
+  let cursor = 0;
+  while (cursor < footer.length) {
+    const lt = footer.indexOf('<', cursor);
+    if (lt === -1) break;
+    if (
+      lt + 2 >= footer.length ||
+      (footer.charCodeAt(lt + 1) | 32) !== 0x61 /* a */ ||
+      !isAsciiFooterWhitespace(footer.charCodeAt(lt + 2))
+    ) {
+      cursor = lt + 1;
+      continue;
+    }
+
+    const gt = findFooterTagEnd(footer, lt + 2);
+    if (gt === -1) break;
+    cursor = gt + 1;
+    if (footer.charCodeAt(gt - 1) === 0x2f /* / */) {
+      continue;
+    }
+
+    const closeLt = footer.indexOf('<', gt + 1);
+    if (closeLt === -1) break;
+    const closeGt = findFooterAnchorCloseEnd(footer, closeLt);
+    if (closeGt === -1) {
+      cursor = closeLt;
+      continue;
+    }
+
+    const label = decodeHtmlEntities(footer.slice(gt + 1, closeLt))
+      .trim()
+      .toLowerCase();
+    cursor = closeGt + 1;
+
+    if (label === '[link]' && linkHref === undefined) {
+      linkHref = readFooterHrefAttribute(footer.slice(lt + 2, gt));
+    } else if (label === '[comments]' && commentsHref === undefined) {
+      commentsHref = readFooterHrefAttribute(footer.slice(lt + 2, gt));
+    }
+
+    if (linkHref !== undefined && commentsHref !== undefined) {
+      break;
+    }
+  }
+
+  return { linkHref, commentsHref };
+}
+
+export function populateRedditAtomLinks(
+  items: FetchedItem[],
+  options: { forceReddit?: boolean } = {},
+): void {
+  for (const item of items) {
+    const itemIsReddit = isRedditUrl(item.url);
+    if (!options.forceReddit && !itemIsReddit) continue;
+
+    const isCommentEntry = Boolean(item.guid && /^t1_/i.test(item.guid.trim()));
+    const rawBodies = getRawFetchedItemBodies(item);
+    const rawHtml = rawBodies
+      ? rawBodies.rawContent || rawBodies.rawSummary
+      : item.content || item.summary || '';
+    const baseUrl =
+      (rawBodies
+        ? rawBodies.rawContent
+          ? rawBodies.contentBase
+          : rawBodies.summaryBase
+        : '') ||
+      item.url ||
+      'https://www.reddit.com';
+
+    if (rawHtml) {
+      const { linkHref, commentsHref } = extractRedditAtomFooterLinks(rawHtml);
+      if (!item.externalUrl && !isCommentEntry && linkHref) {
+        const resolvedLink = safeHttpUrl(linkHref, baseUrl);
+        if (resolvedLink && !isSameRedditTargetUrl(resolvedLink, item.url)) {
+          item.externalUrl = resolvedLink;
+        }
+      }
+      if (!item.commentsUrl && commentsHref) {
+        const resolvedComments = safeHttpUrl(commentsHref, baseUrl);
+        if (resolvedComments) {
+          item.commentsUrl = resolvedComments;
+        }
+      }
+    }
+
+    if (!item.commentsUrl && itemIsReddit) {
+      try {
+        if (new URL(item.url).pathname.includes('/comments/')) {
+          item.commentsUrl = item.url;
+        }
+      } catch {
+        // Ignore malformed URLs.
+      }
+    }
+  }
 }
 
 function decodeFeed(bytes: Buffer, contentType: string): string {
@@ -1079,6 +1361,31 @@ function parseAtom(
     }
     return '';
   };
+  const repliesLink = (index: ElementIndex) => {
+    let fallbackHref = '';
+    for (const element of atomChildren(index, 'link')) {
+      const relations = (getAttr(element, 'rel') || '')
+        .trim()
+        .toLowerCase()
+        .split(/\s+/);
+      if (!relations.includes('replies')) continue;
+      const resolvedBase = resolveDeclaredXmlBase(element, baseUrl) || baseUrl;
+      const href = safeHttpUrl(getAttr(element, 'href'), resolvedBase);
+      if (!href) continue;
+      const mimeType = normalizeAtomType(element);
+      if (
+        !mimeType ||
+        mimeType === 'text/html' ||
+        mimeType === 'application/xhtml+xml'
+      ) {
+        return href;
+      }
+      if (!fallbackHref && !DISCOVERY_LINK_MIME_TYPES.has(mimeType)) {
+        fallbackHref = href;
+      }
+    }
+    return fallbackHref;
+  };
   const feedIndex = indexChildren(root);
   const feedDeclaredBase = resolveDeclaredXmlBase(root, baseUrl) || baseUrl;
   const feedAuthor = firstAuthorName(atomChildren(feedIndex, 'author'));
@@ -1137,6 +1444,7 @@ function parseAtom(
           id: text(entryIndex, 'id'),
           title: atomPlainText(entryIndex, 'title'),
           link: link(entryIndex),
+          commentsUrl: repliesLink(entryIndex) || undefined,
           baseUrl: entryDeclaredBase,
           author:
             firstAuthorName(atomChildren(entryIndex, 'author')) ?? feedAuthor,
@@ -1345,15 +1653,7 @@ export async function fetchFeed(
     }
 
     if (!response.ok) {
-      await response.body?.cancel();
-      return {
-        success: false,
-        items: [],
-        error: `HTTP error ${response.status}`,
-        httpStatus: response.status,
-        retryAt: readRetryAt(response.headers.get('retry-after')),
-        ...(response.status === 410 ? { permanentFailure: true } : {}),
-      };
+      return buildHttpErrorFetchResult(response);
     }
 
     const xml = await readResponseText(
@@ -1543,7 +1843,17 @@ export async function fetchFeed(
           itemBase;
         const mediaBase = pickedMedia.baseUrl || itemBase;
         const safeImageUrl = safeHttpUrl(imageUrl, mediaBase);
-        const externalUrl = safeHttpUrl(item.externalUrl, finalUrl);
+        const externalUrl = safeHttpUrl(
+          extractXmlLink(item.externalUrl),
+          itemBase,
+        );
+        const commentsUrl = safeHttpUrl(
+          extractXmlLink(item.commentsUrl) ||
+            extractXmlLink(item.comments) ||
+            coerceText(item.commentsUrl) ||
+            coerceText(item.comments),
+          itemBase,
+        );
 
         return attachLazySanitizedBodies(
           {
@@ -1558,7 +1868,10 @@ export async function fetchFeed(
               ).slice(0, MAX_AUTHOR_LENGTH) || undefined,
             imageUrl: safeImageUrl || undefined,
             externalUrl:
-              externalUrl && externalUrl !== safeUrl ? externalUrl : undefined,
+              externalUrl && !isSameRedditTargetUrl(externalUrl, safeUrl)
+                ? externalUrl
+                : undefined,
+            commentsUrl: commentsUrl || undefined,
             categories: normalizeTextArray(item.categories),
             publishedAt: parsePublicationDate(
               item.pubDate,
@@ -1580,15 +1893,22 @@ export async function fetchFeed(
     const coercedTitle = coerceText(result.title) || undefined;
     const coercedDescription = coerceText(result.description) || undefined;
     const channelLink = extractXmlLink(result.link);
+    const resolvedChannelLink = safeHttpUrl(channelLink, finalUrl) || undefined;
     const channelImageUrl =
       extractXmlLink(result.image?.url) || coerceText(result.image?.url);
+
+    populateRedditAtomLinks(items, {
+      forceReddit:
+        isRedditUrl(finalUrl) ||
+        Boolean(resolvedChannelLink && isRedditUrl(resolvedChannelLink)),
+    });
 
     return {
       success: true,
       subscriptionUrl: parsedUrl.href,
       title: coercedTitle,
       description: coercedDescription,
-      link: safeHttpUrl(channelLink, finalUrl) || undefined,
+      link: resolvedChannelLink,
       imageUrl: safeHttpUrl(channelImageUrl, finalUrl) || undefined,
       format,
       items,
@@ -1596,16 +1916,6 @@ export async function fetchFeed(
       lastModified: newLastModified,
     };
   } catch (err: unknown) {
-    const errorMessage =
-      err instanceof Error ? err.message : 'Unknown fetch error';
-    const isPermanentSafeFetch =
-      err instanceof SafeFetchError && err.code !== 'dns_failure';
-    return {
-      success: false,
-      items: [],
-      error: errorMessage,
-      ...(err instanceof SafeFetchError ? { errorCode: err.code } : {}),
-      ...(isPermanentSafeFetch ? { permanentFailure: true } : {}),
-    };
+    return buildCaughtFetchErrorResult(err, 'Unknown fetch error');
   }
 }

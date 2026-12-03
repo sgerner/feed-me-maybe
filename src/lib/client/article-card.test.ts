@@ -75,6 +75,7 @@ describe('shouldStartCardSwipe and target guards', () => {
     expect(isCardControlTarget(makeTarget(['[data-article-overflow]']))).toBe(
       true,
     );
+    expect(isCardControlTarget(makeTarget(['[data-card-action]']))).toBe(true);
 
     const textNodeInsideButton = {
       parentElement: makeTarget(['button']),

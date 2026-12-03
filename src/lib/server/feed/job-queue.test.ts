@@ -3099,10 +3099,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema stays at migration version 13 with zero DDL changes
+    // Schema includes coordinated migration version 14 (articles_comments_url)
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(13);
+    ).toBe(14);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(

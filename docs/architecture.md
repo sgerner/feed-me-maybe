@@ -215,7 +215,7 @@ The feed parser extracts additional metadata beyond standard RSS/Atom fields:
 
 ### Article Deduplication
 
-Articles are identified by a deterministic SHA-256 hash of `url|title`, truncated to 32 characters. A unique composite index on `(feed_id, url)` provides a secondary deduplication layer.
+Articles with a non-empty `guid` are identified by a deterministic SHA-256 hash of `feed_id|guid|<guid>`, falling back to `feed_id|url|<normalized_url>|title|<title>` when `guid` is empty (truncated to 32 characters). The partial unique composite index `idx_articles_feed_url_noguid` on `(feed_id, url)` enforces URL uniqueness only when `guid` is `NULL` or empty (`WHERE guid IS NULL OR guid = ''`), allowing feeds with distinct item GUIDs to share or rotate URLs. Reddit `.rss` and `.json` fallback polls both emit canonical `t3_<id>` (post) and `t1_<id>` (comment) GUIDs—and ingestion reconciles standalone legacy `reddit_<id>` aliases in place—so endpoint fallbacks deduplicate cleanly without splitting reader state.
 
 ## Authentication Model
 
@@ -256,7 +256,7 @@ On first launch, the `app_settings` table has no `setup_complete` entry. After l
 
 - `idx_articles_feed_id` — articles by feed
 - `idx_articles_published_at` — articles by publication date (DESC)
-- `idx_articles_feed_url` — unique constraint for deduplication
+- `idx_articles_feed_url_noguid` — partial unique constraint on `(feed_id, url)` when `guid` is null or empty
 - `idx_fetch_logs_feed_id` — fetch logs by feed
 - `idx_jobs_status` — jobs by status and scheduled time
 - `idx_interactions_article` — interactions by article
