@@ -1290,6 +1290,247 @@ assert.equal(readFileSync(batchOutPath, 'utf8').trim().split('\\n').length, 7);
         )
         self.assertEqual(completed.returncode, 0)
 
+    @unittest.skipUnless(
+        shutil.which("node"), "Node.js is required for TS evaluator redaction and 4xx stop tests"
+    )
+    def test_ts_evaluators_redact_400_bodies_secrets_and_stop_on_permanent_4xx(self) -> None:
+        script = """
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as evalDecisions from './scripts/evaluate-decisions.ts';
+import * as evalBatches from './scripts/evaluate-decision-batches.ts';
+
+const fixedNow = 1_760_000_000_000;
+assert.equal(evalBatches.parseRetryAfterMs('5', fixedNow), fixedNow + 5_000);
+assert.equal(
+  evalBatches.computeRateLimitDelayMs(2, undefined, fixedNow, {
+    baseMs: 1_000,
+    maxMs: 60_000,
+  }),
+  2_000,
+);
+
+const dir = mkdtempSync(join(tmpdir(), 'eval-4xx-redact-'));
+const jevKey = join(dir, 'jev.key');
+const subqKey = join(dir, 'subq.key');
+writeFileSync(jevKey, 'jev-custom-secret\\n');
+writeFileSync(subqKey, 'subq-custom-secret\\n');
+process.env.JEV_API_KEY_FILE = jevKey;
+process.env.SUBQ_API_KEY_FILE = subqKey;
+
+const makeRow = (id, baseline) => ({
+  id,
+  label: 1,
+  state: {
+    reader_profile: {
+      positive_preferences: [],
+      negative_preferences: [],
+      preferred_sources: [],
+      avoided_sources: [],
+    },
+    candidate: {
+      title: `Candidate ${id}`,
+      summary: 'Summary',
+      topics: [],
+    },
+  },
+  baseline,
+});
+
+const numericBaseline = {
+  jevScore: 0.5,
+  heuristic: 50,
+  aiComposite: 0.5,
+  storedCombinedScore: 50,
+};
+
+const rawErrorPayload = JSON.stringify({
+  error: 'invalid schema field',
+  keyEcho: 'subq-custom-secret',
+  authHeader: 'Bearer leaked-bearer-token-value',
+  providerKey: 'sk-1234567890abcdef',
+  callback: 'https://api.example.test/cb?api_key=query-secret-value',
+});
+
+// 1. evaluate-decisions.ts: immediate stop on HTTP 400, numeric status, redacted body
+const decisionsCohortPath = join(dir, 'decisions-cohort.json');
+const decisionsOutPath = join(dir, 'decisions-out.jsonl');
+writeFileSync(
+  decisionsCohortPath,
+  JSON.stringify({
+    provenance: {},
+    rows: [makeRow('d1', numericBaseline), makeRow('d2', numericBaseline)],
+  }),
+);
+
+let decisionsSubqCalls = 0;
+let decisionsTotalCalls = 0;
+await assert.rejects(
+  () =>
+    evalDecisions.run([decisionsCohortPath, decisionsOutPath, '--variants', 'compact'], {
+      maxRetries: 3,
+      nowImpl: () => fixedNow,
+      sleepImpl: async () => {
+        throw new Error('HTTP 400 must not sleep or retry');
+      },
+      fetchImpl: async (url, init) => {
+        decisionsTotalCalls += 1;
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        const qNames = Object.keys(parsed.questions ?? {});
+        if (String(url).includes('subq')) {
+          decisionsSubqCalls += 1;
+          return new Response(rawErrorPayload, { status: 400 });
+        }
+        const answers = Object.fromEntries(qNames.map((q) => [q, { noul: 0.7 }]));
+        return new Response(JSON.stringify({ model: parsed.model, answers }), { status: 200 });
+      },
+    }),
+  /subq returned HTTP 400; stopped before further calls/,
+);
+// Row d1 runs jev compact (ok) then subq compact (400 -> immediate stop before narrow & d2).
+assert.equal(decisionsSubqCalls, 1);
+assert.equal(decisionsTotalCalls, 2);
+
+const decisionRecords = readFileSync(decisionsOutPath, 'utf8')
+  .trim()
+  .split('\\n')
+  .map((line) => JSON.parse(line));
+const decisionErrorRec = decisionRecords.find(
+  (r) => r.recordType === 'call' && r.status === 'error',
+);
+assert.ok(decisionErrorRec);
+assert.equal(decisionErrorRec.error.status, 400);
+assert.match(decisionErrorRec.error.message, /^HTTP 400: .*invalid schema field/);
+assert.match(decisionErrorRec.error.message, /\\[REDACTED\\]/);
+for (const secret of [
+  'subq-custom-secret',
+  'leaked-bearer-token-value',
+  'sk-1234567890abcdef',
+  'query-secret-value',
+]) {
+  assert.ok(!decisionErrorRec.error.message.includes(secret), `Leaked ${secret}`);
+}
+
+// 2. evaluate-decision-batches.ts: nullable baselines, redacted 400 body, responseBytes, 4xx stop
+const batchCohortPath = join(dir, 'batches-cohort.json');
+const batchOutPath = join(dir, 'batches-out.jsonl');
+writeFileSync(
+  batchCohortPath,
+  JSON.stringify({
+    rows: Array.from({ length: 8 }, (_, idx) =>
+      makeRow(`b-${idx}`, idx % 2 === 0 ? null : { custom: 'meta' }),
+    ),
+  }),
+);
+
+let batchSubqCalls = 0;
+let batchTotalCalls = 0;
+await assert.rejects(
+  () =>
+    evalBatches.run([batchCohortPath, batchOutPath, '--batch-size', '4'], {
+      maxRetries: 3,
+      nowImpl: () => fixedNow,
+      sleepImpl: async () => {
+        throw new Error('HTTP 400 must not sleep or retry');
+      },
+      fetchImpl: async (url, init) => {
+        batchTotalCalls += 1;
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        const qNames = Object.keys(parsed.questions ?? {});
+        if (String(url).includes('subq')) {
+          batchSubqCalls += 1;
+          return new Response(rawErrorPayload, { status: 400 });
+        }
+        const answers = Object.fromEntries(qNames.map((q) => [q, { noul: 0.8 }]));
+        return new Response(JSON.stringify({ model: parsed.model, answers }), { status: 200 });
+      },
+    }),
+  /subq returned HTTP 400; stopped before further calls/,
+);
+// Batch 0 runs jev (ok) then subq (400 -> immediate stop before batch 1).
+assert.equal(batchSubqCalls, 1);
+assert.equal(batchTotalCalls, 2);
+
+const batchRecords = readFileSync(batchOutPath, 'utf8')
+  .trim()
+  .split('\\n')
+  .map((line) => JSON.parse(line));
+const batchErrorRec = batchRecords.find((r) => r.recordType === 'batch' && r.status === 'error');
+assert.ok(batchErrorRec);
+assert.equal(batchErrorRec.error.status, 400);
+assert.equal(batchErrorRec.responseBytes, Buffer.byteLength(rawErrorPayload, 'utf8'));
+assert.match(batchErrorRec.error.message, /^HTTP 400: .*invalid schema field/);
+assert.match(batchErrorRec.error.message, /\\[REDACTED\\]/);
+for (const secret of [
+  'subq-custom-secret',
+  'leaked-bearer-token-value',
+  'sk-1234567890abcdef',
+  'query-secret-value',
+]) {
+  assert.ok(!batchErrorRec.error.message.includes(secret), `Leaked ${secret}`);
+}
+
+// 3. HTTP 408 and 425 are neither retried inside a call nor treated as immediate 4xx stops
+const transientCohortPath = join(dir, 'transient-4xx.json');
+const transientOutPath = join(dir, 'transient-4xx.jsonl');
+writeFileSync(
+  transientCohortPath,
+  JSON.stringify({
+    rows: Array.from({ length: 12 }, (_, idx) => makeRow(`t-${idx}`, null)),
+  }),
+);
+const transientStatuses = [408, 425, 408];
+let transientSubqCalls = 0;
+await assert.rejects(
+  () =>
+    evalBatches.run([transientCohortPath, transientOutPath, '--batch-size', '4'], {
+      maxRetries: 2,
+      nowImpl: () => fixedNow,
+      sleepImpl: async () => {},
+      fetchImpl: async (url, init) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        const qNames = Object.keys(parsed.questions ?? {});
+        if (String(url).includes('subq')) {
+          const status = transientStatuses[transientSubqCalls] ?? 408;
+          transientSubqCalls += 1;
+          return new Response('transient timeout or early', { status });
+        }
+        const answers = Object.fromEntries(qNames.map((q) => [q, { noul: 0.6 }]));
+        return new Response(JSON.stringify({ model: parsed.model, answers }), { status: 200 });
+      },
+    }),
+  /Three consecutive subq batch calls failed/,
+);
+assert.equal(transientSubqCalls, 3);
+
+// 4. CLI stderr redacts secrets in evaluate-decision-batches.ts
+const cliRun = spawnSync(
+  process.execPath,
+  [
+    '--experimental-strip-types',
+    'scripts/evaluate-decision-batches.ts',
+    '--bad-flag=subq-custom-secret:sk-9876543210fedcba',
+  ],
+  { encoding: 'utf8', env: process.env },
+);
+assert.equal(cliRun.status, 1);
+assert.match(cliRun.stderr, /evaluate-decision-batches: Unknown option:/);
+assert.match(cliRun.stderr, /\\[REDACTED\\]/);
+assert.ok(!cliRun.stderr.includes('subq-custom-secret'));
+assert.ok(!cliRun.stderr.includes('sk-9876543210fedcba'));
+"""
+        completed = subprocess.run(
+            ["node", "--experimental-strip-types", "--input-type=module", "-e", script],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+        )
+        self.assertEqual(completed.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

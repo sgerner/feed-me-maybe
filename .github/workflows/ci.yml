@@ -31,7 +31,6 @@ jobs:
           cache-dependency-path: requirements-dev.txt
       - run: python -m pip install -r requirements-dev.txt
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm audit --omit=dev --audit-level=moderate
       - run: npm run lint
       - run: npm run lint:python
       - run: npm run check
@@ -39,6 +38,7 @@ jobs:
       - run: npm run db:generate && npm run db:migrate
       - run: npm test
       - run: npm run build
+      - run: npm run audit:prod
       - run: npm run build:worker
 
   docker:
