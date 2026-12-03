@@ -26,6 +26,7 @@
     name: string;
     url: string;
     secret: string;
+    clearSecret: boolean;
     events: string[];
   };
 
@@ -33,6 +34,7 @@
   let editName = $state('');
   let editUrl = $state('');
   let editSecret = $state('');
+  let editClearSecret = $state(false);
   let editEvents = $state<string[]>([]);
   let editDrafts = $state<Record<string, WebhookEditDraft>>({});
   let editError = $state('');
@@ -124,6 +126,7 @@
         name: editName,
         url: editUrl,
         secret: editSecret,
+        clearSecret: editClearSecret,
         events: [...editEvents],
       },
     };
@@ -152,11 +155,13 @@
       editName = draft.name;
       editUrl = draft.url;
       editSecret = draft.secret;
+      editClearSecret = draft.clearSecret;
       editEvents = [...draft.events];
     } else {
       editName = hook.name || '';
       editUrl = hook.url || '';
       editSecret = '';
+      editClearSecret = false;
       editEvents = Array.isArray(hook.events) ? [...hook.events] : [];
     }
     editError = '';
@@ -177,6 +182,7 @@
     editingHookId = null;
     editError = '';
     editSecret = '';
+    editClearSecret = false;
     if (options.restoreFocus !== false) {
       await tick();
       document.getElementById(`webhook-edit-trigger-${closingId}`)?.focus();
@@ -232,6 +238,8 @@
       };
       if (editSecret.trim()) {
         payload.secret = editSecret.trim();
+      } else if (editClearSecret) {
+        payload.secret = null;
       }
       const res = await fetchWithCsrf(`/api/webhooks/${hook.id}`, {
         method: 'PATCH',
@@ -243,6 +251,7 @@
         clearDraft(hook.id);
         editingHookId = null;
         editSecret = '';
+        editClearSecret = false;
         editError = '';
         editSaving = false;
         addToast(`Updated webhook "${payload.name}"`, 'success');
@@ -382,6 +391,7 @@
           editingHookId = null;
           editError = '';
           editSecret = '';
+          editClearSecret = false;
         }
         confirmingDeleteId = null;
         addToast('Webhook deleted', 'success');
@@ -644,7 +654,12 @@
                       >Active</span
                     >
                   {/if}
-                  {#if hook.has_secret}
+                  {#if hook.secret_unreadable}
+                    <span
+                      class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
+                      >Secret unreadable</span
+                    >
+                  {:else if hook.has_secret}
                     <span
                       class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-xs font-semibold text-primary-300"
                       >Signed (HMAC-SHA256)</span
@@ -655,7 +670,7 @@
                       >Unsigned</span
                     >
                   {/if}
-                  {#if hook.last_error}
+                  {#if hook.last_error && (!hook.secret_unreadable || hook.last_error_at)}
                     <span
                       class="rounded-full bg-error-500/15 px-2.5 py-0.5 text-xs font-semibold text-error-300"
                       >Delivery failed</span
@@ -811,12 +826,36 @@
                   <input
                     type="password"
                     bind:value={editSecret}
-                    placeholder={hook.has_secret
-                      ? 'Leave blank to keep existing signing secret'
-                      : 'Enter a secret to enable HMAC-SHA256 signing'}
+                    oninput={() => {
+                      if (editSecret.trim()) {
+                        editClearSecret = false;
+                      }
+                    }}
+                    placeholder={hook.secret_unreadable
+                      ? 'Enter a new secret to replace the unreadable secret'
+                      : hook.has_secret
+                        ? 'Leave blank to keep existing signing secret'
+                        : 'Enter a secret to enable HMAC-SHA256 signing'}
                     class="input glass-input text-sm"
                   />
                 </label>
+                {#if hook.has_secret || hook.secret_unreadable}
+                  <label class="flex min-h-7 items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      bind:checked={editClearSecret}
+                      onchange={() => {
+                        if (editClearSecret) {
+                          editSecret = '';
+                        }
+                      }}
+                      class="checkbox"
+                    />
+                    <span class="text-surface-200">
+                      Clear stored signing secret (send unsigned webhooks)
+                    </span>
+                  </label>
+                {/if}
                 <fieldset class="space-y-1.5">
                   <legend class="text-xs font-medium text-surface-200"
                     >Events</legend
@@ -966,15 +1005,6 @@
 </div>
 
 <style>
-  .glass-input {
-    background: rgba(255, 255, 255, 0.03);
-    border-color: rgba(255, 255, 255, 0.1);
-  }
-  .glass-input:focus {
-    background: rgba(255, 255, 255, 0.05);
-    border-color: var(--color-primary-500);
-    box-shadow: 0 0 0 2px rgba(var(--color-primary-500) / 0.1);
-  }
   code {
     font-family:
       ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono',

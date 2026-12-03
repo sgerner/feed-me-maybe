@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
+    "audit:prod": "node scripts/audit-prod.ts",
     "build:worker": "wrangler deploy --config reddit-proxy/wrangler.toml --dry-run --outdir dist/reddit-proxy",
     "preview": "vite preview",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings && tsc -p tsconfig.sw.json --noEmit && tsc -p tsconfig.scripts.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
@@ -19,6 +20,7 @@
     "format": "prettier --write . && npm run format:python",
     "format:python": "ruff format scripts",
     "test": "npm run test:unit && npm run test:python",
+    "test:container": "bash scripts/smoke-container.sh",
     "test:python": "python3 -m unittest discover -s scripts -p 'test_*.py'",
     "test:unit": "vitest run",
     "test:watch": "vitest",
