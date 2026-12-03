@@ -531,6 +531,68 @@ describe('offline article cache', () => {
       );
       expect(await inFlightRefresh).toBe(false);
       expect(await getCachedArticles('reader')).toEqual([]);
+
+      // Queued cacheArticles / cacheSavedArticles / cacheDigest started before clearOfflinePrivateData() abort even if clearOfflineStores() fails
+      let releaseHold!: () => void;
+      const holdPromise = new Promise<void>((resolve) => {
+        releaseHold = resolve;
+      });
+      const getAllSpy = vi
+        .spyOn(memory, 'getAllRecords')
+        .mockImplementationOnce(async (name: string) => {
+          await holdPromise;
+          return [...(memory.stores.get(name)?.values() ?? [])];
+        });
+      const clearFailSpy = vi
+        .spyOn(memory, 'clearOfflineStores')
+        .mockRejectedValueOnce(new Error('IDB clear failed under contention'));
+
+      const firstWrite = cacheArticles('reader', [
+        {
+          id: 'queued-article-1',
+          url: 'https://example.com/q1',
+          title: 'Queued Article 1',
+        },
+      ]);
+      const secondWrite = cacheSavedArticles('reader', [
+        {
+          id: 'queued-saved-1',
+          url: 'https://example.com/qs1',
+          title: 'Queued Saved 1',
+          saved: true,
+        },
+      ]);
+      const thirdWrite = cacheDigest('reader', {
+        id: 'queued-digest-1',
+        generatedAt: 9_999,
+        payload: {
+          windowDays: 7,
+          headline: 'Queued Digest',
+          totalArticles: 1,
+          topStories: [
+            {
+              article: {
+                id: 'queued-saved-1',
+                url: 'https://example.com/qs1',
+                title: 'Queued Saved 1',
+              },
+            },
+          ],
+        } as OfflineJsonValue,
+      });
+
+      const clearDuringQueue = clearOfflinePrivateData();
+      releaseHold();
+      await Promise.all([firstWrite, secondWrite, thirdWrite]);
+      await expect(clearDuringQueue).rejects.toThrow(
+        'IDB clear failed under contention',
+      );
+      getAllSpy.mockRestore();
+      clearFailSpy.mockRestore();
+
+      expect(await getCachedArticles('reader')).toEqual([]);
+      expect(await getCachedSavedArticles('reader')).toEqual([]);
+      expect(await getCachedDigests('reader')).toEqual([]);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -1010,5 +1072,43 @@ describe('offline article cache', () => {
     expect(afterSnapshot[0]?.updatedAt).toBe(afterSnapshot[1]?.updatedAt);
     expect(afterSnapshot.map((item) => item.id)).not.toContain('art-ghost');
     expect(await getCachedSavedArticles('reader')).toEqual([]);
+
+    // 4. Auth-blocked (401) mutations DO preserve optimistic local save/read intent across cache updates until re-authenticated replay (#149 + #146)
+    const authBlockedSave: OfflineMutation = {
+      id: 'mut-auth-blocked-save',
+      idempotencyKey: 'key-auth-blocked-save',
+      scope: 'reader',
+      articleId: 'art-auth-401',
+      type: 'save',
+      dedupeKey: 'art-auth-401:save',
+      sequence: 6,
+      queuedAt: 60,
+      attempts: 0,
+      nextAttemptAt: 60,
+      state: 'blocked',
+      blockedStatus: 401,
+    };
+    outbox.set(authBlockedSave.id, authBlockedSave);
+
+    await cacheOfflineSnapshot('reader', {
+      articles: [
+        {
+          id: 'art-auth-401',
+          url: 'https://example.com/art-auth-401',
+          title: 'Pending Auth Resume Save',
+          read: false,
+          saved: false,
+          hidden: false,
+        },
+      ],
+      savedArticles: [],
+    });
+
+    expect(await getCachedSavedArticles('reader')).toMatchObject([
+      {
+        id: 'art-auth-401',
+        saved: true,
+      },
+    ]);
   });
 });

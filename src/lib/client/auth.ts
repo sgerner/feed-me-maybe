@@ -120,6 +120,57 @@ export async function exitAuthenticatedShell(): Promise<void> {
   await goto('/login', { replace: true }).catch(() => undefined);
 }
 
+const FALLBACK_PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'];
+const FALLBACK_READING_PROGRESS_KEY = 'feed-me-maybe:reading-progress';
+const FALLBACK_READER_QUEUE_KEY = 'feed-me-maybe:reader-queue';
+const FALLBACK_SCROLL_PREFIX = 'feed-me-maybe:article-list-scroll:';
+
+function runFallbackWebStorageCleanup(): void {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.dispatchEvent === 'function'
+  ) {
+    try {
+      window.dispatchEvent(
+        new CustomEvent('feed-me-maybe:private-data-cleared'),
+      );
+    } catch {
+      // Ignore event dispatch errors in restricted environments.
+    }
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(FALLBACK_READING_PROGRESS_KEY);
+    }
+  } catch {
+    // Ignore Web Storage access errors after server logout.
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(FALLBACK_READER_QUEUE_KEY);
+      const scrollKeys: string[] = [];
+      for (let index = 0; index < sessionStorage.length; index += 1) {
+        const key = sessionStorage.key(index);
+        if (key?.startsWith(FALLBACK_SCROLL_PREFIX)) {
+          scrollKeys.push(key);
+        }
+      }
+      for (const key of scrollKeys) {
+        sessionStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Ignore Web Storage access errors after server logout.
+  }
+}
+
+async function runFallbackPrivateCacheCleanup(): Promise<void> {
+  if (typeof caches === 'undefined') return;
+  await Promise.allSettled(
+    FALLBACK_PRIVATE_CACHE_NAMES.map((name) => caches.delete(name)),
+  );
+}
+
 export async function performLogout(
   options: PerformLogoutOptions,
 ): Promise<boolean> {
@@ -132,18 +183,24 @@ export async function performLogout(
     return false;
   }
 
-  const offline: Partial<typeof import('#lib/offline/index.ts')> =
-    await import('#lib/offline/index.ts');
-
-  let remainingMutations: OfflineMutation[] = [];
+  let offline: Partial<typeof import('#lib/offline/index.ts')> = {};
   let outboxReadFailed = false;
   try {
-    if (typeof offline.getOfflineMutations !== 'function') {
-      throw new Error('Offline outbox unavailable');
-    }
-    remainingMutations = await offline.getOfflineMutations(options.scope);
+    offline = await import('#lib/offline/index.ts');
   } catch {
     outboxReadFailed = true;
+  }
+
+  let remainingMutations: OfflineMutation[] = [];
+  if (!outboxReadFailed) {
+    try {
+      if (typeof offline.getOfflineMutations !== 'function') {
+        throw new Error('Offline outbox unavailable');
+      }
+      remainingMutations = await offline.getOfflineMutations(options.scope);
+    } catch {
+      outboxReadFailed = true;
+    }
   }
 
   if (
@@ -225,12 +282,20 @@ export async function performLogout(
     await offline.clearOfflinePrivateData();
   } catch {
     try {
-      offline.clearReaderWebStorage?.();
+      if (typeof offline.clearReaderWebStorage === 'function') {
+        offline.clearReaderWebStorage();
+      } else {
+        runFallbackWebStorageCleanup();
+      }
     } catch {
-      // Ignore Web Storage fallback errors after server logout.
+      runFallbackWebStorageCleanup();
     }
     if (typeof offline.clearPrivateCacheStorage === 'function') {
-      await offline.clearPrivateCacheStorage().catch(() => undefined);
+      await offline
+        .clearPrivateCacheStorage()
+        .catch(() => runFallbackPrivateCacheCleanup());
+    } else {
+      await runFallbackPrivateCacheCleanup();
     }
     if (
       typeof navigator !== 'undefined' &&

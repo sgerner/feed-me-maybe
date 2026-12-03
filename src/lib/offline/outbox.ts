@@ -798,22 +798,24 @@ export async function retryBlockedOfflineMutations(
 ): Promise<OfflineReplayResult> {
   const scope = normalizeOfflineScope(userScope);
   const now = options.now ?? Date.now();
-  const mutations = await getOfflineMutations(scope);
-  const nextMutations = requeueBlockedMutations(mutations, now);
-  const requeued = nextMutations.filter(
-    (mutation, index) => mutation !== mutations[index],
-  );
-  await putRecords('outbox', requeued);
-  for (const mutation of requeued) {
-    await applyMutationToCachedArticle(
-      scope,
-      mutation.articleId,
-      mutation.type,
+  await withOutboxLock(scope, async () => {
+    const mutations = await getOfflineMutations(scope);
+    const nextMutations = requeueBlockedMutations(mutations, now);
+    const requeued = nextMutations.filter(
+      (mutation, index) => mutation !== mutations[index],
     );
-  }
-  if (requeued.length > 0) {
-    emitOutboxChange(scope, nextMutations);
-  }
+    await putRecords('outbox', requeued);
+    for (const mutation of requeued) {
+      await applyMutationToCachedArticle(
+        scope,
+        mutation.articleId,
+        mutation.type,
+      );
+    }
+    if (requeued.length > 0) {
+      emitOutboxChange(scope, nextMutations);
+    }
+  });
   const result = await replayOfflineMutations(scope, { ...options, now });
   if (result.synced > 0 || result.conflicts > 0) {
     await refreshCachedSnapshot(scope, {
@@ -829,32 +831,38 @@ export async function dismissBlockedOfflineMutations(
   options: { fetchImpl?: typeof fetch } = {},
 ): Promise<{ dismissed: number; remaining: number; refreshed: boolean }> {
   const scope = normalizeOfflineScope(userScope);
-  const mutations = await getOfflineMutations(scope);
-  const dismissableIds = mutations
-    .filter(isDismissableBlockedMutation)
-    .map((mutation) => mutation.id);
-  if (dismissableIds.length > 0) {
-    await replaceRecords('outbox', [], dismissableIds);
-  }
-  const remaining = await getOfflineMutations(scope);
-  if (dismissableIds.length > 0) {
-    emitOutboxChange(scope, remaining);
-  }
+  const { dismissed, remaining } = await withOutboxLock(scope, async () => {
+    const mutations = await getOfflineMutations(scope);
+    const dismissableIds = mutations
+      .filter(isDismissableBlockedMutation)
+      .map((mutation) => mutation.id);
+    if (dismissableIds.length > 0) {
+      await replaceRecords('outbox', [], dismissableIds);
+    }
+    const nextRemaining = await getOfflineMutations(scope);
+    if (dismissableIds.length > 0) {
+      emitOutboxChange(scope, nextRemaining);
+    }
+    return {
+      dismissed: dismissableIds.length,
+      remaining: nextRemaining.length,
+    };
+  });
   const refreshed =
-    dismissableIds.length > 0
+    dismissed > 0
       ? await refreshCachedSnapshot(scope, {
           force: true,
           fetchImpl: options.fetchImpl,
         })
       : false;
-  if (dismissableIds.length > 0) {
+  if (dismissed > 0) {
     for (const listener of outboxDismissedListeners) {
-      listener({ scope, dismissed: dismissableIds.length, refreshed });
+      listener({ scope, dismissed, refreshed });
     }
   }
   return {
-    dismissed: dismissableIds.length,
-    remaining: remaining.length,
+    dismissed,
+    remaining,
     refreshed,
   };
 }
@@ -873,7 +881,7 @@ export async function getOfflineSyncStatus(
   const hasAuthBlock = mutations.some(isAuthBlockedMutation);
   const lastSyncedAt = await getMetaValue(
     `outbox-last-synced:${normalizeOfflineScope(userScope)}`,
-  );
+  ).catch(() => undefined);
   return {
     state: blocked ? 'blocked' : 'idle',
     needsSignIn: mutations.some(

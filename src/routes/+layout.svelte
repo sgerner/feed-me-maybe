@@ -2018,6 +2018,17 @@
   <main id="main-content" tabindex="-1" class="relative z-10 min-h-dvh">
     {#if isLoginRoute || !isSignedOutPendingLogin}
       {@render children()}
+    {:else}
+      <div
+        class="flex min-h-dvh flex-col items-center justify-center gap-3 p-6 text-center text-surface-200"
+      >
+        <p class="text-sm font-medium">You have been signed out.</p>
+        <a
+          href="/login"
+          class="btn preset-filled-primary-500 text-sm font-medium"
+          >Continue to sign in</a
+        >
+      </div>
     {/if}
   </main>
   {#if toasts.length > 0}

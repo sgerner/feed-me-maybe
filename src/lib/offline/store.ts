@@ -210,7 +210,11 @@ function sortArticles(a: CachedArticle, b: CachedArticle): number {
 }
 
 function isActiveOutboxMutation(mutation: OfflineMutation): boolean {
-  return mutation.state === 'pending' || mutation.state === 'processing';
+  return (
+    mutation.state === 'pending' ||
+    mutation.state === 'processing' ||
+    (mutation.state === 'blocked' && mutation.blockedStatus === 401)
+  );
 }
 
 function applyPendingIntent(
@@ -315,11 +319,14 @@ export async function cacheArticles(
   articles: OfflineArticle[],
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
+  const generation = clearGeneration;
   return serialize(async () => {
+    if (generation !== clearGeneration) return;
     const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
+    if (generation !== clearGeneration) return;
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
     const merged = new Map(existing.map((article) => [article.key, article]));
     for (const article of articles) {
@@ -355,11 +362,14 @@ export async function cacheSavedArticles(
   articles: OfflineArticle[],
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
+  const generation = clearGeneration;
   return serialize(async () => {
+    if (generation !== clearGeneration) return;
     const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
+    if (generation !== clearGeneration) return;
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
     const incomingIds = new Set(articles.map((article) => article.id));
     const retained = existing
@@ -776,7 +786,9 @@ export async function cacheDigest(
   digest: OfflineDigest,
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
+  const generation = clearGeneration;
   return serialize(async () => {
+    if (generation !== clearGeneration) return;
     const scope = await activateOfflineUserInternal(userScope);
     if (isDigestPayloadEmpty(digest.payload)) {
       return;
@@ -787,6 +799,7 @@ export async function cacheDigest(
       (item) =>
         item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
     );
+    if (generation !== clearGeneration) return;
     const boundedPayload = boundOfflineDigestPayload(digest.payload);
     const incomingIsAi = isAiDigestPayload(boundedPayload);
     const incomingWindowDays = getDigestWindowDays(boundedPayload);
@@ -894,6 +907,7 @@ export async function cacheOfflineSnapshot(
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
+    if (generation !== clearGeneration) return;
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
     const pendingArticleKeys = new Set(
       pending
@@ -996,10 +1010,13 @@ export async function reconcileCachedFeed(
         openMode?: string | null;
       },
 ): Promise<void> {
+  const generation = clearGeneration;
   return serialize(async () => {
+    if (generation !== clearGeneration) return;
     const timestamp = now();
     const scope = normalizeOfflineScope(userScope);
     const existing = await getScopedArticles(scope);
+    if (generation !== clearGeneration) return;
     const updated: CachedArticle[] = [];
 
     for (const article of existing) {
@@ -1097,9 +1114,12 @@ export async function applyMutationToCachedArticle(
   articleId: string,
   type: OfflineMutationType,
 ): Promise<void> {
+  const generation = clearGeneration;
   return serialize(async () => {
+    if (generation !== clearGeneration) return;
     const scope = normalizeOfflineScope(userScope);
     const articles = await getScopedArticles(scope);
+    if (generation !== clearGeneration) return;
     const article = articles.find((item) => item.id === articleId);
     if (!article) return;
     const updated = makeCachedArticle(
@@ -1133,13 +1153,8 @@ interface BrowserStorageHost {
   sessionStorage?: WebStorageLike;
 }
 
-export function clearReaderWebStorage(): void {
+function removeReaderWebStorageEntries(): void {
   const host = globalThis as unknown as BrowserStorageHost;
-  if (typeof host.window?.dispatchEvent === 'function') {
-    host.window.dispatchEvent(
-      new CustomEvent(OFFLINE_PRIVATE_DATA_CLEARED_EVENT),
-    );
-  }
 
   try {
     host.localStorage?.removeItem(READING_PROGRESS_STORAGE_KEY);
@@ -1165,6 +1180,16 @@ export function clearReaderWebStorage(): void {
   } catch {
     // Ignore storage access errors in restricted contexts.
   }
+}
+
+export function clearReaderWebStorage(): void {
+  const host = globalThis as unknown as BrowserStorageHost;
+  if (typeof host.window?.dispatchEvent === 'function') {
+    host.window.dispatchEvent(
+      new CustomEvent(OFFLINE_PRIVATE_DATA_CLEARED_EVENT),
+    );
+  }
+  removeReaderWebStorageEntries();
 }
 
 export async function clearPrivateCacheStorage(): Promise<void> {
@@ -1197,10 +1222,11 @@ export async function clearPrivateCacheStorage(): Promise<void> {
 
 export async function clearOfflinePrivateData(): Promise<void> {
   clearGeneration += 1;
+  clearReaderWebStorage();
   return serialize(async () => {
     let cleanupError: unknown;
 
-    clearReaderWebStorage();
+    removeReaderWebStorageEntries();
 
     try {
       await clearOfflineStores();

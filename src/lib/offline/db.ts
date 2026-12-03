@@ -82,12 +82,25 @@ function createStores(database: IDBDatabase): void {
 }
 
 export function openOfflineDatabase(): Promise<IDBDatabase | null> {
-  const factory = getIndexedDbFactory();
-  if (!factory) return Promise.resolve(null);
   if (databasePromise) return databasePromise;
 
+  let factory: IDBFactory | null;
+  try {
+    factory = getIndexedDbFactory();
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  if (!factory) return Promise.resolve(null);
+
   databasePromise = new Promise<IDBDatabase | null>((resolve, reject) => {
-    const request = factory.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
+    let request: IDBOpenDBRequest;
+    try {
+      request = factory.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
+    } catch (error) {
+      databasePromise = null;
+      reject(error);
+      return;
+    }
 
     request.onupgradeneeded = () => {
       createStores(request.result);
@@ -171,6 +184,14 @@ export async function clearOfflineStores(): Promise<void> {
     }
     await transactionComplete(transaction);
   } catch (error) {
+    await Promise.allSettled(
+      OFFLINE_STORE_NAMES.map(async (storeName) => {
+        if (!database.objectStoreNames.contains(storeName)) return;
+        const tx = database.transaction(storeName, 'readwrite');
+        tx.objectStore(storeName).clear();
+        await transactionComplete(tx);
+      }),
+    );
     databasePromise = null;
     try {
       database.close();
