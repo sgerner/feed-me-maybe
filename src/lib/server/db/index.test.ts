@@ -212,6 +212,7 @@ describe('Database initialization', () => {
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'comments_url' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(
@@ -306,7 +307,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16]);
+      expect(versions).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -332,6 +333,13 @@ describe('Database initialization', () => {
       expect(interactionIndexes).toContain(
         'idx_user_interactions_visibility_manual',
       );
+      const jobIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+        )
+        .pluck()
+        .all();
+      expect(jobIndexes).toContain('idx_jobs_article_lookup');
       initializeDatabase();
       expect(
         db
@@ -340,7 +348,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual(versions);
 
-      // Verify Migration 16 applies cleanly on databases that already applied v14/v15 (#189/#193)
+      // Verify Migration 16 applies cleanly on databases upgrading from v15
       db.exec(`
         DELETE FROM schema_migrations WHERE version = 16;
         DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
@@ -348,21 +356,13 @@ describe('Database initialization', () => {
         DROP INDEX IF EXISTS idx_user_interactions_visibility_active;
         DROP INDEX IF EXISTS idx_user_interactions_visibility_manual;
       `);
-      db.prepare(
-        'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (14, ?, ?), (15, ?, ?)',
-      ).run(
-        'decouple_fts_keys_and_triggers',
-        now,
-        'articles_read_order_index',
-        now,
-      );
       initializeDatabase();
       expect(
         db
           .prepare('SELECT version FROM schema_migrations ORDER BY version')
           .pluck()
           .all(),
-      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+      ).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
       expect(
         db
           .prepare(
@@ -376,7 +376,6 @@ describe('Database initialization', () => {
         'idx_user_interactions_visibility_active',
         'idx_user_interactions_visibility_manual',
       ]);
-      db.exec('DELETE FROM schema_migrations WHERE version IN (14, 15)');
 
       // Live DB stays in WAL mode with header bytes 2, 2.
       expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
@@ -605,5 +604,46 @@ describe('Database initialization', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it('backfills comments_url for existing Reddit /comments/ rows during migration 15', () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'v15-backfill-feed',
+      'https://www.reddit.com/r/rust/.rss',
+      'r/rust',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, comments_url, title, fetched_at, created_at, updated_at)
+       VALUES
+         ('v15-reddit-post', 'v15-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
+         ('v15-regular-post', 'v15-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // Simulate re-running migration 15 after upgrade from v14
+    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, comments_url FROM articles WHERE id IN ('v15-reddit-post', 'v15-regular-post') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: 'v15-reddit-post',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc123/story/',
+      },
+      {
+        id: 'v15-regular-post',
+        comments_url: '',
+      },
+    ]);
   });
 });
