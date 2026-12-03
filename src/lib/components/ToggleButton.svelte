@@ -1,9 +1,10 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import type {
-    HTMLButtonAttributes,
-    MouseEventHandler,
-  } from 'svelte/elements';
+  import type { HTMLButtonAttributes } from 'svelte/elements';
+  import {
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+  } from '#lib/utils/focus.ts';
   import {
     createToggleLabelInvariant,
     resolveToggleButtonContract,
@@ -49,12 +50,24 @@
     icon,
     class: className = '',
     onclick,
-    'aria-busy': ariaBusyProp,
-    'aria-disabled': ariaDisabledProp,
+    onkeydown,
+    'aria-busy': ariaBusyAttr,
+    'aria-disabled': ariaDisabledAttr,
     ...restProps
   }: Props = $props();
 
   const checkLabelInvariant = createToggleLabelInvariant();
+
+  const isBusy = $derived(
+    Boolean(busy) || ariaBusyAttr === true || ariaBusyAttr === 'true',
+  );
+
+  const isInactive = $derived(
+    isBusy ||
+      Boolean(disabled) ||
+      ariaDisabledAttr === true ||
+      ariaDisabledAttr === 'true',
+  );
 
   const contract = $derived(
     resolveToggleButtonContract({
@@ -63,16 +76,6 @@
       accessibleLabel,
       iconOnly,
     }),
-  );
-
-  const isBusy = $derived(
-    Boolean(busy) || ariaBusyProp === true || ariaBusyProp === 'true',
-  );
-  const isInactive = $derived(
-    isBusy ||
-      Boolean(disabled) ||
-      ariaDisabledProp === true ||
-      ariaDisabledProp === 'true',
   );
 
   $effect.pre(() => {
@@ -90,17 +93,23 @@
       .join(' '),
   );
 
-  const handleClick: MouseEventHandler<HTMLButtonElement> = (event) => {
-    if (
-      isInactive ||
-      event.currentTarget.getAttribute('aria-disabled') === 'true'
-    ) {
-      event.preventDefault();
-      event.stopPropagation();
+  function handleClick(
+    event: MouseEvent & { currentTarget: EventTarget & HTMLButtonElement },
+  ) {
+    if (guardAriaDisabledClick(event, isInactive)) {
       return;
     }
     onclick?.(event);
-  };
+  }
+
+  function handleKeydown(
+    event: KeyboardEvent & { currentTarget: EventTarget & HTMLButtonElement },
+  ) {
+    if (guardAriaDisabledKeydown(event, isInactive)) {
+      return;
+    }
+    onkeydown?.(event);
+  }
 </script>
 
 <button
@@ -113,6 +122,7 @@
   aria-disabled={isInactive}
   aria-busy={isBusy}
   onclick={handleClick}
+  onkeydown={handleKeydown}
 >
   {#if icon}
     {@render icon()}

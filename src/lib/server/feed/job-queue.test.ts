@@ -2106,6 +2106,409 @@ describe('feed job queue', () => {
     expect(getJob('prequeued-manual')?.status).toBe('completed');
   });
 
+  it('caps AI provider cooldowns and AI/ranking job schedules at MAX_RETRY_DELAY_MS', async () => {
+    const {
+      AI_PROCESS_JOB_TYPE,
+      JEV_PROCESS_JOB_TYPE,
+      MAX_RETRY_DELAY_MS,
+      enqueueAiProcess,
+      getJob,
+      getNextQueuedJobAt,
+      getProviderCooldown,
+      reclaimInterruptedProcessingJobs,
+      recoverAbandonedJobs,
+      runDueJobs,
+      setProviderCooldown,
+    } = await import('./job-queue');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 1_795_375_669_000;
+    const year2083 = 3_590_751_278_000;
+
+    // 1. setProviderCooldown clamps new and existing oversized app_settings rows
+    setProviderCooldown(AI_PROCESS_JOB_TYPE, year2083, now);
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('provider_cooldown_jev_process', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(String(year2083), now);
+    setProviderCooldown(JEV_PROCESS_JOB_TYPE, now + 60_000, now);
+    expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+
+    // 2. getProviderCooldown self-heals stale multi-year rows on read so they expire after 1 hour
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('provider_cooldown_ai_process', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(String(year2083), now);
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+    expect(
+      getProviderCooldown(
+        AI_PROCESS_JOB_TYPE,
+        db,
+        now + MAX_RETRY_DELAY_MS + 1,
+      ),
+    ).toBeLessThanOrEqual(now + MAX_RETRY_DELAY_MS);
+
+    // Reset cooldowns to test runDueJobs / failOrRetryJob 1-hour cap
+    db.prepare(
+      "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'",
+    ).run();
+
+    // 3. runDueJobs caps AI provider rejection retryAt, scheduled_at, and jobs.result.retryAt at 1 hour
+    aiMocks.processArticle
+      .mockRejectedValueOnce(
+        new ProviderHttpError('Rate limited until 2083', 429, year2083),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    const aiJob = enqueueAiProcess('capped-ai-article', { now })!;
+    expect(await runDueJobs({ now, maxJobs: 2 })).toMatchObject({
+      processed: 1,
+      retried: 1,
+    });
+    expect(getJob(aiJob.id)).toMatchObject({
+      status: 'queued',
+      scheduledAt: now + MAX_RETRY_DELAY_MS,
+      result: { retryAt: now + MAX_RETRY_DELAY_MS },
+    });
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+    expect(getNextQueuedJobAt(now)).toBe(now + MAX_RETRY_DELAY_MS);
+
+    // Resumes right after the 1-hour cap expires
+    expect(
+      await runDueJobs({ now: now + MAX_RETRY_DELAY_MS + 1, maxJobs: 2 }),
+    ).toMatchObject({
+      processed: 1,
+      completed: 1,
+    });
+    expect(getJob(aiJob.id)?.status).toBe('completed');
+
+    // 4. Stale multi-year AI/Jev jobs self-heal on enqueueAiProcess, startup reclaim, and lease recovery
+    const staleQueuedAi = enqueueAiProcess('stale-queued-ai', { now })!;
+    db.prepare('UPDATE jobs SET scheduled_at = ?, result = ? WHERE id = ?').run(
+      year2083,
+      JSON.stringify({ retryAt: year2083 }),
+      staleQueuedAi.id,
+    );
+    const healedQueuedAi = enqueueAiProcess('stale-queued-ai', {
+      now: now + 5_000,
+    })!;
+    expect(healedQueuedAi).toMatchObject({
+      scheduledAt: now + 5_000 + MAX_RETRY_DELAY_MS,
+      result: { retryAt: now + 5_000 + MAX_RETRY_DELAY_MS },
+    });
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, started_at, created_at)
+       VALUES ('proc-ai-oversized-startup', 'ai_process', 'processing', ?, ?, 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'proc-ai-startup' }),
+      JSON.stringify({ retryAt: year2083 }),
+      now,
+      now,
+    );
+    expect(reclaimInterruptedProcessingJobs(now + 1_000)).toMatchObject({
+      jobsRequeued: 1,
+    });
+    expect(getJob('proc-ai-oversized-startup')).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      scheduledAt: now + 1_000 + MAX_RETRY_DELAY_MS,
+      result: { retryAt: now + 1_000 + MAX_RETRY_DELAY_MS },
+    });
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, started_at, created_at)
+       VALUES ('proc-jev-oversized-lease', 'jev_process', 'processing', ?, ?, 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'proc-jev-lease' }),
+      JSON.stringify({ retryAt: year2083 }),
+      now,
+      now,
+    );
+    expect(recoverAbandonedJobs(now + 60 * 60_000)).toMatchObject({
+      jobsRequeued: 1,
+    });
+    expect(getJob('proc-jev-oversized-lease')).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: now + 60 * 60_000 + MAX_RETRY_DELAY_MS,
+      result: { retryAt: now + 60 * 60_000 + MAX_RETRY_DELAY_MS },
+    });
+  });
+
+  it('preserves a publisher deadline longer than an hour across restart, reclaim, lease recovery, resume, and manual retry', async () => {
+    const {
+      enqueueArticleCrawl,
+      enqueueFeedFetch,
+      getJob,
+      getNextQueuedJobAt,
+      isClaimableFeedFetchJob,
+      reclaimInterruptedProcessingJobs,
+      recoverAbandonedJobs,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { reconcileResumedFeeds } = await import('./resume');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const ingester = await import('./ingester');
+    const articleCrawlModule =
+      await import('#lib/server/feed/article-crawl.ts');
+    const db = getDb();
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+
+    const now = 1_795_375_669_000;
+    const sixHoursMs = 6 * 60 * 60_000;
+    const publisherDeadline = now + sixHoursMs;
+    const restartNow = now + 2 * 60 * 60_000; // 2 hours later (past 1h AI cap, 4h before publisher deadline)
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-6h-deadline',
+      'https://publisher.example/rss.xml',
+      'Six Hour Deadline Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-6h-inflight',
+      'https://publisher.example/inflight.xml',
+      'Six Hour Inflight Feed',
+      now,
+      now,
+    );
+    for (const id of ['crawl-6h-queued', 'crawl-6h-inflight']) {
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-6h-deadline',
+        `https://publisher.example/${id}`,
+        `Story ${id}`,
+        'Short teaser',
+        now,
+        now,
+        now,
+      );
+    }
+
+    const ingestSpy = vi
+      .spyOn(ingester, 'ingestFeed')
+      .mockResolvedValueOnce({
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        error: 'HTTP 429 Retry-After 21600',
+        retryAt: publisherDeadline,
+      })
+      .mockResolvedValue({
+        success: true,
+        articlesFound: 1,
+        articlesNew: 1,
+      });
+    const crawlSpy = vi
+      .spyOn(articleCrawlModule, 'crawlAndSaveArticleFullText')
+      .mockResolvedValueOnce({
+        status: 'failed',
+        upgraded: false,
+        error: 'HTTP 429 Retry-After 21600',
+        retryable: true,
+        retryAt: publisherDeadline,
+      } as unknown as Awaited<
+        ReturnType<typeof articleCrawlModule.crawlAndSaveArticleFullText>
+      >)
+      .mockResolvedValueOnce({
+        status: 'upgraded',
+        upgraded: true,
+        content: '<p>Full extracted publisher body after 6-hour deadline.</p>',
+        imageUrl: '',
+        extractedLength: 52,
+        previousLength: 12,
+      })
+      .mockResolvedValueOnce({
+        status: 'upgraded',
+        upgraded: true,
+        content: '<p>Full extracted publisher body after 6-hour deadline.</p>',
+        imageUrl: '',
+        extractedLength: 52,
+        previousLength: 12,
+      });
+
+    try {
+      // 1. Schedule feed_fetch and article_crawl with a 6-hour publisher Retry-After deadline
+      const feedJob = enqueueFeedFetch('feed-6h-deadline', { now });
+      const crawlJob = enqueueArticleCrawl('crawl-6h-queued', {
+        feedId: 'feed-6h-deadline',
+        now,
+      })!;
+      db.prepare('UPDATE jobs SET max_attempts = 3 WHERE id = ?').run(
+        crawlJob.id,
+      );
+
+      expect(await runDueJobs({ now, maxJobs: 4 })).toMatchObject({
+        processed: 2,
+        retried: 2,
+      });
+      expect(getJob(feedJob.id)).toMatchObject({
+        status: 'queued',
+        scheduledAt: publisherDeadline,
+        result: { retryAt: publisherDeadline },
+      });
+      expect(getJob(crawlJob.id)).toMatchObject({
+        status: 'queued',
+        scheduledAt: publisherDeadline,
+        result: { retryAt: publisherDeadline },
+      });
+
+      // 2. Simulate in-flight processing feed_fetch (with queued successor) and article_crawl interrupted by restart
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, started_at, created_at)
+         VALUES ('proc-feed-6h', 'feed_fetch', 'processing', ?, ?, 2, 4, ?, ?)`,
+      ).run(
+        JSON.stringify({ feedId: 'feed-6h-inflight' }),
+        JSON.stringify({ retryAt: publisherDeadline }),
+        now + 10_000,
+        now + 10_000,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('succ-feed-6h', 'feed_fetch', 'queued', ?, '{}', 0, 4, ?, ?)`,
+      ).run(
+        JSON.stringify({ feedId: 'feed-6h-inflight', force: true }),
+        now + 20_000,
+        now + 20_000,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, started_at, created_at)
+         VALUES ('proc-crawl-6h', 'article_crawl', 'processing', ?, ?, 1, 3, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'crawl-6h-inflight',
+          feedId: 'feed-6h-deadline',
+        }),
+        JSON.stringify({ retryAt: publisherDeadline }),
+        now + 10_000,
+        now + 10_000,
+      );
+
+      // 3. Restart 2 hours later: startup reclaim, scheduler wakeup query, resume, lease recovery, and manual retries
+      expect(reclaimInterruptedProcessingJobs(restartNow)).toMatchObject({
+        jobsRequeued: 2,
+      });
+      expect(getJob('succ-feed-6h')).toMatchObject({
+        status: 'queued',
+        scheduledAt: publisherDeadline,
+        result: { retryAt: publisherDeadline },
+      });
+      expect(getJob('proc-crawl-6h')).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+        scheduledAt: publisherDeadline,
+        result: { retryAt: publisherDeadline },
+      });
+      // Persisted queued feed/crawl rows were not rewritten to restartNow + 1h
+      expect(getJob(feedJob.id)).toMatchObject({
+        status: 'queued',
+        scheduledAt: publisherDeadline,
+        result: { retryAt: publisherDeadline },
+      });
+      expect(getJob(crawlJob.id)).toMatchObject({
+        status: 'queued',
+        scheduledAt: publisherDeadline,
+        result: { retryAt: publisherDeadline },
+      });
+
+      expect(getNextQueuedJobAt(restartNow)).toBe(publisherDeadline);
+      expect(isClaimableFeedFetchJob(feedJob.id, restartNow)).toBe(false);
+
+      // Lease recovery on an abandoned processing feed/crawl job also preserves >1h publisher deadline
+      db.prepare(
+        "UPDATE jobs SET status = 'processing', attempts = 1, started_at = ? WHERE id = 'proc-crawl-6h'",
+      ).run(restartNow);
+      expect(recoverAbandonedJobs(restartNow + 15 * 60_000)).toMatchObject({
+        jobsRequeued: 1,
+      });
+      expect(getJob('proc-crawl-6h')).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        scheduledAt: publisherDeadline,
+        result: { retryAt: publisherDeadline },
+      });
+
+      // Feed resume reconciliation preserves >1h publisher deadline
+      reconcileResumedFeeds(['feed-6h-deadline', 'feed-6h-inflight'], {
+        now: restartNow + 20 * 60_000,
+      });
+      expect(getJob(feedJob.id)).toMatchObject({
+        status: 'queued',
+        scheduledAt: publisherDeadline,
+        result: { retryAt: publisherDeadline },
+      });
+
+      // Manual feed retry and manual crawl retry before the 6-hour deadline preserve publisher retryAt
+      const manualFeed = enqueueFeedFetch('feed-6h-deadline', {
+        force: true,
+        now: restartNow + 30 * 60_000,
+      });
+      expect(manualFeed).toMatchObject({
+        id: feedJob.id,
+        status: 'queued',
+        scheduledAt: publisherDeadline,
+        payload: expect.objectContaining({ force: true }),
+        result: { retryAt: publisherDeadline },
+      });
+
+      const manualCrawl = enqueueArticleCrawl('crawl-6h-queued', {
+        feedId: 'feed-6h-deadline',
+        force: true,
+        now: restartNow + 30 * 60_000,
+      })!;
+      expect(manualCrawl).toMatchObject({
+        id: crawlJob.id,
+        status: 'queued',
+        scheduledAt: publisherDeadline,
+        payload: expect.objectContaining({ force: true }),
+        result: { retryAt: publisherDeadline },
+      });
+
+      // Worker run before the 6-hour publisher deadline does not claim any of the rate-limited jobs
+      expect(
+        await runDueJobs({ now: restartNow + 30 * 60_000, maxJobs: 8 }),
+      ).toMatchObject({
+        processed: 0,
+      });
+
+      // 4. Once the 6-hour publisher deadline arrives, all feed and crawl jobs (plus downstream AI jobs) complete
+      expect(isClaimableFeedFetchJob(feedJob.id, publisherDeadline)).toBe(true);
+      const dueRun = await runDueJobs({ now: publisherDeadline, maxJobs: 8 });
+      expect(dueRun.retried).toBe(0);
+      expect(dueRun.failed).toBe(0);
+      expect(dueRun.completed).toBeGreaterThanOrEqual(4);
+      expect(getJob(feedJob.id)?.status).toBe('completed');
+      expect(getJob('succ-feed-6h')?.status).toBe('completed');
+      expect(getJob(crawlJob.id)?.status).toBe('completed');
+      expect(getJob('proc-crawl-6h')?.status).toBe('completed');
+    } finally {
+      crawlSpy.mockRestore();
+      ingestSpy.mockRestore();
+    }
+  });
+
   it('sets provider_cooldown_ai_process on HTTP 200 { error: { code: 429 } } and blocks due ai_process claims until expiry', async () => {
     const {
       enqueueAiProcess,
@@ -3332,10 +3735,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // The lookup index and Reddit comments migrations coexist.
+    // The lookup index, Reddit comments, and recovery visibility index migrations coexist.
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(15);
+    ).toBe(16);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(
