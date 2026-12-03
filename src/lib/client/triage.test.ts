@@ -23,10 +23,14 @@ vi.mock('#lib/offline/index.ts', () => ({
 }));
 
 import {
+  applyTriageActionToArticle,
   canRestoreReaderArticle,
   deriveInitialReaderHideReason,
   executeArticleTriage,
+  getCardTriageActions,
   isOpenHiddenReaderState,
+  matchesSearchStateFilters,
+  parseSearchStateFilters,
   resolveReaderInteraction,
   resolveReaderToggleRead,
   shareArticleLink,
@@ -47,12 +51,279 @@ describe('shared client triage helper', () => {
 
   it('maps triage actions to server state actions, offline types, and labels', () => {
     expect(toStateAction('thumbs_down')).toBe('reject');
+    expect(toStateAction('restore')).toBe('restore');
     expect(toStateAction('unthumbs_up')).toBe('unthumbs_up');
     expect(toStateAction('unread')).toBe('unread');
     expect(toOfflineMutationType('boost')).toBe('boost');
+    expect(toOfflineMutationType('restore')).toBe('restore');
     expect(toOfflineMutationType('unthumbs_up')).toBe('unthumbs_up');
+    expect(triageActionLabel('restore')).toBe('Restored');
     expect(triageActionLabel('unread')).toBe('Marked as unread');
     expect(triageActionLabel('unthumbs_up')).toBe('Like removed');
+  });
+
+  it('derives available card triage actions from bookmark context, boost mode, and hidden/rejected flags', () => {
+    expect(getCardTriageActions({ hidden: false, thumbs_down: false })).toEqual(
+      {
+        canHide: true,
+        canRestore: false,
+        canDislike: true,
+        canBoost: false,
+        canLike: true,
+        canSave: true,
+      },
+    );
+
+    expect(
+      getCardTriageActions({ hidden: 1, thumbs_down: 1 }, { savedOnly: true }),
+    ).toEqual({
+      canHide: false,
+      canRestore: false,
+      canDislike: false,
+      canBoost: false,
+      canLike: true,
+      canSave: true,
+    });
+
+    expect(getCardTriageActions({ hidden: true, thumbs_down: false })).toEqual({
+      canHide: false,
+      canRestore: true,
+      canDislike: true,
+      canBoost: false,
+      canLike: true,
+      canSave: true,
+    });
+
+    expect(getCardTriageActions({ hidden: true, thumbs_down: true })).toEqual({
+      canHide: false,
+      canRestore: true,
+      canDislike: false,
+      canBoost: false,
+      canLike: true,
+      canSave: true,
+    });
+
+    expect(
+      getCardTriageActions(
+        { hidden: true, thumbs_down: false },
+        { feedbackMode: 'boost' },
+      ),
+    ).toEqual({
+      canHide: false,
+      canRestore: false,
+      canDislike: false,
+      canBoost: true,
+      canLike: false,
+      canSave: true,
+    });
+  });
+
+  it('applies triage actions optimistically including restore, boost persistence, and rejected thumbs_up', () => {
+    const base = {
+      id: 'a-1',
+      read: false,
+      saved: true,
+      hidden: true,
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: true,
+      rejected: true,
+    };
+
+    expect(applyTriageActionToArticle(base, 'restore')).toEqual({
+      ...base,
+      hidden: false,
+      thumbs_down: false,
+      rejected: false,
+    });
+
+    expect(applyTriageActionToArticle(base, 'thumbs_up')).toEqual({
+      ...base,
+      thumbs_up: true,
+      boosted: false,
+      thumbs_down: false,
+      hidden: false,
+      rejected: false,
+    });
+
+    const boosted = applyTriageActionToArticle(base, 'boost');
+    expect(boosted).toEqual({
+      ...base,
+      thumbs_up: true,
+      boosted: true,
+      thumbs_down: false,
+      hidden: false,
+      rejected: false,
+    });
+
+    expect(applyTriageActionToArticle(boosted, 'unthumbs_up')).toEqual({
+      ...boosted,
+      thumbs_up: false,
+      boosted: false,
+    });
+
+    expect(applyTriageActionToArticle(boosted, 'thumbs_down')).toEqual({
+      ...boosted,
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: true,
+      hidden: true,
+      rejected: true,
+    });
+  });
+
+  it('parses search state filters and reconciles article visibility after triage mutations', () => {
+    expect(parseSearchStateFilters('quantum "is:hidden"')).toEqual({});
+    expect(parseSearchStateFilters('quantum is:unread')).toEqual({
+      unread: true,
+    });
+    expect(parseSearchStateFilters('is:unread,saved')).toEqual({
+      unread: true,
+      saved: true,
+    });
+    expect(parseSearchStateFilters('is:hidden is:rejected')).toEqual({
+      hidden: true,
+      rejected: true,
+    });
+
+    expect(
+      matchesSearchStateFilters(
+        { read: false, saved: false, hidden: true, thumbs_down: false },
+        {},
+      ),
+    ).toBe(false);
+
+    const unreadFilter = parseSearchStateFilters('topic is:unread');
+    expect(
+      matchesSearchStateFilters({ read: false, hidden: false }, unreadFilter),
+    ).toBe(true);
+    expect(
+      matchesSearchStateFilters({ read: true, hidden: false }, unreadFilter),
+    ).toBe(false);
+    expect(
+      matchesSearchStateFilters({ read: false, hidden: true }, unreadFilter),
+    ).toBe(false);
+
+    const savedFilter = parseSearchStateFilters('topic is:saved');
+    expect(
+      matchesSearchStateFilters({ saved: true, hidden: true }, savedFilter),
+    ).toBe(true);
+    expect(
+      matchesSearchStateFilters({ saved: false, hidden: true }, savedFilter),
+    ).toBe(false);
+
+    const hiddenFilter = parseSearchStateFilters('is:hidden');
+    expect(
+      matchesSearchStateFilters(
+        { hidden: true, thumbs_down: false },
+        hiddenFilter,
+      ),
+    ).toBe(true);
+    expect(
+      matchesSearchStateFilters(
+        { hidden: false, thumbs_down: false },
+        hiddenFilter,
+      ),
+    ).toBe(false);
+
+    const rejectedFilter = parseSearchStateFilters('is:rejected');
+    expect(
+      matchesSearchStateFilters(
+        { hidden: true, thumbs_down: true },
+        rejectedFilter,
+      ),
+    ).toBe(true);
+    expect(
+      matchesSearchStateFilters(
+        { hidden: false, thumbs_down: false, rejected: false },
+        rejectedFilter,
+      ),
+    ).toBe(false);
+  });
+
+  it('dispatches restore online with cache snapshot + undo and queues restore offline', async () => {
+    const onUndo = vi.fn();
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-restore',
+          changes: [
+            {
+              changed: true,
+              after: {
+                read: false,
+                saved: false,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ restoredArticleIds: ['a-9'], conflicts: [] }),
+      );
+
+    const snapshot = {
+      id: 'a-9',
+      url: 'https://example.com/a-9',
+      title: 'Recovered story',
+      hidden: false,
+      thumbs_down: false,
+    };
+
+    const result = await executeArticleTriage({
+      articleId: 'a-9',
+      action: 'restore',
+      scope: 'user-1',
+      visibleArticleIds: ['a-9'],
+      cacheSnapshot: snapshot,
+      onUndo,
+    });
+
+    expect(result).toMatchObject({
+      mode: 'online',
+      operationId: 'op-restore',
+      changed: true,
+    });
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/article-state',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          articleId: 'a-9',
+          action: 'restore',
+          visibleArticleIds: ['a-9'],
+        }),
+      }),
+    );
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [snapshot]);
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Restored',
+      'success',
+      3000,
+      expect.objectContaining({ label: 'Undo' }),
+    );
+
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+    expect(onUndo).toHaveBeenCalledOnce();
+
+    vi.clearAllMocks();
+    vi.stubGlobal('navigator', { onLine: false });
+    const offlineResult = await executeArticleTriage({
+      articleId: 'a-9',
+      action: 'restore',
+      scope: 'user-1',
+    });
+    expect(offlineResult).toEqual({ mode: 'offline' });
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-9',
+      type: 'restore',
+    });
   });
 
   it('queues offline mutations when disconnected without calling fetch', async () => {

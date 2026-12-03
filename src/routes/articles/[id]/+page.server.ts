@@ -161,7 +161,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   // and read flags reflect any hide-on-open / open updates immediately.
   const readerState = db
     .prepare(
-      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, cleared_at, state_version, updated_at FROM articles WHERE id = ?',
+      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, boosted, thumbs_down, rejected, rejected_at, cleared_at, state_version, updated_at FROM articles WHERE id = ?',
     )
     .get(params.id);
   if (readerState) Object.assign(article, readerState);

@@ -63,7 +63,9 @@ export interface OfflineArticle {
   hidden?: boolean | null;
   hide_reason?: OfflineHideReason | null;
   thumbs_up?: boolean | null;
+  boosted?: boolean | null;
   thumbs_down?: boolean | null;
+  rejected?: boolean | null;
   heuristic_score?: number | null;
   combined_score?: number | null;
   offline_rank_score?: number | null;

@@ -85,6 +85,68 @@ describe('offline article visibility', () => {
     );
   });
 
+  it('clears hidden on thumbs_up for rejected cached articles, preserves explicit hidden state, and tracks boosted state', () => {
+    const rejectedArticle = {
+      id: 'rejected-cached',
+      url: 'https://example.com/rejected',
+      title: 'Rejected Story',
+      hidden: true,
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: true,
+      rejected: true,
+      hide_reason: 'rejected' as const,
+    };
+    expect(applyMutationToArticle(rejectedArticle, 'thumbs_up')).toMatchObject({
+      hidden: false,
+      thumbs_up: true,
+      boosted: false,
+      thumbs_down: false,
+      rejected: false,
+      hide_reason: null,
+    });
+
+    const boosted = applyMutationToArticle(rejectedArticle, 'boost');
+    expect(boosted).toMatchObject({
+      hidden: false,
+      thumbs_up: true,
+      boosted: true,
+      thumbs_down: false,
+      rejected: false,
+      hide_reason: null,
+    });
+    expect(applyMutationToArticle(boosted, 'unthumbs_up')).toMatchObject({
+      thumbs_up: false,
+      boosted: false,
+    });
+    expect(applyMutationToArticle(boosted, 'thumbs_down')).toMatchObject({
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: true,
+      rejected: true,
+      hidden: true,
+      hide_reason: 'rejected',
+    });
+
+    expect(
+      applyMutationToArticle(
+        {
+          id: 'hidden-cached',
+          url: 'https://example.com/hidden',
+          title: 'Hidden Story',
+          hidden: true,
+          thumbs_up: false,
+          thumbs_down: false,
+        },
+        'thumbs_up',
+      ),
+    ).toMatchObject({
+      hidden: true,
+      thumbs_up: true,
+      thumbs_down: false,
+    });
+  });
+
   it('clears automatic open hiding on unread while preserving model, manual, rejected, and cleared hides', () => {
     const openHidden = {
       id: 'open-hidden',

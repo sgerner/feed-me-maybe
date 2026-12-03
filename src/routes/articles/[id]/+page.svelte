@@ -138,6 +138,7 @@
     read?: boolean | null;
     ai_summary?: string | null;
     thumbs_up?: boolean | null;
+    boosted?: boolean | null;
     thumbs_down?: boolean | null;
     saved?: boolean | null;
     hidden?: boolean | null;

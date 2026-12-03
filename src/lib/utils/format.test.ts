@@ -743,6 +743,20 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     expect(css).toMatch(/\.prose-glass \[id\]\s*\{[^}]*scroll-margin-top:/s);
   });
 
+  it('styles bare mark and source badge mark elements with OKLCH theme tokens in app.css', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+
+    expect(css).toMatch(/--fmm-mark-bg:\s*color-mix\(\s*in oklch,/s);
+    expect(css).toMatch(/--fmm-mark-fg:\s*color-mix\(\s*in oklch,/s);
+    expect(css).toMatch(
+      /\nmark\s*\{[^}]*background-color:\s*var\(--fmm-mark-bg\)[^}]*padding:[^;}]+[^}]*color:\s*var\(--fmm-mark-fg\)/s,
+    );
+    expect(css).toMatch(
+      /\.article-source-badge mark\s*\{[^}]*background-color:\s*var\(--fmm-mark-badge-bg\)[^}]*color:\s*var\(--fmm-mark-badge-fg\)/s,
+    );
+    expect(css).not.toContain('rgb(255, 255, 0)');
+  });
+
   it('omits dead classes and shadowed declarations while keeping mobile border-color in app.css', () => {
     const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
 

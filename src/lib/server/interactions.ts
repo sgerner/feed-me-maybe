@@ -1,17 +1,13 @@
 import { getDb } from '#lib/server/db/index.ts';
 import crypto from 'node:crypto';
+import { updateHeuristicScore } from '#lib/server/preferences.ts';
+import { refreshRankingAfterFeedback } from '#lib/server/ranking-freshness.ts';
 import {
-  getArticleHideReason,
-  reversePreferenceMemoryDeltas,
-  updateHeuristicScore,
-  updatePreferenceMemoryFromInteraction,
-  type PreferenceMemoryDelta,
-} from '#lib/server/preferences.ts';
-import {
-  refreshRankingAfterFeedback,
-  refreshRankingAfterProfileMutation,
-  refreshRankingAfterReversal,
-} from '#lib/server/ranking-freshness.ts';
+  applyArticleState,
+  ArticleStateError,
+  type ArticleStateAction,
+} from '#lib/server/article-state.ts';
+import { wakePoller } from '#lib/server/poller.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
 export type InteractionType =
@@ -27,389 +23,186 @@ export type InteractionType =
   | 'unsave'
   | 'open';
 
-function parseInteractionMetadata(
-  value: string | null,
-): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(value || '{}') as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-function retractActiveInteractions(
-  articleId: string,
-  interactionTypes: string[],
-  now: number,
-): { reversedKeys: string[]; retractedCount: number } {
-  if (!interactionTypes.length) {
-    return { reversedKeys: [], retractedCount: 0 };
-  }
-  const db = getDb();
-  const placeholders = interactionTypes.map(() => '?').join(', ');
-  const rows = db
-    .prepare(
-      `SELECT id, timestamp, metadata FROM user_interactions
-       WHERE article_id = ?
-         AND interaction_type IN (${placeholders})
-         AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
-         AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL`,
-    )
-    .all(articleId, ...interactionTypes) as Array<{
-    id: string;
-    timestamp: number;
-    metadata: string | null;
-  }>;
-  if (!rows.length) return { reversedKeys: [], retractedCount: 0 };
-
-  const reversedKeys = new Set<string>();
-  const markUndone = db.prepare(
-    `UPDATE user_interactions
-     SET metadata = json_set(
-       CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-       '$.undone_at', ?
-     ) WHERE id = ?`,
-  );
-  for (const row of rows) {
-    const metadata = parseInteractionMetadata(row.metadata);
-    for (const key of reversePreferenceMemoryDeltas(
-      metadata.preference_deltas,
-      Number(row.timestamp),
-    )) {
-      reversedKeys.add(key);
-    }
-    markUndone.run(now, row.id);
-  }
-  return { reversedKeys: [...reversedKeys], retractedCount: rows.length };
-}
-
-function markOpenAutoHideUndone(articleId: string, now: number): void {
-  const db = getDb();
-  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
-  db.prepare(
-    `UPDATE user_interactions
-     SET metadata = json_set(${safeMeta}, '$.undone_at', ?)
-     WHERE article_id = ?
-       AND interaction_type = 'hide'
-       AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
-       AND COALESCE(json_extract(${safeMeta}, '$.reason'), '') != 'preference_model'
-       AND json_extract(${safeMeta}, '$.undone_at') IS NULL`,
-  ).run(now, articleId);
-}
-
 export function recordInteraction(
   articleId: string,
   type: InteractionType,
   options: { visibleArticleIds?: unknown } = {},
-): void {
+): { read: boolean; hidden: boolean } | null {
+  if (type !== 'open') {
+    const action: ArticleStateAction = type === 'thumbs_down' ? 'reject' : type;
+    try {
+      const result = applyArticleState({
+        articleIds: [articleId],
+        action,
+        ...(options.visibleArticleIds !== undefined
+          ? { visibleArticleIds: options.visibleArticleIds }
+          : {}),
+      });
+      const updated = result.changes[0];
+      return updated
+        ? { read: updated.after.read, hidden: updated.after.hidden }
+        : null;
+    } catch (caught) {
+      if (caught instanceof ArticleStateError && caught.status === 404) {
+        return null;
+      }
+      throw caught;
+    }
+  }
+
   const db = getDb();
   const now = Date.now();
-  let pendingWebhook:
-    'article.saved' | 'article.thumbs_up' | 'article.read' | null = null;
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  let pendingWebhook: 'article.read' | null = null;
+  let shouldWakePoller = false;
 
   const outcome = db
     .transaction(() => {
-      let firstOpen = true;
-
-      // Repeated clicks on an already active reaction should not multiply
-      // preference evidence. A different reaction still replaces the current
-      // state through the normal path below.
-      if (type === 'thumbs_up' || type === 'thumbs_down' || type === 'boost') {
-        const current = db
-          .prepare(
-            'SELECT thumbs_up, thumbs_down, rejected, hidden FROM articles WHERE id = ?',
-          )
-          .get(articleId) as
-          | {
-              thumbs_up: number;
-              thumbs_down: number;
-              rejected: number;
-              hidden: number;
-            }
-          | undefined;
-        if (
-          (type === 'thumbs_up' &&
-            current?.thumbs_up === 1 &&
-            current.thumbs_down === 0 &&
-            current.rejected === 0) ||
-          (type === 'thumbs_down' &&
-            current?.thumbs_down === 1 &&
-            current.thumbs_up === 0 &&
-            current.rejected === 1 &&
-            current.hidden === 1)
-        ) {
-          return { skipped: true as const };
-        }
-        if (
-          type === 'boost' &&
-          current?.thumbs_up === 1 &&
-          current.thumbs_down === 0 &&
-          current.rejected === 0 &&
-          current.hidden === 0
-        ) {
-          const activeBoost = db
-            .prepare(
-              `SELECT 1 FROM user_interactions
-               WHERE article_id = ? AND interaction_type = 'boost'
-                 AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL
-               LIMIT 1`,
-            )
-            .get(articleId);
-          if (activeBoost) return { skipped: true as const };
-        }
+      const current = db
+        .prepare(
+          'SELECT read, saved, hidden, rejected, thumbs_down FROM articles WHERE id = ?',
+        )
+        .get(articleId) as
+        | {
+            read: number;
+            saved: number;
+            hidden: number;
+            rejected: number;
+            thumbs_down: number;
+          }
+        | undefined;
+      if (!current) {
+        return { skipped: true as const, flags: null };
+      }
+      if (current.hidden || current.rejected || current.thumbs_down) {
+        return {
+          skipped: true as const,
+          flags: {
+            read: Boolean(current.read),
+            hidden: Boolean(current.hidden),
+          },
+        };
       }
 
-      const supersededTypes =
-        type === 'unsave'
-          ? ['save']
-          : type === 'unread'
-            ? ['read', 'open']
-            : type === 'unhide'
-              ? ['hide', 'thumbs_down']
-              : type === 'unthumbs_up'
-                ? ['thumbs_up', 'boost']
-                : type === 'thumbs_up'
-                  ? ['thumbs_down']
-                  : type === 'boost'
-                    ? ['thumbs_down', 'hide', 'thumbs_up']
-                    : type === 'thumbs_down'
-                      ? ['thumbs_up', 'boost']
-                      : [];
-      const { reversedKeys: reversedFeatures, retractedCount } =
-        retractActiveInteractions(articleId, supersededTypes, now);
-
-      // An article can be loaded more than once by SSR, reloads, or client
-      // navigation. Keep one implicit open signal per article so repeat visits do
-      // not overwhelm explicit feedback in the preference model, while allowing
-      // a single re-open after an explicit unread to re-apply open learning once.
-      const insertInteraction = db.prepare(
-        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
-      );
+      // Keep one implicit open signal per article so repeat visits do not
+      // overwhelm explicit feedback, while allowing a single re-open after an
+      // explicit unread to reactivate open learning once.
+      let firstOpen: boolean;
       let recordedOpenId: string | null = null;
-      if (type === 'open') {
-        const activeOpen = db
+      const activeOpen = db
+        .prepare(
+          `SELECT id FROM user_interactions
+           WHERE article_id = ? AND interaction_type = 'open'
+             AND json_extract(${safeMeta}, '$.undone_at') IS NULL
+           LIMIT 1`,
+        )
+        .get(articleId) as { id: string } | undefined;
+      if (activeOpen) {
+        firstOpen = false;
+      } else {
+        const undoneOpen = db
           .prepare(
             `SELECT id FROM user_interactions
              WHERE article_id = ? AND interaction_type = 'open'
-               AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at') IS NULL
+             ORDER BY timestamp DESC, rowid DESC
              LIMIT 1`,
           )
           .get(articleId) as { id: string } | undefined;
-        if (activeOpen) {
-          firstOpen = false;
+        if (undoneOpen) {
+          db.prepare(
+            "UPDATE user_interactions SET timestamp = ?, metadata = '{}' WHERE id = ?",
+          ).run(now, undoneOpen.id);
+          firstOpen = true;
+          recordedOpenId = undoneOpen.id;
         } else {
-          const undoneOpen = db
+          const openId = crypto.randomUUID();
+          db.prepare(
+            'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+          ).run(openId, articleId, 'open', now, '{}');
+          firstOpen = true;
+          recordedOpenId = openId;
+        }
+      }
+
+      db.prepare(
+        'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 0',
+      ).run(now, now, articleId);
+      if (firstOpen) pendingWebhook = 'article.read';
+
+      let finalHidden = Boolean(current.hidden);
+      const hideSetting = db
+        .prepare("SELECT value FROM app_settings WHERE key = 'hide_on_open'")
+        .get() as { value: string } | undefined;
+      if (hideSetting?.value === 'true') {
+        const hidden = db
+          .prepare(
+            'UPDATE articles SET hidden = 1, hidden_at = COALESCE(hidden_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0 AND saved = 0',
+          )
+          .run(now, now, articleId);
+        if (hidden.changes > 0) {
+          finalHidden = true;
+          const undoneAutoHide = db
             .prepare(
               `SELECT id FROM user_interactions
-               WHERE article_id = ? AND interaction_type = 'open'
+               WHERE article_id = ?
+                 AND interaction_type = 'hide'
+                 AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
+                 AND COALESCE(json_extract(${safeMeta}, '$.reason'), 'hide_on_open') != 'preference_model'
+                 AND json_extract(${safeMeta}, '$.undone_at') IS NOT NULL
                ORDER BY timestamp DESC, rowid DESC
                LIMIT 1`,
             )
             .get(articleId) as { id: string } | undefined;
-          if (undoneOpen) {
+          if (undoneAutoHide) {
             db.prepare(
-              "UPDATE user_interactions SET timestamp = ?, metadata = '{}' WHERE id = ?",
-            ).run(now, undoneOpen.id);
-            firstOpen = true;
-            recordedOpenId = undoneOpen.id;
+              'UPDATE user_interactions SET timestamp = ?, metadata = \'{"auto":true,"reason":"hide_on_open"}\' WHERE id = ?',
+            ).run(now, undoneAutoHide.id);
           } else {
-            const openId = crypto.randomUUID();
-            insertInteraction.run(openId, articleId, 'open', now, '{}');
-            firstOpen = true;
-            recordedOpenId = openId;
-          }
-        }
-      }
-
-      // Apply side effects to article
-      switch (type) {
-        case 'save': {
-          const updated = db
-            .prepare(
-              'UPDATE articles SET saved = 1, saved_at = COALESCE(saved_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND saved = 0',
-            )
-            .run(now, now, articleId);
-          if (updated.changes > 0) pendingWebhook = 'article.saved';
-          break;
-        }
-        case 'unsave':
-          db.prepare(
-            'UPDATE articles SET saved = 0, saved_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND saved = 1',
-          ).run(now, articleId);
-          break;
-        case 'hide':
-          db.prepare(
-            'UPDATE articles SET hidden = 1, hidden_at = COALESCE(hidden_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0',
-          ).run(now, now, articleId);
-          break;
-        case 'unhide':
-          db.prepare(
-            'UPDATE articles SET hidden = 0, hidden_at = NULL, thumbs_down = 0, rejected = 0, rejected_at = NULL, cleared_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND (hidden = 1 OR thumbs_down = 1 OR rejected = 1)',
-          ).run(now, articleId);
-          break;
-        case 'boost': {
-          const unhid = db
-            .prepare(
-              'UPDATE articles SET thumbs_up = 1, thumbs_down = 0, rejected = 0, rejected_at = NULL, hidden = 0, hidden_at = NULL, cleared_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
-            )
-            .run(now, articleId);
-          if (unhid.changes > 0) {
-            insertInteraction.run(
+            db.prepare(
+              'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+            ).run(
               crypto.randomUUID(),
               articleId,
-              'unhide',
-              now - 1,
-              '{"boost":true}',
+              'hide',
+              now,
+              '{"auto":true,"reason":"hide_on_open"}',
             );
           }
-          pendingWebhook = 'article.thumbs_up';
-          break;
-        }
-        case 'thumbs_up': {
-          db.prepare(
-            'UPDATE articles SET thumbs_up = 1, thumbs_down = 0, rejected = 0, rejected_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
-          ).run(now, articleId);
-          pendingWebhook = 'article.thumbs_up';
-          break;
-        }
-        case 'unthumbs_up':
-          db.prepare(
-            'UPDATE articles SET thumbs_up = 0, state_version = state_version + 1, updated_at = ? WHERE id = ? AND thumbs_up = 1',
-          ).run(now, articleId);
-          break;
-        case 'thumbs_down':
-          db.prepare(
-            'UPDATE articles SET thumbs_up = 0, thumbs_down = 1, rejected = 1, rejected_at = COALESCE(rejected_at, ?), hidden = 1, hidden_at = COALESCE(hidden_at, ?), cleared_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ?',
-          ).run(now, now, now, articleId);
-          break;
-        case 'open': {
-          // Open implies read
-          db.prepare(
-            'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 0',
-          ).run(now, now, articleId);
-
-          if (firstOpen) pendingWebhook = 'article.read';
-
-          // Handle "Hide on Open" global setting
-          const hideSetting = db
-            .prepare(
-              "SELECT value FROM app_settings WHERE key = 'hide_on_open'",
-            )
-            .get() as { value: string } | undefined;
-          if (hideSetting?.value === 'true') {
-            const hidden = db
-              .prepare(
-                'UPDATE articles SET hidden = 1, hidden_at = COALESCE(hidden_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0 AND saved = 0',
-              )
-              .run(now, now, articleId);
-            if (hidden.changes > 0) {
-              // Automatic hides are state management, not negative feedback.
-              insertInteraction.run(
-                crypto.randomUUID(),
-                articleId,
-                'hide',
-                now,
-                '{"auto":true,"reason":"hide_on_open"}',
-              );
-            }
-          }
-          break;
-        }
-        case 'read': {
-          const updated = db
-            .prepare(
-              'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 0',
-            )
-            .run(now, now, articleId);
-          if (updated.changes > 0) pendingWebhook = 'article.read';
-          break;
-        }
-        case 'unread': {
-          const clearOpenHide =
-            getArticleHideReason(articleId) === 'hide_on_open';
-          if (clearOpenHide) {
-            db.prepare(
-              'UPDATE articles SET read = 0, read_at = NULL, hidden = 0, hidden_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND (read = 1 OR hidden = 1)',
-            ).run(now, articleId);
-            markOpenAutoHideUndone(articleId, now);
-          } else {
-            db.prepare(
-              'UPDATE articles SET read = 0, read_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 1',
-            ).run(now, articleId);
-          }
-          break;
         }
       }
 
-      if (
-        type === 'thumbs_up' ||
-        type === 'thumbs_down' ||
-        type === 'boost' ||
-        type === 'save' ||
-        type === 'hide'
-      ) {
-        refreshRankingAfterFeedback({
-          articleIds: [articleId],
-          type,
-          visibleArticleIds: options.visibleArticleIds,
-          extraFeatureKeys: reversedFeatures,
-          includeFeedSiblings:
-            supersededTypes.includes('thumbs_down') ||
-            supersededTypes.includes('hide'),
-        });
-        return { skipped: false as const };
-      }
-
-      if (type === 'open' && !firstOpen) {
-        // A prior unread action may have changed the heuristic inputs since the
-        // first open, even though this visit adds no new preference evidence.
+      if (!firstOpen) {
         updateHeuristicScore(articleId);
-        return { skipped: false as const };
-      }
-
-      const preferenceDeltas: PreferenceMemoryDelta[] = [];
-      updatePreferenceMemoryFromInteraction(articleId, type, preferenceDeltas);
-      if (type === 'open' && recordedOpenId) {
-        db.prepare(
-          'UPDATE user_interactions SET metadata = ? WHERE id = ?',
-        ).run(
-          JSON.stringify({ preference_deltas: preferenceDeltas }),
-          recordedOpenId,
-        );
-      } else if (type !== 'open') {
-        insertInteraction.run(
-          crypto.randomUUID(),
-          articleId,
-          type,
-          now,
-          JSON.stringify({ preference_deltas: preferenceDeltas }),
-        );
-      }
-
-      if (type === 'open' || type === 'read') {
-        refreshRankingAfterProfileMutation(articleId);
-      } else if (reversedFeatures.length > 0) {
-        refreshRankingAfterReversal({
-          articleIds: [articleId],
-          changedFeatureKeys: reversedFeatures,
-          visibleArticleIds: options.visibleArticleIds,
-          includeFeedSiblings:
-            supersededTypes.includes('thumbs_down') ||
-            supersededTypes.includes('hide'),
-        });
-      } else if (retractedCount > 0) {
-        refreshRankingAfterProfileMutation(articleId);
       } else {
-        updateHeuristicScore(articleId);
+        const refresh = refreshRankingAfterFeedback({
+          articleIds: [articleId],
+          type: 'open',
+          visibleArticleIds: options.visibleArticleIds,
+          interactionAlreadyRecorded: true,
+          existingInteractionId: recordedOpenId ?? undefined,
+          includeFeedSiblings: false,
+          wakePoller: false,
+        });
+        shouldWakePoller = refresh.enabledArticleIds.length > 0;
       }
-      return { skipped: false as const };
+
+      const latest = db
+        .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+        .get(articleId) as { read: number; hidden: number } | undefined;
+      return {
+        skipped: false as const,
+        flags: latest
+          ? { read: Boolean(latest.read), hidden: Boolean(latest.hidden) }
+          : { read: true, hidden: finalHidden },
+      };
     })
     .immediate();
 
-  if (outcome.skipped || !pendingWebhook) return;
+  if (shouldWakePoller) {
+    wakePoller();
+  }
+  if (outcome.skipped || !pendingWebhook) return outcome.flags;
+
   const article = db
     .prepare('SELECT * FROM articles WHERE id = ?')
     .get(articleId) as Record<string, unknown> | undefined;
@@ -420,4 +213,5 @@ export function recordInteraction(
       payload: { article },
     });
   }
+  return outcome.flags;
 }

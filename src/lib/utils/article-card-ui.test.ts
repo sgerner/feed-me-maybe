@@ -263,6 +263,40 @@ describe('article-card-ui utilities', () => {
           isBoostReview: true,
         }),
       ).toBeNull();
+
+      expect(canSwipeCardLeft({ canHide: false })).toBe(false);
+      expect(clampCardSwipeOffset(-90, { canHide: false })).toBe(0);
+      expect(clampCardSwipeOffset(100, { canHide: false })).toBe(80);
+      expect(
+        resolveCardSwipeAction({
+          dx: -160,
+          dy: 5,
+          swipeDirection: 'horizontal',
+          canHide: false,
+        }),
+      ).toBeNull();
+      expect(
+        resolveCardSwipeAction({
+          dx: -(SWIPE_LONG_LEFT_THRESHOLD + 1),
+          dy: 5,
+          swipeDirection: 'horizontal',
+          canHide: true,
+          canDislike: false,
+        }),
+      ).toBe('hide');
+      expect(
+        getCardSwipeIndicator({
+          swipeOffset: -80,
+          canHide: false,
+        }),
+      ).toBeNull();
+      expect(
+        getCardSwipeIndicator({
+          swipeOffset: -(SWIPE_LONG_LEFT_THRESHOLD + 1),
+          canHide: true,
+          canDislike: false,
+        })?.label,
+      ).toBe('Hide');
     });
 
     it('returns null for non-horizontal gestures, diagonal-vertical gestures, or sub-threshold swipes', () => {

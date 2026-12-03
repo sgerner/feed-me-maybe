@@ -1546,7 +1546,7 @@ function getExplicitlyHiddenArticleIds(
           ) AS rn
         FROM json_each(?) AS target
         CROSS JOIN user_interactions ui ON ui.article_id = target.value
-        WHERE ui.interaction_type IN ('hide', 'unhide', 'restore', 'boost')
+        WHERE ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
           AND (ui.interaction_type != 'hide' OR COALESCE(json_extract(
             CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
             '$.auto'

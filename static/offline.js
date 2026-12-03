@@ -698,6 +698,7 @@
       if (
         article.hidden &&
         !article.thumbs_down &&
+        !article.rejected &&
         article.cleared_at == null &&
         article.hide_reason === 'hide_on_open'
       ) {
@@ -713,6 +714,9 @@
       article.hidden = false;
       article.thumbs_down = false;
       article.hide_reason = null;
+      if (article.rejected !== undefined) {
+        article.rejected = false;
+      }
     }
     article.updatedAt = Date.now();
   }
@@ -846,6 +850,7 @@
     hideBtn.setAttribute('data-action', 'hide');
     const canRestore = Boolean(
       article.thumbs_down ||
+      article.rejected ||
       (article.hidden && article.hide_reason !== 'hide_on_open'),
     );
     hideBtn.textContent = canRestore ? 'Restore' : 'Hide';
@@ -909,7 +914,7 @@
     if (article.cleared_at != null && !article.saved) return false;
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
-    return !article.hidden && !article.thumbs_down;
+    return !article.hidden && !article.thumbs_down && !article.rejected;
   }
 
   /**
@@ -1144,7 +1149,13 @@
     if (heading) {
       heading.textContent = article.title || 'Untitled story';
     }
-    if (autoRead && !article.read) {
+    if (
+      autoRead &&
+      !article.read &&
+      !article.hidden &&
+      !article.rejected &&
+      !article.thumbs_down
+    ) {
       if (scope) {
         article.read = true;
       }
@@ -1197,11 +1208,25 @@
   }
 
   /**
+   * @param {CachedDigest} item
+   * @returns {boolean}
+   */
+  function isAiDigestRecord(item) {
+    const payload = item && item.payload;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return false;
+    }
+    return payload.aiGenerated === true || payload.synthesisStatus === 'ai';
+  }
+
+  /**
    * @param {CachedDigest[]} digests
    */
   function renderDigest(digests) {
-    const rawPayload = digests.sort(
-      (left, right) => right.updatedAt - left.updatedAt,
+    const rawPayload = [...digests].sort(
+      (left, right) =>
+        Number(isAiDigestRecord(right)) - Number(isAiDigestRecord(left)) ||
+        right.updatedAt - left.updatedAt,
     )[0]?.payload;
     const digest =
       rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
@@ -1327,7 +1352,7 @@
             ownArticles.filter(
               (article) =>
                 article.cleared_at == null &&
-                (article.hidden || article.thumbs_down),
+                (article.hidden || article.thumbs_down || article.rejected),
             ),
             database,
             scope,

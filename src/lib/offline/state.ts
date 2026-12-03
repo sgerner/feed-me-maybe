@@ -5,16 +5,26 @@ export type OfflineVisibilityFilter = 'visible' | 'hidden' | 'rejected';
 export function matchesOfflineVisibility(
   article: Pick<
     OfflineArticle,
-    'hidden' | 'thumbs_down' | 'feed_enabled' | 'cleared_at' | 'saved'
+    | 'hidden'
+    | 'thumbs_down'
+    | 'rejected'
+    | 'feed_enabled'
+    | 'cleared_at'
+    | 'saved'
   >,
   filter: OfflineVisibilityFilter = 'visible',
 ): boolean {
   if (article.cleared_at != null && article.saved !== true) return false;
   if (filter === 'hidden') return article.hidden === true;
-  if (filter === 'rejected') return article.thumbs_down === true;
+  if (filter === 'rejected')
+    return article.thumbs_down === true || article.rejected === true;
   if (article.feed_enabled === false || article.feed_enabled === 0)
     return false;
-  return article.hidden !== true && article.thumbs_down !== true;
+  return (
+    article.hidden !== true &&
+    article.thumbs_down !== true &&
+    article.rejected !== true
+  );
 }
 
 export function mutationDedupeKey(
@@ -46,6 +56,7 @@ export function applyMutationToArticle(
       const clearOpenHide =
         Boolean(article.hidden) &&
         !article.thumbs_down &&
+        !article.rejected &&
         article.cleared_at == null &&
         article.hide_reason === 'hide_on_open';
       return {
@@ -65,17 +76,38 @@ export function applyMutationToArticle(
         ...article,
         hidden: false,
         thumbs_down: false,
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
         ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
-    case 'thumbs_up':
-      return { ...article, thumbs_up: true, thumbs_down: false };
+    case 'thumbs_up': {
+      const wasRejected = Boolean(article.thumbs_down || article.rejected);
+      return {
+        ...article,
+        thumbs_up: true,
+        ...(article.boosted !== undefined && wasRejected
+          ? { boosted: false }
+          : {}),
+        thumbs_down: false,
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
+        hidden: wasRejected ? false : article.hidden,
+        ...(wasRejected && article.hide_reason !== undefined
+          ? { hide_reason: null }
+          : {}),
+      };
+    }
     case 'unthumbs_up':
-      return { ...article, thumbs_up: false };
+      return {
+        ...article,
+        thumbs_up: false,
+        ...(article.boosted !== undefined ? { boosted: false } : {}),
+      };
     case 'boost':
       return {
         ...article,
         thumbs_up: true,
+        ...(article.boosted !== undefined ? { boosted: true } : {}),
         thumbs_down: false,
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
         hidden: false,
         ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
@@ -84,6 +116,8 @@ export function applyMutationToArticle(
         ...article,
         thumbs_down: true,
         thumbs_up: false,
+        ...(article.boosted !== undefined ? { boosted: false } : {}),
+        ...(article.rejected !== undefined ? { rejected: true } : {}),
         hidden: true,
         hide_reason: 'rejected',
       };
@@ -91,6 +125,7 @@ export function applyMutationToArticle(
       return {
         ...article,
         thumbs_down: false,
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
         hidden: false,
         ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };

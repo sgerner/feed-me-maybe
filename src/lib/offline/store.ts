@@ -147,7 +147,9 @@ function hasCachedArticleChanged(
     Boolean(previous.hidden) !== Boolean(next.hidden) ||
     (previous.hide_reason ?? null) !== (next.hide_reason ?? null) ||
     Boolean(previous.thumbs_up) !== Boolean(next.thumbs_up) ||
+    (previous.boosted ?? null) !== (next.boosted ?? null) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
+    (previous.rejected ?? null) !== (next.rejected ?? null) ||
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
     (previous.combined_score ?? null) !== (next.combined_score ?? null) ||
     (previous.offline_rank_score ?? null) !== (next.offline_rank_score ?? null)
@@ -169,6 +171,12 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     ...article,
     ...(article.feed_enabled !== undefined && article.feed_enabled !== null
       ? { feed_enabled: Boolean(article.feed_enabled) }
+      : {}),
+    ...(article.boosted !== undefined && article.boosted !== null
+      ? { boosted: Boolean(article.boosted) }
+      : {}),
+    ...(article.rejected !== undefined && article.rejected !== null
+      ? { rejected: Boolean(article.rejected) }
       : {}),
     ...(normalizedHideReason !== undefined
       ? { hide_reason: normalizedHideReason }
@@ -1099,15 +1107,23 @@ export async function applyMutationToCachedArticle(
   userScope: string,
   articleId: string,
   type: OfflineMutationType,
+  fallbackArticle?: OfflineArticle,
 ): Promise<void> {
   return serialize(async () => {
-    const scope = normalizeOfflineScope(userScope);
+    const scope = fallbackArticle
+      ? await activateOfflineUserInternal(userScope)
+      : normalizeOfflineScope(userScope);
     const articles = await getScopedArticles(scope);
     const article = articles.find((item) => item.id === articleId);
-    if (!article) return;
+    const base = article
+      ? fallbackArticle?.hide_reason !== undefined
+        ? { ...article, hide_reason: fallbackArticle.hide_reason }
+        : article
+      : fallbackArticle;
+    if (!base) return;
     const updated = makeCachedArticle(
       scope,
-      applyMutationToArticle(article, type),
+      applyMutationToArticle(base, type),
       article,
     );
     if (updated === article) return;
