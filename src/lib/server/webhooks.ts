@@ -120,28 +120,53 @@ export type WebhookTestResult = {
   error: string | null;
 };
 
-function clearWebhookErrors(
+type WebhookUrlRow = { id: string; url: string };
+
+function getUnambiguousLegacyWebhookTargets(
   webhookId: string,
-  webhookUrls: Array<string | null | undefined> = [],
-): void {
+  webhookUrls: Array<string | null | undefined>,
+): string[] {
   try {
     const db = getDb();
-    db.prepare(
-      `DELETE FROM app_error_logs
-       WHERE source IN ('webhooks', 'webhook.dispatch')
-         AND json_valid(details) = 1
-         AND json_extract(details, '$.webhookId') = ?`,
-    ).run(webhookId);
-
+    const hooks = db
+      .prepare('SELECT id, url FROM webhooks')
+      .all() as WebhookUrlRow[];
     const targets = new Set<string>();
+
     for (const url of webhookUrls) {
-      if (typeof url === 'string' && url.trim()) {
-        targets.add(logSafeWebhookTarget(url));
-        targets.add(url.trim());
+      if (typeof url !== 'string' || !url.trim()) continue;
+      const target = logSafeWebhookTarget(url);
+      if (target === 'invalid-webhook-url') continue;
+
+      const owners = hooks.filter(
+        (hook) => logSafeWebhookTarget(hook.url) === target,
+      );
+      if (owners.length === 1 && owners[0].id === webhookId) {
+        targets.add(target);
       }
     }
 
-    if (targets.size > 0) {
+    return [...targets];
+  } catch {
+    // A failed ownership check must preserve unattributed diagnostics.
+    return [];
+  }
+}
+
+function clearWebhookErrors(
+  webhookId: string,
+  legacyTargets: string[] = [],
+): void {
+  try {
+    const db = getDb();
+    db.transaction(() => {
+      db.prepare(
+        `DELETE FROM app_error_logs
+         WHERE source IN ('webhooks', 'webhook.dispatch')
+           AND json_valid(details) = 1
+           AND json_extract(details, '$.webhookId') = ?`,
+      ).run(webhookId);
+
       const deleteLegacyTarget = db.prepare(
         `DELETE FROM app_error_logs
          WHERE source IN ('webhooks', 'webhook.dispatch')
@@ -149,10 +174,10 @@ function clearWebhookErrors(
            AND COALESCE(json_extract(details, '$.webhookId'), '') = ''
            AND json_extract(details, '$.target') = ?`,
       );
-      for (const target of targets) {
+      for (const target of new Set(legacyTargets)) {
         deleteLegacyTarget.run(target);
       }
-    }
+    }).immediate();
   } catch {
     // Best-effort cleanup
   }
@@ -170,7 +195,10 @@ export async function dispatchWebhookEvent(event: WebhookEvent) {
       deliveries.push(
         sendWebhook(hook, event)
           .then(() => {
-            clearWebhookErrors(hook.id, [hook.url]);
+            clearWebhookErrors(
+              hook.id,
+              getUnambiguousLegacyWebhookTargets(hook.id, [hook.url]),
+            );
           })
           .catch((err) => {
             const target = logSafeWebhookTarget(hook.url);
@@ -259,7 +287,10 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
 
   try {
     const status = await sendWebhook(hook, event);
-    clearWebhookErrors(hook.id, [hook.url]);
+    clearWebhookErrors(
+      hook.id,
+      getUnambiguousLegacyWebhookTargets(hook.id, [hook.url]),
+    );
     return {
       ok: true,
       status,
@@ -317,6 +348,14 @@ export function getWebhooks() {
     string,
     { message: string; failedAt: number; event?: string }
   >();
+  const webhookIdsByTarget = new Map<string, string[]>();
+
+  for (const hook of hooks) {
+    const target = logSafeWebhookTarget(hook.url);
+    const owners = webhookIdsByTarget.get(target) ?? [];
+    owners.push(hook.id);
+    webhookIdsByTarget.set(target, owners);
+  }
 
   for (const row of errorRows) {
     try {
@@ -353,10 +392,12 @@ export function getWebhooks() {
       typeof rawSecret === 'string' && rawSecret.length > 0;
     const revealedSecret = hasStoredSecret ? revealSecret(rawSecret) : '';
     const secretUnreadable = hasStoredSecret && !revealedSecret;
-    const loggedFailure =
-      latestByHookId.get(hook.id) ||
-      latestByTarget.get(logSafeWebhookTarget(hook.url)) ||
-      null;
+    const target = logSafeWebhookTarget(hook.url);
+    const legacyFailure =
+      webhookIdsByTarget.get(target)?.length === 1
+        ? latestByTarget.get(target)
+        : undefined;
+    const loggedFailure = latestByHookId.get(hook.id) || legacyFailure || null;
     const failure = secretUnreadable
       ? {
           message: UNREADABLE_SECRET_ERROR,
@@ -421,7 +462,6 @@ export async function updateWebhook(
 
   const sets: string[] = [];
   const params: any[] = [];
-  let nextUrl = existing.url;
   let nextSecret = existing.secret;
   let hasConfigUpdate = false;
 
@@ -431,9 +471,9 @@ export async function updateWebhook(
     hasConfigUpdate = true;
   }
   if (updates.url !== undefined) {
-    nextUrl = (await validatePublicUrlWithDns(updates.url)).href;
+    const safeUrl = (await validatePublicUrlWithDns(updates.url)).href;
     sets.push('url = ?');
-    params.push(nextUrl);
+    params.push(safeUrl);
     hasConfigUpdate = true;
   }
   if (updates.events !== undefined) {
@@ -465,11 +505,15 @@ export async function updateWebhook(
   params.push(Date.now());
 
   params.push(id);
+  const legacyTargetsToClear =
+    hasConfigUpdate && !isSecretUnreadable(nextSecret)
+      ? getUnambiguousLegacyWebhookTargets(id, [existing.url])
+      : [];
   db.prepare(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = ?`).run(
     ...params,
   );
   if (hasConfigUpdate && !isSecretUnreadable(nextSecret)) {
-    clearWebhookErrors(id, [existing.url, nextUrl]);
+    clearWebhookErrors(id, legacyTargetsToClear);
   }
 }
 
@@ -478,6 +522,9 @@ export function deleteWebhook(id: string) {
   const existing = db
     .prepare('SELECT url FROM webhooks WHERE id = ?')
     .get(id) as { url: string } | undefined;
+  const legacyTargetsToClear = existing
+    ? getUnambiguousLegacyWebhookTargets(id, [existing.url])
+    : [];
   db.prepare('DELETE FROM webhooks WHERE id = ?').run(id);
-  clearWebhookErrors(id, existing ? [existing.url] : []);
+  clearWebhookErrors(id, legacyTargetsToClear);
 }
