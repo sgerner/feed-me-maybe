@@ -7,6 +7,7 @@ import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
 import {
   AI_PROCESS_JOB_TYPE,
   getProviderCooldown,
+  MAX_RETRY_DELAY_MS,
   setProviderCooldown,
 } from '#lib/server/feed/job-queue.ts';
 import { hasProviderCredentials } from '#lib/server/ai/credentials.ts';
@@ -1289,7 +1290,7 @@ async function buildWeeklyDigestRaw(
   if (
     digestClient &&
     corpus.length > 0 &&
-    getProviderCooldown(AI_PROCESS_JOB_TYPE) <= now
+    getProviderCooldown(AI_PROCESS_JOB_TYPE, undefined, now) <= now
   ) {
     try {
       const promptedArticleIds = new Set(includedArticleIds);
@@ -1330,7 +1331,10 @@ async function buildWeeklyDigestRaw(
       ) {
         setProviderCooldown(
           AI_PROCESS_JOB_TYPE,
-          Math.max(now + 60_000, providerError.retryAt ?? 0),
+          Math.min(
+            Math.max(now + 60_000, providerError.retryAt ?? 0),
+            now + MAX_RETRY_DELAY_MS,
+          ),
           now,
         );
       }
@@ -1919,7 +1923,7 @@ export async function getWeeklyDigestArticles(
     if (
       !isEmptyWindow &&
       aiState.enabled &&
-      getProviderCooldown(AI_PROCESS_JOB_TYPE, db) <= now
+      getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) <= now
     ) {
       try {
         digestClient = await getConfiguredAiClient();

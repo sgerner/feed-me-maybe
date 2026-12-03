@@ -438,6 +438,7 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(recoveryUrl.searchParams.get('cursor')).toBe('rec-cursor-1');
     expect(recoveryUrl.searchParams.get('kind')).toBe('rejected');
     expect(recoveryUrl.searchParams.get('limit')).toBe('50');
+    expect(recoveryUrl.searchParams.get('includeCounts')).toBe('0');
 
     const exhaustedRecovery = applyQueuePageResponse(recoveryQueue, {
       articles: [{ id: 'r-3' }],
@@ -469,6 +470,8 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(filteredRecoveryUrl.searchParams.get('reason')).toBe('hide_on_open');
     expect(filteredRecoveryUrl.searchParams.get('feedId')).toBe('feed-1');
     expect(filteredRecoveryUrl.searchParams.get('q')).toBe('paywall');
+    expect(filteredRecoveryUrl.searchParams.get('includeCounts')).toBe('0');
+
     const hiddenRecoveryQueue: ReaderQueue = {
       ids: ['r-hidden-1'],
       source: '/recovery?kind=hidden',

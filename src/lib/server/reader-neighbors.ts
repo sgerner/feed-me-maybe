@@ -28,8 +28,10 @@ import {
   type ArticleSort,
 } from '#lib/server/ranking.ts';
 import {
+  appendSearchFilterClauses,
   findSearchNeighbors,
-  normalizeFtsSearchQuery,
+  parseSearchQuery,
+  type ParsedSearchQuery,
 } from '#lib/server/search.ts';
 
 export type { ArticleNeighbors };
@@ -861,30 +863,30 @@ function queryRecoveryNeighbors(
     q?: string;
   } = {},
 ): ArticleNeighbors {
-  let normalizedSearch: ReturnType<typeof normalizeFtsSearchQuery> = null;
-  if (options.q !== undefined) {
+  let parsedSearch: ParsedSearchQuery | null = null;
+  if (options.q !== undefined && options.q.trim() !== '') {
     try {
-      normalizedSearch = normalizeFtsSearchQuery(options.q);
+      parsedSearch = parseSearchQuery(options.q);
     } catch {
       return { previous: null, next: null };
     }
-  }
-  if (normalizedSearch?.emptyMatch) {
-    return { previous: null, next: null };
   }
 
   const effectiveReason: RecoveryReasonFilter | null =
     options.reason ?? (options.kind ? null : 'actionable');
   const feedId = options.feedId?.trim() || undefined;
-  const hasPositiveFts = Boolean(
-    normalizedSearch &&
-    normalizedSearch.ftsQuery &&
-    !normalizedSearch.standaloneNegation,
-  );
-  const searchJoin = hasPositiveFts
-    ? 'JOIN article_search ON article_search.rowid = a.rowid'
-    : '';
-  const fromClause = `articles a JOIN feeds f ON f.id = a.feed_id${searchJoin ? ` ${searchJoin}` : ''}`;
+  const targetSearchClauses = parsedSearch
+    ? appendSearchFilterClauses(parsedSearch, {
+        anchorArticleId: articleId,
+        constrainToVisibleStream: false,
+      })
+    : { searchJoin: '', whereParts: [], params: [], hasPositiveFts: false };
+  const neighborSearchClauses = parsedSearch
+    ? appendSearchFilterClauses(parsedSearch, {
+        constrainToVisibleStream: false,
+      })
+    : { searchJoin: '', whereParts: [], params: [], hasPositiveFts: false };
+  const fromClause = `articles a JOIN feeds f ON f.id = a.feed_id${targetSearchClauses.searchJoin ? ` ${targetSearchClauses.searchJoin}` : ''}`;
 
   const structuralWhereParts = ['a.id = ?'];
   const structuralParams: Array<string | number> = [articleId];
@@ -892,15 +894,8 @@ function queryRecoveryNeighbors(
     structuralWhereParts.push('a.feed_id = ?');
     structuralParams.push(feedId);
   }
-  if (hasPositiveFts && normalizedSearch) {
-    structuralWhereParts.push('article_search MATCH ?');
-    structuralParams.push(normalizedSearch.ftsQuery);
-  } else if (normalizedSearch?.standaloneNegation) {
-    structuralWhereParts.push(
-      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
-    );
-    structuralParams.push(normalizedSearch.standaloneNegation);
-  }
+  structuralWhereParts.push(...targetSearchClauses.whereParts);
+  structuralParams.push(...targetSearchClauses.params);
 
   const hideReasonExpr = buildRecoveryHideReasonExpression('a');
   const selectHideReason =
@@ -993,15 +988,8 @@ function queryRecoveryNeighbors(
     neighborWhereParts.push('a.feed_id = ?');
     neighborParams.push(feedId);
   }
-  if (hasPositiveFts && normalizedSearch) {
-    neighborWhereParts.push('article_search MATCH ?');
-    neighborParams.push(normalizedSearch.ftsQuery);
-  } else if (normalizedSearch?.standaloneNegation) {
-    neighborWhereParts.push(
-      'NOT EXISTS (SELECT 1 FROM article_search WHERE article_search.rowid = a.rowid AND article_search MATCH ?)',
-    );
-    neighborParams.push(normalizedSearch.standaloneNegation);
-  }
+  neighborWhereParts.push(...neighborSearchClauses.whereParts);
+  neighborParams.push(...neighborSearchClauses.params);
 
   if (effectiveReason === 'actionable') {
     neighborWhereParts.push(`(${hideReasonExpr}) != 'hide_on_open'`);

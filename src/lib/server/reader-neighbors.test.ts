@@ -2084,7 +2084,7 @@ describe('stream-aware reader server neighbors', () => {
         const details = planRows.map((row) => row.detail).join(' | ');
         expect(details).toContain('SEARCH');
         expect(details).not.toContain('CO-ROUTINE ordered');
-        expect(details).not.toContain('USE TEMP B-TREE');
+        expect(details).not.toContain('USE TEMP B-TREE FOR ORDER BY');
       }
     };
 

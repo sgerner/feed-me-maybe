@@ -48,6 +48,7 @@ export type FetchNextArticlesPageOptions<T extends PaginatableArticle> = {
   articles: readonly T[];
   page: number;
   nextCursor: string | null;
+  allowPageFallback?: boolean;
   origin: string;
   feedId?: string | null;
   searchParams?: Record<string, string>;
@@ -76,20 +77,91 @@ export const MAX_OVERLAPPING_CURSOR_PAGES = 3;
 export async function fetchNextArticlesPage<T extends PaginatableArticle>(
   options: FetchNextArticlesPageOptions<T>,
 ): Promise<FetchNextArticlesPageResult<T>> {
+  const fetcher = options.fetcher ?? fetch;
   let requestCursor = options.nextCursor;
   if (!requestCursor) {
+    if (!options.allowPageFallback) {
+      return {
+        ok: true,
+        articles: [...options.articles],
+        appendedArticles: [],
+        page: options.page,
+        nextCursor: null,
+        hasMore: false,
+        advanced: false,
+      };
+    }
+
+    const fallbackUrl = new URL('/api/articles', options.origin);
+    fallbackUrl.searchParams.set('page', String(options.page + 1));
+    if (options.limit !== undefined) {
+      fallbackUrl.searchParams.set('limit', String(options.limit));
+    }
+    if (options.feedId) {
+      fallbackUrl.searchParams.set('feedId', options.feedId);
+    }
+    if (options.searchParams) {
+      for (const [key, value] of Object.entries(options.searchParams)) {
+        if (OMITTED_CURSOR_QUERY_KEYS.has(key)) continue;
+        fallbackUrl.searchParams.set(key, String(value));
+      }
+    }
+
+    const response = await fetcher(
+      fallbackUrl.toString(),
+      options.signal ? { signal: options.signal } : undefined,
+    );
+    if (!response.ok) {
+      return { ok: false, status: response.status };
+    }
+
+    const payload = (await response.json()) as {
+      articles?: unknown;
+      nextCursor?: unknown;
+    } | null;
+    const incoming = Array.isArray(payload?.articles)
+      ? (payload.articles as T[])
+      : [];
+    const rawNextCursor =
+      typeof payload?.nextCursor === 'string' && payload.nextCursor.trim()
+        ? payload.nextCursor.trim()
+        : null;
+
+    if (incoming.length === 0) {
+      return {
+        ok: true,
+        articles: [...options.articles],
+        appendedArticles: [],
+        page: options.page,
+        nextCursor: null,
+        hasMore: false,
+        advanced: false,
+      };
+    }
+
+    const seen = new Set(options.articles.map((article) => article.id));
+    const appendedArticles = incoming.filter((article) => {
+      if (seen.has(article.id)) return false;
+      seen.add(article.id);
+      return true;
+    });
+    const pageSize = options.limit ?? 25;
+    const hasMore = rawNextCursor !== null ? true : incoming.length >= pageSize;
+
     return {
       ok: true,
-      articles: [...options.articles],
-      appendedArticles: [],
-      page: options.page,
-      nextCursor: null,
-      hasMore: false,
-      advanced: false,
+      articles:
+        appendedArticles.length > 0
+          ? [...options.articles, ...appendedArticles]
+          : [...options.articles],
+      appendedArticles,
+      page: options.page + 1,
+      nextCursor: rawNextCursor,
+      hasMore,
+      advanced: true,
     };
   }
 
-  const fetcher = options.fetcher ?? fetch;
   const seen = new Set(options.articles.map((article) => article.id));
   const appendedArticles: T[] = [];
   let nextCursor: string | null = null;
