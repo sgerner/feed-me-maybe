@@ -54,6 +54,19 @@
   import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
+    createOverflowMenuDismissalGuard,
+    getThumbnailKey,
+    hasSelectedText,
+    isBrokenThumbnailElement,
+    resolveCardBodyClickAction,
+    resolveOverflowMenuLayout,
+    shouldPreventCardBodyMiddleMouseDown,
+    shouldShowCardThumbnail,
+    shouldStartCardSwipe,
+    type OverflowMenuLayout,
+    type OverflowMenuPlacement,
+  } from '#lib/client/article-card.ts';
+  import {
     extractLiveArticleIds,
     mergeLiveArticles,
   } from '#lib/client/live-articles.ts';
@@ -64,9 +77,19 @@
   } from '#lib/client/triage.ts';
   import {
     canTriggerSingleKeyShortcut,
-    getSingleKeyShortcutsEnabled,
-    SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
+    SHORTCUT_SHELL_CONTEXT_KEY,
+    type ShortcutKeyEvent,
+    type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
+  import {
+    clampCardSwipeOffset,
+    closeOpenOverflowMenus,
+    getCardSwipeIndicator,
+    resolveCardSwipeAction,
+    SWIPE_DIRECTION_RATIO,
+    SWIPE_INTENT_THRESHOLD,
+    type CardSwipeDirection,
+  } from '#lib/utils/article-card-ui.ts';
   import {
     cacheArticles,
     enqueueOfflineMutation,
@@ -81,6 +104,7 @@
     validateStreamOrigin,
     type ReaderQueuePagination,
   } from '#lib/reader-queue.ts';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
     isUnreadOnlyStream,
     shouldRemoveArticleFromStream,
@@ -167,6 +191,9 @@
   const openCachedArticle =
     getContext<(article: OfflineArticle) => Promise<void>>('openCachedArticle');
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
+  const shortcutShell = getContext<ShortcutShellContext | undefined>(
+    SHORTCUT_SHELL_CONTEXT_KEY,
+  );
   const isUnreadOnlyView = $derived(
     isUnreadOnlyStream({
       unreadOnly,
@@ -282,39 +309,43 @@
     options: { forceTab?: boolean } = {},
   ) {
     const forceTab = Boolean(options.forceTab);
-    if (!forceTab && navigator.onLine === false && openCachedArticle) {
-      const nextReadArticle = article.read
-        ? article
-        : { ...article, read: true };
-      await openCachedArticle(nextReadArticle);
-      try {
-        if (!article.read) {
-          await enqueueOfflineMutation(offlineScope(), {
-            articleId: article.id,
-            type: 'read',
-          });
-          if (isUnreadOnlyView) {
-            const wasPresent = articles.some(
-              (item: Article) => item.id === article.id,
-            );
-            articles = articles.filter(
-              (item: Article) => item.id !== article.id,
-            );
-            if (wasPresent) {
-              if (liveOnlyArticleIds.has(article.id)) {
-                onLiveArticleVisibilityChanged?.(article.id, false);
-              } else {
-                onSnapshotCountDelta?.(-1);
+    if (navigator.onLine === false) {
+      if (openCachedArticle) {
+        const nextReadArticle = article.read
+          ? article
+          : { ...article, read: true };
+        await openCachedArticle(nextReadArticle);
+        try {
+          if (!article.read) {
+            await enqueueOfflineMutation(offlineScope(), {
+              articleId: article.id,
+              type: 'read',
+            });
+            if (isUnreadOnlyView) {
+              const wasPresent = articles.some(
+                (item: Article) => item.id === article.id,
+              );
+              articles = articles.filter(
+                (item: Article) => item.id !== article.id,
+              );
+              if (wasPresent) {
+                if (liveOnlyArticleIds.has(article.id)) {
+                  onLiveArticleVisibilityChanged?.(article.id, false);
+                } else {
+                  onSnapshotCountDelta?.(-1);
+                }
               }
+            } else {
+              articles = articles.map((item: Article) =>
+                item.id === article.id ? { ...item, read: true } : item,
+              );
             }
-          } else {
-            articles = articles.map((item: Article) =>
-              item.id === article.id ? { ...item, read: true } : item,
-            );
           }
+        } catch {
+          addToast('Could not queue this article as read', 'error');
         }
-      } catch {
-        addToast('Could not queue this article as read', 'error');
+      } else {
+        addToast('Could not open article offline', 'error');
       }
       return;
     }
@@ -323,12 +354,14 @@
     const globalMode = pageStore.data.globalSettings?.articleOpenMode || 'app';
     const hideOnOpen = Boolean(pageStore.data.globalSettings?.hideOnOpen);
     const mode = forceTab ? 'tab' : article.feed_open_mode || globalMode;
-    const shouldMarkOpened = !savedOnly && (mode === 'tab' || hideOnOpen);
-    const articleIndex = shouldMarkOpened
+    const willHideOnOpen = hideOnOpen && !article.saved && !isBoostReview;
+    const shouldRemoveOpened =
+      !savedOnly && mode === 'tab' && (willHideOnOpen || isUnreadOnlyView);
+    const articleIndex = shouldRemoveOpened
       ? articles.findIndex((a: Article) => a.id === article.id)
       : -1;
     const previousArticle =
-      shouldMarkOpened && articleIndex >= 0 ? articles[articleIndex] : null;
+      shouldRemoveOpened && articleIndex >= 0 ? articles[articleIndex] : null;
 
     writeScrollRestoreState();
     if (mode !== 'tab') {
@@ -349,7 +382,7 @@
         }
       }, 1200);
 
-      if (shouldMarkOpened && previousArticle) {
+      if (shouldRemoveOpened && previousArticle) {
         const card = document.getElementById(`article-${article.id}`);
         const focusedInCard = card?.contains(document.activeElement);
         articles = articles.filter((a: Article) => a.id !== article.id);
@@ -372,6 +405,10 @@
           removedFromPage++;
           onSnapshotCountDelta?.(-1);
         }
+      } else if (!article.read) {
+        articles = articles.map((item: Article) =>
+          item.id === article.id ? { ...item, read: true } : item,
+        );
       }
 
       try {
@@ -526,9 +563,8 @@
   }
 
   let articleIds = $derived(articles.map((a: Article) => a.id));
-  let focusedIndex = $state(0);
+  let focusedIndex = $state(-1);
   let emptyState = $state<HTMLDivElement>();
-  let singleKeyShortcutsEnabled = true;
   let isBoostReview = $derived(feedbackMode === 'boost');
 
   type ScrollRestoreState = {
@@ -624,8 +660,10 @@
   });
 
   $effect(() => {
-    if (focusedIndex >= articleIds.length) {
-      focusedIndex = Math.max(0, articleIds.length - 1);
+    if (articleIds.length === 0) {
+      focusedIndex = -1;
+    } else if (focusedIndex >= articleIds.length) {
+      focusedIndex = articleIds.length - 1;
     }
   });
 
@@ -845,81 +883,133 @@
     }
   }
 
-  function handleKeydown(e: KeyboardEvent) {
-    const key = e.key.toLowerCase();
-    if (
-      !canTriggerSingleKeyShortcut(e, {
-        allowRepeat: key === 'j' || key === 'k',
-        enabled: singleKeyShortcutsEnabled,
-      })
-    ) {
-      return;
+  function syncFocusedIndexFromDom(): void {
+    const active =
+      typeof document !== 'undefined' &&
+      document.activeElement instanceof Element
+        ? document.activeElement
+        : null;
+    const cardEl = active?.closest<HTMLElement>('[data-article-id]');
+    const activeId = cardEl?.dataset.articleId;
+    if (!activeId) return;
+    const domIndex = articleIds.indexOf(activeId);
+    if (domIndex >= 0) {
+      focusedIndex = domIndex;
+    }
+  }
+
+  function handleCloseMenu(menu: unknown): void {
+    if (!(menu instanceof Element) || typeof document === 'undefined') return;
+    const active = document.activeElement;
+    const focusWasInside = Boolean(active && menu.contains(active));
+    closeDisclosureMenu(menu, { focusSummary: false });
+    overflowDismissalGuard.reset();
+    lastOverflowFocusGuardAt = null;
+    if (openOverflowArticleId !== null) {
+      openOverflowArticleId = null;
+      overflowMenuPlacements = {};
+      overflowMenuMaxHeights = {};
+    }
+    if (focusWasInside) {
+      menu
+        .closest('article')
+        ?.querySelector<HTMLElement>('a.article-card-link')
+        ?.focus({ preventScroll: true });
+    }
+  }
+
+  function handleShortcut(e: ShortcutKeyEvent): boolean {
+    const allowRepeat = !e.shiftKey && (e.key === 'j' || e.key === 'k');
+    if (!canTriggerSingleKeyShortcut(e, { allowRepeat })) {
+      return false;
+    }
+    if (e.shiftKey) {
+      return false;
     }
 
-    if (key === 'j' || key === 'k') {
+    syncFocusedIndexFromDom();
+
+    if (e.key === ' ') {
+      const targetEl =
+        e.target instanceof Element
+          ? e.target
+          : typeof document !== 'undefined' &&
+              document.activeElement instanceof Element
+            ? document.activeElement
+            : null;
+      const cardLink = targetEl?.closest('a.article-card-link');
+      const cardEl = cardLink?.closest<HTMLElement>('[data-article-id]');
+      const cardId = cardEl?.dataset.articleId;
+      const targetArticle = cardId
+        ? articles.find((item: Article) => item.id === cardId)
+        : undefined;
+      if (!targetArticle) return false;
       e.preventDefault();
-      const direction = key === 'j' ? 1 : -1;
-      focusedIndex = Math.max(
-        0,
-        Math.min(focusedIndex + direction, articleIds.length - 1),
-      );
+      void openArticle(targetArticle);
+      return true;
+    }
+
+    if (e.key === 'j' || e.key === 'k') {
+      if (articleIds.length === 0) return false;
+      e.preventDefault();
+      if (focusedIndex < 0) {
+        focusedIndex = 0;
+      } else {
+        const direction = e.key === 'j' ? 1 : -1;
+        focusedIndex = Math.max(
+          0,
+          Math.min(focusedIndex + direction, articleIds.length - 1),
+        );
+      }
       const card = document.getElementById(
         `article-${articleIds[focusedIndex]}`,
       );
       card?.querySelector('a')?.focus({ preventScroll: true });
       card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return;
+      return true;
     }
-    if (key === 'o') {
+
+    if (focusedIndex < 0 || !articles[focusedIndex]) {
+      return false;
+    }
+
+    const focusedArticle = articles[focusedIndex];
+    if (e.key === 'o') {
       e.preventDefault();
-      if (articles[focusedIndex]) void openArticle(articles[focusedIndex]);
-      return;
+      void openArticle(focusedArticle);
+      return true;
     }
-    if (key === 'v') {
+    if (e.key === 'v') {
       e.preventDefault();
-      if (articles[focusedIndex]) {
-        void openArticle(articles[focusedIndex], { forceTab: true });
-      }
-      return;
+      void openArticle(focusedArticle, { forceTab: true });
+      return true;
     }
-    if (key === 'h') {
+    if (e.key === 'h' && !savedOnly) {
       e.preventDefault();
-      if (articleIds[focusedIndex]) {
-        void interact(articleIds[focusedIndex], 'hide');
-      }
-      return;
+      void interact(focusedArticle.id, 'hide');
+      return true;
     }
-    if (key === 's') {
+    if (e.key === 's') {
       e.preventDefault();
-      if (articleIds[focusedIndex]) {
-        void interact(articleIds[focusedIndex], 'save');
-      }
-      return;
+      void interact(focusedArticle.id, 'save');
+      return true;
     }
-    if (key === 'm') {
+    if (e.key === 'm') {
       e.preventDefault();
-      const focused = articles[focusedIndex];
-      if (focused) {
-        void interact(focused.id, focused.read ? 'unread' : 'read');
-      }
-      return;
+      void interact(focusedArticle.id, focusedArticle.read ? 'unread' : 'read');
+      return true;
     }
-    if (key === 'l') {
+    if (e.key === 'l') {
       e.preventDefault();
-      if (articleIds[focusedIndex]) {
-        void interact(
-          articleIds[focusedIndex],
-          isBoostReview ? 'boost' : 'thumbs_up',
-        );
-      }
-      return;
+      void interact(focusedArticle.id, isBoostReview ? 'boost' : 'thumbs_up');
+      return true;
     }
-    if (key === 'x' && !isBoostReview) {
+    if (e.key === 'x' && !isBoostReview) {
       e.preventDefault();
-      if (articleIds[focusedIndex]) {
-        void interact(articleIds[focusedIndex], 'thumbs_down');
-      }
+      void interact(focusedArticle.id, 'thumbs_down');
+      return true;
     }
+    return false;
   }
 
   async function shareArticle(article: Article) {
@@ -990,6 +1080,15 @@
   }
 
   function handleArticleLinkClick(event: MouseEvent, article: Article): void {
+    if (
+      event.detail > 0 &&
+      typeof window !== 'undefined' &&
+      hasSelectedText(window.getSelection?.())
+    ) {
+      event.preventDefault();
+      return;
+    }
+
     // Keep modified clicks and the context menu fully native so users can
     // still open an article in another tab or copy its link.
     if (
@@ -1012,6 +1111,236 @@
 
     event.preventDefault();
     void openArticle(article);
+  }
+
+  function handleCardBodyActivation(event: MouseEvent, article: Article): void {
+    const resolution = resolveCardBodyClickAction(event, {
+      selection:
+        typeof window !== 'undefined' &&
+        typeof window.getSelection === 'function'
+          ? window.getSelection()
+          : null,
+      now: Date.now(),
+      lastSwipeTime,
+      articleOpenMode: articleMode(article),
+    });
+
+    if (resolution.action === 'ignore') return;
+
+    event.preventDefault();
+    if (resolution.action === 'open-new-tab') {
+      if (resolution.writeQueue) {
+        writeReaderQueue();
+      }
+      window.open(articleHref(article), '_blank', 'noopener,noreferrer');
+      return;
+    }
+
+    void openArticle(article);
+  }
+
+  function bindCardBody(node: HTMLElement, initialArticle: Article) {
+    let currentArticle = initialArticle;
+
+    const onMouseDown = (event: MouseEvent) => {
+      if (shouldPreventCardBodyMiddleMouseDown(event)) {
+        event.preventDefault();
+      }
+    };
+    const onClick = (event: MouseEvent) => {
+      handleCardBodyActivation(event, currentArticle);
+    };
+    const onAuxClick = (event: MouseEvent) => {
+      handleCardBodyActivation(event, currentArticle);
+    };
+
+    node.addEventListener('mousedown', onMouseDown);
+    node.addEventListener('click', onClick);
+    node.addEventListener('auxclick', onAuxClick);
+
+    return {
+      update(nextArticle: Article) {
+        currentArticle = nextArticle;
+      },
+      destroy() {
+        node.removeEventListener('mousedown', onMouseDown);
+        node.removeEventListener('click', onClick);
+        node.removeEventListener('auxclick', onAuxClick);
+      },
+    };
+  }
+
+  let brokenThumbnails = new SvelteSet<string>();
+  let openOverflowArticleId = $state<string | null>(null);
+  let overflowMenuPlacements = $state<Record<string, OverflowMenuPlacement>>(
+    {},
+  );
+  let overflowMenuMaxHeights = $state<Record<string, number>>({});
+  let lastMenuPointerDownScrollTop: number | null = null;
+  let lastMenuPointerDownAt = 0;
+  let lastOverflowFocusGuardAt: number | null = null;
+  const overflowDismissalGuard = createOverflowMenuDismissalGuard();
+
+  function armOverflowFocusScrollGuard(): void {
+    lastOverflowFocusGuardAt = performance.now();
+  }
+
+  function clearClosedOverflowMenuState(articleId?: string): void {
+    if (articleId === undefined) {
+      openOverflowArticleId = null;
+      overflowMenuPlacements = {};
+      overflowMenuMaxHeights = {};
+      return;
+    }
+    if (openOverflowArticleId === articleId) {
+      openOverflowArticleId = null;
+    }
+    if (overflowMenuPlacements[articleId] !== undefined) {
+      const { [articleId]: _removedPlacement, ...restPlacements } =
+        overflowMenuPlacements;
+      overflowMenuPlacements = restPlacements;
+    }
+    if (overflowMenuMaxHeights[articleId] !== undefined) {
+      const { [articleId]: _removedMaxHeight, ...restMaxHeights } =
+        overflowMenuMaxHeights;
+      overflowMenuMaxHeights = restMaxHeights;
+    }
+  }
+
+  function markThumbnailBroken(
+    articleId: string,
+    imageUrl: string | null | undefined,
+  ): void {
+    const key = getThumbnailKey(articleId, imageUrl);
+    if (key) {
+      brokenThumbnails.add(key);
+    }
+  }
+
+  function monitorThumbnailImage(
+    node: HTMLImageElement,
+    params: { articleId: string; imageUrl: string },
+  ) {
+    let current = params;
+    if (isBrokenThumbnailElement(node)) {
+      markThumbnailBroken(current.articleId, current.imageUrl);
+    }
+    return {
+      update(next: { articleId: string; imageUrl: string }) {
+        current = next;
+        if (isBrokenThumbnailElement(node)) {
+          markThumbnailBroken(current.articleId, current.imageUrl);
+        }
+      },
+    };
+  }
+
+  function measureMobileNavHeight(containerBottom: number): number {
+    const nav = document.querySelector<HTMLElement>('.mobile-core-nav');
+    if (!nav) return 0;
+    const rect = nav.getBoundingClientRect();
+    if (rect.height <= 0 || rect.width <= 0) return 0;
+    const effectiveBottom = Math.min(window.innerHeight, containerBottom);
+    return Math.max(0, effectiveBottom - rect.top);
+  }
+
+  function computeOverflowLayoutForDetails(
+    details: HTMLDetailsElement,
+  ): OverflowMenuLayout {
+    const summary = details.querySelector<HTMLElement>('summary');
+    const menu = details.querySelector<HTMLElement>('[role="group"]');
+    const mainContent =
+      document.getElementById('main-content') ??
+      scrollContainerEl ??
+      details.closest('main');
+    const triggerRect = (summary ?? details).getBoundingClientRect();
+    const fallbackMenuHeight =
+      savedOnly || window.innerWidth >= 768 ? 106 : 154;
+    const measuredMenuHeight = menu
+      ? Math.max(
+          menu.scrollHeight + (menu.offsetHeight - menu.clientHeight),
+          menu.getBoundingClientRect().height,
+          menu.offsetHeight,
+        )
+      : 0;
+    const menuHeight = measuredMenuHeight || fallbackMenuHeight;
+    const mainRect = mainContent?.getBoundingClientRect();
+    const containerBottom = mainRect?.bottom ?? window.innerHeight;
+
+    return resolveOverflowMenuLayout({
+      triggerTop: triggerRect.top,
+      triggerBottom: triggerRect.bottom,
+      menuHeight,
+      viewportHeight: window.innerHeight,
+      containerTop: mainRect?.top ?? 0,
+      containerBottom,
+      mobileNavHeight: measureMobileNavHeight(containerBottom),
+    });
+  }
+
+  function applyOverflowMenuLayout(
+    articleId: string,
+    layout: OverflowMenuLayout,
+  ): void {
+    if (overflowMenuPlacements[articleId] !== layout.placement) {
+      overflowMenuPlacements = {
+        ...overflowMenuPlacements,
+        [articleId]: layout.placement,
+      };
+    }
+    if (overflowMenuMaxHeights[articleId] !== layout.maxHeight) {
+      overflowMenuMaxHeights = {
+        ...overflowMenuMaxHeights,
+        [articleId]: layout.maxHeight,
+      };
+    }
+  }
+
+  function prepareOverflowPointerDown(
+    event: PointerEvent,
+    articleId: string,
+  ): void {
+    lastMenuPointerDownScrollTop = scrollContainerEl?.scrollTop ?? null;
+    lastMenuPointerDownAt = performance.now();
+    const details = event.currentTarget as HTMLDetailsElement | null;
+    if (!details || details.open) return;
+    applyOverflowMenuLayout(
+      articleId,
+      computeOverflowLayoutForDetails(details),
+    );
+  }
+
+  function handleOverflowFocusIn(): void {
+    armOverflowFocusScrollGuard();
+  }
+
+  function handleOverflowToggle(event: Event, articleId: string): void {
+    const details = event.currentTarget as HTMLDetailsElement | null;
+    if (!details) return;
+
+    if (!details.open) {
+      clearClosedOverflowMenuState(articleId);
+      return;
+    }
+
+    armOverflowFocusScrollGuard();
+    closeOpenOverflowMenus(document, {
+      except: details,
+      restoreFocusSummary: false,
+    });
+    document
+      .querySelectorAll<HTMLDetailsElement>('[data-article-overflow][open]')
+      .forEach((other) => {
+        if (other !== details) {
+          closeDisclosureMenu(other, { focusSummary: false });
+        }
+      });
+
+    openOverflowArticleId = articleId;
+    applyOverflowMenuLayout(
+      articleId,
+      computeOverflowLayoutForDetails(details),
+    );
   }
 
   function buildArticlesUrl(options: {
@@ -1190,15 +1519,7 @@
       if (liveUpdatesDisposed || requestPaginationKey !== buildPaginationKey())
         return;
 
-      const activeArticleId = articleIds[focusedIndex];
-      const preserveFocusedArticle =
-        focusedIndex > 0 ||
-        Boolean(
-          activeArticleId &&
-          document
-            .getElementById(`article-${activeArticleId}`)
-            ?.contains(document.activeElement),
-        );
+      const preserveFocusedArticle = focusedIndex >= 0;
       const merged = mergeLiveArticles({
         existingArticles: articles,
         incomingArticles: data.articles as Article[],
@@ -1227,6 +1548,13 @@
           !isRestoringScroll &&
           previousScrollTop > 0
         ) {
+          if (
+            document
+              .querySelector('[data-article-overflow][open]')
+              ?.contains(document.activeElement)
+          ) {
+            armOverflowFocusScrollGuard();
+          }
           scrollContainerEl.scrollTop =
             previousScrollTop +
             (scrollContainerEl.scrollHeight - previousScrollHeight);
@@ -1325,16 +1653,42 @@
       handleOfflineArticleUpdated,
     );
 
-    const syncShortcutPreference = () => {
-      singleKeyShortcutsEnabled = getSingleKeyShortcutsEnabled();
+    const unregisterShortcuts = shortcutShell?.registerViewHandler({
+      onCloseMenu: handleCloseMenu,
+      onShortcut: handleShortcut,
+    });
+    const onWindowPointerDown = (event: PointerEvent) => {
+      const openMenus = Array.from(
+        document.querySelectorAll<HTMLDetailsElement>(
+          '[data-article-overflow][open]',
+        ),
+      );
+      const dismissed = overflowDismissalGuard.handlePointerDown(
+        event,
+        openMenus,
+      );
+      if (dismissed) {
+        lastOverflowFocusGuardAt = null;
+        for (const menu of openMenus) {
+          closeDisclosureMenu(menu, { focusSummary: false });
+        }
+        clearClosedOverflowMenuState();
+      }
     };
-
-    syncShortcutPreference();
-    window.addEventListener(
-      SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
-      syncShortcutPreference,
-    );
-    window.addEventListener('keydown', handleKeydown);
+    const onWindowPointerUp = () => {
+      overflowDismissalGuard.handlePointerUp();
+    };
+    const onWindowPointerCancel = () => {
+      overflowDismissalGuard.handlePointerCancel();
+    };
+    const onWindowClickCapture = (event: MouseEvent) => {
+      overflowDismissalGuard.shouldSuppressClick(event);
+    };
+    window.addEventListener('pointerdown', onWindowPointerDown, true);
+    window.addEventListener('pointerup', onWindowPointerUp, true);
+    window.addEventListener('pointercancel', onWindowPointerCancel, true);
+    window.addEventListener('click', onWindowClickCapture, true);
+    window.addEventListener('auxclick', onWindowClickCapture, true);
     scrollContainerEl = document.querySelector('main');
 
     const isOfflineFallback =
@@ -1364,8 +1718,33 @@
     window.addEventListener('pagehide', onPageHide);
 
     let scrollRaf = 0;
+    const onManualScrollIntent = (event: Event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest('[data-article-overflow] [role="group"]')) {
+        return;
+      }
+      lastOverflowFocusGuardAt = null;
+    };
     const onScroll = () => {
       if (isRestoringScroll) return;
+      const isStalePreTapScroll =
+        lastMenuPointerDownScrollTop !== null &&
+        performance.now() - lastMenuPointerDownAt < 500 &&
+        scrollContainerEl?.scrollTop === lastMenuPointerDownScrollTop;
+      if (!isStalePreTapScroll) {
+        lastMenuPointerDownScrollTop = null;
+        closeOpenOverflowMenus(document, {
+          isRestoringScroll,
+          focusScrollGuardArmedAt: lastOverflowFocusGuardAt,
+          now: performance.now(),
+        });
+        if (
+          openOverflowArticleId !== null &&
+          !document.querySelector('[data-article-overflow][open]')
+        ) {
+          clearClosedOverflowMenuState();
+        }
+      }
       if (scrollRaf) return;
       scrollRaf = window.requestAnimationFrame(() => {
         scrollRaf = 0;
@@ -1385,6 +1764,12 @@
     );
 
     if (scrollContainerEl) {
+      scrollContainerEl.addEventListener('wheel', onManualScrollIntent, {
+        passive: true,
+      });
+      scrollContainerEl.addEventListener('touchmove', onManualScrollIntent, {
+        passive: true,
+      });
       scrollContainerEl.addEventListener('scroll', onScroll, { passive: true });
     }
 
@@ -1465,12 +1850,19 @@
         clearTimeout(liveArticleFetchTimer);
         liveArticleFetchTimer = null;
       }
-      window.removeEventListener(
-        SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
-        syncShortcutPreference,
-      );
-      window.removeEventListener('keydown', handleKeydown);
+      unregisterShortcuts?.();
+      overflowDismissalGuard.reset();
+      window.removeEventListener('pointerdown', onWindowPointerDown, true);
+      window.removeEventListener('pointerup', onWindowPointerUp, true);
+      window.removeEventListener('pointercancel', onWindowPointerCancel, true);
+      window.removeEventListener('click', onWindowClickCapture, true);
+      window.removeEventListener('auxclick', onWindowClickCapture, true);
       if (scrollContainerEl) {
+        scrollContainerEl.removeEventListener('wheel', onManualScrollIntent);
+        scrollContainerEl.removeEventListener(
+          'touchmove',
+          onManualScrollIntent,
+        );
         scrollContainerEl.removeEventListener('scroll', onScroll);
       }
       if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
@@ -1497,21 +1889,10 @@
   let lastSwipeTime = 0;
   let activeSwipeId = $state<string | null>(null);
   let activeSwipeOffset = $state(0);
-  let swipeDirection = $state<'none' | 'undecided' | 'horizontal' | 'vertical'>(
-    'none',
-  );
-
-  const SWIPE_INTENT_THRESHOLD = 10;
-  const SWIPE_DIRECTION_RATIO = 1.2;
-  const SWIPE_ACTION_THRESHOLD = 60;
-  const SWIPE_LONG_LEFT_THRESHOLD = 140;
+  let swipeDirection = $state<CardSwipeDirection>('none');
 
   function handlePointerDown(e: PointerEvent, articleId: string) {
-    if (
-      !e.isPrimary ||
-      (e.target instanceof Element &&
-        e.target.closest('button, summary, [data-article-overflow]'))
-    ) {
+    if (overflowDismissalGuard.isArmed() || !shouldStartCardSwipe(e)) {
       return;
     }
     touchStartX = e.clientX;
@@ -1554,11 +1935,16 @@
 
     if (swipeDirection !== 'horizontal') return;
 
-    if (isBoostReview && dx < 0) return;
+    const nextOffset = clampCardSwipeOffset(dx, {
+      savedOnly,
+      isBoostReview,
+    });
+    if (nextOffset === 0 && activeSwipeOffset === 0) return;
 
-    const nextOffset = Math.max(-180, Math.min(180, dx * 0.8));
     if (Math.abs(activeSwipeOffset - nextOffset) > 0.5) {
-      e.preventDefault();
+      if (nextOffset !== 0) {
+        e.preventDefault();
+      }
       activeSwipeOffset = nextOffset;
     }
   }
@@ -1576,17 +1962,16 @@
     activeSwipeId = null;
 
     let triggeredAction = false;
-    if (swipeDirection === 'horizontal' && Math.abs(dx) > Math.abs(dy)) {
-      if (!isBoostReview && dx < -SWIPE_LONG_LEFT_THRESHOLD) {
-        triggeredAction = true;
-        interact(articleId, 'thumbs_down');
-      } else if (!isBoostReview && dx < -SWIPE_ACTION_THRESHOLD) {
-        triggeredAction = true;
-        interact(articleId, 'hide');
-      } else if (dx > SWIPE_ACTION_THRESHOLD) {
-        triggeredAction = true;
-        interact(articleId, 'save');
-      }
+    const action = resolveCardSwipeAction({
+      dx,
+      dy,
+      swipeDirection,
+      savedOnly,
+      isBoostReview,
+    });
+    if (action) {
+      triggeredAction = true;
+      void interact(articleId, action);
     }
 
     if (triggeredAction) {
@@ -1690,28 +2075,35 @@
   <div class="article-feed-grid">
     {#each articles as article, i (article.id)}
       {@const isPending = Boolean(pendingArticleIds[article.id])}
+      {@const isSaved = Boolean(savedOnly || article.saved)}
       {@const swipeOffset =
         activeSwipeId === article.id ? activeSwipeOffset : 0}
+      {@const swipeIndicator = getCardSwipeIndicator({
+        swipeOffset,
+        saved: article.saved,
+        savedOnly,
+        isBoostReview,
+      })}
       {@const articleDate = article.published_at || article.fetched_at}
       {@const highlightedSummary = getHighlightedExcerpt(article)}
       {@const formattedSummary =
         highlightedSummary ||
         (article.summary ? getFormattedSummary(article) : '')}
-      <div class="relative overflow-x-clip md:rounded-sm">
+      {@const overflowPlacement = overflowMenuPlacements[article.id] ?? 'up'}
+      {@const overflowMaxHeight = overflowMenuMaxHeights[article.id] ?? null}
+      {@const isOverflowOpen = openOverflowArticleId === article.id}
+      <div
+        class="article-card-wrapper relative overflow-x-clip md:rounded-sm"
+        class:z-[35]={isOverflowOpen}
+        class:overflow-visible={isOverflowOpen}
+      >
         <!-- Swipe Action Indicators -->
-        {#if swipeOffset !== 0}
+        {#if swipeIndicator}
           <div
             class="pointer-events-none absolute inset-0 z-0 transition-opacity duration-200"
-            style="background: {swipeOffset > 0
-              ? 'var(--color-success-500)'
-              : !isBoostReview && swipeOffset < 0
-                ? 'var(--color-error-500)'
-                : 'transparent'}; opacity: {Math.min(
-              Math.abs(swipeOffset) / 60,
-              0.8,
-            )};"
+            style="background: {swipeIndicator.background}; opacity: {swipeIndicator.opacity};"
           >
-            {#if swipeOffset > 0}
+            {#if swipeIndicator.direction === 'right'}
               <div class="flex h-full items-center justify-start px-6">
                 <div class="flex items-center gap-2 text-white font-bold">
                   <svg
@@ -1719,25 +2111,20 @@
                     width="20"
                     height="20"
                     viewBox="0 0 24 24"
-                    fill="currentColor"
+                    fill={swipeIndicator.willUnsave ? 'none' : 'currentColor'}
                     stroke="currentColor"
                     stroke-width="2"
                     ><path
                       d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
                     /></svg
                   >
-                  Save
+                  {swipeIndicator.label}
                 </div>
               </div>
-            {/if}
-            {#if !isBoostReview && swipeOffset < 0}
+            {:else}
               <div class="flex h-full items-center justify-end px-6">
                 <div class="flex items-center gap-2 text-white font-bold">
-                  {#if swipeOffset < -SWIPE_LONG_LEFT_THRESHOLD}
-                    Dislike + Hide
-                  {:else}
-                    Hide
-                  {/if}
+                  {swipeIndicator.label}
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
                     width="20"
@@ -1758,7 +2145,9 @@
 
         <article
           id="article-{article.id}"
+          data-article-id={article.id}
           use:trackArticleVisibility={article.id}
+          onfocusin={() => (focusedIndex = i)}
           class="glass-card glass-card-hover article-card group relative flex min-h-[172px] flex-col overflow-visible p-0 md:min-h-[260px]"
           style="touch-action: pan-y; --swipe-offset: {swipeOffset}px;"
           class:article-swiping={activeSwipeId === article.id}
@@ -1767,7 +2156,7 @@
           onpointerup={(e) => handlePointerUp(e, article.id)}
           onpointercancel={(e) => handlePointerCancel(e, article.id)}
         >
-          {#if article.image_url}
+          {#if article.image_url && shouldShowCardThumbnail(article, brokenThumbnails)}
             <div
               class="article-card-media pointer-events-none absolute inset-0 z-0 overflow-hidden bg-surface-950 md:rounded-[2px]"
             >
@@ -1778,13 +2167,20 @@
                 loading={i < 2 ? 'eager' : 'lazy'}
                 decoding="async"
                 fetchpriority={i < 2 ? 'high' : 'low'}
+                onerror={() =>
+                  markThumbnailBroken(article.id, article.image_url)}
+                use:monitorThumbnailImage={{
+                  articleId: article.id,
+                  imageUrl: article.image_url,
+                }}
               />
               <div class="article-card-scrim absolute inset-0"></div>
             </div>
           {/if}
 
           <div
-            class="relative z-10 flex flex-1 flex-col px-4 pt-3.5 pb-2 md:p-5 md:pb-3.5"
+            use:bindCardBody={article}
+            class="article-card-body relative z-10 flex flex-1 cursor-pointer flex-col px-[var(--fmm-mobile-gutter)] pt-3.5 md:px-5 md:pt-5"
           >
             <div
               class="mb-2 flex flex-wrap items-center gap-2 text-xs"
@@ -1848,20 +2244,8 @@
                 rel={articleMode(article) === 'tab'
                   ? 'noopener noreferrer'
                   : undefined}
-                class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none after:absolute after:inset-0 after:z-10"
+                class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none"
                 onfocus={() => (focusedIndex = i)}
-                onkeydown={(event) => {
-                  if (
-                    event.key !== ' ' ||
-                    !canTriggerSingleKeyShortcut(event, {
-                      enabled: singleKeyShortcutsEnabled,
-                    })
-                  ) {
-                    return;
-                  }
-                  event.preventDefault();
-                  void openArticle(article);
-                }}
                 onauxclick={(e) => {
                   if (e.button === 1 && articleMode(article) !== 'tab') {
                     writeReaderQueue();
@@ -1887,50 +2271,64 @@
                 {@html formattedSummary}
               </div>
             {/if}
+          </div>
 
-            <div
-              class="pointer-events-none relative z-20 mt-auto flex items-center justify-end gap-0.5 pt-2 md:gap-1 md:pt-4"
-            >
-              {#if isBoostReview}
-                <button
-                  type="button"
-                  class="card-action-btn pointer-events-auto mr-auto"
-                  class:card-action-btn-saved={Boolean(article.saved)}
+          <div
+            class="relative z-20 mt-auto flex items-center justify-end gap-0.5 px-[var(--fmm-mobile-gutter)] pt-2 pb-2 md:gap-1 md:px-5 md:pt-4 md:pb-3.5"
+          >
+            {#if isBoostReview}
+              <div
+                role="presentation"
+                data-card-action-cluster
+                class="mr-auto flex items-center"
+                onpointerdown={(e) => e.stopPropagation()}
+                onpointerup={(e) => e.stopPropagation()}
+                onclick={(e) => e.stopPropagation()}
+              >
+                <ToggleButton
+                  class="card-action-btn"
+                  pressedClass="card-action-btn-saved"
                   disabled={isPending}
-                  aria-pressed={Boolean(article.saved)}
-                  aria-label="{savedOnly || article.saved
-                    ? 'Unsave'
-                    : 'Save'} {article.title}"
+                  pressed={isSaved}
+                  label="Save"
+                  accessibleLabel={`Save ${article.title}`}
+                  contextKey={article.title}
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
                     interact(article.id, 'save');
                   }}
-                  title={savedOnly
-                    ? 'Remove from Saved (s)'
-                    : article.saved
-                      ? 'Remove from Saved (s)'
-                      : 'Save (s)'}
+                  title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.saved ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                    ><path
-                      d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                    /></svg
-                  >
-                  <span>{savedOnly || article.saved ? 'Unsave' : 'Save'}</span>
-                </button>
+                  {#snippet icon()}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={isSaved ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      /></svg
+                    >
+                  {/snippet}
+                </ToggleButton>
+              </div>
+              <div
+                role="presentation"
+                data-card-action-cluster
+                class="ml-auto flex items-center"
+                onpointerdown={(e) => e.stopPropagation()}
+                onpointerup={(e) => e.stopPropagation()}
+                onclick={(e) => e.stopPropagation()}
+              >
                 <button
                   type="button"
-                  class="pointer-events-auto ml-auto inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up
+                  class="inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up
                     ? 'border-primary-500/40 bg-primary-500/20 shadow-[0_0_0_1px_rgba(59,130,246,0.2)]'
                     : 'border-primary-500/20 bg-primary-500/10'}"
                   disabled={isPending}
@@ -1940,8 +2338,7 @@
                     e.stopPropagation();
                     interact(article.id, 'boost');
                   }}
-                  aria-pressed={Boolean(article.thumbs_up)}
-                  aria-label="Keep and boost {article.title}"
+                  aria-label="Keep &amp; boost {article.title}"
                   title="Restore to feeds and strongly boost relevance"
                 >
                   <svg
@@ -1960,79 +2357,93 @@
                   </svg>
                   Keep &amp; boost
                 </button>
-              {:else}
-                <button
-                  type="button"
-                  class="card-action-btn card-action-desktop pointer-events-auto"
-                  disabled={isPending}
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    interact(article.id, 'hide');
-                  }}
-                  aria-label="Hide {article.title}"
-                  title="Hide article (h)"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    aria-hidden="true"
-                    ><path d="M3 6h18" /><path
-                      d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
-                    /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
+              </div>
+            {:else}
+              <div
+                role="presentation"
+                data-card-action-cluster
+                class="flex items-center gap-0.5 md:mr-auto md:gap-1"
+                onpointerdown={(e) => e.stopPropagation()}
+                onpointerup={(e) => e.stopPropagation()}
+                onclick={(e) => e.stopPropagation()}
+              >
+                {#if !savedOnly}
+                  <button
+                    type="button"
+                    class="card-action-btn card-action-desktop"
+                    disabled={isPending}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      interact(article.id, 'hide');
+                    }}
+                    aria-label="Hide {article.title}"
+                    title="Hide article (h)"
                   >
-                  <span>Hide</span>
-                </button>
-                <button
-                  type="button"
-                  class="card-action-btn pointer-events-auto md:mr-auto"
-                  class:card-action-btn-saved={Boolean(article.saved)}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                      ><path d="M3 6h18" /><path
+                        d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+                      /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
+                    >
+                    <span>Hide</span>
+                  </button>
+                {/if}
+                <ToggleButton
+                  class="card-action-btn"
+                  pressedClass="card-action-btn-saved"
                   disabled={isPending}
-                  aria-pressed={Boolean(article.saved)}
-                  aria-label="{savedOnly || article.saved
-                    ? 'Unsave'
-                    : 'Save'} {article.title}"
+                  pressed={isSaved}
+                  label="Save"
+                  accessibleLabel={`Save ${article.title}`}
+                  labelClass="hidden md:inline"
+                  contextKey={article.title}
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
                     interact(article.id, 'save');
                   }}
-                  title={savedOnly
-                    ? 'Remove from Saved (s)'
-                    : article.saved
-                      ? 'Remove from Saved (s)'
-                      : 'Save (s)'}
+                  title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.saved ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                    ><path
-                      d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                    /></svg
-                  >
-                  <span class="hidden md:inline"
-                    >{savedOnly || article.saved ? 'Unsave' : 'Save'}</span
-                  >
-                </button>
-                <button
-                  type="button"
-                  class="card-action-btn pointer-events-auto"
-                  class:card-action-btn-liked={Boolean(article.thumbs_up)}
+                  {#snippet icon()}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={isSaved ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      /></svg
+                    >
+                  {/snippet}
+                </ToggleButton>
+              </div>
+              <div
+                role="presentation"
+                data-card-action-cluster
+                class="flex items-center gap-0.5 md:gap-1"
+                onpointerdown={(e) => e.stopPropagation()}
+                onpointerup={(e) => e.stopPropagation()}
+                onclick={(e) => e.stopPropagation()}
+              >
+                <ToggleButton
+                  class="card-action-btn"
+                  pressedClass="card-action-btn-liked"
                   disabled={isPending}
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
@@ -2040,29 +2451,33 @@
                     e.stopPropagation();
                     interact(article.id, 'thumbs_up');
                   }}
-                  aria-pressed={Boolean(article.thumbs_up)}
-                  aria-label="Like {article.title}"
+                  pressed={Boolean(article.thumbs_up)}
+                  label={`Like ${article.title}`}
+                  iconOnly
+                  contextKey={article.title}
                   title="Like article"
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill={article.thumbs_up ? 'currentColor' : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
-                  >
-                    <path d="M7 10v12" />
-                    <path
-                      d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
-                    />
-                  </svg>
-                </button>
+                  {#snippet icon()}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill={article.thumbs_up ? 'currentColor' : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                    >
+                      <path d="M7 10v12" />
+                      <path
+                        d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
+                      />
+                    </svg>
+                  {/snippet}
+                </ToggleButton>
                 <button
                   type="button"
-                  class="card-action-btn pointer-events-auto"
+                  class="card-action-btn"
                   class:card-action-btn-disliked={Boolean(article.thumbs_down)}
                   disabled={isPending}
                   onpointerdown={(e) => e.stopPropagation()}
@@ -2071,7 +2486,6 @@
                     e.stopPropagation();
                     interact(article.id, 'thumbs_down');
                   }}
-                  aria-pressed={Boolean(article.thumbs_down)}
                   aria-label="Dislike and hide {article.title}"
                   title="Dislike and hide article"
                 >
@@ -2092,10 +2506,19 @@
                   </svg>
                 </button>
                 <details
-                  class="pointer-events-auto relative"
+                  class="relative"
                   data-article-overflow
+                  onpointerdown={(e) =>
+                    prepareOverflowPointerDown(e, article.id)}
+                  onfocusin={handleOverflowFocusIn}
+                  ontoggle={(e) => handleOverflowToggle(e, article.id)}
                   use:disclosureMenu={{
                     groupSelector: '[data-article-overflow]',
+                    onOpenChange: (open) => {
+                      if (!open) {
+                        clearClosedOverflowMenuState(article.id);
+                      }
+                    },
                   }}
                 >
                   <summary
@@ -2117,38 +2540,47 @@
                     </svg>
                   </summary>
                   <div
-                    class="absolute bottom-full right-0 z-40 mb-1.5 flex min-w-48 flex-col gap-1 rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl"
+                    class="absolute right-0 z-40 flex min-w-48 flex-col gap-1 overflow-y-auto overscroll-contain rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
+                    'down'
+                      ? 'top-full mt-1.5'
+                      : 'bottom-full mb-1.5'}"
                     role="group"
                     aria-label="Article actions"
-                    style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+                    style="{overflowMaxHeight !== null
+                      ? `max-height: ${overflowMaxHeight}px; `
+                      : ''}background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
                   >
-                    <button
-                      type="button"
-                      class="article-menu-item md:hidden"
-                      aria-label="Hide {article.title}"
-                      disabled={isPending}
-                      onclick={(e) => {
-                        closeDisclosureMenu(e.currentTarget);
-                        interact(article.id, 'hide');
-                      }}
-                    >
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        aria-hidden="true"
-                        ><path d="M3 6h18" /><path
-                          d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
-                        /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
+                    {#if !savedOnly}
+                      <button
+                        type="button"
+                        class="article-menu-item article-menu-item-mobile md:hidden"
+                        aria-label="Hide {article.title}"
+                        disabled={isPending}
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                          interact(article.id, 'hide');
+                        }}
                       >
-                      Hide
-                    </button>
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                          ><path d="M3 6h18" /><path
+                            d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+                          /><path
+                            d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2"
+                          /></svg
+                        >
+                        Hide
+                      </button>
+                    {/if}
                     <button
                       type="button"
                       class="article-menu-item"
@@ -2183,8 +2615,8 @@
                       type="button"
                       class="article-menu-item"
                       aria-label={article.read
-                        ? `Mark ${article.title} as unread`
-                        : `Mark ${article.title} as read`}
+                        ? `Mark as unread ${article.title}`
+                        : `Mark as read ${article.title}`}
                       title={article.read
                         ? 'Mark as unread (m)'
                         : 'Mark as read (m)'}
@@ -2210,8 +2642,8 @@
                     </button>
                   </div>
                 </details>
-              {/if}
-            </div>
+              </div>
+            {/if}
           </div>
         </article>
       </div>
@@ -2309,12 +2741,13 @@
     user-select: none;
   }
 
-  .article-card button {
+  .article-card :global(button) {
     touch-action: manipulation;
   }
 
   .article-menu-item {
     display: flex;
+    flex-shrink: 0;
     min-height: 2.75rem;
     width: 100%;
     align-items: center;
@@ -2341,6 +2774,12 @@
     opacity: 0.5;
   }
 
+  @media (min-width: 768px) {
+    .article-menu-item-mobile {
+      display: none;
+    }
+  }
+
   [data-article-overflow] > summary::-webkit-details-marker {
     display: none;
   }
@@ -2355,7 +2794,7 @@
     .article-card,
     .article-card-image,
     .article-card-title,
-    .article-card button {
+    .article-card :global(button) {
       transition: none !important;
     }
   }

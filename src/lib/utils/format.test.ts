@@ -1,15 +1,21 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { parseHTML } from 'linkedom';
 import { describe, expect, it } from 'vitest';
 import {
+  MAX_OPEN_TAG_DEPTH,
+  countUserContentIds,
   extractArticleHeadings,
   formatContent,
   normalizeFragmentHref,
   normalizeUserContentId,
   renderContent,
+  resolveReaderAnchorFocusTarget,
+  restoresUserContentIds,
   sanitizeHtml,
   shouldToggleReaderOutline,
+  stripHtmlToText,
 } from './format';
 
 describe('formatContent', () => {
@@ -93,8 +99,27 @@ describe('formatContent', () => {
     expect(normalizeUserContentId('USER-CONTENT-user-content-fn-1')).toBe(
       'user-content-fn-1',
     );
+    expect(
+      normalizeUserContentId('  User-Content-USER-CONTENT-user-content-fn-1  '),
+    ).toBe('user-content-fn-1');
+    expect(normalizeUserContentId(`${'user-content-'.repeat(100)}Marker`)).toBe(
+      'user-content-Marker',
+    );
+    expect(
+      normalizeUserContentId('USER-CONTENT-user-content-'),
+    ).toBeUndefined();
+    expect(normalizeUserContentId('a'.repeat(200))).toBe(
+      `user-content-${'a'.repeat(200)}`,
+    );
+    expect(normalizeUserContentId(`user-content-${'a'.repeat(200)}`)).toBe(
+      `user-content-${'a'.repeat(200)}`,
+    );
+    expect(normalizeUserContentId('a'.repeat(201))).toBeUndefined();
     expect(normalizeFragmentHref('#user-content-fn-1')).toBe(
       '#user-content-fn-1',
+    );
+    expect(normalizeFragmentHref('#USER-CONTENT-fnref%3A1')).toBe(
+      '#user-content-fnref:1',
     );
 
     const md = formatContent('Jump to [note](#fn-2) or [ext](mailto:a@b.co).');
@@ -103,6 +128,83 @@ describe('formatContent', () => {
     expect(md).toContain(
       '<a href="mailto:a@b.co" target="_blank" rel="noopener noreferrer">ext</a>',
     );
+
+    const strippedFootnotes =
+      '<p>Claim<sup><a href="#fn:1">[1]</a></sup></p><ol><li>Source note <a href="#fnref%3A1">↩</a></li></ol>';
+    expect(stripHtmlToText(once)).toBe('Claim [1] Source note ↩');
+    expect(stripHtmlToText(null)).toBe('');
+    expect(countUserContentIds(once)).toBe(2);
+    expect(countUserContentIds(strippedFootnotes)).toBe(0);
+    expect(restoresUserContentIds(once, strippedFootnotes)).toBe(true);
+    expect(
+      restoresUserContentIds(
+        once,
+        strippedFootnotes,
+        stripHtmlToText(once).length,
+      ),
+    ).toBe(true);
+    expect(
+      restoresUserContentIds(
+        once,
+        strippedFootnotes,
+        stripHtmlToText(once).length + 10,
+      ),
+    ).toBe(false);
+    expect(restoresUserContentIds(strippedFootnotes, once)).toBe(false);
+    expect(
+      restoresUserContentIds(
+        '<p id="user-content-fn1">Other [1] Source note ↩</p>',
+        strippedFootnotes,
+      ),
+    ).toBe(false);
+  });
+
+  it('bounds runtime linearly and rejects oversized id, #fragment, and table headers inputs', () => {
+    const prefix = 'user-content-';
+    const smallHtml = `<p id="${prefix.repeat(3000)}Marker">Small marker check</p>`;
+    const largeHtml = `<p id="${prefix.repeat(12000)}Marker">Large marker check</p>`;
+    const fragmentHtml = `<p><a href="#${prefix.repeat(12000)}Marker">Polled marker check</a></p>`;
+    const headersHtml = `<table><tr><td headers="${prefix.repeat(12000)}Marker">Cell check</td></tr></table>`;
+
+    // Warm up JIT paths before timing assertions.
+    sanitizeHtml('<p id="warmup"><a href="#warmup">Warmup</a></p>');
+
+    const t0 = performance.now();
+    const smallResult = sanitizeHtml(smallHtml);
+    const t1 = performance.now();
+    const largeResult = sanitizeHtml(largeHtml);
+    const t2 = performance.now();
+    const fragmentResult = sanitizeHtml(fragmentHtml);
+    const t3 = performance.now();
+    const headersResult = sanitizeHtml(headersHtml);
+    const t4 = performance.now();
+
+    const smallMs = t1 - t0;
+    const largeMs = t2 - t1;
+    const fragmentMs = t3 - t2;
+    const headersMs = t4 - t3;
+
+    expect(smallResult).toBe('<p>Small marker check</p>');
+    expect(largeResult).toBe('<p>Large marker check</p>');
+    expect(fragmentResult).toBe('<p><a>Polled marker check</a></p>');
+    expect(headersResult).toBe('<table><tr><td>Cell check</td></tr></table>');
+
+    expect(smallMs).toBeLessThan(50);
+    expect(largeMs).toBeLessThan(50);
+    expect(fragmentMs).toBeLessThan(50);
+    expect(headersMs).toBeLessThan(50);
+    expect(largeMs).toBeLessThan(Math.max(smallMs, 5) * 8);
+
+    const manyHeaderTokens = Array.from(
+      { length: 100 },
+      (_, idx) => `col-${idx}`,
+    ).join(' ');
+    const cappedHeadersResult = sanitizeHtml(
+      `<table><tr><td headers="${manyHeaderTokens}">Capped</td></tr></table>`,
+    );
+    const headersMatch = cappedHeadersResult.match(/headers="([^"]+)"/);
+    expect(headersMatch).not.toBeNull();
+    expect(headersMatch![1].split(' ')).toHaveLength(64);
   });
 
   it('guards against DOM clobbering of main-content, app-sidebar, and window properties and drops invalid IDs', () => {
@@ -178,6 +280,141 @@ describe('formatContent', () => {
     const md = formatContent('[Post](post/2)', 'https://example.com/blog/');
     expect(md).toContain('href="https://example.com/blog/post/2"');
   });
+
+  it('strips closed and repeated unclosed DOCTYPE declarations in bounded linear time', () => {
+    expect(sanitizeHtml('<!DOCTYPE html><p>Standard document</p>')).toBe(
+      '<p>Standard document</p>',
+    );
+    expect(
+      sanitizeHtml(
+        '<!doctype html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><p>Legacy document</p><!DOCTYPE html',
+      ),
+    ).toBe('<p>Legacy document</p>');
+
+    const smallHtml = '<p>Small marker check</p>' + '<!DOCTYPE '.repeat(3000);
+    const largeHtml = '<p>Large marker check</p>' + '<!DOCTYPE '.repeat(12000);
+
+    expect(sanitizeHtml(smallHtml)).toBe('<p>Small marker check</p>');
+
+    const start = performance.now();
+    const sanitizedLarge = sanitizeHtml(largeHtml);
+    const elapsedMs = performance.now() - start;
+
+    expect(sanitizedLarge).toBe('<p>Large marker check</p>');
+    expect(elapsedMs).toBeLessThan(50);
+  });
+
+  it('handles mismatched closing tags and interleaved tags with balanced output', () => {
+    expect(sanitizeHtml('<p>Alpha</u></div></span></br></img>Beta</p>')).toBe(
+      '<p>AlphaBeta</p>',
+    );
+
+    expect(sanitizeHtml('<p><b><i>bold-italic</b> trailing</i></p>')).toBe(
+      '<p><b><i>bold-italic</i></b> trailing</p>',
+    );
+
+    expect(sanitizeHtml('<div><div>inner</div>outer</div></div>')).toBe(
+      '<div><div>inner</div>outer</div>',
+    );
+  });
+
+  it('caps openStack at MAX_OPEN_TAG_DEPTH while preserving inner text, void elements, and subsequent tags', () => {
+    const voidPrefix = '<br><hr><img src="https://example.com/lead.png">';
+    const deepInput =
+      voidPrefix +
+      '<div>'.repeat(MAX_OPEN_TAG_DEPTH + 40) +
+      '<span>Kept text<br><img src="https://example.com/inner.png" alt="Inner"></span>' +
+      '</div>'.repeat(MAX_OPEN_TAG_DEPTH + 40) +
+      '<p>After deep tree</p>';
+
+    const sanitized = sanitizeHtml(deepInput);
+
+    expect((sanitized.match(/<div>/g) ?? []).length).toBe(MAX_OPEN_TAG_DEPTH);
+    expect((sanitized.match(/<\/div>/g) ?? []).length).toBe(MAX_OPEN_TAG_DEPTH);
+    expect(sanitized).not.toContain('<span>');
+    expect(sanitized).not.toContain('</span>');
+    expect(sanitized).toContain(
+      'Kept text<br /><img src="https://example.com/inner.png" alt="Inner" />',
+    );
+    expect(sanitized).toContain('<p>After deep tree</p>');
+  });
+
+  it('tracks nested, interleaved, self-closing, and high-depth NON_TEXT_TAGS accurately', () => {
+    expect(
+      sanitizeHtml(
+        '<p>before<svg />middle<svg><math />hidden 1<svg>hidden 2</svg>hidden 3</svg>after</p>',
+      ),
+    ).toBe('<p>beforemiddleafter</p>');
+
+    expect(
+      sanitizeHtml(
+        '<p>start<svg><style>.x{color:red}</math>still hidden</svg>kept</style>end</p>',
+      ),
+    ).toBe('<p>startkeptend</p>');
+
+    const highDepthNonText =
+      '<div>'.repeat(MAX_OPEN_TAG_DEPTH + 10) +
+      'safe<script>alert(1)</script><style>body{display:none}</style><svg>unclosed secret' +
+      '</div>'.repeat(MAX_OPEN_TAG_DEPTH + 10);
+    const sanitizedHighDepth = sanitizeHtml(highDepthNonText);
+
+    expect(sanitizedHighDepth).toBe(
+      '<div>'.repeat(MAX_OPEN_TAG_DEPTH) +
+        'safe' +
+        '</div>'.repeat(MAX_OPEN_TAG_DEPTH),
+    );
+    expect(sanitizedHighDepth).not.toMatch(/alert|display:none|secret/);
+  });
+
+  it('processes large mismatched openStack and nonTextStack payloads in linear time', () => {
+    const baselineBody = '<p>Baseline marker check</p>';
+    const warmup2Body =
+      '<p>Baseline marker check</p>' + '<b>'.repeat(200) + '</u>'.repeat(200);
+    const smallBody =
+      '<p>Small marker check</p>' + '<b>'.repeat(4000) + '</u>'.repeat(4000);
+    const largeBody =
+      '<p>Large marker check</p>' + '<b>'.repeat(16000) + '</u>'.repeat(16000);
+    const polledContentHtml =
+      '<p>Polled marker check</p>' +
+      '<svg>'.repeat(16000) +
+      '</math>'.repeat(16000);
+
+    sanitizeHtml(warmup2Body);
+    sanitizeHtml(smallBody);
+
+    const measureMedianMs = (payload: string, runs = 5): [number, string] => {
+      const samples: number[] = [];
+      let result = '';
+      for (let r = 0; r < runs; r++) {
+        const start = performance.now();
+        result = sanitizeHtml(payload);
+        samples.push(performance.now() - start);
+      }
+      samples.sort((a, b) => a - b);
+      return [samples[Math.floor(samples.length / 2)], result];
+    };
+
+    const [baselineMs] = measureMedianMs(baselineBody);
+    const [smallMs, smallOut] = measureMedianMs(smallBody);
+    const [largeMs, largeOut] = measureMedianMs(largeBody);
+    const [polledMs, polledOut] = measureMedianMs(polledContentHtml);
+
+    const netSmall = Math.max(1, smallMs - baselineMs);
+    const netLarge = Math.max(1, largeMs - baselineMs);
+    const scalingRatio = netLarge / netSmall;
+
+    expect(smallOut).toContain('<p>Small marker check</p>');
+    expect((smallOut.match(/<b>/g) ?? []).length).toBe(MAX_OPEN_TAG_DEPTH);
+    expect((smallOut.match(/<\/b>/g) ?? []).length).toBe(MAX_OPEN_TAG_DEPTH);
+    expect(largeOut).toContain('<p>Large marker check</p>');
+    expect((largeOut.match(/<b>/g) ?? []).length).toBe(MAX_OPEN_TAG_DEPTH);
+    expect((largeOut.match(/<\/b>/g) ?? []).length).toBe(MAX_OPEN_TAG_DEPTH);
+    expect(polledOut).toBe('<p>Polled marker check</p>');
+
+    expect(largeMs).toBeLessThan(1000);
+    expect(polledMs).toBeLessThan(1000);
+    expect(scalingRatio).toBeLessThan(10.0);
+  });
 });
 
 describe('reader prose styles, heading outline extraction, and [ shortcut guards', () => {
@@ -196,6 +433,30 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
       /\.prose-glass pre code\s*\{[^}]*background:\s*transparent[^}]*padding:\s*0[^}]*border-radius:\s*0[^}]*font-size:\s*inherit/s,
     );
     expect(css).toMatch(/\.prose-glass \[id\]\s*\{[^}]*scroll-margin-top:/s);
+  });
+
+  it('omits dead classes and shadowed declarations while keeping mobile border-color in app.css', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+
+    expect(css).not.toContain('.glass-header');
+    expect(css).not.toContain('.hero-image');
+    expect(css).not.toContain('.step-dot');
+    expect(css).not.toContain('background-image: none');
+
+    expect(css).toMatch(/^\.glass-card\s*\{\s*background-color:/m);
+    expect(css).toMatch(/^\.glass-sidebar\s*\{\s*background-color:/m);
+    expect(css).toMatch(/^\.stat-card\s*\{\s*background-color:/m);
+
+    expect(css).toMatch(
+      /@media \(pointer: coarse\), \(max-width: 1024px\)\s*\{[\s\S]*?\.glass-card,\s*\.glass-sidebar\s*\{\s*background:\s*color-mix\(in oklch, var\(--color-surface-950\) 94%, transparent\);\s*border-color:\s*color-mix\(\s*in oklch,\s*var\(--color-primary-500\) 16%,\s*var\(--color-surface-100\) 6%\s*\);\s*\}/,
+    );
+
+    const aiSettingsSource = readFileSync(
+      resolve(process.cwd(), 'src/routes/settings/ai/+page.svelte'),
+      'utf8',
+    );
+    expect(aiSettingsSource).not.toContain('<style>');
+    expect(aiSettingsSource).not.toContain('rgba(var(--color-primary-500)');
   });
 
   it('extracts h1-h4 headings, assigns missing user-content- IDs, and deduplicates repeated slugs', () => {
@@ -288,5 +549,108 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
         baseContext,
       ),
     ).toBe(false);
+  });
+
+  it('preserves native Tab order on focusable anchor targets while making headings and list items focusable', () => {
+    const { document } = parseHTML(
+      '<article id="reader"><p><a id="user-content-fnref1" href="#user-content-fn1">[1]</a></p><details><summary id="user-content-summary">Details</summary><pre id="user-content-code" tabindex="0"><code>const x = 1;</code></pre></details><button id="user-content-fig" type="button">Figure</button><h2 id="user-content-intro">Introduction</h2><ol><li id="user-content-fn1">Footnote <a href="#user-content-fnref1">↩</a></li></ol></article>',
+    );
+    const reader = document.getElementById('reader')!;
+    const linkTarget = document.getElementById('user-content-fnref1')!;
+    const summaryTarget = document.getElementById('user-content-summary')!;
+    const preTarget = document.getElementById('user-content-code')!;
+    const buttonTarget = document.getElementById('user-content-fig')!;
+    const headingTarget = document.getElementById('user-content-intro')!;
+    const listItemTarget = document.getElementById('user-content-fn1')!;
+
+    expect(resolveReaderAnchorFocusTarget(linkTarget, reader)).toBe(linkTarget);
+    expect(linkTarget.hasAttribute('tabindex')).toBe(false);
+
+    expect(resolveReaderAnchorFocusTarget(summaryTarget, reader)).toBe(
+      summaryTarget,
+    );
+    expect(summaryTarget.hasAttribute('tabindex')).toBe(false);
+
+    expect(resolveReaderAnchorFocusTarget(preTarget, reader)).toBe(preTarget);
+    expect(preTarget.getAttribute('tabindex')).toBe('0');
+
+    expect(resolveReaderAnchorFocusTarget(buttonTarget, reader)).toBe(
+      buttonTarget,
+    );
+    expect(buttonTarget.hasAttribute('tabindex')).toBe(false);
+
+    expect(resolveReaderAnchorFocusTarget(headingTarget, reader)).toBe(
+      headingTarget,
+    );
+    expect(headingTarget.getAttribute('tabindex')).toBe('-1');
+
+    expect(resolveReaderAnchorFocusTarget(listItemTarget, reader)).toBe(
+      listItemTarget,
+    );
+    expect(listItemTarget.getAttribute('tabindex')).toBe('-1');
+  });
+
+  it('sanitizes legacy <a name> anchors without target="_blank" and resolves empty anchors to visible targets', () => {
+    const sanitized = sanitizeHtml(
+      '<p>Claim<a name="fnref1"></a><a href="#fn1">[1]</a></p><h2><a name="inside-heading"></a>Inside Heading</h2><a name="before-heading"></a><h3>Sibling Heading</h3><details><summary><a name="inside-summary"></a>More info</summary><p><a name="parent-block"></a>Standalone paragraph body.</p></details><ol><li><a name="fn1"></a>Source details <a href="#fnref1">↩</a></li></ol>',
+    );
+
+    expect(sanitized).toContain('<a id="user-content-fnref1"></a>');
+    expect(sanitized).toContain('<a id="user-content-inside-heading"></a>');
+    expect(sanitized).toContain('<a id="user-content-before-heading"></a>');
+    expect(sanitized).toContain('<a id="user-content-inside-summary"></a>');
+    expect(sanitized).toContain('<a id="user-content-parent-block"></a>');
+    expect(sanitized).toContain('<a id="user-content-fn1"></a>');
+    expect(sanitized).not.toContain('target="_blank"');
+    expect(sanitized).not.toContain('rel="noopener noreferrer"');
+
+    const { document } = parseHTML(
+      `<article id="reader">${sanitized}</article>`,
+    );
+    const reader = document.getElementById('reader')!;
+
+    const fnRefResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-fnref1'),
+      reader,
+    );
+    expect(fnRefResolved?.tagName).toBe('A');
+    expect(fnRefResolved?.getAttribute('href')).toBe('#user-content-fn1');
+    expect(fnRefResolved?.hasAttribute('tabindex')).toBe(false);
+
+    const fnBackResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-fn1'),
+      reader,
+    );
+    expect(fnBackResolved?.tagName).toBe('A');
+    expect(fnBackResolved?.getAttribute('href')).toBe('#user-content-fnref1');
+    expect(fnBackResolved?.hasAttribute('tabindex')).toBe(false);
+
+    const insideHeadingResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-inside-heading'),
+      reader,
+    );
+    expect(insideHeadingResolved?.tagName).toBe('H2');
+    expect(insideHeadingResolved?.getAttribute('tabindex')).toBe('-1');
+
+    const beforeHeadingResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-before-heading'),
+      reader,
+    );
+    expect(beforeHeadingResolved?.tagName).toBe('H3');
+    expect(beforeHeadingResolved?.getAttribute('tabindex')).toBe('-1');
+
+    const summaryResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-inside-summary'),
+      reader,
+    );
+    expect(summaryResolved?.tagName).toBe('SUMMARY');
+    expect(summaryResolved?.hasAttribute('tabindex')).toBe(false);
+
+    const parentBlockResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-parent-block'),
+      reader,
+    );
+    expect(parentBlockResolved?.tagName).toBe('P');
+    expect(parentBlockResolved?.getAttribute('tabindex')).toBe('-1');
   });
 });

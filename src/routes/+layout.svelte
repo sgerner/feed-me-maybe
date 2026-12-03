@@ -16,11 +16,16 @@
   import { afterNavigate, goto, invalidate, refreshAll } from '$app/navigation';
   import PWABanner from '#lib/components/PWABanner.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
-  import FeedSubscriptionForm from '#lib/components/FeedSubscriptionForm.svelte';
+  import FeedSubscriptionForm, {
+    type FeedSubscriptionSuccessMeta,
+  } from '#lib/components/FeedSubscriptionForm.svelte';
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
+  import ModalHeader from '#lib/components/ModalHeader.svelte';
+  import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
-    canTriggerSingleKeyShortcut,
-    createGChordTracker,
+    createShortcutDispatcher,
+    SHORTCUT_SHELL_CONTEXT_KEY,
+    type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     buildPinnedSearchQuery,
@@ -28,6 +33,7 @@
   } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
+  import { isActiveArticleReaderPage } from '#lib/reader-queue.ts';
   import { buildLoginHref } from '#lib/redirect.ts';
   import {
     activateOfflineUser,
@@ -107,63 +113,50 @@
 
     const sidebar = sidebarEl;
     if (!sidebar) return;
-    const getFocusableElements = () =>
-      Array.from(
-        sidebar.querySelectorAll<HTMLElement>(
-          'a[href], button:not([disabled]), summary, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((element) => element.getClientRects().length > 0);
 
-    void tick().then(() => {
-      if (sidebarOpen && isMobileViewport) getFocusableElements()[0]?.focus();
+    return attachFocusTrap({
+      container: sidebar,
+      includeSummary: true,
+      initialFocus: 'first',
+      initialFocusTiming: 'tick',
+      wrapContainerBackward: false,
+      wrapContainerForward: false,
+      restoreFocus: false,
+      onEscape: () => closeSidebar(true),
     });
-
-    const handleSidebarKeydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        closeSidebar(true);
-        return;
-      }
-      if (event.key !== 'Tab') return;
-
-      const focusableElements = getFocusableElements();
-      if (!focusableElements.length) {
-        event.preventDefault();
-        sidebar.focus();
-        return;
-      }
-      const first = focusableElements[0];
-      const last = focusableElements[focusableElements.length - 1];
-      const active = document.activeElement;
-      if (!sidebar.contains(active)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      } else if (event.shiftKey && active === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-
-    document.addEventListener('keydown', handleSidebarKeydown);
-    return () => document.removeEventListener('keydown', handleSidebarKeydown);
   });
 
+  function focusMainContent() {
+    mainContentEl?.focus({ preventScroll: true });
+  }
+
   afterNavigate(() => {
-    gChordTracker.reset();
+    shortcutDispatcher.reset();
     showAddFeedModal = false;
     showShortcuts = false;
     if (cachedReader?.open) {
       cachedReader.close();
     }
-    if (!sidebarOpen || !isMobileViewport) {
-      sidebarOpen = false;
+    const shouldFocusFromMobileSidebar = sidebarOpen && isMobileViewport;
+    sidebarOpen = false;
+    if (shouldFocusFromMobileSidebar) {
+      void tick().then(() => focusMainContent());
       return;
     }
-    sidebarOpen = false;
-    void tick().then(() => mainContentEl?.focus());
+    if (isActiveArticleReaderPage(page)) {
+      void tick().then(() => {
+        if (!isActiveArticleReaderPage(page)) return;
+        const active = document.activeElement;
+        if (
+          !active ||
+          active === document.body ||
+          active === document.documentElement ||
+          !active.isConnected
+        ) {
+          focusMainContent();
+        }
+      });
+    }
   });
 
   setContext('openCachedArticle', async (article: OfflineArticle) => {
@@ -336,10 +329,21 @@
     };
   });
 
-  async function handleFeedSubscribed() {
-    showAddFeedModal = false;
-    addToast('Feed added successfully', 'success');
-    // Refresh the page to show the new feed in the sidebar
+  async function handleFeedSubscribed(
+    _feed: Record<string, unknown>,
+    meta?: FeedSubscriptionSuccessMeta,
+  ) {
+    const addedCount = Math.max(1, meta?.feeds?.length ?? 1);
+    if (!meta?.addAnother) {
+      showAddFeedModal = false;
+    }
+    addToast(
+      addedCount > 1
+        ? `${addedCount} feeds added successfully`
+        : 'Feed added successfully',
+      'success',
+    );
+    // Refresh the page to show the new feed(s) in the sidebar
     await refreshAll();
   }
 
@@ -419,63 +423,18 @@
   $effect(() => {
     if (!showAddFeedModal) return;
 
-    if (!addFeedPreviouslyFocused) {
-      addFeedPreviouslyFocused = document.activeElement as HTMLElement | null;
-    }
-    requestAnimationFrame(() => addFeedDialogEl?.focus());
-    const handleKeydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
+    const opener = addFeedPreviouslyFocused;
+    addFeedPreviouslyFocused = null;
+    return attachFocusTrap({
+      container: () => addFeedDialogEl,
+      initialFocus: 'container',
+      initialFocusTiming: 'raf',
+      previouslyFocused: opener,
+      fallbackFocus: () => mainContentEl,
+      onEscape: () => {
         showAddFeedModal = false;
-        return;
-      }
-
-      if (event.key !== 'Tab' || !addFeedDialogEl) return;
-
-      const focusableElements = Array.from(
-        addFeedDialogEl.querySelectorAll<HTMLElement>(
-          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((element) => element.getClientRects().length > 0);
-
-      if (focusableElements.length === 0) {
-        event.preventDefault();
-        addFeedDialogEl.focus();
-        return;
-      }
-
-      const first = focusableElements[0];
-      const last = focusableElements[focusableElements.length - 1];
-      const activeElement = document.activeElement;
-
-      if (!addFeedDialogEl.contains(activeElement)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      } else if (
-        event.shiftKey &&
-        (activeElement === first || activeElement === addFeedDialogEl)
-      ) {
-        event.preventDefault();
-        last.focus();
-      } else if (
-        !event.shiftKey &&
-        (activeElement === last || activeElement === addFeedDialogEl)
-      ) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener('keydown', handleKeydown);
-
-    return () => {
-      document.removeEventListener('keydown', handleKeydown);
-      if (addFeedPreviouslyFocused?.isConnected) {
-        addFeedPreviouslyFocused.focus();
-      } else {
-        mainContentEl?.focus();
-      }
-      addFeedPreviouslyFocused = null;
-    };
+      },
+    });
   });
 
   const G_CHORD_ROUTES: Record<string, string> = {
@@ -487,13 +446,11 @@
     s: '/settings',
   };
 
-  const gChordTracker = createGChordTracker(G_CHORD_ROUTES);
-
   async function focusSearchFromShortcut() {
     if (page.url.pathname !== '/search') {
       await goto('/search');
+      await tick();
     }
-    await tick();
     const searchInput = document.getElementById(
       'search-query',
     ) as HTMLInputElement | null;
@@ -506,58 +463,48 @@
     }
   }
 
+  const shortcutDispatcher = createShortcutDispatcher({
+    chordRoutes: G_CHORD_ROUTES,
+    onChordNavigate: (chordRoute) => {
+      const current = `${page.url.pathname}${page.url.search}`;
+      if (current !== chordRoute) {
+        void goto(chordRoute);
+      }
+    },
+    onGlobalShortcut: (action) => {
+      if (action === 'help') {
+        showShortcuts = true;
+      } else if (action === 'add-feed') {
+        openAddFeedModal();
+      } else if (action === 'sync') {
+        void handleManualSync();
+      } else if (action === 'search') {
+        void focusSearchFromShortcut();
+      }
+    },
+    isModalOpen: () =>
+      showAddFeedModal || showShortcuts || (isMobileViewport && sidebarOpen),
+  });
+
+  setContext<ShortcutShellContext>(SHORTCUT_SHELL_CONTEXT_KEY, {
+    registerViewHandler: (handler) =>
+      shortcutDispatcher.registerViewHandler(handler),
+    focusMainContent,
+  });
+
   $effect(() => {
     if (!sessionId) {
-      gChordTracker.reset();
+      shortcutDispatcher.reset();
       return;
     }
 
     const handleGlobalShortcut = (event: KeyboardEvent) => {
-      if (showAddFeedModal || showShortcuts) {
-        gChordTracker.reset();
-        return;
-      }
-
-      const chordRoute = gChordTracker.handleKeydown(event);
-      if (chordRoute) {
-        const current = `${page.url.pathname}${page.url.search}`;
-        if (current !== chordRoute) {
-          void goto(chordRoute);
-        }
-        return;
-      }
-
-      if (!canTriggerSingleKeyShortcut(event)) {
-        return;
-      }
-
-      if (event.key === '?') {
-        event.preventDefault();
-        showShortcuts = true;
-        return;
-      }
-
-      if (event.key === '+') {
-        event.preventDefault();
-        openAddFeedModal();
-        return;
-      }
-
-      if (event.key === 'R') {
-        event.preventDefault();
-        void handleManualSync();
-        return;
-      }
-
-      if (event.key === '/') {
-        event.preventDefault();
-        void focusSearchFromShortcut();
-      }
+      shortcutDispatcher.handleKeydown(event);
     };
 
     document.addEventListener('keydown', handleGlobalShortcut);
     return () => {
-      gChordTracker.reset();
+      shortcutDispatcher.reset();
       document.removeEventListener('keydown', handleGlobalShortcut);
     };
   });
@@ -574,7 +521,7 @@
   const mobileCoreItems = navItems.filter((item) =>
     ['/', '/inbox', '/search', '/saved'].includes(item.href),
   );
-  const isArticleView = $derived(page.url.pathname.startsWith('/articles/'));
+  const isArticleView = $derived(isActiveArticleReaderPage(page));
 
   const pinnedSearches = $derived(data.pinnedSearches || []);
 
@@ -970,7 +917,7 @@
       <aside
         id="app-sidebar"
         bind:this={sidebarEl}
-        class="glass-sidebar fixed left-0 top-0 z-50 h-dvh w-56 transform transition-transform duration-300 ease-out max-md:pt-[env(safe-area-inset-top)] md:static md:top-0 md:h-dvh md:translate-x-0 {sidebarOpen
+        class="glass-sidebar fixed left-0 top-0 z-50 h-dvh w-56 shrink-0 transform transition-transform duration-300 ease-out max-md:pt-[env(safe-area-inset-top)] md:static md:top-0 md:h-dvh md:translate-x-0 {sidebarOpen
           ? ''
           : 'max-md:invisible'}"
         class:translate-x-0={sidebarOpen}
@@ -1486,7 +1433,7 @@
         id="main-content"
         bind:this={mainContentEl}
         tabindex="-1"
-        class="relative flex-1 overflow-auto md:p-8"
+        class="relative flex-1 overflow-auto focus:outline-none md:p-8"
         aria-busy={Boolean(navigating.to)}
         inert={isMobileViewport && sidebarOpen}
       >
@@ -1725,7 +1672,7 @@
               const button = event.currentTarget;
               await toast.action?.run();
               if (document.activeElement === button) {
-                document.getElementById('main-content')?.focus();
+                focusMainContent();
               }
               removeToast(toast.id);
             }}>{toast.action.label}</button
@@ -1737,7 +1684,7 @@
           aria-label="Dismiss notification"
           onclick={(event) => {
             if (document.activeElement === event.currentTarget) {
-              document.getElementById('main-content')?.focus();
+              focusMainContent();
             }
             removeToast(toast.id);
           }}
@@ -1790,30 +1737,18 @@
           aria-labelledby="add-feed-title"
           tabindex="-1"
         >
-          <div class="mb-4 flex items-center justify-between">
-            <h3 id="add-feed-title" class="text-lg font-bold">Add New Feed</h3>
-            <button
-              class="btn-icon"
-              onclick={() => (showAddFeedModal = false)}
-              aria-label="Close"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="20"
-                height="20"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"><path d="M18 6 6 18M6 6l12 12" /></svg
-              >
-            </button>
-          </div>
+          <ModalHeader
+            id="add-feed-title"
+            title="Add New Feed"
+            onClose={() => (showAddFeedModal = false)}
+          />
 
           <FeedSubscriptionForm
             idPrefix="modal-feed"
             categories={modalCategories}
             submitLabel="Add Feed"
             submittingLabel="Adding..."
+            allowAddAnother={true}
             onCancel={() => (showAddFeedModal = false)}
             onSuccess={handleFeedSubscribed}
           />

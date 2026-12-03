@@ -3,7 +3,44 @@
   import { page } from '$app/state';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import FeedSubscriptionForm from '#lib/components/FeedSubscriptionForm.svelte';
+  import FeedSubscriptionForm, {
+    type FeedSubscriptionSuccessMeta,
+  } from '#lib/components/FeedSubscriptionForm.svelte';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
+  import { openOpmlImportPicker } from '#lib/feeds.ts';
+
+  type AddedOnboardingFeed = {
+    id: string;
+    title: string;
+    url?: string;
+    category?: string;
+  };
+
+  function seedAddedFeedsFromPageData(
+    rawFeeds: unknown,
+  ): AddedOnboardingFeed[] {
+    if (!Array.isArray(rawFeeds)) return [];
+    const seeded: AddedOnboardingFeed[] = [];
+    for (const item of rawFeeds) {
+      if (!item || typeof item !== 'object') continue;
+      const record = item as Record<string, unknown>;
+      const id = typeof record.id === 'string' ? record.id : '';
+      const title = typeof record.title === 'string' ? record.title.trim() : '';
+      const url = typeof record.url === 'string' ? record.url : undefined;
+      const category =
+        typeof record.category === 'string' && record.category.trim()
+          ? record.category.trim()
+          : undefined;
+      if (!id && !title && !url) continue;
+      seeded.push({
+        id: id || url || title,
+        title: title || url || 'Untitled feed',
+        ...(url ? { url } : {}),
+        ...(category ? { category } : {}),
+      });
+    }
+    return seeded;
+  }
 
   let step = $state(1);
   const totalSteps = 2;
@@ -15,9 +52,19 @@
     'info',
   );
   let setupError = $state('');
-  const existingCategories = $derived<string[]>(
-    Array.isArray(page.data.feedCategories) ? page.data.feedCategories : [],
+  let addedFeeds = $state<AddedOnboardingFeed[]>(
+    seedAddedFeedsFromPageData(page.data.feeds),
   );
+
+  const existingCategories = $derived.by<string[]>(() => {
+    const base = Array.isArray(page.data.feedCategories)
+      ? (page.data.feedCategories as string[])
+      : [];
+    const fromAdded = addedFeeds
+      .map((feed) => feed.category || '')
+      .filter((category) => category.length > 0);
+    return Array.from(new Set([...base, ...fromAdded]));
+  });
 
   function finishFeeds(preserveImportStatus = false) {
     step = 2;
@@ -26,41 +73,86 @@
     if (!preserveImportStatus) feedImportStatus = '';
   }
 
-  async function importOpml() {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.opml,.xml';
-    input.onchange = async () => {
-      const file = input.files?.[0];
-      if (!file) return;
+  function returnToFeedsStep() {
+    step = 1;
+    setupError = '';
+  }
 
-      importing = true;
-      opmlError = '';
+  function recordAddedFeeds(
+    primaryFeed: Record<string, unknown>,
+    meta?: FeedSubscriptionSuccessMeta,
+  ) {
+    const incoming =
+      meta?.feeds && meta.feeds.length > 0 ? meta.feeds : [primaryFeed];
+    const nextList = [...addedFeeds];
 
-      try {
-        const text = await file.text();
-        const res = await fetchWithCsrf('/api/opml/import', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ opml: text }),
+    for (const entry of incoming) {
+      if (!entry || typeof entry !== 'object') continue;
+      const id = typeof entry.id === 'string' ? entry.id : '';
+      const url = typeof entry.url === 'string' ? entry.url : '';
+      const title =
+        typeof entry.title === 'string' && entry.title.trim()
+          ? entry.title.trim()
+          : url || 'Untitled feed';
+      const category =
+        typeof entry.category === 'string' && entry.category.trim()
+          ? entry.category.trim()
+          : undefined;
+      const key = id || url || title;
+      if (!key) continue;
+
+      const alreadyTracked = nextList.some(
+        (existing) =>
+          existing.id === key || (url.length > 0 && existing.url === url),
+      );
+      if (!alreadyTracked) {
+        nextList.push({
+          id: key,
+          title,
+          ...(url ? { url } : {}),
+          ...(category ? { category } : {}),
         });
+      }
+    }
 
-        if (!res.ok) {
-          const d = await res.json();
-          opmlError = d.error || 'Failed to import OPML';
-          return;
-        }
+    addedFeeds = nextList;
+    opmlError = '';
+  }
 
-        const result = await res.json();
-        const importedCount = Number.isInteger(result.imported)
-          ? result.imported
-          : 0;
-        const importErrors = Array.isArray(result.errors)
-          ? result.errors.filter(
-              (message: unknown) => typeof message === 'string',
-            )
-          : [];
+  async function refreshAddedFeedsFromServer() {
+    try {
+      const response = await fetch('/api/feeds');
+      if (!response.ok) return;
+      const payload = (await response.json()) as {
+        feeds?: Array<Record<string, unknown>>;
+      };
+      if (Array.isArray(payload.feeds) && payload.feeds.length > 0) {
+        recordAddedFeeds(payload.feeds[0], {
+          feeds: payload.feeds,
+          addAnother: false,
+        });
+      }
+    } catch {
+      // Keep client-side list if background refresh fails
+    }
+  }
 
+  function importOpml() {
+    openOpmlImportPicker({
+      isBusy: () => loading || importing,
+      setBusy: (busy) => {
+        importing = busy;
+      },
+      onStart: () => {
+        opmlError = '';
+      },
+      onHttpError: (message) => {
+        opmlError = message || 'Failed to import OPML';
+      },
+      onNetworkError: () => {
+        opmlError = 'Connection error';
+      },
+      onSuccess: async ({ imported: importedCount, errors: importErrors }) => {
         if (importErrors.length > 0) {
           const firstError = importErrors[0];
           feedImportStatus =
@@ -76,14 +168,12 @@
           feedImportStatusKind = 'info';
         }
 
-        if (importedCount > 0) finishFeeds(true);
-      } catch {
-        opmlError = 'Connection error';
-      } finally {
-        importing = false;
-      }
-    };
-    input.click();
+        if (importedCount > 0) {
+          await refreshAddedFeedsFromServer();
+          finishFeeds(true);
+        }
+      },
+    });
   }
 
   async function finishSetup(destination: string) {
@@ -153,8 +243,8 @@
         <div>
           <h1 class="gradient-text text-2xl font-bold">Add your feeds</h1>
           <p class="mt-2 text-sm text-surface-300">
-            Add one feed now, or import your existing list. You can add more
-            whenever you want.
+            Preview and add your favorite sources, or import an existing OPML
+            list. Continue whenever you're ready.
           </p>
         </div>
       </div>
@@ -168,10 +258,54 @@
         onBusyChange={(busy) => {
           loading = busy;
         }}
-        onSuccess={() => {
-          finishFeeds();
+        onSuccess={(feed, meta) => {
+          recordAddedFeeds(feed, meta);
         }}
       />
+
+      {#if addedFeeds.length > 0}
+        <section
+          aria-labelledby="onboarding-added-feeds-heading"
+          class="mt-5 rounded-sm border border-success-500/25 bg-success-500/8 p-3.5"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <h2
+              id="onboarding-added-feeds-heading"
+              class="text-xs font-semibold uppercase tracking-wider text-success-300"
+            >
+              Added feeds ({addedFeeds.length})
+            </h2>
+            <span class="text-xs text-surface-300">
+              Add another above or continue
+            </span>
+          </div>
+          <ul class="mt-2.5 max-h-40 space-y-1.5 overflow-y-auto pr-1">
+            {#each addedFeeds as added (added.id)}
+              <li
+                class="flex items-center justify-between gap-2 rounded-sm border border-white/8 bg-white/5 px-2.5 py-1.5 text-xs"
+              >
+                <div class="min-w-0 flex-1">
+                  <p class="truncate font-medium text-surface-100">
+                    {added.title}
+                  </p>
+                  {#if added.url}
+                    <p class="truncate text-[11px] text-surface-400">
+                      {added.url}
+                    </p>
+                  {/if}
+                </div>
+                {#if added.category}
+                  <span
+                    class="shrink-0 rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-surface-200"
+                  >
+                    {added.category}
+                  </span>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        </section>
+      {/if}
 
       <div
         class="mt-5 flex flex-col gap-3 border-t border-white/10 pt-5 sm:flex-row sm:items-center sm:justify-between"
@@ -185,14 +319,26 @@
         >
           {#if importing}Importing...{:else}Import OPML{/if}
         </button>
-        <button
-          type="button"
-          class="min-h-11 px-2 py-2 text-sm text-surface-300 underline decoration-surface-500 underline-offset-4 hover:text-surface-100"
-          onclick={() => finishFeeds()}
-          disabled={loading || importing}
-        >
-          I'll add feeds later
-        </button>
+
+        {#if addedFeeds.length > 0}
+          <button
+            type="button"
+            class="btn preset-filled-primary-500 min-h-11 px-5"
+            onclick={() => finishFeeds(true)}
+            disabled={loading || importing}
+          >
+            Continue ({addedFeeds.length})
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="min-h-11 px-2 py-2 text-sm text-surface-300 underline decoration-surface-500 underline-offset-4 hover:text-surface-100"
+            onclick={() => finishFeeds()}
+            disabled={loading || importing}
+          >
+            I'll add feeds later
+          </button>
+        {/if}
       </div>
       {#if feedImportStatus}
         <p
@@ -234,7 +380,13 @@
         >
       </div>
       <h1 class="text-2xl font-bold text-surface-50">You're ready to read</h1>
-      <p class="mx-auto mt-4 max-w-sm text-surface-300">
+      {#if addedFeeds.length > 0}
+        <p class="mx-auto mt-2 text-sm text-success-300">
+          {addedFeeds.length}
+          {addedFeeds.length === 1 ? 'feed' : 'feeds'} added so far.
+        </p>
+      {/if}
+      <p class="mx-auto mt-3 max-w-sm text-surface-300">
         AI summaries and recommendations are optional. You can configure them in
         Settings.
       </p>
@@ -256,28 +408,21 @@
       >
         <button
           type="button"
-          class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2"
-          onclick={() => finishSetup('/')}
+          onclick={returnToFeedsStep}
           disabled={loading}
-          aria-describedby={setupError ? 'setup-error' : undefined}
+          class="btn preset-tonal min-h-11 px-4"
         >
-          {#if loading}
-            <svg
-              class="animate-spin"
-              xmlns="http://www.w3.org/2000/svg"
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg
-            >
-            Opening your reader...
-          {:else}
-            Start reading
-          {/if}
+          Back
         </button>
+        <SpinnerButton
+          type="button"
+          busy={loading}
+          disabled={loading}
+          label="Start reading"
+          busyLabel="Opening your reader..."
+          onclick={() => finishSetup('/')}
+          aria-describedby={setupError ? 'setup-error' : undefined}
+        />
         <button
           type="button"
           onclick={() => finishSetup('/settings/ai')}

@@ -22,11 +22,21 @@
   let addErrorField = $state<'name' | 'url' | 'events' | 'form' | null>(null);
   let isSubmitting = $state(false);
 
+  type WebhookEditDraft = {
+    name: string;
+    url: string;
+    secret: string;
+    clearSecret: boolean;
+    events: string[];
+  };
+
   let editingHookId = $state<string | null>(null);
   let editName = $state('');
   let editUrl = $state('');
   let editSecret = $state('');
+  let editClearSecret = $state(false);
   let editEvents = $state<string[]>([]);
+  let editDrafts = $state<Record<string, WebhookEditDraft>>({});
   let editError = $state('');
   let editSaving = $state(false);
 
@@ -108,20 +118,97 @@
     }
   }
 
-  function startEdit(hook: any) {
-    confirmingDeleteId = null;
-    editingHookId = hook.id;
-    editName = hook.name || '';
-    editUrl = hook.url || '';
-    editSecret = '';
-    editEvents = Array.isArray(hook.events) ? [...hook.events] : [];
-    editError = '';
+  function saveActiveDraft() {
+    if (!editingHookId) return;
+    editDrafts = {
+      ...editDrafts,
+      [editingHookId]: {
+        name: editName,
+        url: editUrl,
+        secret: editSecret,
+        clearSecret: editClearSecret,
+        events: [...editEvents],
+      },
+    };
   }
 
-  function cancelEdit() {
+  function clearDraft(hookId: string) {
+    if (!(hookId in editDrafts)) return;
+    const nextDrafts = { ...editDrafts };
+    delete nextDrafts[hookId];
+    editDrafts = nextDrafts;
+  }
+
+  async function startEdit(hook: any) {
+    if (editSaving) return;
+    if (editingHookId === hook.id) {
+      await cancelEdit();
+      return;
+    }
+    if (editingHookId !== null) {
+      saveActiveDraft();
+    }
+    confirmingDeleteId = null;
+    editingHookId = hook.id;
+    const draft = editDrafts[hook.id];
+    if (draft) {
+      editName = draft.name;
+      editUrl = draft.url;
+      editSecret = draft.secret;
+      editClearSecret = draft.clearSecret;
+      editEvents = [...draft.events];
+    } else {
+      editName = hook.name || '';
+      editUrl = hook.url || '';
+      editSecret = '';
+      editClearSecret = false;
+      editEvents = Array.isArray(hook.events) ? [...hook.events] : [];
+    }
+    editError = '';
+    await tick();
+    document.getElementById(`edit-hook-name-${hook.id}`)?.focus();
+  }
+
+  async function cancelEdit(
+    options: { discardDraft?: boolean; restoreFocus?: boolean } = {},
+  ) {
+    if (editSaving || !editingHookId) return;
+    const closingId = editingHookId;
+    if (options.discardDraft) {
+      clearDraft(closingId);
+    } else {
+      saveActiveDraft();
+    }
     editingHookId = null;
     editError = '';
     editSecret = '';
+    editClearSecret = false;
+    if (options.restoreFocus !== false) {
+      await tick();
+      document.getElementById(`webhook-edit-trigger-${closingId}`)?.focus();
+    }
+  }
+
+  function handleEditKeydown(event: KeyboardEvent) {
+    if (
+      event.key !== 'Escape' ||
+      !editingHookId ||
+      event.defaultPrevented ||
+      document.querySelector('[aria-modal="true"]')
+    ) {
+      return;
+    }
+    const target = event.target as {
+      closest?: (selector: string) => Element | null;
+    } | null;
+    const targetForm =
+      typeof target?.closest === 'function' ? target.closest('form') : null;
+    if (targetForm && targetForm.id !== `webhook-edit-form-${editingHookId}`) {
+      return;
+    }
+    event.preventDefault();
+    if (editSaving) return;
+    void cancelEdit();
   }
 
   async function saveEdit(event: SubmitEvent, hook: any) {
@@ -151,6 +238,8 @@
       };
       if (editSecret.trim()) {
         payload.secret = editSecret.trim();
+      } else if (editClearSecret) {
+        payload.secret = null;
       }
       const res = await fetchWithCsrf(`/api/webhooks/${hook.id}`, {
         method: 'PATCH',
@@ -159,11 +248,23 @@
       });
 
       if (res.ok) {
+        clearDraft(hook.id);
         editingHookId = null;
         editSecret = '';
+        editClearSecret = false;
         editError = '';
+        editSaving = false;
         addToast(`Updated webhook "${payload.name}"`, 'success');
+        await tick();
+        document.getElementById(`webhook-edit-trigger-${hook.id}`)?.focus();
         await refreshAll();
+        await tick();
+        if (
+          !document.activeElement ||
+          document.activeElement === document.body
+        ) {
+          document.getElementById(`webhook-edit-trigger-${hook.id}`)?.focus();
+        }
       } else {
         const err = await res.json().catch(() => ({}));
         editError = err.error || 'Failed to update webhook.';
@@ -253,6 +354,10 @@
   }
 
   async function promptDelete(id: string) {
+    if (editingHookId !== null) {
+      if (editSaving) return;
+      await cancelEdit({ restoreFocus: false });
+    }
     confirmingDeleteId = id;
     actionError = '';
     await tick();
@@ -281,6 +386,13 @@
       });
 
       if (res.ok) {
+        clearDraft(id);
+        if (editingHookId === id) {
+          editingHookId = null;
+          editError = '';
+          editSecret = '';
+          editClearSecret = false;
+        }
         confirmingDeleteId = null;
         addToast('Webhook deleted', 'success');
         await refreshAll();
@@ -306,6 +418,8 @@
     }
   }
 </script>
+
+<svelte:window onkeydown={handleEditKeydown} />
 
 <svelte:head>
   <title>Webhooks · Feed Me Maybe</title>
@@ -540,7 +654,12 @@
                       >Active</span
                     >
                   {/if}
-                  {#if hook.has_secret}
+                  {#if hook.secret_unreadable}
+                    <span
+                      class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
+                      >Secret unreadable</span
+                    >
+                  {:else if hook.has_secret}
                     <span
                       class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-xs font-semibold text-primary-300"
                       >Signed (HMAC-SHA256)</span
@@ -551,7 +670,7 @@
                       >Unsigned</span
                     >
                   {/if}
-                  {#if hook.last_error}
+                  {#if hook.last_error && (!hook.secret_unreadable || hook.last_error_at)}
                     <span
                       class="rounded-full bg-error-500/15 px-2.5 py-0.5 text-xs font-semibold text-error-300"
                       >Delivery failed</span
@@ -607,10 +726,12 @@
                   {hook.enabled ? 'Disable' : 'Enable'}
                 </button>
                 <button
+                  id="webhook-edit-trigger-{hook.id}"
                   type="button"
                   onclick={() => startEdit(hook)}
                   aria-label="Edit webhook {hook.name}"
                   aria-expanded={editingHookId === hook.id}
+                  aria-controls="webhook-edit-form-{hook.id}"
                   class="btn preset-tonal px-3 py-1.5 text-xs"
                 >
                   Edit
@@ -666,6 +787,8 @@
 
             {#if editingHookId === hook.id}
               <form
+                id="webhook-edit-form-{hook.id}"
+                aria-label="Edit webhook {hook.name}"
                 class="mt-4 grid gap-3 border-t border-white/10 pt-4"
                 onsubmit={(event) => saveEdit(event, hook)}
               >
@@ -676,6 +799,7 @@
                       >Name</span
                     >
                     <input
+                      id="edit-hook-name-{hook.id}"
                       type="text"
                       bind:value={editName}
                       class="input glass-input text-sm"
@@ -702,12 +826,36 @@
                   <input
                     type="password"
                     bind:value={editSecret}
-                    placeholder={hook.has_secret
-                      ? 'Leave blank to keep existing signing secret'
-                      : 'Enter a secret to enable HMAC-SHA256 signing'}
+                    oninput={() => {
+                      if (editSecret.trim()) {
+                        editClearSecret = false;
+                      }
+                    }}
+                    placeholder={hook.secret_unreadable
+                      ? 'Enter a new secret to replace the unreadable secret'
+                      : hook.has_secret
+                        ? 'Leave blank to keep existing signing secret'
+                        : 'Enter a secret to enable HMAC-SHA256 signing'}
                     class="input glass-input text-sm"
                   />
                 </label>
+                {#if hook.has_secret || hook.secret_unreadable}
+                  <label class="flex min-h-7 items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      bind:checked={editClearSecret}
+                      onchange={() => {
+                        if (editClearSecret) {
+                          editSecret = '';
+                        }
+                      }}
+                      class="checkbox"
+                    />
+                    <span class="text-surface-200">
+                      Clear stored signing secret (send unsigned webhooks)
+                    </span>
+                  </label>
+                {/if}
                 <fieldset class="space-y-1.5">
                   <legend class="text-xs font-medium text-surface-200"
                     >Events</legend
@@ -741,7 +889,8 @@
                   </button>
                   <button
                     type="button"
-                    onclick={cancelEdit}
+                    disabled={editSaving}
+                    onclick={() => cancelEdit({ discardDraft: true })}
                     class="btn preset-tonal px-3 py-1.5 text-xs"
                   >
                     Cancel
@@ -826,11 +975,17 @@
       </div>
 
       <div class="mt-6 space-y-2">
-        <h3 class="text-sm font-bold uppercase tracking-wider opacity-40">
+        <h3
+          id="webhook-payload-example-heading"
+          class="text-sm font-bold uppercase tracking-wider opacity-40"
+        >
           Payload Example
         </h3>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <pre
-          aria-label="Webhook payload example"
+          role="region"
+          aria-labelledby="webhook-payload-example-heading"
+          tabindex="0"
           class="m-0 overflow-auto rounded bg-black/30 p-3 text-xs text-primary-200 sm:text-sm"><code
             >{`{
   "type": "article.saved",
@@ -850,15 +1005,6 @@
 </div>
 
 <style>
-  .glass-input {
-    background: rgba(255, 255, 255, 0.03);
-    border-color: rgba(255, 255, 255, 0.1);
-  }
-  .glass-input:focus {
-    background: rgba(255, 255, 255, 0.05);
-    border-color: var(--color-primary-500);
-    box-shadow: 0 0 0 2px rgba(var(--color-primary-500) / 0.1);
-  }
   code {
     font-family:
       ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono',

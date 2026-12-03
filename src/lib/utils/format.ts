@@ -1,4 +1,9 @@
 import { marked } from 'marked';
+import {
+  hasShortcutModifiers,
+  isEditableTarget,
+  isModalTargetOrOpen,
+} from '#lib/utils/keyboard-shortcuts.ts';
 
 const ALLOWED_TAGS = new Set<string>([
   'a',
@@ -78,17 +83,64 @@ const GLOBAL_ATTRIBUTES = new Set<string>(['dir', 'id', 'lang', 'title']);
 
 export const USER_CONTENT_ID_PREFIX = 'user-content-';
 
+const USER_CONTENT_ID_ATTR_RE = new RegExp(
+  `\\bid="${USER_CONTENT_ID_PREFIX}`,
+  'gi',
+);
+
+export function stripHtmlToText(value: unknown): string {
+  if (typeof value !== 'string' || !value) return '';
+  return value
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function countUserContentIds(html: unknown): number {
+  if (typeof html !== 'string' || !html) return 0;
+  return (html.match(USER_CONTENT_ID_ATTR_RE) ?? []).length;
+}
+
+export function restoresUserContentIds(
+  nextHtml: unknown,
+  previousHtml: unknown,
+  expectedTextLength?: number,
+): boolean {
+  const nextText = stripHtmlToText(nextHtml);
+  if (
+    expectedTextLength !== undefined &&
+    nextText.length !== expectedTextLength
+  ) {
+    return false;
+  }
+  return (
+    nextText === stripHtmlToText(previousHtml) &&
+    countUserContentIds(nextHtml) > countUserContentIds(previousHtml)
+  );
+}
+
 const SAFE_ANCHOR_TOKEN_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]*$/u;
 const MAX_ANCHOR_TOKEN_LENGTH = 200;
+const MAX_RAW_ANCHOR_LENGTH = 2048;
+const MAX_RAW_FRAGMENT_HREF_LENGTH = 2048;
+const MAX_RAW_HEADERS_LENGTH = 4096;
+const MAX_HEADER_TOKENS = 64;
 
 export function normalizeUserContentId(
   raw: string | null | undefined,
 ): string | undefined {
-  if (!raw) return undefined;
-  let token = raw.trim();
-  while (token.toLowerCase().startsWith(USER_CONTENT_ID_PREFIX)) {
-    token = token.slice(USER_CONTENT_ID_PREFIX.length);
+  if (!raw || raw.length > MAX_RAW_ANCHOR_LENGTH) return undefined;
+  const trimmed = raw.trim();
+  const prefixLength = USER_CONTENT_ID_PREFIX.length;
+  let offset = 0;
+  while (
+    offset + prefixLength <= trimmed.length &&
+    trimmed.slice(offset, offset + prefixLength).toLowerCase() ===
+      USER_CONTENT_ID_PREFIX
+  ) {
+    offset += prefixLength;
   }
+  const token = offset > 0 ? trimmed.slice(offset) : trimmed;
   if (
     !token ||
     token.length > MAX_ANCHOR_TOKEN_LENGTH ||
@@ -102,7 +154,10 @@ export function normalizeUserContentId(
 export function normalizeFragmentHref(
   rawHref: string | null | undefined,
 ): string | undefined {
-  const trimmed = rawHref?.trim();
+  if (!rawHref || rawHref.length > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+    return undefined;
+  }
+  const trimmed = rawHref.trim();
   if (!trimmed || !trimmed.startsWith('#')) return undefined;
   const rawFragment = trimmed.slice(1);
   if (!rawFragment) return undefined;
@@ -333,6 +388,8 @@ function addImageLinkAriaLabels(sanitizedHtml: string): string {
   );
 }
 
+export const MAX_OPEN_TAG_DEPTH = 256;
+
 /**
  * Sanitize content from feeds, AI providers, archives, and Reddit before it
  * reaches a Svelte {@html} sink. Implemented without heavy Node/PostCSS CJS
@@ -373,13 +430,15 @@ export function sanitizeHtml(
   // Strip comments, declarations, and processing instructions first.
   const stripped = html
     .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
-    .replace(/<!DOCTYPE[^>]*>/gi, '')
+    .replace(/<!DOCTYPE[^>]*(?:>|$)/gi, '')
     .replace(/<\?[\s\S]*?(?:\?>|$)/g, '')
     .replace(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, '$1');
 
   const out: string[] = [];
   const openStack: string[] = [];
+  const openCounts = new Map<string, number>();
   const nonTextStack: string[] = [];
+  const nonTextCounts = new Map<string, number>();
   let i = 0;
 
   while (i < stripped.length) {
@@ -429,10 +488,18 @@ export function sanitizeHtml(
 
     if (NON_TEXT_TAGS.has(tagName)) {
       if (isClosing) {
-        const idx = nonTextStack.lastIndexOf(tagName);
-        if (idx !== -1) nonTextStack.length = idx;
+        if ((nonTextCounts.get(tagName) ?? 0) > 0) {
+          while (nonTextStack.length > 0) {
+            const closed = nonTextStack.pop()!;
+            nonTextCounts.set(closed, (nonTextCounts.get(closed) ?? 1) - 1);
+            if (closed === tagName) {
+              break;
+            }
+          }
+        }
       } else if (!selfClosing) {
         nonTextStack.push(tagName);
+        nonTextCounts.set(tagName, (nonTextCounts.get(tagName) ?? 0) + 1);
       }
       continue;
     }
@@ -447,13 +514,20 @@ export function sanitizeHtml(
 
     if (isClosing) {
       if (VOID_TAGS.has(tagName)) continue;
-      const idx = openStack.lastIndexOf(tagName);
-      if (idx !== -1) {
-        while (openStack.length > idx) {
+      if ((openCounts.get(tagName) ?? 0) > 0) {
+        while (openStack.length > 0) {
           const closed = openStack.pop()!;
+          openCounts.set(closed, (openCounts.get(closed) ?? 1) - 1);
           out.push(`</${closed}>`);
+          if (closed === tagName) {
+            break;
+          }
         }
       }
+      continue;
+    }
+
+    if (!VOID_TAGS.has(tagName) && openStack.length >= MAX_OPEN_TAG_DEPTH) {
       continue;
     }
 
@@ -473,20 +547,27 @@ export function sanitizeHtml(
     }
 
     if ((tagName === 'td' || tagName === 'th') && 'headers' in attrs) {
-      const normalizedHeaders = attrs.headers
-        .split(/\s+/)
-        .map((token) => normalizeUserContentId(token))
-        .filter((token): token is string => Boolean(token));
-      if (normalizedHeaders.length > 0) {
-        attrs.headers = normalizedHeaders.join(' ');
-      } else {
+      if (attrs.headers.length > MAX_RAW_HEADERS_LENGTH) {
         delete attrs.headers;
+      } else {
+        const trimmedHeaders = attrs.headers.trim();
+        const normalizedHeaders = trimmedHeaders
+          ? trimmedHeaders
+              .split(/\s+/, MAX_HEADER_TOKENS)
+              .map((token) => normalizeUserContentId(token))
+              .filter((token): token is string => Boolean(token))
+          : [];
+        if (normalizedHeaders.length > 0) {
+          attrs.headers = normalizedHeaders.join(' ');
+        } else {
+          delete attrs.headers;
+        }
       }
     }
 
     if (tagName === 'a') {
-      const rawHref = attrs.href?.trim();
-      const isFragment = Boolean(rawHref && rawHref.startsWith('#'));
+      const rawHref = attrs.href;
+      const isFragment = Boolean(rawHref && /^\s*#/.test(rawHref));
       if (isFragment) {
         const normalizedFragment = normalizeFragmentHref(rawHref);
         if (normalizedFragment) {
@@ -503,11 +584,13 @@ export function sanitizeHtml(
           hasAllowedScheme(resolvedHref, ['http', 'https', 'mailto', 'tel'])
         ) {
           attrs.href = resolvedHref;
+          attrs.target = '_blank';
+          attrs.rel = 'noopener noreferrer';
         } else {
           delete attrs.href;
+          delete attrs.target;
+          delete attrs.rel;
         }
-        attrs.target = '_blank';
-        attrs.rel = 'noopener noreferrer';
       }
     } else if (tagName === 'img') {
       const rawSrc = !isPlaceholderSrc(attrs.src)
@@ -567,9 +650,10 @@ export function sanitizeHtml(
       : '';
     if (VOID_TAGS.has(tagName)) {
       out.push(`<${tagName}${attrSuffix} />`);
-    } else {
+    } else if (openStack.length < MAX_OPEN_TAG_DEPTH) {
       out.push(`<${tagName}${attrSuffix}>`);
       openStack.push(tagName);
+      openCounts.set(tagName, (openCounts.get(tagName) ?? 0) + 1);
     }
   }
 
@@ -610,7 +694,7 @@ export function formatContent(
     const renderedText = this.parser
       ? this.parser.parseInline(tokens)
       : linkText;
-    const isFragment = Boolean(href?.trim().startsWith('#'));
+    const isFragment = Boolean(href && /^\s*#/.test(href));
     if (isFragment) {
       const normalizedFragment = normalizeFragmentHref(href);
       const hrefAttr = normalizedFragment
@@ -733,6 +817,160 @@ export function extractArticleHeadings(
   return headings;
 }
 
+function isEmptyLinklessAnchor(el: Element): boolean {
+  if (el.tagName.toLowerCase() !== 'a') return false;
+  if (el.hasAttribute('href') && Boolean(el.getAttribute('href')?.trim())) {
+    return false;
+  }
+  if ((el.textContent ?? '').trim().length > 0) return false;
+  if (el.querySelector('img, picture')) return false;
+  return true;
+}
+
+function hasNativeFocus(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'a') {
+    return Boolean(el.getAttribute('href')?.trim());
+  }
+  if (tag === 'summary') {
+    return true;
+  }
+  if (
+    tag === 'button' ||
+    tag === 'input' ||
+    tag === 'select' ||
+    tag === 'textarea'
+  ) {
+    if (el.hasAttribute('disabled')) return false;
+    if (
+      tag === 'input' &&
+      el.getAttribute('type')?.toLowerCase() === 'hidden'
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isVisibleFocusCandidate(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'br') return false;
+  if (
+    el.hasAttribute('hidden') ||
+    el.getAttribute('aria-hidden') === 'true' ||
+    isEmptyLinklessAnchor(el)
+  ) {
+    return false;
+  }
+
+  const htmlEl = el as HTMLElement;
+  if (htmlEl.isConnected && typeof htmlEl.getClientRects === 'function') {
+    const rects = htmlEl.getClientRects();
+    if (rects.length === 0) return false;
+    if (typeof htmlEl.getBoundingClientRect === 'function') {
+      const rect = htmlEl.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return false;
+    }
+    if (
+      typeof getComputedStyle === 'function' &&
+      getComputedStyle(htmlEl).visibility === 'hidden'
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  if ((el.textContent ?? '').trim().length > 0) return true;
+  if (
+    tag === 'img' ||
+    tag === 'hr' ||
+    tag === 'button' ||
+    tag === 'input' ||
+    tag === 'select' ||
+    tag === 'textarea'
+  ) {
+    return true;
+  }
+  return Boolean(
+    el.querySelector('img, picture, hr, button, input, select, textarea'),
+  );
+}
+
+function findVisibleNextSibling(startEl: Element): HTMLElement | null {
+  let sibling = startEl.nextElementSibling;
+  while (sibling) {
+    if (isVisibleFocusCandidate(sibling)) {
+      return sibling as HTMLElement;
+    }
+    sibling = sibling.nextElementSibling;
+  }
+  return null;
+}
+
+export function resolveReaderAnchorFocusTarget(
+  targetEl: HTMLElement,
+  container?: ParentNode | null,
+): HTMLElement;
+export function resolveReaderAnchorFocusTarget(
+  targetEl: HTMLElement | null | undefined,
+  container?: ParentNode | null,
+): HTMLElement | null;
+export function resolveReaderAnchorFocusTarget(
+  targetEl: HTMLElement | null | undefined,
+  container?: ParentNode | null,
+): HTMLElement | null {
+  if (!targetEl) return null;
+
+  const withinContainer = (
+    candidate: Element | null,
+  ): candidate is HTMLElement => {
+    if (!candidate) return false;
+    if (!container || typeof (container as Node).contains !== 'function') {
+      return true;
+    }
+    return (container as Node).contains(candidate);
+  };
+
+  let focusEl: HTMLElement = targetEl;
+
+  if (isEmptyLinklessAnchor(targetEl)) {
+    const headingOrSummary =
+      typeof targetEl.closest === 'function'
+        ? targetEl.closest<HTMLElement>('h1, h2, h3, h4, h5, h6, summary')
+        : null;
+
+    if (headingOrSummary && withinContainer(headingOrSummary)) {
+      focusEl = headingOrSummary;
+    } else {
+      const visibleSibling = findVisibleNextSibling(targetEl);
+      if (visibleSibling && withinContainer(visibleSibling)) {
+        focusEl = visibleSibling;
+      } else {
+        const parent = targetEl.parentElement;
+        if (withinContainer(parent)) {
+          const parentNext =
+            parent !== container && !isVisibleFocusCandidate(parent)
+              ? findVisibleNextSibling(parent)
+              : null;
+          focusEl =
+            parentNext && withinContainer(parentNext) ? parentNext : parent;
+        }
+      }
+    }
+  }
+
+  if (
+    focusEl.tabIndex < 0 &&
+    !focusEl.hasAttribute('tabindex') &&
+    !hasNativeFocus(focusEl)
+  ) {
+    focusEl.setAttribute('tabindex', '-1');
+  }
+
+  return focusEl;
+}
+
 export type ReaderOutlineShortcutContext = {
   singleKeyShortcutsEnabled: boolean;
   lightboxOpen: boolean;
@@ -740,9 +978,6 @@ export type ReaderOutlineShortcutContext = {
   headingCount: number;
   hasOpenModal?: boolean;
 };
-
-const SHORTCUT_IGNORED_TARGET_SELECTOR =
-  'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="dialog"], dialog[open], [aria-modal="true"]';
 
 export function shouldToggleReaderOutline(
   event: Pick<
@@ -761,9 +996,7 @@ export function shouldToggleReaderOutline(
     event.key !== '[' ||
     event.defaultPrevented ||
     event.repeat ||
-    event.altKey ||
-    event.ctrlKey ||
-    event.metaKey ||
+    hasShortcutModifiers(event) ||
     !context.singleKeyShortcutsEnabled ||
     context.lightboxOpen ||
     !context.isReaderMode ||
@@ -773,19 +1006,7 @@ export function shouldToggleReaderOutline(
     return false;
   }
 
-  const target = event.target as
-    | (Partial<HTMLElement> & {
-        closest?: (selector: string) => Element | null;
-      })
-    | null;
-  if (!target) return true;
-  if (target.isContentEditable) return false;
-  if (
-    typeof target.closest === 'function' &&
-    target.closest(SHORTCUT_IGNORED_TARGET_SELECTOR)
-  ) {
-    return false;
-  }
-
-  return true;
+  return (
+    !isEditableTarget(event.target) && !isModalTargetOrOpen(event.target, null)
+  );
 }

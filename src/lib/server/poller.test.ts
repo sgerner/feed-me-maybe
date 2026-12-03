@@ -409,4 +409,211 @@ describe('poller scheduling and startup reclaim', () => {
       ingestSpy.mockRestore();
     }
   });
+
+  it('coordinates startup attempt refund (#231), per-feed crawl fairness (#220), concurrent retry/resume wakeups, and feed cancellation (#206)', async () => {
+    vi.useRealTimers();
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const ingester = await import('#lib/server/feed/ingester.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const {
+      cancelQueuedArticleWorkForFeeds,
+      enqueueArticleCrawl,
+      enqueueFeedFetch,
+      getJob,
+      reclaimInterruptedProcessingJobs,
+      runDueJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const { wakePoller } = await import('./poller');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, error_count, last_fetch_status, created_at, updated_at)
+       VALUES ('feed-reclaim-slow', 'https://reclaim-slow.example/rss', 'Reclaim Slow', 1, 1, 0, 'fetching', ?, ?),
+              ('feed-fair-fast', 'https://fair-fast.example/rss', 'Fair Fast', 1, 1, 0, 'success', ?, ?),
+              ('feed-resume-wake', 'https://resume-wake.example/rss', 'Resume Wake', 0, 1, 0, 'success', ?, ?),
+              ('feed-retry-wake', 'https://retry-wake.example/rss', 'Retry Wake', 1, 0, 3, 'error', ?, ?),
+              ('feed-cancel-mid', 'https://cancel-mid.example/rss', 'Cancel Mid', 1, 1, 0, 'success', ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-reclaim-1', 'feed-reclaim-slow', 'https://reclaim-slow.example/1', 'Reclaim 1', 'Teaser', '<p>Teaser</p>', ?, ?, ?),
+              ('art-reclaim-2', 'feed-reclaim-slow', 'https://reclaim-slow.example/2', 'Reclaim 2', 'Teaser', '<p>Teaser</p>', ?, ?, ?),
+              ('art-fair-fast', 'feed-fair-fast', 'https://fair-fast.example/1', 'Fair Fast 1', 'Teaser', '<p>Teaser</p>', ?, ?, ?),
+              ('art-resume-1', 'feed-resume-wake', 'https://resume-wake.example/1', 'Resume 1', 'Teaser', '<p>Teaser</p>', ?, ?, ?),
+              ('art-cancel-1', 'feed-cancel-mid', 'https://cancel-mid.example/1', 'Cancel 1', 'Teaser', '<p>Teaser</p>', ?, ?, ?)`,
+    ).run(
+      now - 40,
+      now - 40,
+      now - 40,
+      now - 30,
+      now - 30,
+      now - 30,
+      now - 20,
+      now - 20,
+      now - 20,
+      now - 15,
+      now - 15,
+      now - 15,
+      now - 10,
+      now - 10,
+      now - 10,
+    );
+
+    // Interrupted 2/2 crawl on feed-reclaim-slow + uncommitted fetching log (#231)
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('log-reclaim-inflight', 'feed-reclaim-slow', 'fetching', ?, ?)`,
+    ).run(now - 50, now - 50);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+       VALUES ('reclaim-crawl-1', 'article_crawl', 'processing', ?, 2, 2, NULL, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-reclaim-1',
+        feedId: 'feed-reclaim-slow',
+      }),
+      now - 50,
+    );
+    const reclaimCrawl2 = enqueueArticleCrawl('art-reclaim-2', {
+      feedId: 'feed-reclaim-slow',
+      now: now - 30,
+    })!;
+    const fairFastCrawl = enqueueArticleCrawl('art-fair-fast', {
+      feedId: 'feed-fair-fast',
+      now: now - 20,
+    })!;
+    const cancelMidCrawl = enqueueArticleCrawl('art-cancel-1', {
+      feedId: 'feed-cancel-mid',
+      now: now + 60_000,
+    })!;
+
+    // Startup recovery refunds attempt 2/2 -> 1/2 and cleans uncommitted fetch log
+    const reclaimed = reclaimInterruptedProcessingJobs(now);
+    expect(reclaimed).toEqual({
+      jobsRequeued: 1,
+      jobsFailed: 0,
+      fetchLogsRecovered: 1,
+    });
+    expect(getJob('reclaim-crawl-1')).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+    });
+
+    let slowCrawlStarted = false;
+    let slowReleased = false;
+    let releaseSlowCrawl!: () => void;
+    const slowCrawlGate = new Promise<void>((resolve) => {
+      releaseSlowCrawl = () => {
+        slowReleased = true;
+        resolve();
+      };
+    });
+    const activeSlowCrawls = { current: 0, peak: 0 };
+    const crawledArticles: string[] = [];
+
+    const fetchPubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url) => {
+        crawledArticles.push(url);
+        if (url.includes('reclaim-slow.example')) {
+          activeSlowCrawls.current += 1;
+          activeSlowCrawls.peak = Math.max(
+            activeSlowCrawls.peak,
+            activeSlowCrawls.current,
+          );
+          slowCrawlStarted = true;
+          try {
+            if (!slowReleased) {
+              await slowCrawlGate;
+            }
+            return {
+              title: 'Reclaimed Full Text',
+              content:
+                '<p>Teaser plus full publisher body after startup reclaim.</p>',
+              imageUrl: undefined,
+            };
+          } finally {
+            activeSlowCrawls.current -= 1;
+          }
+        }
+        return {
+          title: 'Fast Full Text',
+          content: '<p>Teaser plus fast extracted publisher body.</p>',
+          imageUrl: undefined,
+        };
+      });
+
+    const fetchedFeeds: string[] = [];
+    const ingestSpy = vi
+      .spyOn(ingester, 'ingestFeed')
+      .mockImplementation(async ({ feedId }) => {
+        fetchedFeeds.push(feedId);
+        return { success: true, articlesFound: 0, articlesNew: 0 };
+      });
+
+    let workerPromise: Promise<unknown> | null = null;
+    try {
+      workerPromise = runDueJobs({ maxJobs: 6 });
+
+      // Feed B's fresh crawl completes while Feed A holds at most 1 active crawl slot
+      // (fresh reclaimCrawl2 claims first ahead of attempts=1 reclaim-crawl-1)
+      await vi.waitFor(() => {
+        expect(slowCrawlStarted).toBe(true);
+        expect(getJob(fairFastCrawl.id)?.status).toBe('completed');
+      });
+      expect(activeSlowCrawls.peak).toBe(1);
+      expect(getJob(reclaimCrawl2.id)?.status).toBe('processing');
+      expect(getJob('reclaim-crawl-1')?.status).toBe('queued');
+
+      // Cancel feed-cancel-mid's queued work mid-batch (#206)
+      db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+        'feed-cancel-mid',
+      );
+      expect(cancelQueuedArticleWorkForFeeds(['feed-cancel-mid'])).toBe(1);
+      expect(getJob(cancelMidCrawl.id)).toBeNull();
+
+      // Concurrently resume feed-resume-wake (#206) and force-retry feed-retry-wake, then wake worker (#220)
+      const resumeNow = Date.now();
+      db.prepare(
+        'UPDATE feeds SET enabled = 1, updated_at = ? WHERE id = ?',
+      ).run(resumeNow, 'feed-resume-wake');
+      const resumeSummary = reconcileResumedFeeds(['feed-resume-wake'], {
+        now: resumeNow,
+      });
+      expect(resumeSummary.crawlJobsQueued).toBe(1);
+      enqueueFeedFetch('feed-resume-wake', { now: resumeNow });
+      enqueueFeedFetch('feed-retry-wake', {
+        force: true,
+        now: resumeNow,
+      });
+      wakePoller();
+
+      // Both feed_fetch jobs and the resumed feed's crawl complete BEFORE slow Feed A finishes!
+      await vi.waitFor(() => {
+        expect(fetchedFeeds).toContain('feed-resume-wake');
+        expect(fetchedFeeds).toContain('feed-retry-wake');
+        expect(crawledArticles).toContain('https://resume-wake.example/1');
+      });
+      expect(crawledArticles).not.toContain('https://cancel-mid.example/1');
+
+      releaseSlowCrawl();
+      await workerPromise;
+
+      expect(getJob('reclaim-crawl-1')).toMatchObject({
+        status: 'completed',
+        attempts: 2,
+      });
+      expect(getJob(reclaimCrawl2.id)?.status).toBe('completed');
+      expect(activeSlowCrawls.peak).toBe(1);
+    } finally {
+      releaseSlowCrawl();
+      await workerPromise?.catch(() => undefined);
+      fetchPubSpy.mockRestore();
+      ingestSpy.mockRestore();
+    }
+  });
 });

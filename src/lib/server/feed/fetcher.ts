@@ -61,6 +61,7 @@ export interface FetchedItem {
 }
 
 const RAW_FETCHED_BODIES = Symbol.for('feed-me-maybe.raw-fetched-bodies');
+const MAX_AUTHOR_LENGTH = 512;
 
 export type RawFetchedBodies = {
   rawSummary: string;
@@ -374,6 +375,34 @@ function pickMediaImage(
   return { url: '' };
 }
 
+function extractXmlLink(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const candidate = extractXmlLink(entry);
+      if (candidate) return candidate;
+    }
+    return '';
+  }
+  if (!value || typeof value !== 'object') return '';
+  const record = value as {
+    _?: unknown;
+    href?: unknown;
+    $?: Record<string, unknown>;
+  };
+  if (typeof record._ === 'string' && record._.trim()) {
+    return record._.trim();
+  }
+  if (typeof record.href === 'string' && record.href.trim()) {
+    return record.href.trim();
+  }
+  if (record.$ && typeof record.$ === 'object') {
+    const href = record.$.href;
+    if (typeof href === 'string' && href.trim()) return href.trim();
+  }
+  return '';
+}
+
 function safeHttpUrl(value: unknown, baseUrl: string): string {
   if (typeof value !== 'string' || !value.trim()) return '';
   try {
@@ -422,18 +451,435 @@ function decodeFeed(bytes: Buffer, contentType: string): string {
   }
 }
 
-function parseAtom(xml: string, baseUrl: string) {
-  const root = new DOMParser().parseFromString(xml, 'text/xml')
-    .documentElement as unknown as Element | null;
-  if (root?.localName.split(':').at(-1) !== 'feed') return null;
+function isXmlWhitespace(xml: string, index: number): boolean {
+  const code = xml.charCodeAt(index);
+  if (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0d ||
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0xfeff
+  ) {
+    return true;
+  }
+  return code > 0x7f && /\s/.test(xml[index]!);
+}
 
-  const hasClosingFeed =
-    /<\/(?:[\w.-]+:)?feed\s*>/i.test(xml) ||
-    /<(?:[\w.-]+:)?feed\b[^>]*\/>/i.test(xml);
-  if (!hasClosingFeed) {
+function isAsciiWordChar(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x5f
+  );
+}
+
+function matchesIgnoreCase(
+  source: string,
+  start: number,
+  lowerTarget: string,
+): boolean {
+  if (start + lowerTarget.length > source.length) return false;
+  for (let idx = 0; idx < lowerTarget.length; idx += 1) {
+    const code = source.charCodeAt(start + idx);
+    const normalized =
+      code >= 0x41 && code <= 0x5a
+        ? code + 0x20
+        : code > 0x7f
+          ? source[start + idx].toLowerCase().charCodeAt(0)
+          : code;
+    if (normalized !== lowerTarget.charCodeAt(idx)) return false;
+  }
+  return true;
+}
+
+function scanDoctypeEnd(xml: string, start: number): number {
+  let bracketDepth = 0;
+
+  for (let i = start; i < xml.length; i += 1) {
+    const code = xml.charCodeAt(i);
+
+    if (code === 0x22 || code === 0x27) {
+      const quoteEnd = xml.indexOf(code === 0x22 ? '"' : "'", i + 1);
+      if (quoteEnd === -1) return -1;
+      i = quoteEnd;
+      continue;
+    }
+
+    if (code === 0x3c) {
+      if (xml.startsWith('<!--', i)) {
+        const commentEnd = xml.indexOf('-->', i + 4);
+        if (commentEnd === -1) return -1;
+        i = commentEnd + 2;
+        continue;
+      }
+      if (bracketDepth > 0 && xml.charCodeAt(i + 1) === 0x3f) {
+        const piEnd = xml.indexOf('?>', i + 2);
+        if (piEnd === -1) return -1;
+        i = piEnd + 1;
+        continue;
+      }
+    }
+
+    if (code === 0x5b) {
+      bracketDepth += 1;
+    } else if (code === 0x5d) {
+      if (bracketDepth > 0) {
+        bracketDepth -= 1;
+      }
+    } else if (code === 0x3e && bracketDepth === 0) {
+      return i + 1;
+    }
+  }
+
+  return -1;
+}
+
+function skipXmlProlog(xml: string): number {
+  const len = xml.length;
+  let i = 0;
+
+  while (i < len) {
+    while (i < len && isXmlWhitespace(xml, i)) {
+      i += 1;
+    }
+    if (i >= len || xml.charCodeAt(i) !== 0x3c /* < */) {
+      return -1;
+    }
+    const next = xml.charCodeAt(i + 1);
+    if (next === 0x3f /* ? */) {
+      const end = xml.indexOf('?>', i + 2);
+      if (end === -1) return -1;
+      i = end + 2;
+      continue;
+    }
+    if (next === 0x21 /* ! */) {
+      if (
+        xml.charCodeAt(i + 2) === 0x2d /* - */ &&
+        xml.charCodeAt(i + 3) === 0x2d /* - */
+      ) {
+        const end = xml.indexOf('-->', i + 4);
+        if (end === -1) return -1;
+        i = end + 3;
+        continue;
+      }
+      if (
+        matchesIgnoreCase(xml, i, '<!doctype') &&
+        (i + 9 >= len || !isAsciiWordChar(xml.charCodeAt(i + 9)))
+      ) {
+        const doctypeEnd = scanDoctypeEnd(xml, i + 9);
+        if (doctypeEnd === -1) return -1;
+        i = doctypeEnd;
+        continue;
+      }
+    }
+    return i;
+  }
+
+  return -1;
+}
+
+function readAtomRootTag(
+  xml: string,
+): { rootStart: number; tagName: string } | null {
+  const rootStart = skipXmlProlog(xml);
+  if (rootStart === -1) return null;
+  let i = rootStart + 1;
+  let colonIndex = -1;
+  while (i < xml.length) {
+    const code = xml.charCodeAt(i);
+    if (code === 0x3a /* : */) {
+      if (i === rootStart + 1 || colonIndex !== -1) return null;
+      colonIndex = i;
+      break;
+    }
+    const isPrefixChar =
+      isAsciiWordChar(code) || code === 0x2e || code === 0x2d;
+    if (!isPrefixChar) break;
+    i += 1;
+  }
+  const localStart = colonIndex === -1 ? rootStart + 1 : colonIndex + 1;
+  if (!matchesIgnoreCase(xml, localStart, 'feed')) return null;
+  const boundaryIndex = localStart + 4;
+  if (boundaryIndex >= xml.length) return null;
+  const boundaryCode = xml.charCodeAt(boundaryIndex);
+  if (
+    boundaryCode !== 0x3e /* > */ &&
+    !(
+      boundaryCode === 0x2f /* / */ &&
+      xml.charCodeAt(boundaryIndex + 1) === 0x3e /* > */
+    ) &&
+    !isXmlWhitespace(xml, boundaryIndex)
+  ) {
+    return null;
+  }
+  return {
+    rootStart,
+    tagName: xml.slice(rootStart + 1, boundaryIndex),
+  };
+}
+
+export function hasAtomRootElement(xml: string): boolean {
+  return readAtomRootTag(xml) !== null;
+}
+
+function hasClosedRootElement(
+  xml: string,
+  rootStart: number,
+  rootTagName: string,
+): boolean {
+  const len = xml.length;
+  const targetTag = rootTagName.toLowerCase();
+  const afterName = rootStart + 1 + targetTag.length;
+  if (afterName >= len || !matchesIgnoreCase(xml, rootStart + 1, targetTag)) {
+    return false;
+  }
+  const boundaryCode = xml.charCodeAt(afterName);
+  if (
+    boundaryCode !== 0x3e /* > */ &&
+    !(
+      boundaryCode === 0x2f /* / */ &&
+      xml.charCodeAt(afterName + 1) === 0x3e /* > */
+    ) &&
+    !isXmlWhitespace(xml, afterName)
+  ) {
+    return false;
+  }
+
+  let rootTagEnd = -1;
+  for (let j = afterName; j < len; j += 1) {
+    const code = xml.charCodeAt(j);
+    if (code === 0x22 /* " */ || code === 0x27 /* ' */) {
+      const quoteEnd = xml.indexOf(code === 0x22 ? '"' : "'", j + 1);
+      if (quoteEnd === -1) return false;
+      j = quoteEnd;
+    } else if (code === 0x3e /* > */) {
+      rootTagEnd = j;
+      break;
+    } else if (code === 0x3c /* < */) {
+      return false;
+    }
+  }
+  if (rootTagEnd === -1) return false;
+  if (xml.charCodeAt(rootTagEnd - 1) === 0x2f /* / */) {
+    return true;
+  }
+
+  let i = rootTagEnd + 1;
+  while (i < len) {
+    const lt = xml.indexOf('<', i);
+    if (lt === -1 || lt + 1 >= len) return false;
+
+    const next = xml.charCodeAt(lt + 1);
+    if (next === 0x21 /* ! */) {
+      if (xml.startsWith('<!--', lt)) {
+        const commentEnd = xml.indexOf('-->', lt + 4);
+        if (commentEnd === -1) return false;
+        i = commentEnd + 3;
+        continue;
+      }
+      if (xml.startsWith('<![CDATA[', lt)) {
+        const cdataEnd = xml.indexOf(']]>', lt + 9);
+        if (cdataEnd === -1) return false;
+        i = cdataEnd + 3;
+        continue;
+      }
+      i = lt + 2;
+      continue;
+    }
+    if (next === 0x3f /* ? */) {
+      const piEnd = xml.indexOf('?>', lt + 2);
+      if (piEnd === -1) return false;
+      i = piEnd + 2;
+      continue;
+    }
+    if (next === 0x2f /* / */) {
+      const closeStart = lt + 2;
+      const closeEnd = closeStart + targetTag.length;
+      if (closeEnd < len && matchesIgnoreCase(xml, closeStart, targetTag)) {
+        let k = closeEnd;
+        while (k < len && isXmlWhitespace(xml, k)) {
+          k += 1;
+        }
+        if (k >= len) return false;
+        if (xml.charCodeAt(k) === 0x3e /* > */) {
+          return true;
+        }
+        i = k;
+        continue;
+      }
+      i = closeStart;
+      continue;
+    }
+    i = lt + 1;
+  }
+
+  return false;
+}
+
+function toAsciiLowerCase(value: string): string {
+  const lower = value.toLowerCase();
+  if (lower.length === value.length) {
+    return lower;
+  }
+  return value.replace(/[A-Z]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 32),
+  );
+}
+
+function decodeImgSrcEntities(url: string): string {
+  if (!url.includes('&')) return url;
+  return url.replace(/&(?:amp|#038);/gi, '&');
+}
+
+export function extractFirstImgSrc(html: string): string {
+  const len = html.length;
+  if (len < 10 || html.indexOf('<') === -1) return '';
+
+  const lower = toAsciiLowerCase(html);
+  let cursor = 0;
+
+  while (cursor < len) {
+    const tagStart = lower.indexOf('<img', cursor);
+    if (tagStart === -1) return '';
+
+    const afterTag = tagStart + 4;
+    if (afterTag >= len) return '';
+
+    const boundaryCode = lower.charCodeAt(afterTag);
+    if (boundaryCode !== 0x2f /* / */ && !isXmlWhitespace(html, afterTag)) {
+      cursor = boundaryCode === 0x3e /* > */ ? afterTag + 1 : afterTag;
+      continue;
+    }
+
+    let i = afterTag;
+    let candidateSrc: string | undefined;
+    let closed = false;
+
+    while (i < len) {
+      const code = lower.charCodeAt(i);
+      if (code === 0x2f /* / */ || isXmlWhitespace(html, i)) {
+        i += 1;
+        continue;
+      }
+      if (code === 0x3e /* > */) {
+        closed = true;
+        i += 1;
+        break;
+      }
+      if (code === 0x3c /* < */) {
+        break;
+      }
+      if (code === 0x3d /* = */) {
+        i += 1;
+        continue;
+      }
+
+      const nameStart = i;
+      while (i < len) {
+        const nameCode = lower.charCodeAt(i);
+        if (
+          nameCode === 0x3d /* = */ ||
+          nameCode === 0x3e /* > */ ||
+          nameCode === 0x3c /* < */ ||
+          nameCode === 0x2f /* / */ ||
+          isXmlWhitespace(html, i)
+        ) {
+          break;
+        }
+        i += 1;
+      }
+
+      const isSrcAttr =
+        i - nameStart === 3 &&
+        lower.charCodeAt(nameStart) === 0x73 /* s */ &&
+        lower.charCodeAt(nameStart + 1) === 0x72 /* r */ &&
+        lower.charCodeAt(nameStart + 2) === 0x63; /* c */
+
+      while (i < len && isXmlWhitespace(html, i)) {
+        i += 1;
+      }
+      if (i >= len) return '';
+      if (lower.charCodeAt(i) !== 0x3d /* = */) {
+        continue;
+      }
+      i += 1;
+
+      while (i < len && isXmlWhitespace(html, i)) {
+        i += 1;
+      }
+      if (i >= len) return '';
+
+      const valCode = lower.charCodeAt(i);
+      if (valCode === 0x22 /* " */ || valCode === 0x27 /* ' */) {
+        const closeQuote = html.indexOf(valCode === 0x22 ? '"' : "'", i + 1);
+        if (closeQuote === -1) return '';
+        if (isSrcAttr && candidateSrc === undefined) {
+          const rawValue = html.slice(i + 1, closeQuote);
+          if (rawValue.trim().length > 0) {
+            candidateSrc = rawValue;
+          }
+        }
+        i = closeQuote + 1;
+      } else {
+        while (i < len) {
+          const unquotedCode = lower.charCodeAt(i);
+          if (
+            unquotedCode === 0x3e /* > */ ||
+            unquotedCode === 0x3c /* < */ ||
+            isXmlWhitespace(html, i)
+          ) {
+            break;
+          }
+          i += 1;
+        }
+      }
+    }
+
+    if (!closed) {
+      if (i >= len) return '';
+      cursor = i;
+      continue;
+    }
+
+    if (candidateSrc !== undefined) {
+      return decodeImgSrcEntities(candidateSrc);
+    }
+
+    cursor = i;
+  }
+
+  return '';
+}
+
+function parseAtom(
+  xml: string,
+  baseUrl: string,
+  atomRoot: { rootStart: number; tagName: string } | null = readAtomRootTag(
+    xml,
+  ),
+) {
+  if (!atomRoot) return null;
+
+  if (!hasClosedRootElement(xml, atomRoot.rootStart, atomRoot.tagName)) {
     throw new Error('Truncated Atom feed: missing closing </feed> tag');
   }
 
+  const root = new DOMParser().parseFromString(xml, 'text/xml')
+    .documentElement as unknown as Element | null;
+  if (root?.localName.split(':').at(-1)?.toLowerCase() !== 'feed') return null;
+
+  const getAttr = (element: Element, name: string): string | undefined => {
+    const target = name.toLowerCase();
+    for (const attribute of Array.from(element.attributes)) {
+      if (attribute.name.toLowerCase() === target) {
+        return attribute.value;
+      }
+    }
+    return undefined;
+  };
   const isMediaElement = (element: Element) =>
     element.prefix === 'media' ||
     element.tagName.toLowerCase().startsWith('media:') ||
@@ -486,7 +932,7 @@ function parseAtom(xml: string, baseUrl: string) {
       chain.unshift(ancestor);
     }
     for (const ancestor of chain) {
-      const declared = ancestor.getAttribute('xml:base');
+      const declared = getAttr(ancestor, 'xml:base');
       if (declared) {
         const next = safeHttpUrl(declared, resolved);
         if (next) {
@@ -499,25 +945,95 @@ function parseAtom(xml: string, baseUrl: string) {
   };
   const escapeTextForHtml = (value: string) =>
     value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const escapeAttrForHtml = (value: string) =>
+    escapeTextForHtml(value).replace(/"/g, '&quot;');
+  const htmlVoidTags = new Set([
+    'area',
+    'base',
+    'br',
+    'col',
+    'embed',
+    'hr',
+    'img',
+    'input',
+    'link',
+    'meta',
+    'param',
+    'source',
+    'track',
+    'wbr',
+  ]);
+  const normalizeAtomType = (element: Element): string =>
+    (getAttr(element, 'type') || '').split(';')[0].trim().toLowerCase();
+  const unwrapAtomXhtmlContainer = (element: Element): Element => {
+    let onlyElementChild: Element | null = null;
+    for (let child = element.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 1) {
+        if (onlyElementChild) return element;
+        onlyElementChild = child as Element;
+      } else if (
+        (child.nodeType === 3 || child.nodeType === 4) &&
+        child.textContent?.trim()
+      ) {
+        return element;
+      }
+    }
+    if (
+      !onlyElementChild ||
+      onlyElementChild.localName.split(':').at(-1)?.toLowerCase() !== 'div'
+    ) {
+      return element;
+    }
+    return onlyElementChild;
+  };
+  const serializeXhtmlChildren = (container: Element): string => {
+    const parts: string[] = [];
+    for (let child = container.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 3 || child.nodeType === 4) {
+        parts.push(escapeTextForHtml(child.textContent || ''));
+        continue;
+      }
+      if (child.nodeType !== 1) continue;
+      const childEl = child as Element;
+      const rawTag = childEl.localName || childEl.tagName;
+      const tag = rawTag.split(':').at(-1)!.toLowerCase();
+      const attrs: string[] = [];
+      for (const attr of Array.from(childEl.attributes)) {
+        const lowerName = attr.name.toLowerCase();
+        if (lowerName === 'xmlns' || lowerName.startsWith('xmlns:')) continue;
+        attrs.push(`${attr.name}="${escapeAttrForHtml(attr.value)}"`);
+      }
+      const attrSuffix = attrs.length > 0 ? ` ${attrs.join(' ')}` : '';
+      if (htmlVoidTags.has(tag)) {
+        parts.push(`<${tag}${attrSuffix} />`);
+      } else {
+        parts.push(
+          `<${tag}${attrSuffix}>${serializeXhtmlChildren(childEl)}</${tag}>`,
+        );
+      }
+    }
+    return parts.join('');
+  };
   const text = (index: ElementIndex, name: string) =>
     index.atom.get(name)?.[0]?.textContent?.trim();
   const firstAuthorName = (authors: readonly Element[]) => {
     for (const author of authors) {
       const name = text(indexChildren(author), 'name');
-      if (name) return name;
+      if (name) return name.slice(0, MAX_AUTHOR_LENGTH);
     }
     return undefined;
   };
   const atomPlainText = (index: ElementIndex, name: string) => {
     const element = index.atom.get(name)?.[0];
     if (!element) return undefined;
-    const type = element.getAttribute('type')?.toLowerCase();
-    if (type === 'xhtml') {
-      return stripHtml(element.innerHTML) || undefined;
+    const type = normalizeAtomType(element);
+    if (type === 'xhtml' || type === 'application/xhtml+xml') {
+      const container = unwrapAtomXhtmlContainer(element);
+      return stripHtml(serializeXhtmlChildren(container).trim()) || undefined;
     }
     const content = element.textContent?.trim() || '';
     if (!content) return undefined;
-    if (type === 'html') {
+    if (type === 'html' || type === 'text/html') {
       return stripHtml(content) || undefined;
     }
     return content;
@@ -528,23 +1044,37 @@ function parseAtom(xml: string, baseUrl: string) {
   ): { value?: string; base?: string } => {
     const element = index.atom.get(name)?.[0];
     if (!element) return {};
-    const declaredBase = resolveDeclaredXmlBase(element, baseUrl);
-    const type = element.getAttribute('type')?.toLowerCase();
-    if (type === 'xhtml') {
-      return { value: element.innerHTML, base: declaredBase };
+    const type = normalizeAtomType(element);
+    if (type === 'xhtml' || type === 'application/xhtml+xml') {
+      const container = unwrapAtomXhtmlContainer(element);
+      const declaredBase = resolveDeclaredXmlBase(container, baseUrl);
+      return {
+        value: serializeXhtmlChildren(container).trim(),
+        base: declaredBase,
+      };
     }
+    const declaredBase = resolveDeclaredXmlBase(element, baseUrl);
     const content = element.textContent?.trim() || '';
     return {
-      value: type === 'html' ? content : escapeTextForHtml(content),
+      value:
+        type === 'html' || type === 'text/html'
+          ? content
+          : escapeTextForHtml(content),
       base: declaredBase,
     };
   };
   const link = (index: ElementIndex) => {
     for (const element of atomChildren(index, 'link')) {
-      const relation = element.getAttribute('rel');
-      if (relation && relation !== 'alternate') continue;
+      const relation = getAttr(element, 'rel')?.trim();
+      if (
+        relation &&
+        relation !== 'alternate' &&
+        relation !== 'http://www.iana.org/assignments/relation/alternate'
+      ) {
+        continue;
+      }
       const resolvedBase = resolveDeclaredXmlBase(element, baseUrl) || baseUrl;
-      const href = safeHttpUrl(element.getAttribute('href'), resolvedBase);
+      const href = safeHttpUrl(getAttr(element, 'href'), resolvedBase);
       if (href) return href;
     }
     return '';
@@ -572,16 +1102,16 @@ function parseAtom(xml: string, baseUrl: string) {
         const mediaContent = mediaScopeIndices.flatMap((scopeIndex) =>
           mediaChildren(scopeIndex, 'content').map((el) => ({
             $: {
-              url: el.getAttribute('url') || '',
-              medium: el.getAttribute('medium') || '',
-              type: el.getAttribute('type') || '',
+              url: getAttr(el, 'url') || '',
+              medium: getAttr(el, 'medium') || '',
+              type: getAttr(el, 'type') || '',
             },
             baseUrl: resolveDeclaredXmlBase(el, baseUrl),
           })),
         );
         const mediaThumbnail = mediaScopeIndices.flatMap((scopeIndex) =>
           mediaChildren(scopeIndex, 'thumbnail').map((el) => ({
-            $: { url: el.getAttribute('url') || '' },
+            $: { url: getAttr(el, 'url') || '' },
             baseUrl: resolveDeclaredXmlBase(el, baseUrl),
           })),
         );
@@ -617,7 +1147,7 @@ function parseAtom(xml: string, baseUrl: string) {
           mediaContent,
           mediaThumbnail,
           categories: atomChildren(entryIndex, 'category').map((category) =>
-            category.getAttribute('term'),
+            getAttr(category, 'term'),
           ),
           pubDate: [
             text(entryIndex, 'published'),
@@ -655,6 +1185,8 @@ function parseJsonFeed(source: string) {
       const author = (
         Array.isArray(item.authors) ? item.authors[0] : item.author
       ) as { name?: unknown } | undefined;
+      const authorName =
+        coerceText(author?.name).slice(0, MAX_AUTHOR_LENGTH) || undefined;
       const date = [item.date_published, item.date_modified].find(
         (value) =>
           typeof value === 'string' && Number.isFinite(Date.parse(value)),
@@ -673,7 +1205,7 @@ function parseJsonFeed(source: string) {
           link: item.url || item.external_url,
           externalUrl: item.external_url,
           title: item.title,
-          author: author?.name,
+          author: authorName,
           summary: derivedSummary,
           content: contentHtmlRaw || htmlText(contentTextRaw),
           mediaContent: { url: item.image || item.banner_image },
@@ -726,114 +1258,6 @@ async function mapWithConcurrency<T, R>(
     }),
   );
   return results;
-}
-
-const ATOM_ROOT_TAG_PATTERN = /^<(?:[\w.-]+:)?feed[\s>]/i;
-
-function isPrologWhitespace(xml: string, index: number): boolean {
-  const code = xml.charCodeAt(index);
-  if (
-    code === 0x20 ||
-    code === 0x0a ||
-    code === 0x0d ||
-    code === 0x09 ||
-    code === 0x0b ||
-    code === 0x0c ||
-    code === 0xfeff
-  ) {
-    return true;
-  }
-  return code > 0x7f && /\s/.test(xml[index]!);
-}
-
-function scanDoctypeEnd(xml: string, start: number): number {
-  let bracketDepth = 0;
-
-  for (let i = start; i < xml.length; i += 1) {
-    const code = xml.charCodeAt(i);
-
-    if (code === 0x22 || code === 0x27) {
-      const quoteEnd = xml.indexOf(code === 0x22 ? '"' : "'", i + 1);
-      if (quoteEnd === -1) return -1;
-      i = quoteEnd;
-      continue;
-    }
-
-    if (code === 0x3c) {
-      if (xml.startsWith('<!--', i)) {
-        const commentEnd = xml.indexOf('-->', i + 4);
-        if (commentEnd === -1) return -1;
-        i = commentEnd + 2;
-        continue;
-      }
-      if (bracketDepth > 0 && xml.charCodeAt(i + 1) === 0x3f) {
-        const piEnd = xml.indexOf('?>', i + 2);
-        if (piEnd === -1) return -1;
-        i = piEnd + 1;
-        continue;
-      }
-    }
-
-    if (code === 0x5b) {
-      bracketDepth += 1;
-    } else if (code === 0x5d) {
-      if (bracketDepth > 0) {
-        bracketDepth -= 1;
-      }
-    } else if (code === 0x3e && bracketDepth === 0) {
-      return i + 1;
-    }
-  }
-
-  return -1;
-}
-
-export function hasAtomRootElement(xml: string): boolean {
-  let cursor = 0;
-
-  while (cursor < xml.length) {
-    while (cursor < xml.length && isPrologWhitespace(xml, cursor)) {
-      cursor += 1;
-    }
-    if (cursor >= xml.length || xml.charCodeAt(cursor) !== 0x3c) {
-      return false;
-    }
-
-    const next = xml.charCodeAt(cursor + 1);
-    if (next === 0x3f) {
-      const piEnd = xml.indexOf('?>', cursor + 2);
-      if (piEnd === -1) return false;
-      cursor = piEnd + 2;
-      continue;
-    }
-
-    if (next === 0x21) {
-      if (
-        xml.charCodeAt(cursor + 2) === 0x2d &&
-        xml.charCodeAt(cursor + 3) === 0x2d
-      ) {
-        const commentEnd = xml.indexOf('-->', cursor + 4);
-        if (commentEnd === -1) return false;
-        cursor = commentEnd + 3;
-        continue;
-      }
-
-      if (/^<!doctype\b/i.test(xml.slice(cursor, cursor + 10))) {
-        const doctypeEnd = scanDoctypeEnd(xml, cursor + 9);
-        if (doctypeEnd === -1) return false;
-        cursor = doctypeEnd;
-        continue;
-      }
-    }
-
-    break;
-  }
-
-  if (cursor >= xml.length) {
-    return false;
-  }
-
-  return ATOM_ROOT_TAG_PATTERN.test(cursor === 0 ? xml : xml.slice(cursor));
 }
 
 export async function fetchFeed(
@@ -1048,20 +1472,20 @@ export async function fetchFeed(
           'The website advertised feeds, but none returned a readable feed.',
       };
     }
-    const isAtom = hasAtomRootElement(xml);
     let format: FeedFormat = 'rss';
     let result: {
-      title?: string;
-      description?: string;
-      link?: string;
-      image?: { url?: string };
+      title?: unknown;
+      description?: unknown;
+      link?: unknown;
+      image?: { url?: unknown };
       items?: Array<Record<string, unknown>>;
     };
     if (xml.trimStart().startsWith('{')) {
       result = parseJsonFeed(xml);
       format = 'json';
     } else {
-      const atomResult = isAtom ? parseAtom(xml, finalUrl) : null;
+      const atomRoot = readAtomRootTag(xml);
+      const atomResult = atomRoot ? parseAtom(xml, finalUrl, atomRoot) : null;
       if (atomResult) {
         result = atomResult;
         format = 'atom';
@@ -1094,23 +1518,13 @@ export async function fetchFeed(
 
         // Fallback: extract first img src from HTML content
         if (!imageUrl) {
-          const imgMatch = content.match(/<img[^>]+src=["']([^"']+)["']/i);
-          if (imgMatch) {
-            imageUrl = imgMatch[1];
-            // Handle potential HTML entities in URL
-            if (imageUrl.includes('&amp;')) {
-              imageUrl = imageUrl.replace(/&amp;/g, '&');
-            }
-            if (imageUrl.includes('&#038;')) {
-              imageUrl = imageUrl.replace(/&#038;/g, '&');
-            }
-          }
+          imageUrl = extractFirstImgSrc(content);
         }
 
         const identifier = coerceText(item.guid) || coerceText(item.id);
         const enclosure = item.enclosure as { url?: unknown } | undefined;
         const safeUrl =
-          safeHttpUrl(item.link, finalUrl) ||
+          safeHttpUrl(extractXmlLink(item.link), finalUrl) ||
           safeHttpUrl(item['rdf:about'], finalUrl) ||
           safeHttpUrl(enclosure?.url, finalUrl) ||
           (/^https?:\/\//i.test(identifier)
@@ -1137,10 +1551,11 @@ export async function fetchFeed(
             url: safeUrl,
             title: coerceText(item.title) || 'Untitled',
             author:
-              coerceText(item.creator) ||
-              coerceText(item.author) ||
-              coerceText(item['dc:creator']) ||
-              undefined,
+              (
+                coerceText(item.creator) ||
+                coerceText(item.author) ||
+                coerceText(item['dc:creator'])
+              ).slice(0, MAX_AUTHOR_LENGTH) || undefined,
             imageUrl: safeImageUrl || undefined,
             externalUrl:
               externalUrl && externalUrl !== safeUrl ? externalUrl : undefined,
@@ -1162,13 +1577,19 @@ export async function fetchFeed(
       })
       .filter((item): item is FetchedItem => Boolean(item));
 
+    const coercedTitle = coerceText(result.title) || undefined;
+    const coercedDescription = coerceText(result.description) || undefined;
+    const channelLink = extractXmlLink(result.link);
+    const channelImageUrl =
+      extractXmlLink(result.image?.url) || coerceText(result.image?.url);
+
     return {
       success: true,
       subscriptionUrl: parsedUrl.href,
-      title: result.title || undefined,
-      description: result.description || undefined,
-      link: safeHttpUrl(result.link, finalUrl) || undefined,
-      imageUrl: safeHttpUrl(result.image?.url, finalUrl) || undefined,
+      title: coercedTitle,
+      description: coercedDescription,
+      link: safeHttpUrl(channelLink, finalUrl) || undefined,
+      imageUrl: safeHttpUrl(channelImageUrl, finalUrl) || undefined,
       format,
       items,
       etag: newEtag,

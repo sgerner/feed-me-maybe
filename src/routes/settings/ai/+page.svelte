@@ -3,6 +3,7 @@
   import { fly, fade } from 'svelte/transition';
   import type { AiProvider, AiModel } from '#lib/server/ai/types.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import LoadingState from '#lib/components/LoadingState.svelte';
 
   let providers = $state<AiProvider[]>([]);
   let searchQuery = $state('');
@@ -15,7 +16,9 @@
   let customBaseUrl = $state('');
   let hasSavedConfig = $state(false);
   let savedProviderId = $state('');
+  let savedProviderHasCredential = $state(false);
   let hasSavedCredential = $state(false);
+  let logoLoadFailed = $state(false);
   let loading = $state(true);
   let message = $state('');
   let messageIsError = $state(false);
@@ -59,6 +62,8 @@
   };
 
   const MAX_VISIBLE_MODEL_OPTIONS = 50;
+  const STORED_CREDENTIAL_MESSAGE =
+    'Credentials are stored securely. Leave blank to keep them unchanged.';
 
   // Precompute lowercase searchable text and alphabetical sort once when providers load
   const allModels = $derived(
@@ -139,15 +144,17 @@
     savedConfigModelUnavailable = Boolean(cfg && cfg.model_available === false);
     savedConfigMissingCredentials = Boolean(cfg && !cfg.has_api_key);
     savedProviderId = cfg?.provider_id ?? '';
-    hasSavedCredential = Boolean(cfg?.has_api_key);
+    savedProviderHasCredential = Boolean(cfg?.has_api_key);
+    hasSavedCredential = savedProviderHasCredential;
     selectedProviderId = cfg?.provider_id ?? '';
     selectedModelId = cfg?.model_id ?? '';
     customBaseUrl = cfg?.custom_base_url ?? '';
+    logoLoadFailed = false;
     const currentProvider = providers.find(
       (provider) => provider.id === selectedProviderId,
     );
     customModelId =
-      customBaseUrl &&
+      (customBaseUrl || !currentProvider) &&
       !currentProvider?.models.some((model) => model.id === selectedModelId)
         ? selectedModelId
         : '';
@@ -160,21 +167,35 @@
     applyConfigData(await response.json());
   }
 
-  const selectedProvider = $derived(
+  const catalogProvider = $derived(
     providers.find((p) => p.id === selectedProviderId),
   );
+  const selectedProvider = $derived<AiProvider | undefined>(
+    catalogProvider ??
+      (hasSavedConfig && selectedProviderId
+        ? {
+            id: selectedProviderId,
+            name: selectedProviderId,
+            baseUrl: customBaseUrl.trim() || '',
+            requiredEnvVars: [],
+            models: [],
+          }
+        : undefined),
+  );
   const selectedModel = $derived(
-    selectedProvider?.models.find((m) => m.id === selectedModelId),
+    catalogProvider?.models.find((m) => m.id === selectedModelId),
   );
   const effectiveModelId = $derived(
-    customBaseUrl.trim() && customModelId.trim()
+    (customBaseUrl.trim() || !catalogProvider) && customModelId.trim()
       ? customModelId.trim()
       : selectedModelId,
   );
   const hasUsableSelection = $derived(
     Boolean(
       selectedProvider &&
-      (selectedModel || (customBaseUrl.trim() && customModelId.trim())),
+      (selectedModel ||
+        (customBaseUrl.trim() && effectiveModelId.trim()) ||
+        (registryError && effectiveModelId.trim())),
     ),
   );
 
@@ -205,14 +226,18 @@
 
       if (configResult.status === 'fulfilled' && configResult.value.ok) {
         applyConfigData(await configResult.value.json());
+        searchQuery = hasSavedConfig
+          ? selectedModel?.name || effectiveModelId
+          : '';
+        activeModelIndex = -1;
+        modelSuggestionsDismissed = Boolean(searchQuery);
       } else {
         message = 'Could not load AI settings.';
         messageIsError = true;
       }
 
       if (hasSavedCredential && !messageIsError) {
-        message =
-          'Credentials are stored securely. Leave blank to keep them unchanged.';
+        message = STORED_CREDENTIAL_MESSAGE;
       }
     } catch {
       message = 'Failed to load AI settings.';
@@ -307,18 +332,36 @@
     }
   }
 
+  function isModelOptionSelected(
+    model: SearchableModel,
+    index: number,
+  ): boolean {
+    if (activeModelIndex >= 0) {
+      return activeModelIndex === index;
+    }
+    return (
+      Boolean(selectedProviderId && selectedModelId) &&
+      model.providerId === selectedProviderId &&
+      model.id === selectedModelId
+    );
+  }
+
   function selectModel(model: AiModel & { provider: AiProvider }) {
     if (selectedProviderId !== model.provider.id) {
       envConfig = {};
       hasSavedCredential =
-        savedProviderId === model.provider.id && hasSavedCredential;
+        savedProviderId === model.provider.id && savedProviderHasCredential;
+      message = hasSavedCredential ? STORED_CREDENTIAL_MESSAGE : '';
+      messageIsError = false;
     }
     selectedProviderId = model.provider.id;
     selectedModelId = model.id;
     customModelId = '';
-    searchQuery = '';
+    logoLoadFailed = false;
+    searchQuery = model.name;
     activeModelIndex = -1;
-    modelSuggestionsDismissed = false;
+    modelSuggestionsDismissed = true;
+    aiStatusMessage = `Selected ${model.name} (${model.provider.name}).`;
 
     // Initialize env vars if not present
     model.provider.requiredEnvVars.forEach((ev: string) => {
@@ -347,6 +390,9 @@
       });
       if (res.ok) {
         await refreshAiSettings();
+        searchQuery = selectedModel?.name || effectiveModelId;
+        activeModelIndex = -1;
+        modelSuggestionsDismissed = Boolean(searchQuery);
         message =
           'Configuration saved. Background processing keeps its current state.';
         messageIsError = false;
@@ -385,8 +431,14 @@
       selectedModelId = '';
       customModelId = '';
       customBaseUrl = '';
+      logoLoadFailed = false;
       envConfig = {};
       hasSavedCredential = false;
+      searchQuery = '';
+      activeModelIndex = -1;
+      modelSuggestionsDismissed = false;
+      message = '';
+      messageIsError = false;
       return;
     }
 
@@ -401,6 +453,9 @@
       });
       if (!response.ok) throw new Error('Could not clear the saved model.');
       await refreshAiSettings();
+      searchQuery = '';
+      activeModelIndex = -1;
+      modelSuggestionsDismissed = false;
       message = 'Saved model configuration cleared.';
     } catch {
       message = 'Could not clear the saved model configuration.';
@@ -444,11 +499,11 @@
 {/if}
 
 {#if loading}
-  <div
+  <LoadingState
+    label="Loading AI settings"
+    announce={true}
     class="glass-card mt-4 h-64 animate-pulse p-5"
-    aria-busy="true"
-    aria-label="Loading AI settings"
-  ></div>
+  />
 {:else}
   <div class="space-y-6">
     <section
@@ -485,9 +540,11 @@
         >
           {savedConfigMissingCredentials
             ? 'The saved provider configuration needs credentials. Enter the API key below and save it to resume enrichment.'
-            : savedConfigModelUnavailable
-              ? 'The saved provider or model is no longer available in the compatible catalog. Choose a replacement or configure a custom endpoint below.'
-              : 'No AI provider is configured. Select a compatible model below to start enrichment.'}
+            : registryError && hasSavedConfig
+              ? 'The model registry is currently unreachable. Add a custom base URL below or retry once the registry is available.'
+              : savedConfigModelUnavailable
+                ? 'The saved provider or model is no longer available in the compatible catalog. Choose a replacement or configure a custom endpoint below.'
+                : 'No AI provider is configured. Select a compatible model below to start enrichment.'}
         </p>
       {/if}
       <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">
@@ -570,13 +627,14 @@
       class="glass-card relative z-20 p-5 md:p-6"
       in:fly={{ y: 14, duration: 320 }}
     >
-      <label class="label">
+      <label class="label" for="ai-model-search">
         <span
           class="mb-2 block text-sm font-medium"
           style="color: var(--color-surface-100);">Search Models</span
         >
         <div class="relative">
           <input
+            id="ai-model-search"
             class="input glass-input w-full pl-10"
             type="search"
             placeholder="e.g. gpt-4o, claude-3.5, llama-3..."
@@ -596,7 +654,10 @@
             }}
             onkeydown={handleModelSearchKeydown}
           />
-          <div class="absolute left-3 top-1/2 -translate-y-1/2 opacity-50">
+          <div
+            class="absolute left-3 top-1/2 -translate-y-1/2 opacity-50"
+            aria-hidden="true"
+          >
             <svg
               xmlns="http://www.w3.org/2000/svg"
               width="18"
@@ -614,55 +675,69 @@
       </label>
 
       <div
-        id="ai-model-options"
-        class="absolute left-0 right-0 top-full z-50 mt-1 max-h-[min(60vh,28rem)] overflow-y-auto rounded-md border border-white/10 bg-surface-900 shadow-xl"
-        role="listbox"
-        aria-label="Model suggestions"
+        class="absolute left-0 right-0 top-full z-50 mt-1 max-h-[min(60vh,28rem)] overflow-hidden rounded-md border border-white/10 bg-surface-900 shadow-xl {showModelOptions
+          ? 'flex flex-col'
+          : 'hidden'}"
         hidden={!showModelOptions}
         in:fade={{ duration: 150 }}
       >
-        {#each filteredModels as m, index (m.providerId + ':' + m.id)}
-          <button
-            id="ai-model-option-{index}"
-            type="button"
-            role="option"
-            aria-selected={activeModelIndex === index}
-            tabindex="-1"
-            class="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-white/5 {activeModelIndex ===
-            index
-              ? 'bg-white/10'
-              : ''}"
-            onmousedown={(event) => event.preventDefault()}
-            onclick={() => selectModel(m)}
-          >
-            <span
-              class="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm bg-white/10 text-[10px] font-bold uppercase text-white/80"
-              aria-hidden="true"
+        <div
+          id="ai-model-options"
+          class="min-h-0 flex-1 overflow-y-auto"
+          role="listbox"
+          aria-label="Model suggestions"
+        >
+          {#each filteredModels as m, index (m.providerId + ':' + m.id)}
+            <button
+              id="ai-model-option-{index}"
+              type="button"
+              role="option"
+              aria-selected={isModelOptionSelected(m, index)}
+              aria-setsize={totalMatchingModels}
+              aria-posinset={index + 1}
+              tabindex="-1"
+              class="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-white/5 {isModelOptionSelected(
+                m,
+                index,
+              )
+                ? 'bg-white/10'
+                : ''}"
+              onmousedown={(event) => event.preventDefault()}
+              onclick={() => selectModel(m)}
             >
-              {m.provider.name.slice(0, 2)}
-            </span>
-            <div class="flex-1">
-              <div class="text-sm font-semibold text-white">{m.name}</div>
-              <div class="text-xs opacity-60">{m.provider.name} • {m.id}</div>
-            </div>
-            <div class="text-right">
-              <div class="text-[10px] font-mono opacity-40">
-                {Math.round(m.contextWindow / 1000)}k ctx
+              <span
+                class="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm bg-white/10 text-[10px] font-bold uppercase text-white/80"
+                aria-hidden="true"
+              >
+                {m.provider.name.slice(0, 2)}
+              </span>
+              <div class="flex-1">
+                <div class="text-sm font-semibold text-white">{m.name}</div>
+                <div class="text-xs opacity-60">{m.provider.name} • {m.id}</div>
               </div>
-            </div>
-          </button>
-        {/each}
+              <div class="text-right">
+                <div class="text-[10px] font-mono opacity-40">
+                  {Math.round(m.contextWindow / 1000)}k ctx
+                </div>
+              </div>
+            </button>
+          {/each}
+        </div>
         {#if totalMatchingModels > filteredModels.length}
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <div
-            class="border-t border-white/10 px-4 py-2 text-xs opacity-65"
+            class="shrink-0 border-t border-white/10 px-4 py-2 text-xs opacity-65"
             role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            onmousedown={(event) => event.preventDefault()}
           >
             Showing {filteredModels.length} of {totalMatchingModels} matches — type
             to narrow
           </div>
         {/if}
       </div>
-      {#if searchQuery.length >= 2 && filteredModels.length === 0 && !registryError}
+      {#if !modelSuggestionsDismissed && searchQuery.length >= 2 && filteredModels.length === 0 && !registryError}
         <p class="mt-2 text-sm opacity-65" role="status">
           No matching models found.
         </p>
@@ -740,14 +815,23 @@
           <div
             class="flex h-16 w-16 items-center justify-center rounded-lg bg-white/5 p-3"
           >
-            <img
-              src="https://models.dev/logos/{selectedProviderId}.svg"
-              alt={selectedProvider?.name}
-              class="max-h-full max-w-full"
-              onerror={(e) =>
-                ((e.currentTarget as HTMLImageElement).src =
-                  'https://models.dev/logos/default.svg')}
-            />
+            {#if catalogProvider && !logoLoadFailed}
+              <img
+                src="https://models.dev/logos/{selectedProviderId}.svg"
+                alt={selectedProvider?.name}
+                class="max-h-full max-w-full"
+                onerror={() => {
+                  logoLoadFailed = true;
+                }}
+              />
+            {:else}
+              <span
+                class="text-lg font-bold uppercase text-white/80"
+                aria-hidden="true"
+              >
+                {selectedProvider.name.slice(0, 2)}
+              </span>
+            {/if}
           </div>
           <div class="flex-1">
             <h3 class="text-xl font-bold text-white">
@@ -807,11 +891,12 @@
           </h4>
 
           {#if selectedProvider?.requiredEnvVars.length === 0}
-            <label class="label">
+            <label class="label" for="ai-credential-api-key">
               <span class="mb-1 block text-xs font-medium opacity-80"
                 >API key</span
               >
               <input
+                id="ai-credential-api-key"
                 class="input glass-input w-full"
                 type="password"
                 bind:value={envConfig.apiKey}
@@ -822,19 +907,15 @@
                 aria-describedby="ai-credential-help"
               />
             </label>
-            <p id="ai-credential-help" class="text-xs opacity-60">
-              Credentials are encrypted on this server. Saving with a blank
-              field keeps an existing credential; a new configuration needs a
-              key.
-            </p>
           {:else}
             <div class="grid gap-4 sm:grid-cols-1">
-              {#each selectedProvider?.requiredEnvVars || [] as ev (ev)}
-                <label class="label">
+              {#each selectedProvider?.requiredEnvVars || [] as ev, envIndex (ev)}
+                <label class="label" for="ai-credential-env-{envIndex}">
                   <span class="mb-1 block text-xs font-medium opacity-80"
                     >{ev}</span
                   >
                   <input
+                    id="ai-credential-env-{envIndex}"
                     class="input glass-input w-full"
                     type="password"
                     bind:value={envConfig[ev]}
@@ -842,43 +923,54 @@
                     placeholder={hasSavedCredential
                       ? 'Stored securely — leave blank to keep'
                       : 'Enter value...'}
+                    aria-describedby="ai-credential-help"
                   />
                 </label>
               {/each}
             </div>
           {/if}
+          <p id="ai-credential-help" class="text-xs opacity-60">
+            Credentials are encrypted on this server. Saving with a blank field
+            keeps an existing credential; a new configuration needs a key.
+          </p>
 
           <div class="pt-2">
-            <label class="label">
+            <label class="label" for="ai-custom-base-url">
               <span class="mb-1 block text-xs font-medium opacity-80"
                 >Custom Base URL (optional)</span
               >
               <input
+                id="ai-custom-base-url"
                 class="input glass-input w-full"
                 type="url"
                 bind:value={customBaseUrl}
-                placeholder={selectedProvider?.baseUrl}
+                placeholder={selectedProvider?.baseUrl ||
+                  'https://api.example.com/v1'}
               />
             </label>
           </div>
 
-          <label class="label">
-            <span class="mb-1 block text-xs font-medium opacity-80"
-              >Custom model ID (optional)</span
-            >
-            <input
-              class="input glass-input w-full"
-              type="text"
-              bind:value={customModelId}
-              maxlength="200"
-              autocomplete="off"
-              placeholder={selectedModelId || 'e.g. llama3.1:8b'}
-            />
-            <span class="mt-1 block text-xs opacity-60">
+          <div>
+            <label class="label" for="ai-custom-model-id">
+              <span class="mb-1 block text-xs font-medium opacity-80"
+                >Custom model ID (optional)</span
+              >
+              <input
+                id="ai-custom-model-id"
+                class="input glass-input w-full"
+                type="text"
+                bind:value={customModelId}
+                maxlength="200"
+                autocomplete="off"
+                placeholder={selectedModelId || 'e.g. llama3.1:8b'}
+                aria-describedby="ai-custom-model-help"
+              />
+            </label>
+            <p id="ai-custom-model-help" class="mt-1 text-xs opacity-60">
               Use this when your compatible endpoint serves a model that is not
               listed in the registry.
-            </span>
-          </label>
+            </p>
+          </div>
         </div>
 
         <div class="flex items-center justify-between pt-4">
@@ -972,15 +1064,3 @@
     {/if}
   </div>
 {/if}
-
-<style>
-  .glass-input {
-    background: rgba(255, 255, 255, 0.03);
-    border-color: rgba(255, 255, 255, 0.1);
-  }
-  .glass-input:focus {
-    background: rgba(255, 255, 255, 0.05);
-    border-color: var(--color-primary-500);
-    box-shadow: 0 0 0 2px rgba(var(--color-primary-500) / 0.1);
-  }
-</style>
