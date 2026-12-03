@@ -34,6 +34,9 @@ describe('article enrichment', () => {
 
   beforeEach(() => {
     testDb.reset();
+    testDb.db
+      .prepare("DELETE FROM app_settings WHERE key = 'ai_config_revision'")
+      .run();
   });
 
   afterAll(() => {
@@ -971,5 +974,134 @@ describe('article enrichment', () => {
         .pluck()
         .get(),
     ).toBe(0);
+  });
+
+  it('discards stale 200 OK and 401 responses when ai_config_revision advances mid-flight and invalidates non-ready prompt snapshots', async () => {
+    const { advanceAiConfigRevision } = await import('./config-revision');
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { ProviderHttpError } = await import('./provider-error');
+    const { processArticle } = await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-rev',
+      url: 'https://example.com/rev.xml',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'stale-ok-art',
+      feedId: 'feed-rev',
+      url: 'https://example.com/stale-ok',
+      title: 'Stale Success Story',
+      content: 'Readable body text for stale success.',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'stale-err-art',
+      feedId: 'feed-rev',
+      url: 'https://example.com/stale-err',
+      title: 'Stale Error Story',
+      content: 'Readable body text for stale error.',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'snapshot-rev-art',
+      feedId: 'feed-rev',
+      url: 'https://example.com/snapshot-rev',
+      title: 'Snapshot Revision Story',
+      content: 'Readable body text for snapshot revision check.',
+      now,
+    });
+
+    // 1. Late 200 OK from old revision is discarded without persisting ready metadata
+    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticleWithMeta: async () => {
+        advanceAiConfigRevision(now + 10, db);
+        return {
+          analysis: {
+            summary: 'Stale Provider A summary',
+            relevanceScore: 0.9,
+          },
+          model: 'provider-a-model',
+        };
+      },
+    } as never);
+
+    const staleOkResult = await processArticle('stale-ok-art');
+    expect(staleOkResult).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id = 'stale-ok-art'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // 2. Late 401 failure from old revision does not mark pending metadata failed
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, created_at)
+       VALUES ('meta-stale-err', 'stale-err-art', 'pending', '', ?)`,
+    ).run(now);
+
+    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticleWithMeta: async () => {
+        advanceAiConfigRevision(now + 20, db);
+        throw new ProviderHttpError('Old provider unauthorized', 401);
+      },
+    } as never);
+
+    await expect(processArticle('stale-err-art')).resolves.toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, analysis_error FROM article_ai_metadata WHERE article_id = 'stale-err-art'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'pending',
+      analysis_error: '',
+    });
+
+    // 3. Advancing ai_config_revision invalidates analyzedPromptSnapshots for non-ready retries
+    const providerCalls: string[] = [];
+    vi.mocked(getConfiguredAiClient).mockImplementation(async () => {
+      const callNum = providerCalls.length + 1;
+      return {
+        analyzeArticleWithMeta: async () => {
+          providerCalls.push(`provider-${callNum}`);
+          return {
+            analysis: {
+              summary: `Summary from provider ${callNum}`,
+              relevanceScore: 0.85,
+            },
+            model: `model-${callNum}`,
+          };
+        },
+      } as never;
+    });
+
+    await processArticle('snapshot-rev-art');
+    expect(providerCalls).toEqual(['provider-1']);
+
+    // Simulate failed/pending reset followed by provider config revision bump
+    db.prepare(
+      "UPDATE article_ai_metadata SET analysis_status = 'failed' WHERE article_id = 'snapshot-rev-art'",
+    ).run();
+    advanceAiConfigRevision(now + 30, db);
+
+    await processArticle('snapshot-rev-art');
+    expect(providerCalls).toEqual(['provider-1', 'provider-2']);
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = 'snapshot-rev-art'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Summary from provider 2',
+    });
   });
 });

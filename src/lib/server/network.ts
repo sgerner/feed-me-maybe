@@ -58,11 +58,29 @@ PRIVATE_IP_BLOCKLIST.addSubnet('fe80::', 10, 'ipv6');
 PRIVATE_IP_BLOCKLIST.addSubnet('ff00::', 8, 'ipv6');
 PRIVATE_IP_BLOCKLIST.addSubnet('2001:db8::', 32, 'ipv6');
 
+const IPV4_LOOPBACK_ALLOWLIST = new net.BlockList();
+IPV4_LOOPBACK_ALLOWLIST.addSubnet('127.0.0.0', 8, 'ipv4');
+const IPV6_LOOPBACK_ALLOWLIST = new net.BlockList();
+IPV6_LOOPBACK_ALLOWLIST.addAddress('::1', 'ipv6');
+
 export function isPrivateIpAddress(address: string): boolean {
   const normalized = address.replace(/^\[|\]$/g, '').split('%')[0];
   const family = net.isIP(normalized);
   if (family === 0) return true;
   return PRIVATE_IP_BLOCKLIST.check(normalized, family === 4 ? 'ipv4' : 'ipv6');
+}
+
+function isLoopbackIpAddress(address: string): boolean {
+  const unbracketed = address.replace(/^\[|\]$/g, '');
+  if (unbracketed.includes('%')) return false;
+  const family = net.isIP(unbracketed);
+  if (family === 4) {
+    return IPV4_LOOPBACK_ALLOWLIST.check(unbracketed, 'ipv4');
+  }
+  if (family === 6) {
+    return IPV6_LOOPBACK_ALLOWLIST.check(unbracketed, 'ipv6');
+  }
+  return false;
 }
 
 function normalizeHostname(hostname: string): string {
@@ -72,7 +90,30 @@ function normalizeHostname(hostname: string): string {
     .replace(/\.$/, '');
 }
 
-export function validatePublicUrl(input: string | URL): URL {
+export function isLoopbackUrl(input: string | URL | null | undefined): boolean {
+  if (!input) return false;
+  let parsed: URL;
+  try {
+    parsed = input instanceof URL ? new URL(input.href) : new URL(input);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  if (parsed.username || parsed.password) {
+    return false;
+  }
+
+  const hostname = normalizeHostname(parsed.hostname);
+  return hostname === 'localhost' || isLoopbackIpAddress(hostname);
+}
+
+function validateNetworkUrl(
+  input: string | URL,
+  options: { allowLoopback?: boolean } = {},
+): URL {
   let parsed: URL;
   try {
     parsed = input instanceof URL ? new URL(input.href) : new URL(input);
@@ -94,9 +135,10 @@ export function validatePublicUrl(input: string | URL): URL {
   }
 
   const hostname = normalizeHostname(parsed.hostname);
+  const allowLoopback = options.allowLoopback === true;
   if (
     !hostname ||
-    hostname === 'localhost' ||
+    (hostname === 'localhost' && !allowLoopback) ||
     (net.isIP(hostname) === 0 &&
       BLOCKED_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix)))
   ) {
@@ -105,7 +147,11 @@ export function validatePublicUrl(input: string | URL): URL {
       'private_network',
     );
   }
-  if (net.isIP(hostname) !== 0 && isPrivateIpAddress(hostname)) {
+  if (
+    net.isIP(hostname) !== 0 &&
+    isPrivateIpAddress(hostname) &&
+    !(allowLoopback && isLoopbackIpAddress(hostname))
+  ) {
     throw new SafeFetchError(
       'Private network URLs are not allowed',
       'private_network',
@@ -113,6 +159,10 @@ export function validatePublicUrl(input: string | URL): URL {
   }
 
   return parsed;
+}
+
+export function validatePublicUrl(input: string | URL): URL {
+  return validateNetworkUrl(input);
 }
 
 export async function assertPublicNetworkUrl(
@@ -128,8 +178,10 @@ type ResolvedPublicNetworkUrl = {
 
 async function resolvePublicNetworkUrl(
   input: string | URL,
+  options: { allowLoopback?: boolean } = {},
 ): Promise<ResolvedPublicNetworkUrl> {
-  const parsed = validatePublicUrl(input);
+  const allowLoopback = options.allowLoopback === true;
+  const parsed = validateNetworkUrl(input, { allowLoopback });
   const hostname = normalizeHostname(parsed.hostname);
   const ipFamily = net.isIP(hostname);
   if (ipFamily !== 0) {
@@ -145,7 +197,18 @@ async function resolvePublicNetworkUrl(
   } catch {
     throw new SafeFetchError('Unable to resolve remote host', 'dns_failure');
   }
-  if (
+  const allowLoopbackAddresses = allowLoopback && hostname === 'localhost';
+  if (allowLoopbackAddresses) {
+    if (
+      addresses.length === 0 ||
+      !addresses.every(({ address }) => isLoopbackIpAddress(address))
+    ) {
+      throw new SafeFetchError(
+        'Remote host resolves to a non-loopback network',
+        'private_network',
+      );
+    }
+  } else if (
     addresses.length === 0 ||
     addresses.some(({ address }) => isPrivateIpAddress(address))
   ) {
@@ -381,6 +444,7 @@ export type SafeFetchOptions = {
   maxBytes?: number;
   maxRedirects?: number;
   allowedContentTypes?: readonly string[];
+  allowLoopback?: boolean;
 };
 
 export async function fetchSafe(
@@ -389,7 +453,8 @@ export async function fetchSafe(
   options: SafeFetchOptions = {},
 ): Promise<{ response: Response; finalUrl: string }> {
   const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
-  let target = await resolvePublicNetworkUrl(targetUrl);
+  const allowLoopback = options.allowLoopback === true && !options.proxyBaseUrl;
+  let target = await resolvePublicNetworkUrl(targetUrl, { allowLoopback });
   const proxy = options.proxyBaseUrl
     ? validatePublicUrl(options.proxyBaseUrl).href
     : undefined;
@@ -421,6 +486,12 @@ export async function fetchSafe(
       }
       const nextTarget = await resolvePublicNetworkUrl(
         new URL(location, target.url),
+        {
+          allowLoopback:
+            allowLoopback &&
+            (normalizeHostname(target.url.hostname) === 'localhost' ||
+              isLoopbackIpAddress(normalizeHostname(target.url.hostname))),
+        },
       );
       if (target.url.origin !== nextTarget.url.origin) {
         const headers = new Headers(requestInit.headers);

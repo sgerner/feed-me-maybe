@@ -2,7 +2,11 @@ import type { RequestHandler } from './$types';
 import { encrypt } from '#lib/server/ai/crypto.ts';
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
-import { assertPublicNetworkUrl, SafeFetchError } from '#lib/server/network.ts';
+import {
+  assertPublicNetworkUrl,
+  isLoopbackUrl,
+  SafeFetchError,
+} from '#lib/server/network.ts';
 import { getProvider } from '#lib/server/ai/models-dev.ts';
 import {
   enqueueAiBackfill,
@@ -12,8 +16,10 @@ import { wakePoller } from '#lib/server/poller.ts';
 import {
   decryptProviderCredentials,
   hasProviderCredentials,
+  hasUsableProviderAuth,
   mergeProviderCredentials,
 } from '#lib/server/ai/credentials.ts';
+import { advanceAiConfigRevision } from '#lib/server/ai/config-revision.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
 function isValidCustomModelId(value: string): boolean {
@@ -25,12 +31,6 @@ function isValidCustomModelId(value: string): boolean {
       return code <= 0x20 || code === 0x7f;
     })
   );
-}
-
-function isLoopbackHttpHost(url: URL): boolean {
-  if (url.protocol !== 'http:') return false;
-  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
 }
 
 export const POST: RequestHandler = async ({ request, locals }) => {
@@ -72,9 +72,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       | undefined;
     if (
       !activeConfig ||
-      !hasProviderCredentials(
+      !hasUsableProviderAuth(
         activeConfig.api_key_encrypted,
         activeConfig.api_key_nonce,
+        activeConfig.custom_base_url,
       )
     ) {
       return Response.json(
@@ -155,15 +156,23 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return Response.json({ success: true, queued, limit: 25 });
   }
 
-  const { providerId, modelId, config, customBaseUrl, enabled, clear } =
-    body as {
-      providerId: unknown;
-      modelId: unknown;
-      config?: unknown;
-      customBaseUrl?: unknown;
-      enabled?: unknown;
-      clear?: unknown;
-    };
+  const {
+    providerId,
+    modelId,
+    config,
+    customBaseUrl,
+    confirmCustomBaseUrl,
+    enabled,
+    clear,
+  } = body as {
+    providerId: unknown;
+    modelId: unknown;
+    config?: unknown;
+    customBaseUrl?: unknown;
+    confirmCustomBaseUrl?: unknown;
+    enabled?: unknown;
+    clear?: unknown;
+  };
 
   if (
     typeof enabled === 'boolean' &&
@@ -193,11 +202,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     customBaseUrl === undefined
   ) {
     const db = getDb();
+    const now = Date.now();
     db.transaction(() => {
-      db.prepare('DELETE FROM provider_configs').run();
-      db.prepare(
-        "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
-      ).run();
+      const deleted = db.prepare('DELETE FROM provider_configs').run();
+      if (deleted.changes > 0) {
+        advanceAiConfigRevision(now, db);
+      } else {
+        db.prepare(
+          "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        ).run();
+      }
     })();
     return Response.json({ success: true, cleared: true });
   }
@@ -220,7 +234,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       (typeof config !== 'object' ||
         config === null ||
         Array.isArray(config))) ||
-    (customBaseUrl !== undefined && typeof customBaseUrl !== 'string')
+    (customBaseUrl !== undefined && typeof customBaseUrl !== 'string') ||
+    (confirmCustomBaseUrl !== undefined &&
+      typeof confirmCustomBaseUrl !== 'boolean')
   ) {
     return Response.json(
       { error: 'Invalid AI configuration' },
@@ -229,28 +245,76 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
 
   const db = getDb();
-  const existingRows = db
+  const allConfigRows = db
     .prepare(
-      'SELECT id, model_id, custom_base_url, api_key_encrypted, api_key_nonce FROM provider_configs WHERE provider_id = ? ORDER BY enabled DESC, updated_at DESC, id DESC',
+      `SELECT id, provider_id, model_id, custom_base_url, enabled,
+              api_key_encrypted, api_key_nonce
+       FROM provider_configs
+       ORDER BY enabled DESC, updated_at DESC, id DESC`,
     )
-    .all(providerIdValue) as Array<{
+    .all() as Array<{
     id: string;
+    provider_id: string;
     model_id: string;
     custom_base_url: string | null;
+    enabled: number;
     api_key_encrypted: string | null;
     api_key_nonce: string | null;
   }>;
+  const previousActive = allConfigRows.find((row) => row.enabled === 1);
+  const existingRows = allConfigRows.filter(
+    (row) => row.provider_id === providerIdValue,
+  );
   const existing =
     existingRows.find((row) =>
       hasProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
     ) ?? existingRows[0];
 
+  let provider;
+  let catalogUnavailable = false;
+  try {
+    provider = await getProvider(providerIdValue);
+  } catch {
+    provider = undefined;
+    catalogUnavailable = true;
+  }
+
+  const rawCustomBaseUrl =
+    typeof customBaseUrl === 'string' ? customBaseUrl.trim() : '';
+  const normalizeComparableUrl = (value: string | null | undefined) =>
+    (value ?? '').trim().replace(/\/+$/, '');
+  const isCrossProviderSwitch = Boolean(
+    previousActive && previousActive.provider_id !== providerIdValue,
+  );
+  const matchesOtherProviderUrl =
+    rawCustomBaseUrl.length > 0 &&
+    allConfigRows.some(
+      (row) =>
+        row.provider_id !== providerIdValue &&
+        normalizeComparableUrl(row.custom_base_url) ===
+          normalizeComparableUrl(rawCustomBaseUrl),
+    );
+  const isCatalogModel = Boolean(
+    provider?.models.some((model) => model.id === modelIdValue),
+  );
+  const stripUnconfirmedCrossProviderUrl =
+    rawCustomBaseUrl.length > 0 &&
+    confirmCustomBaseUrl !== true &&
+    (confirmCustomBaseUrl === false ||
+      matchesOtherProviderUrl ||
+      (isCrossProviderSwitch && isCatalogModel));
+  const effectiveCustomBaseUrl = stripUnconfirmedCrossProviderUrl
+    ? ''
+    : rawCustomBaseUrl;
+
   let validatedBaseUrl: string | null =
-    customBaseUrl === undefined ? (existing?.custom_base_url ?? null) : null;
-  if (typeof customBaseUrl === 'string' && customBaseUrl.trim()) {
+    customBaseUrl === undefined && !isCrossProviderSwitch
+      ? (existing?.custom_base_url ?? null)
+      : null;
+  if (effectiveCustomBaseUrl) {
     let parsedCustomUrl: URL;
     try {
-      parsedCustomUrl = new URL(customBaseUrl.trim());
+      parsedCustomUrl = new URL(effectiveCustomBaseUrl);
     } catch {
       return Response.json(
         { error: 'Custom base URL must be a valid HTTPS or loopback URL' },
@@ -258,24 +322,24 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
 
+    const isLoopback = isLoopbackUrl(parsedCustomUrl);
     if (
       parsedCustomUrl.username ||
       parsedCustomUrl.password ||
       parsedCustomUrl.search ||
       parsedCustomUrl.hash ||
-      (parsedCustomUrl.protocol !== 'https:' &&
-        !isLoopbackHttpHost(parsedCustomUrl))
+      (parsedCustomUrl.protocol !== 'https:' && !isLoopback)
     ) {
       return Response.json(
         {
           error:
-            'Custom base URL must use HTTPS (or http://localhost / http://127.0.0.1) without query strings or fragments',
+            'Custom base URL must use HTTPS or a loopback URL (localhost, 127.0.0.1, or ::1) without credentials, query strings, or fragments',
         },
         { status: 400 },
       );
     }
 
-    if (isLoopbackHttpHost(parsedCustomUrl)) {
+    if (isLoopback) {
       validatedBaseUrl = parsedCustomUrl.href.replace(/\/+$/, '');
     } else {
       try {
@@ -294,39 +358,23 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
   }
 
-  let provider;
-  let catalogUnavailable = false;
-  try {
-    provider = await getProvider(providerIdValue);
-  } catch {
-    provider = undefined;
-    catalogUnavailable = true;
-  }
-
   const isCustomModel = Boolean(validatedBaseUrl);
-  const canUseWithoutCatalogProvider = Boolean(
-    isCustomModel || (catalogUnavailable && existing),
+  const canUseProvider = Boolean(
+    provider || isCustomModel || (catalogUnavailable && existing),
   );
-  const isModelValid =
-    isCustomModel || (catalogUnavailable && !provider && Boolean(existing))
-      ? isValidCustomModelId(modelIdValue)
-      : Boolean(
-          provider &&
-          (provider.models.some((model) => model.id === modelIdValue) ||
-            (existing &&
-              !existing.custom_base_url &&
-              existing.model_id === modelIdValue &&
-              isValidCustomModelId(modelIdValue))),
-        );
-
-  if ((!provider && !canUseWithoutCatalogProvider) || !isModelValid) {
+  if (!canUseProvider) {
     return Response.json(
-      {
-        error:
-          isCustomModel || (catalogUnavailable && Boolean(existing))
-            ? 'Enter a valid model ID for the selected provider.'
-            : 'Select a supported text chat model and provider.',
-      },
+      { error: 'Select a supported text chat model and provider.' },
+      { status: 400 },
+    );
+  }
+  const isModelValid = Boolean(
+    provider?.models.some((model) => model.id === modelIdValue) ||
+    isValidCustomModelId(modelIdValue),
+  );
+  if (!isModelValid) {
+    return Response.json(
+      { error: 'Enter a valid model ID for the selected provider.' },
       { status: 400 },
     );
   }
@@ -346,8 +394,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const credentialsToStore = mergeProviderCredentials(
     existingCredentials,
     safeConfig,
+    provider?.requiredEnvVars ?? [],
   );
-  if (Object.keys(credentialsToStore).length === 0) {
+  if (
+    Object.keys(credentialsToStore).length === 0 &&
+    !isLoopbackUrl(validatedBaseUrl)
+  ) {
     return Response.json(
       {
         error: 'Enter a provider credential before saving this configuration.',
@@ -356,67 +408,76 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
 
+  const credentialsChanged =
+    JSON.stringify(existingCredentials) !== JSON.stringify(credentialsToStore);
   let encrypted: string | undefined;
   let nonce: string | undefined;
-  if (Object.keys(safeConfig).length > 0 || !existing) {
+  if (Object.keys(safeConfig).length > 0 || !existing || credentialsChanged) {
     const result = encrypt(JSON.stringify(credentialsToStore));
     encrypted = result.encrypted;
     nonce = result.nonce;
   }
 
+  const previousActiveCredentials = previousActive
+    ? decryptProviderCredentials(
+        previousActive.api_key_encrypted,
+        previousActive.api_key_nonce,
+      )
+    : {};
+  const configChanged =
+    !previousActive ||
+    previousActive.provider_id !== providerIdValue ||
+    previousActive.model_id !== modelIdValue ||
+    (previousActive.custom_base_url ?? null) !== validatedBaseUrl ||
+    JSON.stringify(previousActiveCredentials) !==
+      JSON.stringify(credentialsToStore);
+
+  const now = Date.now();
   db.transaction(() => {
+    let activeId: string;
     if (existing) {
+      activeId = existing.id;
       if (encrypted && nonce) {
         db.prepare(
-          'UPDATE provider_configs SET model_id = ?, api_key_encrypted = ?, api_key_nonce = ?, custom_base_url = ?, updated_at = ? WHERE id = ?',
+          'UPDATE provider_configs SET model_id = ?, api_key_encrypted = ?, api_key_nonce = ?, custom_base_url = ?, enabled = 1, updated_at = ? WHERE id = ?',
         ).run(
           modelIdValue,
           encrypted,
           nonce,
           validatedBaseUrl,
-          Date.now(),
+          now,
           existing.id,
         );
       } else {
         db.prepare(
-          'UPDATE provider_configs SET model_id = ?, custom_base_url = ?, updated_at = ? WHERE id = ?',
-        ).run(modelIdValue, validatedBaseUrl, Date.now(), existing.id);
+          'UPDATE provider_configs SET model_id = ?, custom_base_url = ?, enabled = 1, updated_at = ? WHERE id = ?',
+        ).run(modelIdValue, validatedBaseUrl, now, existing.id);
       }
     } else {
-      const id = crypto.randomUUID();
+      activeId = crypto.randomUUID();
       db.prepare(
         'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
       ).run(
-        id,
+        activeId,
         providerIdValue,
         modelIdValue,
         encrypted || '',
         nonce || '',
         validatedBaseUrl,
-        Date.now(),
-        Date.now(),
+        now,
+        now,
       );
     }
 
-    const insertedRow = db
-      .prepare(
-        'SELECT id FROM provider_configs WHERE provider_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1',
-      )
-      .get(providerIdValue) as { id: string } | undefined;
-    const activeId = existing?.id ?? insertedRow?.id;
-    db.prepare('UPDATE provider_configs SET enabled = 0').run();
-    if (activeId) {
+    db.prepare('DELETE FROM provider_configs WHERE id != ?').run(activeId);
+
+    if (configChanged) {
+      advanceAiConfigRevision(now, db);
+    } else {
       db.prepare(
-        'DELETE FROM provider_configs WHERE provider_id = ? AND id != ?',
-      ).run(providerIdValue, activeId);
-      db.prepare('UPDATE provider_configs SET enabled = 1 WHERE id = ?').run(
-        activeId,
-      );
+        "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+      ).run();
     }
-
-    db.prepare(
-      "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
-    ).run();
   })();
 
   enqueueAiBackfill({ limit: 25 });
@@ -569,8 +630,13 @@ export const GET: RequestHandler = async ({ locals }) => {
   return Response.json({
     configs,
     aiEnabled: setting?.value !== 'false',
-    aiConfigured: configs.some(
-      (config) => config.has_api_key && config.model_available,
+    aiConfigured: configRows.some(
+      (row, index) =>
+        hasUsableProviderAuth(
+          row.api_key_encrypted,
+          row.api_key_nonce,
+          row.custom_base_url,
+        ) && Boolean(configs[index]?.model_available),
     ),
     analysisCounts,
     aiJobCounts,

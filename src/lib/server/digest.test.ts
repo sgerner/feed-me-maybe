@@ -40,7 +40,7 @@ describe('weekly digest', () => {
     testDb.reset();
     testDb.db
       .prepare(
-        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled')",
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled', 'ai_config_revision')",
       )
       .run();
   });
@@ -2230,6 +2230,153 @@ describe('weekly digest', () => {
     } finally {
       decryptSpy.mockRestore();
       hasCredsSpy.mockRestore();
+      clientSpy.mockRestore();
+    }
+  });
+
+  it('generates AI digests for keyless loopback endpoints and discards stale responses when ai_config_revision advances mid-flight', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const cryptoModule = await import('#lib/server/ai/crypto.ts');
+    const { advanceAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 2, 12, 0, 0);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('f-loop', 'https://example.com/rss', 'Loopback Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES ('art-loop', 'f-loop', 'https://example.com/loop-1', 'Local AI Digest Story', 'Detailed technical summary.', ?, ?, 92, 92, ?, ?)`,
+    ).run(now - 1_000, now - 1_000, now, now);
+
+    const emptyCreds = cryptoModule.encrypt(JSON.stringify({}));
+    db.prepare(
+      `INSERT INTO provider_configs
+         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('loop-digest-cfg', 'openai', 'llama3.2', ?, ?, 'http://127.0.0.1:11434/v1', 1, ?, ?)`,
+    ).run(emptyCreds.encrypted, emptyCreds.nonce, now, now);
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+
+    const makeBriefingJson = (headline: string) =>
+      JSON.stringify({
+        headline,
+        summary: 'Grounded weekly synthesis.',
+        takeaways: ['Key local model takeaway.'],
+        themes: [
+          {
+            name: 'Local Models',
+            summary: 'Local synthesis coverage.',
+            articleIds: ['art-loop'],
+          },
+        ],
+        topSignal: [
+          { articleId: 'art-loop', reason: 'Top story of the week.' },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      });
+
+    // 1. Keyless loopback endpoint is recognized as AI-configured and synthesizes an AI digest
+    const clientSpy = vi
+      .spyOn(runtimeModule, 'getConfiguredAiClient')
+      .mockResolvedValueOnce({
+        completeChat: vi.fn(async () => makeBriefingJson('Loopback Headline')),
+      } as never);
+
+    try {
+      const loopbackDigest = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+      });
+      expect(loopbackDigest.aiEnabled).toBe(true);
+      expect(loopbackDigest.aiGenerated).toBe(true);
+      expect(loopbackDigest.headline).toBe('Loopback Headline');
+
+      // 2. Stale 429 error after provider/model config switches mid-flight does not set provider_cooldown_ai_digest or cache fallback
+      db.prepare(
+        'UPDATE provider_configs SET model_id = ? WHERE enabled = 1',
+      ).run('qwen2.5');
+      advanceAiConfigRevision(now + 100, db);
+      clientSpy.mockResolvedValueOnce({
+        completeChat: vi.fn(async () => {
+          db.prepare(
+            'UPDATE provider_configs SET model_id = ? WHERE enabled = 1',
+          ).run('gemma2');
+          advanceAiConfigRevision(now + 200, db);
+          throw new Error('Stale rate limit', {
+            cause: new ProviderHttpError(
+              'Old provider rate limit',
+              429,
+              now + 600_000,
+            ),
+          });
+        }),
+      } as never);
+
+      const staleErrDigest = await getWeeklyDigestArticles({
+        now: now + 1_000,
+        windowDays: 7,
+      });
+      expect(staleErrDigest.aiGenerated).toBe(false);
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_digest'",
+          )
+          .get(),
+      ).toBeUndefined();
+      // Stale fallback must not overwrite weekly_digest_cache
+      const cachedAfterStaleErr = db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache'",
+        )
+        .pluck()
+        .get() as string | undefined;
+      expect(JSON.parse(cachedAfterStaleErr ?? '{}').raw?.headline).toBe(
+        'Loopback Headline',
+      );
+
+      // 3. Stale 200 OK after provider/model config switches mid-flight does not overwrite weekly_digest_cache, so next call invokes Provider B
+      clientSpy
+        .mockResolvedValueOnce({
+          completeChat: vi.fn(async () => {
+            db.prepare(
+              'UPDATE provider_configs SET model_id = ? WHERE enabled = 1',
+            ).run('mistral-nemo');
+            advanceAiConfigRevision(now + 300, db);
+            return makeBriefingJson('Stale Provider A Headline');
+          }),
+        } as never)
+        .mockResolvedValueOnce({
+          completeChat: vi.fn(async () =>
+            makeBriefingJson('Fresh Provider B Headline'),
+          ),
+        } as never);
+
+      const discardedStaleAi = await getWeeklyDigestArticles({
+        now: now + 2_000,
+        windowDays: 7,
+      });
+      expect(discardedStaleAi.aiGenerated).toBe(false);
+
+      const freshProviderBDigest = await getWeeklyDigestArticles({
+        now: now + 2_500,
+        windowDays: 7,
+      });
+      expect(freshProviderBDigest.cacheHit).toBe(false);
+      expect(freshProviderBDigest.aiGenerated).toBe(true);
+      expect(freshProviderBDigest.headline).toBe('Fresh Provider B Headline');
+    } finally {
       clientSpy.mockRestore();
     }
   });

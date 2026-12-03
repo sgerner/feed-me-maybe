@@ -1,3 +1,4 @@
+import dns from 'node:dns/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AiRefusalError,
@@ -22,6 +23,7 @@ const validAnalysis = {
 
 describe('AI provider network restrictions', () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -38,6 +40,62 @@ describe('AI provider network restrictions', () => {
       client.completeChat('System.', 'article text'),
     ).rejects.toMatchObject({ code: 'private_network' });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('allows keyed and keyless loopback endpoints only when allowLoopback is enabled and all DNS answers are loopback', async () => {
+    const observedHeaders: Headers[] = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      observedHeaders.push(new Headers(init?.headers));
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'Local ok.' } }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const keylessClient = createAiClient({
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      apiKey: '   ',
+      model: 'llama3.2',
+      allowLoopback: true,
+    });
+    await expect(
+      keylessClient.completeChat('System.', 'article text'),
+    ).resolves.toBe('Local ok.');
+    expect(observedHeaders[0]?.has('authorization')).toBe(false);
+
+    vi.spyOn(dns, 'lookup').mockResolvedValueOnce([
+      { address: '::1', family: 6 },
+    ] as never);
+    const keyedHttpsClient = createAiClient({
+      baseUrl: 'https://localhost:8443/v1',
+      apiKey: 'local-token',
+      model: 'llama3.2',
+      allowLoopback: true,
+    });
+    await expect(
+      keyedHttpsClient.completeChat('System.', 'article text'),
+    ).resolves.toBe('Local ok.');
+    expect(observedHeaders[1]?.get('authorization')).toBe('Bearer local-token');
+
+    // Rejects non-loopback private LAN IPs even when allowLoopback is true
+    const lanClient = createAiClient({
+      baseUrl: 'http://192.168.1.50:11434/v1',
+      apiKey: '',
+      model: 'llama3.2',
+      allowLoopback: true,
+    });
+    await expect(
+      lanClient.completeChat('System.', 'article text'),
+    ).rejects.toMatchObject({ code: 'private_network' });
+
+    // Rejects mixed loopback + public DNS answers for localhost
+    vi.spyOn(dns, 'lookup').mockResolvedValueOnce([
+      { address: '127.0.0.1', family: 4 },
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+    await expect(
+      keyedHttpsClient.completeChat('System.', 'article text'),
+    ).rejects.toMatchObject({ code: 'private_network' });
   });
 
   it('does not follow provider redirects with API credentials', async () => {

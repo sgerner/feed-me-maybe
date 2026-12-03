@@ -3,9 +3,11 @@ import dns from 'node:dns/promises';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  assertPublicNetworkUrl,
   createPinnedLookup,
   fetchPinned,
   fetchSafe,
+  isLoopbackUrl,
   isPrivateIpAddress,
   readResponseText,
   validatePublicUrl,
@@ -299,5 +301,250 @@ describe('safe server-side networking', () => {
 
     const response = await fetch(`http://127.0.0.1:${server.port}/health`);
     expect(await response.text()).toBe('loopback-ok');
+  });
+
+  it('recognizes loopback HTTP/HTTPS URLs while keeping validatePublicUrl and assertPublicNetworkUrl strict', async () => {
+    expect(isLoopbackUrl('http://localhost:11434/v1')).toBe(true);
+    expect(isLoopbackUrl('https://localhost:8443/v1')).toBe(true);
+    expect(isLoopbackUrl('http://127.0.0.1:8080/v1')).toBe(true);
+    expect(isLoopbackUrl('https://127.0.0.5:8443/v1')).toBe(true);
+    expect(isLoopbackUrl('http://[::1]:1234/v1')).toBe(true);
+    expect(isLoopbackUrl('https://[::1]/v1')).toBe(true);
+
+    expect(isLoopbackUrl('http://user:pass@localhost:11434/v1')).toBe(false);
+    expect(isLoopbackUrl('ftp://localhost:11434/v1')).toBe(false);
+    expect(isLoopbackUrl('http://sub.localhost:11434/v1')).toBe(false);
+    expect(isLoopbackUrl('http://10.0.0.5:11434/v1')).toBe(false);
+    expect(isLoopbackUrl('http://192.168.1.10:11434/v1')).toBe(false);
+    expect(isLoopbackUrl('https://api.openai.com/v1')).toBe(false);
+    expect(isLoopbackUrl('not-a-url')).toBe(false);
+
+    for (const loopbackTarget of [
+      'http://localhost:11434/v1',
+      'http://127.0.0.1:11434/v1',
+      'http://[::1]:11434/v1',
+    ]) {
+      expect(() => validatePublicUrl(loopbackTarget)).toThrow(
+        /private network/i,
+      );
+      await expect(
+        assertPublicNetworkUrl(loopbackTarget),
+      ).rejects.toMatchObject({ code: 'private_network' });
+    }
+  });
+
+  it('requires nonempty all-loopback DNS answers when allowLoopback is enabled for localhost and keeps public policy unchanged', async () => {
+    const server = await startLocalServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    activeServers.push(server.close);
+
+    // IPv4 and IPv6 loopback answers succeed when allowLoopback is enabled
+    const lookupSpy = vi
+      .spyOn(dns, 'lookup')
+      .mockResolvedValueOnce([{ address: '127.0.0.1', family: 4 }] as never);
+
+    const okLoopback = await fetchSafe(
+      `http://localhost:${server.port}/v1/models`,
+      {},
+      { allowLoopback: true },
+    );
+    expect(okLoopback.response.status).toBe(200);
+    await expect(okLoopback.response.json()).resolves.toEqual({ ok: true });
+
+    // Rejects empty, private non-loopback, mixed private, public, and mixed public DNS answers for localhost
+    for (const badAnswers of [
+      [],
+      [{ address: '10.0.0.5', family: 4 }],
+      [{ address: '169.254.169.254', family: 4 }],
+      [
+        { address: '127.0.0.1', family: 4 },
+        { address: '192.168.1.9', family: 4 },
+      ],
+      [{ address: '93.184.216.34', family: 4 }],
+      [
+        { address: '127.0.0.1', family: 4 },
+        { address: '93.184.216.34', family: 4 },
+      ],
+      [
+        { address: '::1', family: 6 },
+        { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+      ],
+    ]) {
+      lookupSpy.mockResolvedValueOnce(badAnswers as never);
+      await expect(
+        fetchSafe(
+          `http://localhost:${server.port}/v1/models`,
+          {},
+          { allowLoopback: true },
+        ),
+      ).rejects.toMatchObject({ code: 'private_network' });
+    }
+
+    // Rejects non-localhost hostname resolving to loopback even when allowLoopback is true
+    lookupSpy.mockResolvedValueOnce([
+      { address: '127.0.0.1', family: 4 },
+    ] as never);
+    await expect(
+      fetchSafe(
+        `https://rebind.example:${server.port}/v1/models`,
+        {},
+        { allowLoopback: true },
+      ),
+    ).rejects.toMatchObject({ code: 'private_network' });
+
+    // Ordinary public endpoint policy remains unchanged
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(Response.json({ choices: [] }, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    lookupSpy.mockResolvedValueOnce([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+    const okPublic = await fetchSafe('https://public.example/v1/models');
+    expect(okPublic.response.status).toBe(200);
+    await okPublic.response.body?.cancel();
+
+    lookupSpy.mockResolvedValueOnce([
+      { address: '127.0.0.1', family: 4 },
+    ] as never);
+    await expect(
+      fetchSafe('https://public.example/v1/models'),
+    ).rejects.toMatchObject({ code: 'private_network' });
+  });
+
+  it('keeps loopback strictly opt-in for AI requests while blocking feeds, previews, crawls, archives, webhooks, and ranking callers', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getConfiguredAiClient } = await import('#lib/server/ai/runtime.ts');
+    const { processJevArticle } = await import('#lib/server/ai/jev.ts');
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { fetchArchivedArticle, fetchPublisherArticle } =
+      await import('#lib/server/archive.ts');
+    const { validatePublicUrlWithDns } =
+      await import('#lib/server/webhooks.ts');
+    const { POST: previewFeedPost } =
+      await import('../../routes/api/feeds/preview/+server');
+
+    const prevAppSecret = process.env.APP_SECRET;
+    const prevTypesafeUrl = process.env.TYPESAFE_API_URL;
+    const prevTypesafeKey = process.env.TYPESAFE_API_KEY;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    const hitPaths: string[] = [];
+    const server = await startLocalServer((req, res) => {
+      hitPaths.push(req.url ?? '');
+      if (req.url?.endsWith('/chat/completions')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { content: 'ai-ok' } }],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/rss+xml' });
+      res.end(
+        '<rss><channel><title>Should never be read</title></channel></rss>',
+      );
+    });
+    activeServers.push(server.close);
+
+    const testDb = createTestDb('feed-me-maybe-loopback-scope-');
+    try {
+      const now = Date.now();
+      const emptyCreds = encrypt(JSON.stringify({}));
+      testDb.db
+        .prepare(
+          `INSERT INTO provider_configs
+           (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+           VALUES ('loopback-ai', 'ollama', 'llama3.2', ?, ?, ?, 1, ?, ?)`,
+        )
+        .run(
+          emptyCreds.encrypted,
+          emptyCreds.nonce,
+          `http://127.0.0.1:${server.port}/v1`,
+          now,
+          now,
+        );
+
+      // 1. Configured AI client with loopback custom_base_url CAN reach loopback server
+      const aiClient = await getConfiguredAiClient();
+      expect(aiClient).not.toBeNull();
+      await expect(aiClient!.completeChat('sys', 'hello')).resolves.toBe(
+        'ai-ok',
+      );
+      expect(hitPaths).toEqual(['/v1/chat/completions']);
+
+      // 2. Non-AI callers MUST reject loopback URLs without touching the loopback server
+      const loopbackBase = `http://127.0.0.1:${server.port}`;
+      const localhostBase = `http://localhost:${server.port}`;
+
+      const feedResult = await fetchFeed(`${loopbackBase}/feed.xml`);
+      expect(feedResult.success).toBe(false);
+      expect(feedResult.errorCode).toBe('private_network');
+
+      const previewRes = await previewFeedPost({
+        request: new Request('http://localhost/api/feeds/preview', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url: `${localhostBase}/feed.xml` }),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as never);
+      expect(previewRes.status).toBe(400);
+
+      await expect(
+        fetchPublisherArticle(`${loopbackBase}/article`, 'Story'),
+      ).resolves.toBeNull();
+      await expect(
+        fetchArchivedArticle(`${localhostBase}/article`, 'Story'),
+      ).resolves.toBeNull();
+
+      await expect(
+        validatePublicUrlWithDns(`${loopbackBase}/webhook`),
+      ).rejects.toMatchObject({ code: 'private_network' });
+      await expect(
+        validatePublicUrlWithDns(`http://[::1]:${server.port}/webhook`),
+      ).rejects.toMatchObject({ code: 'private_network' });
+
+      // Ranking provider (Jev/SystemOne) must also reject loopback endpoint
+      process.env.TYPESAFE_API_URL = `${loopbackBase}/v1/systemone`;
+      process.env.TYPESAFE_API_KEY = 'ts-test-key';
+      testDb.db
+        .prepare(
+          'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+        )
+        .run('f-rank', 'https://example.com/rss', now, now);
+      testDb.db
+        .prepare(
+          'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          'a-rank',
+          'f-rank',
+          'https://example.com/1',
+          'Ranking Story',
+          'Body text for ranking.',
+          now,
+          now,
+          now,
+        );
+      await expect(processJevArticle('a-rank')).rejects.toMatchObject({
+        cause: { code: 'private_network' },
+      });
+
+      // Only the initial AI request ever hit the loopback server
+      expect(hitPaths).toEqual(['/v1/chat/completions']);
+    } finally {
+      testDb.cleanup();
+      if (prevAppSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevAppSecret;
+      if (prevTypesafeUrl === undefined) delete process.env.TYPESAFE_API_URL;
+      else process.env.TYPESAFE_API_URL = prevTypesafeUrl;
+      if (prevTypesafeKey === undefined) delete process.env.TYPESAFE_API_KEY;
+      else process.env.TYPESAFE_API_KEY = prevTypesafeKey;
+    }
   });
 });

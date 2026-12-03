@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
+import { getAiConfigRevision } from './config-revision';
 import { getConfiguredAiClient, isAiProcessingConfigured } from './runtime';
 import type { ArticleScore } from './types';
 import {
@@ -26,6 +27,7 @@ const MAX_PROMPT_SNAPSHOTS = 2000;
 
 type PromptSnapshotEntry = {
   db: ReturnType<typeof getDb>;
+  revision: number;
   promptInput: NormalizedArticlePromptInput;
   rankingInput: NormalizedArticleRankingInput;
 };
@@ -238,6 +240,7 @@ function findReusableAnalysis(
   articleId: string,
   article: ArticleAnalysisRow,
   currentPromptInput: NormalizedArticlePromptInput,
+  startedRevision: number,
 ): ReusableAnalysisMatch | null {
   const db = getDb();
 
@@ -269,7 +272,8 @@ function findReusableAnalysis(
 
   if (selfCached) {
     const priorSnapshot = analyzedPromptSnapshots.get(articleId);
-    const hasValidSnapshot = priorSnapshot?.db === db;
+    const hasValidSnapshot =
+      priorSnapshot?.db === db && priorSnapshot.revision === startedRevision;
     const canSelfReuse = hasValidSnapshot
       ? areNormalizedPromptInputsEqual(
           priorSnapshot.promptInput,
@@ -350,6 +354,7 @@ export async function processArticle(
   const db = getDb();
 
   if (!isAiProcessingConfigured()) return;
+  const startedRevision = getAiConfigRevision(db);
 
   const selectArticle = db.prepare(
     `
@@ -397,6 +402,7 @@ export async function processArticle(
     articleId,
     article,
     currentPromptInput,
+    startedRevision,
   );
   if (reusableMatch && hasMeaningfulAnalysis(reusableMatch.analysis)) {
     analysis = reusableMatch.analysis;
@@ -407,11 +413,20 @@ export async function processArticle(
     try {
       const client = await getConfiguredAiClient();
       if (!client) {
+        if (
+          !isAiProcessingConfigured() ||
+          getAiConfigRevision(db) !== startedRevision
+        ) {
+          return;
+        }
         markAnalysisFailed(
           articleId,
           'skipped',
           'AI provider configuration is incomplete',
         );
+        return;
+      }
+      if (getAiConfigRevision(db) !== startedRevision) {
         return;
       }
       const input = {
@@ -434,6 +449,12 @@ export async function processArticle(
         analysis = await client.analyzeArticle(input);
       }
     } catch (error) {
+      if (
+        !isAiProcessingConfigured() ||
+        getAiConfigRevision(db) !== startedRevision
+      ) {
+        return;
+      }
       const message = truncateError(error);
       markAnalysisFailed(articleId, 'failed', message);
       throw new Error(`AI analysis failed for ${articleId}: ${message}`, {
@@ -443,6 +464,12 @@ export async function processArticle(
   }
 
   if (!hasMeaningfulAnalysis(analysis)) {
+    if (
+      !isAiProcessingConfigured() ||
+      getAiConfigRevision(db) !== startedRevision
+    ) {
+      return;
+    }
     const message = 'AI provider returned no usable article analysis';
     markAnalysisFailed(articleId, 'failed', message);
     throw new Error(`AI analysis failed for ${articleId}: ${message}`);
@@ -470,7 +497,12 @@ export async function processArticle(
 
   const committed = db
     .transaction(() => {
-      if (!isAiProcessingConfigured()) return false;
+      if (
+        !isAiProcessingConfigured() ||
+        getAiConfigRevision(db) !== startedRevision
+      ) {
+        return false;
+      }
       const current = selectArticle.get(articleId) as
         ArticleAnalysisRow | undefined;
       if (!current || shouldSkipArticleAnalysis(current)) return false;
@@ -581,6 +613,7 @@ export async function processArticle(
       analyzedPromptSnapshots.delete(articleId);
       analyzedPromptSnapshots.set(articleId, {
         db,
+        revision: startedRevision,
         promptInput: currentPromptInput,
         rankingInput: nextRankingInput,
       });

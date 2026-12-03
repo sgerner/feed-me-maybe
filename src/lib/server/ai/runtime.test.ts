@@ -11,8 +11,8 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
-vi.mock('./models-dev', () => ({
-  getProvider: vi.fn(async (id: string) => {
+const { defaultGetProvider } = vi.hoisted(() => ({
+  defaultGetProvider: async (id: string) => {
     if (id === 'openai') {
       return {
         id: 'openai',
@@ -49,8 +49,21 @@ vi.mock('./models-dev', () => ({
         models: [{ id: 'abliteration-model', temperature: true }],
       };
     }
+    if (id === 'multi-key-provider') {
+      return {
+        id: 'multi-key-provider',
+        name: 'Multi Key Provider',
+        baseUrl: 'https://api.multi.example/v1',
+        requiredEnvVars: ['ORG_ID', 'PRIMARY_API_KEY', 'BACKUP_TOKEN'],
+        models: [{ id: 'multi-model', temperature: true }],
+      };
+    }
     return undefined;
-  }),
+  },
+}));
+
+vi.mock('./models-dev', () => ({
+  getProvider: vi.fn(defaultGetProvider),
 }));
 
 describe('AI runtime configuration', () => {
@@ -62,11 +75,15 @@ describe('AI runtime configuration', () => {
     testDb = createTestDb('feed-me-maybe-ai-runtime-');
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
     testDb.reset();
     testDb.db
-      .prepare("DELETE FROM app_settings WHERE key = 'ai_enabled'")
+      .prepare(
+        "DELETE FROM app_settings WHERE key IN ('ai_enabled', 'ai_config_revision')",
+      )
       .run();
+    const { getProvider } = await import('./models-dev');
+    vi.mocked(getProvider).mockImplementation(defaultGetProvider as never);
     vi.spyOn(dns, 'lookup').mockResolvedValue([
       { address: '93.184.216.34', family: 4 },
     ] as never);
@@ -259,5 +276,111 @@ describe('AI runtime configuration', () => {
       'https://proxy.example.com/v1/chat/completions',
     ]);
     expect(authHeaders).toEqual(['Bearer sk-custom-endpoint-key']);
+  });
+
+  it('resolves canonical rotated bearer credentials while preserving non-secret env vars', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('./crypto');
+    const { decryptProviderCredentials, mergeProviderCredentials } =
+      await import('./credentials');
+    const { getConfiguredAiClient } = await import('./runtime');
+    const db = getDb();
+    const now = Date.now();
+
+    const initialMerged = mergeProviderCredentials(
+      { apiKey: 'legacy-key', PRIMARY_API_KEY: 'old-primary', ORG_ID: 'org-1' },
+      { BACKUP_TOKEN: 'rotated-backup-token' },
+      ['ORG_ID', 'PRIMARY_API_KEY', 'BACKUP_TOKEN'],
+    );
+    expect(initialMerged).toEqual({
+      ORG_ID: 'org-1',
+      BACKUP_TOKEN: 'rotated-backup-token',
+    });
+
+    const creds = encrypt(JSON.stringify(initialMerged));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?)',
+    ).run(
+      'cfg-multi',
+      'multi-key-provider',
+      'multi-model',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+
+    expect(decryptProviderCredentials(creds.encrypted, creds.nonce)).toEqual({
+      ORG_ID: 'org-1',
+      BACKUP_TOKEN: 'rotated-backup-token',
+    });
+
+    const authHeaders: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: unknown, init?: RequestInit) => {
+        authHeaders.push(new Headers(init?.headers).get('authorization') ?? '');
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+        });
+      }),
+    );
+
+    const client = await getConfiguredAiClient();
+    expect(client).not.toBeNull();
+    await client!.completeChat('sys', 'user');
+    expect(authHeaders).toEqual(['Bearer rotated-backup-token']);
+  });
+
+  it('builds keyless and keyed clients for loopback custom_base_url while rejecting keyless public endpoints', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('./crypto');
+    const { getConfiguredAiClient, isAiProcessingConfigured } =
+      await import('./runtime');
+    const db = getDb();
+    const now = Date.now();
+
+    const emptyCreds = encrypt(JSON.stringify({}));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'cfg-loopback',
+      'openai',
+      'llama3.2:latest',
+      emptyCreds.encrypted,
+      emptyCreds.nonce,
+      'http://127.0.0.1:11434/v1',
+      now,
+      now,
+    );
+
+    expect(isAiProcessingConfigured()).toBe(true);
+
+    const observedAuth: Array<string | null> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: unknown, init?: RequestInit) => {
+        observedAuth.push(new Headers(init?.headers).get('authorization'));
+        return Response.json({
+          choices: [
+            { finish_reason: 'stop', message: { content: 'local-summary' } },
+          ],
+        });
+      }),
+    );
+
+    const keylessClient = await getConfiguredAiClient();
+    expect(keylessClient).not.toBeNull();
+    await expect(keylessClient!.completeChat('sys', 'user')).resolves.toBe(
+      'local-summary',
+    );
+    expect(observedAuth).toEqual([null]);
+
+    // Switching custom_base_url to a public HTTPS endpoint without credentials disables AI processing
+    db.prepare(
+      'UPDATE provider_configs SET custom_base_url = ? WHERE id = ?',
+    ).run('https://proxy.example.com/v1', 'cfg-loopback');
+    expect(isAiProcessingConfigured()).toBe(false);
+    await expect(getConfiguredAiClient()).resolves.toBeNull();
   });
 });
