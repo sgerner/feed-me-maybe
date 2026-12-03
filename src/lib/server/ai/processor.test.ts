@@ -1503,13 +1503,12 @@ describe('article enrichment', () => {
       title: 'Short Item',
       content: 'Short teaser under 100 chars',
     });
-    expect(urlOnlyQuery).not.toBeNull();
-    expect(urlOnlyQuery!.sql).toContain('AND a.url = ?');
-    expect(urlOnlyQuery!.sql).not.toContain('UNION ALL');
-    expect(urlOnlyQuery!.sql).not.toContain('strip_html');
-    expect(urlOnlyQuery!.params).toEqual([
-      'target-art',
+    expect(urlOnlyQuery.sql).toContain('WHERE a.url = ?');
+    expect(urlOnlyQuery.sql).not.toContain('UNION ALL');
+    expect(urlOnlyQuery.sql).not.toContain('strip_html');
+    expect(urlOnlyQuery.params).toEqual([
       'https://shared.example/post',
+      'target-art',
     ]);
 
     const contentOnlyQuery = buildReusableAnalysisQuery('content-only-art', {
@@ -1517,24 +1516,22 @@ describe('article enrichment', () => {
       title: 'Long Item',
       content: 'x'.repeat(120),
     });
-    expect(contentOnlyQuery).not.toBeNull();
-    expect(contentOnlyQuery!.sql).not.toContain('AND a.url = ?');
-    expect(contentOnlyQuery!.sql).not.toContain('UNION ALL');
-    expect(contentOnlyQuery!.sql).toContain('strip_html(a.title)');
-    expect(contentOnlyQuery!.params).toEqual(['content-only-art', 'Long Item']);
+    expect(contentOnlyQuery.sql).not.toContain('WHERE a.url = ?');
+    expect(contentOnlyQuery.sql).not.toContain('UNION ALL');
+    expect(contentOnlyQuery.sql).toContain('strip_html(a.title)');
+    expect(contentOnlyQuery.params).toEqual(['Long Item', 'content-only-art']);
 
     const unionQuery = buildReusableAnalysisQuery('both-art', {
       url: 'https://shared.example/both',
       title: 'Both Item',
       content: 'x'.repeat(120),
     });
-    expect(unionQuery).not.toBeNull();
-    expect(unionQuery!.sql).toContain('UNION ALL');
-    expect(unionQuery!.params).toEqual([
-      'both-art',
+    expect(unionQuery.sql).toContain('UNION ALL');
+    expect(unionQuery.params).toEqual([
       'https://shared.example/both',
       'both-art',
       'Both Item',
+      'both-art',
     ]);
 
     expect(
@@ -1543,7 +1540,7 @@ describe('article enrichment', () => {
         title: 'Short',
         content: 'Too short for content match',
       }),
-    ).toBeNull();
+    ).toEqual({ sql: '', params: [] });
 
     insertTestFeed(db, {
       id: 'feed-scope-a',
@@ -1638,7 +1635,7 @@ describe('article enrichment', () => {
     await processArticle('scoped-art-1');
     expect(calls).toEqual(['openai:gpt-4o-mini:', 'openai:gpt-4.1:']);
 
-    // Switching customBaseUrl also isolates cache reuse
+    // Switching customBaseUrl also isolates cache reuse, while trailing slashes match the same normalized scope
     activeScope = {
       providerId: 'openai',
       modelId: 'gpt-4.1',
@@ -1650,5 +1647,63 @@ describe('article enrichment', () => {
       'openai:gpt-4.1:',
       'openai:gpt-4.1:http://127.0.0.1:11434/v1',
     ]);
+
+    activeScope = {
+      providerId: 'openai',
+      modelId: 'gpt-4.1',
+      customBaseUrl: 'http://127.0.0.1:11434/v1/',
+    };
+    await processArticle('scoped-art-same-model');
+    expect(calls).toHaveLength(3);
+
+    // When #92's v22 indexes & scope columns are present, buildReusableAnalysisQuery switches to indexed CROSS JOIN with zero table SCANs
+    db.exec(`
+      CREATE INDEX idx_articles_url ON articles(url);
+      ALTER TABLE articles ADD COLUMN normalized_title TEXT GENERATED ALWAYS AS (LOWER(SUBSTR(strip_html(title), 1, 239))) VIRTUAL;
+      CREATE INDEX idx_articles_normalized_title ON articles(normalized_title);
+      ALTER TABLE article_ai_metadata ADD COLUMN provider_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE article_ai_metadata ADD COLUMN model_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE article_ai_metadata ADD COLUMN custom_base_url TEXT NOT NULL DEFAULT '';
+    `);
+
+    const v22UnionQuery = buildReusableAnalysisQuery(
+      'probe-id',
+      {
+        url: 'https://shared.example/scoped-story',
+        title: 'Scoped Story',
+        content: 'x'.repeat(120),
+      },
+      {
+        providerId: 'openai',
+        modelId: 'gpt-4.1',
+        customBaseUrl: 'http://127.0.0.1:11434/v1///',
+      },
+    );
+    expect(v22UnionQuery.params).toEqual([
+      'https://shared.example/scoped-story',
+      'probe-id',
+      'openai',
+      'gpt-4.1',
+      'http://127.0.0.1:11434/v1',
+      'Scoped Story',
+      'probe-id',
+      'openai',
+      'gpt-4.1',
+      'http://127.0.0.1:11434/v1',
+    ]);
+    const v22Plan = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${v22UnionQuery.sql}`)
+        .all(...v22UnionQuery.params) as Array<{ detail: string }>
+    ).map((row) => row.detail);
+    expect(
+      v22Plan.some((d) => d.includes('SEARCH a USING INDEX idx_articles_url')),
+    ).toBe(true);
+    expect(
+      v22Plan.some((d) =>
+        d.includes('SEARCH a USING INDEX idx_articles_normalized_title'),
+      ),
+    ).toBe(true);
+    expect(v22Plan.some((d) => d.startsWith('SCAN '))).toBe(false);
   });
 });

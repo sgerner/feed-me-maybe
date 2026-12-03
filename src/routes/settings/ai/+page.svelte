@@ -476,6 +476,7 @@
       envConfig = {};
       savedProviderId = '';
       savedProviderHasCredential = false;
+      savedProviders = [];
       hasSavedCredential = false;
       searchQuery = '';
       activeModelIndex = -1;

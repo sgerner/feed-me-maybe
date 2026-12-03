@@ -69,6 +69,20 @@ describe('AI provider network restrictions', () => {
     expect(observedHeaders[0]?.has('authorization')).toBe(false);
 
     vi.spyOn(dns, 'lookup').mockResolvedValueOnce([
+      { address: '127.0.0.1', family: 4 },
+    ] as never);
+    const keylessHttpsClient = createAiClient({
+      baseUrl: 'https://localhost:8443/v1',
+      apiKey: '',
+      model: 'qwen2.5:7b',
+      allowLoopback: true,
+    });
+    await expect(
+      keylessHttpsClient.completeChat('System.', 'article text'),
+    ).resolves.toBe('Local ok.');
+    expect(observedHeaders[1]?.has('authorization')).toBe(false);
+
+    vi.spyOn(dns, 'lookup').mockResolvedValueOnce([
       { address: '::1', family: 6 },
     ] as never);
     const keyedHttpsClient = createAiClient({
@@ -80,7 +94,7 @@ describe('AI provider network restrictions', () => {
     await expect(
       keyedHttpsClient.completeChat('System.', 'article text'),
     ).resolves.toBe('Local ok.');
-    expect(observedHeaders[1]?.get('authorization')).toBe('Bearer local-token');
+    expect(observedHeaders[2]?.get('authorization')).toBe('Bearer local-token');
 
     // Rejects non-loopback private LAN IPs even when allowLoopback is true
     const lanClient = createAiClient({
@@ -1027,5 +1041,100 @@ describe('AI provider network restrictions', () => {
       .catch((caught) => caught);
     expect(retryAfterFieldErr).toBeInstanceOf(ProviderHttpError);
     expect(retryAfterFieldErr.retryAt).toBe(fixedNow + 90_000);
+  });
+
+  it('requires a nonempty all-loopback DNS answer set for localhost AI endpoints while keeping ordinary public endpoint policy unchanged', async () => {
+    const lookupSpy = vi.spyOn(dns, 'lookup');
+    const fetchMock = vi.fn(async () =>
+      Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'AI ok.' } }],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const localhostAi = createAiClient({
+      baseUrl: 'http://localhost:11434/v1',
+      apiKey: '',
+      model: 'llama3.2:3b',
+      allowLoopback: true,
+    });
+
+    // Empty, public-only, and mixed [loopback, public] / [public, loopback] DNS answers must reject before fetch runs.
+    for (const rejectedAnswers of [
+      [],
+      [{ address: '93.184.216.34', family: 4 }],
+      [
+        { address: '127.0.0.1', family: 4 },
+        { address: '93.184.216.34', family: 4 },
+      ],
+      [
+        { address: '93.184.216.34', family: 4 },
+        { address: '127.0.0.1', family: 4 },
+      ],
+      [
+        { address: '::1', family: 6 },
+        { address: '2606:4700:4700::1111', family: 6 },
+      ],
+    ]) {
+      lookupSpy.mockResolvedValueOnce(rejectedAnswers as never);
+      await expect(
+        localhostAi.completeChat('Sys', 'Hello'),
+      ).rejects.toMatchObject({
+        code: 'private_network',
+      });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Nonempty dual-stack all-loopback DNS answer set succeeds.
+    lookupSpy.mockResolvedValueOnce([
+      { address: '127.0.0.1', family: 4 },
+      { address: '::1', family: 6 },
+    ] as never);
+    await expect(localhostAi.completeChat('Sys', 'Hello')).resolves.toBe(
+      'AI ok.',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Ordinary public AI endpoints (default allowLoopback omitted) keep standard public policy:
+    // multi-A public DNS succeeds, while localhost, empty, loopback, and mixed [public, loopback] DNS answers reject.
+    const defaultClientOnLocalhost = createAiClient({
+      baseUrl: 'http://localhost:11434/v1',
+      apiKey: 'sk-public',
+      model: 'gpt-4o-mini',
+    });
+    await expect(
+      defaultClientOnLocalhost.completeChat('Sys', 'Hello'),
+    ).rejects.toMatchObject({
+      code: 'private_network',
+    });
+
+    const publicAi = createAiClient({
+      baseUrl: 'https://api.public-ai.example/v1',
+      apiKey: 'sk-public',
+      model: 'gpt-4o-mini',
+    });
+    lookupSpy.mockResolvedValueOnce([
+      { address: '93.184.216.34', family: 4 },
+      { address: '1.1.1.1', family: 4 },
+    ] as never);
+    await expect(publicAi.completeChat('Sys', 'Hello')).resolves.toBe('AI ok.');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    for (const badPublicAnswers of [
+      [],
+      [{ address: '127.0.0.1', family: 4 }],
+      [
+        { address: '93.184.216.34', family: 4 },
+        { address: '127.0.0.1', family: 4 },
+      ],
+    ]) {
+      lookupSpy.mockResolvedValueOnce(badPublicAnswers as never);
+      await expect(publicAi.completeChat('Sys', 'Hello')).rejects.toMatchObject(
+        {
+          code: 'private_network',
+        },
+      );
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

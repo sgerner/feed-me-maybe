@@ -356,11 +356,20 @@ describe('AI runtime configuration', () => {
 
     expect(isAiProcessingConfigured()).toBe(true);
 
-    const observedAuth: Array<string | null> = [];
+    const dns = await import('node:dns/promises');
+    const { getProvider } = await import('./models-dev');
+    const lookupSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '127.0.0.1', family: 4 }] as never);
+
+    const seenCalls: Array<{ url: string; auth: string | null }> = [];
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (_url: unknown, init?: RequestInit) => {
-        observedAuth.push(new Headers(init?.headers).get('authorization'));
+      vi.fn(async (input: unknown, init?: RequestInit) => {
+        seenCalls.push({
+          url: String(input),
+          auth: new Headers(init?.headers).get('authorization'),
+        });
         return Response.json({
           choices: [
             { finish_reason: 'stop', message: { content: 'local-summary' } },
@@ -374,12 +383,86 @@ describe('AI runtime configuration', () => {
     await expect(keylessClient!.completeChat('sys', 'user')).resolves.toBe(
       'local-summary',
     );
-    expect(observedAuth).toEqual([null]);
+
+    // Keyless HTTPS localhost is also supported
+    db.prepare(
+      'UPDATE provider_configs SET custom_base_url = ? WHERE id = ?',
+    ).run('https://localhost:8443/v1', 'cfg-loopback');
+    expect(isAiProcessingConfigured()).toBe(true);
+    const keylessHttpsClient = await getConfiguredAiClient();
+    expect(keylessHttpsClient).not.toBeNull();
+    await expect(keylessHttpsClient!.completeChat('sys', 'user')).resolves.toBe(
+      'local-summary',
+    );
+
+    // Keyed loopback sends Bearer token
+    const keyedCreds = encrypt(
+      JSON.stringify({ OPENAI_API_KEY: 'local-secret' }),
+    );
+    db.prepare(
+      'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ? WHERE id = ?',
+    ).run(keyedCreds.encrypted, keyedCreds.nonce, 'cfg-loopback');
+    const keyedLoopbackClient = await getConfiguredAiClient();
+    await expect(
+      keyedLoopbackClient!.completeChat('sys', 'user'),
+    ).resolves.toBe('local-summary');
+
+    expect(seenCalls).toEqual([
+      { url: 'http://127.0.0.1:11434/v1/chat/completions', auth: null },
+      { url: 'https://localhost:8443/v1/chat/completions', auth: null },
+      {
+        url: 'https://localhost:8443/v1/chat/completions',
+        auth: 'Bearer local-secret',
+      },
+    ]);
+
+    // Configured localhost AI endpoints reject empty, public, and mixed DNS answer sets before sending requests
+    for (const rejectedAnswers of [
+      [],
+      [{ address: '93.184.216.34', family: 4 }],
+      [
+        { address: '127.0.0.1', family: 4 },
+        { address: '93.184.216.34', family: 4 },
+      ],
+      [
+        { address: '93.184.216.34', family: 4 },
+        { address: '127.0.0.1', family: 4 },
+      ],
+    ]) {
+      lookupSpy.mockResolvedValueOnce(rejectedAnswers as never);
+      await expect(
+        keyedLoopbackClient!.completeChat('sys', 'user'),
+      ).rejects.toMatchObject({ code: 'private_network' });
+    }
+    expect(seenCalls).toHaveLength(3);
+
+    // Without an explicit custom_base_url, catalog baseUrls never receive allowLoopback
+    vi.mocked(getProvider).mockResolvedValue({
+      id: 'openai',
+      name: 'OpenAI',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      requiredEnvVars: ['OPENAI_API_KEY'],
+      models: [{ id: 'gpt-active', temperature: true }],
+    } as never);
+    db.prepare(
+      'UPDATE provider_configs SET custom_base_url = NULL WHERE id = ?',
+    ).run('cfg-loopback');
+    const catalogLoopbackClient = await getConfiguredAiClient();
+    expect(catalogLoopbackClient).not.toBeNull();
+    await expect(
+      catalogLoopbackClient!.completeChat('sys', 'user'),
+    ).rejects.toMatchObject({ code: 'private_network' });
+    expect(seenCalls).toHaveLength(3);
 
     // Switching custom_base_url to a public HTTPS endpoint without credentials disables AI processing
     db.prepare(
-      'UPDATE provider_configs SET custom_base_url = ? WHERE id = ?',
-    ).run('https://proxy.example.com/v1', 'cfg-loopback');
+      'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, custom_base_url = ? WHERE id = ?',
+    ).run(
+      emptyCreds.encrypted,
+      emptyCreds.nonce,
+      'https://proxy.example.com/v1',
+      'cfg-loopback',
+    );
     expect(isAiProcessingConfigured()).toBe(false);
     await expect(getConfiguredAiClient()).resolves.toBeNull();
   });
@@ -406,16 +489,26 @@ describe('AI runtime configuration', () => {
       ' gpt-4o-mini ',
       creds.encrypted,
       creds.nonce,
-      ' https://gateway.example/v1 ',
+      ' https://gateway.example/v1/// ',
       now,
       now,
     );
 
-    expect(getConfiguredAiModelScope(db)).toEqual({
+    const initialScope = getConfiguredAiModelScope(db);
+    expect(initialScope).toEqual({
       providerId: 'openai',
       modelId: 'gpt-4o-mini',
       customBaseUrl: 'https://gateway.example/v1',
     });
+
+    // Credential rotation does not alter the normalized model scope
+    const rotatedCreds = encrypt(
+      JSON.stringify({ OPENAI_API_KEY: 'sk-rotated' }),
+    );
+    db.prepare(
+      'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, updated_at = ? WHERE id = ?',
+    ).run(rotatedCreds.encrypted, rotatedCreds.nonce, now + 1000, 'cfg-scope');
+    expect(getConfiguredAiModelScope(db)).toEqual(initialScope);
 
     db.prepare(
       "INSERT INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",

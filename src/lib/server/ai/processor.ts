@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
 import { getAiConfigRevision } from './config-revision';
 import {
@@ -19,7 +20,6 @@ import {
   getConfiguredAiClient,
   getConfiguredAiModelScope,
   isAiProcessingConfigured,
-  type AiModelScope,
 } from './runtime';
 import type { ArticleScore } from './types';
 import {
@@ -82,7 +82,11 @@ type CachedAiMetadataRow = {
   explanation: string | null;
 };
 
-export type AiCacheModelScope = AiModelScope;
+export type AiCacheModelScope = {
+  providerId?: string | null;
+  modelId?: string | null;
+  customBaseUrl?: string | null;
+};
 
 export type ProcessArticleTelemetry = {
   model?: string;
@@ -232,29 +236,105 @@ type ReusableAnalysisMatch = {
   prevRankingHash?: string;
 };
 
-const REUSABLE_SELECT_COLUMNS = `
-  SELECT a.id AS candidate_article_id,
-         a.feed_id, a.guid,
-         a.title AS article_title,
-         a.author AS article_author,
-         a.categories AS article_categories,
-         a.summary AS article_summary,
-         a.content AS article_content,
-         am.id AS meta_id,
-         am.created_at AS meta_created_at,
-         am.processed_at AS cached_processed_at,
-         am.created_at AS cached_created_at,
-         am.summary, am.topics, am.entities, am.content_type,
-         am.ai_relevance_score, am.novelty_score, am.quality_score,
-         am.likely_user_interest, am.signals, am.explanation
-  FROM article_ai_metadata am
-  JOIN articles a ON a.id = am.article_id
+const REUSABLE_CANDIDATE_COLUMNS = `
+  a.id AS candidate_article_id,
+  a.feed_id, a.guid,
+  a.title AS article_title,
+  a.author AS article_author,
+  a.categories AS article_categories,
+  a.summary AS article_summary,
+  a.content AS article_content,
+  am.id AS meta_id,
+  am.created_at AS meta_created_at,
+  am.processed_at AS cached_processed_at,
+  am.created_at AS cached_created_at,
+  am.summary, am.topics, am.entities, am.content_type,
+  am.ai_relevance_score, am.novelty_score, am.quality_score,
+  am.likely_user_interest, am.signals, am.explanation
 `;
+
+type ReusableCacheSchemaCapabilities = {
+  schemaVersion: number;
+  hasUrlIndex: boolean;
+  hasNormalizedTitleIndex: boolean;
+  hasMetadataScopeColumns: boolean;
+};
+
+const schemaCapabilitiesCache = new WeakMap<
+  Database.Database,
+  ReusableCacheSchemaCapabilities
+>();
+
+function getReusableCacheSchemaCapabilities(): Omit<
+  ReusableCacheSchemaCapabilities,
+  'schemaVersion'
+> {
+  try {
+    const db = getDb();
+    const schemaVersion = Number(
+      db.pragma('schema_version', { simple: true }) ?? 0,
+    );
+    const cached = schemaCapabilitiesCache.get(db);
+    if (cached && cached.schemaVersion === schemaVersion) {
+      return cached;
+    }
+
+    const articleIndexes = db.pragma('index_list(articles)') as Array<{
+      name?: string;
+    }>;
+    const indexNames = new Set(
+      articleIndexes.map((idx) => String(idx.name ?? '')),
+    );
+    const articleCols = db.pragma('table_xinfo(articles)') as Array<{
+      name?: string;
+    }>;
+    const hasNormalizedTitleCol = articleCols.some(
+      (col) => col.name === 'normalized_title',
+    );
+    const metaCols = db.pragma('table_info(article_ai_metadata)') as Array<{
+      name?: string;
+    }>;
+    const metaColNames = new Set(metaCols.map((col) => String(col.name ?? '')));
+
+    const resolved: ReusableCacheSchemaCapabilities = {
+      schemaVersion,
+      hasUrlIndex: indexNames.has('idx_articles_url'),
+      hasNormalizedTitleIndex:
+        hasNormalizedTitleCol &&
+        indexNames.has('idx_articles_normalized_title'),
+      hasMetadataScopeColumns:
+        metaColNames.has('provider_id') &&
+        metaColNames.has('model_id') &&
+        metaColNames.has('custom_base_url'),
+    };
+    schemaCapabilitiesCache.set(db, resolved);
+    return resolved;
+  } catch {
+    return {
+      hasUrlIndex: false,
+      hasNormalizedTitleIndex: false,
+      hasMetadataScopeColumns: false,
+    };
+  }
+}
+
+function normalizeCacheModelScope(scope?: AiCacheModelScope): {
+  providerId: string;
+  modelId: string;
+  customBaseUrl: string;
+} {
+  return {
+    providerId: (scope?.providerId ?? '').trim(),
+    modelId: (scope?.modelId ?? '').trim(),
+    customBaseUrl: (scope?.customBaseUrl ?? '').trim().replace(/\/+$/, ''),
+  };
+}
 
 export function buildReusableAnalysisQuery(
   articleId: string,
   article: Pick<ArticleAnalysisRow, 'url' | 'title' | 'content'>,
-): { sql: string; params: Array<string | number> } | null {
+  scope?: AiCacheModelScope,
+): { sql: string; params: string[] } {
   const strippedTitle = stripHtml(article.title || '');
   const strippedContent = stripHtml(article.content || '');
   const hasContentMatch = strippedContent.length > 100;
@@ -262,53 +342,95 @@ export function buildReusableAnalysisQuery(
   const hasUrlMatch = articleUrl.length > 0;
 
   if (!hasUrlMatch && !hasContentMatch) {
-    return null;
+    return { sql: '', params: [] };
   }
 
-  const baseWhere = `
-    a.id != ?
-    AND am.analysis_status = 'ready'
-    AND am.processed_at IS NOT NULL
-  `;
+  const caps = getReusableCacheSchemaCapabilities();
+  const normalizedScope = normalizeCacheModelScope(scope);
+  const includeScopeColumns = caps.hasMetadataScopeColumns && scope != null;
+  const scopeParams = includeScopeColumns
+    ? [
+        normalizedScope.providerId,
+        normalizedScope.modelId,
+        normalizedScope.customBaseUrl,
+      ]
+    : [];
+  const scopeClause = includeScopeColumns
+    ? `
+          AND am.provider_id = ?
+          AND am.model_id = ?
+          AND am.custom_base_url = ?`
+    : '';
 
-  if (hasUrlMatch && !hasContentMatch) {
+  const buildUrlBranch = () => {
+    const fromClause = caps.hasUrlIndex
+      ? 'FROM articles a CROSS JOIN article_ai_metadata am ON am.article_id = a.id'
+      : 'FROM article_ai_metadata am JOIN articles a ON a.id = am.article_id';
     return {
       sql: `
-        ${REUSABLE_SELECT_COLUMNS}
-        WHERE ${baseWhere}
-          AND a.url = ?
+        SELECT ${REUSABLE_CANDIDATE_COLUMNS}
+        ${fromClause}
+        WHERE a.url = ?
+          AND a.id != ?
+          AND am.analysis_status = 'ready'
+          AND am.processed_at IS NOT NULL${scopeClause}
+      `,
+      params: [articleUrl, articleId, ...scopeParams],
+    };
+  };
+
+  const buildTitleBranch = () => {
+    const fromClause = caps.hasNormalizedTitleIndex
+      ? 'FROM articles a CROSS JOIN article_ai_metadata am ON am.article_id = a.id'
+      : 'FROM article_ai_metadata am JOIN articles a ON a.id = am.article_id';
+    const titlePredicate = caps.hasNormalizedTitleIndex
+      ? 'a.normalized_title = LOWER(SUBSTR(?, 1, 239))'
+      : 'LOWER(SUBSTR(strip_html(a.title), 1, 239)) = LOWER(SUBSTR(?, 1, 239))';
+    return {
+      sql: `
+        SELECT ${REUSABLE_CANDIDATE_COLUMNS}
+        ${fromClause}
+        WHERE ${titlePredicate}
+          AND a.id != ?
+          AND am.analysis_status = 'ready'
+          AND am.processed_at IS NOT NULL${scopeClause}
+      `,
+      params: [strippedTitle, articleId, ...scopeParams],
+    };
+  };
+
+  if (hasUrlMatch && !hasContentMatch) {
+    const branch = buildUrlBranch();
+    return {
+      sql: `
+        ${branch.sql}
         ORDER BY am.processed_at DESC, am.created_at DESC
       `,
-      params: [articleId, articleUrl],
+      params: branch.params,
     };
   }
 
   if (!hasUrlMatch && hasContentMatch) {
+    const branch = buildTitleBranch();
     return {
       sql: `
-        ${REUSABLE_SELECT_COLUMNS}
-        WHERE ${baseWhere}
-          AND LOWER(SUBSTR(strip_html(a.title), 1, 239)) = LOWER(SUBSTR(?, 1, 239))
+        ${branch.sql}
         ORDER BY am.processed_at DESC, am.created_at DESC
       `,
-      params: [articleId, strippedTitle],
+      params: branch.params,
     };
   }
 
+  const urlBranch = buildUrlBranch();
+  const titleBranch = buildTitleBranch();
   return {
     sql: `
-      SELECT * FROM (
-        ${REUSABLE_SELECT_COLUMNS}
-        WHERE ${baseWhere}
-          AND a.url = ?
-        UNION ALL
-        ${REUSABLE_SELECT_COLUMNS}
-        WHERE ${baseWhere}
-          AND LOWER(SUBSTR(strip_html(a.title), 1, 239)) = LOWER(SUBSTR(?, 1, 239))
-      )
+      ${urlBranch.sql}
+      UNION ALL
+      ${titleBranch.sql}
       ORDER BY cached_processed_at DESC, cached_created_at DESC
     `,
-    params: [articleId, articleUrl, articleId, strippedTitle],
+    params: [...urlBranch.params, ...titleBranch.params],
   };
 }
 
@@ -381,8 +503,8 @@ function findReusableAnalysis(
     }
   }
 
-  const query = buildReusableAnalysisQuery(articleId, article);
-  if (!query) return null;
+  const query = buildReusableAnalysisQuery(articleId, article, modelScope);
+  if (!query.sql) return null;
 
   const targetText = normalizeArticleAnalysisText(article);
   const candidates = db

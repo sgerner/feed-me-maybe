@@ -170,14 +170,44 @@ describe('AI settings provider transitions', () => {
       config: {},
       customBaseUrl: 'https://deepseek-proxy.example/v1',
     });
+
+    const unsavedProvider: AiProvider = {
+      id: 'anthropic',
+      name: 'Anthropic',
+      description: '',
+      baseUrl: 'https://api.anthropic.com/v1',
+      requiredEnvVars: ['ANTHROPIC_API_KEY'],
+      models: [],
+    };
+    const switchedToUnsaved = resolveProviderSelectionTransition({
+      currentProviderId: 'deepseek',
+      nextProvider: unsavedProvider,
+      currentEnvConfig: switchedToSavedDeepseek.envConfig,
+      currentCustomBaseUrl: switchedToSavedDeepseek.customBaseUrl,
+      currentCustomBaseUrlEdited: false,
+      currentHasSavedCredential: true,
+      savedProviderId: 'openrouter',
+      savedCustomBaseUrl: 'https://openrouter-proxy.example/v1',
+      savedHasCredential: true,
+      savedProviders,
+    });
+    expect(switchedToUnsaved).toEqual({
+      selectedProviderId: 'anthropic',
+      envConfig: { ANTHROPIC_API_KEY: '' },
+      customBaseUrl: '',
+      customBaseUrlEdited: false,
+      hasSavedCredential: false,
+    });
   });
 
   it('matches server loopback rules across localhost, IPv4 127.0.0.0/8, IPv6 ::1, and IPv4-mapped IPv6 loopback URLs', () => {
     expect(isLoopbackBaseUrl('http://localhost:11434/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('https://localhost:8443/v1')).toBe(true);
     expect(isLoopbackBaseUrl('https://localhost.:8443/v1')).toBe(true);
     expect(isLoopbackBaseUrl('http://127.0.0.1:11434/v1')).toBe(true);
     expect(isLoopbackBaseUrl('http://127.255.255.254:8080/v1')).toBe(true);
     expect(isLoopbackBaseUrl('http://[::1]:11434/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('https://[::1]:8443/v1')).toBe(true);
     expect(isLoopbackBaseUrl('http://[0:0:0:0:0:0:0:1]:11434/v1')).toBe(true);
     expect(isLoopbackBaseUrl('http://[::ffff:127.0.0.1]:11434/v1')).toBe(true);
     expect(isLoopbackBaseUrl('https://[::ffff:127.255.255.254]:8443/v1')).toBe(
@@ -189,14 +219,20 @@ describe('AI settings provider transitions', () => {
     expect(isLoopbackBaseUrl(null)).toBe(false);
     expect(isLoopbackBaseUrl(undefined)).toBe(false);
     expect(isLoopbackBaseUrl('http://[::ffff:8.8.8.8]:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://[::ffff:93.184.216.34]:11434/v1')).toBe(
+      false,
+    );
     expect(isLoopbackBaseUrl('http://[::ffff:10.0.0.1]:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://127.256.0.1:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('http://[::1%25lo0]:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('http://sub.localhost:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('http://0.0.0.0:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('http://10.0.0.5:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://192.168.1.10:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('http://user:pass@127.0.0.1:11434/v1')).toBe(
       false,
     );
+    expect(isLoopbackBaseUrl('ftp://localhost:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('ws://127.0.0.1:11434/v1')).toBe(false);
   });
 });

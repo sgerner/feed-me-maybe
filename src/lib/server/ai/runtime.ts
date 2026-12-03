@@ -45,7 +45,7 @@ export function getConfiguredAiModelScope(db = getDb()): AiModelScope {
   return {
     providerId: config?.provider_id?.trim() || '',
     modelId: config?.model_id?.trim() || '',
-    customBaseUrl: config?.custom_base_url?.trim() || '',
+    customBaseUrl: (config?.custom_base_url ?? '').trim().replace(/\/+$/, ''),
   };
 }
 

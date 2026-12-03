@@ -12,9 +12,9 @@ export const AI_PROMPT_SNAPSHOTS_SETTING = 'ai_prompt_snapshots';
 const MAX_PROMPT_SNAPSHOTS = 2000;
 
 export type PromptSnapshotModelScope = {
-  providerId?: string;
-  modelId?: string;
-  customBaseUrl?: string;
+  providerId?: string | null;
+  modelId?: string | null;
+  customBaseUrl?: string | null;
 };
 
 export type PersistedPromptSnapshot = {
@@ -37,7 +37,7 @@ export function serializePromptSnapshotModelScope(
 ): string {
   const providerId = scope?.providerId?.trim() || '';
   const modelId = scope?.modelId?.trim() || '';
-  const customBaseUrl = scope?.customBaseUrl?.trim() || '';
+  const customBaseUrl = (scope?.customBaseUrl ?? '').trim().replace(/\/+$/, '');
   if (!providerId && !modelId && !customBaseUrl) return '';
   return `${providerId}\n${modelId}\n${customBaseUrl}`;
 }

@@ -8,6 +8,7 @@ import {
 import { coerceText, stripHtml } from '#lib/server/normalization.ts';
 import {
   fetchSafe,
+  isLoopbackUrl,
   MAX_JSON_RESPONSE_BYTES,
   readResponseText,
 } from '#lib/server/network.ts';
@@ -635,7 +636,7 @@ export function createAiClient(config: AiClientConfig) {
       {
         maxRedirects: 0,
         maxBytes: MAX_JSON_RESPONSE_BYTES,
-        allowLoopback,
+        allowLoopback: Boolean(allowLoopback) && isLoopbackUrl(endpoint),
       },
     );
 
