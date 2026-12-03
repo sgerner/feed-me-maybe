@@ -336,6 +336,7 @@ export const userPreferenceMemory = sqliteTable(
     type: text('type').notNull(), // topic, entity, signal, author, content_type, negative_filter
     polarity: text('polarity').notNull().default('positive'), // positive, negative
     strength: real('strength').notNull().default(0.5),
+    rawMass: real('raw_mass'),
     evidenceCount: integer('evidence_count').notNull().default(1),
     lastReinforced: integer('last_reinforced', { mode: 'timestamp' }).notNull(),
     explanation: text('explanation').default(''),

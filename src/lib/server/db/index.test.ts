@@ -306,9 +306,14 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+      expect(versions).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 18, 19,
+      ]);
       expect(db.pragma('table_info(articles)')).toEqual(
         expect.arrayContaining([expect.objectContaining({ name: 'boosted' })]),
+      );
+      expect(db.pragma('table_info(user_preference_memory)')).toEqual(
+        expect.arrayContaining([expect.objectContaining({ name: 'raw_mass' })]),
       );
       const articleIndexes = db
         .prepare(
@@ -480,7 +485,7 @@ describe('Database initialization', () => {
     }
   });
 
-  it('backfills articles.boosted from active boost interactions during migration 14', async () => {
+  it('applies migrations 18 and 19 without colliding with sibling versions 14-17 and backfills raw_mass and boosted idempotently', async () => {
     const { getDb } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
     const db = getDb();
@@ -488,15 +493,15 @@ describe('Database initialization', () => {
 
     db.prepare(
       'INSERT OR REPLACE INTO feeds (id, url, created_at, updated_at) VALUES (?, ?, ?, ?)',
-    ).run('mig14-feed', 'https://example.com/mig14.xml', now, now);
+    ).run('mig19-feed', 'https://example.com/mig19.xml', now, now);
 
     const insertArticle = db.prepare(
       'INSERT OR REPLACE INTO articles (id, feed_id, url, thumbs_up, thumbs_down, rejected, boosted, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)',
     );
     insertArticle.run(
-      'mig14-active-boost',
-      'mig14-feed',
-      'https://example.com/mig14-1',
+      'mig19-active-boost',
+      'mig19-feed',
+      'https://example.com/mig19-1',
       1,
       0,
       0,
@@ -505,9 +510,9 @@ describe('Database initialization', () => {
       now,
     );
     insertArticle.run(
-      'mig14-undone-boost',
-      'mig14-feed',
-      'https://example.com/mig14-2',
+      'mig19-undone-boost',
+      'mig19-feed',
+      'https://example.com/mig19-2',
       1,
       0,
       0,
@@ -516,9 +521,20 @@ describe('Database initialization', () => {
       now,
     );
     insertArticle.run(
-      'mig14-plain-like',
-      'mig14-feed',
-      'https://example.com/mig14-3',
+      'mig19-plain-like',
+      'mig19-feed',
+      'https://example.com/mig19-3',
+      1,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'mig19-unliked-after-boost',
+      'mig19-feed',
+      'https://example.com/mig19-4',
       1,
       0,
       0,
@@ -531,41 +547,126 @@ describe('Database initialization', () => {
       'INSERT OR REPLACE INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
     );
     insertInteraction.run(
-      'mig14-i1',
-      'mig14-active-boost',
+      'mig19-i1',
+      'mig19-active-boost',
       'boost',
       now - 1000,
       '{}',
     );
     insertInteraction.run(
-      'mig14-i2',
-      'mig14-undone-boost',
+      'mig19-i2',
+      'mig19-undone-boost',
       'boost',
       now - 1000,
       JSON.stringify({ undone_at: now - 500 }),
     );
     insertInteraction.run(
-      'mig14-i3',
-      'mig14-plain-like',
+      'mig19-i3',
+      'mig19-plain-like',
       'thumbs_up',
       now - 1000,
       '{}',
     );
+    insertInteraction.run(
+      'mig19-i4',
+      'mig19-unliked-after-boost',
+      'boost',
+      now - 2000,
+      '{}',
+    );
+    insertInteraction.run(
+      'mig19-i5',
+      'mig19-unliked-after-boost',
+      'unthumbs_up',
+      now - 1000,
+      '{}',
+    );
 
-    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    db.prepare(
+      `INSERT OR REPLACE INTO user_preference_memory
+         (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
+       VALUES (?, ?, ?, ?, ?, NULL, ?, ?, '', ?)`,
+    ).run('mig18-over-1', 'rust', 'topic', 'positive', 1.75, 4, now, now);
+
+    // Simulate sibling branches having already applied versions 14-17 (plus higher ledger slots).
+    db.prepare(
+      'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (14, ?, ?), (15, ?, ?), (16, ?, ?), (17, ?, ?)',
+    ).run(
+      'article_body_origin_provenance',
+      now,
+      'article_search_normalized_fts_map',
+      now,
+      'recovery_visibility_and_uncleared_indexes',
+      now,
+      'articles_read_order_index',
+      now,
+    );
+    db.prepare('DELETE FROM schema_migrations WHERE version IN (18, 19)').run();
+    db.prepare(
+      "DELETE FROM app_settings WHERE key = 'ranking_rebuild_pending'",
+    ).run();
+
     initializeDatabase();
 
     expect(
       db
         .prepare(
-          "SELECT id, boosted FROM articles WHERE id LIKE 'mig14-%' ORDER BY id",
+          'SELECT version, name FROM schema_migrations WHERE version IN (18, 19) ORDER BY version',
         )
         .all(),
     ).toEqual([
-      { id: 'mig14-active-boost', boosted: 1 },
-      { id: 'mig14-plain-like', boosted: 0 },
-      { id: 'mig14-undone-boost', boosted: 0 },
+      { version: 18, name: 'separate_bounded_strength_and_raw_mass' },
+      { version: 19, name: 'articles_boosted_state' },
     ]);
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, boosted FROM articles WHERE id LIKE 'mig19-%' ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      { id: 'mig19-active-boost', boosted: 1 },
+      { id: 'mig19-plain-like', boosted: 0 },
+      { id: 'mig19-undone-boost', boosted: 0 },
+      { id: 'mig19-unliked-after-boost', boosted: 0 },
+    ]);
+
+    expect(
+      db
+        .prepare(
+          'SELECT strength, raw_mass FROM user_preference_memory WHERE id = ?',
+        )
+        .get('mig18-over-1'),
+    ).toEqual({
+      strength: 1,
+      raw_mass: 1.75,
+    });
+
+    expect(
+      db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'ranking_rebuild_pending'",
+        )
+        .pluck()
+        .get(),
+    ).toBe('true');
+
+    // Second startup is an idempotent no-op.
+    initializeDatabase();
+    expect(
+      db
+        .prepare(
+          'SELECT version FROM schema_migrations WHERE version IN (14, 15, 16, 17, 18, 19) ORDER BY version',
+        )
+        .pluck()
+        .all(),
+    ).toEqual([14, 15, 16, 17, 18, 19]);
+
+    // Clean up simulated sibling rows so subsequent tests see canonical versions.
+    db.prepare(
+      'DELETE FROM schema_migrations WHERE version IN (14, 15, 16, 17)',
+    ).run();
   });
 
   it('restores uncheckpointed .db-wal rows in local file copies and enforces /app/data ownership in docs', () => {

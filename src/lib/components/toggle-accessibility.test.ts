@@ -124,11 +124,23 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(likedBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
 
     const dislikeBtn = standardDoc.querySelector(
-      'button[aria-label="Dislike and hide Compiler Passes"]',
+      'button[aria-label="Dislike and hide Quantum Kernel Notes"]',
     );
     expect(dislikeBtn).not.toBeNull();
     expect(dislikeBtn?.hasAttribute('aria-pressed')).toBe(false);
     expect(dislikeBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
+
+    expect(
+      standardDoc.querySelector(
+        'button[aria-label="Dislike and hide Compiler Passes"]',
+      ),
+    ).toBeNull();
+    const restoreBtn = standardDoc.querySelector(
+      'button[aria-label="Restore Compiler Passes"]',
+    );
+    expect(restoreBtn).not.toBeNull();
+    expect(restoreBtn?.hasAttribute('aria-pressed')).toBe(false);
+    expect(restoreBtn?.closest('[data-card-action-cluster]')).not.toBeNull();
 
     // Standard card overflow menu retains mobile Hide + Share + constant-prefix Mark as read/unread
     expect(

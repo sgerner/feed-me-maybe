@@ -94,7 +94,7 @@ describe('interaction API freshness context', () => {
       expect(applyArticleStateMock).toHaveBeenCalledWith({
         articleIds: ['article-state-1'],
         action: type,
-        ...(type === 'boost' ? { visibleArticleIds: ['article-2'] } : {}),
+        ...(type !== 'read' ? { visibleArticleIds: ['article-2'] } : {}),
       });
     }
     expect(recordInteractionMock).not.toHaveBeenCalled();
@@ -173,9 +173,7 @@ describe('interaction API freshness context', () => {
         action: expectedAction,
         idempotencyKey: `offline:key-${type}`,
         queuedAt: 987654,
-        ...(type === 'thumbs_up' || type === 'boost'
-          ? { visibleArticleIds: ['article-2'] }
-          : {}),
+        ...(type !== 'unread' ? { visibleArticleIds: ['article-2'] } : {}),
       });
       expect(recordInteractionMock).not.toHaveBeenCalled();
     },

@@ -15,6 +15,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     const values = body as Record<string, unknown>;
     const operationId = values.operationId;
     const idempotencyKey = values.idempotencyKey;
+    const visibleArticleIds = values.visibleArticleIds;
     if (
       (operationId !== undefined && typeof operationId !== 'string') ||
       (idempotencyKey !== undefined && typeof idempotencyKey !== 'string') ||
@@ -29,6 +30,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       undoArticleState({
         operationId: operationId as string | undefined,
         idempotencyKey: idempotencyKey as string | undefined,
+        visibleArticleIds,
       }),
     );
   } catch (error: unknown) {

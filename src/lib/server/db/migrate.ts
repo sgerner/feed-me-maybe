@@ -12,6 +12,8 @@ import {
 
 type Database = ReturnType<typeof getDb>;
 
+const initializedConnections = new WeakSet<Database>();
+
 type Migration = {
   version: number;
   name: string;
@@ -753,7 +755,28 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 14,
+    version: 18,
+    name: 'separate_bounded_strength_and_raw_mass',
+    apply: (db) => {
+      ensureColumn(db, 'user_preference_memory', 'raw_mass', 'REAL');
+      db.prepare(
+        `UPDATE user_preference_memory
+         SET raw_mass = CASE
+               WHEN raw_mass IS NULL THEN MAX(0.0, COALESCE(strength, 0.0))
+               ELSE MAX(0.0, raw_mass)
+             END,
+             strength = MIN(1.0, MAX(0.0, COALESCE(strength, 0.0)))`,
+      ).run();
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ranking_rebuild_pending', 'true', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                         updated_at = excluded.updated_at`,
+      ).run(Date.now());
+    },
+  },
+  {
+    version: 19,
     name: 'articles_boosted_state',
     apply: (db) => {
       ensureColumn(db, 'articles', 'boosted', 'INTEGER NOT NULL DEFAULT 0');
@@ -767,18 +790,24 @@ const migrations: Migration[] = [
              SELECT 1 FROM user_interactions ui
              WHERE ui.article_id = articles.id
                AND ui.interaction_type = 'boost'
-               AND json_extract(
-                 CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-                 '$.undone_at'
-               ) IS NULL
+               AND COALESCE(
+                 json_extract(
+                   CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+                   '$.undone_at'
+                 ),
+                 0
+               ) = 0
                AND NOT EXISTS (
                  SELECT 1 FROM user_interactions later
                  WHERE later.article_id = articles.id
                    AND later.interaction_type IN ('unthumbs_up', 'thumbs_down', 'reject')
-                   AND json_extract(
-                     CASE WHEN json_valid(later.metadata) THEN later.metadata ELSE '{}' END,
-                     '$.undone_at'
-                   ) IS NULL
+                   AND COALESCE(
+                     json_extract(
+                       CASE WHEN json_valid(later.metadata) THEN later.metadata ELSE '{}' END,
+                       '$.undone_at'
+                     ),
+                     0
+                   ) = 0
                    AND (
                      later.timestamp > ui.timestamp
                      OR (later.timestamp = ui.timestamp AND later.rowid > ui.rowid)
@@ -850,6 +879,7 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'articles', 'boosted', 'INTEGER NOT NULL DEFAULT 0');
   db.prepare(
     "CREATE TABLE IF NOT EXISTS article_ai_metadata (id TEXT PRIMARY KEY, article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE, summary TEXT DEFAULT '', topics TEXT DEFAULT '[]', entities TEXT DEFAULT '[]', content_type TEXT DEFAULT '', ai_relevance_score REAL DEFAULT 0, novelty_score REAL DEFAULT 0, quality_score REAL DEFAULT 0, likely_user_interest TEXT DEFAULT '', signals TEXT DEFAULT '[]', explanation TEXT DEFAULT '', analysis_status TEXT NOT NULL DEFAULT 'pending', analysis_error TEXT NOT NULL DEFAULT '', processed_at INTEGER, created_at INTEGER NOT NULL)",
   ).run();
@@ -905,8 +935,9 @@ export function initializeDatabase(): void {
     "CREATE TABLE IF NOT EXISTS user_interactions (id TEXT PRIMARY KEY, article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE, interaction_type TEXT NOT NULL, timestamp INTEGER NOT NULL, metadata TEXT DEFAULT '{}')",
   ).run();
   db.prepare(
-    "CREATE TABLE IF NOT EXISTS user_preference_memory (id TEXT PRIMARY KEY, label TEXT NOT NULL, type TEXT NOT NULL, polarity TEXT NOT NULL DEFAULT 'positive', strength REAL NOT NULL DEFAULT 0.5, evidence_count INTEGER NOT NULL DEFAULT 1, last_reinforced INTEGER NOT NULL, explanation TEXT DEFAULT '', created_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS user_preference_memory (id TEXT PRIMARY KEY, label TEXT NOT NULL, type TEXT NOT NULL, polarity TEXT NOT NULL DEFAULT 'positive', strength REAL NOT NULL DEFAULT 0.5, raw_mass REAL, evidence_count INTEGER NOT NULL DEFAULT 1, last_reinforced INTEGER NOT NULL, explanation TEXT DEFAULT '', created_at INTEGER NOT NULL)",
   ).run();
+  ensureColumn(db, 'user_preference_memory', 'raw_mass', 'REAL');
   db.prepare(
     "CREATE TABLE IF NOT EXISTS provider_configs (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, model_id TEXT NOT NULL, api_key_encrypted TEXT DEFAULT '', api_key_nonce TEXT DEFAULT '', custom_base_url TEXT, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
   ).run();
@@ -988,7 +1019,14 @@ export function initializeDatabase(): void {
     "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('ranking_provider', 'jev', ?)",
   ).run(Date.now());
 
+  initializedConnections.add(db);
   console.log('[db] Database initialized. First run:', !row);
+}
+
+export function ensureDatabaseInitialized(): void {
+  const db = getDb();
+  if (initializedConnections.has(db)) return;
+  initializeDatabase();
 }
 
 /**

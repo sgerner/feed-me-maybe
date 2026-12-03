@@ -15,10 +15,16 @@ import {
 
 const MAX_VISIBLE_ARTICLE_IDS = 30;
 const MAX_ARTICLE_ID_LENGTH = 200;
-const REACTION_TYPES = new Set<InteractionType>([
+const COHORT_FEEDBACK_TYPES = new Set<string>([
+  'save',
+  'unsave',
+  'hide',
+  'unhide',
   'thumbs_up',
+  'unthumbs_up',
   'thumbs_down',
   'boost',
+  'restore',
 ]);
 
 function readVisibleArticleIds(value: unknown): string[] {
@@ -137,8 +143,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         action,
         idempotencyKey: `offline:${offlineKey}`,
         ...(queuedAt !== undefined ? { queuedAt } : {}),
-        ...(REACTION_TYPES.has(type as InteractionType) &&
-        visibleArticleIds.length
+        ...(COHORT_FEEDBACK_TYPES.has(type) && visibleArticleIds.length
           ? { visibleArticleIds }
           : {}),
       });
@@ -154,7 +159,14 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
 
   if (type === 'open') {
-    recordInteraction(articleId, 'open');
+    const state = recordInteraction(articleId, 'open');
+    if (state) {
+      return Response.json({
+        success: true,
+        read: state.read,
+        hidden: state.hidden,
+      });
+    }
     return Response.json({ success: true });
   }
 
@@ -166,8 +178,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     applyArticleState({
       articleIds: [articleId],
       action,
-      ...(REACTION_TYPES.has(type as InteractionType) &&
-      visibleArticleIds.length
+      ...(COHORT_FEEDBACK_TYPES.has(type) && visibleArticleIds.length
         ? { visibleArticleIds }
         : {}),
     });

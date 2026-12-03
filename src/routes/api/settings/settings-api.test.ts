@@ -183,7 +183,16 @@ describe('settings API mutations', () => {
     );
     db.prepare(
       'INSERT OR REPLACE INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
-    ).run('i-1', 'article-1', 'hide', now, '{}');
+    ).run(
+      'i-1',
+      'article-1',
+      'hide',
+      now,
+      '{"preference_deltas":[{"preferenceId":"pref-2","type":"topic","label":"topic:obituary","polarity":"negative","delta":0.9}]}',
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('i-open', 'article-1', 'open', now + 1, '{}');
     db.prepare(
       'INSERT OR REPLACE INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(
@@ -214,9 +223,19 @@ describe('settings API mutations', () => {
     );
 
     const result = applySettingsMutation('reset_training', 'true');
-    const interactions = db
-      .prepare('SELECT COUNT(*) as c FROM user_interactions')
+    const learningInteractions = db
+      .prepare(
+        `SELECT COUNT(*) as c FROM user_interactions
+         WHERE COALESCE(json_extract(metadata, '$.training_reset_at'), 0) = 0`,
+      )
       .get() as { c: number };
+    const preservedMarker = db
+      .prepare('SELECT id, interaction_type, metadata FROM user_interactions')
+      .all() as Array<{
+      id: string;
+      interaction_type: string;
+      metadata: string;
+    }>;
     const prefs = db
       .prepare('SELECT COUNT(*) as c FROM user_preference_memory')
       .get() as { c: number };
@@ -230,7 +249,18 @@ describe('settings API mutations', () => {
       .get('article-1') as Record<string, number>;
 
     expect(result.success).toBe(true);
-    expect(interactions.c).toBe(0);
+    expect(learningInteractions.c).toBe(0);
+    expect(preservedMarker).toHaveLength(1);
+    expect(preservedMarker[0]).toMatchObject({
+      id: 'i-1',
+      interaction_type: 'hide',
+    });
+    const markerMeta = JSON.parse(preservedMarker[0].metadata) as Record<
+      string,
+      unknown
+    >;
+    expect(markerMeta.training_reset_at).toEqual(expect.any(Number));
+    expect(markerMeta.preference_deltas).toBeUndefined();
     expect(prefs.c).toBe(0);
     expect(aiMeta.c).toBe(1);
     expect(article.hidden).toBe(1);
@@ -241,7 +271,9 @@ describe('settings API mutations', () => {
     expect(article.thumbs_down).toBe(0);
     expect(article.rejected).toBe(0);
     expect(article.jev_score).toBeNull();
-    expect(Number.isFinite(article.heuristic_score)).toBe(true);
+    // Preserved visibility-only hide marker carries zero -10 heuristic penalty:
+    // 50 + 2 (read) + 10 (saved) + 25 (thumbs_up) = 87.
+    expect(article.heuristic_score).toBe(87);
     expect(Number.isFinite(article.combined_score)).toBe(true);
     expect(
       db
@@ -550,5 +582,390 @@ describe('settings API mutations', () => {
       original_id: 'archive-test-pref',
       archive_reason: 'user_deleted',
     });
+  });
+
+  it('preserves visibility-only hide markers, recovery classification, digest exclusions, reader profile purity, and zero hide penalty across reset_training', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { listRecoveryArticles } =
+      await import('#lib/server/article-state.ts');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const { calculateHeuristicScore } =
+      await import('#lib/server/preferences.ts');
+    const { getLatestRankingFeedbackTimestamp } =
+      await import('#lib/server/ranking-freshness.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { decryptProviderCredentials } =
+      await import('#lib/server/ai/credentials.ts');
+    const db = getDb();
+    const now = Date.now();
+    const prevSecret = process.env.APP_SECRET;
+    if (!prevSecret || prevSecret.length < 32) {
+      process.env.APP_SECRET =
+        'test-app-secret-which-is-at-least-32-characters';
+    }
+
+    try {
+      db.prepare('DELETE FROM user_interactions').run();
+      db.prepare('DELETE FROM articles').run();
+      db.prepare('DELETE FROM feeds').run();
+
+      const sealed = encrypt(
+        JSON.stringify({ OPENAI_API_KEY: 'sk-reset-durability-key' }),
+      );
+      db.prepare(
+        `INSERT OR REPLACE INTO provider_configs
+           (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+         VALUES ('cfg-durability', 'openai', 'gpt-4o-mini', ?, ?, 1, ?, ?)`,
+      ).run(sealed.encrypted, sealed.nonce, now, now);
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'durability-feed',
+        'https://example.com/durability.xml',
+        'Durability Feed',
+        now,
+        now,
+      );
+
+      const insertArticle = db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, url, title, hidden, hidden_at, read, read_at, saved, saved_at, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, 'durability-feed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insertArticle.run(
+        'hide-on-open-read',
+        'https://example.com/hoo',
+        'Hide on open read',
+        1,
+        now - 1000,
+        1,
+        now - 1000,
+        0,
+        null,
+        now - 2000,
+        now - 2000,
+        now - 2000,
+        now - 1000,
+      );
+      insertArticle.run(
+        'manual-hidden-read',
+        'https://example.com/manual',
+        'Manually hidden read',
+        1,
+        now - 900,
+        1,
+        now - 950,
+        0,
+        null,
+        now - 2000,
+        now - 2000,
+        now - 2000,
+        now - 900,
+      );
+      insertArticle.run(
+        'auto-hidden-unread',
+        'https://example.com/auto',
+        'Auto hidden unread',
+        1,
+        now - 850,
+        0,
+        null,
+        0,
+        null,
+        now - 2000,
+        now - 2000,
+        now - 2000,
+        now - 850,
+      );
+      insertArticle.run(
+        'saved-read',
+        'https://example.com/saved',
+        'Saved read story',
+        0,
+        null,
+        1,
+        now - 800,
+        1,
+        now - 700,
+        now - 2000,
+        now - 2000,
+        now - 2000,
+        now - 700,
+      );
+
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run('hoo-open', 'hide-on-open-read', 'open', now - 1000, '{}');
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        'hoo-hide',
+        'hide-on-open-read',
+        'hide',
+        now - 1000,
+        '{"auto":true,"reason":"hide_on_open"}',
+      );
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run('mh-open', 'manual-hidden-read', 'open', now - 950, '{}');
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run('mh-hide', 'manual-hidden-read', 'hide', now - 900, '{}');
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        'auto-hide',
+        'auto-hidden-unread',
+        'hide',
+        now - 850,
+        '{"auto":true,"reason":"preference_model"}',
+      );
+
+      expect(applySettingsMutation('reset_training', 'true').success).toBe(
+        true,
+      );
+
+      // Preference-model auto-hide was unhidden while manual_hide and hide_on_open stay hidden
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .pluck()
+          .get('auto-hidden-unread'),
+      ).toBe(0);
+
+      // Visibility-only manual_hide marker applies zero -10 heuristic penalty (50 + 2 read = 52)
+      expect(calculateHeuristicScore('manual-hidden-read')).toBe(52);
+      expect(
+        db
+          .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+          .pluck()
+          .get('manual-hidden-read'),
+      ).toBe(52);
+
+      // Visibility-only markers are ignored by getLatestRankingFeedbackTimestamp
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'ranking_feedback_revision'",
+      ).run();
+      db.prepare('DELETE FROM user_preference_memory_archive').run();
+      expect(getLatestRankingFeedbackTimestamp(db)).toBeNull();
+
+      const recovery = listRecoveryArticles({ reason: 'all' });
+      expect(recovery.reasonCounts).toEqual({
+        actionable: 1,
+        all: 2,
+        preference_model: 0,
+        manual_hide: 1,
+        rejected: 0,
+        hide_on_open: 1,
+      });
+
+      const digest = await getWeeklyDigestArticles({ now: now + 1000 });
+      const digestIds = digest.allArticles.map((a) => a.id);
+      expect(digestIds).toContain('hide-on-open-read');
+      expect(digestIds).toContain('saved-read');
+      expect(digestIds).not.toContain('manual-hidden-read');
+
+      const savedRow = db
+        .prepare(
+          'SELECT saved, saved_at, read, read_at FROM articles WHERE id = ?',
+        )
+        .get('saved-read');
+      expect(savedRow).toEqual({
+        saved: 1,
+        saved_at: now - 700,
+        read: 1,
+        read_at: now - 800,
+      });
+      const providerRow = db
+        .prepare(
+          'SELECT api_key_encrypted, api_key_nonce FROM provider_configs WHERE id = ?',
+        )
+        .get('cfg-durability') as {
+        api_key_encrypted: string;
+        api_key_nonce: string;
+      };
+      expect(
+        decryptProviderCredentials(
+          providerRow.api_key_encrypted,
+          providerRow.api_key_nonce,
+        ),
+      ).toEqual({ OPENAI_API_KEY: 'sk-reset-durability-key' });
+    } finally {
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
+    }
+  });
+
+  it('archives both polarities on delete_pref_ and restores user-archived preferences while blocking Migration 3 malformed rows', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { load } = await import('../../settings/memory/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare('DELETE FROM user_preference_memory').run();
+    db.prepare('DELETE FROM user_preference_memory_archive').run();
+    db.prepare('DELETE FROM user_interactions').run();
+    db.prepare('DELETE FROM articles').run();
+    db.prepare('DELETE FROM feeds').run();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('restore-feed', 'https://example.com/r.xml', 'Restore', now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, author, hidden, heuristic_score, fetched_at, created_at, updated_at)
+       VALUES ('restore-target', 'restore-feed', 'https://example.com/rt', 'Obituary: Notable Pioneer Dies at 92', 'Noisy Writer', 0, 50, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'pref-neg-author',
+      'negative_filter:obituary',
+      'negative_filter',
+      'negative',
+      1.0,
+      1.3,
+      4,
+      now,
+      'Avoided obituary filter',
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'pref-pos-author-pair',
+      'negative_filter:obituary',
+      'negative_filter',
+      'positive',
+      0.2,
+      0.2,
+      1,
+      now,
+      'Opposing evidence on same feature',
+      now,
+    );
+    db.prepare(
+      'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'pref-pos-topic',
+      'topic:distributed_systems',
+      'topic',
+      'positive',
+      0.75,
+      0.75,
+      3,
+      now,
+      'Saved topic',
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO user_preference_memory_archive
+         (original_id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at, archive_reason, archived_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'legacy-mig3-phrase',
+      'phrase:bad:legacy',
+      'phrase',
+      'positive',
+      0.8,
+      2,
+      now,
+      '',
+      now,
+      "type = 'phrase' OR label contains a malformed object/string value",
+      now,
+    );
+    db.prepare(
+      `INSERT INTO user_preference_memory_archive
+         (original_id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at, archive_reason, archived_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'legacy-malformed-label',
+      'topic:[object Object]',
+      'topic',
+      'positive',
+      0.8,
+      2,
+      now,
+      '',
+      now,
+      'user_deleted',
+      now,
+    );
+
+    // Deleting one polarity row archives BOTH polarities of (type, label)
+    applySettingsMutation('delete_pref_pref-neg-author', 'true');
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) AS c FROM user_preference_memory WHERE type = ? AND label = ?',
+        )
+        .pluck()
+        .get('negative_filter', 'negative_filter:obituary'),
+    ).toBe(0);
+
+    applySettingsMutation('reset_training', 'true');
+
+    const loaded = (await load({ locals: { sessionId: 's' } } as never)) as {
+      preferences: Array<{ id: string }>;
+      archivedPreferences: Array<{
+        id: string;
+        archive_reason: string;
+        displayLabel: string;
+      }>;
+    };
+    expect(loaded.preferences).toHaveLength(0);
+    expect(loaded.archivedPreferences.map((p) => p.id).sort()).toEqual([
+      'pref-neg-author',
+      'pref-pos-author-pair',
+      'pref-pos-topic',
+    ]);
+
+    expect(
+      applySettingsMutation('restore_pref_legacy-mig3-phrase', 'true').success,
+    ).toBe(false);
+    expect(
+      applySettingsMutation('restore_pref_legacy-malformed-label', 'true')
+        .success,
+    ).toBe(false);
+
+    expect(
+      applySettingsMutation('restore_pref_pref-neg-author', 'true').success,
+    ).toBe(true);
+    const restoredTarget = db
+      .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+      .get('restore-target') as { hidden: number; heuristic_score: number };
+    expect(restoredTarget.hidden).toBe(1);
+    expect(restoredTarget.heuristic_score).toBeLessThan(50);
+
+    expect(
+      applySettingsMutation('restore_archived_training', 'true').success,
+    ).toBe(true);
+    const activeIds = (
+      db
+        .prepare('SELECT id FROM user_preference_memory ORDER BY id ASC')
+        .all() as Array<{ id: string }>
+    ).map((r) => r.id);
+    expect(activeIds).toEqual([
+      'pref-neg-author',
+      'pref-pos-author-pair',
+      'pref-pos-topic',
+    ]);
+    const remainingArchived = (
+      db
+        .prepare(
+          'SELECT original_id FROM user_preference_memory_archive ORDER BY original_id ASC',
+        )
+        .all() as Array<{ original_id: string }>
+    ).map((r) => r.original_id);
+    expect(remainingArchived).toEqual([
+      'legacy-malformed-label',
+      'legacy-mig3-phrase',
+    ]);
   });
 });
