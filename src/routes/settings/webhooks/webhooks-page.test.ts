@@ -293,11 +293,15 @@ beforeEach(() => {
 
 afterEach(async () => {
   if (mountedInstance) {
+    if (typeof globalThis.document === 'undefined') {
+      stubDomGlobals();
+    }
     await svelteClient.unmount(mountedInstance);
     mountedInstance = null;
   }
   focusedElement = null;
   domDocument.body.innerHTML = '';
+  vi.unstubAllGlobals();
 });
 
 function renderPage(webhooks: WebhookFixture[] = createFixtures()) {
