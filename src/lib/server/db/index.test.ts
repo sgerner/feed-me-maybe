@@ -212,6 +212,7 @@ describe('Database initialization', () => {
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'comments_url' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(
@@ -319,7 +320,10 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 24]);
+      expect(versions).toEqual([
+        ...Array.from({ length: 15 }, (_, i) => i + 1),
+        24,
+      ]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -329,6 +333,13 @@ describe('Database initialization', () => {
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const jobIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+        )
+        .pluck()
+        .all();
+      expect(jobIndexes).toContain('idx_jobs_article_lookup');
       initializeDatabase();
       expect(
         db
@@ -337,9 +348,10 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual(versions);
 
-      // Simulate upgrading from production v13 (legacy webhooks table without preset/headers,
-      // legacy idx_jobs_prunable_completed without webhook_deliver) AND with coordinated
-      // sibling migrations 14..23 already recorded in schema_migrations, plus a second startup.
+      // Simulate upgrading from legacy webhooks schema (without preset/headers and
+      // legacy idx_jobs_prunable_completed without webhook_deliver) while upstream
+      // 1..15 AND coordinated sibling migrations 16..23 + 162 are already recorded,
+      // plus verify a second startup on the combined schema is idempotent.
       db.exec(`
         DELETE FROM schema_migrations WHERE version = 24;
         DROP TABLE IF EXISTS webhook_deliveries;
@@ -373,7 +385,7 @@ describe('Database initialization', () => {
       const insertCoordMigration = db.prepare(
         'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
       );
-      for (let v = 14; v <= 23; v += 1) {
+      for (const v of [16, 17, 18, 19, 20, 21, 22, 23, 162]) {
         insertCoordMigration.run(v, `coordinated_slot_${v}`, now);
       }
 
@@ -388,7 +400,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24,
+        21, 22, 23, 24, 162,
       ]);
       expect(
         db
@@ -422,7 +434,7 @@ describe('Database initialization', () => {
       ]);
       db.exec(`
         DELETE FROM webhooks WHERE id = 'v13-hook';
-        DELETE FROM schema_migrations WHERE version BETWEEN 14 AND 23;
+        DELETE FROM schema_migrations WHERE (version BETWEEN 16 AND 23) OR version = 162;
       `);
 
       // Live DB stays in WAL mode with header bytes 2, 2.
@@ -652,5 +664,46 @@ describe('Database initialization', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it('backfills comments_url for existing Reddit /comments/ rows during migration 15', () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'v15-backfill-feed',
+      'https://www.reddit.com/r/rust/.rss',
+      'r/rust',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, comments_url, title, fetched_at, created_at, updated_at)
+       VALUES
+         ('v15-reddit-post', 'v15-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
+         ('v15-regular-post', 'v15-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // Simulate re-running migration 15 after upgrade from v14
+    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, comments_url FROM articles WHERE id IN ('v15-reddit-post', 'v15-regular-post') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: 'v15-reddit-post',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc123/story/',
+      },
+      {
+        id: 'v15-regular-post',
+        comments_url: '',
+      },
+    ]);
   });
 });
