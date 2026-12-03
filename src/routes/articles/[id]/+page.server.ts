@@ -5,13 +5,15 @@ import {
   type ArticleOpenMode,
 } from '#lib/constants/article-open-modes.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { updateArticleExtractedContent } from '#lib/server/feed/article-crawl.ts';
 import {
-  crawlAndSaveArticleFullText,
-  updateArticleExtractedContent,
-} from '#lib/server/feed/article-crawl.ts';
+  resolveArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
 import {
-  settleArticleCrawlJob,
-  shouldExtractArticleCrawlInAppMode,
+  enqueueArticleCrawl,
+  getReaderArticleCrawlState,
+  normalizeCrawlSettings,
 } from '#lib/server/feed/job-queue.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
@@ -35,29 +37,6 @@ function resolveEffectiveOpenMode(
   return isArticleOpenMode(globalRow?.value) ? globalRow.value : 'app';
 }
 
-function shouldExtractImmediatelyInAppMode(
-  db: ReturnType<typeof getDb>,
-  article: Record<string, unknown>,
-  articleId: string,
-  now: number,
-): boolean {
-  const decision = shouldExtractArticleCrawlInAppMode(articleId, now, db);
-  if (decision === 'extract_queued') {
-    return true;
-  }
-  if (decision === 'skip') {
-    return false;
-  }
-
-  if (!article.feed_fetch_full_text) {
-    return false;
-  }
-
-  const contentLength = stripHtmlToText(article.content).length;
-  const summaryLength = stripHtmlToText(article.summary).length;
-  return contentLength <= summaryLength;
-}
-
 export const load: PageServerLoad = async ({ params, locals, url }) => {
   if (!locals.sessionId) {
     throw error(401, 'Unauthorized');
@@ -68,7 +47,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     .prepare(
       `
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
-           f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
+           f.enabled as feed_enabled, f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
            am.summary as ai_summary
     FROM articles a
@@ -91,44 +70,6 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     article.feed_open_mode,
   );
   const openNow = Date.now();
-  if (
-    effectiveMode === 'app' &&
-    shouldExtractImmediatelyInAppMode(db, article, params.id, openNow)
-  ) {
-    const outcome = await crawlAndSaveArticleFullText(params.id, {
-      interactive: true,
-      now: openNow,
-    });
-    settleArticleCrawlJob(
-      params.id,
-      outcome.status === 'failed' ? 'failed' : 'completed',
-      {
-        feedId: String(article.feed_id || ''),
-        recordIfMissing: true,
-        now: openNow,
-        result: {
-          upgraded: outcome.upgraded,
-          status: outcome.status,
-          source: 'app_open',
-        },
-        ...(outcome.status === 'failed'
-          ? {
-              errorMessage: outcome.error,
-              retryable: outcome.retryable,
-              httpStatus: outcome.httpStatus,
-              retryAt: outcome.retryAt,
-            }
-          : {}),
-      },
-    );
-    if (outcome.status === 'upgraded') {
-      article.content = outcome.content;
-      if (!article.image_url && outcome.imageUrl) {
-        article.image_url = outcome.imageUrl;
-      }
-    }
-    wakePoller();
-  }
 
   // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
   // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
@@ -157,6 +98,53 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   if (readerState) Object.assign(article, readerState);
   article.explicitly_hidden = hasExplicitHide(params.id);
 
+  let crawlStatus: 'idle' | 'pending' | 'failed' = 'idle';
+  let crawlError = '';
+  if (effectiveMode === 'app') {
+    const origin = resolveArticleBodyOrigin({
+      bodyOrigin: (article.body_origin as string | null) ?? null,
+      summary: (article.summary as string | null) ?? null,
+      content: (article.content as string | null) ?? null,
+    });
+    const settings = normalizeCrawlSettings({
+      cssSelector: (article.feed_css_selector as string | null) ?? null,
+      useProxy: (article.feed_use_proxy as number | null) ?? null,
+    });
+    const canAutoQueue =
+      Boolean(article.feed_enabled) &&
+      Boolean(article.feed_fetch_full_text) &&
+      !(
+        Boolean(article.saved) && stripHtmlToText(article.content).length > 0
+      ) &&
+      !article.explicitly_hidden &&
+      !article.rejected &&
+      !article.thumbs_down &&
+      article.cleared_at == null &&
+      shouldCrawlArticleBody(origin, settings.cssSelector);
+
+    const crawlState = getReaderArticleCrawlState(params.id, {
+      settings,
+      canAutoQueue,
+      now: openNow,
+      db,
+    });
+    crawlStatus = crawlState.status;
+    crawlError = crawlState.errorMessage;
+    if (crawlState.shouldEnqueue) {
+      const queuedJob = enqueueArticleCrawl(params.id, {
+        feedId: String(article.feed_id || ''),
+        interactive: true,
+        now: openNow,
+        scheduledAt: openNow,
+      });
+      if (queuedJob) {
+        wakePoller();
+      } else {
+        crawlStatus = 'idle';
+      }
+    }
+  }
+
   let archiveFailed = false;
   if (url.searchParams.get('mode') === 'archive') {
     const archived = await fetchArchivedArticle(
@@ -178,6 +166,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
         article.title = archived.title || article.title;
         const previousContent = article.content;
         article.content = archived.content;
+        article.body_origin = 'crawled';
         if (
           archivedLength > existingLength ||
           restoresUserContentIds(
@@ -208,6 +197,8 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     neighbors,
     returnPath,
     archiveFailed,
+    crawlStatus,
+    crawlError,
   };
 };
 

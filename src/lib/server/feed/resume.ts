@@ -8,21 +8,27 @@ import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  resolveArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
+import {
   AI_PROCESS_JOB_TYPE,
   ARTICLE_CRAWL_JOB_TYPE,
   DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
   DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
   DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
   FEED_FETCH_JOB_TYPE,
+  hasBlockingArticleCrawlJob,
   MAX_RETRY_DELAY_MS,
+  normalizeCrawlSettings,
   type AiProcessJobPayload,
   type ArticleCrawlJobPayload,
   type FeedFetchJobPayload,
 } from '#lib/server/feed/job-queue.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import {
-  applyPreferenceModelToArticle,
-  updateHeuristicScore,
+  applyPreferenceModelToArticles,
+  updateHeuristicScores,
 } from '#lib/server/preferences.ts';
 import {
   getLatestRankingFeedbackTimestamp,
@@ -33,7 +39,6 @@ import { getRankingProviderSnapshot } from '#lib/server/ranking-provider.ts';
 
 const RECENT_RESUME_WINDOW_MS = 60 * 24 * 60 * 60 * 1000;
 const JOB_HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-const MIN_CRAWLED_PLAIN_TEXT_CHARS = 1200;
 const MIN_PER_FEED_RECENT_ARTICLES = 25;
 const MAX_PER_FEED_RECENT_ARTICLES = 100;
 export const MAX_RESUME_RECONCILE_ARTICLES = 500;
@@ -69,15 +74,18 @@ type ResumeArticleCandidateRow = {
   feed_id: string;
   read: number;
   saved: number;
+  body_origin: string | null;
   summary: string | null;
   content: string | null;
   jev_score: number | null;
   ranking_refreshed_at: number | null;
   fetched_at: number;
   fetch_full_text: number;
+  css_selector: string | null;
+  use_proxy: number;
   ai_article_id: string | null;
   ai_analysis_status: string | null;
-  has_any_crawl_job: number;
+  has_active_crawl_job: number;
   has_active_or_failed_ai_job: number;
   has_completed_jev_job: number;
   has_active_or_blocked_jev_job: number;
@@ -291,20 +299,24 @@ export function reconcileResumedFeeds(
                a.feed_id,
                COALESCE(a.read, 0) AS read,
                COALESCE(a.saved, 0) AS saved,
+               a.body_origin,
                a.summary,
                a.content,
                a.jev_score,
                a.ranking_refreshed_at,
                a.fetched_at,
                COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
+               f.css_selector,
+               COALESCE(f.use_proxy, 0) AS use_proxy,
                am.article_id AS ai_article_id,
                am.analysis_status AS ai_analysis_status,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs crawl
                  WHERE crawl.type = 'article_crawl'
+                   AND crawl.status IN ('queued', 'processing')
                    AND CASE WHEN json_valid(crawl.payload) = 1
                             THEN json_extract(crawl.payload, '$.articleId') END = +a.id
-               ) THEN 1 ELSE 0 END AS has_any_crawl_job,
+               ) THEN 1 ELSE 0 END AS has_active_crawl_job,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs ai
                  WHERE ai.type = 'ai_process'
@@ -401,9 +413,21 @@ export function reconcileResumedFeeds(
   let crawlJobsQueued = 0;
   let aiJobsQueued = 0;
 
+  const unreadIds = candidates
+    .filter((row) => row.read === 0)
+    .map((row) => row.id);
+  const readIds = candidates
+    .filter((row) => row.read !== 0)
+    .map((row) => row.id);
+  if (unreadIds.length > 0) {
+    applyPreferenceModelToArticles(unreadIds);
+  }
+  if (readIds.length > 0) {
+    updateHeuristicScores(readIds);
+  }
+
   for (const row of candidates) {
     if (row.read === 0) {
-      applyPreferenceModelToArticle(row.id);
       const visibility = readVisibility.get(row.id) as
         | {
             hidden: number;
@@ -422,30 +446,45 @@ export function reconcileResumedFeeds(
         articlesHidden += 1;
         continue;
       }
-    } else {
-      updateHeuristicScore(row.id);
     }
 
-    if (row.fetch_full_text === 1 && row.has_any_crawl_job === 0) {
+    const crawlPendingForRow = row.has_active_crawl_job === 1;
+    if (
+      !crawlPendingForRow &&
+      row.fetch_full_text === 1 &&
+      !(row.saved === 1 && stripHtml(row.content || '').length > 0)
+    ) {
       const olderThanJobRetention =
         row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
-      const shouldCrawl = !olderThanJobRetention
-        ? true
-        : (() => {
-            const contentLen = stripHtml(row.content || '').length;
-            const summaryLen = stripHtml(row.summary || '').length;
-            return (
-              contentLen <= summaryLen ||
-              contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
-            );
-          })();
+      const settings = normalizeCrawlSettings({
+        cssSelector: row.css_selector,
+        useProxy: row.use_proxy,
+      });
+      const origin = resolveArticleBodyOrigin({
+        bodyOrigin: row.body_origin,
+        summary: row.summary,
+        content: row.content,
+      });
+      const shouldCrawl =
+        (row.read === 0 || !olderThanJobRetention) &&
+        shouldCrawlArticleBody(origin, settings.cssSelector) &&
+        !hasBlockingArticleCrawlJob(row.id, { settings, now, db });
       if (shouldCrawl) {
+        db.prepare(
+          `DELETE FROM jobs
+           WHERE type = ?
+             AND status IN ('completed', 'failed')
+             AND CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.articleId') END = ?`,
+        ).run(ARTICLE_CRAWL_JOB_TYPE, row.id);
         insertQueuedJob.run(
           crypto.randomUUID(),
           ARTICLE_CRAWL_JOB_TYPE,
           JSON.stringify({
             articleId: row.id,
             feedId: row.feed_id,
+            cssSelector: settings.cssSelector,
+            useProxy: settings.useProxy,
           } satisfies ArticleCrawlJobPayload),
           DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
           now,

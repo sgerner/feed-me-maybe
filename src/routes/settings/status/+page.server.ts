@@ -8,6 +8,7 @@ import {
 import { getRankingProvider } from '#lib/server/ranking-provider.ts';
 import {
   AI_PROCESS_JOB_TYPE,
+  ARTICLE_CRAWL_LEASE_MS,
   getProviderCooldown,
   JEV_PROCESS_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
@@ -35,11 +36,14 @@ export const load: PageServerLoad = async ({ locals }) => {
   ).c;
   const rankingProvider = getRankingProvider();
   const now = Date.now();
-  const jobCount = (
-    db
-      .prepare("SELECT COUNT(*) as c FROM jobs WHERE status = 'queued'")
-      .get() as { c: number }
-  ).c;
+  const jobCount =
+    (
+      db
+        .prepare(
+          "SELECT COUNT(*) as c FROM jobs WHERE status = 'queued' OR status = 'processing'",
+        )
+        .get() as { c: number } | undefined
+    )?.c ?? 0;
   const oldestQueuedRow = db
     .prepare(
       "SELECT MIN(created_at) AS oldest FROM jobs WHERE status IN ('queued')",
@@ -232,10 +236,76 @@ export const load: PageServerLoad = async ({ locals }) => {
     feed_id?: string | null;
     feed_title?: string | null;
   }>;
+  const rawActiveCrawlLeases = db
+    .prepare(
+      `
+      SELECT j.id,
+             j.attempts,
+             j.max_attempts,
+             j.started_at,
+             j.created_at,
+             j.payload,
+             a.id AS article_id,
+             a.title AS article_title,
+             COALESCE(
+               a.feed_id,
+               CASE WHEN json_valid(j.payload) = 1 THEN json_extract(j.payload, '$.feedId') END
+             ) AS feed_id,
+             f.title AS feed_title
+      FROM jobs j
+      LEFT JOIN articles a ON a.id = CASE
+        WHEN json_valid(j.payload) = 1
+        THEN json_extract(j.payload, '$.articleId')
+      END
+      LEFT JOIN feeds f ON f.id = COALESCE(
+        a.feed_id,
+        CASE WHEN json_valid(j.payload) = 1 THEN json_extract(j.payload, '$.feedId') END
+      )
+      WHERE j.type = 'article_crawl'
+        AND j.status = 'processing'
+      ORDER BY COALESCE(j.started_at, j.created_at) ASC, j.id ASC
+      LIMIT 10
+    `,
+    )
+    .all() as Array<{
+    id: string;
+    attempts: number;
+    max_attempts: number;
+    started_at: number | null;
+    created_at: number;
+    payload?: string | null;
+    article_id?: string | null;
+    article_title?: string | null;
+    feed_id?: string | null;
+    feed_title?: string | null;
+  }>;
   const crawl = {
     jobs: crawlJobGroups,
     counts: crawlCounts,
     retryableFailedCount,
+    activeLeases: rawActiveCrawlLeases.map((row) => {
+      const payload = parseDetails(row.payload);
+      const articleId =
+        row.article_id ||
+        (typeof payload.articleId === 'string' ? payload.articleId : '');
+      const feedId =
+        row.feed_id ||
+        (typeof payload.feedId === 'string' ? payload.feedId : '');
+      const startedAt =
+        typeof row.started_at === 'number' ? row.started_at : null;
+      return {
+        id: row.id,
+        articleId,
+        articleTitle: row.article_title || '',
+        feedId,
+        feedTitle: row.feed_title || '',
+        attempts: Number(row.attempts || 0),
+        maxAttempts: Number(row.max_attempts || 0),
+        startedAt,
+        leaseExpiresAt:
+          startedAt !== null ? startedAt + ARTICLE_CRAWL_LEASE_MS : null,
+      };
+    }),
     recentFailures: rawCrawlFailures.map((row) => {
       const payload = parseDetails(row.payload);
       const resultObj = parseDetails(row.result);

@@ -20,6 +20,18 @@
     created_at: number;
   };
 
+  type CrawlLeaseItem = {
+    id: string;
+    articleId: string;
+    articleTitle: string;
+    feedId: string;
+    feedTitle: string;
+    attempts: number;
+    maxAttempts: number;
+    startedAt: number | null;
+    leaseExpiresAt: number | null;
+  };
+
   type CrawlFailureItem = {
     id: string;
     status: string;
@@ -84,6 +96,7 @@
           failed: number;
         };
         retryableFailedCount: number;
+        activeLeases?: CrawlLeaseItem[];
         recentFailures: CrawlFailureItem[];
       };
       recentErrors?: RecentError[];
@@ -206,6 +219,45 @@
       Transient rate limits and server errors retry automatically with backoff.
       Manual retries queue up to 25 failed articles on active full-text feeds.
     </p>
+    {#if (pageData.crawl.activeLeases ?? []).length > 0}
+      <div class="space-y-2 border-t border-white/10 pt-2">
+        <p class="font-medium">Active crawl leases</p>
+        {#each pageData.crawl.activeLeases ?? [] as lease (lease.id)}
+          <div
+            class="space-y-0.5 border-t border-white/5 pt-2 first:border-t-0 first:pt-0"
+          >
+            <p>
+              {#if lease.articleId}
+                <a class="underline" href="/articles/{lease.articleId}"
+                  >{lease.articleTitle || lease.articleId}</a
+                >
+              {:else}
+                <span>{lease.articleTitle || 'Unknown article'}</span>
+              {/if}
+              {#if lease.feedId}
+                · <a
+                  class="underline"
+                  style="color: var(--color-surface-300);"
+                  href="/feeds/{lease.feedId}"
+                  >{lease.feedTitle || lease.feedId}</a
+                >
+              {/if}
+            </p>
+            <p style="color: var(--color-surface-300);">
+              {[
+                'processing',
+                `attempt ${lease.attempts}/${lease.maxAttempts}`,
+                ...(lease.leaseExpiresAt !== null
+                  ? [
+                      `lease expires ${new Date(lease.leaseExpiresAt).toLocaleString()}`,
+                    ]
+                  : []),
+              ].join(' · ')}
+            </p>
+          </div>
+        {/each}
+      </div>
+    {/if}
     {#if pageData.crawl.recentFailures.length > 0}
       <div class="space-y-2 border-t border-white/10 pt-2">
         <p class="font-medium">Recent crawl failures</p>

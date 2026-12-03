@@ -1809,9 +1809,18 @@ describe('feed job queue', () => {
       expect(getJob(crawlJob1.id)?.status).toBe('completed');
       expect(getJob(crawlJob2.id)?.status).toBe('completed');
       expect(getJob(aiJob.id)?.status).toBe('completed');
-      expect(getJob(jevJob.id)?.status).toBe('completed');
+      // Queued pre-crawl Jev row was deleted on crawl upgrade and replaced by post-AI Jev work
+      expect(getJob(jevJob.id)).toBeNull();
+      const postAiJev = db
+        .prepare(
+          `SELECT status FROM jobs
+           WHERE type = 'jev_process'
+             AND json_extract(payload, '$.articleId') = 'art-crawl-full'`,
+        )
+        .get() as { status: string } | undefined;
+      expect(postAiJev?.status).toBe('completed');
 
-      // Crawl for art-crawl-full finished strictly before AI and Jev ran for art-crawl-full
+      // Crawl for art-crawl-full finished strictly before AI, and AI finished strictly before Jev
       const crawlIdx = events.indexOf(
         'crawl:https://crawl-order.example/p1:.article-main',
       );
@@ -1819,7 +1828,7 @@ describe('feed job queue', () => {
       const jevIdx = events.indexOf('jev:art-crawl-full');
       expect(crawlIdx).toBeGreaterThanOrEqual(0);
       expect(aiIdx).toBeGreaterThan(crawlIdx);
-      expect(jevIdx).toBeGreaterThan(crawlIdx);
+      expect(jevIdx).toBeGreaterThan(aiIdx);
 
       // AI received upgraded content, and buildSafeDecisionInput stripped the duplicate teaser sentence
       expect(aiSeenContent).toContain('Uniquepublisherkeyword');
@@ -3447,10 +3456,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema stays at migration version 13 with zero DDL changes
+    // Schema includes migrations 14 (body_origin) and 15 (FTS5 escaped code rebuild)
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(13);
+    ).toBe(15);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(

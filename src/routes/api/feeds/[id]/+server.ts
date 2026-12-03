@@ -18,6 +18,7 @@ import {
   clearFailedCrawlWorkForFeed,
   deleteJobsForFeeds,
   enqueueFeedFetch,
+  enqueueUnreadStubCrawlsForFeed,
   FEED_FETCH_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
@@ -378,6 +379,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           (useProxyChanged || crawlSettingsTriggeredRefresh) &&
           nextEnabled
         ) {
+          if (nextFetchFullText) {
+            enqueueUnreadStubCrawlsForFeed(params.id, {
+              force: cssSelectorChanged,
+              now,
+            });
+          }
           enqueueFeedFetch(params.id, { force: true, now });
         }
         return result.changes;

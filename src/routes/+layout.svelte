@@ -33,11 +33,13 @@
   } from '#lib/search-query.ts';
 
   import { syncFeeds } from '#lib/feeds.ts';
+  import { parseArticleUpdatedPayload } from '#lib/client/reader-crawl.ts';
   import { isActiveArticleReaderPage } from '#lib/reader-queue.ts';
   import { buildLoginHref } from '#lib/redirect.ts';
   import {
     activateOfflineUser,
     applyMutationToArticle,
+    cancelScheduledOfflineArticleBodyRefresh,
     clearOfflinePrivateData,
     enqueueOfflineMutation,
     getOfflineSyncStatus,
@@ -46,6 +48,7 @@
     type OfflineMutationType,
     installOfflineSync,
     retryBlockedOfflineMutations,
+    scheduleOfflineArticleBodyRefresh,
   } from '#lib/offline/index.ts';
 
   let sidebarOpen = $state(false);
@@ -348,6 +351,7 @@
   }
 
   async function logout() {
+    cancelScheduledOfflineArticleBodyRefresh();
     stopOfflineSync?.();
     stopOfflineSync = null;
     await fetch('/api/logout', { method: 'POST' }).catch(() => undefined);
@@ -603,6 +607,7 @@
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
     let probeController: AbortController | null = null;
     let reconnectAttempt = 0;
+    let hasOpenedOnce = false;
     let authBlocked = false;
     let disposed = false;
     const reconnectBaseMs = 5000;
@@ -704,10 +709,18 @@
       eventSource = new EventSource('/api/events');
 
       eventSource.onopen = () => {
+        const reconnected = hasOpenedOnce;
+        hasOpenedOnce = true;
         reconnectAttempt = 0;
         if (liveStreamNeedsSignIn) {
           liveStreamNeedsSignIn = false;
           void refreshOfflineStatus(userId);
+        }
+        if (reconnected) {
+          scheduleOfflineArticleBodyRefresh(userId);
+          if (isActiveArticleReaderPage(page)) {
+            void refreshAll();
+          }
         }
       };
 
@@ -740,6 +753,31 @@
         }
       });
 
+      eventSource.addEventListener('article_updated', (event) => {
+        try {
+          const detail = parseArticleUpdatedPayload(JSON.parse(event.data));
+          if (!detail) return;
+          if (detail.status === 'upgraded' && detail.content) {
+            if (cachedReader?.open && cachedArticle?.id === detail.articleId) {
+              cachedArticle = {
+                ...cachedArticle,
+                content: detail.content,
+                body_origin: 'crawled',
+                ...(detail.imageUrl && !cachedArticle.image_url
+                  ? { image_url: detail.imageUrl }
+                  : {}),
+              };
+            }
+            scheduleOfflineArticleBodyRefresh(userId);
+          }
+          window.dispatchEvent(
+            new CustomEvent('feed-me-maybe:article-updated', { detail }),
+          );
+        } catch (err) {
+          console.error('[sse] Error handling article_updated event:', err);
+        }
+      });
+
       eventSource.onerror = (err) => {
         console.error('[sse] EventSource error, probing auth...', err);
         closeConnection();
@@ -765,6 +803,7 @@
 
     return () => {
       disposed = true;
+      cancelScheduledOfflineArticleBodyRefresh();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);

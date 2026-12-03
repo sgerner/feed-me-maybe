@@ -31,6 +31,7 @@ describe('Database initialization', () => {
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'body_origin' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(
@@ -102,7 +103,9 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(versions).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+      ]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -154,5 +157,103 @@ describe('Database initialization', () => {
     } finally {
       memoryDb.close();
     }
+  });
+
+  it('backfills body_origin in migration 14 and rebuilds FTS5 escaped code tokens in migration 15', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('mig-feed', 'https://mig.example/rss', 'Migration Feed', now, now);
+
+    const insertLegacy = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, 'mig-feed', ?, ?, ?, ?, '', ?, ?, ?)`,
+    );
+    insertLegacy.run(
+      'mig-empty',
+      'https://mig.example/1',
+      'Empty Post',
+      '',
+      '',
+      now,
+      now,
+      now,
+    );
+    insertLegacy.run(
+      'mig-summary',
+      'https://mig.example/2',
+      'Summary Post',
+      'Same short teaser.',
+      '<p>Same short teaser.</p>',
+      now,
+      now,
+      now,
+    );
+    insertLegacy.run(
+      'mig-full',
+      'https://mig.example/3',
+      'Rust Generics Post',
+      'Short summary.',
+      '<p>Short summary plus full inline code <code>Vec&lt;RustUniqueToken&gt;</code> and <code>&lt;WidgetBadge /&gt;</code>.</p>',
+      now,
+      now,
+      now,
+    );
+    insertLegacy.run(
+      'mig-crawled',
+      'https://mig.example/4',
+      'Crawled Post',
+      'Short summary.',
+      '<p>Extracted publisher text from prior crawl job.</p>',
+      now,
+      now,
+      now,
+    );
+    insertLegacy.run(
+      'mig-pruned',
+      'https://mig.example/5',
+      'Pruned Crawl Post',
+      'Short summary.',
+      '<p>Previously crawled body whose historical job row was pruned after retention.</p>',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('mig-crawl-job', 'article_crawl', 'completed', ?, '{"upgraded":true}', 1, 3, ?, ?)`,
+    ).run(JSON.stringify({ articleId: 'mig-crawled' }), now, now);
+
+    // Simulate legacy FTS row where <RustUniqueToken> was stripped before v15
+    db.prepare(
+      "UPDATE article_search SET content = 'Short summary plus full inline code Vec and .' WHERE article_id = 'mig-full'",
+    ).run();
+    db.prepare('DELETE FROM schema_migrations WHERE version IN (14, 15)').run();
+
+    initializeDatabase();
+
+    const origins = db
+      .prepare(
+        "SELECT id, body_origin FROM articles WHERE feed_id = 'mig-feed' ORDER BY id ASC",
+      )
+      .all();
+    expect(origins).toEqual([
+      { id: 'mig-crawled', body_origin: 'crawled' },
+      { id: 'mig-empty', body_origin: 'empty' },
+      { id: 'mig-full', body_origin: 'full' },
+      { id: 'mig-pruned', body_origin: 'full' },
+      { id: 'mig-summary', body_origin: 'summary' },
+    ]);
+
+    const ftsMatches = db
+      .prepare(
+        "SELECT article_id FROM article_search WHERE article_search MATCH 'RustUniqueToken AND WidgetBadge'",
+      )
+      .all();
+    expect(ftsMatches).toEqual([{ article_id: 'mig-full' }]);
   });
 });

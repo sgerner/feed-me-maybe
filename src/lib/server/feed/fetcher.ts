@@ -12,8 +12,15 @@ import {
   coerceText,
   normalizeTextArray,
   stripHtml,
+  truncateSummary,
 } from '#lib/server/normalization.ts';
 import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
+import {
+  inferBodyOriginFromText,
+  type ArticleBodyOrigin,
+} from './body-origin.ts';
+
+export type { ArticleBodyOrigin } from './body-origin.ts';
 
 type FeedParser = Parser<Record<string, unknown>, Record<string, unknown>>;
 
@@ -54,6 +61,7 @@ export interface FetchedItem {
   author?: string;
   summary?: string;
   content?: string;
+  bodyOrigin?: ArticleBodyOrigin;
   imageUrl?: string;
   externalUrl?: string;
   categories: string[];
@@ -87,7 +95,12 @@ export function attachLazySanitizedBodies(
   let sanitizedContent: string | undefined;
   let contentComputed = false;
 
-  const target = { ...item } as FetchedItem & {
+  const target = {
+    ...item,
+    bodyOrigin:
+      item.bodyOrigin ??
+      inferBodyOriginFromText(bodies.rawSummary, bodies.rawContent),
+  } as FetchedItem & {
     [RAW_FETCHED_BODIES]?: RawFetchedBodies;
   };
   Object.defineProperty(target, RAW_FETCHED_BODIES, {
@@ -106,7 +119,7 @@ export function attachLazySanitizedBodies(
             const clean = sanitizeHtml(bodies.rawSummary, bodies.summaryBase);
             const bounded =
               clean.length > 500
-                ? stripHtml(clean).slice(0, 500).trim()
+                ? truncateSummary(bodies.rawSummary, 500)
                 : clean;
             sanitizedSummary = bounded || undefined;
           }
@@ -1512,14 +1525,32 @@ export async function fetchFeed(
         );
         let imageUrl = pickedMedia.url;
 
+        const explicitFullBody =
+          format === 'rss'
+            ? coerceText(item['content:encoded']).trim()
+            : (
+                coerceText(item['content:encoded']) || coerceText(item.content)
+              ).trim();
         const summary =
           coerceText(item.summary) ||
           coerceText(item.content) ||
           coerceText(item.contentSnippet);
-        const content =
-          coerceText(item['content:encoded']) ||
-          coerceText(item.content) ||
-          summary;
+        const content = explicitFullBody || coerceText(item.content) || summary;
+        const hasExplicitFullBody =
+          explicitFullBody.length > 0 &&
+          (stripHtml(explicitFullBody).length > 0 ||
+            /<(?:img|video|audio|iframe|figure|svg)\b/i.test(explicitFullBody));
+        const hasAnyBody =
+          hasExplicitFullBody ||
+          stripHtml(content).length > 0 ||
+          stripHtml(summary).length > 0 ||
+          /<(?:img|video|audio|iframe|figure|svg)\b/i.test(content) ||
+          /<(?:img|video|audio|iframe|figure|svg)\b/i.test(summary);
+        const bodyOrigin: ArticleBodyOrigin = hasExplicitFullBody
+          ? 'full'
+          : hasAnyBody
+            ? 'summary'
+            : 'empty';
 
         // Fallback: extract first img src from HTML content
         if (!imageUrl) {
@@ -1561,6 +1592,7 @@ export async function fetchFeed(
                 coerceText(item.author) ||
                 coerceText(item['dc:creator'])
               ).slice(0, MAX_AUTHOR_LENGTH) || undefined,
+            bodyOrigin,
             imageUrl: safeImageUrl || undefined,
             externalUrl:
               externalUrl && externalUrl !== safeUrl ? externalUrl : undefined,

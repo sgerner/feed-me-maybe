@@ -633,4 +633,55 @@ describe('offline article cache', () => {
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
   });
+
+  it('replaces cached offline article bodies when body_origin is crawled while still blocking summary downgrades', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'offline-crawl-sync',
+        url: 'https://example.com/offline-crawl',
+        title: 'Offline Crawl Sync',
+        summary: 'Short teaser',
+        content:
+          '<article><p>Clean article prose.</p><div class="chrome">Lots of old navigation boilerplate and related article links from before CSS selector cleanup.</div></article>',
+        body_origin: 'crawled',
+        read: false,
+        saved: false,
+      },
+    ]);
+
+    // Non-crawled shorter summary payload must NOT downgrade existing cached full body
+    await cacheArticles('reader', [
+      {
+        id: 'offline-crawl-sync',
+        url: 'https://example.com/offline-crawl',
+        title: 'Offline Crawl Sync',
+        summary: 'Short teaser',
+        content: '<p>Short teaser</p>',
+        body_origin: 'summary',
+        read: false,
+        saved: false,
+      },
+    ]);
+    expect((await getCachedArticles('reader'))[0]?.content).toContain(
+      'Lots of old navigation boilerplate',
+    );
+
+    // Crawled payload (e.g. from /api/offline/articles or reader SSE upgrade after CSS selector cleanup) replaces shorter body cleanly
+    await cacheArticles('reader', [
+      {
+        id: 'offline-crawl-sync',
+        url: 'https://example.com/offline-crawl',
+        title: 'Offline Crawl Sync',
+        summary: 'Short teaser',
+        content: '<article><p>Clean article prose.</p></article>',
+        body_origin: 'crawled',
+        read: false,
+        saved: false,
+      },
+    ]);
+    expect((await getCachedArticles('reader'))[0]).toMatchObject({
+      content: '<article><p>Clean article prose.</p></article>',
+      body_origin: 'crawled',
+    });
+  });
 });

@@ -66,6 +66,11 @@ const ALLOWED_TAGS = new Set<string>([
 const VOID_TAGS = new Set<string>(['br', 'col', 'hr', 'img', 'source']);
 
 const NON_TEXT_TAGS = new Set<string>([
+  'button',
+  'dialog',
+  'form',
+  'label',
+  'select',
   'script',
   'style',
   'textarea',

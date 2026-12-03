@@ -40,11 +40,17 @@ import { broadcast } from '#lib/server/realtime.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import {
+  normalizePersistedBodyOrigin,
+  resolveArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
+import {
   ARTICLE_CRAWL_BATCH_STAGGER_MS,
   enqueueAiProcess,
   enqueueArticleCrawl,
   enqueueJevProcess,
   MAX_CONCURRENT_ARTICLE_CRAWLS,
+  normalizeCrawlSettings,
   shouldBlockAutomaticArticleCrawl,
 } from '#lib/server/feed/job-queue.ts';
 import { normalizeFeedUrl } from '#lib/server/feed-management.ts';
@@ -448,16 +454,31 @@ export function commitFetchedFeedResult(options: {
 
   const newArticleIds: string[] = [];
   const webhookArticles: Record<string, unknown>[] = [];
+  const crawlQueuedArticleIds = new Set<string>();
   const aiQueuedArticleIds = new Set<string>();
   const rankingArticleIds = new Set<string>();
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
+  const supportsBodyOrigin = hasArticleColumn('body_origin');
+  const supportsCssSelector = hasFeedColumn('css_selector');
   const feedCrawlConfig = hasFeedColumn('fetch_full_text')
     ? (db
-        .prepare('SELECT enabled, fetch_full_text FROM feeds WHERE id = ?')
+        .prepare(
+          `SELECT enabled, fetch_full_text, use_proxy, ${supportsCssSelector ? 'css_selector' : "'' AS css_selector"} FROM feeds WHERE id = ?`,
+        )
         .get(feedId) as
-        { enabled: number | null; fetch_full_text: number | null } | undefined)
+        | {
+            enabled: number | null;
+            fetch_full_text: number | null;
+            use_proxy: number | null;
+            css_selector: string | null;
+          }
+        | undefined)
     : undefined;
+  const feedCrawlSettings = normalizeCrawlSettings({
+    cssSelector: feedCrawlConfig?.css_selector,
+    useProxy: feedCrawlConfig?.use_proxy,
+  });
   const queueFullTextCrawl = Boolean(
     fetchResult.items.length > 0 &&
     feedCrawlConfig?.enabled &&
@@ -475,6 +496,14 @@ export function commitFetchedFeedResult(options: {
     let articlesNew = 0;
     let crawlBatchQueued = 0;
     const batchFetchedAt = Date.now();
+    const readActiveArticleCrawl = db.prepare(
+      `SELECT 1 FROM jobs
+       WHERE type = 'article_crawl'
+         AND status IN ('queued', 'processing')
+         AND CASE WHEN json_valid(payload) = 1
+                  THEN json_extract(payload, '$.articleId') END = ?
+       LIMIT 1`,
+    );
     const queueStaggeredArticleCrawl = (targetArticleId: string) => {
       const scheduledAt =
         batchFetchedAt +
@@ -487,6 +516,7 @@ export function commitFetchedFeedResult(options: {
       });
       if (queuedJob) {
         crawlBatchQueued += 1;
+        crawlQueuedArticleIds.add(targetArticleId);
       }
     };
     type ExistingArticle = {
@@ -495,6 +525,7 @@ export function commitFetchedFeedResult(options: {
       guid: string | null;
       title: string | null;
       summary: string | null;
+      body_origin: string | null;
       image_url: string | null;
       content_length_lower: number | null;
       content_length_upper: number | null;
@@ -513,7 +544,24 @@ export function commitFetchedFeedResult(options: {
     const existingRows = db
       .prepare(
         `
-          SELECT id, url, guid, title, summary, image_url,
+          SELECT id, url, guid, title, summary,
+                 CASE
+                   WHEN ${supportsBodyOrigin ? "body_origin = 'crawled'" : '0'}
+                     OR id IN (
+                       SELECT CASE WHEN json_valid(payload) = 1
+                                   THEN json_extract(payload, '$.articleId') END
+                       FROM jobs
+                       WHERE type = 'article_crawl'
+                         AND status = 'completed'
+                         AND json_valid(payload) = 1
+                         AND json_extract(payload, '$.articleId') IS NOT NULL
+                         AND json_valid(result) = 1
+                         AND COALESCE(json_extract(result, '$.upgraded'), 0) = 1
+                     )
+                   THEN 'crawled'
+                   ELSE ${supportsBodyOrigin ? 'body_origin' : "''"}
+                 END AS body_origin,
+                 image_url,
                  length(content) AS content_length_lower,
                  length(CAST(content AS BLOB)) AS content_length_upper,
                  CASE WHEN content IS NOT NULL
@@ -713,13 +761,27 @@ export function commitFetchedFeedResult(options: {
       const boundedAuthor = item.author
         ? item.author.slice(0, MAX_AUTHOR_LENGTH)
         : '';
-      if (!existing.author && boundedAuthor) {
+      if (
+        boundedAuthor &&
+        (!existing.author ||
+          (isPopulatedGuidMatch && boundedAuthor !== existing.author))
+      ) {
         articleUpdates.push('author = ?');
         params.push(boundedAuthor);
         existing.author = boundedAuthor;
         needsUpdate = true;
         rankingInputChanged = true;
       }
+
+      let storedContent: string | null | undefined;
+      const getStoredContent = () => {
+        if (storedContent === undefined) {
+          const row = readExistingContent.get(existing.id) as
+            { content: string | null } | undefined;
+          storedContent = row?.content ?? null;
+        }
+        return storedContent;
+      };
 
       let shouldUpgradeContent = false;
       const hasCandidateContent = rawBodies
@@ -729,6 +791,15 @@ export function commitFetchedFeedResult(options: {
         if (!existing.has_content) {
           const newLen = item.content?.length || 0;
           shouldUpgradeContent = newLen > 0;
+        } else if (isPopulatedGuidMatch && existing.body_origin !== 'crawled') {
+          const existingBody = getStoredContent() || '';
+          if (!rawBodies || rawBodies.rawContent !== existingBody) {
+            const newContent = item.content || '';
+            if (newContent.length > 0 && newContent !== existingBody) {
+              shouldUpgradeContent = true;
+              storedContent = newContent;
+            }
+          }
         } else {
           const lowerLength = Number(existing.content_length_lower || 0);
           const upperLength = Number(existing.content_length_upper || 0);
@@ -740,16 +811,6 @@ export function commitFetchedFeedResult(options: {
             ? candidateRaw.length +
               tagCount * (rawBodies.contentBase.length + 50)
             : candidateRaw.length;
-
-          let storedContent: string | null | undefined;
-          const getStoredContent = () => {
-            if (storedContent === undefined) {
-              const row = readExistingContent.get(existing.id) as
-                { content: string | null } | undefined;
-              storedContent = row?.content ?? null;
-            }
-            return storedContent;
-          };
 
           if (maxPossibleLen > lowerLength + 50) {
             const newContent = item.content || '';
@@ -766,8 +827,10 @@ export function commitFetchedFeedResult(options: {
                 getStoredContent() || '',
               ).length;
               const newTextLen = stripHtml(newContent).length;
-              shouldUpgradeContent =
-                newTextLen > existingTextLen || existingTextLen === 0;
+              if (newTextLen > existingTextLen || existingTextLen === 0) {
+                shouldUpgradeContent = true;
+                storedContent = newContent;
+              }
             }
           }
 
@@ -779,16 +842,26 @@ export function commitFetchedFeedResult(options: {
             const existingBody = getStoredContent();
             if (!hasArticleAnalysisText(null, existingBody)) {
               const newContent = item.content || '';
-              shouldUpgradeContent =
+              if (
                 newContent.length > 0 &&
                 newContent.length !== lowerLength &&
-                hasArticleAnalysisText(null, newContent);
+                hasArticleAnalysisText(null, newContent)
+              ) {
+                shouldUpgradeContent = true;
+                storedContent = newContent;
+              }
             }
           }
         }
       }
 
       const rawSummaryCandidate = rawBodies ? rawBodies.rawSummary : undefined;
+      const existingSummary = existing.summary || '';
+      const isLongTagFreeSummary =
+        Boolean(rawBodies) &&
+        (rawSummaryCandidate || '').length > 500 &&
+        !/<\/?[a-z!][^>]*>/i.test(rawSummaryCandidate || '') &&
+        !/<\/?[a-z!][^>]*>/i.test(existingSummary);
       const mayNeedSummary =
         !shouldUpgradeContent &&
         (!existing.has_summary
@@ -796,13 +869,12 @@ export function commitFetchedFeedResult(options: {
           : isPopulatedGuidMatch &&
             Boolean(rawBodies ? rawSummaryCandidate : item.summary) &&
             (!rawBodies ||
-              (rawSummaryCandidate !== (existing.summary || '') &&
-                stripHtml(rawSummaryCandidate || '')
-                  .slice(0, 500)
-                  .trim() !==
-                  stripHtml(existing.summary || '')
+              (rawSummaryCandidate !== existingSummary &&
+                (!isLongTagFreeSummary ||
+                  stripHtml(rawSummaryCandidate || '')
                     .slice(0, 500)
-                    .trim())));
+                    .trim() !==
+                    stripHtml(existingSummary).slice(0, 500).trim()))));
 
       if (mayNeedSummary) {
         const sanitizedSummary = item.summary;
@@ -816,6 +888,16 @@ export function commitFetchedFeedResult(options: {
           params.push(sanitizedSummary);
           existing.summary = sanitizedSummary || '';
           existing.has_summary = 1;
+          if (supportsBodyOrigin && !existing.has_content) {
+            const nextOrigin = normalizePersistedBodyOrigin(
+              item.bodyOrigin,
+              existing.summary,
+              '',
+            );
+            articleUpdates.push('body_origin = ?');
+            params.push(nextOrigin);
+            existing.body_origin = nextOrigin;
+          }
           needsUpdate = true;
           rankingInputChanged = true;
         }
@@ -823,23 +905,38 @@ export function commitFetchedFeedResult(options: {
 
       const hasExistingCategories =
         parseJsonTextArray(existing.categories).length > 0;
-      if (!hasExistingCategories && item.categories.length > 0) {
+      if (item.categories.length > 0) {
         const serializedCategories = JSON.stringify(item.categories);
-        articleUpdates.push('categories = ?');
-        params.push(serializedCategories);
-        existing.categories = serializedCategories;
-        needsUpdate = true;
-        rankingInputChanged = true;
+        if (
+          !hasExistingCategories ||
+          (isPopulatedGuidMatch &&
+            serializedCategories !== (existing.categories || '[]'))
+        ) {
+          articleUpdates.push('categories = ?');
+          params.push(serializedCategories);
+          existing.categories = serializedCategories;
+          needsUpdate = true;
+          rankingInputChanged = true;
+        }
       }
 
-      if (!existing.image_url && item.imageUrl) {
+      if (
+        item.imageUrl &&
+        (!existing.image_url ||
+          (isPopulatedGuidMatch && item.imageUrl !== existing.image_url))
+      ) {
         articleUpdates.push('image_url = ?');
         params.push(item.imageUrl);
         existing.image_url = item.imageUrl;
         needsUpdate = true;
       }
 
-      if (supportsExternalUrl && !existing.external_url && item.externalUrl) {
+      if (
+        supportsExternalUrl &&
+        item.externalUrl &&
+        (!existing.external_url ||
+          (isPopulatedGuidMatch && item.externalUrl !== existing.external_url))
+      ) {
         articleUpdates.push('external_url = ?');
         params.push(item.externalUrl);
         existing.external_url = item.externalUrl;
@@ -851,14 +948,43 @@ export function commitFetchedFeedResult(options: {
         articleUpdates.push('content = ?');
         params.push(upgradedContent);
         existing.has_content = upgradedContent ? 1 : 0;
-        existing.content_length_lower = upgradedContent?.length || 0;
-        existing.content_length_upper = upgradedContent?.length || 0;
+        existing.content_length_lower = Array.from(
+          upgradedContent || '',
+        ).length;
+        existing.content_length_upper = Buffer.byteLength(
+          upgradedContent || '',
+          'utf8',
+        );
+        storedContent = upgradedContent ?? '';
+        const wasCrawled = existing.body_origin === 'crawled';
         const upgradedSummary = item.summary;
-        if (upgradedSummary) {
+        if (upgradedSummary && upgradedSummary !== (existing.summary || '')) {
           articleUpdates.push('summary = ?');
           params.push(upgradedSummary);
           existing.summary = upgradedSummary;
           existing.has_summary = 1;
+        }
+        if (supportsBodyOrigin) {
+          const nextOrigin = normalizePersistedBodyOrigin(
+            wasCrawled ? 'full' : item.bodyOrigin,
+            existing.summary || '',
+            upgradedContent || '',
+          );
+          articleUpdates.push('body_origin = ?');
+          params.push(nextOrigin);
+          existing.body_origin = nextOrigin;
+        }
+        if (wasCrawled) {
+          db.prepare(
+            `UPDATE jobs
+             SET result = json_set(result, '$.upgraded', json('false'))
+             WHERE type = 'article_crawl'
+               AND status = 'completed'
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.articleId') = ?
+               AND json_valid(result) = 1
+               AND COALESCE(json_extract(result, '$.upgraded'), 0) = 1`,
+          ).run(existing.id);
         }
         needsUpdate = true;
         rankingInputChanged = true;
@@ -873,20 +999,6 @@ export function commitFetchedFeedResult(options: {
 
       let existingVisible =
         !existing.hidden && !existing.rejected && !existing.thumbs_down;
-
-      if (queueFullTextCrawl && existingVisible && !existing.read) {
-        if (
-          !shouldBlockAutomaticArticleCrawl(existing.id, batchFetchedAt, db)
-        ) {
-          const currentRow = readExistingContent.get(existing.id) as
-            { content: string | null } | undefined;
-          const currentPlainLen = stripHtml(currentRow?.content || '').length;
-          const summaryPlainLen = stripHtml(existing.summary || '').length;
-          if (currentPlainLen <= summaryPlainLen) {
-            queueStaggeredArticleCrawl(existing.id);
-          }
-        }
-      }
 
       if (rankingInputChanged) {
         db.prepare(
@@ -907,12 +1019,7 @@ export function commitFetchedFeedResult(options: {
              WHERE article_id = ?`,
           ).run(existing.id);
         }
-        if (
-          shouldUpgradeContent &&
-          existingVisible &&
-          !existing.read &&
-          !existing.saved
-        ) {
+        if (existingVisible && !existing.read && !existing.saved) {
           applyPreferenceModelToArticle(existing.id);
           const refreshedVisibility = db
             .prepare(
@@ -932,7 +1039,45 @@ export function commitFetchedFeedResult(options: {
         }
         updateHeuristicScore(existing.id);
         refreshCombinedScore(existing.id);
-        if (existingVisible) rankingArticleIds.add(existing.id);
+      }
+
+      if (
+        queueFullTextCrawl &&
+        existingVisible &&
+        !existing.read &&
+        !(existing.saved && existing.has_content)
+      ) {
+        const currentOrigin = resolveArticleBodyOrigin({
+          bodyOrigin: existing.body_origin,
+          summary: existing.summary,
+          content: existing.has_content ? (getStoredContent() ?? '') : '',
+        });
+        if (
+          shouldCrawlArticleBody(
+            currentOrigin,
+            feedCrawlSettings.cssSelector,
+          ) &&
+          !shouldBlockAutomaticArticleCrawl(
+            existing.id,
+            batchFetchedAt,
+            db,
+            feedCrawlSettings,
+          )
+        ) {
+          queueStaggeredArticleCrawl(existing.id);
+        }
+      }
+
+      const crawlActive =
+        crawlQueuedArticleIds.has(existing.id) ||
+        Boolean(readActiveArticleCrawl.get(existing.id));
+      if (crawlActive) {
+        crawlQueuedArticleIds.add(existing.id);
+        return;
+      }
+
+      if (rankingInputChanged && existingVisible) {
+        rankingArticleIds.add(existing.id);
       }
 
       const shouldQueueAi =
@@ -991,49 +1136,53 @@ export function commitFetchedFeedResult(options: {
 
       const sanitizedSummary = item.summary || '';
       const sanitizedContent = item.content || '';
+      const persistedBodyOrigin = normalizePersistedBodyOrigin(
+        item.bodyOrigin,
+        sanitizedSummary,
+        sanitizedContent,
+      );
       const boundedAuthor = item.author
         ? item.author.slice(0, MAX_AUTHOR_LENGTH)
         : '';
 
-      const articleColumns = supportsExternalUrl
-        ? 'id, feed_id, guid, url, title, author, summary, content, image_url, external_url, categories, published_at, fetched_at, created_at, updated_at'
-        : 'id, feed_id, guid, url, title, author, summary, content, image_url, categories, published_at, fetched_at, created_at, updated_at';
-      const articleValues = supportsExternalUrl
-        ? [
-            articleId,
-            feedId,
-            guid,
-            normalizedUrl,
-            item.title,
-            boundedAuthor,
-            sanitizedSummary,
-            sanitizedContent,
-            item.imageUrl || '',
-            item.externalUrl || '',
-            JSON.stringify(item.categories),
-            storedPublishedAt,
-            fetchedAt,
-            batchFetchedAt,
-            batchFetchedAt,
-          ]
-        : [
-            articleId,
-            feedId,
-            guid,
-            normalizedUrl,
-            item.title,
-            boundedAuthor,
-            sanitizedSummary,
-            sanitizedContent,
-            item.imageUrl || '',
-            JSON.stringify(item.categories),
-            storedPublishedAt,
-            fetchedAt,
-            batchFetchedAt,
-            batchFetchedAt,
-          ];
+      const columnNames = [
+        'id',
+        'feed_id',
+        'guid',
+        'url',
+        'title',
+        'author',
+        'summary',
+        'content',
+        ...(supportsBodyOrigin ? ['body_origin'] : []),
+        'image_url',
+        ...(supportsExternalUrl ? ['external_url'] : []),
+        'categories',
+        'published_at',
+        'fetched_at',
+        'created_at',
+        'updated_at',
+      ];
+      const articleValues = [
+        articleId,
+        feedId,
+        guid,
+        normalizedUrl,
+        item.title,
+        boundedAuthor,
+        sanitizedSummary,
+        sanitizedContent,
+        ...(supportsBodyOrigin ? [persistedBodyOrigin] : []),
+        item.imageUrl || '',
+        ...(supportsExternalUrl ? [item.externalUrl || ''] : []),
+        JSON.stringify(item.categories),
+        storedPublishedAt,
+        fetchedAt,
+        batchFetchedAt,
+        batchFetchedAt,
+      ];
       db.prepare(
-        `INSERT INTO articles (${articleColumns}) VALUES (${articleValues.map(() => '?').join(', ')})`,
+        `INSERT INTO articles (${columnNames.join(', ')}) VALUES (${articleValues.map(() => '?').join(', ')})`,
       ).run(...articleValues);
       applyPreferenceModelToArticle(articleId);
       const visibility = db
@@ -1047,11 +1196,20 @@ export function commitFetchedFeedResult(options: {
         !visibility?.hidden &&
         !visibility?.rejected &&
         !visibility?.thumbs_down;
-      if (isVisible && queueFullTextCrawl) {
-        queueStaggeredArticleCrawl(articleId);
-      }
       if (
         isVisible &&
+        queueFullTextCrawl &&
+        shouldCrawlArticleBody(
+          persistedBodyOrigin,
+          feedCrawlSettings.cssSelector,
+        )
+      ) {
+        queueStaggeredArticleCrawl(articleId);
+      }
+      const crawlQueued = crawlQueuedArticleIds.has(articleId);
+      if (
+        isVisible &&
+        !crawlQueued &&
         queueAi &&
         hasArticleAnalysisText(sanitizedSummary, sanitizedContent)
       ) {
@@ -1065,13 +1223,14 @@ export function commitFetchedFeedResult(options: {
       if (newArticle) webhookArticles.push(newArticle);
 
       newArticleIds.push(articleId);
-      if (isVisible) rankingArticleIds.add(articleId);
+      if (isVisible && !crawlQueued) rankingArticleIds.add(articleId);
       const inserted: ExistingArticle = {
         id: articleId,
         url: normalizedUrl,
         guid: guid || null,
         title: item.title,
         summary: sanitizedSummary || null,
+        body_origin: persistedBodyOrigin,
         image_url: item.imageUrl || null,
         content_length_lower: sanitizedContent.length,
         content_length_upper: sanitizedContent.length,
@@ -1148,7 +1307,12 @@ export function commitFetchedFeedResult(options: {
   }
 
   for (const articleId of rankingArticleIds) {
-    if (aiQueuedArticleIds.has(articleId)) continue;
+    if (
+      crawlQueuedArticleIds.has(articleId) ||
+      aiQueuedArticleIds.has(articleId)
+    ) {
+      continue;
+    }
     try {
       enqueueJevProcess(articleId, { feedId });
     } catch (err) {

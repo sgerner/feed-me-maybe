@@ -367,7 +367,7 @@ describe('feed ingester identity and duplicate handling', () => {
     ).run('feed-content-upgrade', 'https://example.com/rss', 'rss', now, now);
 
     const item = {
-      guid: 'stable-guid',
+      guid: '',
       url: 'https://example.com/story',
       title: 'Story',
       summary: 'Short summary',
@@ -759,6 +759,9 @@ describe('feed ingester identity and duplicate handling', () => {
         (await ingestFeed({ feedId: 'feed-lazy-sanitize' })).articlesNew,
       ).toBe(1);
       expect(sanitizeSpy).toHaveBeenCalled();
+      db.prepare(
+        "UPDATE articles SET body_origin = 'crawled' WHERE feed_id = ?",
+      ).run('feed-lazy-sanitize');
 
       // Poll 2: identical item should not run sanitizeHtml at all
       sanitizeSpy.mockClear();
@@ -1378,5 +1381,122 @@ describe('feed ingester identity and duplicate handling', () => {
       { id: 'fresh-null-log', status: 'error' },
       { id: 'stale-fetching-null-log', status: 'error' },
     ]);
+  });
+
+  it('applies GUID-matched publisher edits to feed-delivered bodies without overwriting crawled full text', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-guid-edits',
+      'https://guid-edits.example/rss',
+      'GUID Edits Feed',
+      now,
+      now,
+    );
+
+    // 1. Initial ingest of two GUID items: one full feed post, one summary teaser
+    commitFetchedFeedResult({
+      feedId: 'feed-guid-edits',
+      startedAt: now,
+      fetchResult: {
+        success: true,
+        title: 'GUID Edits Feed',
+        items: [
+          {
+            guid: 'guid-full-1',
+            url: 'https://guid-edits.example/posts/1',
+            title: 'Draft Title v1',
+            author: 'Alice',
+            summary: 'Initial summary v1',
+            content:
+              '<p>Initial longer draft body with redundant paragraph that the author later tightens in v2.</p>',
+            bodyOrigin: 'full',
+            categories: ['draft'],
+          },
+          {
+            guid: 'guid-crawled-2',
+            url: 'https://guid-edits.example/posts/2',
+            title: 'Teaser Post v1',
+            author: 'Bob',
+            summary: 'Short RSS teaser.',
+            content: '<p>Short RSS teaser.</p>',
+            bodyOrigin: 'summary',
+            categories: ['news'],
+          },
+        ],
+      },
+    });
+
+    // Simulate guid-crawled-2 having been upgraded by publisher full-text crawl
+    const crawledBody =
+      '<article><p>Complete publisher-crawled article body with comprehensive investigation details that must survive subsequent RSS polls.</p></article>';
+    db.prepare(
+      `UPDATE articles
+       SET content = ?, body_origin = 'crawled', updated_at = ?
+       WHERE guid = 'guid-crawled-2'`,
+    ).run(crawledBody, now + 10);
+
+    // 2. Subsequent poll: publisher edits guid-full-1 (shorter tightened prose + updated title) AND slightly tweaks guid-crawled-2's teaser
+    commitFetchedFeedResult({
+      feedId: 'feed-guid-edits',
+      startedAt: now + 1_000,
+      fetchResult: {
+        success: true,
+        title: 'GUID Edits Feed',
+        items: [
+          {
+            guid: 'guid-full-1',
+            url: 'https://guid-edits.example/posts/1',
+            title: 'Published Title v2',
+            author: 'Alice Chen',
+            summary: 'Updated summary v2',
+            content: '<p>Tightened corrected v2 body.</p>',
+            bodyOrigin: 'full',
+            categories: ['published'],
+          },
+          {
+            guid: 'guid-crawled-2',
+            url: 'https://guid-edits.example/posts/2',
+            title: 'Teaser Post v2',
+            author: 'Bob',
+            summary: 'Slightly edited short RSS teaser.',
+            content: '<p>Slightly edited short RSS teaser.</p>',
+            bodyOrigin: 'summary',
+            categories: ['news'],
+          },
+        ],
+      },
+    });
+
+    const fullRow = db
+      .prepare(
+        'SELECT title, author, summary, content, body_origin, categories FROM articles WHERE guid = ?',
+      )
+      .get('guid-full-1');
+    expect(fullRow).toEqual({
+      title: 'Published Title v2',
+      author: 'Alice Chen',
+      summary: 'Updated summary v2',
+      content: '<p>Tightened corrected v2 body.</p>',
+      body_origin: 'full',
+      categories: '["published"]',
+    });
+
+    const crawledRow = db
+      .prepare(
+        'SELECT title, summary, content, body_origin FROM articles WHERE guid = ?',
+      )
+      .get('guid-crawled-2');
+    expect(crawledRow).toEqual({
+      title: 'Teaser Post v2',
+      summary: 'Slightly edited short RSS teaser.',
+      content: crawledBody,
+      body_origin: 'crawled',
+    });
   });
 });

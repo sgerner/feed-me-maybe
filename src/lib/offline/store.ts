@@ -85,9 +85,11 @@ export async function activateOfflineUser(userScope: string): Promise<string> {
 function preserveArticleContent(
   incomingContent: string | null | undefined,
   previousContent: string | null | undefined,
+  options: { allowShorter?: boolean } = {},
 ): string | null | undefined {
   if (typeof incomingContent === 'string' && incomingContent.length > 0) {
     if (
+      !options.allowShorter &&
       typeof previousContent === 'string' &&
       previousContent.length > incomingContent.length
     ) {
@@ -130,6 +132,7 @@ function hasCachedArticleChanged(
     (previous.author ?? null) !== (next.author ?? null) ||
     (previous.summary ?? null) !== (next.summary ?? null) ||
     (previous.content ?? null) !== (next.content ?? null) ||
+    (previous.body_origin ?? null) !== (next.body_origin ?? null) ||
     (previous.image_url ?? null) !== (next.image_url ?? null) ||
     (previous.published_at ?? null) !== (next.published_at ?? null) ||
     (previous.fetched_at ?? null) !== (next.fetched_at ?? null) ||
@@ -317,7 +320,11 @@ export async function cacheArticles(
           {
             ...previous,
             ...article,
-            content: preserveArticleContent(article.content, previous?.content),
+            content: preserveArticleContent(
+              article.content,
+              previous?.content,
+              { allowShorter: article.body_origin === 'crawled' },
+            ),
           },
           pending,
         );
@@ -367,7 +374,9 @@ export async function cacheSavedArticles(
         {
           ...previous,
           ...article,
-          content: preserveArticleContent(article.content, previous?.content),
+          content: preserveArticleContent(article.content, previous?.content, {
+            allowShorter: article.body_origin === 'crawled',
+          }),
           saved: true,
         },
         pending,
@@ -900,7 +909,9 @@ export async function cacheOfflineSnapshot(
         {
           ...previous,
           ...article,
-          content: preserveArticleContent(article.content, previous?.content),
+          content: preserveArticleContent(article.content, previous?.content, {
+            allowShorter: article.body_origin === 'crawled',
+          }),
         },
         pending,
       );
@@ -1010,6 +1021,30 @@ function isOfflineArticle(value: unknown): value is OfflineArticle {
   );
 }
 
+let scheduledBodyRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function cancelScheduledOfflineArticleBodyRefresh(): void {
+  if (scheduledBodyRefreshTimer !== null) {
+    clearTimeout(scheduledBodyRefreshTimer);
+    scheduledBodyRefreshTimer = null;
+  }
+}
+
+export function scheduleOfflineArticleBodyRefresh(
+  userScope: string,
+  delayMs = 600,
+  fetchImpl: typeof fetch = fetch,
+): void {
+  cancelScheduledOfflineArticleBodyRefresh();
+  scheduledBodyRefreshTimer = setTimeout(
+    () => {
+      scheduledBodyRefreshTimer = null;
+      void refreshOfflineArticleBodies(userScope, fetchImpl).catch(() => false);
+    },
+    Math.max(0, delayMs),
+  );
+}
+
 /** Refresh bounded private article bodies from an authenticated, no-store API. */
 export async function refreshOfflineArticleBodies(
   userScope: string,
@@ -1069,6 +1104,7 @@ export async function applyMutationToCachedArticle(
 }
 
 export async function clearOfflinePrivateData(): Promise<void> {
+  cancelScheduledOfflineArticleBodyRefresh();
   return serialize(async () => {
     await clearOfflineStores();
 

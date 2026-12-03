@@ -73,9 +73,12 @@
   let feedUrl = $state(seededUrl);
   let feedTitle = $state('');
   let feedCategory = $state('');
+  let fetchFullText = $state(false);
+  let cssSelector = $state('');
   let loading = $state(false);
   let feedError = $state('');
   let feedUrlInvalid = $state(false);
+  let cssSelectorInvalid = $state(false);
   let candidates = $state<FeedPreviewCandidate[]>(seededCandidates);
   let selectedCandidateUrls = $state<string[]>(
     buildInitialSelectedUrls(seededCandidates),
@@ -195,11 +198,14 @@
     }
     feedUrl = '';
     feedTitle = '';
+    fetchFullText = false;
+    cssSelector = '';
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
     feedError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
     await tick();
     urlInputEl?.focus();
   }
@@ -278,18 +284,26 @@
     setBusy(true);
     feedError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
 
     try {
+      const trimmedSelector = cssSelector.trim();
+      const crawlFields = {
+        ...(fetchFullText ? { fetch_full_text: true } : {}),
+        ...(trimmedSelector ? { css_selector: trimmedSelector } : {}),
+      };
       const requestBody =
         targetUrls.length === 1
           ? {
               url: targetUrls[0],
               title: feedTitle.trim(),
               category: feedCategory.trim(),
+              ...crawlFields,
             }
           : {
               urls: targetUrls,
               category: feedCategory.trim(),
+              ...crawlFields,
             };
 
       const response = await fetchWithCsrf('/api/feeds', {
@@ -312,6 +326,7 @@
 
       if (!response.ok) {
         feedError = payload?.error || 'Failed to add feed';
+        cssSelectorInvalid = payload?.field === 'css_selector';
         return;
       }
 
@@ -325,6 +340,9 @@
       feedUrl = '';
       feedTitle = '';
       feedCategory = '';
+      fetchFullText = false;
+      cssSelector = '';
+      cssSelectorInvalid = false;
       candidates = [];
       selectedCandidateUrls = [];
       submittedSiteUrl = '';
@@ -702,6 +720,47 @@
       <option value={category}></option>
     {/each}
   </datalist>
+
+  <div class="space-y-3 border-t border-white/10 pt-3">
+    <label
+      class="flex cursor-pointer items-center gap-2.5 text-sm text-surface-200"
+    >
+      <input
+        id="{idPrefix}-fetch-full-text"
+        name="fetchFullText"
+        type="checkbox"
+        bind:checked={fetchFullText}
+        class="accent-primary-500"
+        disabled={formDisabled}
+      />
+      <span>Fetch full text automatically</span>
+    </label>
+
+    <label class="label block">
+      <span class="mb-1 block text-sm font-medium text-surface-200">
+        CSS selector rules
+        <span class="font-normal text-surface-300">(optional)</span>
+      </span>
+      <input
+        id="{idPrefix}-css-selector"
+        name="cssSelector"
+        type="text"
+        bind:value={cssSelector}
+        oninput={() => {
+          feedError = '';
+          cssSelectorInvalid = false;
+        }}
+        placeholder="e.g. article .post-body, [itemprop=&quot;articleBody&quot;]"
+        autocomplete="off"
+        class="input glass-input w-full font-mono text-sm"
+        aria-invalid={cssSelectorInvalid ? 'true' : undefined}
+        disabled={formDisabled}
+      />
+      <span class="mt-1 block text-xs text-surface-300">
+        Tried before Readability when extracting publisher pages.
+      </span>
+    </label>
+  </div>
 
   {#if allowAddAnother}
     <label

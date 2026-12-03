@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   getPreferenceFeatureKeysForArticles,
@@ -351,8 +352,11 @@ export function refreshRankingAfterProfileMutations(
 }
 
 /** Keep Jev's reader-profile snapshot guard honest for other profile inputs. */
-export function refreshRankingAfterProfileMutation(articleId: string): void {
-  refreshRankingAfterProfileMutations([articleId]);
+export function refreshRankingAfterProfileMutation(
+  articleId: string,
+  options: { wakePoller?: boolean } = {},
+): void {
+  refreshRankingAfterProfileMutations([articleId], options);
 }
 
 function refreshCohortTargets(input: {
@@ -584,6 +588,7 @@ export async function flushRankingRefreshQueue(
   const db = getDb();
   const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
   const rankingProviderConfigured = isRankingProviderConfigured();
+  const aiConfigured = isAiProcessingConfigured();
   // Normally the foreign key removes these with their articles. Clean up
   // leftovers from databases where foreign-key enforcement was disabled so
   // they cannot keep the poller waking on work that can never be processed.
@@ -603,12 +608,21 @@ export async function flushRankingRefreshQueue(
        WHERE (? = 0 OR f.enabled = 0 OR q.not_before <= ?)
          AND (
            f.enabled = 0
-           OR NOT EXISTS (
-             SELECT 1 FROM jobs crawl
-             WHERE crawl.type = 'article_crawl'
-               AND crawl.status IN ('queued', 'processing')
-               AND CASE WHEN json_valid(crawl.payload) = 1
-                        THEN json_extract(crawl.payload, '$.articleId') END = q.article_id
+           OR (
+             NOT EXISTS (
+               SELECT 1 FROM jobs crawl
+               WHERE crawl.type = 'article_crawl'
+                 AND crawl.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(crawl.payload) = 1
+                          THEN json_extract(crawl.payload, '$.articleId') END = q.article_id
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs ai
+               WHERE ai.type = 'ai_process'
+                 AND (ai.status = 'processing' OR (? = 1 AND ai.status = 'queued'))
+                 AND CASE WHEN json_valid(ai.payload) = 1
+                          THEN json_extract(ai.payload, '$.articleId') END = q.article_id
+             )
            )
          )
        ORDER BY q.created_at ASC, q.article_id ASC
@@ -617,6 +631,7 @@ export async function flushRankingRefreshQueue(
     .all(
       rankingProviderConfigured ? 1 : 0,
       now,
+      aiConfigured ? 1 : 0,
       Math.max(1, Math.floor(limit)),
     ) as Array<{
     article_id: string;

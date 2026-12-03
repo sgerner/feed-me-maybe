@@ -5,6 +5,7 @@ import {
   normalizeTextArray,
   parseJsonTextArray,
   stripHtml,
+  truncateSummary,
 } from './normalization';
 
 describe('provider value normalization', () => {
@@ -57,22 +58,21 @@ describe('provider value normalization', () => {
     expect(coerceText({ x: 'ignored', count: 42 })).toBe('');
   });
 
-  it('decodes entity-encoded scripts and tags before stripping markup', async () => {
-    const { stripHtml } = await import('./normalization');
+  it('strips raw markup first and decodes escaped code tokens once as visible text', () => {
     expect(
       stripHtml(
-        '&lt;script&gt;alert(1)&lt;/script&gt;&lt;img src=x&gt;Hello &amp;amp; Co.',
+        '<script>alert(1)</script><img src=x><p>Hello <code>Vec&lt;String&gt;</code> &amp; <code>&lt;Button /&gt;</code></p>',
       ),
-    ).toBe('Hello & Co.');
-    expect(stripHtml('&lt;img src="https://example.com/a.png"&gt;')).toBe('');
+    ).toBe('Hello Vec<String> & <Button />');
+    expect(stripHtml('<img src="https://example.com/a.png">')).toBe('');
+    expect(
+      stripHtml(
+        '<p>Keep &amp;amp; literal once: &lt;T&gt; &amp; &#x26; &ldquo;quotes&rdquo;</p>',
+      ),
+    ).toBe('Keep &amp; literal once: <T> & & “quotes”');
   });
 
-  it('preserves double-entity decoding, valid HTML behavior, and literal angle brackets', () => {
-    expect(
-      stripHtml(
-        '&lt;p&gt;Use &amp;lt;T&amp;gt; &amp;amp; &amp;#x26; &amp;ldquo;quotes&amp;rdquo;&lt;/p&gt;',
-      ),
-    ).toBe('Use <T> & & “quotes”');
+  it('preserves valid HTML stripping behavior and literal angle brackets', () => {
     expect(
       stripHtml(
         'İstanbul <SCRIPT type="module">const fake = "</script-widget>";</SCRIPT><STYLE media="screen">body > p { color: red; }</STYLE><!-- hidden <script> --><style-scope>Merhaba</style-scope>',
@@ -87,34 +87,44 @@ describe('provider value normalization', () => {
     );
   });
 
-  it('consumes unclosed comments, script blocks, style blocks, and tags at end of input', () => {
+  it('consumes unclosed raw comments, script blocks, style blocks, and tags while keeping escaped text', () => {
     expect(stripHtml('Visible <!-- unclosed comment with trailing text')).toBe(
       'Visible',
     );
-    expect(stripHtml('Visible &lt;!-- unclosed entity comment')).toBe(
-      'Visible',
+    expect(stripHtml('Visible &lt;!-- escaped comment text')).toBe(
+      'Visible <!-- escaped comment text',
     );
     expect(stripHtml('Visible <script>alert("unclosed")')).toBe('Visible');
-    expect(stripHtml('Visible &lt;script&gt;alert("unclosed")')).toBe(
-      'Visible',
+    expect(stripHtml('Visible &lt;script&gt;escaped()')).toBe(
+      'Visible <script>escaped()',
     );
     expect(stripHtml('Visible <style>.hidden { display: none;')).toBe(
-      'Visible',
-    );
-    expect(stripHtml('Visible &lt;style&gt;.hidden { display: none;')).toBe(
       'Visible',
     );
     expect(stripHtml('Visible <div class="unclosed" data-x="1"')).toBe(
       'Visible',
     );
-    expect(stripHtml('Visible &lt;div class="unclosed"')).toBe('Visible');
     expect(stripHtml('Visible </section')).toBe('Visible');
   });
 
-  it('scales linearly from 3000 to 12000 unclosed entity-encoded openers', () => {
+  it('truncates summaries safely without splitting escaped entities or surrogate pairs', () => {
+    expect(
+      truncateSummary(
+        '<p>Rust uses <code>Vec&lt;String&gt;</code> &amp; <code>&lt;Button /&gt;</code></p>',
+      ),
+    ).toBe('Rust uses Vec&lt;String&gt; &amp; &lt;Button /&gt;');
+
+    const nearBoundary = `${'a'.repeat(497)}&lt;tag&gt;`;
+    const truncated = truncateSummary(nearBoundary, 500);
+    expect(truncated.length).toBeLessThanOrEqual(500);
+    expect(truncated).toBe('a'.repeat(497));
+    expect(truncated.endsWith('&lt')).toBe(false);
+  });
+
+  it('scales linearly from 3000 to 12000 unclosed raw comment openers', () => {
     const marker = 'feed-summary-marker';
-    const smallBody = `${marker} ${'&lt;!--'.repeat(3000)}`;
-    const largeBody = `${marker} ${'&lt;!--'.repeat(12000)}`;
+    const smallBody = `${marker} ${'<!--'.repeat(3000)}`;
+    const largeBody = `${marker} ${'<!--'.repeat(12000)}`;
 
     // Warm up JIT before timing comparisons.
     expect(stripHtml(smallBody)).toBe(marker);
@@ -127,9 +137,9 @@ describe('provider value normalization', () => {
 
     const measureMedianBatchMs = (input: string): number => {
       const samples: number[] = [];
-      for (let trial = 0; trial < 5; trial++) {
+      for (let trial = 0; trial < 7; trial++) {
         const start = performance.now();
-        for (let i = 0; i < 8; i++) {
+        for (let i = 0; i < 64; i++) {
           if (stripHtml(input) !== marker) {
             throw new Error('Unexpected stripHtml output');
           }
@@ -137,14 +147,14 @@ describe('provider value normalization', () => {
         samples.push(performance.now() - start);
       }
       samples.sort((a, b) => a - b);
-      return samples[2];
+      return samples[3];
     };
 
-    const netSmall = Math.max(measureMedianBatchMs(smallBody), 0.5);
+    const netSmall = Math.max(measureMedianBatchMs(smallBody), 1.0);
     const netLarge = measureMedianBatchMs(largeBody);
     expect(netLarge / netSmall).toBeLessThan(8.0);
 
-    for (const token of ['&lt;script&gt;', '&lt;style&gt;', '&lt;div a=1 ']) {
+    for (const token of ['<script>', '<style>', '<div a=1 ']) {
       const payload = `${marker} ${token.repeat(12000)}`;
       const start = performance.now();
       expect(stripHtml(payload)).toBe(marker);

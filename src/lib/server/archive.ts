@@ -2,9 +2,15 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
 import {
+  MIN_CSS_SELECTOR_TEXT_LENGTH,
+  MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+} from '#lib/constants/article-extraction.ts';
+import {
   formatContent,
   sanitizeHtml as sanitizeContent,
 } from '../utils/format';
+
+export { MIN_CSS_SELECTOR_TEXT_LENGTH, MIN_EXTRACTED_ARTICLE_TEXT_LENGTH };
 import * as fetcherModule from './feed/fetcher';
 import {
   MAX_HTML_RESPONSE_BYTES,
@@ -68,6 +74,8 @@ export type PublisherFetchFailure = {
   retryable: boolean;
   httpStatus?: number;
   retryAt?: number;
+  ssrfBlocked?: boolean;
+  selectorTooShort?: boolean;
   reason:
     | 'http_error'
     | 'timeout'
@@ -148,6 +156,10 @@ export function classifyPublisherFetchException(
     return {
       error: safeFetchErr.message || 'Blocked publisher fetch',
       retryable: false,
+      ssrfBlocked:
+        safeFetchErr.code === 'private_network' ||
+        safeFetchErr.code === 'invalid_url' ||
+        safeFetchErr.code === 'unsafe_redirect',
       reason: 'blocked_fetch',
     };
   }
@@ -1450,6 +1462,90 @@ function normalizeContent(html: string, baseUrl: string): string {
   return sanitizeContent(html, baseUrl);
 }
 
+const STRIPPED_SELECTOR_TAGS = new Set([
+  'button',
+  'dialog',
+  'select',
+  'label',
+  'form',
+  'nav',
+]);
+
+function hasHiddenInlineStyle(styleValue: string | null | undefined): boolean {
+  if (!styleValue) return false;
+  return /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(
+    styleValue,
+  );
+}
+
+function isPrunedSelectorElement(node: {
+  tagName?: string;
+  getAttribute?: (name: string) => string | null;
+  hasAttribute?: (name: string) => boolean;
+}): boolean {
+  const tag = node.tagName?.toLowerCase() || '';
+  if (!tag) return false;
+  if (STRIPPED_SELECTOR_TAGS.has(tag)) return true;
+  if (node.hasAttribute?.('hidden')) return true;
+  const ariaHidden = node.getAttribute?.('aria-hidden')?.trim().toLowerCase();
+  if (ariaHidden === 'true') return true;
+  const role = node.getAttribute?.('role')?.trim().toLowerCase();
+  if (role === 'navigation') return true;
+  if (hasHiddenInlineStyle(node.getAttribute?.('style'))) return true;
+  return false;
+}
+
+function isOrHasPrunedAncestor(candidate: {
+  tagName?: string;
+  parentNode?: unknown;
+  getAttribute?: (name: string) => string | null;
+  hasAttribute?: (name: string) => boolean;
+}): boolean {
+  let current: typeof candidate | null = candidate;
+  while (current) {
+    if (isPrunedSelectorElement(current)) return true;
+    current = (current.parentNode as typeof candidate | undefined) ?? null;
+  }
+  return false;
+}
+
+function serializePrunedSelectorElement(element: {
+  cloneNode?: (deep?: boolean) => unknown;
+  outerHTML?: string;
+  innerHTML?: string;
+}): string {
+  if (typeof element.cloneNode !== 'function') {
+    return element.outerHTML || element.innerHTML || '';
+  }
+  const clone = element.cloneNode(true) as {
+    outerHTML?: string;
+    innerHTML?: string;
+    querySelectorAll?: (selector: string) => ArrayLike<{
+      tagName?: string;
+      getAttribute?: (name: string) => string | null;
+      hasAttribute?: (name: string) => boolean;
+      remove?: () => void;
+    }>;
+  };
+  if (typeof clone.querySelectorAll === 'function') {
+    const candidates = Array.from(
+      clone.querySelectorAll(
+        'button, select, label, form, nav, dialog, [hidden], [aria-hidden], [role], [style]',
+      ),
+    );
+    for (const node of candidates) {
+      if (isPrunedSelectorElement(node)) {
+        node.remove?.();
+      }
+    }
+  }
+  return clone.outerHTML || clone.innerHTML || '';
+}
+
+function plainTextLength(html: string): number {
+  return stripTags(html).replace(/\s+/g, ' ').trim().length;
+}
+
 function filterTopLevelMatches<T extends { parentNode: unknown }>(
   matches: T[],
 ): T[] {
@@ -1472,6 +1568,7 @@ function extractFromDocumentWithCssSelector(
   pageUrl: string,
   cssSelector: string,
   resolveTitle: () => string,
+  options: { onTooShort?: () => void } = {},
 ): { title: string; content: string } | null {
   const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
@@ -1481,14 +1578,14 @@ function extractFromDocumentWithCssSelector(
   try {
     const matches = Array.from(
       document.querySelectorAll(validation.normalized),
-    );
+    ).filter((candidate) => !isOrHasPrunedAncestor(candidate));
     if (matches.length === 0) {
       return null;
     }
 
     const topLevelMatches = filterTopLevelMatches(matches);
     const combinedHtml = topLevelMatches
-      .map((element) => element.outerHTML || element.innerHTML || '')
+      .map((element) => serializePrunedSelectorElement(element))
       .filter(Boolean)
       .join('\n');
     if (!combinedHtml.trim()) {
@@ -1497,6 +1594,10 @@ function extractFromDocumentWithCssSelector(
 
     const content = normalizeContent(combinedHtml, pageUrl);
     if (!content.trim() || isGarbageContent(content)) {
+      return null;
+    }
+    if (plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH) {
+      options.onTooShort?.();
       return null;
     }
 
@@ -1561,11 +1662,18 @@ function extractWithReadability(
   }
 }
 
+export type PublisherArticleResult = {
+  title: string;
+  content: string;
+  imageUrl?: string;
+  selectorMatched?: boolean;
+};
+
 export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
-) {
+): Promise<PublisherArticleResult | null> {
   const page = await fetchPage(url, 12000, proxyBaseUrl, undefined, {
     captureDiagnostics: true,
   });
@@ -1595,16 +1703,22 @@ export async function fetchPublisherArticle(
   const lowerHtml = toAsciiLowerCase(cleanedHtml);
   const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, page.url);
   const trimmedSelector = cssSelector?.trim() || '';
+  let selectorMatchedTooShort = false;
   const selectorParsed = trimmedSelector
     ? extractFromDocumentWithCssSelector(
         document,
         page.url,
         trimmedSelector,
         () => extractTitleFromLower(cleanedHtml, lowerHtml, ''),
+        {
+          onTooShort: () => {
+            selectorMatchedTooShort = true;
+          },
+        },
       )
     : null;
   if (selectorParsed) {
-    return { ...selectorParsed, imageUrl };
+    return { ...selectorParsed, imageUrl, selectorMatched: true };
   }
 
   const readabilityParsed = extractFromDocumentWithReadability(
@@ -1613,8 +1727,11 @@ export async function fetchPublisherArticle(
   );
   if (!readabilityParsed || !readabilityParsed.content.trim()) {
     recordPublisherFailure({
-      error: 'Failed to extract full text from publisher',
+      error: selectorMatchedTooShort
+        ? `CSS selector "${trimmedSelector}" matched too little article text`
+        : 'Failed to extract full text from publisher',
       retryable: false,
+      ...(selectorMatchedTooShort ? { selectorTooShort: true } : {}),
       reason: 'empty_extraction',
     });
     return null;
@@ -1629,14 +1746,17 @@ export async function fetchPublisherArticle(
   }
   if (isGarbageContent(readabilityParsed.content)) {
     recordPublisherFailure({
-      error: 'Failed to extract full text from publisher',
+      error: selectorMatchedTooShort
+        ? `CSS selector "${trimmedSelector}" matched too little article text`
+        : 'Failed to extract full text from publisher',
       retryable: false,
+      ...(selectorMatchedTooShort ? { selectorTooShort: true } : {}),
       reason: 'empty_extraction',
     });
     return null;
   }
 
-  return { ...readabilityParsed, imageUrl };
+  return { ...readabilityParsed, imageUrl, selectorMatched: false };
 }
 
 export async function fetchPublisherArticleDetailed(

@@ -177,5 +177,8 @@ docker exec feed-me-maybe node --input-type=module -e "import Database from 'bet
 
 The poller retains 30 days of app errors, finished feed fetch logs, and
 finished feed and article-enrichment jobs. Each feed keeps its latest
-fetch log and latest successful fetch for diagnostics. Reader history,
-active jobs, and ranking jobs are excluded from this cleanup.
+fetch log and latest successful fetch for diagnostics, and unread
+non-crawled articles retain their latest settled full-text crawl marker so
+summary-only or permanently unavailable publisher pages are not re-crawled
+after log pruning. Reader history, active jobs, and ranking jobs are
+excluded from this cleanup.

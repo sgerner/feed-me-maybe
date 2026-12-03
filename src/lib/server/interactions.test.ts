@@ -386,13 +386,18 @@ describe('interaction side effects', () => {
     ).toEqual({ evidence_count: 1 });
   });
 
-  it('immediately extracts and saves full text when opening a pending article in app mode', async () => {
+  it('returns stored teaser immediately with pending crawl status on open and upgrades via background queue even when hide_on_open is enabled', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
+    const pollerMod = await import('#lib/server/poller.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const { load } = await import('../../routes/articles/[id]/+page.server');
     const db = getDb();
     const now = Date.now();
 
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
     db.prepare(
       'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?, ?)',
     ).run(
@@ -405,8 +410,8 @@ describe('interaction side effects', () => {
       now,
     );
     db.prepare(
-      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, body_origin, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'summary', 0, ?, ?, ?)`,
     ).run(
       'article-pending-app',
       'feed-app-open',
@@ -420,21 +425,26 @@ describe('interaction side effects', () => {
     );
     db.prepare(
       `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
-       VALUES ('pending-crawl-job', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+       VALUES ('pending-crawl-job', 'article_crawl', 'queued', ?, 0, 3, ?)`,
     ).run(
       JSON.stringify({
         articleId: 'article-pending-app',
         feedId: 'feed-app-open',
+        cssSelector: '.story-content',
+        useProxy: false,
       }),
       now,
     );
 
+    const wakeSpy = vi
+      .spyOn(pollerMod, 'wakePoller')
+      .mockImplementation(() => undefined);
     const spy = vi
       .spyOn(archiveMod, 'fetchPublisherArticle')
       .mockResolvedValueOnce({
         title: 'Pending Story',
         content:
-          '<p>Immediate app mode extracted full article body with rich details saved directly to SQLite.</p>',
+          '<p>Background queue extracted full article body with rich details saved directly to SQLite.</p>',
         imageUrl: 'https://example.com/story-cover.jpg',
       });
 
@@ -444,28 +454,38 @@ describe('interaction side effects', () => {
         locals: { sessionId: 'sess' },
         url: new URL('http://localhost/articles/article-pending-app?mode=app'),
       } as never)) as {
-        article: { content: string; image_url: string; read: number };
+        article: {
+          content: string;
+          image_url: string | null;
+          read: number;
+          hidden: number;
+        };
+        crawlStatus: string;
       };
+
+      expect(spy).not.toHaveBeenCalled();
+      expect(wakeSpy).toHaveBeenCalled();
+      expect(loaded.crawlStatus).toBe('pending');
+      expect(loaded.article.content).toBe('<p>Short RSS teaser.</p>');
+      expect(loaded.article.hidden).toBe(1);
+
+      await runDueJobs({ now: Date.now() + 10, maxJobs: 4 });
 
       expect(spy).toHaveBeenCalledWith(
         'https://example.com/pending-story',
         undefined,
         '.story-content',
       );
-      expect(loaded.article.content).toContain(
-        'Immediate app mode extracted full article body',
-      );
-      expect(loaded.article.image_url).toBe(
-        'https://example.com/story-cover.jpg',
-      );
-
       expect(
         db
-          .prepare('SELECT content, image_url FROM articles WHERE id = ?')
+          .prepare(
+            'SELECT content, body_origin, image_url FROM articles WHERE id = ?',
+          )
           .get('article-pending-app'),
       ).toEqual({
         content:
-          '<p>Immediate app mode extracted full article body with rich details saved directly to SQLite.</p>',
+          '<p>Background queue extracted full article body with rich details saved directly to SQLite.</p>',
+        body_origin: 'crawled',
         image_url: 'https://example.com/story-cover.jpg',
       });
       expect(
@@ -474,13 +494,16 @@ describe('interaction side effects', () => {
           .get(),
       ).toEqual({ status: 'completed' });
     } finally {
+      db.prepare("DELETE FROM app_settings WHERE key = 'hide_on_open'").run();
+      wakeSpy.mockRestore();
       spy.mockRestore();
     }
   });
 
-  it('retries app-mode extraction after transient crawl cooldown expires and skips permanent failures', async () => {
+  it('queues background app-mode extraction after transient crawl cooldown expires and respects settings-keyed permanent tombstones', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
-    const { ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS } =
+    const pollerMod = await import('#lib/server/poller.ts');
+    const { ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS, runDueJobs } =
       await import('#lib/server/feed/job-queue.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const { load } = await import('../../routes/articles/[id]/+page.server');
@@ -498,9 +521,9 @@ describe('interaction side effects', () => {
       now,
     );
     db.prepare(
-      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?),
-              (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, body_origin, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'summary', 0, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, 'summary', 0, ?, ?, ?)`,
     ).run(
       'art-transient-open',
       'feed-app-cooldown',
@@ -530,6 +553,8 @@ describe('interaction side effects', () => {
       JSON.stringify({
         articleId: 'art-transient-open',
         feedId: 'feed-app-cooldown',
+        cssSelector: '',
+        useProxy: false,
       }),
       JSON.stringify({
         retryable: true,
@@ -541,6 +566,8 @@ describe('interaction side effects', () => {
       JSON.stringify({
         articleId: 'art-permanent-open',
         feedId: 'feed-app-cooldown',
+        cssSelector: '',
+        useProxy: false,
       }),
       JSON.stringify({
         retryable: false,
@@ -551,26 +578,37 @@ describe('interaction side effects', () => {
       now - ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS * 3,
     );
 
+    const wakeSpy = vi
+      .spyOn(pollerMod, 'wakePoller')
+      .mockImplementation(() => undefined);
     const spy = vi.spyOn(archiveMod, 'fetchPublisherArticle');
     try {
-      // 1. During active transient cooldown: skips extraction
+      // 1. During active transient cooldown: returns failed crawlStatus without re-queuing
       const duringCooldown = (await load({
         params: { id: 'art-transient-open' },
         locals: { sessionId: 'sess' },
         url: new URL('http://localhost/articles/art-transient-open?mode=app'),
-      } as never)) as { article: { content: string } };
+      } as never)) as {
+        crawlStatus: string;
+        crawlError: string | null;
+        article: { content: string };
+      };
       expect(spy).not.toHaveBeenCalled();
+      expect(duringCooldown.crawlStatus).toBe('failed');
+      expect(duringCooldown.crawlError).toBe('Publisher request timed out');
       expect(duringCooldown.article.content).toBe('<p>Short teaser.</p>');
 
-      // 2. Permanent failure: skips extraction even after cooldown window passes
-      await load({
+      // 2. Permanent failure under matching settings: returns failed crawlStatus without re-queuing
+      const permLoaded = (await load({
         params: { id: 'art-permanent-open' },
         locals: { sessionId: 'sess' },
         url: new URL('http://localhost/articles/art-permanent-open?mode=app'),
-      } as never);
+      } as never)) as { crawlStatus: string; crawlError: string | null };
       expect(spy).not.toHaveBeenCalled();
+      expect(permLoaded.crawlStatus).toBe('failed');
+      expect(permLoaded.crawlError).toBe('HTTP error 404');
 
-      // 3. After transient cooldown expires: retries extraction, upgrades article, and marks crawl job completed
+      // 3. After transient cooldown expires: non-blocking open queues interactive crawl and runDueJobs upgrades content
       const expiredAt =
         Date.now() - ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS - 5_000;
       db.prepare(
@@ -595,18 +633,37 @@ describe('interaction side effects', () => {
         params: { id: 'art-transient-open' },
         locals: { sessionId: 'sess' },
         url: new URL('http://localhost/articles/art-transient-open?mode=app'),
-      } as never)) as { article: { content: string; image_url: string } };
+      } as never)) as {
+        crawlStatus: string;
+        article: { content: string };
+      };
+
+      expect(afterCooldown.crawlStatus).toBe('pending');
+      expect(afterCooldown.article.content).toBe('<p>Short teaser.</p>');
+      expect(spy).not.toHaveBeenCalled();
+
+      await runDueJobs({ now: Date.now() + 10, maxJobs: 4 });
 
       expect(spy).toHaveBeenCalledTimes(1);
-      expect(afterCooldown.article.content).toContain(
-        'Full article body recovered on reader app-mode open',
-      );
       expect(
         db
-          .prepare("SELECT status FROM jobs WHERE id = 'job-transient-open'")
-          .get(),
-      ).toEqual({ status: 'completed' });
+          .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+          .get('art-transient-open'),
+      ).toEqual({
+        content:
+          '<p>Full article body recovered on reader app-mode open after transient timeout cooled down.</p>',
+        body_origin: 'crawled',
+      });
+      const crawlJobs = db
+        .prepare(
+          `SELECT status FROM jobs
+           WHERE type = 'article_crawl'
+             AND json_extract(payload, '$.articleId') = ?`,
+        )
+        .all('art-transient-open');
+      expect(crawlJobs).toEqual([{ status: 'completed' }]);
     } finally {
+      wakeSpy.mockRestore();
       spy.mockRestore();
     }
   });
