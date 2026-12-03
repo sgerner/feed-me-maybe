@@ -909,6 +909,47 @@ describe('feed settings, refresh, and batch APIs', () => {
       )
       .get();
     expect(art27Crawl).toEqual({ status: 'queued' });
+
+    // Mark all currently queued crawls completed, then update only remove_selector on the already-enabled feed and verify forced backfill re-queues 25 crawls
+    db.prepare(
+      "UPDATE jobs SET status = 'completed', completed_at = ? WHERE type = 'article_crawl' AND status = 'queued'",
+    ).run(now + 2000);
+    pollerMocks.wakePoller.mockClear();
+
+    const selectorUpdateRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          remove_selector: '.ad-box, .promo, .cookie-banner',
+        },
+        { id: 'feed-etag-backfill' },
+      ),
+    );
+    expect(selectorUpdateRes.status).toBe(200);
+    const selectorUpdateBody = await selectorUpdateRes.json();
+    expect(selectorUpdateBody.queuedCrawls).toBe(25);
+    expect(selectorUpdateBody.feed.remove_selector).toBe(
+      '.ad-box, .promo, .cookie-banner',
+    );
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+    const requeuedPayloads = (
+      db
+        .prepare(
+          "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .all() as Array<{ payload: string }>
+    ).map(
+      (r) =>
+        JSON.parse(r.payload) as {
+          articleId: string;
+          forceOverwrite?: boolean;
+        },
+    );
+    expect(requeuedPayloads).toHaveLength(25);
+    expect(requeuedPayloads.every((p) => p.forceOverwrite === true)).toBe(true);
+    expect(requeuedPayloads.map((p) => p.articleId)).not.toContain(
+      'art-eb-saved',
+    );
   });
 
   it('previews css_selector and remove_selector on a stored feed article without DB writes and blocks non-feed URLs', async () => {

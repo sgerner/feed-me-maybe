@@ -5,6 +5,7 @@ import {
   validateCssSelector,
 } from '#lib/server/archive.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
+import { redactUrlCredentials } from '#lib/server/opml.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
 type PreviewArticleRow = {
@@ -231,7 +232,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     article: {
       id: article.id,
       title: article.title,
-      url: targetUrl,
+      url: redactUrlCredentials(targetUrl),
     },
     title: preview.title || article.title,
     content: preview.content,
@@ -241,6 +242,6 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     matchCounts: preview.matchCounts,
     mode: preview.mode,
     usedFallback: preview.usedFallback,
-    finalUrl: preview.finalUrl,
+    finalUrl: redactUrlCredentials(preview.finalUrl),
   });
 };
