@@ -213,6 +213,275 @@ describe('Webhooks', () => {
     deleteWebhook(hookId);
   });
 
+  it('isolates failure diagnostics between webhooks sharing the same origin', async () => {
+    const failingUrl = 'https://1.1.1.1/failing-hook';
+    const healthyUrl = 'https://1.1.1.1/healthy-hook';
+    const failingId = await createWebhook('Failing Hook', failingUrl, [
+      'article.saved',
+    ]);
+    const healthyId = await createWebhook('Healthy Hook', healthyUrl, [
+      'article.saved',
+    ]);
+
+    fetchMock.mockImplementation(async (input: string | URL) => {
+      if (String(input) === failingUrl) {
+        return new Response('Bad Gateway', {
+          status: 502,
+          statusText: 'Bad Gateway',
+        });
+      }
+      return new Response('OK', { status: 200 });
+    });
+
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: Date.now(),
+        payload: { article: { id: 'same-origin' } },
+      });
+
+      const hooks = getWebhooks();
+      const failingHook = hooks.find((hook) => hook.id === failingId);
+      const healthyHook = hooks.find((hook) => hook.id === healthyId);
+
+      expect(failingHook?.last_error).toContain('HTTP 502');
+      expect(healthyHook?.last_error).toBeNull();
+      expect(healthyHook?.last_failure).toBeNull();
+    } finally {
+      errorLog.mockRestore();
+      deleteWebhook(failingId);
+      deleteWebhook(healthyId);
+    }
+  });
+
+  it('falls back to unattributed legacy target errors and cleans them up on recovery, URL update, and deletion', async () => {
+    const db = getDb();
+    const firstOriginUrl = 'https://1.1.1.1/legacy-hook';
+    const secondOriginUrl = 'https://8.8.8.8/migrated-hook';
+    const hookId = await createWebhook('Legacy Hook', firstOriginUrl, [
+      'article.saved',
+    ]);
+    const siblingId = await createWebhook(
+      'Attributed Sibling',
+      'https://1.1.1.1/sibling-hook',
+      ['article.saved'],
+    );
+
+    const insertError = db.prepare(
+      'INSERT INTO app_error_logs (id, source, message, details, path, method, stack, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    insertError.run(
+      'legacy-err-1',
+      'webhook.dispatch',
+      'Legacy HTTP 500',
+      JSON.stringify({ target: 'https://1.1.1.1', event: 'article.saved' }),
+      '',
+      '',
+      '',
+      Date.now(),
+    );
+    insertError.run(
+      'attributed-sibling-err',
+      'webhooks',
+      'Sibling HTTP 504',
+      JSON.stringify({
+        webhookId: siblingId,
+        target: 'https://1.1.1.1',
+        event: 'article.saved',
+      }),
+      '',
+      '',
+      '',
+      Date.now(),
+    );
+
+    expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBe(
+      'Legacy HTTP 500',
+    );
+
+    // Recovery via testWebhook clears unattributed legacy target error without touching sibling's attributed error
+    const recovery = await testWebhook(hookId);
+    expect(recovery.ok).toBe(true);
+    expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
+    expect(getWebhooks().find((h) => h.id === siblingId)?.last_error).toBe(
+      'Sibling HTTP 504',
+    );
+
+    // URL update clears unattributed legacy errors for both old and new origins
+    insertError.run(
+      'legacy-old-origin',
+      'webhook.dispatch',
+      'Old origin error',
+      JSON.stringify({ target: 'https://1.1.1.1', event: 'article.saved' }),
+      '',
+      '',
+      '',
+      Date.now(),
+    );
+    insertError.run(
+      'legacy-new-origin',
+      'webhook.dispatch',
+      'New origin error',
+      JSON.stringify({ target: 'https://8.8.8.8', event: 'article.saved' }),
+      '',
+      '',
+      '',
+      Date.now(),
+    );
+    await updateWebhook(hookId, { url: secondOriginUrl });
+    expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
+    expect(
+      db
+        .prepare('SELECT id FROM app_error_logs WHERE id IN (?, ?)')
+        .pluck()
+        .all('legacy-old-origin', 'legacy-new-origin'),
+    ).toEqual([]);
+
+    // Deletion clears unattributed legacy errors for the deleted webhook's origin
+    insertError.run(
+      'legacy-delete-origin',
+      'webhook.dispatch',
+      'Delete origin error',
+      JSON.stringify({ target: 'https://8.8.8.8', event: 'article.saved' }),
+      '',
+      '',
+      '',
+      Date.now(),
+    );
+    deleteWebhook(hookId);
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM app_error_logs WHERE id = ?')
+        .pluck()
+        .get('legacy-delete-origin'),
+    ).toBe(0);
+
+    deleteWebhook(siblingId);
+  });
+
+  it('surfaces APP_SECRET mismatches immediately, preserves plaintext secrets, and skips clearing errors on enabled toggles or unreadable secrets', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'a'.repeat(32);
+
+    const encryptedHookId = await createWebhook(
+      'Encrypted Hook',
+      WEBHOOK_URL,
+      ['article.saved'],
+      'restored-secret',
+    );
+    const plaintextHookId = await createWebhook('Plaintext Hook', WEBHOOK_URL, [
+      'article.saved',
+    ]);
+    const db = getDb();
+    db.prepare('UPDATE webhooks SET secret = ? WHERE id = ?').run(
+      'legacy-plaintext-secret',
+      plaintextHookId,
+    );
+
+    try {
+      expect(getWebhooks().find((h) => h.id === encryptedHookId)).toMatchObject(
+        {
+          has_secret: 1,
+          secret_unreadable: false,
+          last_error: null,
+        },
+      );
+
+      // Simulate backup restore under a different APP_SECRET
+      process.env.APP_SECRET = 'b'.repeat(32);
+
+      const hooksAfterMismatch = getWebhooks();
+      const mismatchedHook = hooksAfterMismatch.find(
+        (h) => h.id === encryptedHookId,
+      );
+      const plaintextHook = hooksAfterMismatch.find(
+        (h) => h.id === plaintextHookId,
+      );
+
+      expect(mismatchedHook).not.toHaveProperty('secret');
+      expect(mismatchedHook).toMatchObject({
+        has_secret: 0,
+        secret_unreadable: true,
+        last_error:
+          'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+      });
+      expect(plaintextHook).toMatchObject({
+        has_secret: 1,
+        secret_unreadable: false,
+        last_error: null,
+      });
+
+      // Record a failure, then verify updating non-secret fields while secret stays unreadable skips clearWebhookErrors
+      await testWebhook(encryptedHookId);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM app_error_logs WHERE json_extract(details, '$.webhookId') = ?",
+          )
+          .pluck()
+          .get(encryptedHookId),
+      ).toBe(1);
+
+      await updateWebhook(encryptedHookId, { name: 'Still Unreadable' });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM app_error_logs WHERE json_extract(details, '$.webhookId') = ?",
+          )
+          .pluck()
+          .get(encryptedHookId),
+      ).toBe(1);
+      expect(getWebhooks().find((h) => h.id === encryptedHookId)).toMatchObject(
+        {
+          has_secret: 0,
+          secret_unreadable: true,
+          last_error:
+            'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+        },
+      );
+
+      // Clearing the secret removes the unreadable secret and clears stored errors
+      await updateWebhook(encryptedHookId, { secret: null });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM app_error_logs WHERE json_extract(details, '$.webhookId') = ?",
+          )
+          .pluck()
+          .get(encryptedHookId),
+      ).toBe(0);
+      expect(getWebhooks().find((h) => h.id === encryptedHookId)).toMatchObject(
+        {
+          has_secret: 0,
+          secret_unreadable: false,
+          last_error: null,
+        },
+      );
+
+      // Enabled toggles do not wipe delivery errors
+      fetchMock.mockResolvedValueOnce(
+        new Response('Gateway Timeout', {
+          status: 504,
+          statusText: 'Gateway Timeout',
+        }),
+      );
+      await testWebhook(plaintextHookId);
+      expect(
+        getWebhooks().find((h) => h.id === plaintextHookId)?.last_error,
+      ).toContain('HTTP 504');
+
+      await updateWebhook(plaintextHookId, { enabled: false });
+      expect(
+        getWebhooks().find((h) => h.id === plaintextHookId)?.last_error,
+      ).toContain('HTTP 504');
+    } finally {
+      process.env.APP_SECRET = originalSecret;
+      deleteWebhook(encryptedHookId);
+      deleteWebhook(plaintextHookId);
+    }
+  });
+
   it('should not dispatch if event type is not subscribed', async () => {
     const hookId = await createWebhook('Test Hook', WEBHOOK_URL, [
       'other.event',

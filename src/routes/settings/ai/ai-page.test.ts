@@ -94,6 +94,7 @@ function installLinkedomDom() {
     '<!doctype html><html><head></head><body><div id="app"></div></body></html>',
   );
   const { window, document, Event, CustomEvent } = parsed;
+  (document as unknown as { cookie?: string }).cookie ??= '';
 
   Object.defineProperty(window.Node.prototype, 'firstChild', {
     configurable: true,
@@ -308,22 +309,47 @@ describe('AI settings model search combobox and listbox accessibility', () => {
 
   async function mountAiSettingsPage(
     providers: AiProvider[] = createProvidersFixture(),
+    options: {
+      configResponse?: Record<string, unknown>;
+      onPostConfig?: (
+        body: Record<string, unknown>,
+      ) => Record<string, unknown> | void;
+    } = {},
   ) {
     const dom = installLinkedomDom();
     cleanupFns.push(() => dom.restore());
 
+    let currentConfigResponse: Record<string, unknown> =
+      options.configResponse ?? {
+        aiEnabled: true,
+        aiConfigured: false,
+        configs: [],
+      };
+
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url.includes('/api/ai/providers')) {
           return Response.json({ providers });
         }
-        return Response.json({
-          aiEnabled: true,
-          aiConfigured: false,
-          configs: [],
-        });
+        if (init?.method === 'POST' && url.includes('/api/ai/config')) {
+          const parsedBody = init.body
+            ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+            : {};
+          const nextConfig = options.onPostConfig?.(parsedBody);
+          if (nextConfig) {
+            currentConfigResponse = nextConfig;
+          } else if (parsedBody.clear) {
+            currentConfigResponse = {
+              aiEnabled: true,
+              aiConfigured: false,
+              configs: [],
+            };
+          }
+          return Response.json({ success: true });
+        }
+        return Response.json(currentConfigResponse);
       }),
     );
 
@@ -430,7 +456,8 @@ describe('AI settings model search combobox and listbox accessibility', () => {
   });
 
   it('renders non-truncated option sets with accurate set attributes and omits truncation status', async () => {
-    const { target, input, typeQuery, pressKey } = await mountAiSettingsPage();
+    const { target, mod, Event, input, typeQuery, pressKey } =
+      await mountAiSettingsPage();
 
     typeQuery('claude');
 
@@ -450,14 +477,36 @@ describe('AI settings model search combobox and listbox accessibility', () => {
 
     expect(popupWrapper.querySelector('[role="status"]')).toBeNull();
 
+    const searchLabel = target.querySelector(
+      'label[for="ai-model-search"]',
+    ) as HTMLLabelElement | null;
+    expect(searchLabel).not.toBeNull();
+    expect(input.id).toBe('ai-model-search');
+
     pressKey('ArrowDown');
     expect(listboxChildren[0].getAttribute('aria-selected')).toBe('true');
     pressKey('Enter');
 
-    expect(input.value).toBe('');
+    expect(input.value).toBe('Claude 3.5 Haiku');
     expect(input.getAttribute('aria-expanded')).toBe('false');
     expect(popupWrapper.hidden).toBe(true);
     expect(target.textContent).toContain('Claude 3.5 Haiku');
+
+    const politeStatus = target.querySelector(
+      'p.sr-only[role="status"][aria-live="polite"]',
+    );
+    expect(politeStatus?.textContent?.trim()).toBe(
+      'Selected Claude 3.5 Haiku (Anthropic).',
+    );
+
+    // Clearing an unsaved selection resets searchQuery immediately without confirmation.
+    const clearTrigger = target.querySelector(
+      'button[aria-label="Clear saved model configuration"]',
+    ) as HTMLButtonElement | null;
+    expect(clearTrigger).not.toBeNull();
+    clearTrigger!.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+    expect(input.value).toBe('');
   });
 
   it('keeps > 50 match truncation status outside #ai-model-options with valid option ownership and set counts', async () => {
@@ -523,5 +572,320 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     expect(listbox.children).toHaveLength(8);
     expect(listbox.children[0].getAttribute('aria-setsize')).toBe('8');
     expect(listbox.nextElementSibling).toBeNull();
+  });
+
+  it('populates searchQuery from saved models, exposes single aria-selected on configured models, and clears searchQuery when cleared', async () => {
+    const { target, mod, input, Event, typeQuery, pressKey } =
+      await mountAiSettingsPage(createProvidersFixture(), {
+        configResponse: {
+          aiEnabled: true,
+          aiConfigured: true,
+          configs: [
+            {
+              id: 'cfg-1',
+              provider_id: 'anthropic',
+              model_id: 'claude-3-5-sonnet',
+              custom_base_url: null,
+              enabled: 1,
+              has_api_key: true,
+              model_available: true,
+            },
+          ],
+        },
+      });
+
+    const listbox = target.querySelector('#ai-model-options') as HTMLElement;
+    const popupWrapper = listbox.parentElement as HTMLElement;
+
+    // Initial load populates the saved model's display name while keeping suggestions dismissed.
+    expect(input.value).toBe('Claude 3.5 Sonnet');
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(popupWrapper.hidden).toBe(true);
+
+    // Typing a matching query reopens suggestions and marks only the configured model aria-selected="true".
+    typeQuery('claude');
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+    const options = Array.from(listbox.children);
+    expect(options).toHaveLength(3);
+    expect(options.map((el) => el.getAttribute('aria-selected'))).toEqual([
+      'false',
+      'true',
+      'false',
+    ]);
+
+    // Arrow navigation moves single-select aria-selected="true" exclusively to activeModelIndex.
+    pressKey('ArrowDown');
+    expect(options.map((el) => el.getAttribute('aria-selected'))).toEqual([
+      'true',
+      'false',
+      'false',
+    ]);
+
+    // Clearing the saved configuration resets input.value to empty.
+    const clearTrigger = target.querySelector(
+      'button[aria-label="Clear saved model configuration"]',
+    ) as HTMLButtonElement | null;
+    expect(clearTrigger).not.toBeNull();
+    clearTrigger!.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+
+    const confirmButton = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Confirm clear',
+    ) as HTMLButtonElement | undefined;
+    expect(confirmButton).toBeDefined();
+    confirmButton!.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    mod.flushSync();
+
+    expect(input.value).toBe('');
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('falls back to effectiveModelId for saved custom models without announcing zero matches', async () => {
+    const { target, input } = await mountAiSettingsPage(
+      createProvidersFixture(),
+      {
+        configResponse: {
+          aiEnabled: true,
+          aiConfigured: true,
+          configs: [
+            {
+              id: 'cfg-custom',
+              provider_id: 'openai',
+              model_id: 'llama3.1:8b-local',
+              custom_base_url: 'http://localhost:11434/v1',
+              enabled: 1,
+              has_api_key: true,
+              model_available: true,
+            },
+          ],
+        },
+      },
+    );
+
+    expect(input.value).toBe('llama3.1:8b-local');
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(target.textContent).not.toContain('No matching models found.');
+  });
+
+  it('scopes stored-credential status and placeholders to the saved provider across provider switches', async () => {
+    const { target, input, typeQuery, pressKey } = await mountAiSettingsPage(
+      createProvidersFixture(),
+      {
+        configResponse: {
+          aiEnabled: true,
+          aiConfigured: true,
+          configs: [
+            {
+              id: 'cfg-openai',
+              provider_id: 'openai',
+              model_id: 'gpt-model-01',
+              custom_base_url: null,
+              enabled: 1,
+              has_api_key: true,
+              model_available: true,
+            },
+          ],
+        },
+      },
+    );
+
+    const storedNotice =
+      'Credentials are stored securely. Leave blank to keep them unchanged.';
+    expect(target.textContent).toContain(storedNotice);
+    const openAiInput = target.querySelector(
+      '#ai-credential-api-key',
+    ) as HTMLInputElement | null;
+    expect(openAiInput?.getAttribute('placeholder')).toBe(
+      'Stored securely — leave blank to keep',
+    );
+
+    // Switch to unconfigured Anthropic provider: clears stored-credential notice and uses unconfigured placeholder.
+    typeQuery('claude');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+
+    expect(input.value).toBe('Claude 3.5 Haiku');
+    expect(target.textContent).not.toContain(storedNotice);
+    const anthropicInput = target.querySelector(
+      '#ai-credential-env-0',
+    ) as HTMLInputElement | null;
+    expect(anthropicInput).not.toBeNull();
+    expect(anthropicInput?.getAttribute('placeholder')).toBe('Enter value...');
+
+    // Switch back to configured OpenAI provider: restores stored-credential notice and placeholder.
+    typeQuery('gpt-model-02');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+
+    expect(input.value).toBe('GPT Model 02');
+    expect(target.textContent).toContain(storedNotice);
+    const restoredOpenAiInput = target.querySelector(
+      '#ai-credential-api-key',
+    ) as HTMLInputElement | null;
+    expect(restoredOpenAiInput?.getAttribute('placeholder')).toBe(
+      'Stored securely — leave blank to keep',
+    );
+  });
+
+  it('binds aria-describedby for credential help and custom model help outside labels', async () => {
+    const { target, typeQuery, pressKey } = await mountAiSettingsPage();
+
+    // Select OpenAI (requiredEnvVars: [])
+    typeQuery('gpt-model-01');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+
+    const apiKeyInput = target.querySelector(
+      '#ai-credential-api-key',
+    ) as HTMLInputElement | null;
+    const credentialHelp = target.querySelector('#ai-credential-help');
+    expect(apiKeyInput?.getAttribute('aria-describedby')).toBe(
+      'ai-credential-help',
+    );
+    expect(credentialHelp?.textContent).toContain(
+      'Credentials are encrypted on this server.',
+    );
+
+    const customModelInput = target.querySelector(
+      '#ai-custom-model-id',
+    ) as HTMLInputElement | null;
+    const customModelLabel = target.querySelector(
+      'label[for="ai-custom-model-id"]',
+    );
+    const customModelHelp = target.querySelector('#ai-custom-model-help');
+    expect(customModelInput?.getAttribute('aria-describedby')).toBe(
+      'ai-custom-model-help',
+    );
+    expect(customModelHelp?.tagName.toLowerCase()).toBe('p');
+    expect(customModelHelp?.textContent?.replace(/\s+/g, ' ').trim()).toContain(
+      'Use this when your compatible endpoint serves a model that is not listed in the registry.',
+    );
+    expect(customModelLabel?.contains(customModelHelp!)).toBe(false);
+    expect(customModelLabel?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'Custom model ID (optional)',
+    );
+
+    // Switch to Anthropic (requiredEnvVars: ['ANTHROPIC_API_KEY'])
+    typeQuery('claude');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+
+    const envVarInput = target.querySelector(
+      '#ai-credential-env-0',
+    ) as HTMLInputElement | null;
+    expect(envVarInput?.getAttribute('aria-describedby')).toBe(
+      'ai-credential-help',
+    );
+    expect(target.querySelectorAll('#ai-credential-help')).toHaveLength(1);
+  });
+
+  it('shows optional loopback credential placeholders across API-key and env-var providers without missing-key warnings', async () => {
+    const { target, input, typeQuery, pressKey } = await mountAiSettingsPage(
+      createProvidersFixture(),
+      {
+        configResponse: {
+          aiEnabled: true,
+          aiConfigured: true,
+          configs: [
+            {
+              id: 'cfg-loopback',
+              provider_id: 'openai',
+              model_id: 'llama3.2:latest',
+              custom_base_url: 'http://localhost:11434/v1',
+              enabled: 1,
+              has_api_key: false,
+              model_available: true,
+            },
+          ],
+        },
+      },
+    );
+
+    expect(input.value).toBe('llama3.2:latest');
+    expect(target.textContent).not.toContain(
+      'The saved provider configuration needs credentials.',
+    );
+    expect(target.textContent).not.toContain(
+      'Credentials are stored securely. Leave blank to keep them unchanged.',
+    );
+
+    const openAiInput = target.querySelector(
+      '#ai-credential-api-key',
+    ) as HTMLInputElement | null;
+    const credentialHelp = target.querySelector('#ai-credential-help');
+    expect(openAiInput?.getAttribute('placeholder')).toBe(
+      'Optional for loopback endpoints',
+    );
+    expect(openAiInput?.getAttribute('aria-describedby')).toBe(
+      'ai-credential-help',
+    );
+    expect(target.querySelectorAll('#ai-credential-help')).toHaveLength(1);
+    expect(credentialHelp?.textContent?.replace(/\s+/g, ' ').trim()).toContain(
+      'unless using a loopback URL.',
+    );
+
+    // Switching to an env-var provider while keeping the loopback base URL keeps optional loopback placeholder + aria-describedby.
+    typeQuery('claude');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+
+    const anthropicInput = target.querySelector(
+      '#ai-credential-env-0',
+    ) as HTMLInputElement | null;
+    expect(anthropicInput?.getAttribute('placeholder')).toBe(
+      'Optional for loopback endpoints',
+    );
+    expect(anthropicInput?.getAttribute('aria-describedby')).toBe(
+      'ai-credential-help',
+    );
+    expect(target.querySelectorAll('#ai-credential-help')).toHaveLength(1);
+  });
+
+  it('preserves blank-URL custom model overrides in combobox and custom input without reverting when cleared', async () => {
+    const { target, mod, Event, input, typeQuery } = await mountAiSettingsPage(
+      createProvidersFixture(),
+      {
+        configResponse: {
+          aiEnabled: true,
+          aiConfigured: true,
+          configs: [
+            {
+              id: 'cfg-custom-blank-url',
+              provider_id: 'anthropic',
+              model_id: 'claude-4-custom-preview',
+              custom_base_url: null,
+              enabled: 1,
+              has_api_key: true,
+              model_available: true,
+            },
+          ],
+        },
+      },
+    );
+
+    expect(input.value).toBe('claude-4-custom-preview');
+    const customModelInput = target.querySelector(
+      '#ai-custom-model-id',
+    ) as HTMLInputElement | null;
+    expect(customModelInput?.value).toBe('claude-4-custom-preview');
+    const heading = target.querySelector('h3.text-xl');
+    expect(heading?.textContent?.trim()).toBe('claude-4-custom-preview');
+
+    // Catalog options remain aria-selected="false" because a custom model ID is active.
+    typeQuery('claude');
+    const listbox = target.querySelector('#ai-model-options') as HTMLElement;
+    expect(
+      Array.from(listbox.children).map((el) =>
+        el.getAttribute('aria-selected'),
+      ),
+    ).toEqual(['false', 'false', 'false']);
+
+    // Clearing customModelId does not revert selectedModelId to the saved custom ID.
+    customModelInput!.value = '';
+    customModelInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    mod.flushSync();
+    expect(heading?.textContent?.trim()).toBe('Anthropic');
   });
 });

@@ -346,15 +346,45 @@ export function isCloudflareChallenge(html: string): boolean {
   return false;
 }
 
+const JINA_WARNING_PREFIX = 'warning:';
+const JINA_WARNING_ERROR_PHRASE_RE = /^target url returned error\b/i;
+const JINA_WARNING_ERROR_TOKEN_RE =
+  /\b(?:401|403|404|429|5\d\d|captcha|cloudflare|challenge|blocked|access denied|forbidden)\b/i;
+
 export function isJinaErrorPayload(text: string): boolean {
   if (isCloudflareChallenge(text)) return true;
-  if (
-    /^Warning:\s*(?:Target URL returned error\b|.*\b(?:401|403|404|429|5\d\d|captcha|cloudflare|challenge|blocked|access denied|forbidden)\b)/im.test(
-      text,
-    )
-  ) {
-    return true;
+
+  let lineStart = 0;
+  while (lineStart < text.length) {
+    const newlineIndex = text.indexOf('\n', lineStart);
+    let lineEnd = newlineIndex === -1 ? text.length : newlineIndex;
+    while (lineEnd > lineStart && text.charCodeAt(lineEnd - 1) === 0x0d) {
+      lineEnd -= 1;
+    }
+
+    if (
+      lineEnd - lineStart >= JINA_WARNING_PREFIX.length &&
+      (text.charCodeAt(lineStart) | 0x20) === 0x77 &&
+      text
+        .slice(lineStart, lineStart + JINA_WARNING_PREFIX.length)
+        .toLowerCase() === JINA_WARNING_PREFIX
+    ) {
+      const warningBody = text
+        .slice(lineStart + JINA_WARNING_PREFIX.length, lineEnd)
+        .trimStart();
+      if (
+        warningBody.length > 0 &&
+        (JINA_WARNING_ERROR_PHRASE_RE.test(warningBody) ||
+          JINA_WARNING_ERROR_TOKEN_RE.test(warningBody))
+      ) {
+        return true;
+      }
+    }
+
+    if (newlineIndex === -1) break;
+    lineStart = newlineIndex + 1;
   }
+
   return false;
 }
 
