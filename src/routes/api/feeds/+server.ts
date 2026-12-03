@@ -13,9 +13,121 @@ import {
   getAllFeedHealth,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
+import {
+  deleteCachedFeedPreview,
+  findExistingSubscribedFeedId,
+  getCachedFeedPreview,
+  isFeedUrlAlreadySubscribed,
+  type CachedPreviewStream,
+} from '#lib/server/feed-preview.ts';
+import type { FetchResult } from '#lib/server/feed/fetcher.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import crypto from 'node:crypto';
+
+const MAX_MULTI_SUBSCRIBE_URLS = 20;
+
+type ResolvedStreamToPersist = {
+  requestedUrl: string;
+  sourceType: 'reddit' | 'rss';
+  normalizedUrl: string;
+  redirectedFromUrl: string | null;
+  sourceMetadata: string;
+  useProxy: boolean;
+  fetchResult: FetchResult;
+  defaultTitle: string;
+};
+
+function toPersistableStream(
+  requestedUrl: string,
+  cached: CachedPreviewStream,
+): ResolvedStreamToPersist {
+  const redirectedFromUrl =
+    cached.redirectedFromUrl !== undefined
+      ? cached.redirectedFromUrl
+      : cached.sourceType === 'rss' && cached.normalizedUrl !== requestedUrl
+        ? requestedUrl
+        : null;
+  return {
+    requestedUrl,
+    sourceType: cached.sourceType,
+    normalizedUrl: cached.normalizedUrl,
+    redirectedFromUrl,
+    sourceMetadata: cached.sourceMetadata,
+    useProxy: cached.useProxy,
+    fetchResult: cached.fetchResult,
+    defaultTitle: cached.defaultTitle,
+  };
+}
+
+function persistFeedStream(input: {
+  db: ReturnType<typeof getDb>;
+  id: string;
+  stream: ResolvedStreamToPersist;
+  requestedTitle: string;
+  category: string;
+  fetchFullText: boolean;
+  cssSelector: string;
+  nowMs: number;
+}): void {
+  const {
+    db,
+    id,
+    stream,
+    requestedTitle,
+    category,
+    fetchFullText,
+    cssSelector,
+    nowMs,
+  } = input;
+  const resolvedTitle =
+    requestedTitle ||
+    coerceText(stream.fetchResult.title) ||
+    coerceText(stream.defaultTitle);
+  const feedDescription = coerceText(stream.fetchResult.description);
+
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, custom_title, description, site_url, icon_url,
+        category, source_type, source_metadata, use_proxy,
+        fetch_full_text, css_selector,
+        redirected_from_url, last_http_status,
+        etag, last_modified_header, last_fetch_status, last_fetch_at,
+        poll_interval_mins, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
+    ).run(
+      id,
+      stream.normalizedUrl,
+      coerceText(resolvedTitle),
+      requestedTitle ? 1 : 0,
+      feedDescription,
+      stream.fetchResult.link || '',
+      stream.fetchResult.imageUrl || '',
+      category || '',
+      stream.sourceType,
+      stream.sourceMetadata,
+      stream.useProxy ? 1 : 0,
+      fetchFullText ? 1 : 0,
+      cssSelector,
+      stream.redirectedFromUrl,
+      stream.fetchResult.httpStatus ?? null,
+      stream.fetchResult.etag || null,
+      stream.fetchResult.lastModified || null,
+      nowMs,
+      nowMs,
+      nowMs,
+    );
+  }).immediate();
+
+  commitFetchedFeedResult({
+    feedId: id,
+    fetchResult: stream.fetchResult,
+    startedAt: nowMs,
+    customTitle: Boolean(requestedTitle),
+    fetchCountSinceChange: 0,
+  });
+}
 
 export const GET: RequestHandler = async ({ locals }) => {
   if (!locals.sessionId) {
@@ -77,19 +189,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return Response.json({ error: 'Invalid request body' }, { status: 400 });
   }
 
-  const requestedUrl = body.url;
   const category =
     typeof body.category === 'string' ? body.category.trim() : '';
   const requestedTitle =
     typeof body.title === 'string' ? body.title.trim() : '';
-  let title = requestedTitle;
-
-  if (!requestedUrl || typeof requestedUrl !== 'string') {
-    return Response.json(
-      { error: 'Feed URL is required', field: 'url' },
-      { status: 400 },
-    );
-  }
 
   let fetchFullText = false;
   if (body.fetch_full_text !== undefined) {
@@ -123,6 +226,201 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     cssSelector = selectorValidation.normalized;
   }
 
+  const db = getDb();
+  const nowMs = Date.now();
+  const proxyBaseUrl = getConfiguredProxyBaseUrl();
+
+  if (body.urls !== undefined) {
+    if (!Array.isArray(body.urls) || body.urls.length === 0) {
+      return Response.json(
+        { error: 'At least one feed URL is required', field: 'url' },
+        { status: 400 },
+      );
+    }
+    if (body.urls.length > MAX_MULTI_SUBSCRIBE_URLS) {
+      return Response.json(
+        {
+          error: `Cannot subscribe to more than ${MAX_MULTI_SUBSCRIBE_URLS} feeds at once`,
+          field: 'url',
+        },
+        { status: 400 },
+      );
+    }
+
+    const dedupedUrls: string[] = [];
+    const seenRequestedKeys = new Set<string>();
+    for (const rawEntry of body.urls) {
+      if (typeof rawEntry !== 'string' || !rawEntry.trim()) {
+        return Response.json(
+          { error: 'Feed URL is required', field: 'url' },
+          { status: 400 },
+        );
+      }
+      let normalizedEntry: string;
+      try {
+        normalizedEntry = normalizeFeedUrl(
+          validatePublicUrl(rawEntry.trim()).href,
+        );
+      } catch {
+        return Response.json(
+          {
+            error: 'Only public http/https feed URLs are supported',
+            field: 'url',
+          },
+          { status: 400 },
+        );
+      }
+
+      const dedupeKey = isRedditUrl(normalizedEntry)
+        ? normalizeRedditUrl(normalizedEntry).normalizedUrl
+        : normalizedEntry;
+      if (!seenRequestedKeys.has(dedupeKey)) {
+        seenRequestedKeys.add(dedupeKey);
+        dedupedUrls.push(normalizedEntry);
+      }
+    }
+
+    for (const candidateUrl of dedupedUrls) {
+      if (isFeedUrlAlreadySubscribed(candidateUrl, db)) {
+        return Response.json(
+          { error: 'Feed URL already exists', field: 'url' },
+          { status: 409 },
+        );
+      }
+    }
+
+    const resolvedStreams: ResolvedStreamToPersist[] = [];
+    const seenCanonicalUrls = new Set<string>();
+    for (const candidateUrl of dedupedUrls) {
+      const cached = getCachedFeedPreview(candidateUrl, proxyBaseUrl, nowMs);
+      let resolved: ResolvedStreamToPersist;
+
+      if (cached) {
+        resolved = toPersistableStream(candidateUrl, cached);
+      } else {
+        const discovered = await discoverAndValidateFeedSource({
+          url: candidateUrl,
+          proxyBaseUrl,
+        });
+        if (!discovered.ok) {
+          if (discovered.sourceType === 'reddit') {
+            recordAppError({
+              source: 'api.feeds.create',
+              error: new Error(discovered.error || 'Reddit validation failed'),
+              details: {
+                url: candidateUrl,
+                proxyConfigured: Boolean(proxyBaseUrl),
+                proxyUsed: discovered.useProxy,
+              },
+              path: '/api/feeds',
+              method: 'POST',
+            });
+          }
+          return Response.json(
+            { error: discovered.error, field: 'url' },
+            { status: 422 },
+          );
+        }
+        if (
+          discovered.sourceType === 'rss' &&
+          discovered.candidates.length > 1
+        ) {
+          return Response.json(
+            {
+              error:
+                'Multiple feeds were found at this website; select individual stream URLs',
+              field: 'url',
+            },
+            { status: 422 },
+          );
+        }
+        resolved = {
+          requestedUrl: candidateUrl,
+          sourceType: discovered.sourceType,
+          normalizedUrl: discovered.normalizedUrl,
+          redirectedFromUrl:
+            discovered.sourceType === 'rss' &&
+            !discovered.fetchResult.discoveredFeeds &&
+            discovered.normalizedUrl !== candidateUrl
+              ? candidateUrl
+              : null,
+          sourceMetadata: discovered.sourceMetadata,
+          useProxy: discovered.useProxy,
+          fetchResult: discovered.fetchResult,
+          defaultTitle: discovered.defaultTitle,
+        };
+      }
+
+      const existingResolvedId = findExistingSubscribedFeedId(
+        resolved.normalizedUrl,
+        db,
+      );
+      if (existingResolvedId) {
+        return Response.json(
+          {
+            error: 'Feed URL already exists',
+            field: 'url',
+            feedId: existingResolvedId,
+          },
+          { status: 409 },
+        );
+      }
+
+      if (!seenCanonicalUrls.has(resolved.normalizedUrl)) {
+        seenCanonicalUrls.add(resolved.normalizedUrl);
+        resolvedStreams.push(resolved);
+      }
+    }
+
+    const createdIds: string[] = [];
+    const singleCustomTitle =
+      resolvedStreams.length === 1 ? requestedTitle : '';
+    try {
+      for (const stream of resolvedStreams) {
+        const id = crypto.randomUUID();
+        persistFeedStream({
+          db,
+          id,
+          stream,
+          requestedTitle: singleCustomTitle,
+          category,
+          fetchFullText,
+          cssSelector,
+          nowMs,
+        });
+        createdIds.push(id);
+        deleteCachedFeedPreview(stream.requestedUrl, proxyBaseUrl);
+        deleteCachedFeedPreview(stream.normalizedUrl, proxyBaseUrl);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      if (msg.includes('UNIQUE constraint')) {
+        return Response.json(
+          { error: 'Feed URL already exists', field: 'url' },
+          { status: 409 },
+        );
+      }
+      return Response.json({ error: 'Failed to create feed' }, { status: 500 });
+    }
+
+    wakePoller();
+    const createdFeeds = createdIds.map((createdId) =>
+      db.prepare('SELECT * FROM feeds WHERE id = ?').get(createdId),
+    );
+    return Response.json(
+      { feed: createdFeeds[0], feeds: createdFeeds },
+      { status: 201 },
+    );
+  }
+
+  const requestedUrl = body.url;
+  if (!requestedUrl || typeof requestedUrl !== 'string') {
+    return Response.json(
+      { error: 'Feed URL is required', field: 'url' },
+      { status: 400 },
+    );
+  }
+
   // Reject unsupported protocols, embedded credentials, and obvious private
   // network targets before storing a user-controlled feed URL.
   let url: string;
@@ -135,11 +433,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
 
-  const db = getDb();
-  const now = new Date();
-  const nowMs = now.getTime();
   const id = crypto.randomUUID();
-  const proxyBaseUrl = getConfiguredProxyBaseUrl();
 
   const existing = isRedditUrl(url)
     ? findExistingRedditFeedId(normalizeRedditUrl(url).normalizedUrl, db)
@@ -151,137 +445,127 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
 
-  const discovered = await discoverAndValidateFeedSource({
-    url,
-    proxyBaseUrl,
-  });
-  if (!discovered.ok) {
-    if (discovered.sourceType === 'reddit') {
-      recordAppError({
-        source: 'api.feeds.create',
-        error: new Error(discovered.error || 'Reddit validation failed'),
-        details: {
-          url,
-          proxyConfigured: Boolean(proxyBaseUrl),
-          proxyUsed: discovered.useProxy,
+  let resolvedStream: ResolvedStreamToPersist;
+  const cached = getCachedFeedPreview(url, proxyBaseUrl, nowMs);
+  if (cached) {
+    const existingCachedId = findExistingSubscribedFeedId(
+      cached.normalizedUrl,
+      db,
+    );
+    if (existingCachedId) {
+      return Response.json(
+        {
+          error: 'Feed URL already exists',
+          field: 'url',
+          feedId: existingCachedId,
         },
-        path: '/api/feeds',
-        method: 'POST',
-      });
+        { status: 409 },
+      );
     }
-    return Response.json(
-      {
-        error: discovered.error,
-        field: 'url',
-      },
-      { status: 422 },
+    resolvedStream = toPersistableStream(url, cached);
+  } else {
+    const discovered = await discoverAndValidateFeedSource({
+      url,
+      proxyBaseUrl,
+    });
+    if (!discovered.ok) {
+      if (discovered.sourceType === 'reddit') {
+        recordAppError({
+          source: 'api.feeds.create',
+          error: new Error(discovered.error || 'Reddit validation failed'),
+          details: {
+            url,
+            proxyConfigured: Boolean(proxyBaseUrl),
+            proxyUsed: discovered.useProxy,
+          },
+          path: '/api/feeds',
+          method: 'POST',
+        });
+      }
+      return Response.json(
+        {
+          error: discovered.error,
+          field: 'url',
+        },
+        { status: 422 },
+      );
+    }
+
+    if (discovered.sourceType === 'rss' && discovered.candidates.length > 1) {
+      const placeholders = discovered.candidates.map(() => '?').join(', ');
+      const existingRows = db
+        .prepare(`SELECT url FROM feeds WHERE url IN (${placeholders})`)
+        .all(
+          ...discovered.candidates.map((candidate) => candidate.url),
+        ) as Array<{
+        url: string;
+      }>;
+      const existingUrls = new Set(existingRows.map((row) => row.url));
+
+      return Response.json(
+        {
+          candidates: discovered.candidates.map((candidate) => ({
+            url: candidate.url,
+            title: candidate.title,
+            type: candidate.type,
+            format: candidate.format,
+            ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+            ...(candidate.siteUrl ? { siteUrl: candidate.siteUrl } : {}),
+            ...(candidate.description
+              ? { description: candidate.description }
+              : {}),
+            alreadySubscribed: existingUrls.has(candidate.url),
+          })),
+        },
+        { status: 200 },
+      );
+    }
+
+    const existingAfterDiscovery = findExistingSubscribedFeedId(
+      discovered.normalizedUrl,
+      db,
     );
+    if (existingAfterDiscovery) {
+      return Response.json(
+        {
+          error: 'Feed URL already exists',
+          field: 'url',
+          feedId: existingAfterDiscovery,
+        },
+        { status: 409 },
+      );
+    }
+
+    resolvedStream = {
+      requestedUrl: url,
+      sourceType: discovered.sourceType,
+      normalizedUrl: discovered.normalizedUrl,
+      redirectedFromUrl:
+        discovered.sourceType === 'rss' &&
+        !discovered.fetchResult.discoveredFeeds &&
+        discovered.normalizedUrl !== url
+          ? url
+          : null,
+      sourceMetadata: discovered.sourceMetadata,
+      useProxy: discovered.useProxy,
+      fetchResult: discovered.fetchResult,
+      defaultTitle: discovered.defaultTitle,
+    };
   }
-
-  if (discovered.sourceType === 'rss' && discovered.candidates.length > 1) {
-    const placeholders = discovered.candidates.map(() => '?').join(', ');
-    const existingRows = db
-      .prepare(`SELECT url FROM feeds WHERE url IN (${placeholders})`)
-      .all(
-        ...discovered.candidates.map((candidate) => candidate.url),
-      ) as Array<{
-      url: string;
-    }>;
-    const existingUrls = new Set(existingRows.map((row) => row.url));
-
-    return Response.json(
-      {
-        candidates: discovered.candidates.map((candidate) => ({
-          url: candidate.url,
-          title: candidate.title,
-          type: candidate.type,
-          format: candidate.format,
-          ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
-          ...(candidate.siteUrl ? { siteUrl: candidate.siteUrl } : {}),
-          ...(candidate.description
-            ? { description: candidate.description }
-            : {}),
-          alreadySubscribed: existingUrls.has(candidate.url),
-        })),
-      },
-      { status: 200 },
-    );
-  }
-
-  const {
-    sourceType,
-    normalizedUrl,
-    sourceMetadata,
-    useProxy,
-    fetchResult,
-    defaultTitle,
-  } = discovered;
-  if (!title) title = coerceText(fetchResult.title) || coerceText(defaultTitle);
-  const feedDescription = coerceText(fetchResult.description);
-
-  const existingAfterDiscovery = db
-    .prepare('SELECT id FROM feeds WHERE url = ?')
-    .get(normalizedUrl) as { id: string } | undefined;
-  if (existingAfterDiscovery) {
-    return Response.json(
-      {
-        error: 'Feed URL already exists',
-        field: 'url',
-        feedId: existingAfterDiscovery.id,
-      },
-      { status: 409 },
-    );
-  }
-
-  const redirectedFromUrl =
-    sourceType === 'rss' &&
-    !fetchResult.discoveredFeeds &&
-    normalizedUrl !== url
-      ? url
-      : null;
 
   try {
-    db.transaction(() => {
-      db.prepare(
-        `INSERT INTO feeds (
-          id, url, title, custom_title, description, site_url, icon_url,
-          category, source_type, source_metadata, use_proxy,
-          fetch_full_text, css_selector,
-          redirected_from_url, last_http_status,
-          etag, last_modified_header, last_fetch_status, last_fetch_at,
-          poll_interval_mins, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
-      ).run(
-        id,
-        normalizedUrl,
-        coerceText(title),
-        requestedTitle ? 1 : 0,
-        feedDescription,
-        fetchResult.link || '',
-        fetchResult.imageUrl || '',
-        category || '',
-        sourceType,
-        sourceMetadata,
-        useProxy ? 1 : 0,
-        fetchFullText ? 1 : 0,
-        cssSelector,
-        redirectedFromUrl,
-        fetchResult.httpStatus ?? null,
-        fetchResult.etag || null,
-        fetchResult.lastModified || null,
-        nowMs,
-        nowMs,
-        nowMs,
-      );
-    }).immediate();
-
-    commitFetchedFeedResult({
-      feedId: id,
-      fetchResult,
-      startedAt: nowMs,
-      customTitle: Boolean(requestedTitle),
-      fetchCountSinceChange: 0,
+    persistFeedStream({
+      db,
+      id,
+      stream: resolvedStream,
+      requestedTitle,
+      category,
+      fetchFullText,
+      cssSelector,
+      nowMs,
     });
+    deleteCachedFeedPreview(url, proxyBaseUrl);
+    deleteCachedFeedPreview(resolvedStream.normalizedUrl, proxyBaseUrl);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Unknown error';
     if (msg.includes('UNIQUE constraint')) {
