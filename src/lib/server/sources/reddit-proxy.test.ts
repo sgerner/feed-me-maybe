@@ -64,7 +64,7 @@ describe('Proxy support', () => {
       'https://proxy.example.workers.dev/?url=https%3A%2F%2Fwww.reddit.com%2Fr%2Ftest%2Fnew.rss%3Flimit%3D25',
     );
     expect(fetchMock.mock.calls[1][0]).toBe(
-      'https://proxy.example.workers.dev/?url=https%3A%2F%2Fwww.reddit.com%2Fr%2Ftest%2Fnew.json%3Flimit%3D25',
+      'https://proxy.example.workers.dev/?url=https%3A%2F%2Fwww.reddit.com%2Fr%2Ftest%2Fnew.json%3Flimit%3D25%26raw_json%3D1',
     );
     expect(result.success).toBe(true);
     expect(result.items.length).toBe(1);

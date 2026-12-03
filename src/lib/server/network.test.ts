@@ -3,11 +3,14 @@ import dns from 'node:dns/promises';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  SafeFetchError,
   createPinnedLookup,
   fetchPinned,
   fetchSafe,
+  isPermanentSafeFetchError,
   isPrivateIpAddress,
   readResponseText,
+  retryAtFromHeader,
   validatePublicUrl,
 } from './network';
 
@@ -475,5 +478,37 @@ describe('safe server-side networking', () => {
       proxyAuthorization: null,
       accept: 'application/rss+xml',
     });
+  });
+
+  it('parses Retry-After headers with a positive-timestamp guard and classifies permanent SafeFetchErrors', () => {
+    const before = Date.now();
+    const zeroDelay = retryAtFromHeader('0');
+    expect(zeroDelay).toBeGreaterThanOrEqual(before);
+    expect(retryAtFromHeader('30')).toBeGreaterThanOrEqual(before + 30_000);
+    expect(retryAtFromHeader(null)).toBeUndefined();
+    expect(retryAtFromHeader('')).toBeUndefined();
+    expect(retryAtFromHeader('not-a-date')).toBeUndefined();
+    expect(retryAtFromHeader('Thu, 01 Jan 1970 00:00:00 GMT')).toBeUndefined();
+    expect(retryAtFromHeader('Wed, 31 Dec 1969 23:59:59 GMT')).toBeUndefined();
+    expect(retryAtFromHeader('Tue, 02 Jan 2035 00:00:00 GMT')).toBe(
+      Date.parse('Tue, 02 Jan 2035 00:00:00 GMT'),
+    );
+
+    expect(
+      isPermanentSafeFetchError(
+        new SafeFetchError('DNS failed', 'dns_failure'),
+      ),
+    ).toBe(false);
+    expect(
+      isPermanentSafeFetchError(
+        new SafeFetchError('Private host', 'private_network'),
+      ),
+    ).toBe(true);
+    expect(
+      isPermanentSafeFetchError(
+        new SafeFetchError('Unsupported type', 'unsupported_content_type'),
+      ),
+    ).toBe(true);
+    expect(isPermanentSafeFetchError(new Error('Generic error'))).toBe(false);
   });
 });

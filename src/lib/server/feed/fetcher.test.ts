@@ -254,7 +254,7 @@ describe('Feed Fetcher', () => {
     },
   );
 
-  it('forwards Retry-After even when the server returns a problem document', async () => {
+  it('forwards Retry-After even when the server returns a problem document and ignores epoch or pre-1970 dates', async () => {
     const before = Date.now();
     vi.stubGlobal(
       'fetch',
@@ -268,10 +268,16 @@ describe('Feed Fetcher', () => {
         }),
       ),
     );
-    const { fetchFeed } = await import('./fetcher');
+    const { fetchFeed, readRetryAt } = await import('./fetcher');
     const result = await fetchFeed('https://example.com/feeds');
     expect(result.httpStatus).toBe(429);
     expect(result.retryAt).toBeGreaterThanOrEqual(before + 120_000);
+
+    expect(readRetryAt('Thu, 01 Jan 1970 00:00:00 GMT')).toBeUndefined();
+    expect(readRetryAt('Wed, 31 Dec 1969 23:59:59 GMT')).toBeUndefined();
+    expect(readRetryAt('Tue, 02 Jan 2035 00:00:00 GMT')).toBe(
+      Date.parse('Tue, 02 Jan 2035 00:00:00 GMT'),
+    );
   });
 
   it('rejects non-feed content types', async () => {
@@ -1580,6 +1586,153 @@ describe('Feed Fetcher', () => {
     ]);
   });
 
+  it('advertises application/json in Accept headers and follows content-negotiated alternate links while ignoring empty hrefs', async () => {
+    const fetchMock = vi.fn(
+      async (input: string | URL, init?: RequestInit): Promise<Response> => {
+        const target = String(input);
+        const headers = new Headers(init?.headers);
+        const accept = headers.get('accept') || '';
+        if (target === 'https://example.com/feed') {
+          if (accept.includes('application/json')) {
+            return new Response(
+              JSON.stringify({
+                version: 'https://jsonfeed.org/version/1.1',
+                title: 'Negotiated JSON Stream',
+                items: [
+                  {
+                    id: 'json-1',
+                    url: 'https://example.com/posts/1',
+                    title: 'Negotiated Item',
+                  },
+                ],
+              }),
+              { headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return new Response(
+            '<!doctype html><html><head><link rel="alternate" type="application/json" href="/feed"></head></html>',
+            { headers: { 'content-type': 'text/html' } },
+          );
+        }
+        if (target === 'https://example.com/dual') {
+          if (accept.includes('text/html')) {
+            return new Response(
+              '<!doctype html><html><head><link rel="alternate" type="application/rss+xml" href=""><link rel="alternate" type="application/json" href="/dual"></head></html>',
+              { headers: { 'content-type': 'text/html' } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              version: 'https://jsonfeed.org/version/1.1',
+              title: 'Self-Link Negotiated JSON',
+              items: [],
+            }),
+            { headers: { 'content-type': 'application/json' } },
+          );
+        }
+        throw new Error(`Unexpected fetch to ${target}`);
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchFeed } = await import('./fetcher');
+    const discovered = await fetchFeed('https://example.com/feed', {
+      discover: true,
+    });
+    expect(discovered).toMatchObject({
+      success: true,
+      subscriptionUrl: 'https://example.com/feed',
+      title: 'Negotiated JSON Stream',
+      format: 'json',
+    });
+
+    const direct = await fetchFeed('https://example.com/feed', {
+      discover: false,
+    });
+    expect(direct).toMatchObject({
+      success: true,
+      subscriptionUrl: 'https://example.com/feed',
+      title: 'Negotiated JSON Stream',
+      format: 'json',
+    });
+    const directAccept =
+      new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get('accept') || '';
+    expect(directAccept).toContain('application/json');
+    expect(directAccept).not.toContain('text/html');
+
+    const dual = await fetchFeed('https://example.com/dual', {
+      discover: true,
+    });
+    expect(dual).toMatchObject({
+      success: true,
+      subscriptionUrl: 'https://example.com/dual',
+      title: 'Self-Link Negotiated JSON',
+      format: 'json',
+    });
+  });
+
+  it('retries failed HTML discovery candidates via fallbackProxyBaseUrl while keeping direct candidates unproxied', async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <link rel="alternate" type="application/rss+xml" title="Primary Articles" href="/posts.xml">
+          <link rel="alternate" type="application/atom+xml" title="Reader Comments" href="/comments.xml">
+        </head>
+      </html>`;
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const target = String(input);
+      if (target === 'https://example.com/') {
+        return new Response(html, { headers: { 'content-type': 'text/html' } });
+      }
+      if (target === 'https://example.com/posts.xml') {
+        return new Response('Forbidden', {
+          status: 403,
+          headers: { 'content-type': 'text/plain' },
+        });
+      }
+      if (
+        target ===
+        'https://proxy.example.workers.dev/?url=https%3A%2F%2Fexample.com%2Fposts.xml'
+      ) {
+        return new Response(
+          '<rss version="2.0"><channel><title>Example Site</title><item><title>Post 1</title><link>https://example.com/p1</link></item></channel></rss>',
+          { headers: { 'content-type': 'application/rss+xml' } },
+        );
+      }
+      if (target === 'https://example.com/comments.xml') {
+        return new Response(
+          '<feed xmlns="http://www.w3.org/2005/Atom"><title>Example Site</title></feed>',
+          { headers: { 'content-type': 'application/atom+xml' } },
+        );
+      }
+      throw new Error(`Unexpected fetch to ${target}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://example.com/', {
+      discover: true,
+      fallbackProxyBaseUrl: 'https://proxy.example.workers.dev',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.discoveredFeeds).toHaveLength(2);
+    expect(result.discoveredFeeds?.[0]).toMatchObject({
+      url: 'https://example.com/posts.xml',
+      linkTitle: 'Primary Articles',
+      format: 'rss',
+      useProxy: true,
+      autoEnabledProxy: true,
+    });
+    expect(result.discoveredFeeds?.[1]).toMatchObject({
+      url: 'https://example.com/comments.xml',
+      linkTitle: 'Reader Comments',
+      format: 'atom',
+      useProxy: false,
+      autoEnabledProxy: false,
+    });
+  });
+
   it('caps extracted item authors to 512 characters across RSS, Atom, and JSON Feed', async () => {
     const oversized = `Alice Example ${'x'.repeat(700)}`;
     const expected = oversized.slice(0, 512);
@@ -1940,5 +2093,137 @@ describe('Feed Fetcher', () => {
     expect(emptyResult.title).toBeUndefined();
     expect(emptyResult.description).toBeUndefined();
     expect(emptyResult.link).toBeUndefined();
+  });
+
+  it('extracts Reddit Atom [link] and [comments] anchors after <!-- SC_ON --> while suppressing spoofed body links and self-post externalUrl', async () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>r/programming</title>
+        <entry>
+          <id>t3_link123</id>
+          <title>Fast SQLite Migrations</title>
+          <link href="https://www.reddit.com/r/programming/comments/link123/fast_sqlite_migrations/" />
+          <author><name>/u/alice</name></author>
+          <updated>2026-02-01T12:00:00Z</updated>
+          <content type="html"><![CDATA[
+            <!-- SC_OFF --><div class="md"><p>Spoof <a href="https://evil.example/spoof">[link]</a></p></div><!-- SC_ON -->
+            <table><tr><td>
+              submitted by <a href="https://www.reddit.com/user/alice"> /u/alice </a>
+              <br/>
+              <span><a href="https://publisher.example/sqlite-migrations">[link]</a></span>
+              &#32;
+              <span><a href="https://www.reddit.com/r/programming/comments/link123/fast_sqlite_migrations/">[comments]</a></span>
+            </td></tr></table>
+          ]]></content>
+        </entry>
+        <entry>
+          <id>t3_self456</id>
+          <title>Ask r/programming: favorite debugger?</title>
+          <link href="https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/" />
+          <author><name>/u/bob</name></author>
+          <updated>2026-02-01T13:00:00Z</updated>
+          <content type="html"><![CDATA[
+            <!-- SC_OFF --><div class="md"><p>Share your workflow with <a href="https://evil.example/spoof">[link]</a>.</p></div><!-- SC_ON -->
+            &#32; submitted by <a href="https://www.reddit.com/user/bob"> /u/bob </a>
+            <br/>
+            <span><a href="https://old.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger">[link]</a></span>
+            &#32;
+            <span><a href="https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/">[comments]</a></span>
+          ]]></content>
+        </entry>
+      </feed>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(atom, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      ),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://www.reddit.com/r/programming/.rss');
+
+    expect(result.success).toBe(true);
+    expect(result.items).toHaveLength(2);
+    expect(result.items[0]).toMatchObject({
+      guid: 't3_link123',
+      url: 'https://www.reddit.com/r/programming/comments/link123/fast_sqlite_migrations/',
+      externalUrl: 'https://publisher.example/sqlite-migrations',
+      commentsUrl:
+        'https://www.reddit.com/r/programming/comments/link123/fast_sqlite_migrations/',
+    });
+    expect(result.items[1]?.url).toBe(
+      'https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/',
+    );
+    expect(result.items[1]?.externalUrl).toBeUndefined();
+    expect(result.items[1]?.commentsUrl).toBe(
+      'https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/',
+    );
+  });
+
+  it('extracts Atom rel="replies" links and RSS <comments> tags while ignoring numeric <slash:comments> counts', async () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Lobsters Atom</title>
+        <entry>
+          <id>urn:lobsters:1</id>
+          <title>Compiler Optimizations</title>
+          <link rel="alternate" href="https://publisher.example/compilers" />
+          <link rel="replies" type="application/atom+xml" href="https://lobste.rs/s/abc123.rss" />
+          <link rel="replies" type="text/html" href="https://lobste.rs/s/abc123/compiler_optimizations" />
+          <updated>2026-02-02T10:00:00Z</updated>
+          <summary>Summary</summary>
+        </entry>
+      </feed>`;
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:slash="http://purl.org/rss/1.0/modules/slash/">
+        <channel>
+          <title>Hacker News</title>
+          <item>
+            <guid isPermaLink="false">hn-999</guid>
+            <title>Show HN: Local-first RSS</title>
+            <link>https://publisher.example/show-hn</link>
+            <slash:comments>42</slash:comments>
+            <comments>https://news.ycombinator.com/item?id=999</comments>
+            <description><![CDATA[<a href="https://news.ycombinator.com/item?id=999">Comments</a>]]></description>
+          </item>
+          <item>
+            <guid isPermaLink="false">slash-only</guid>
+            <title>Numeric slash:comments only</title>
+            <link>https://publisher.example/slash-only</link>
+            <slash:comments>17</slash:comments>
+            <description>Body</description>
+          </item>
+        </channel>
+      </rss>`;
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(atom, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(rss, {
+          headers: { 'content-type': 'application/rss+xml' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchFeed } = await import('./fetcher');
+    const atomResult = await fetchFeed('https://example.com/atom.xml');
+    const rssResult = await fetchFeed('https://example.com/rss.xml');
+
+    expect(atomResult.items[0]).toMatchObject({
+      url: 'https://publisher.example/compilers',
+      commentsUrl: 'https://lobste.rs/s/abc123/compiler_optimizations',
+    });
+    expect(rssResult.items[0]).toMatchObject({
+      url: 'https://publisher.example/show-hn',
+      commentsUrl: 'https://news.ycombinator.com/item?id=999',
+    });
+    expect(rssResult.items[1]?.commentsUrl).toBeUndefined();
   });
 });
