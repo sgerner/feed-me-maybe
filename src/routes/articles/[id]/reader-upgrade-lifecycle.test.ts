@@ -377,15 +377,18 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     const revisionBeforeManualFetch = getRankingFeedbackRevision();
 
     const releaseBarrier: Array<() => void> = [];
+    let holdSystemOne = true;
     let systemOneInFlight = 0;
 
     vi.mocked(fetchSafe).mockImplementation(async (rawUrl) => {
       const urlStr = String(rawUrl);
       if (urlStr.includes('systemone')) {
-        systemOneInFlight += 1;
-        await new Promise<void>((resolve) => {
-          releaseBarrier.push(resolve);
-        });
+        if (holdSystemOne) {
+          systemOneInFlight += 1;
+          await new Promise<void>((resolve) => {
+            releaseBarrier.push(resolve);
+          });
+        }
         return makeJevScoreResponse(0.81);
       }
       return makeLlmCompletionResponse({
@@ -425,6 +428,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     expect(getRankingFeedbackRevision()).toBe(revisionBeforeManualFetch);
 
     // Release all 4 concurrent SystemOne calls and assert ZERO were discarded
+    holdSystemOne = false;
     for (const release of releaseBarrier) release();
     const jevOutcomes = await Promise.all(inFlightPromises);
     expect(jevOutcomes).toEqual(Array(4).fill({ model: 'jev-latest' }));
@@ -898,5 +902,220 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     expect(retried.article.content).toContain(
       'Recovered full article body after configuring custom CSS selector',
     );
+  });
+
+  it('triggers exactly one initial AI enrichment for a previously unanalyzed hidden open without re-analyzing once ready or bypassing publisher Retry-After', async () => {
+    await configureAiProvider(true);
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { fetchSafe } = await import('#lib/server/network.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const { load } = await import('./+page.server');
+    const { GET: getAiConfig } = await import('../../api/ai/config/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    let llmCalls = 0;
+    let jevCalls = 0;
+    vi.mocked(fetchSafe).mockImplementation(async (rawUrl) => {
+      if (String(rawUrl).includes('systemone')) {
+        jevCalls += 1;
+        return makeJevScoreResponse(0.88);
+      }
+      llmCalls += 1;
+      return makeLlmCompletionResponse({
+        summary: `Initial hidden-open summary #${llmCalls}.`,
+        topics: ['reader-lifecycle', 'hide-on-open'],
+        contentType: 'analysis',
+        relevanceScore: 0.87,
+        noveltyScore: 0.79,
+        qualityScore: 0.85,
+      });
+    });
+
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('hide_on_open', 'true', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(now);
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, open_mode, created_at, updated_at)
+       VALUES
+         ('feed-full-rss', 'https://example.com/full-rss', 'Full RSS Feed', 1, 0, 'app', ?, ?),
+         ('feed-backoff', 'https://example.com/backoff-rss', 'Backoff Feed', 1, 1, 'app', ?, ?)`,
+    ).run(now, now, now, now);
+
+    // 1. Unanalyzed inline full-text article opened under hide_on_open='true' (no content upgrade)
+    const fullInlineBody =
+      '<p>Complete inline RSS article body ingested while AI enrichment was previously disabled, with plenty of analytical detail.</p>';
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, jev_score, fetched_at, created_at, updated_at)
+       VALUES ('art-hidden-open-full', 'feed-full-rss', 'https://example.com/full-1', 'Full Inline Story', 'Short summary.', ?, 0.64, ?, ?, ?)`,
+    ).run(fullInlineBody, now, now, now);
+
+    const firstOpen = (await load({
+      params: { id: 'art-hidden-open-full' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-hidden-open-full?mode=app'),
+    } as never)) as {
+      article: { read: number; hidden: number; ai_summary: string | null };
+    };
+    expect(firstOpen.article.read).toBe(1);
+    expect(firstOpen.article.hidden).toBe(1);
+    expect(firstOpen.article.ai_summary).toBeNull();
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
+
+    expect(
+      db
+        .prepare(
+          `SELECT status FROM jobs
+           WHERE type = 'ai_process'
+             AND json_extract(payload, '$.articleId') = ?`,
+        )
+        .get('art-hidden-open-full'),
+    ).toEqual({ status: 'queued' });
+    const pendingConfig = await (
+      await getAiConfig({ locals: { sessionId: 'sess-1' } } as never)
+    ).json();
+    expect(pendingConfig.analysisCounts.pending).toBe(1);
+
+    await runDueJobs();
+    expect(llmCalls).toBe(1);
+    expect(jevCalls).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hidden-open-full'),
+    ).toEqual({
+      summary: 'Initial hidden-open summary #1.',
+      analysis_status: 'ready',
+    });
+
+    // Subsequent re-opens in app and archive modes keep ready summary and trigger zero repeat AI jobs
+    const secondOpen = (await load({
+      params: { id: 'art-hidden-open-full' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-hidden-open-full?mode=app'),
+    } as never)) as { article: { ai_summary: string | null } };
+    expect(secondOpen.article.ai_summary).toBe(
+      'Initial hidden-open summary #1.',
+    );
+    await runDueJobs();
+    expect(llmCalls).toBe(1);
+    expect(jevCalls).toBe(0);
+
+    // 2. Previously hidden-on-open article with failed/incomplete AI metadata opened in iframe mode
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, fetched_at, created_at, updated_at)
+       VALUES ('art-prior-hidden-open', 'feed-full-rss', 'https://example.com/full-2', 'Prior Hidden Open', 'Readable summary', ?, 1, 1, ?, ?, ?)`,
+    ).run(fullInlineBody, now, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES
+         ('ui-prior-open', 'art-prior-hidden-open', 'open', ?, NULL),
+         ('ui-prior-hide', 'art-prior-hidden-open', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-prior-failed', 'art-prior-hidden-open', '', 'failed', 'Transient 503', ?, ?)`,
+    ).run(now - 5_000, now - 5_000);
+
+    await load({
+      params: { id: 'art-prior-hidden-open' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-prior-hidden-open?mode=iframe',
+      ),
+    } as never);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-prior-hidden-open'),
+    ).toEqual({
+      analysis_status: 'pending',
+      analysis_error: '',
+      processed_at: null,
+    });
+
+    await runDueJobs();
+    expect(llmCalls).toBe(2);
+    expect(jevCalls).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-prior-hidden-open'),
+    ).toEqual({
+      summary: 'Initial hidden-open summary #2.',
+      analysis_status: 'ready',
+    });
+
+    // 3. Deferred Retry-After crawl on a hidden open preserves publisher deadline and runs one initial AI enrichment after crawl completes
+    const retryDeadline = now + 2 * 60 * 60_000;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-hidden-backoff', 'feed-backoff', 'https://example.com/backoff-1', 'Rate Limited Teaser', 'Teaser intro.', '<p>Teaser intro.</p>', ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('crawl-backoff-1', 'article_crawl', 'queued', ?, ?, 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-hidden-backoff',
+        feedId: 'feed-backoff',
+        cssSelector: '',
+        useProxy: false,
+      }),
+      JSON.stringify({ retryAt: retryDeadline }),
+      retryDeadline,
+      now,
+    );
+
+    await load({
+      params: { id: 'art-hidden-backoff' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-hidden-backoff?mode=app'),
+    } as never);
+    // Publisher Retry-After is respected; crawl job stays deferred with interactive=true
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
+    const deferredCrawl = db
+      .prepare('SELECT status, scheduled_at, payload FROM jobs WHERE id = ?')
+      .get('crawl-backoff-1') as {
+      status: string;
+      scheduled_at: number;
+      payload: string;
+    };
+    expect(deferredCrawl.status).toBe('queued');
+    expect(deferredCrawl.scheduled_at).toBe(retryDeadline);
+    expect(JSON.parse(deferredCrawl.payload)).toMatchObject({
+      interactive: true,
+    });
+    expect(llmCalls).toBe(2);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Rate Limited Teaser',
+      content:
+        '<p>Full publisher article extracted once the Retry-After window elapsed for the hidden open.</p>',
+      imageUrl: undefined,
+    });
+    await runDueJobs({ now: retryDeadline, maxJobs: 5 });
+    expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
+    expect(llmCalls).toBe(3);
+    expect(jevCalls).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hidden-backoff'),
+    ).toEqual({
+      summary: 'Initial hidden-open summary #3.',
+      analysis_status: 'ready',
+    });
   });
 });

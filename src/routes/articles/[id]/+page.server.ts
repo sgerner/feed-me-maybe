@@ -4,6 +4,9 @@ import {
   isArticleOpenMode,
   type ArticleOpenMode,
 } from '#lib/constants/article-open-modes.ts';
+import { isArticleEligibleForAiEnrichment } from '#lib/server/ai/eligibility.ts';
+import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   applyArticleContentUpgrade,
@@ -15,6 +18,8 @@ import {
 import {
   ARTICLE_CRAWL_JOB_TYPE,
   doesCrawlPayloadMatchSettings,
+  enqueueAiProcess,
+  enqueueArticleCrawl,
   normalizeCrawlSettings,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
@@ -71,10 +76,25 @@ function resolveEffectiveOpenMode(
   return isArticleOpenMode(globalRow?.value) ? globalRow.value : 'app';
 }
 
+function parseJobResultRecord(
+  raw: string | null | undefined,
+): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 function shouldExtractImmediatelyInAppMode(
   db: ReturnType<typeof getDb>,
   article: Record<string, unknown>,
   articleId: string,
+  now = Date.now(),
 ): boolean {
   if (article.saved && stripHtmlText(article.content).length > 0) {
     return false;
@@ -91,7 +111,7 @@ function shouldExtractImmediatelyInAppMode(
   const existingJobs = db
     .prepare(
       `
-        SELECT status, payload FROM jobs
+        SELECT status, payload, result, attempts, scheduled_at FROM jobs
         WHERE type = ?
           AND CASE WHEN json_valid(payload) = 1
                    THEN json_extract(payload, '$.articleId') END = ?
@@ -101,12 +121,38 @@ function shouldExtractImmediatelyInAppMode(
     .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{
     status: string;
     payload: string | null;
+    result: string | null;
+    attempts: number | null;
+    scheduled_at: number | null;
   }>;
 
   if (existingJobs.some((job) => job.status === 'processing')) {
     return false;
   }
-  if (existingJobs.some((job) => job.status === 'queued')) {
+
+  const queuedJob = existingJobs.find((job) => job.status === 'queued');
+  if (queuedJob) {
+    const queuedResult = parseJobResultRecord(queuedJob.result);
+    const retryAt =
+      typeof queuedResult.retryAt === 'number' &&
+      Number.isFinite(queuedResult.retryAt)
+        ? queuedResult.retryAt
+        : 0;
+    const deferForBackoff =
+      doesCrawlPayloadMatchSettings(queuedJob.payload, settings) &&
+      (retryAt > now ||
+        (Number(queuedJob.attempts || 0) > 0 &&
+          queuedJob.scheduled_at != null &&
+          Number(queuedJob.scheduled_at) > now));
+    if (deferForBackoff) {
+      enqueueArticleCrawl(articleId, {
+        feedId: String(article.feed_id || ''),
+        interactive: true,
+        now,
+      });
+      wakePoller();
+      return false;
+    }
     return true;
   }
 
@@ -186,6 +232,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     url.searchParams.get('mode'),
     article.feed_open_mode,
   );
+  let upgradedReaderContent = false;
   if (
     effectiveMode === 'app' &&
     shouldExtractImmediatelyInAppMode(db, article, params.id)
@@ -213,6 +260,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       );
     }
     if (outcome.status === 'upgraded') {
+      upgradedReaderContent = true;
       article.content = outcome.content;
       if (!article.image_url && outcome.imageUrl) {
         article.image_url = outcome.imageUrl;
@@ -263,6 +311,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
           allowFootnoteIdRepair: true,
         });
         if (upgradeOutcome.status === 'upgraded') {
+          upgradedReaderContent = true;
           article.content = upgradeOutcome.content;
           if (!article.image_url && upgradeOutcome.imageUrl) {
             article.image_url = upgradeOutcome.imageUrl;
@@ -288,6 +337,59 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
       }
     } else {
       archiveFailed = true;
+    }
+  }
+
+  if (
+    !upgradedReaderContent &&
+    Boolean(article.hidden) &&
+    !article.explicitly_hidden &&
+    !article.rejected &&
+    !article.thumbs_down &&
+    isAiProcessingConfigured() &&
+    hasArticleAnalysisText(
+      typeof article.summary === 'string' ? article.summary : null,
+      typeof article.content === 'string' ? article.content : null,
+    ) &&
+    isArticleEligibleForAiEnrichment(params.id)
+  ) {
+    const hasActiveInteractiveCrawl = db
+      .prepare(
+        `
+          SELECT 1 FROM jobs
+          WHERE type = ?
+            AND CASE WHEN json_valid(payload) = 1
+                     THEN json_extract(payload, '$.articleId') END = ?
+            AND (
+              status = 'processing'
+              OR (
+                status = 'queued'
+                AND CASE WHEN json_valid(payload) = 1
+                         THEN json_extract(payload, '$.interactive') END IN (1, true)
+              )
+            )
+          LIMIT 1
+        `,
+      )
+      .get(ARTICLE_CRAWL_JOB_TYPE, params.id);
+    if (!hasActiveInteractiveCrawl) {
+      db.prepare(
+        `
+          UPDATE article_ai_metadata
+          SET analysis_status = 'pending',
+              analysis_error = '',
+              processed_at = NULL
+          WHERE article_id = ?
+            AND analysis_status IN ('failed', 'skipped')
+        `,
+      ).run(params.id);
+      if (
+        enqueueAiProcess(params.id, {
+          feedId: String(article.feed_id || ''),
+        })
+      ) {
+        wakePoller();
+      }
     }
   }
 
