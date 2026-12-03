@@ -613,9 +613,13 @@ function applyDateOperator(
     }
     if (startPart) {
       filters.after = parseDate(startPart, 'date', now);
+    } else {
+      delete filters.after;
     }
     if (endPart) {
       filters.before = parseDate(endPart, 'date', now);
+    } else {
+      delete filters.before;
     }
     return;
   }
@@ -629,6 +633,7 @@ function applyDateOperator(
   }
 
   filters.after = parseDate(value, 'date', now);
+  delete filters.before;
 }
 
 export function normalizeFtsSearchQuery(
@@ -1124,7 +1129,8 @@ export function operatorForStateFilter(value: string): string {
 
 type StateTokenTransition =
   | { kind: 'set'; state: ExplicitSearchStateFilter }
-  | { kind: 'clear'; state: ExplicitSearchStateFilter };
+  | { kind: 'clear'; state: ExplicitSearchStateFilter }
+  | { kind: 'excludeHidden' };
 
 function parseTokenStateEffects(token: string): {
   recognized: boolean;
@@ -1166,7 +1172,7 @@ function parseTokenStateEffects(token: string): {
           { kind: 'set', state: 'unread' },
         );
       } else if (state === 'hidden') {
-        transitions.push({ kind: 'clear', state: 'hidden' });
+        transitions.push({ kind: 'excludeHidden' });
       } else {
         return { recognized: true, valid: false, transitions: [] };
       }
@@ -1180,11 +1186,18 @@ function parseTokenStateEffects(token: string): {
 function applyStateTransitions(
   stateSet: Set<ExplicitSearchStateFilter>,
   transitions: readonly StateTokenTransition[],
+  options?: { setExcludeHidden?: (value: boolean) => void },
 ): void {
   for (const transition of transitions) {
-    if (transition.kind === 'clear') {
+    if (transition.kind === 'excludeHidden') {
+      stateSet.delete('hidden');
+      options?.setExcludeHidden?.(true);
+    } else if (transition.kind === 'clear') {
       stateSet.delete(transition.state);
     } else {
+      if (transition.state === 'hidden') {
+        options?.setExcludeHidden?.(false);
+      }
       stateSet.add(transition.state);
     }
   }
@@ -1239,8 +1252,14 @@ export function hasExplicitStateFilter(rawQuery: string): boolean {
 }
 
 export function isReadOnlySearchQuery(rawQuery: string): boolean {
-  const states = extractSearchStateFilters(rawQuery);
-  return states.includes('read') && !states.includes('unread');
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = parseSearchQuery(trimmed);
+    return Boolean(parsed.filters.read && !parsed.filters.unread);
+  } catch {
+    return false;
+  }
 }
 
 export function stripUnquotedStateOperators(rawQuery: string): string {
@@ -1398,6 +1417,10 @@ export function canonicalizeSearchQuery(rawQuery: string): string {
   const tokens = tokenizeSearchInput(trimmed);
   const remaining: string[] = [];
   const stateSet = new Set<ExplicitSearchStateFilter>();
+  let excludeHidden = false;
+  const setExcludeHidden = (value: boolean) => {
+    excludeHidden = value;
+  };
 
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
@@ -1410,7 +1433,9 @@ export function canonicalizeSearchQuery(rawQuery: string): string {
         if (parsed.recognized) {
           if (parsed.valid) {
             i += 1;
-            applyStateTransitions(stateSet, parsed.transitions);
+            applyStateTransitions(stateSet, parsed.transitions, {
+              setExcludeHidden,
+            });
             continue;
           }
         }
@@ -1421,12 +1446,15 @@ export function canonicalizeSearchQuery(rawQuery: string): string {
       remaining.push(token);
       continue;
     }
-    applyStateTransitions(stateSet, parsed.transitions);
+    applyStateTransitions(stateSet, parsed.transitions, { setExcludeHidden });
   }
 
   const canonicalStateTokens = STATE_FILTER_VALUES.filter((state) =>
     stateSet.has(state),
   ).map((state) => `is:${state}`);
+  if (excludeHidden) {
+    canonicalStateTokens.push('-is:hidden');
+  }
 
   return [...remaining, ...canonicalStateTokens].join(' ').trim();
 }
@@ -1443,18 +1471,8 @@ export function buildSearchQuery(
   if (!operator) {
     return trimmed;
   }
-  const remaining = tokenizeSearchInput(trimmed).filter((token) => {
-    if (isQuotedSearchToken(token)) return true;
-    const match = token.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
-    if (!match || match[1].toLowerCase() !== 'is') return true;
-    try {
-      parseStateTokenValues(match[2]);
-      return false;
-    } catch {
-      return true;
-    }
-  });
-  return [...remaining, operator].filter(Boolean).join(' ').trim();
+  const stripped = stripSearchStateFilters(trimmed);
+  return [stripped, operator].filter(Boolean).join(' ').trim();
 }
 
 export function buildPinnedSearchQuery(rawQuery: string): string {

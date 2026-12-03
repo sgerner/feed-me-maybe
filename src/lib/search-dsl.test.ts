@@ -218,4 +218,32 @@ describe('search-dsl two-way toolbar sync, suggestions, and offline matcher', ()
     expect(runOffline('after:7d -feed:"Other Blog"')).toEqual(['off-1']);
     expect(runOffline('inurl:/gadgets/ is:saved')).toEqual(['off-1']);
   });
+
+  it('keeps toolbar state derivation aligned with last-wins repeated state and date operators', () => {
+    expect(
+      deriveToolbarStateFromQuery('quantum is:unread is:read'),
+    ).toMatchObject({
+      stateFilter: 'read',
+    });
+    expect(
+      deriveToolbarStateFromQuery('quantum is:read is:unread'),
+    ).toMatchObject({
+      stateFilter: 'unread',
+    });
+    expect(
+      deriveToolbarStateFromQuery('quantum is:hidden -is:hidden'),
+    ).toMatchObject({
+      stateFilter: 'all',
+    });
+    expect(
+      deriveToolbarStateFromQuery('quantum date:2026-03-01 date:7d'),
+    ).toMatchObject({
+      datePreset: '7d',
+    });
+    expect(
+      deriveToolbarStateFromQuery('quantum after:7d before:2026-03-10'),
+    ).toMatchObject({
+      datePreset: 'custom',
+    });
+  });
 });

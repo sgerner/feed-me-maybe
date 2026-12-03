@@ -1408,10 +1408,7 @@
       details.closest('main');
     const triggerRect = (summary ?? details).getBoundingClientRect();
     const omitsMobileHide = Boolean(
-      savedOnly ||
-      article?.hidden ||
-      article?.thumbs_down ||
-      article?.rejected,
+      savedOnly || article?.hidden || article?.thumbs_down || article?.rejected,
     );
     const baseFallbackMenuHeight =
       omitsMobileHide || window.innerWidth >= 768 ? 106 : 154;

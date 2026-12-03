@@ -180,7 +180,8 @@ export function deriveToolbarStateFromQuery(
     resolvedStates.length === 1 ? resolvedStates[0] : 'all';
   let feedValue = '';
   let categoryValue = '';
-  let datePreset: SearchDatePresetValue = '';
+  let afterPreset: SearchDatePresetValue = '';
+  let hasBefore = false;
   const positiveScopes = new Set<SearchScope>();
   let hasExclusions = false;
 
@@ -242,11 +243,41 @@ export function deriveToolbarStateFromQuery(
       continue;
     }
 
-    if (op.name === 'after' || op.name === 'before' || op.name === 'date') {
-      const detected = normalizeDatePresetToken(op.name, op.value);
+    if (op.name === 'after') {
+      const detected = normalizeDatePresetToken('after', op.value);
       if (detected) {
-        datePreset =
-          datePreset && datePreset !== detected ? 'custom' : detected;
+        afterPreset = detected;
+      }
+      continue;
+    }
+
+    if (op.name === 'before') {
+      if (op.value.trim()) {
+        hasBefore = true;
+      }
+      continue;
+    }
+
+    if (op.name === 'date') {
+      const trimmedVal = op.value.trim();
+      if (trimmedVal) {
+        const slashIdx = trimmedVal.indexOf('/');
+        if (slashIdx !== -1) {
+          const startPart = trimmedVal.slice(0, slashIdx).trim();
+          const endPart = trimmedVal.slice(slashIdx + 1).trim();
+          if (startPart || endPart) {
+            afterPreset = startPart
+              ? normalizeDatePresetToken('after', startPart)
+              : '';
+            hasBefore = Boolean(endPart);
+          }
+        } else if (/^\d{4}-\d{2}-\d{2}$/.test(trimmedVal)) {
+          afterPreset = 'custom';
+          hasBefore = true;
+        } else {
+          afterPreset = normalizeDatePresetToken('date', trimmedVal);
+          hasBefore = false;
+        }
       }
       continue;
     }
@@ -256,6 +287,8 @@ export function deriveToolbarStateFromQuery(
       positiveScopes.add(opScope);
     }
   }
+
+  const datePreset: SearchDatePresetValue = hasBefore ? 'custom' : afterPreset;
 
   let scope: SearchScope = 'all';
   if (positiveScopes.size === 1) {

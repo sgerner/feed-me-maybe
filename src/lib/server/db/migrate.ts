@@ -795,7 +795,17 @@ const migrations: Migration[] = [
           article_id TEXT NOT NULL UNIQUE
         );
 
-        DELETE FROM article_search;
+        DROP TABLE IF EXISTS article_search;
+        CREATE VIRTUAL TABLE article_search USING fts5(
+          article_id UNINDEXED,
+          title,
+          author,
+          summary,
+          content,
+          feed_title,
+          category,
+          tokenize='unicode61 remove_diacritics 2'
+        );
         DELETE FROM article_search_map;
 
         INSERT INTO article_search_map(article_id)

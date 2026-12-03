@@ -961,4 +961,296 @@ describe('personal search engine', () => {
       commentsUrl: 'https://news.ycombinator.com/item?id=4242',
     });
   });
+
+  it('maintains parity across online search, offline snapshots, and saved-search counts for scopes, repeated filters, and unsupported tokens', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const {
+      countSearchMatches,
+      countSearchMatchesBatch,
+      parseSearchQuery,
+      searchArticles,
+      SearchQueryError,
+    } = await import('./search');
+    const { searchCachedArticles } = await import('#lib/search-query.ts');
+    const db = getDb();
+
+    // Add a read story auto-hidden via hide_on_open and a saved story on a paused feed
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)',
+    ).run(
+      'feed-paused',
+      'https://example.com/paused.xml',
+      'Paused Archive',
+      'archive',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, read_at, saved, hidden, thumbs_down, rejected,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'article-hide-on-open',
+      'feed-science',
+      'https://example.com/quantum-hoo',
+      'Quantum history note',
+      'Niels Bohr',
+      'Opened story hidden via hide_on_open.',
+      'Quantum history body.',
+      '["history"]',
+      now - 5_000,
+      now - 5_000,
+      0,
+      null,
+      0,
+      0,
+      0,
+      0,
+      72,
+      72,
+      now,
+      now,
+      'article-paused-saved',
+      'feed-paused',
+      'https://example.com/quantum-paused',
+      'Quantum bookmark from paused feed',
+      'Max Planck',
+      'Saved bookmark from paused feed.',
+      'Quantum saved body.',
+      '["bookmarks"]',
+      now - 6_000,
+      now - 6_000,
+      0,
+      null,
+      1,
+      0,
+      0,
+      0,
+      75,
+      75,
+      now,
+      now,
+    );
+    recordInteraction('article-hide-on-open', 'open');
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 500,
+      'article-hide-on-open',
+    );
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 1_500,
+      'article-climate',
+    );
+
+    const rows = db
+      .prepare(
+        `SELECT a.*, f.title AS feed_title, f.url AS feed_url, f.site_url AS feed_site_url,
+                f.category AS feed_category, f.enabled AS feed_enabled
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    const snapshot = rows.map((row) => ({
+      id: String(row.id),
+      feed_id: String(row.feed_id),
+      feed_title: String(row.feed_title),
+      feed_url: String(row.feed_url),
+      feed_site_url: (row.feed_site_url as string | null) ?? null,
+      feed_category: (row.feed_category as string | null) ?? null,
+      feed_enabled: Number(row.feed_enabled) === 1,
+      url: String(row.url),
+      title: String(row.title),
+      author: (row.author as string | null) ?? null,
+      summary: (row.summary as string | null) ?? null,
+      content: (row.content as string | null) ?? null,
+      categories: (row.categories as string | null) ?? null,
+      published_at: (row.published_at as number | null) ?? null,
+      fetched_at: Number(row.fetched_at),
+      updatedAt: Number(row.updated_at),
+      read_at: (row.read_at as number | null) ?? null,
+      read: Number(row.read) === 1,
+      saved: Number(row.saved) === 1,
+      hidden: Number(row.hidden) === 1,
+      hide_on_open: row.id === 'article-hide-on-open',
+      thumbs_down: Number(row.thumbs_down) === 1,
+      rejected: Number(row.rejected) === 1,
+      heuristic_score: (row.heuristic_score as number | null) ?? null,
+      combined_score: (row.combined_score as number | null) ?? null,
+    }));
+
+    const queries = [
+      'quantum',
+      'quantum is:unread is:read',
+      'quantum is:read is:unread',
+      'quantum is:unread,read',
+      'quantum is:read,unread',
+      'quantum is:hidden -is:hidden',
+      'quantum -is:hidden is:hidden',
+      'is:saved',
+      'is:read',
+      'feed:"World Feed" feed:"Science Feed" quantum',
+      'category:world category:science',
+      'date:2020-01-01 date:7d quantum',
+    ];
+
+    const batchCounts = countSearchMatchesBatch(
+      queries.map((query) => parseSearchQuery(query, { now })),
+      {
+        includeTotal: true,
+      },
+    );
+
+    const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      for (let idx = 0; idx < queries.length; idx++) {
+        const query = queries[idx]!;
+        const onlineIds = searchArticles({
+          query,
+          sort: 'recent',
+          limit: 50,
+        }).articles.map((a) => a.id);
+        const offlineIds = searchCachedArticles(snapshot, {
+          query,
+          sort: 'recent',
+          now,
+        }).articles.map((a) => a.id);
+
+        expect(offlineIds, `offline parity for "${query}"`).toEqual(onlineIds);
+
+        const singleCount = countSearchMatches(query);
+        const batchedCount = batchCounts[idx];
+        expect(batchedCount, `batch count parity for "${query}"`).toEqual(
+          singleCount,
+        );
+        expect(singleCount.totalCount, `totalCount parity for "${query}"`).toBe(
+          onlineIds.length,
+        );
+      }
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+
+    // Unsupported is: tokens fail identically across online search, offline search, and counts
+    for (const invalid of [
+      'quantum is:starred',
+      'quantum is:unread,unknown',
+      'quantum -is:saved',
+    ]) {
+      expect(() => searchArticles({ query: invalid })).toThrow(
+        SearchQueryError,
+      );
+      expect(() =>
+        searchCachedArticles(snapshot, { query: invalid, now }),
+      ).toThrow(SearchQueryError);
+      expect(() => countSearchMatches(invalid)).toThrow(SearchQueryError);
+    }
+  });
+
+  it('migrates legacy pre-v16/v17 rows cleanly and preserves FTS integrity and read-scope ordering across rowid churn', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
+    const { searchArticles } = await import('./search');
+    const db = getDb();
+
+    // Insert a legacy read article with read_at = NULL and simulate pre-v16 external-content FTS schema
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, read_at, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, 0, 0, 0, 68, 68, ?, ?)`,
+    ).run(
+      'article-legacy-read',
+      'feed-science',
+      'https://example.com/legacy-read',
+      'Legacy quantum notebook',
+      'Emmy Noether',
+      'Migrated read story without read_at timestamp.',
+      'Symmetry conservation laws in quantum mechanics.',
+      '["physics"]',
+      now - 20_000,
+      now - 20_000,
+      now - 20_000,
+      now - 100, // updated_at newer than article-climate
+    );
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 2_000,
+      'article-climate',
+    );
+
+    db.exec(`
+      DROP TRIGGER IF EXISTS articles_search_after_insert;
+      DROP TRIGGER IF EXISTS articles_search_after_delete;
+      DROP TRIGGER IF EXISTS articles_search_after_update;
+      DROP TRIGGER IF EXISTS feeds_search_after_update;
+      DROP TABLE IF EXISTS article_search;
+      DROP TABLE IF EXISTS article_search_map;
+      DROP INDEX IF EXISTS idx_articles_read_order;
+      DROP INDEX IF EXISTS idx_articles_search_counts;
+      CREATE VIRTUAL TABLE article_search USING fts5(
+        title, author, summary, content, feed_title, category,
+        content='articles', content_rowid='rowid',
+        tokenize='unicode61 remove_diacritics 2'
+      );
+      DELETE FROM schema_migrations WHERE version IN (16, 17);
+    `);
+
+    initializeDatabase();
+
+    const versions = db
+      .prepare(
+        'SELECT version, name FROM schema_migrations WHERE version IN (16, 17) ORDER BY version ASC',
+      )
+      .all();
+    expect(versions).toEqual([
+      { version: 16, name: 'decouple_fts_keys_and_triggers' },
+      { version: 17, name: 'articles_read_order_index' },
+    ]);
+
+    // Trigger rowid churn via DELETE + INSERT OR REPLACE + VACUUM
+    db.prepare('DELETE FROM articles WHERE id = ?').run('article-rejected');
+    db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 0, 0, 88, 88, ?, ?)`,
+    ).run(
+      'article-quantum',
+      'feed-science',
+      'https://example.com/quantum',
+      'Quantum computing breakthrough revised',
+      'Ada Lovelace',
+      'Updated quantum processor summary after replace.',
+      'Researchers explain the revised quantum error correction result.',
+      '["research"]',
+      now - 900,
+      now - 900,
+      now,
+      now,
+    );
+    db.exec('VACUUM');
+
+    const ftsRes = searchArticles({ query: 'quantum', sort: 'relevance' });
+    expect(ftsRes.articles.map((a) => a.id)).toEqual([
+      'article-quantum',
+      'article-legacy-read',
+    ]);
+    expect(ftsRes.articles[0]?.titleHighlight).toContain(
+      '<mark>Quantum</mark>',
+    );
+
+    // Legacy read=1 row with read_at=NULL sorts via COALESCE(read_at, updated_at, fetched_at) ahead of older read_at
+    const readRes = searchArticles({ query: 'is:read', sort: 'recent' });
+    expect(readRes.articles.map((a) => a.id)).toEqual([
+      'article-legacy-read',
+      'article-climate',
+    ]);
+  });
 });

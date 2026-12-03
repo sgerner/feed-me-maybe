@@ -1037,4 +1037,102 @@ describe('category unread search scoping and match count deltas', () => {
     expect(applyMatchCountDelta(0, -1)).toBe(0);
     expect(applyMatchCountDelta(1, -5)).toBe(0);
   });
+
+  it('applies last-wins semantics for repeated mutually exclusive filters and rejects unsupported tokens offline', () => {
+    const fixedNow = Date.UTC(2026, 2, 26, 12, 0, 0);
+
+    // Mutually exclusive unread/read tokens: last recognized state wins
+    expect(parseSearchQuery('is:unread is:read').filters).toEqual({
+      read: true,
+    });
+    expect(parseSearchQuery('is:read is:unread').filters).toEqual({
+      unread: true,
+    });
+    expect(parseSearchQuery('is:unread,read').filters).toEqual({
+      read: true,
+    });
+    expect(parseSearchQuery('is:read,unread').filters).toEqual({
+      unread: true,
+    });
+    expect(parseSearchQuery('-is:read -is:unread').filters).toEqual({
+      read: true,
+    });
+
+    // Orthogonal states continue to compose while hidden/-is:hidden toggle cleanly
+    expect(parseSearchQuery('is:unread is:saved').filters).toEqual({
+      unread: true,
+      saved: true,
+    });
+    expect(parseSearchQuery('is:hidden -is:hidden').filters).toEqual({
+      excludeHidden: true,
+    });
+    expect(parseSearchQuery('-is:hidden is:hidden').filters).toEqual({
+      hidden: true,
+    });
+
+    // Repeated feed:, category:, and date:/after:/before: operators obey last-wins
+    const repeatedMeta = parseSearchQuery(
+      'feed:Alpha feed:"Frontend Notes" category:Programming category:Web date:2026-03-01 date:7d',
+      { now: fixedNow },
+    );
+    expect(repeatedMeta.filters).toEqual({
+      feed: 'Frontend Notes',
+      category: 'Web',
+      after: fixedNow - 7 * 86_400_000,
+    });
+    expect(repeatedMeta.filters.before).toBeUndefined();
+
+    // Pinned-badge and canonicalization helpers agree with the parser
+    expect(isReadOnlySearchQuery('quantum is:unread is:read')).toBe(true);
+    expect(isReadOnlySearchQuery('quantum is:read is:unread')).toBe(false);
+    expect(isReadOnlySearchQuery('quantum is:starred')).toBe(false);
+    expect(canonicalizeSearchQuery('quantum is:unread is:read')).toBe(
+      'quantum is:read',
+    );
+    expect(canonicalizeSearchQuery('quantum is:read is:unread')).toBe(
+      'quantum is:unread',
+    );
+    expect(buildPinnedSearchQuery('quantum is:unread is:read')).toBe(
+      'quantum is:unread is:read',
+    );
+    expect(buildPinnedSearchQuery('quantum')).toBe('quantum is:unread');
+    expect(
+      buildPinnedSearchHref({
+        query: 'quantum is:unread is:read',
+        sort: 'recent',
+      }),
+    ).toBe('/search?q=quantum+is%3Aunread+is%3Aread&sort=recent');
+    expect(canonicalizeSearchQuery('SvelteKit is:hidden -is:hidden')).toBe(
+      'SvelteKit -is:hidden',
+    );
+
+    // Offline searchCachedArticles enforces last-wins and throws SearchQueryError on unsupported tokens
+    expect(
+      searchCachedArticles(SAMPLE_ARTICLES, {
+        query: 'SvelteKit is:unread is:read',
+        sort: 'recent',
+      }).articles.map((a) => a.id),
+    ).toEqual(['art-2']);
+    expect(
+      searchCachedArticles(SAMPLE_ARTICLES, {
+        query: 'SvelteKit is:hidden -is:hidden',
+        sort: 'recent',
+      }).articles.map((a) => a.id),
+    ).toEqual(['art-2']);
+    expect(() =>
+      searchCachedArticles(SAMPLE_ARTICLES, {
+        query: 'SvelteKit is:starred',
+      }),
+    ).toThrow(SearchQueryError);
+    expect(() =>
+      searchCachedArticles(SAMPLE_ARTICLES, {
+        query: 'SvelteKit is:unread,unknown',
+      }),
+    ).toThrow(SearchQueryError);
+    expect(() =>
+      searchCachedArticles(SAMPLE_ARTICLES, {
+        query: 'SvelteKit -is:saved',
+      }),
+    ).toThrow(SearchQueryError);
+  });
 });

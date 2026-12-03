@@ -522,6 +522,20 @@ export function buildBatchCountQuery(
     ),
   );
 
+  if (needsPureHideOnOpen) {
+    ctes.push(
+      `pure_hide_on_open_ids(article_id) AS MATERIALIZED (
+         SELECT a_hoo.id
+         FROM articles a_hoo
+         WHERE a_hoo.read = 1
+           AND a_hoo.hidden = 1
+           AND a_hoo.rejected = 0
+           AND a_hoo.thumbs_down = 0
+           AND ${buildPureHideOnOpenWhereClause('a_hoo')}
+       )`,
+    );
+  }
+
   const outerWhere: string[] = [];
   const scanParams: Array<string | number> = [];
   if (alwaysVisible && alwaysUnread) {
@@ -529,8 +543,8 @@ export function buildBatchCountQuery(
   }
   if (alwaysUnread) outerWhere.push('a.read = 0');
   if (alwaysNotRejected) {
-    outerWhere.push('COALESCE(a.rejected, 0) = 0');
-    outerWhere.push('COALESCE(a.thumbs_down, 0) = 0');
+    outerWhere.push('a.rejected = 0');
+    outerWhere.push('a.thumbs_down = 0');
   }
   if (alwaysEnabledFeed) outerWhere.push('f.enabled = 1');
 
@@ -564,8 +578,8 @@ export function buildBatchCountQuery(
     'a.read AS read_flag',
     'a.saved AS saved_flag',
     'a.hidden AS hidden_flag',
-    'COALESCE(a.rejected, 0) AS rejected_flag',
-    'COALESCE(a.thumbs_down, 0) AS thumbs_down_flag',
+    'a.rejected AS rejected_flag',
+    'a.thumbs_down AS thumbs_down_flag',
     `${dateExpression()} AS effective_date`,
     'a.categories AS article_categories',
     'f.id AS feed_id',
@@ -577,7 +591,7 @@ export function buildBatchCountQuery(
   ];
   if (needsPureHideOnOpen) {
     scanSelectCols.push(
-      `CASE WHEN a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS pure_hide_on_open`,
+      'CASE WHEN a.read = 1 AND a.hidden = 1 AND a.id IN (SELECT article_id FROM pure_hide_on_open_ids) THEN 1 ELSE 0 END AS pure_hide_on_open',
     );
   }
   if (needsUrlColumn) {
