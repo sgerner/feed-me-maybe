@@ -1213,4 +1213,244 @@ describe('AI configuration API', () => {
       analysis_status: 'ready',
     });
   });
+
+  it('supports keyless HTTP/HTTPS loopback saves, custom model IDs without customBaseUrl, and blocks switching away from loopback without credentials', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchSafe } = await import('#lib/server/network.ts');
+    const { enqueueAiProcess, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // 1. Keyless HTTP loopback save succeeds and reports aiConfigured: true, has_api_key: false.
+    const keylessHttp = await post({
+      providerId: 'generic-provider',
+      modelId: 'llama3.2:3b',
+      config: {},
+      customBaseUrl: 'http://127.0.0.1:11434/v1/',
+    });
+    expect(keylessHttp.status).toBe(200);
+
+    const getAfterHttp = await GET({
+      locals: { sessionId: 'test-session' },
+    } as Parameters<typeof GET>[0]);
+    expect(await getAfterHttp.json()).toMatchObject({
+      aiConfigured: true,
+      configs: [
+        {
+          provider_id: 'generic-provider',
+          model_id: 'llama3.2:3b',
+          custom_base_url: 'http://127.0.0.1:11434/v1',
+          has_api_key: false,
+          model_available: true,
+        },
+      ],
+    });
+
+    // retryFailed works on a keyless loopback configuration without demanding an API key.
+    const retryRes = await post({ retryFailed: true });
+    expect(retryRes.status).toBe(200);
+
+    // 2. Keyless HTTPS loopback save also succeeds and strips trailing slash.
+    const keylessHttps = await post({
+      providerId: 'generic-provider',
+      modelId: 'qwen2.5-coder:7b',
+      config: {},
+      customBaseUrl: 'https://[::1]:8443/v1/',
+    });
+    expect(keylessHttps.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT model_id, custom_base_url FROM provider_configs WHERE enabled = 1',
+        )
+        .get(),
+    ).toEqual({
+      model_id: 'qwen2.5-coder:7b',
+      custom_base_url: 'https://[::1]:8443/v1',
+    });
+
+    // 3. Clearing customBaseUrl or switching to a non-loopback endpoint without credentials fails with 400.
+    const clearedWithoutKey = await post({
+      providerId: 'generic-provider',
+      modelId: 'generic-model',
+      config: {},
+      customBaseUrl: '',
+    });
+    expect(clearedWithoutKey.status).toBe(400);
+    expect(await clearedWithoutKey.json()).toEqual({
+      error: 'Enter a provider credential before saving this configuration.',
+    });
+
+    const publicWithoutKey = await post({
+      providerId: 'generic-provider',
+      modelId: 'generic-model',
+      config: {},
+      customBaseUrl: 'https://proxy.example/v1',
+    });
+    expect(publicWithoutKey.status).toBe(400);
+    expect(await publicWithoutKey.json()).toEqual({
+      error: 'Enter a provider credential before saving this configuration.',
+    });
+
+    // 4. Custom model ID with blank customBaseUrl succeeds when credentials are provided, while invalid custom model IDs reject.
+    const invalidCustomModel = await post({
+      providerId: 'test-provider',
+      modelId: 'bad model id with spaces',
+      config: { TEST_API_KEY: 'sk-test-custom-model' },
+      customBaseUrl: '',
+    });
+    expect(invalidCustomModel.status).toBe(400);
+
+    const customModelNoUrl = await post({
+      providerId: 'test-provider',
+      modelId: 'gpt-4.1-mini-2026-preview',
+      config: { TEST_API_KEY: 'sk-test-custom-model' },
+      customBaseUrl: '',
+    });
+    expect(customModelNoUrl.status).toBe(200);
+    expect(
+      await (
+        await GET({
+          locals: { sessionId: 'test-session' },
+        } as Parameters<typeof GET>[0])
+      ).json(),
+    ).toMatchObject({
+      aiConfigured: true,
+      configs: [
+        {
+          provider_id: 'test-provider',
+          model_id: 'gpt-4.1-mini-2026-preview',
+          custom_base_url: null,
+          has_api_key: true,
+          model_available: true,
+        },
+      ],
+    });
+
+    // 5. Stale worker result from test-provider cannot overwrite a newly saved keyless loopback config,
+    // while non-AI fetchSafe calls still reject loopback URLs.
+    await expect(fetchSafe('http://127.0.0.1:11434/v1')).rejects.toMatchObject({
+      code: 'private_network',
+    });
+
+    // Point test-provider at a public IP literal so test-db's DNS mock isn't needed for the first call.
+    await post({
+      providerId: 'generic-provider',
+      modelId: 'generic-model',
+      config: { apiKey: 'sk-cloud-before-loopback' },
+      customBaseUrl: '',
+    });
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('loopback-race-feed', 'https://example.com/race', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'loopback-race-article',
+      'loopback-race-feed',
+      'guid-loopback-race',
+      'https://example.com/race/1',
+      'Loopback Race Story',
+      'Substantive text for testing mid-flight transition to keyless loopback.',
+      '<p>Substantive text for testing mid-flight transition to keyless loopback.</p>',
+      now,
+      now,
+      now,
+    );
+    const raceJob = enqueueAiProcess('loopback-race-article', {
+      feedId: 'loopback-race-feed',
+    });
+    expect(raceJob).not.toBeNull();
+
+    const seenCalls: Array<{ url: string; auth: string | null }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        seenCalls.push({
+          url: String(input),
+          auth: new Headers(init?.headers).get('authorization'),
+        });
+        if (seenCalls.length === 1) {
+          const switchedToLoopback = await post({
+            providerId: 'openrouter',
+            modelId: 'llama3.2:3b',
+            config: {},
+            customBaseUrl: 'http://127.0.0.1:11434/v1',
+            confirmCustomBaseUrl: true,
+          });
+          expect(switchedToLoopback.status).toBe(200);
+          return Response.json({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: 'Stale cloud summary',
+                    topics: ['stale'],
+                    entities: [],
+                    contentType: 'news',
+                    relevanceScore: 0.3,
+                    noveltyScore: 0.3,
+                    qualityScore: 0.3,
+                    likelyUserInterest: 'low',
+                    signals: [],
+                    explanation: 'Stale cloud response',
+                  }),
+                },
+              },
+            ],
+          });
+        }
+        return Response.json({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: 'Fresh keyless Ollama summary',
+                  topics: ['local'],
+                  entities: ['Ollama'],
+                  contentType: 'analysis',
+                  relevanceScore: 0.9,
+                  noveltyScore: 0.8,
+                  qualityScore: 0.9,
+                  likelyUserInterest: 'high',
+                  signals: ['specific_details'],
+                  explanation: 'Enriched by local loopback server',
+                }),
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    await runDueJobs({ maxJobs: 1 });
+    expect(seenCalls[0]).toEqual({
+      url: 'https://1.0.0.1/v1/chat/completions',
+      auth: 'Bearer sk-cloud-before-loopback',
+    });
+    expect(
+      db
+        .prepare('SELECT summary FROM article_ai_metadata WHERE article_id = ?')
+        .get('loopback-race-article'),
+    ).toBeUndefined();
+
+    await runDueJobs({ maxJobs: 1 });
+    expect(seenCalls[1]).toEqual({
+      url: 'http://127.0.0.1:11434/v1/chat/completions',
+      auth: null,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('loopback-race-article'),
+    ).toEqual({
+      summary: 'Fresh keyless Ollama summary',
+      analysis_status: 'ready',
+    });
+  });
 });

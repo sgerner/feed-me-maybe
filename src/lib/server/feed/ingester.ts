@@ -1,5 +1,10 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
-import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import { deleteAnalyzedPromptSnapshot } from '#lib/server/ai/prompt-snapshots.ts';
+import {
+  areArticlePromptInputsEquivalent,
+  areArticleRankingInputsEquivalent,
+  hasArticleAnalysisText,
+} from '#lib/server/ai/prompts.ts';
 import { normalizeSourceUrl } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -641,7 +646,20 @@ export function commitFetchedFeedResult(options: {
       const { item, normalizedUrl, guid } = prepared;
       const rawBodies = getRawFetchedItemBodies(item);
       let needsUpdate = false;
-      let rankingInputChanged = false;
+      let candidateScoringFieldChanged = false;
+      const previousTitle = existing.title;
+      const previousAuthor = existing.author;
+      const previousCategories = existing.categories;
+      const previousSummary = existing.summary;
+      let storedContent: string | null | undefined;
+      const getStoredContent = () => {
+        if (storedContent === undefined) {
+          const row = readExistingContent.get(existing.id) as
+            { content: string | null } | undefined;
+          storedContent = row?.content ?? null;
+        }
+        return storedContent;
+      };
       const articleUpdates: string[] = [];
       const params: unknown[] = [];
 
@@ -687,7 +705,7 @@ export function commitFetchedFeedResult(options: {
         params.push(item.title);
         existing.title = item.title;
         needsUpdate = true;
-        rankingInputChanged = true;
+        candidateScoringFieldChanged = true;
       }
 
       const boundedAuthor = item.author
@@ -698,7 +716,7 @@ export function commitFetchedFeedResult(options: {
         params.push(boundedAuthor);
         existing.author = boundedAuthor;
         needsUpdate = true;
-        rankingInputChanged = true;
+        candidateScoringFieldChanged = true;
       }
 
       let shouldUpgradeContent = false;
@@ -720,16 +738,6 @@ export function commitFetchedFeedResult(options: {
             ? candidateRaw.length +
               tagCount * (rawBodies.contentBase.length + 50)
             : candidateRaw.length;
-
-          let storedContent: string | null | undefined;
-          const getStoredContent = () => {
-            if (storedContent === undefined) {
-              const row = readExistingContent.get(existing.id) as
-                { content: string | null } | undefined;
-              storedContent = row?.content ?? null;
-            }
-            return storedContent;
-          };
 
           if (maxPossibleLen > lowerLength + 50) {
             const newContent = item.content || '';
@@ -797,7 +805,7 @@ export function commitFetchedFeedResult(options: {
           existing.summary = sanitizedSummary || '';
           existing.has_summary = 1;
           needsUpdate = true;
-          rankingInputChanged = true;
+          candidateScoringFieldChanged = true;
         }
       }
 
@@ -809,7 +817,7 @@ export function commitFetchedFeedResult(options: {
         params.push(serializedCategories);
         existing.categories = serializedCategories;
         needsUpdate = true;
-        rankingInputChanged = true;
+        candidateScoringFieldChanged = true;
       }
 
       if (!existing.image_url && item.imageUrl) {
@@ -826,8 +834,15 @@ export function commitFetchedFeedResult(options: {
         needsUpdate = true;
       }
 
+      const previousContent =
+        (candidateScoringFieldChanged || shouldUpgradeContent) &&
+        existing.has_content
+          ? getStoredContent()
+          : '';
+      let nextContent = previousContent;
       if (shouldUpgradeContent) {
         const upgradedContent = item.content;
+        nextContent = upgradedContent || '';
         articleUpdates.push('content = ?');
         params.push(upgradedContent);
         existing.has_content = upgradedContent ? 1 : 0;
@@ -841,7 +856,7 @@ export function commitFetchedFeedResult(options: {
           existing.has_summary = 1;
         }
         needsUpdate = true;
-        rankingInputChanged = true;
+        candidateScoringFieldChanged = true;
       }
 
       if (needsUpdate) {
@@ -875,25 +890,75 @@ export function commitFetchedFeedResult(options: {
         }
       }
 
-      if (rankingInputChanged) {
-        db.prepare(
-          `UPDATE articles
-           SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
-           WHERE id = ?`,
-        ).run(existing.id);
-        db.prepare(
-          `DELETE FROM jobs
-           WHERE type = 'jev_process' AND status != 'processing'
-             AND json_valid(payload) = 1
-             AND json_extract(payload, '$.articleId') = ?`,
-        ).run(existing.id);
-        if (queueAi) {
+      if (candidateScoringFieldChanged) {
+        const beforeInput = {
+          title: previousTitle,
+          author: previousAuthor,
+          categories: previousCategories,
+          summary: previousSummary,
+          content: previousContent,
+        };
+        const afterInput = {
+          title: existing.title,
+          author: existing.author,
+          categories: existing.categories,
+          summary: existing.summary,
+          content: nextContent,
+        };
+        const promptChanged = !areArticlePromptInputsEquivalent(
+          beforeInput,
+          afterInput,
+        );
+        const rankingChanged = !areArticleRankingInputsEquivalent(
+          beforeInput,
+          afterInput,
+        );
+        const isReadUnsavedArchive = Boolean(existing.read && !existing.saved);
+        const existingAiMeta = db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get(existing.id) as { analysis_status: string } | undefined;
+        const hasReadyAiMetadata = existingAiMeta?.analysis_status === 'ready';
+        const needsAiAnalysis = promptChanged || !hasReadyAiMetadata;
+
+        if (promptChanged) {
+          deleteAnalyzedPromptSnapshot(existing.id, db);
+        }
+
+        if (rankingChanged) {
+          db.prepare(
+            `UPDATE articles
+             SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
+             WHERE id = ?`,
+          ).run(existing.id);
+          db.prepare(
+            `DELETE FROM jobs
+             WHERE type = 'jev_process' AND status != 'processing'
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.articleId') = ?`,
+          ).run(existing.id);
+        }
+
+        if (queueAi && needsAiAnalysis && !isReadUnsavedArchive) {
           db.prepare(
             `UPDATE article_ai_metadata
              SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
              WHERE article_id = ?`,
           ).run(existing.id);
+        } else if (
+          !queueAi &&
+          promptChanged &&
+          hasReadyAiMetadata &&
+          !isReadUnsavedArchive
+        ) {
+          db.prepare(
+            `UPDATE article_ai_metadata
+             SET processed_at = NULL
+             WHERE article_id = ? AND analysis_status = 'ready'`,
+          ).run(existing.id);
         }
+
         if (
           shouldUpgradeContent &&
           existingVisible &&
@@ -919,22 +984,25 @@ export function commitFetchedFeedResult(options: {
         }
         updateHeuristicScore(existing.id);
         refreshCombinedScore(existing.id);
-        if (existingVisible) rankingArticleIds.add(existing.id);
-      }
+        if (rankingChanged && existingVisible && !isReadUnsavedArchive) {
+          rankingArticleIds.add(existing.id);
+        }
 
-      const shouldQueueAi =
-        queueAi &&
-        existingVisible &&
-        rankingInputChanged &&
-        (Boolean(existing.has_content) ||
-          Boolean(existing.has_summary) ||
-          hasArticleAnalysisText(
-            rawBodies ? rawBodies.rawSummary : item.summary,
-            rawBodies ? rawBodies.rawContent : item.content,
-          ));
-      if (shouldQueueAi) {
-        enqueueAiProcess(existing.id, { feedId });
-        aiQueuedArticleIds.add(existing.id);
+        const shouldQueueAi =
+          queueAi &&
+          existingVisible &&
+          needsAiAnalysis &&
+          !isReadUnsavedArchive &&
+          (Boolean(existing.has_content) ||
+            Boolean(existing.has_summary) ||
+            hasArticleAnalysisText(
+              rawBodies ? rawBodies.rawSummary : item.summary,
+              rawBodies ? rawBodies.rawContent : item.content,
+            ));
+        if (shouldQueueAi) {
+          enqueueAiProcess(existing.id, { feedId });
+          aiQueuedArticleIds.add(existing.id);
+        }
       }
     };
 

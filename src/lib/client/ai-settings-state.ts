@@ -1,5 +1,45 @@
 import type { AiProvider } from '#lib/server/ai/types.ts';
 
+function isIpv4LoopbackHost(hostname: string): boolean {
+  const parts = hostname.split('.');
+  if (parts.length !== 4 || parts.some((part) => !/^\d{1,3}$/.test(part))) {
+    return false;
+  }
+  const octets = parts.map(Number);
+  return (
+    octets[0] === 127 &&
+    octets.every(
+      (octet) => Number.isInteger(octet) && octet >= 0 && octet <= 255,
+    )
+  );
+}
+
+export function isLoopbackBaseUrl(value: string | null | undefined): boolean {
+  const trimmed = (value ?? '').trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  const hostname = parsed.hostname
+    .replace(/^\[|\]$/g, '')
+    .toLowerCase()
+    .replace(/\.$/, '');
+  if (!hostname) return false;
+  if (
+    hostname === 'localhost' ||
+    hostname === '::1' ||
+    hostname === '0:0:0:0:0:0:0:1'
+  ) {
+    return true;
+  }
+  return isIpv4LoopbackHost(hostname);
+}
+
 export type ProviderSelectionTransitionInput = {
   currentProviderId: string;
   nextProvider: AiProvider;

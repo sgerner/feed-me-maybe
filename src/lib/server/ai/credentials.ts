@@ -1,3 +1,4 @@
+import { isLoopbackUrl } from '#lib/server/network.ts';
 import { decrypt } from './crypto';
 
 export const CREDENTIAL_KEY_PATTERN =
@@ -136,5 +137,15 @@ export function hasProviderCredentials(
 ): boolean {
   return Boolean(
     resolveCanonicalCredential(decryptProviderCredentials(encrypted, nonce)),
+  );
+}
+
+export function hasUsableProviderAuth(
+  encrypted: string | null | undefined,
+  nonce: string | null | undefined,
+  customBaseUrl?: string | null,
+): boolean {
+  return (
+    isLoopbackUrl(customBaseUrl) || hasProviderCredentials(encrypted, nonce)
   );
 }

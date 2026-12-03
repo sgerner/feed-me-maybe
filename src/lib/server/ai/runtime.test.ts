@@ -364,4 +364,104 @@ describe('AI runtime configuration', () => {
     ]);
     expect(authHeaders).toEqual(['Bearer sk-custom-endpoint-key']);
   });
+
+  it('supports keyless and keyed loopback custom_base_url while never enabling loopback for catalog baseUrls', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('./crypto');
+    const { getProvider } = await import('./models-dev');
+    const { getConfiguredAiClient, isAiProcessingConfigured } =
+      await import('./runtime');
+    const db = getDb();
+    const now = Date.now();
+
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '127.0.0.1', family: 4 },
+    ] as never);
+
+    const seenCalls: Array<{ url: string; auth: string | null }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: unknown, init?: RequestInit) => {
+        seenCalls.push({
+          url: String(input),
+          auth: new Headers(init?.headers).get('authorization'),
+        });
+        return Response.json({
+          choices: [
+            { finish_reason: 'stop', message: { content: 'local-ok' } },
+          ],
+        });
+      }),
+    );
+
+    // 1. Keyless HTTP and HTTPS loopback custom_base_url are configured and omit Authorization.
+    const emptyCreds = encrypt(JSON.stringify({}));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'cfg-loopback',
+      'openai',
+      'llama3.2:3b',
+      emptyCreds.encrypted,
+      emptyCreds.nonce,
+      'http://127.0.0.1:11434/v1',
+      now,
+      now,
+    );
+
+    expect(isAiProcessingConfigured()).toBe(true);
+    const keylessHttpClient = await getConfiguredAiClient();
+    expect(keylessHttpClient).not.toBeNull();
+    expect(await keylessHttpClient!.completeChat('sys', 'hi')).toBe('local-ok');
+
+    db.prepare(
+      'UPDATE provider_configs SET custom_base_url = ? WHERE id = ?',
+    ).run('https://localhost:8443/v1', 'cfg-loopback');
+    expect(isAiProcessingConfigured()).toBe(true);
+    const keylessHttpsClient = await getConfiguredAiClient();
+    expect(keylessHttpsClient).not.toBeNull();
+    expect(await keylessHttpsClient!.completeChat('sys', 'hi')).toBe(
+      'local-ok',
+    );
+
+    // 2. Keyed loopback sends Bearer token.
+    const keyedCreds = encrypt(
+      JSON.stringify({ OPENAI_API_KEY: 'local-secret' }),
+    );
+    db.prepare(
+      'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ? WHERE id = ?',
+    ).run(keyedCreds.encrypted, keyedCreds.nonce, 'cfg-loopback');
+    const keyedLoopbackClient = await getConfiguredAiClient();
+    expect(await keyedLoopbackClient!.completeChat('sys', 'hi')).toBe(
+      'local-ok',
+    );
+
+    expect(seenCalls).toEqual([
+      { url: 'http://127.0.0.1:11434/v1/chat/completions', auth: null },
+      { url: 'https://localhost:8443/v1/chat/completions', auth: null },
+      {
+        url: 'https://localhost:8443/v1/chat/completions',
+        auth: 'Bearer local-secret',
+      },
+    ]);
+
+    // 3. Without an explicit custom_base_url, catalog baseUrls never receive allowLoopback.
+    vi.mocked(getProvider).mockResolvedValue({
+      id: 'openai',
+      name: 'OpenAI',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      requiredEnvVars: ['OPENAI_API_KEY'],
+      models: [{ id: 'gpt-active', temperature: true }],
+    } as never);
+    db.prepare(
+      'UPDATE provider_configs SET custom_base_url = NULL WHERE id = ?',
+    ).run('cfg-loopback');
+
+    const catalogClient = await getConfiguredAiClient();
+    expect(catalogClient).not.toBeNull();
+    await expect(
+      catalogClient!.completeChat('sys', 'hi'),
+    ).rejects.toMatchObject({ code: 'private_network' });
+    expect(seenCalls).toHaveLength(3);
+  });
 });

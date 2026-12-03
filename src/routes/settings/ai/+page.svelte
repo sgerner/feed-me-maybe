@@ -5,6 +5,7 @@
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     buildSaveAiConfigPayload,
+    isLoopbackBaseUrl,
     resolveProviderSelectionTransition,
   } from '#lib/client/ai-settings-state.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
@@ -148,24 +149,26 @@
       configs.find((item: { enabled?: number }) => item.enabled) ?? configs[0];
     hasSavedConfig = Boolean(cfg);
     savedConfigModelUnavailable = Boolean(cfg && cfg.model_available === false);
-    savedConfigMissingCredentials = Boolean(cfg && !cfg.has_api_key);
+    savedConfigMissingCredentials = Boolean(
+      cfg && !cfg.has_api_key && !isLoopbackBaseUrl(cfg.custom_base_url),
+    );
     savedProviderId = cfg?.provider_id ?? '';
     savedProviderHasCredential = Boolean(cfg?.has_api_key);
     hasSavedCredential = savedProviderHasCredential;
     selectedProviderId = cfg?.provider_id ?? '';
-    selectedModelId = cfg?.model_id ?? '';
     savedCustomBaseUrl = cfg?.custom_base_url ?? '';
     customBaseUrl = savedCustomBaseUrl;
     customBaseUrlEdited = false;
     logoLoadFailed = false;
+    const rawModelId = cfg?.model_id ?? '';
     const currentProvider = providers.find(
       (provider) => provider.id === selectedProviderId,
     );
-    customModelId =
-      (customBaseUrl || !currentProvider) &&
-      !currentProvider?.models.some((model) => model.id === selectedModelId)
-        ? selectedModelId
-        : '';
+    const isCatalogModel = Boolean(
+      currentProvider?.models.some((model) => model.id === rawModelId),
+    );
+    selectedModelId = isCatalogModel || !currentProvider ? rawModelId : '';
+    customModelId = !isCatalogModel && rawModelId ? rawModelId : '';
     envConfig = {};
   }
 
@@ -190,20 +193,16 @@
           }
         : undefined),
   );
+  const isLoopbackEndpoint = $derived(isLoopbackBaseUrl(customBaseUrl));
   const selectedModel = $derived(
     catalogProvider?.models.find((m) => m.id === selectedModelId),
   );
-  const effectiveModelId = $derived(
-    (customBaseUrl.trim() || !catalogProvider) && customModelId.trim()
-      ? customModelId.trim()
-      : selectedModelId,
-  );
+  const effectiveModelId = $derived(customModelId.trim() || selectedModelId);
   const hasUsableSelection = $derived(
     Boolean(
       selectedProvider &&
-      (selectedModel ||
-        (customBaseUrl.trim() && effectiveModelId.trim()) ||
-        (registryError && effectiveModelId.trim())),
+      effectiveModelId.trim() &&
+      (catalogProvider || customBaseUrl.trim() || registryError),
     ),
   );
 
@@ -235,7 +234,7 @@
       if (configResult.status === 'fulfilled' && configResult.value.ok) {
         applyConfigData(await configResult.value.json());
         searchQuery = hasSavedConfig
-          ? selectedModel?.name || effectiveModelId
+          ? customModelId.trim() || selectedModel?.name || effectiveModelId
           : '';
         activeModelIndex = -1;
         modelSuggestionsDismissed = Boolean(searchQuery);
@@ -348,6 +347,7 @@
       return activeModelIndex === index;
     }
     return (
+      !customModelId.trim() &&
       Boolean(selectedProviderId && selectedModelId) &&
       model.providerId === selectedProviderId &&
       model.id === selectedModelId
@@ -405,7 +405,8 @@
       });
       if (res.ok) {
         await refreshAiSettings();
-        searchQuery = selectedModel?.name || effectiveModelId;
+        searchQuery =
+          customModelId.trim() || selectedModel?.name || effectiveModelId;
         activeModelIndex = -1;
         modelSuggestionsDismissed = Boolean(searchQuery);
         message =
@@ -854,10 +855,10 @@
           </div>
           <div class="flex-1">
             <h3 class="text-xl font-bold text-white">
-              {customModelId.trim() && customBaseUrl.trim()
-                ? customModelId.trim()
-                : (selectedModel?.name ??
-                  (effectiveModelId || selectedProvider.name))}
+              {customModelId.trim() ||
+                selectedModel?.name ||
+                effectiveModelId ||
+                selectedProvider.name}
             </h3>
             <p class="text-sm opacity-70">
               {selectedProvider?.name}{effectiveModelId
@@ -922,7 +923,9 @@
                 autocomplete="new-password"
                 placeholder={hasSavedCredential
                   ? 'Stored securely — leave blank to keep'
-                  : 'Enter provider API key'}
+                  : isLoopbackEndpoint
+                    ? 'Optional for loopback endpoints'
+                    : 'Enter provider API key'}
                 aria-describedby="ai-credential-help"
               />
             </label>
@@ -941,7 +944,9 @@
                     autocomplete="new-password"
                     placeholder={hasSavedCredential
                       ? 'Stored securely — leave blank to keep'
-                      : 'Enter value...'}
+                      : isLoopbackEndpoint
+                        ? 'Optional for loopback endpoints'
+                        : 'Enter value...'}
                     aria-describedby="ai-credential-help"
                   />
                 </label>
@@ -950,7 +955,9 @@
           {/if}
           <p id="ai-credential-help" class="text-xs opacity-60">
             Credentials are encrypted on this server. Saving with a blank field
-            keeps an existing credential; a new configuration needs a key.
+            keeps an existing credential; loopback endpoints (localhost,
+            127.0.0.1, ::1) may omit API keys, while public endpoints require a
+            key.
           </p>
 
           <div class="pt-2">

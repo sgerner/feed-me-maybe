@@ -1,7 +1,8 @@
 import { getDb } from '#lib/server/db/index.ts';
+import { isLoopbackUrl } from '#lib/server/network.ts';
 import {
   decryptProviderCredentials,
-  hasProviderCredentials,
+  hasUsableProviderAuth,
   resolveProviderApiKey,
 } from './credentials';
 import { createAiClient } from './client';
@@ -25,7 +26,11 @@ export function isAiProcessingConfigured(): boolean {
   const config = getProviderConfig();
   return Boolean(
     config &&
-    hasProviderCredentials(config.api_key_encrypted, config.api_key_nonce),
+    hasUsableProviderAuth(
+      config.api_key_encrypted,
+      config.api_key_nonce,
+      config.custom_base_url,
+    ),
   );
 }
 
@@ -47,16 +52,19 @@ export async function getConfiguredAiClient() {
 
   if (!config) return null;
 
+  const customBaseUrl = config.custom_base_url?.trim() || '';
+  const allowLoopback = Boolean(customBaseUrl) && isLoopbackUrl(customBaseUrl);
   const decryptedConfig = decryptProviderCredentials(
     config.api_key_encrypted,
     config.api_key_nonce,
   );
-  if (Object.keys(decryptedConfig).length === 0) return null;
+  if (!allowLoopback && Object.keys(decryptedConfig).length === 0) {
+    return null;
+  }
 
   const providerInfo = await getProvider(config.provider_id).catch(
     () => undefined,
   );
-  const customBaseUrl = config.custom_base_url?.trim() || '';
   const baseUrl = customBaseUrl || providerInfo?.baseUrl || '';
   if (!baseUrl) return null;
 
@@ -68,7 +76,7 @@ export async function getConfiguredAiClient() {
     providerInfo?.requiredEnvVars ?? [],
   );
 
-  if (!apiKey) return null;
+  if (!apiKey && !allowLoopback) return null;
 
   return createAiClient({
     baseUrl,
@@ -76,5 +84,6 @@ export async function getConfiguredAiClient() {
     model: config.model_id,
     providerId: config.provider_id,
     supportsTemperature: modelInfo?.temperature !== false,
+    allowLoopback,
   });
 }

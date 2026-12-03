@@ -1,5 +1,10 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { deleteAnalyzedPromptSnapshot } from '#lib/server/ai/prompt-snapshots.ts';
+import {
+  areArticlePromptInputsEquivalent,
+  areRankingExcerptsEquivalent,
+} from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
   fetchArticlePublisherContent,
@@ -56,14 +61,51 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     );
   }
 
+  const promptChanged = !areArticlePromptInputsEquivalent(
+    {
+      title: article.title,
+      author: article.author,
+      categories: article.categories,
+      summary: article.summary,
+      content: article.content,
+    },
+    {
+      title: article.title,
+      author: article.author,
+      categories: article.categories,
+      summary: article.summary,
+      content: result.content,
+    },
+  );
+  const rankingChanged = !areRankingExcerptsEquivalent(
+    { summary: article.summary, content: article.content },
+    { summary: article.summary, content: result.content },
+  );
+
+  let shouldWakePoller = false;
   const updated = db.transaction(() => {
+    const aiConfigured = isAiProcessingConfigured();
+    const existingAiMeta = db
+      .prepare(
+        'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get(params.id) as { analysis_status: string } | undefined;
+    const hasReadyAi = existingAiMeta?.analysis_status === 'ready';
+    const needsAiAnalysis = promptChanged || !hasReadyAi;
+
+    if (promptChanged) {
+      deleteAnalyzedPromptSnapshot(params.id, db);
+    }
+
     const applied = updateArticleExtractedContent(
       params.id,
       {
         content: result.content,
         imageUrl: result.imageUrl,
         expectedContent: article.content,
-        resetAiMetadata: true,
+        clearJev: rankingChanged,
+        resetAiMetadata: aiConfigured && needsAiAnalysis,
+        markAiMetadataStale: !aiConfigured && promptChanged && hasReadyAi,
       },
       db,
     );
@@ -72,9 +114,13 @@ export const POST: RequestHandler = async ({ locals, params }) => {
       feedId: article.feed_id,
       result: { upgraded: true, source: 'manual' },
     });
-    refreshRankingAfterProfileMutation(params.id);
-    if (isAiProcessingConfigured()) {
+    if (rankingChanged) {
+      refreshRankingAfterProfileMutation(params.id);
+      shouldWakePoller = true;
+    }
+    if (aiConfigured && needsAiAnalysis) {
       enqueueAiProcess(params.id);
+      shouldWakePoller = true;
     }
     return true;
   })();
@@ -84,6 +130,8 @@ export const POST: RequestHandler = async ({ locals, params }) => {
       { status: 409 },
     );
   }
-  wakePoller();
+  if (shouldWakePoller) {
+    wakePoller();
+  }
   return Response.json({ content: result.content });
 };

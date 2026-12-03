@@ -780,4 +780,219 @@ describe('article enrichment', () => {
         .get(),
     ).toBe(0);
   });
+
+  it('normalizes prompt and ranking equivalence across HTML wrappers, entities, summary prefixes, and window caps', async () => {
+    const {
+      areArticlePromptInputsEquivalent,
+      areArticleRankingInputsEquivalent,
+      areRankingExcerptsEquivalent,
+    } = await import('./prompts');
+
+    const longBodyA = `${'Detailed opening analysis paragraph with technical substance. '.repeat(38)}Tail version one.`;
+    const longBodyB = `${'Detailed opening analysis paragraph with technical substance. '.repeat(38)}Tail version two.`;
+    expect(longBodyA.length).toBeGreaterThan(2300);
+
+    // Cosmetic HTML wrappers, entities, duplicated >=1600-char summary prefix, and >2200-char tail changes are equivalent.
+    expect(
+      areArticlePromptInputsEquivalent(
+        {
+          title: 'Deep\u00a0Dive &amp; Notes',
+          summary: `<p>${longBodyA}</p>`,
+          content: `<p>${longBodyA}</p>`,
+        },
+        {
+          title: 'Deep Dive & Notes',
+          summary: '',
+          content: `<article><div class="prose"><p>${longBodyB}</p></div></article>`,
+        },
+      ),
+    ).toBe(true);
+
+    expect(
+      areRankingExcerptsEquivalent(
+        {
+          summary:
+            'Detailed opening analysis paragraph with technical substance.',
+          content: `<p>${longBodyA}</p>`,
+        },
+        {
+          summary: '',
+          content: `<article><p>${longBodyB}</p></article>`,
+        },
+      ),
+    ).toBe(true);
+
+    // Substantive edits inside the 1600-char / 2200-char windows or category changes are NOT equivalent.
+    expect(
+      areArticlePromptInputsEquivalent(
+        {
+          title: 'Story',
+          summary: 'Original lead',
+          content: '<p>Original lead and details.</p>',
+        },
+        {
+          title: 'Story',
+          summary: 'Revised lead',
+          content: '<p>Revised lead and new findings.</p>',
+        },
+      ),
+    ).toBe(false);
+
+    expect(
+      areArticleRankingInputsEquivalent(
+        {
+          title: 'Story',
+          summary: 'Lead',
+          content: '<p>Lead body</p>',
+          categories: ['ai', 'systems'],
+        },
+        {
+          title: 'Story',
+          summary: 'Lead',
+          content: '<p>Lead body</p>',
+          categories: ['finance'],
+        },
+      ),
+    ).toBe(false);
+  });
+
+  it('reuses persisted prompt-verified metadata without wiping jev_score, refuses unverified self-reuse, preserves ready status on transient re-analysis errors, and enriches read=1 items', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const { readAnalyzedPromptSnapshots, deleteAnalyzedPromptSnapshot } =
+      await import('./prompt-snapshots');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-snap',
+      url: 'https://example.com/snap',
+      title: 'Snapshot Feed',
+      enabled: true,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'snap-story',
+      feedId: 'feed-snap',
+      url: 'https://example.com/snap/1',
+      title: 'Verified Self Reuse Story',
+      summary: 'Concrete details for persisted prompt snapshot verification.',
+      content:
+        '<p>Concrete details for persisted prompt snapshot verification.</p>',
+      jevScore: 0.88,
+      now,
+    });
+
+    const analyzeMock = vi.fn(async () => ({
+      summary: 'Initial LLM summary',
+      topics: ['verification'],
+      relevanceScore: 0.85,
+    }));
+    vi.mocked(getConfiguredAiClient).mockResolvedValue({
+      analyzeArticle: analyzeMock,
+    } as never);
+
+    // 1. Initial analysis calls LLM and persists cryptographic prompt snapshot.
+    await processArticle('snap-story');
+    expect(analyzeMock).toHaveBeenCalledTimes(1);
+    expect(readAnalyzedPromptSnapshots(db)['snap-story']).toBeDefined();
+
+    // Restore a fresh Jev score and simulate a cosmetic HTML edit + pending reset (e.g., across process restart).
+    db.prepare(
+      'UPDATE articles SET content = ?, jev_score = 0.92 WHERE id = ?',
+    ).run(
+      '<article><div><p>Concrete   details for persisted prompt snapshot verification.</p></div></article>',
+      'snap-story',
+    );
+    db.prepare(
+      "UPDATE article_ai_metadata SET analysis_status = 'pending' WHERE article_id = ?",
+    ).run('snap-story');
+
+    const reused = await processArticle('snap-story');
+    expect(reused).toEqual({ cached: true });
+    expect(analyzeMock).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .pluck()
+        .get('snap-story'),
+    ).toBe(0.92);
+
+    // 2. Without persisted prompt-match evidence (or after AI-disabled edit with processed_at = NULL),
+    // processor refuses self-reuse AND preserves last-good 'ready' status on transient errors.
+    deleteAnalyzedPromptSnapshot('snap-story', db, now + 1);
+    db.prepare('UPDATE articles SET content = ?, summary = ? WHERE id = ?').run(
+      '<p>Substantially updated story body written while AI was disabled.</p>',
+      'Substantially updated story body written while AI was disabled.',
+      'snap-story',
+    );
+    db.prepare(
+      "UPDATE article_ai_metadata SET analysis_status = 'ready', processed_at = NULL WHERE article_id = ?",
+    ).run('snap-story');
+
+    // Simulate transient provider failure during re-analysis: processArticle catch path keeps 'ready' metadata intact!
+    analyzeMock.mockRejectedValueOnce(
+      new Error('AI provider returned HTTP 503'),
+    );
+    await expect(processArticle('snap-story')).rejects.toThrow('HTTP 503');
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('snap-story'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Initial LLM summary',
+    });
+
+    analyzeMock.mockResolvedValueOnce({
+      summary: 'Refreshed summary after body edit',
+      topics: ['refreshed'],
+      relevanceScore: 0.9,
+    });
+    const refreshed = await processArticle('snap-story');
+    expect(refreshed?.cached).toBeUndefined();
+    expect(analyzeMock).toHaveBeenCalledTimes(3);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary, processed_at IS NOT NULL AS has_processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('snap-story'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Refreshed summary after body edit',
+      has_processed_at: 1,
+    });
+
+    // 3. Read articles (read=1, hidden=0) still enrich normally via processArticle when queued interactively or before opening.
+    insertTestArticle(db, {
+      id: 'read-interactive',
+      feedId: 'feed-snap',
+      url: 'https://example.com/snap/read-open',
+      title: 'Read Article Enrichment',
+      content:
+        '<p>Opened by reader and still enriched without a blanket read gate.</p>',
+      read: true,
+      hidden: false,
+      now,
+    });
+    analyzeMock.mockResolvedValueOnce({
+      summary: 'Interactive read article summary',
+      topics: ['reader'],
+      relevanceScore: 0.75,
+    });
+    await processArticle('read-interactive');
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('read-interactive'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Interactive read article summary',
+    });
+  });
 });

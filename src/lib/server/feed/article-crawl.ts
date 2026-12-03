@@ -1,5 +1,10 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
-import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import { deleteAnalyzedPromptSnapshot } from '#lib/server/ai/prompt-snapshots.ts';
+import {
+  areArticlePromptInputsEquivalent,
+  areRankingExcerptsEquivalent,
+  hasArticleAnalysisText,
+} from '#lib/server/ai/prompts.ts';
 import { fetchPublisherArticle } from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -47,6 +52,9 @@ export type ArticleCrawlRow = {
   feed_id: string;
   url: string;
   external_url: string | null;
+  title: string | null;
+  author: string | null;
+  categories: string | null;
   summary: string | null;
   content: string | null;
   image_url: string | null;
@@ -63,7 +71,8 @@ export type ArticleCrawlRow = {
 };
 
 const ARTICLE_CRAWL_SELECT_SQL = `
-  SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
+  SELECT a.id, a.feed_id, a.url, a.external_url, a.title, a.author,
+         a.categories, a.summary, a.content,
          a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
          a.cleared_at,
          f.enabled AS feed_enabled,
@@ -141,6 +150,7 @@ export function updateArticleExtractedContent(
     clearJev?: boolean;
     expectedContent?: string | null;
     resetAiMetadata?: boolean;
+    markAiMetadataStale?: boolean;
   },
   db = getDb(),
 ): boolean {
@@ -204,6 +214,14 @@ export function updateArticleExtractedContent(
             analysis_error = '',
             processed_at = NULL
         WHERE article_id = ?
+      `,
+    ).run(articleId);
+  } else if (options.markAiMetadataStale) {
+    db.prepare(
+      `
+        UPDATE article_ai_metadata
+        SET processed_at = NULL
+        WHERE article_id = ? AND analysis_status = 'ready'
       `,
     ).run(articleId);
   }
@@ -275,6 +293,8 @@ export async function crawlAndSaveArticleFullText(
             reason: 'article_not_found',
           }) satisfies ArticleCrawlOutcome,
           shouldQueueScoring: false,
+          needsAiAnalysis: false,
+          rankingChanged: false,
           feedId: fresh?.feed_id ?? initial.feed_id,
           summary: fresh?.summary ?? null,
         };
@@ -295,6 +315,8 @@ export async function crawlAndSaveArticleFullText(
             previousLength,
           } satisfies ArticleCrawlOutcome,
           shouldQueueScoring: false,
+          needsAiAnalysis: false,
+          rankingChanged: false,
           feedId: fresh.feed_id,
           summary: fresh.summary,
         };
@@ -302,6 +324,37 @@ export async function crawlAndSaveArticleFullText(
 
       const nextImageUrl =
         fresh.image_url?.trim() || extracted.imageUrl?.trim() || '';
+      const promptChanged = !areArticlePromptInputsEquivalent(
+        {
+          title: fresh.title,
+          author: fresh.author,
+          categories: fresh.categories,
+          summary: fresh.summary,
+          content: fresh.content,
+        },
+        {
+          title: fresh.title,
+          author: fresh.author,
+          categories: fresh.categories,
+          summary: fresh.summary,
+          content: extracted.content,
+        },
+      );
+      const rankingChanged = !areRankingExcerptsEquivalent(
+        { summary: fresh.summary, content: fresh.content },
+        { summary: fresh.summary, content: extracted.content },
+      );
+      const existingAiMeta = db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(articleId) as { analysis_status: string } | undefined;
+      const hasReadyAi = existingAiMeta?.analysis_status === 'ready';
+      const needsAiAnalysis = promptChanged || !hasReadyAi;
+
+      if (promptChanged) {
+        deleteAnalyzedPromptSnapshot(articleId, db, commitNow);
+      }
 
       updateArticleExtractedContent(
         articleId,
@@ -309,8 +362,9 @@ export async function crawlAndSaveArticleFullText(
           content: extracted.content,
           imageUrl: extracted.imageUrl,
           now: commitNow,
-          clearJev: true,
-          resetAiMetadata: queueAi,
+          clearJev: rankingChanged,
+          resetAiMetadata: queueAi && needsAiAnalysis,
+          markAiMetadataStale: !queueAi && promptChanged && hasReadyAi,
         },
         db,
       );
@@ -350,6 +404,8 @@ export async function crawlAndSaveArticleFullText(
           previousLength,
         } satisfies ArticleCrawlOutcome,
         shouldQueueScoring: isVisible,
+        needsAiAnalysis,
+        rankingChanged,
         feedId: fresh.feed_id,
         summary: fresh.summary,
       };
@@ -359,10 +415,11 @@ export async function crawlAndSaveArticleFullText(
   if (txResult.outcome.upgraded && txResult.shouldQueueScoring) {
     if (
       queueAi &&
+      txResult.needsAiAnalysis &&
       hasArticleAnalysisText(txResult.summary, txResult.outcome.content)
     ) {
       enqueueAiProcess(articleId, { feedId: txResult.feedId, now: commitNow });
-    } else {
+    } else if (txResult.rankingChanged) {
       enqueueJevProcess(articleId, { feedId: txResult.feedId, now: commitNow });
     }
   }

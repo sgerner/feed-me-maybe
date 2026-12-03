@@ -890,4 +890,121 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     ]);
     expect(postedBodies[0]).not.toHaveProperty('confirmCustomBaseUrl');
   });
+
+  it('shows optional loopback credential guidance without missing-key warnings and supports custom model IDs without customBaseUrl', async () => {
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const { target, mod, Event, input, typeQuery, pressKey } =
+      await mountAiSettingsPage(createProvidersFixture(), {
+        configResponse: {
+          aiEnabled: true,
+          aiConfigured: true,
+          configs: [
+            {
+              id: 'cfg-loopback-keyless',
+              provider_id: 'openai',
+              model_id: 'llama3.2:3b',
+              custom_base_url: 'http://localhost:11434/v1',
+              enabled: 1,
+              has_api_key: false,
+              model_available: true,
+            },
+          ],
+        },
+        onPostConfig(body) {
+          postedBodies.push(body);
+          return {
+            aiEnabled: true,
+            aiConfigured: true,
+            configs: [
+              {
+                id: 'cfg-saved-custom-model',
+                provider_id: String(body.providerId),
+                model_id: String(body.modelId),
+                custom_base_url: body.customBaseUrl
+                  ? String(body.customBaseUrl)
+                  : null,
+                enabled: 1,
+                has_api_key: true,
+                model_available: true,
+              },
+            ],
+          };
+        },
+      });
+
+    // 1. Keyless loopback config renders optional placeholder + loopback help text without missing-credential warning.
+    expect(input.value).toBe('llama3.2:3b');
+    expect(target.textContent).not.toContain(
+      'Add new credentials below and save again',
+    );
+    const openAiCredInput = target.querySelector(
+      '#ai-credential-api-key',
+    ) as HTMLInputElement | null;
+    expect(openAiCredInput?.getAttribute('placeholder')).toBe(
+      'Optional for loopback endpoints',
+    );
+    expect(
+      target
+        .querySelector('#ai-credential-help')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim(),
+    ).toContain(
+      'loopback endpoints (localhost, 127.0.0.1, ::1) may omit API keys, while public endpoints require a key.',
+    );
+
+    // 2. Switch to Anthropic catalog model (clears cross-provider loopback URL), then enter a custom model ID with blank customBaseUrl.
+    typeQuery('claude');
+    pressKey('ArrowDown');
+    pressKey('ArrowDown');
+    pressKey('Enter');
+    expect(input.value).toBe('Claude 3.5 Sonnet');
+
+    const customBaseUrlInput = target.querySelector(
+      '#ai-custom-base-url',
+    ) as HTMLInputElement | null;
+    expect(customBaseUrlInput?.value).toBe('');
+
+    const customModelInput = target.querySelector(
+      '#ai-custom-model-id',
+    ) as HTMLInputElement | null;
+    expect(customModelInput).not.toBeNull();
+    customModelInput!.value = 'claude-3-7-sonnet-preview';
+    customModelInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    mod.flushSync();
+
+    // Filtering catalog options while customModelId is active marks none of the catalog options aria-selected="true".
+    expect(input.value).toBe('Claude 3.5 Sonnet');
+    typeQuery('claude');
+    const listbox = target.querySelector('#ai-model-options') as HTMLElement;
+    const optionSelectedStates = Array.from(listbox.children).map((el) =>
+      el.getAttribute('aria-selected'),
+    );
+    expect(optionSelectedStates).toEqual(['false', 'false', 'false']);
+    pressKey('Escape');
+
+    const anthropicCredInput = target.querySelector(
+      '#ai-credential-env-0',
+    ) as HTMLInputElement | null;
+    anthropicCredInput!.value = 'sk-ant-custom-model';
+    anthropicCredInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    mod.flushSync();
+
+    const saveButton = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Save Configuration'),
+    ) as HTMLButtonElement | undefined;
+    saveButton!.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    mod.flushSync();
+
+    expect(postedBodies).toEqual([
+      {
+        providerId: 'anthropic',
+        modelId: 'claude-3-7-sonnet-preview',
+        config: { ANTHROPIC_API_KEY: 'sk-ant-custom-model' },
+        customBaseUrl: '',
+      },
+    ]);
+    expect(input.value).toBe('claude-3-7-sonnet-preview');
+  });
 });

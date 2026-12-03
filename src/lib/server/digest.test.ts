@@ -2396,4 +2396,121 @@ describe('weekly digest', () => {
       clientSpy.mockRestore();
     }
   });
+
+  it('synthesizes weekly digest with a keyless loopback custom_base_url and invalidates cache on ai_config_revision bump', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { advanceAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 10, 29, 12, 0, 0);
+
+    const emptyCreds = encrypt(JSON.stringify({}));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'loopback-digest-cfg',
+      'openai',
+      'llama3.2:3b',
+      emptyCreds.encrypted,
+      emptyCreds.nonce,
+      'http://127.0.0.1:11434/v1',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-loopback-digest',
+      'https://example.com/loopback.xml',
+      'Loopback Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 85, 85, '["ai"]', ?, ?)`,
+    ).run(
+      'loopback-art-1',
+      'feed-loopback-digest',
+      'https://example.com/loopback/1',
+      'Local Inference Release',
+      'A concise local model release update.',
+      now - 1_000,
+      now - 1_000,
+      now,
+      now,
+    );
+
+    const authHeaders: Array<string | null> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: unknown, init?: RequestInit) => {
+        authHeaders.push(new Headers(init?.headers).get('authorization'));
+        return Response.json({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  headline: 'Local Digest Briefing',
+                  summary: 'Local inference shipped a release.',
+                  takeaways: ['Local model runs without bearer tokens.'],
+                  themes: [
+                    {
+                      name: 'Local Models',
+                      summary: 'Loopback synthesis succeeded.',
+                      articleIds: ['loopback-art-1'],
+                    },
+                  ],
+                  topSignal: [
+                    {
+                      articleId: 'loopback-art-1',
+                      reason: 'Key local inference update.',
+                      status: 'new',
+                    },
+                  ],
+                  worthYourTime: [],
+                  whatChanged: [],
+                  uncertainty: [],
+                }),
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    try {
+      const generated = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(generated.aiEnabled).toBe(true);
+      expect(generated.aiGenerated).toBe(true);
+      expect(generated.cacheHit).toBe(false);
+      expect(generated.briefing.headline).toBe('Local Digest Briefing');
+      expect(authHeaders).toEqual([null]);
+
+      const cached = await getWeeklyDigestArticles({
+        now: now + 1_000,
+        windowDays: 7,
+      });
+      expect(cached.cacheHit).toBe(true);
+      expect(authHeaders).toHaveLength(1);
+
+      db.prepare('UPDATE provider_configs SET model_id = ? WHERE id = ?').run(
+        'qwen2.5:7b',
+        'loopback-digest-cfg',
+      );
+      advanceAiConfigRevision(now + 2_000, db);
+      const invalidated = await getWeeklyDigestArticles({
+        now: now + 2_000,
+        windowDays: 7,
+      });
+      expect(invalidated.cacheHit).toBe(false);
+      expect(authHeaders).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

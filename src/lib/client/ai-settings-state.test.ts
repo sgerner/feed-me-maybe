@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { AiProvider } from '#lib/server/ai/types.ts';
 import {
   buildSaveAiConfigPayload,
+  isLoopbackBaseUrl,
   resolveProviderSelectionTransition,
 } from './ai-settings-state';
 
@@ -116,5 +117,22 @@ describe('AI settings provider transitions', () => {
       customBaseUrl: 'https://deepseek-gateway.example/v1',
       confirmCustomBaseUrl: true,
     });
+  });
+
+  it('detects strict HTTP/HTTPS loopback base URLs in browser state without accepting subdomains or RFC1918 IPs', () => {
+    expect(isLoopbackBaseUrl('http://localhost:11434/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('https://localhost:8443/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('http://127.0.0.1:11434/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('https://127.255.255.254:8000/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('http://[::1]:11434/v1')).toBe(true);
+    expect(isLoopbackBaseUrl('https://[::1]:8443/v1')).toBe(true);
+
+    expect(isLoopbackBaseUrl('')).toBe(false);
+    expect(isLoopbackBaseUrl('http://sub.localhost:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://user:pw@localhost:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://0.0.0.0:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://192.168.1.10:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('http://127.256.0.1:11434/v1')).toBe(false);
+    expect(isLoopbackBaseUrl('ftp://localhost:11434/v1')).toBe(false);
   });
 });

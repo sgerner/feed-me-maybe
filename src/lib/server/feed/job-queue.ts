@@ -1315,6 +1315,7 @@ export function enqueueAiBackfill(
              AND (
                am.article_id IS NULL
                OR am.analysis_status IN ('pending', 'failed', 'skipped')
+               OR (am.analysis_status = 'ready' AND am.processed_at IS NULL)
              )
              AND NOT EXISTS (
                SELECT 1 FROM jobs ai

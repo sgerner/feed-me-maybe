@@ -2,7 +2,11 @@ import type { RequestHandler } from './$types';
 import { encrypt } from '#lib/server/ai/crypto.ts';
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
-import { assertPublicNetworkUrl, SafeFetchError } from '#lib/server/network.ts';
+import {
+  assertPublicNetworkUrl,
+  isLoopbackUrl,
+  SafeFetchError,
+} from '#lib/server/network.ts';
 import { getProvider } from '#lib/server/ai/models-dev.ts';
 import {
   enqueueAiBackfill,
@@ -12,6 +16,7 @@ import { wakePoller } from '#lib/server/poller.ts';
 import {
   decryptProviderCredentials,
   hasProviderCredentials,
+  hasUsableProviderAuth,
   mergeProviderCredentials,
 } from '#lib/server/ai/credentials.ts';
 import { advanceAiConfigRevision } from '#lib/server/ai/config-revision.ts';
@@ -26,12 +31,6 @@ function isValidCustomModelId(value: string): boolean {
       return code <= 0x20 || code === 0x7f;
     })
   );
-}
-
-function isLoopbackHttpHost(url: URL): boolean {
-  if (url.protocol !== 'http:') return false;
-  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
 }
 
 export const POST: RequestHandler = async ({ request, locals }) => {
@@ -73,9 +72,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       | undefined;
     if (
       !activeConfig ||
-      !hasProviderCredentials(
+      !hasUsableProviderAuth(
         activeConfig.api_key_encrypted,
         activeConfig.api_key_nonce,
+        activeConfig.custom_base_url,
       )
     ) {
       return Response.json(
@@ -327,19 +327,18 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       parsedCustomUrl.password ||
       parsedCustomUrl.search ||
       parsedCustomUrl.hash ||
-      (parsedCustomUrl.protocol !== 'https:' &&
-        !isLoopbackHttpHost(parsedCustomUrl))
+      (parsedCustomUrl.protocol !== 'https:' && !isLoopbackUrl(parsedCustomUrl))
     ) {
       return Response.json(
         {
           error:
-            'Custom base URL must use HTTPS (or http://localhost / http://127.0.0.1) without query strings or fragments',
+            'Custom base URL must use HTTPS or a loopback host (localhost, 127.0.0.1, ::1) without query strings or fragments',
         },
         { status: 400 },
       );
     }
 
-    if (isLoopbackHttpHost(parsedCustomUrl)) {
+    if (isLoopbackUrl(parsedCustomUrl)) {
       validatedBaseUrl = parsedCustomUrl.href.replace(/\/+$/, '');
     } else {
       try {
@@ -358,27 +357,19 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
   }
 
-  const isCustomModel = Boolean(validatedBaseUrl);
+  const isCustomEndpoint = Boolean(validatedBaseUrl);
   const canUseWithoutCatalogProvider = Boolean(
-    isCustomModel || (catalogUnavailable && existing),
+    isCustomEndpoint || (catalogUnavailable && existing),
   );
   const isModelValid =
-    isCustomModel || (catalogUnavailable && !provider && Boolean(existing))
-      ? isValidCustomModelId(modelIdValue)
-      : Boolean(
-          provider &&
-          (provider.models.some((model) => model.id === modelIdValue) ||
-            (existing &&
-              !existing.custom_base_url &&
-              existing.model_id === modelIdValue &&
-              isValidCustomModelId(modelIdValue))),
-        );
+    (Boolean(provider) || canUseWithoutCatalogProvider) &&
+    isValidCustomModelId(modelIdValue);
 
   if ((!provider && !canUseWithoutCatalogProvider) || !isModelValid) {
     return Response.json(
       {
         error:
-          isCustomModel || (catalogUnavailable && Boolean(existing))
+          Boolean(provider) || canUseWithoutCatalogProvider
             ? 'Enter a valid model ID for the selected provider.'
             : 'Select a supported text chat model and provider.',
       },
@@ -403,7 +394,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     safeConfig,
     provider?.requiredEnvVars ?? [],
   );
-  if (Object.keys(credentialsToStore).length === 0) {
+  const allowKeylessLoopback = isLoopbackUrl(validatedBaseUrl);
+  if (Object.keys(credentialsToStore).length === 0 && !allowKeylessLoopback) {
     return Response.json(
       {
         error: 'Enter a provider credential before saving this configuration.',
@@ -416,7 +408,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     JSON.stringify(existingCredentials) !== JSON.stringify(credentialsToStore);
   let encrypted: string | undefined;
   let nonce: string | undefined;
-  if (Object.keys(safeConfig).length > 0 || !existing || credentialsChanged) {
+  if (Object.keys(credentialsToStore).length === 0) {
+    if (!existing || credentialsChanged) {
+      encrypted = '';
+      nonce = '';
+    }
+  } else if (
+    Object.keys(safeConfig).length > 0 ||
+    !existing ||
+    credentialsChanged
+  ) {
     const result = encrypt(JSON.stringify(credentialsToStore));
     encrypted = result.encrypted;
     nonce = result.nonce;
@@ -441,7 +442,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     let activeId: string;
     if (existing) {
       activeId = existing.id;
-      if (encrypted && nonce) {
+      if (encrypted !== undefined && nonce !== undefined) {
         db.prepare(
           'UPDATE provider_configs SET model_id = ?, api_key_encrypted = ?, api_key_nonce = ?, custom_base_url = ?, enabled = 1, updated_at = ? WHERE id = ?',
         ).run(
@@ -634,8 +635,14 @@ export const GET: RequestHandler = async ({ locals }) => {
   return Response.json({
     configs,
     aiEnabled: setting?.value !== 'false',
-    aiConfigured: configs.some(
-      (config) => config.has_api_key && config.model_available,
+    aiConfigured: configRows.some(
+      (config, index) =>
+        Boolean(configs[index]?.model_available) &&
+        hasUsableProviderAuth(
+          config.api_key_encrypted,
+          config.api_key_nonce,
+          config.custom_base_url,
+        ),
     ),
     analysisCounts,
     aiJobCounts,

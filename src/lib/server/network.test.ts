@@ -3,9 +3,12 @@ import dns from 'node:dns/promises';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  assertPublicNetworkUrl,
   createPinnedLookup,
   fetchPinned,
   fetchSafe,
+  isLoopbackIpAddress,
+  isLoopbackUrl,
   isPrivateIpAddress,
   readResponseText,
   validatePublicUrl,
@@ -299,5 +302,127 @@ describe('safe server-side networking', () => {
 
     const response = await fetch(`http://127.0.0.1:${server.port}/health`);
     expect(await response.text()).toBe('loopback-ok');
+  });
+
+  it('recognizes strict HTTP/HTTPS loopback targets while rejecting RFC1918, link-local, subdomains, and credentials', () => {
+    expect(isLoopbackIpAddress('127.0.0.1')).toBe(true);
+    expect(isLoopbackIpAddress('127.255.255.254')).toBe(true);
+    expect(isLoopbackIpAddress('::1')).toBe(true);
+    expect(isLoopbackIpAddress('[::1]')).toBe(true);
+    expect(isLoopbackIpAddress('::ffff:127.0.0.1')).toBe(true);
+    expect(isLoopbackIpAddress('::ffff:8.8.8.8')).toBe(false);
+    expect(isLoopbackIpAddress('::ffff:10.0.0.1')).toBe(false);
+    expect(isLoopbackIpAddress('0.0.0.0')).toBe(false);
+    expect(isLoopbackIpAddress('10.0.0.1')).toBe(false);
+    expect(isLoopbackIpAddress('192.168.1.1')).toBe(false);
+    expect(isLoopbackIpAddress('169.254.169.254')).toBe(false);
+    expect(isLoopbackIpAddress('fe80::1')).toBe(false);
+
+    expect(isLoopbackUrl('http://localhost:11434/v1')).toBe(true);
+    expect(isLoopbackUrl('https://localhost:8443/v1')).toBe(true);
+    expect(isLoopbackUrl('http://127.0.0.1:11434/v1')).toBe(true);
+    expect(isLoopbackUrl('https://127.255.255.254:8080/v1')).toBe(true);
+    expect(isLoopbackUrl('http://[::1]:8000/v1')).toBe(true);
+    expect(isLoopbackUrl('https://[::1]:8443/v1')).toBe(true);
+
+    expect(isLoopbackUrl('http://evil.localhost:11434/v1')).toBe(false);
+    expect(isLoopbackUrl('http://user:pass@localhost:11434/v1')).toBe(false);
+    expect(isLoopbackUrl('ws://localhost:11434/v1')).toBe(false);
+    expect(isLoopbackUrl('http://0.0.0.0:11434/v1')).toBe(false);
+    expect(isLoopbackUrl('http://192.168.1.50:11434/v1')).toBe(false);
+    expect(isLoopbackUrl('http://169.254.169.254/latest/meta-data')).toBe(
+      false,
+    );
+  });
+
+  it('allows opt-in loopback only when every resolved localhost address is loopback and keeps default SSRF guards intact', async () => {
+    const server = await startLocalServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+    });
+    activeServers.push(server.close);
+
+    // Default helpers still reject loopback unconditionally.
+    expect(() =>
+      validatePublicUrl(`http://127.0.0.1:${server.port}/v1`),
+    ).toThrow(/private network/i);
+    await expect(
+      assertPublicNetworkUrl(`http://localhost:${server.port}/v1`),
+    ).rejects.toMatchObject({ code: 'private_network' });
+    await expect(
+      fetchSafe(`http://127.0.0.1:${server.port}/v1`),
+    ).rejects.toMatchObject({ code: 'private_network' });
+
+    // Direct IPv4 loopback succeeds when allowLoopback: true.
+    const directRes = await fetchSafe(
+      `http://127.0.0.1:${server.port}/v1`,
+      {},
+      { allowLoopback: true },
+    );
+    expect(await directRes.response.json()).toEqual({ ok: true });
+
+    // Pure loopback DNS answers (single and dual-stack) succeed for localhost.
+    const lookupSpy = vi
+      .spyOn(dns, 'lookup')
+      .mockResolvedValueOnce([{ address: '127.0.0.1', family: 4 }] as never)
+      .mockResolvedValueOnce([
+        { address: '127.0.0.1', family: 4 },
+        { address: '::1', family: 6 },
+      ] as never);
+
+    const localhostSingle = await fetchSafe(
+      `http://localhost:${server.port}/v1`,
+      {},
+      { allowLoopback: true },
+    );
+    expect(await localhostSingle.response.json()).toEqual({ ok: true });
+
+    const localhostDual = await fetchSafe(
+      `http://localhost:${server.port}/v1`,
+      {},
+      { allowLoopback: true },
+    );
+    expect(await localhostDual.response.json()).toEqual({ ok: true });
+
+    // Empty, public, mixed [loopback, public], and RFC1918 answers for localhost must all reject.
+    for (const badAnswers of [
+      [],
+      [{ address: '93.184.216.34', family: 4 }],
+      [
+        { address: '127.0.0.1', family: 4 },
+        { address: '93.184.216.34', family: 4 },
+      ],
+      [{ address: '10.0.0.5', family: 4 }],
+    ]) {
+      lookupSpy.mockResolvedValueOnce(badAnswers as never);
+      await expect(
+        fetchSafe(
+          `http://localhost:${server.port}/v1`,
+          {},
+          { allowLoopback: true },
+        ),
+      ).rejects.toMatchObject({ code: 'private_network' });
+    }
+
+    // Public hostname DNS-rebinding to 127.0.0.1 is still blocked even when allowLoopback: true.
+    lookupSpy.mockResolvedValueOnce([
+      { address: '127.0.0.1', family: 4 },
+    ] as never);
+    await expect(
+      fetchSafe(
+        `http://rebind.example:${server.port}/v1`,
+        {},
+        { allowLoopback: true },
+      ),
+    ).rejects.toMatchObject({ code: 'private_network' });
+
+    // Proxy base URL disables allowLoopback so loopback URLs are never forwarded to an external proxy.
+    await expect(
+      fetchSafe(
+        `http://127.0.0.1:${server.port}/v1`,
+        {},
+        { allowLoopback: true, proxyBaseUrl: 'https://proxy.example/fetch?u=' },
+      ),
+    ).rejects.toMatchObject({ code: 'private_network' });
   });
 });

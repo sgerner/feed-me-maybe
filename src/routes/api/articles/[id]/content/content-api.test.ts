@@ -333,4 +333,151 @@ describe('POST /api/articles/[id]/content', () => {
         .get('art-equal-length'),
     ).toEqual({ content: '<p>Original story body.</p>' });
   });
+
+  it('preserves ready AI metadata and Jev score across cosmetic footnote-ID reloads, keeps ready metadata when AI is disabled, and queues AI interactively for read=1 articles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { isAiProcessingConfigured } =
+      await import('#lib/server/ai/runtime.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-content-equiv',
+      'https://example.com/rss',
+      'Equiv Feed',
+      now,
+      now,
+    );
+
+    // 1. Cosmetic footnote-ID restoration preserves analysis_status='ready', processed_at, and jev_score without queueing AI or ranking refresh.
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, heuristic_score, jev_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 60, 0.91, 88, ?, ?, ?)`,
+    ).run(
+      'art-cosmetic-fn',
+      'feed-content-equiv',
+      'https://example.com/fn-equiv',
+      'Footnote Equivalence',
+      'Short summary',
+      '<p>Body claim<a href="#fn1" target="_blank" rel="noopener noreferrer">1</a></p><ol><li>Footnote source details</li></ol>',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+         (id, article_id, summary, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-cosmetic-fn', 'art-cosmetic-fn', 'Existing grounded summary', 0.9, 'ready', ?, ?)`,
+    ).run(now, now);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Footnote Equivalence',
+      content:
+        '<p>Body claim<a id="user-content-fnref1" href="#user-content-fn1">1</a></p><ol><li id="user-content-fn1">Footnote source details</li></ol>',
+      imageUrl: undefined,
+    });
+
+    const cosmeticRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-cosmetic-fn' },
+    } as Parameters<typeof POST>[0]);
+    expect(cosmeticRes.status).toBe(200);
+
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, processed_at, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-cosmetic-fn'),
+    ).toEqual({
+      analysis_status: 'ready',
+      processed_at: now,
+      summary: 'Existing grounded summary',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .pluck()
+        .get('art-cosmetic-fn'),
+    ).toBe(0.91);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'ai_process'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
+    ).toBe(0);
+
+    // 2. Full-text upgrade while AI is disabled preserves analysis_status='ready' with processed_at=NULL.
+    vi.mocked(isAiProcessingConfigured).mockReturnValueOnce(false);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, read, fetched_at, created_at, updated_at)
+       VALUES ('art-ai-off', 'feed-content-equiv', 'https://example.com/ai-off', 'AI Off Story', 'Teaser', '<p>Teaser</p>', 1, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-ai-off', 'art-ai-off', 'Prior summary', 'ready', ?, ?)`,
+    ).run(now, now);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'AI Off Story',
+      content:
+        '<p>Expanded full-text publisher body fetched while AI is disabled.</p>',
+      imageUrl: undefined,
+    });
+
+    const aiOffRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-ai-off' },
+    } as Parameters<typeof POST>[0]);
+    expect(aiOffRes.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, processed_at, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-ai-off'),
+    ).toEqual({
+      analysis_status: 'ready',
+      processed_at: null,
+      summary: 'Prior summary',
+    });
+
+    // 3. Interactive reload on a visible read=1 article still queues ai_process when AI is enabled.
+    vi.mocked(isAiProcessingConfigured).mockReturnValue(true);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, read, hidden, fetched_at, created_at, updated_at)
+       VALUES ('art-read-open', 'feed-content-equiv', 'https://example.com/read-open', 'Read Story', 'Short', '<p>Short</p>', 1, 0, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Read On Open Story',
+      content:
+        '<p>Substantive full-text body loaded interactively by the reader after opening.</p>',
+      imageUrl: undefined,
+    });
+
+    const readOpenRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-read-open' },
+    } as Parameters<typeof POST>[0]);
+    expect(readOpenRes.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process'",
+        )
+        .pluck()
+        .all(),
+    ).toEqual(['art-read-open']);
+  });
 });

@@ -1,3 +1,4 @@
+import dns from 'node:dns/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AiRefusalError,
@@ -22,6 +23,7 @@ const validAnalysis = {
 
 describe('AI provider network restrictions', () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -594,5 +596,67 @@ describe('AI provider network restrictions', () => {
     expect(filterErr).toBeInstanceOf(AiRefusalError);
     expect(filterErr).not.toBeInstanceOf(ProviderHttpError);
     expect(filterErr.permanent).toBe(true);
+  });
+
+  it('supports opt-in HTTP and HTTPS loopback requests and omits Authorization when apiKey is blank', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '127.0.0.1', family: 4 },
+    ] as never);
+
+    const seenCalls: Array<{ url: string; auth: string | null }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        seenCalls.push({
+          url: String(input),
+          auth: headers.get('authorization'),
+        });
+        return Response.json({
+          choices: [
+            { finish_reason: 'stop', message: { content: 'Local ok.' } },
+          ],
+        });
+      }),
+    );
+
+    const keylessHttp = createAiClient({
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      apiKey: '   ',
+      model: 'llama3.2:3b',
+      allowLoopback: true,
+    });
+    expect(await keylessHttp.completeChat('Sys', 'Hello')).toBe('Local ok.');
+
+    const keylessHttps = createAiClient({
+      baseUrl: 'https://localhost:8443/v1',
+      apiKey: '',
+      model: 'qwen2.5:7b',
+      allowLoopback: true,
+    });
+    expect(await keylessHttps.completeChat('Sys', 'Hello')).toBe('Local ok.');
+
+    const keyedLoopback = createAiClient({
+      baseUrl: 'http://127.0.0.1:8000/v1',
+      apiKey: 'local-token',
+      model: 'mistral:7b',
+      allowLoopback: true,
+    });
+    expect(await keyedLoopback.completeChat('Sys', 'Hello')).toBe('Local ok.');
+
+    expect(seenCalls).toEqual([
+      {
+        url: 'http://127.0.0.1:11434/v1/chat/completions',
+        auth: null,
+      },
+      {
+        url: 'https://localhost:8443/v1/chat/completions',
+        auth: null,
+      },
+      {
+        url: 'http://127.0.0.1:8000/v1/chat/completions',
+        auth: 'Bearer local-token',
+      },
+    ]);
   });
 });

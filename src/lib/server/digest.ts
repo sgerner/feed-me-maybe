@@ -10,7 +10,8 @@ import {
   getProviderCooldown,
   setProviderCooldown,
 } from '#lib/server/feed/job-queue.ts';
-import { hasProviderCredentials } from '#lib/server/ai/credentials.ts';
+import { hasUsableProviderAuth } from '#lib/server/ai/credentials.ts';
+import { isLoopbackUrl } from '#lib/server/network.ts';
 import {
   WEEKLY_DIGEST_SYSTEM_PROMPT,
   buildWeeklyDigestPromptResult,
@@ -544,13 +545,15 @@ function getAiCacheState(
   const hasStoredEncryptedCredentials = Boolean(
     config?.api_key_encrypted?.trim() && config?.api_key_nonce?.trim(),
   );
+  const hasLoopbackBaseUrl = isLoopbackUrl(config?.custom_base_url);
   const enabled =
     aiEnabledSetting &&
     (options.skipCredentialDecryption
-      ? hasStoredEncryptedCredentials
-      : hasProviderCredentials(
+      ? hasLoopbackBaseUrl || hasStoredEncryptedCredentials
+      : hasUsableProviderAuth(
           config?.api_key_encrypted,
           config?.api_key_nonce,
+          config?.custom_base_url,
         ));
 
   return {
