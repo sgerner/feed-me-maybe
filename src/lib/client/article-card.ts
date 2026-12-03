@@ -34,6 +34,7 @@ export type SwipePointerEventLike = {
 
 export type CardBodyMouseEventLike = {
   button?: number;
+  detail?: number;
   metaKey?: boolean;
   ctrlKey?: boolean;
   shiftKey?: boolean;
@@ -52,7 +53,20 @@ export type SuppressibleEventLike = {
 export type CardBodyClickResolution =
   | { action: 'ignore' }
   | { action: 'open-article' }
-  | { action: 'open-new-tab'; writeQueue: boolean };
+  | {
+      action: 'open-new-tab';
+      writeQueue: boolean;
+      recordExternalOpen: boolean;
+    };
+
+export type CardLinkClickResolution =
+  | { action: 'ignore'; preventDefault: boolean }
+  | { action: 'open-article' }
+  | {
+      action: 'allow-new-tab';
+      writeQueue: boolean;
+      recordExternalOpen: boolean;
+    };
 
 export type OverflowMenuPlacement = 'up' | 'down';
 
@@ -186,22 +200,82 @@ export function resolveCardBodyClickAction(
   }
 
   const button = event.button ?? 0;
-  const writeQueue = options.articleOpenMode !== 'tab';
+  const isTabMode = options.articleOpenMode === 'tab';
+  const writeQueue = !isTabMode;
+  const recordExternalOpen = isTabMode;
 
   if (event.type === 'auxclick') {
-    if (button === 1) {
-      return { action: 'open-new-tab', writeQueue };
+    if (button === 1 && !event.altKey) {
+      return { action: 'open-new-tab', writeQueue, recordExternalOpen };
     }
     return { action: 'ignore' };
   }
 
   if (button !== 0) return { action: 'ignore' };
+  if (event.altKey) return { action: 'ignore' };
 
   if (event.metaKey || event.ctrlKey || event.shiftKey) {
-    return { action: 'open-new-tab', writeQueue };
+    return { action: 'open-new-tab', writeQueue, recordExternalOpen };
   }
 
-  if (event.altKey) return { action: 'ignore' };
+  return { action: 'open-article' };
+}
+
+/**
+ * Resolves `a.article-card-link` `click` and `auxclick` events so modified
+ * primary clicks (`Cmd`/`Ctrl`/`Shift`) and middle-button `auxclick` stay
+ * native while recording reader queue context (`app`/`archive`) or the shared
+ * idempotent external `open` intent (`tab`).
+ */
+export function resolveCardLinkClickAction(
+  event: CardBodyMouseEventLike,
+  options: {
+    selection?: SelectionLike | null;
+    now?: number;
+    lastSwipeTime?: number;
+    swipeCooldownMs?: number;
+    articleOpenMode?: string;
+  } = {},
+): CardLinkClickResolution {
+  if (event.defaultPrevented) {
+    return { action: 'ignore', preventDefault: false };
+  }
+  if ((event.detail ?? 0) > 0 && hasSelectedText(options.selection)) {
+    return { action: 'ignore', preventDefault: true };
+  }
+
+  const now = options.now ?? Date.now();
+  const lastSwipeTime = options.lastSwipeTime ?? 0;
+  const cooldownMs = options.swipeCooldownMs ?? DEFAULT_SWIPE_COOLDOWN_MS;
+  const withinSwipeCooldown =
+    lastSwipeTime > 0 && now - lastSwipeTime < cooldownMs;
+
+  const button = event.button ?? 0;
+  const isTabMode = options.articleOpenMode === 'tab';
+  const writeQueue = !isTabMode;
+  const recordExternalOpen = isTabMode;
+
+  if (event.type === 'auxclick') {
+    if (button === 1 && !event.altKey) {
+      if (withinSwipeCooldown) {
+        return { action: 'ignore', preventDefault: true };
+      }
+      return { action: 'allow-new-tab', writeQueue, recordExternalOpen };
+    }
+    return { action: 'ignore', preventDefault: false };
+  }
+
+  if (button !== 0 || event.altKey) {
+    return { action: 'ignore', preventDefault: false };
+  }
+
+  if (withinSwipeCooldown) {
+    return { action: 'ignore', preventDefault: true };
+  }
+
+  if (event.metaKey || event.ctrlKey || event.shiftKey) {
+    return { action: 'allow-new-tab', writeQueue, recordExternalOpen };
+  }
 
   return { action: 'open-article' };
 }

@@ -52,13 +52,12 @@
   import { goto, invalidate, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
-  import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     createOverflowMenuDismissalGuard,
     getThumbnailKey,
-    hasSelectedText,
     isBrokenThumbnailElement,
     resolveCardBodyClickAction,
+    resolveCardLinkClickAction,
     resolveOverflowMenuLayout,
     shouldPreventCardBodyMiddleMouseDown,
     shouldShowCardThumbnail,
@@ -81,7 +80,12 @@
     type ShortcutKeyEvent,
     type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
-  import { resolveOpenCardTransition } from '#lib/client/open-article.ts';
+  import {
+    resolveOpenCardTransition,
+    shouldRecordArticleOpen,
+    streamAllowsHiddenArticles,
+    submitArticleOpenIntent,
+  } from '#lib/client/open-article.ts';
   import {
     clampCardSwipeOffset,
     closeOpenOverflowMenus,
@@ -92,7 +96,6 @@
     type CardSwipeDirection,
   } from '#lib/utils/article-card-ui.ts';
   import {
-    applyMutationToCachedArticle,
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
@@ -138,6 +141,7 @@
     feed_site_url?: string | null;
     saved?: boolean | null;
     hidden?: boolean | null;
+    rejected?: boolean | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
   };
@@ -205,6 +209,14 @@
       feedbackMode,
       pathname: pageStore.url.pathname,
       loadMoreSearchParams,
+    }),
+  );
+  const allowHiddenInStream = $derived(
+    streamAllowsHiddenArticles({
+      pathname: pageStore.url.pathname,
+      searchParams: pageStore.url.searchParams,
+      savedOnly,
+      feedbackMode,
     }),
   );
 
@@ -374,8 +386,12 @@
       savedOnly,
       feedbackMode,
       unreadOnly: isUnreadOnlyView,
+      allowHidden: allowHiddenInStream,
     });
     await openCachedArticle?.(transition.nextArticle);
+    if (!shouldRecordArticleOpen(article)) {
+      return;
+    }
     try {
       await enqueueOfflineMutation(offlineScope(), {
         articleId: article.id,
@@ -401,6 +417,69 @@
     }
   }
 
+  async function recordExternalArticleOpen(article: Article): Promise<void> {
+    if (!shouldRecordArticleOpen(article)) {
+      return;
+    }
+    const hideOnOpen = effectiveHideOnOpen();
+    const isOffline =
+      typeof navigator !== 'undefined' && navigator.onLine === false;
+    const articleIndex = articles.findIndex(
+      (a: Article) => a.id === article.id,
+    );
+    const transition = resolveOpenCardTransition({
+      article,
+      hideOnOpen,
+      savedOnly,
+      feedbackMode,
+      unreadOnly: isUnreadOnlyView,
+      allowHidden: allowHiddenInStream,
+    });
+
+    let countedServerRemoval = false;
+    if (transition.shouldRemove && articleIndex >= 0) {
+      if (isOffline) {
+        offlineRemovedArticles.set(article.id, {
+          article,
+          index: articleIndex,
+        });
+      }
+      countedServerRemoval = await removeOpenedCardFromList(
+        article.id,
+        articleIndex,
+        { countServerRemoval: !isOffline },
+      );
+    } else if (articleIndex >= 0) {
+      articles = articles.map((a: Article) =>
+        a.id === article.id ? transition.nextArticle : a,
+      );
+    }
+
+    const outcome = await submitArticleOpenIntent({
+      scope: offlineScope(),
+      article,
+      hideOnOpen,
+      isOnline: !isOffline,
+      onSynced: () => {
+        void invalidate('app:reader-counts');
+      },
+    });
+    if (outcome.mode === 'queued' && !isOffline) {
+      if (countedServerRemoval) {
+        removedFromPage = Math.max(0, removedFromPage - 1);
+      }
+      if (transition.shouldRemove && articleIndex >= 0) {
+        offlineRemovedArticles.set(article.id, {
+          article,
+          index: articleIndex,
+        });
+      }
+    }
+    if (transition.shouldRemove && !isOffline) {
+      void tick().then(maybeLoadMore);
+    }
+  }
+
   async function openArticle(
     article: Article,
     options: { forceTab?: boolean } = {},
@@ -420,9 +499,6 @@
 
     // Determine mode: feed override or global default
     const mode = forceTab ? 'tab' : article.feed_open_mode || globalMode;
-    const articleIndex = articles.findIndex(
-      (a: Article) => a.id === article.id,
-    );
 
     writeScrollRestoreState();
     if (mode !== 'tab') {
@@ -442,60 +518,7 @@
           openingArticle = null;
         }
       }, 1200);
-
-      const transition = resolveOpenCardTransition({
-        article,
-        hideOnOpen,
-        savedOnly,
-        feedbackMode,
-        unreadOnly: isUnreadOnlyView,
-      });
-      let countedServerRemoval = false;
-      if (transition.shouldRemove && articleIndex >= 0) {
-        countedServerRemoval = await removeOpenedCardFromList(
-          article.id,
-          articleIndex,
-          { countServerRemoval: true },
-        );
-      } else if (articleIndex >= 0) {
-        articles = articles.map((a: Article) =>
-          a.id === article.id ? transition.nextArticle : a,
-        );
-      }
-
-      try {
-        const res = await fetchWithCsrf('/api/interactions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ articleId: article.id, type: 'open' }),
-          keepalive: true,
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        await applyMutationToCachedArticle(offlineScope(), article.id, 'open', {
-          hideOnOpen,
-          fallbackArticle: article,
-        }).catch(() => undefined);
-        void invalidate('app:reader-counts');
-      } catch (err) {
-        console.error('Failed to record open interaction', err);
-        if (countedServerRemoval) {
-          removedFromPage = Math.max(0, removedFromPage - 1);
-        }
-        if (transition.shouldRemove && articleIndex >= 0) {
-          offlineRemovedArticles.set(article.id, {
-            article,
-            index: articleIndex,
-          });
-        }
-        await enqueueOfflineMutation(offlineScope(), {
-          articleId: article.id,
-          type: 'open',
-          hideOnOpen,
-          articleSnapshot: article,
-        }).catch(() => undefined);
-      } finally {
-        if (transition.shouldRemove) void tick().then(maybeLoadMore);
-      }
+      await recordExternalArticleOpen(article);
     } else {
       isRestoringScroll = true;
       // The app shell keeps the <main> element mounted between routes, so
@@ -1143,33 +1166,35 @@
         });
   }
 
-  function handleArticleLinkClick(event: MouseEvent, article: Article): void {
-    if (
-      event.detail > 0 &&
-      typeof window !== 'undefined' &&
-      hasSelectedText(window.getSelection?.())
-    ) {
-      event.preventDefault();
-      return;
-    }
+  function handleArticleLinkActivation(
+    event: MouseEvent,
+    article: Article,
+  ): void {
+    const resolution = resolveCardLinkClickAction(event, {
+      selection:
+        typeof window !== 'undefined' &&
+        typeof window.getSelection === 'function'
+          ? window.getSelection()
+          : null,
+      now: Date.now(),
+      lastSwipeTime,
+      articleOpenMode: articleMode(article),
+    });
 
-    // Keep modified clicks and the context menu fully native so users can
-    // still open an article in another tab or copy its link.
-    if (
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey
-    ) {
-      if (articleMode(article) !== 'tab') {
-        writeReaderQueue();
+    if (resolution.action === 'ignore') {
+      if (resolution.preventDefault) {
+        event.preventDefault();
       }
       return;
     }
 
-    if (Date.now() - lastSwipeTime < 300) {
-      event.preventDefault();
+    if (resolution.action === 'allow-new-tab') {
+      if (resolution.writeQueue) {
+        writeReaderQueue();
+      }
+      if (resolution.recordExternalOpen) {
+        void recordExternalArticleOpen(article);
+      }
       return;
     }
 
@@ -1197,6 +1222,9 @@
         writeReaderQueue();
       }
       window.open(articleHref(article), '_blank', 'noopener,noreferrer');
+      if (resolution.recordExternalOpen) {
+        void recordExternalArticleOpen(article);
+      }
       return;
     }
 
@@ -1686,6 +1714,7 @@
           unreadOnly: isUnreadOnlyView,
           savedOnly,
           feedbackMode,
+          allowHidden: allowHiddenInStream,
         })
       ) {
         const existingIndex = articles.findIndex(
@@ -2334,12 +2363,8 @@
                   : undefined}
                 class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none"
                 onfocus={() => (focusedIndex = i)}
-                onauxclick={(e) => {
-                  if (e.button === 1 && articleMode(article) !== 'tab') {
-                    writeReaderQueue();
-                  }
-                }}
-                onclick={(e) => handleArticleLinkClick(e, article)}
+                onauxclick={(e) => handleArticleLinkActivation(e, article)}
+                onclick={(e) => handleArticleLinkActivation(e, article)}
               >
                 {#if article.title_highlight}
                   <!-- eslint-disable-next-line svelte/no-at-html-tags -->

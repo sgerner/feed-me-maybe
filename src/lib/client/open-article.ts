@@ -1,11 +1,80 @@
+import { fetchWithCsrf } from '#lib/client/csrf.ts';
+import {
+  applyMutationToCachedArticle,
+  enqueueOfflineMutation,
+  type OfflineArticle,
+} from '#lib/offline/index.ts';
+import { streamIncludesHiddenOrRejectedSearch } from '#lib/search-query.ts';
+
 export type OpenCardArticle = {
   id: string;
   url: string;
   read?: boolean | null;
   saved?: boolean | null;
   hidden?: boolean | null;
+  rejected?: boolean | null;
   thumbs_down?: boolean | null;
 };
+
+type SearchParamsLike =
+  | URLSearchParams
+  | { get: (name: string) => string | null }
+  | Record<string, string | undefined>;
+
+function readParam(
+  params: SearchParamsLike | undefined,
+  key: string,
+): string | null {
+  if (!params) return null;
+  if (typeof (params as { get?: unknown }).get === 'function') {
+    return (params as { get: (name: string) => string | null }).get(key);
+  }
+  const value = (params as Record<string, string | undefined>)[key];
+  return typeof value === 'string' ? value : null;
+}
+
+/**
+ * Returns `true` when the active stream intentionally includes hidden or
+ * rejected items (`/saved`, `/feeds/[id]?showHidden=1`, `feedbackMode: 'boost'`,
+ * or `/search` with an unquoted `is:hidden` / `is:rejected` state filter),
+ * aligned with #225 stream visibility guards.
+ */
+export function streamAllowsHiddenArticles(options: {
+  pathname?: string;
+  searchParams?: SearchParamsLike;
+  savedOnly?: boolean;
+  feedbackMode?: 'standard' | 'boost';
+}): boolean {
+  if (options.savedOnly || options.feedbackMode === 'boost') {
+    return true;
+  }
+  const pathname = options.pathname || '';
+  if (
+    pathname.startsWith('/feeds/') &&
+    readParam(options.searchParams, 'showHidden') === '1'
+  ) {
+    return true;
+  }
+  if (pathname === '/search') {
+    const rawSearch =
+      readParam(options.searchParams, 'q') ||
+      readParam(options.searchParams, 'query') ||
+      '';
+    return streamIncludesHiddenOrRejectedSearch(rawSearch);
+  }
+  return false;
+}
+
+/**
+ * Returns `true` when opening an article should record an `'open'` state
+ * transition. Disliked or rejected items are excluded so inspecting a rejected
+ * item never marks or rewards it before explicit recovery.
+ */
+export function shouldRecordArticleOpen(
+  article: Pick<OpenCardArticle, 'rejected' | 'thumbs_down'>,
+): boolean {
+  return !article.rejected && !article.thumbs_down;
+}
 
 /**
  * Determines whether opening an article card in an active list should remove
@@ -18,6 +87,7 @@ export function resolveOpenCardTransition<T extends OpenCardArticle>(options: {
   savedOnly?: boolean;
   feedbackMode?: 'standard' | 'boost';
   unreadOnly?: boolean;
+  allowHidden?: boolean;
 }): {
   shouldRemove: boolean;
   willAutoHide: boolean;
@@ -31,13 +101,14 @@ export function resolveOpenCardTransition<T extends OpenCardArticle>(options: {
     unreadOnly = false,
   } = options;
 
-  const isBoostReview = feedbackMode === 'boost';
+  const allowHidden =
+    Boolean(options.allowHidden) || savedOnly || feedbackMode === 'boost';
   const isSaved = Boolean(article.saved) || savedOnly;
   const isAlreadyHidden = Boolean(article.hidden);
   const willAutoHide =
-    !isSaved && !isBoostReview && hideOnOpen && !isAlreadyHidden;
+    !isSaved && !allowHidden && hideOnOpen && !isAlreadyHidden;
   const shouldRemove =
-    !savedOnly && !isBoostReview && (unreadOnly || willAutoHide);
+    !savedOnly && !allowHidden && (unreadOnly || willAutoHide);
 
   const nextArticle: T = {
     ...article,
@@ -50,6 +121,96 @@ export function resolveOpenCardTransition<T extends OpenCardArticle>(options: {
     willAutoHide,
     nextArticle,
   };
+}
+
+export function createOpenIdempotencyKey(articleId: string): string {
+  const uuid =
+    globalThis.crypto?.randomUUID?.() ||
+    `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return `${articleId.trim().slice(0, 64)}:${uuid}`;
+}
+
+/**
+ * Shared idempotent `'open'` intent dispatcher for external/new-tab opens
+ * (`mode === 'tab'`, `forceTab`, modified primary clicks, middle-button
+ * `auxclick`, and background-tab shortcuts). Always records `'open'` (never
+ * degrading external opens into implicit `'read'` events) across online API,
+ * IndexedDB cache, and offline outbox fallback.
+ */
+export async function submitArticleOpenIntent(options: {
+  scope: string;
+  article: OfflineArticle;
+  hideOnOpen: boolean;
+  idempotencyKey?: string;
+  isOnline?: boolean;
+  fetchImpl?: (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+  ) => Promise<Response>;
+  applyCachedMutation?: typeof applyMutationToCachedArticle;
+  enqueueMutation?: typeof enqueueOfflineMutation;
+  onSynced?: () => void;
+}): Promise<{
+  mode: 'online' | 'queued';
+  idempotencyKey: string;
+}> {
+  const {
+    scope,
+    article,
+    hideOnOpen,
+    fetchImpl = fetchWithCsrf,
+    applyCachedMutation = applyMutationToCachedArticle,
+    enqueueMutation = enqueueOfflineMutation,
+    onSynced,
+  } = options;
+  const idempotencyKey =
+    options.idempotencyKey || createOpenIdempotencyKey(article.id);
+  const online =
+    options.isOnline ??
+    (typeof navigator === 'undefined' || navigator.onLine !== false);
+
+  if (!online) {
+    await enqueueMutation(scope, {
+      articleId: article.id,
+      type: 'open',
+      hideOnOpen,
+      articleSnapshot: article,
+    });
+    return { mode: 'queued', idempotencyKey };
+  }
+
+  try {
+    const res = await fetchImpl('/api/interactions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': idempotencyKey,
+      },
+      body: JSON.stringify({
+        articleId: article.id,
+        type: 'open',
+        idempotencyKey,
+      }),
+      keepalive: true,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    await applyCachedMutation(scope, article.id, 'open', {
+      hideOnOpen,
+      fallbackArticle: article,
+    }).catch(() => undefined);
+    onSynced?.();
+    return { mode: 'online', idempotencyKey };
+  } catch {
+    await enqueueMutation(scope, {
+      articleId: article.id,
+      type: 'open',
+      hideOnOpen,
+      articleSnapshot: article,
+    }).catch(() => undefined);
+    return { mode: 'queued', idempotencyKey };
+  }
 }
 
 /**

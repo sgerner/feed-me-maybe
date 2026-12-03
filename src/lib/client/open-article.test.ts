@@ -1,7 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   resolveOpenCardTransition,
   safeExternalArticleUrl,
+  shouldRecordArticleOpen,
+  streamAllowsHiddenArticles,
+  submitArticleOpenIntent,
 } from './open-article';
 
 describe('resolveOpenCardTransition', () => {
@@ -93,6 +96,26 @@ describe('resolveOpenCardTransition', () => {
     });
   });
 
+  it('keeps cards mounted when streamAllowsHiddenArticles is active (e.g. /search?q=is:hidden)', () => {
+    const result = resolveOpenCardTransition({
+      article: baseArticle,
+      hideOnOpen: true,
+      savedOnly: false,
+      feedbackMode: 'standard',
+      unreadOnly: false,
+      allowHidden: true,
+    });
+
+    expect(result).toEqual({
+      shouldRemove: false,
+      willAutoHide: false,
+      nextArticle: {
+        ...baseArticle,
+        read: true,
+      },
+    });
+  });
+
   it('removes opened cards from unread-only streams without auto-hiding when hideOnOpen is false', () => {
     const result = resolveOpenCardTransition({
       article: baseArticle,
@@ -109,6 +132,149 @@ describe('resolveOpenCardTransition', () => {
         ...baseArticle,
         read: true,
       },
+    });
+  });
+});
+
+describe('streamAllowsHiddenArticles and shouldRecordArticleOpen', () => {
+  it('detects hidden-tolerant streams across boost review, saved, /feeds?showHidden=1, and /search is:hidden/is:rejected', () => {
+    expect(
+      streamAllowsHiddenArticles({
+        pathname: '/feeds/feed-1',
+        searchParams: new URLSearchParams('showHidden=1'),
+      }),
+    ).toBe(true);
+    expect(
+      streamAllowsHiddenArticles({
+        pathname: '/search',
+        searchParams: new URLSearchParams('q=kernel+is%3Ahidden'),
+      }),
+    ).toBe(true);
+    expect(
+      streamAllowsHiddenArticles({
+        pathname: '/search',
+        searchParams: new URLSearchParams('q=kernel+is%3Arejected'),
+      }),
+    ).toBe(true);
+    expect(
+      streamAllowsHiddenArticles({
+        pathname: '/search',
+        searchParams: new URLSearchParams('q=kernel+"is%3Ahidden"'),
+      }),
+    ).toBe(false);
+    expect(streamAllowsHiddenArticles({ pathname: '/' })).toBe(false);
+  });
+
+  it('skips open recording for rejected or disliked articles', () => {
+    expect(
+      shouldRecordArticleOpen({ rejected: false, thumbs_down: false }),
+    ).toBe(true);
+    expect(
+      shouldRecordArticleOpen({ rejected: true, thumbs_down: false }),
+    ).toBe(false);
+    expect(
+      shouldRecordArticleOpen({ rejected: false, thumbs_down: true }),
+    ).toBe(false);
+  });
+});
+
+describe('submitArticleOpenIntent', () => {
+  const sampleArticle = {
+    id: 'article-ext-1',
+    url: 'https://example.com/ext-1',
+    title: 'External 1',
+    read: false,
+    saved: false,
+    hidden: false,
+  };
+
+  it('dispatches idempotent open online and updates cached article as open (never read)', async () => {
+    const fetchImpl = vi.fn(async () => Response.json({ success: true }));
+    const applyCachedMutation = vi.fn(async () => undefined);
+    const enqueueMutation = vi.fn();
+    const onSynced = vi.fn();
+
+    const result = await submitArticleOpenIntent({
+      scope: 'user-1',
+      article: sampleArticle,
+      hideOnOpen: true,
+      idempotencyKey: 'article-ext-1:fixed-key',
+      isOnline: true,
+      fetchImpl,
+      applyCachedMutation: applyCachedMutation as never,
+      enqueueMutation: enqueueMutation as never,
+      onSynced,
+    });
+
+    expect(result).toEqual({
+      mode: 'online',
+      idempotencyKey: 'article-ext-1:fixed-key',
+    });
+    expect(fetchImpl).toHaveBeenCalledWith('/api/interactions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'article-ext-1:fixed-key',
+      },
+      body: JSON.stringify({
+        articleId: 'article-ext-1',
+        type: 'open',
+        idempotencyKey: 'article-ext-1:fixed-key',
+      }),
+      keepalive: true,
+    });
+    expect(applyCachedMutation).toHaveBeenCalledWith(
+      'user-1',
+      'article-ext-1',
+      'open',
+      {
+        hideOnOpen: true,
+        fallbackArticle: sampleArticle,
+      },
+    );
+    expect(enqueueMutation).not.toHaveBeenCalled();
+    expect(onSynced).toHaveBeenCalledOnce();
+  });
+
+  it('queues idempotent open (never implicit read) when offline or when online fetch fails', async () => {
+    const enqueueMutation = vi.fn(async () => ({}));
+    const applyCachedMutation = vi.fn(async () => undefined);
+
+    const offlineResult = await submitArticleOpenIntent({
+      scope: 'user-1',
+      article: sampleArticle,
+      hideOnOpen: true,
+      isOnline: false,
+      applyCachedMutation: applyCachedMutation as never,
+      enqueueMutation: enqueueMutation as never,
+    });
+
+    expect(offlineResult.mode).toBe('queued');
+    expect(enqueueMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'article-ext-1',
+      type: 'open',
+      hideOnOpen: true,
+      articleSnapshot: sampleArticle,
+    });
+
+    enqueueMutation.mockClear();
+    const failedOnlineResult = await submitArticleOpenIntent({
+      scope: 'user-1',
+      article: sampleArticle,
+      hideOnOpen: false,
+      isOnline: true,
+      fetchImpl: async () => new Response('Server error', { status: 502 }),
+      applyCachedMutation: applyCachedMutation as never,
+      enqueueMutation: enqueueMutation as never,
+    });
+
+    expect(failedOnlineResult.mode).toBe('queued');
+    expect(applyCachedMutation).not.toHaveBeenCalled();
+    expect(enqueueMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'article-ext-1',
+      type: 'open',
+      hideOnOpen: false,
+      articleSnapshot: sampleArticle,
     });
   });
 });

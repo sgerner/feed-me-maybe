@@ -1360,6 +1360,67 @@ describe('article state foundation', () => {
         )
         .get(),
     ).toEqual({ count: 0 });
+
+    // Online open via POST /api/interactions with Idempotency-Key deduplicates and skips +0.03 on already-hidden items
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, author, categories, hidden, hidden_at, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)',
+    ).run(
+      'state-hidden-inspect',
+      'feed-state',
+      'https://example.com/hidden-inspect',
+      'Hidden Inspect',
+      'Filtered Noise Author',
+      '["filtered-noise"]',
+      now - 400,
+      now,
+      now,
+      now,
+    );
+    const onlineOpenRes1 = await postInteractions({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'online-open-hidden-1',
+        },
+        body: JSON.stringify({
+          articleId: 'state-hidden-inspect',
+          type: 'open',
+          idempotencyKey: 'online-open-hidden-1',
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(onlineOpenRes1.status).toBe(200);
+    const onlineOpenRes2 = await postInteractions({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'online-open-hidden-1',
+        },
+        body: JSON.stringify({
+          articleId: 'state-hidden-inspect',
+          type: 'open',
+          idempotencyKey: 'online-open-hidden-1',
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(
+      ((await onlineOpenRes2.json()) as { idempotent: boolean }).idempotent,
+    ).toBe(true);
+    expect(getArticleState('state-hidden-inspect')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_preference_memory WHERE label = 'topic:filtered-noise'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
   });
 
   it('batches 500-item read and undo mutations, skips unmatched webhooks, and respects paused feeds and triggers', async () => {

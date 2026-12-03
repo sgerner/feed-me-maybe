@@ -5,6 +5,7 @@ import {
   matchesOfflineVisibility,
   mutationDedupeKey,
   parseStoredHideOnOpen,
+  supersedesMutationType,
 } from './state';
 
 describe('offline article visibility', () => {
@@ -127,6 +128,14 @@ describe('offline article visibility', () => {
     expect(mutationDedupeKey('article-open-1', 'open')).not.toBe(
       mutationDedupeKey('article-open-1', 'restore'),
     );
+
+    expect(supersedesMutationType('open', 'read')).toBe(true);
+    expect(supersedesMutationType('open', 'unread')).toBe(true);
+    expect(supersedesMutationType('unread', 'open')).toBe(false);
+    expect(supersedesMutationType('restore', 'open')).toBe(false);
+    expect(supersedesMutationType('boost', 'hide')).toBe(true);
+    expect(supersedesMutationType('thumbs_down', 'boost')).toBe(true);
+    expect(supersedesMutationType('thumbs_up', 'thumbs_down')).toBe(true);
   });
 
   it('serializes dynamic global settings in the offline SvelteKit data envelope', () => {

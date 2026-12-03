@@ -151,4 +151,26 @@ describe('interaction API freshness context', () => {
       expect(recordInteractionMock).not.toHaveBeenCalled();
     },
   );
+
+  it('routes online open interactions with Idempotency-Key through applyArticleState', async () => {
+    const response = await post(
+      {
+        articleId: 'article-tab-1',
+        type: 'open',
+        idempotencyKey: 'client-open-1',
+      },
+      'session-1',
+      {
+        'Idempotency-Key': 'client-open-1',
+      },
+    );
+
+    expect(response.status).toBe(200);
+    expect(applyArticleStateMock).toHaveBeenCalledWith({
+      articleIds: ['article-tab-1'],
+      action: 'open',
+      idempotencyKey: 'open:client-open-1',
+    });
+    expect(recordInteractionMock).not.toHaveBeenCalled();
+  });
 });

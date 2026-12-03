@@ -39,6 +39,7 @@ vi.mock('./db', async (importOriginal) => {
 import {
   buildInteractionRequest,
   calculateRetryDelay,
+  clearSupersededOfflineMutations,
   coalesceMutations,
   replayOfflineMutations,
   requeueBlockedMutations,
@@ -377,5 +378,69 @@ describe('offline mutation outbox', () => {
         queuedAt: 54321,
       }),
     );
+  });
+
+  it('coalesces prior read/unread when re-opened while halting FIFO replay behind backed-off open mutations', async () => {
+    const reopened = coalesceMutations([
+      mutation(1, 'article-1', 'open', { hideOnOpen: true }),
+      mutation(2, 'article-1', 'unread'),
+      mutation(3, 'article-1', 'open', { hideOnOpen: false }),
+      mutation(4, 'article-2', 'read'),
+      mutation(5, 'article-2', 'open', { hideOnOpen: true }),
+    ]);
+    expect(reopened.map((item) => `${item.articleId}:${item.type}`)).toEqual([
+      'article-1:open',
+      'article-2:open',
+    ]);
+    expect(reopened[0]?.hideOnOpen).toBe(false);
+
+    const sent: string[] = [];
+    const halted = await replayMutationBatch(
+      [
+        mutation(1, 'article-1', 'open', {
+          nextAttemptAt: 5_000,
+          hideOnOpen: true,
+        }),
+        mutation(2, 'article-1', 'unread', { nextAttemptAt: 0 }),
+        mutation(3, 'article-1', 'restore', { nextAttemptAt: 0 }),
+      ],
+      async (item) => {
+        sent.push(`${item.articleId}:${item.type}`);
+        return { ok: true, status: 200 };
+      },
+      { now: 1_000 },
+    );
+    expect(sent).toEqual([]);
+    expect(halted.stopped).toBe(true);
+    expect(halted.updated.map((item) => item.type)).toEqual([
+      'open',
+      'unread',
+      'restore',
+    ]);
+  });
+
+  it('clears superseded queued mutations when live triage succeeds without dropping active open intent', async () => {
+    const queuedOpen = mutation(1, 'article-1', 'open', { hideOnOpen: true });
+    const queuedRead = mutation(2, 'article-1', 'read');
+    const queuedHide = mutation(3, 'article-1', 'hide');
+    dbMemory.outbox.set(queuedOpen.id, queuedOpen);
+    dbMemory.outbox.set(queuedRead.id, queuedRead);
+    dbMemory.outbox.set(queuedHide.id, queuedHide);
+
+    const removedByUnread = await clearSupersededOfflineMutations(
+      'test-user',
+      'article-1',
+      'unread',
+    );
+    expect(removedByUnread).toEqual([queuedRead.id]);
+    expect([...dbMemory.outbox.keys()]).toEqual([queuedOpen.id, queuedHide.id]);
+
+    const removedByBoost = await clearSupersededOfflineMutations(
+      'test-user',
+      'article-1',
+      'boost',
+    );
+    expect(removedByBoost).toEqual([queuedHide.id]);
+    expect([...dbMemory.outbox.keys()]).toEqual([queuedOpen.id]);
   });
 });

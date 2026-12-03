@@ -8,6 +8,7 @@ import {
   isCardLinkTarget,
   MIN_OVERFLOW_MENU_MAX_HEIGHT_PX,
   resolveCardBodyClickAction,
+  resolveCardLinkClickAction,
   resolveOverflowMenuLayout,
   resolveOverflowMenuMaxHeight,
   resolveOverflowMenuPlacement,
@@ -178,36 +179,52 @@ describe('selection-aware and modified card body clicks', () => {
     ).toEqual({ action: 'ignore' });
   });
 
-  it('opens new tab with queue state on Cmd/Ctrl/Shift clicks and middle-button auxclick', () => {
+  it('opens new tab with queue or external open state on Cmd/Ctrl/Shift clicks and middle-button auxclick', () => {
     expect(
       resolveCardBodyClickAction(
         { button: 0, metaKey: true, type: 'click', target: makeTarget() },
         { articleOpenMode: 'app' },
       ),
-    ).toEqual({ action: 'open-new-tab', writeQueue: true });
+    ).toEqual({
+      action: 'open-new-tab',
+      writeQueue: true,
+      recordExternalOpen: false,
+    });
 
     expect(
       resolveCardBodyClickAction(
         { button: 0, ctrlKey: true, type: 'click', target: makeTarget() },
         { articleOpenMode: 'tab' },
       ),
-    ).toEqual({ action: 'open-new-tab', writeQueue: false });
+    ).toEqual({
+      action: 'open-new-tab',
+      writeQueue: false,
+      recordExternalOpen: true,
+    });
 
     expect(
       resolveCardBodyClickAction(
         { button: 0, shiftKey: true, type: 'click', target: makeTarget() },
         { articleOpenMode: 'archive' },
       ),
-    ).toEqual({ action: 'open-new-tab', writeQueue: true });
+    ).toEqual({
+      action: 'open-new-tab',
+      writeQueue: true,
+      recordExternalOpen: false,
+    });
 
     expect(
       resolveCardBodyClickAction(
         { button: 1, type: 'auxclick', target: makeTarget() },
-        { articleOpenMode: 'app' },
+        { articleOpenMode: 'tab' },
       ),
-    ).toEqual({ action: 'open-new-tab', writeQueue: true });
+    ).toEqual({
+      action: 'open-new-tab',
+      writeQueue: false,
+      recordExternalOpen: true,
+    });
 
-    // Right-click auxclick and Alt-only click are ignored.
+    // Right-click auxclick and Alt clicks (with or without other modifiers) are ignored.
     expect(
       resolveCardBodyClickAction({
         button: 2,
@@ -220,10 +237,94 @@ describe('selection-aware and modified card body clicks', () => {
       resolveCardBodyClickAction({
         button: 0,
         altKey: true,
+        metaKey: true,
         type: 'click',
         target: makeTarget(),
       }),
     ).toEqual({ action: 'ignore' });
+  });
+
+  it('resolves card link modified and middle clicks so tab mode records external open while app/archive writes queue', () => {
+    expect(
+      resolveCardLinkClickAction(
+        { button: 0, detail: 1, type: 'click' },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({ action: 'open-article' });
+
+    expect(
+      resolveCardLinkClickAction(
+        { button: 0, metaKey: true, detail: 1, type: 'click' },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({
+      action: 'allow-new-tab',
+      writeQueue: false,
+      recordExternalOpen: true,
+    });
+
+    expect(
+      resolveCardLinkClickAction(
+        { button: 1, detail: 1, type: 'auxclick' },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({
+      action: 'allow-new-tab',
+      writeQueue: false,
+      recordExternalOpen: true,
+    });
+
+    expect(
+      resolveCardLinkClickAction(
+        { button: 0, ctrlKey: true, detail: 1, type: 'click' },
+        { articleOpenMode: 'app' },
+      ),
+    ).toEqual({
+      action: 'allow-new-tab',
+      writeQueue: true,
+      recordExternalOpen: false,
+    });
+
+    // Pointer selection drag cancels link navigation, while keyboard Enter (detail === 0) opens.
+    const activeSelection = {
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => 'selected headline',
+    };
+    expect(
+      resolveCardLinkClickAction(
+        { button: 0, detail: 1, type: 'click' },
+        { selection: activeSelection },
+      ),
+    ).toEqual({ action: 'ignore', preventDefault: true });
+    expect(
+      resolveCardLinkClickAction(
+        { button: 0, detail: 0, type: 'click' },
+        { selection: activeSelection },
+      ),
+    ).toEqual({ action: 'open-article' });
+
+    // Right-click and Alt-click stay native without recording open or queue state.
+    expect(
+      resolveCardLinkClickAction(
+        { button: 2, type: 'auxclick' },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({ action: 'ignore', preventDefault: false });
+    expect(
+      resolveCardLinkClickAction(
+        { button: 0, altKey: true, type: 'click' },
+        { articleOpenMode: 'tab' },
+      ),
+    ).toEqual({ action: 'ignore', preventDefault: false });
+
+    // Swipe cooldown suppresses accidental link tap.
+    expect(
+      resolveCardLinkClickAction(
+        { button: 0, detail: 1, type: 'click' },
+        { now: 1100, lastSwipeTime: 1000, swipeCooldownMs: 300 },
+      ),
+    ).toEqual({ action: 'ignore', preventDefault: true });
   });
 
   it('prevents mousedown autoscroll only on middle-click outside card link', () => {

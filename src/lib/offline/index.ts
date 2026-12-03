@@ -13,6 +13,7 @@ export {
   reconcileCachedFeed,
 } from './store';
 export {
+  clearSupersededOfflineMutations,
   enqueueOfflineMutation,
   getOfflineSyncStatus,
   retryBlockedOfflineMutations,
@@ -24,6 +25,7 @@ export {
   buildOfflineDataEnvelope,
   matchesOfflineVisibility,
   parseStoredHideOnOpen,
+  supersedesMutationType,
 } from './state';
 export type {
   OfflineArticle,

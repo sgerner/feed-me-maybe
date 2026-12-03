@@ -761,7 +761,7 @@ function latestServerStateMutationMap(
         `SELECT article_id,
                 MAX(
                   MAX(
-                    CASE WHEN idempotency_key NOT LIKE 'offline:%' THEN created_at ELSE 0 END,
+                    CASE WHEN idempotency_key NOT LIKE 'offline:%' AND action != 'open' THEN created_at ELSE 0 END,
                     COALESCE(undone_at, 0)
                   )
                 ) AS latest
@@ -1270,7 +1270,11 @@ export function applyArticleState(
       const firstOpenChanges: StateChange[] = [];
       const repeatChangedIds: string[] = [];
       for (const change of output) {
-        if (!alreadyOpenedIds.has(change.articleId)) {
+        const eligibleForOpenSignal =
+          !change.before.hidden &&
+          !change.before.rejected &&
+          !change.before.thumbsDown;
+        if (eligibleForOpenSignal && !alreadyOpenedIds.has(change.articleId)) {
           alreadyOpenedIds.add(change.articleId);
           firstOpenArticleIds.add(change.articleId);
           firstOpenChanges.push(change);

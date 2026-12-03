@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   fetchWithCsrf: vi.fn(),
   addToast: vi.fn(),
   enqueueOfflineMutation: vi.fn(),
+  clearSupersededOfflineMutations: vi.fn(async () => []),
   applyMutationToCachedArticle: vi.fn(async () => undefined),
   cacheArticles: vi.fn(async () => undefined),
 }));
@@ -18,6 +19,7 @@ vi.mock('#lib/client/csrf.ts', () => ({ fetchWithCsrf: mocks.fetchWithCsrf }));
 vi.mock('#lib/stores/toast.svelte.ts', () => ({ addToast: mocks.addToast }));
 vi.mock('#lib/offline/index.ts', () => ({
   enqueueOfflineMutation: mocks.enqueueOfflineMutation,
+  clearSupersededOfflineMutations: mocks.clearSupersededOfflineMutations,
   applyMutationToCachedArticle: mocks.applyMutationToCachedArticle,
   cacheArticles: mocks.cacheArticles,
 }));
@@ -95,6 +97,11 @@ describe('shared client triage helper', () => {
 
     expect(result.mode).toBe('online');
     expect(result.operationId).toBe('op-1');
+    expect(mocks.clearSupersededOfflineMutations).toHaveBeenCalledWith(
+      'user-1',
+      'a-1',
+      'unread',
+    );
     expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
       'user-1',
       'a-1',

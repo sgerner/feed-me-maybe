@@ -54,6 +54,23 @@ export function hasExplicitStateFilter(rawQuery: string): boolean {
   );
 }
 
+export function streamIncludesHiddenOrRejectedSearch(
+  rawQuery: string,
+): boolean {
+  const tokens = tokenizeSearchInput(rawQuery);
+  return tokens.some((token) => {
+    if (isQuotedToken(token) || !EXPLICIT_STATE_TOKEN_PATTERN.test(token)) {
+      return false;
+    }
+    const states = token
+      .slice(3)
+      .toLowerCase()
+      .split(',')
+      .map((item) => item.trim());
+    return states.includes('hidden') || states.includes('rejected');
+  });
+}
+
 export function splitPrimaryStateFilter(rawQuery: string): {
   textQuery: string;
   primaryFilter: SearchStateFilter;
@@ -280,13 +297,15 @@ export function shouldRemoveOfflineUpdatedArticle(
     unreadOnly?: boolean;
     savedOnly?: boolean;
     feedbackMode?: 'standard' | 'boost';
+    allowHidden?: boolean;
   },
 ): boolean {
-  const isBoostReview = options.feedbackMode === 'boost';
+  const allowHidden =
+    Boolean(options.allowHidden) ||
+    Boolean(options.savedOnly) ||
+    options.feedbackMode === 'boost';
   return Boolean(
-    (!options.savedOnly &&
-      !isBoostReview &&
-      (updated.hidden || updated.thumbs_down)) ||
+    (!allowHidden && (updated.hidden || updated.thumbs_down)) ||
     (options.savedOnly && !updated.saved) ||
     (options.unreadOnly && !options.savedOnly && updated.read),
   );

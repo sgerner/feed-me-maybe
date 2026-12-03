@@ -7,7 +7,7 @@ import {
   replaceRecords,
   settleOutboxReplay,
 } from './db';
-import { mutationDedupeKey } from './state';
+import { mutationDedupeKey, supersedesMutationType } from './state';
 import {
   OFFLINE_CACHE_VERSION,
   OUTBOX_PROCESSING_LEASE_MS,
@@ -71,11 +71,22 @@ export function calculateRetryDelay(attempt: number): number {
 export function coalesceMutations(
   mutations: OfflineMutation[],
 ): OfflineMutation[] {
-  const latestByKey = new Map<string, OfflineMutation>();
-  for (const mutation of orderMutations(mutations)) {
-    latestByKey.set(mutation.dedupeKey, mutation);
+  const ordered = orderMutations(mutations);
+  const coalesced: OfflineMutation[] = [];
+  for (const mutation of ordered) {
+    for (let index = coalesced.length - 1; index >= 0; index -= 1) {
+      const prior = coalesced[index];
+      if (prior.articleId !== mutation.articleId) continue;
+      if (
+        prior.dedupeKey === mutation.dedupeKey ||
+        supersedesMutationType(mutation.type, prior.type)
+      ) {
+        coalesced.splice(index, 1);
+      }
+    }
+    coalesced.push(mutation);
   }
-  return orderMutations([...latestByKey.values()]);
+  return coalesced;
 }
 
 function isTransientResponse(response: ReplayResponse): boolean {
@@ -136,14 +147,10 @@ export async function replayMutationBatch(
     ),
   );
   const byId = new Map(recovered.map((mutation) => [mutation.id, mutation]));
-  const ready = recovered
-    .filter(
-      (mutation) =>
-        mutation.state === 'pending' && mutation.nextAttemptAt <= currentTime,
-    )
-    .slice(0, options.maxMutations ?? Number.POSITIVE_INFINITY);
+  const maxMutations = options.maxMutations ?? Number.POSITIVE_INFINITY;
 
   const removedIds: string[] = [];
+  let processed = 0;
   let synced = 0;
   let retried = 0;
   let blocked = 0;
@@ -151,7 +158,21 @@ export async function replayMutationBatch(
   let stopped = false;
   let lastError: string | null = null;
 
-  for (const mutation of ready) {
+  for (const mutation of recovered) {
+    if (processed >= maxMutations) {
+      break;
+    }
+    if (mutation.state === 'blocked' || mutation.state === 'conflict') {
+      continue;
+    }
+    if (
+      mutation.state === 'processing' ||
+      mutation.nextAttemptAt > currentTime
+    ) {
+      stopped = true;
+      break;
+    }
+    processed += 1;
     byId.set(mutation.id, {
       ...mutation,
       state: 'processing',
@@ -332,15 +353,40 @@ function buildMutation(
   };
 }
 
-let enqueueQueue: Promise<void> = Promise.resolve();
+const outboxQueues = new Map<string, Promise<void>>();
 
-function serializeEnqueue<T>(operation: () => Promise<T>): Promise<T> {
-  const result = enqueueQueue.then(operation, operation);
-  enqueueQueue = result.then(
+function serializeOutboxScope<T>(
+  scope: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previous = outboxQueues.get(scope) ?? Promise.resolve();
+  const result = previous.then(operation, operation);
+  const tail = result.then(
     () => undefined,
     () => undefined,
   );
+  outboxQueues.set(scope, tail);
+  void tail.finally(() => {
+    if (outboxQueues.get(scope) === tail) {
+      outboxQueues.delete(scope);
+    }
+  });
   return result;
+}
+
+function withOutboxLock<T>(
+  scope: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  return serializeOutboxScope(scope, () => {
+    if (typeof navigator !== 'undefined' && navigator.locks) {
+      return navigator.locks.request(
+        `feed-me-maybe-outbox:${scope}`,
+        operation,
+      );
+    }
+    return operation();
+  });
 }
 
 async function getScopedMutations(scope: string): Promise<OfflineMutation[]> {
@@ -383,7 +429,8 @@ export async function enqueueOfflineMutation(
     articleSnapshot?: OfflineArticle;
   },
 ): Promise<OfflineMutation> {
-  return serializeEnqueue(async () => {
+  const normalizedScope = normalizeOfflineScope(userScope);
+  return withOutboxLock(normalizedScope, async () => {
     const scope = await activateOfflineUser(userScope);
     const articleId = input.articleId.trim();
     if (!articleId) throw new Error('An article id is required');
@@ -426,6 +473,37 @@ export async function enqueueOfflineMutation(
   });
 }
 
+export async function clearSupersededOfflineMutations(
+  userScope: string,
+  articleId: string,
+  incomingType: OfflineMutationType,
+): Promise<string[]> {
+  const scope = normalizeOfflineScope(userScope);
+  const normalizedArticleId = articleId.trim();
+  if (!normalizedArticleId) return [];
+
+  return withOutboxLock(scope, async () => {
+    const existing = await getScopedMutations(scope);
+    const incomingDedupeKey = mutationDedupeKey(
+      normalizedArticleId,
+      incomingType,
+    );
+    const removedIds = existing
+      .filter(
+        (mutation) =>
+          mutation.articleId === normalizedArticleId &&
+          mutation.state !== 'processing' &&
+          (mutation.dedupeKey === incomingDedupeKey ||
+            supersedesMutationType(incomingType, mutation.type)),
+      )
+      .map((mutation) => mutation.id);
+    if (removedIds.length > 0) {
+      await settleOutboxReplay([], removedIds);
+    }
+    return removedIds;
+  });
+}
+
 export async function getOfflineMutations(
   userScope: string,
 ): Promise<OfflineMutation[]> {
@@ -443,11 +521,7 @@ export async function replayOfflineMutations(
   } = {},
 ): Promise<OfflineReplayResult> {
   const scope = normalizeOfflineScope(userScope);
-  const replay = () => replayScopedMutations(scope, options);
-  if (typeof navigator !== 'undefined' && navigator.locks) {
-    return navigator.locks.request(`feed-me-maybe-outbox:${scope}`, replay);
-  }
-  return replay();
+  return withOutboxLock(scope, () => replayScopedMutations(scope, options));
 }
 
 async function replayScopedMutations(
@@ -531,13 +605,16 @@ export async function retryBlockedOfflineMutations(
 ): Promise<OfflineReplayResult> {
   const scope = normalizeOfflineScope(userScope);
   const now = options.now ?? Date.now();
-  const mutations = await getOfflineMutations(scope);
-  const blocked = mutations.filter(
-    (mutation) => mutation.state === 'blocked' || mutation.state === 'conflict',
-  );
-  const requeued = requeueBlockedMutations(blocked, now);
-  await putRecords('outbox', requeued);
-  return replayOfflineMutations(scope, { ...options, now });
+  return withOutboxLock(scope, async () => {
+    const mutations = await getOfflineMutations(scope);
+    const blocked = mutations.filter(
+      (mutation) =>
+        mutation.state === 'blocked' || mutation.state === 'conflict',
+    );
+    const requeued = requeueBlockedMutations(blocked, now);
+    await putRecords('outbox', requeued);
+    return replayScopedMutations(scope, { ...options, now });
+  });
 }
 
 export async function getOfflineSyncStatus(
