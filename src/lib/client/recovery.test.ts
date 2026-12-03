@@ -3,10 +3,15 @@ import {
   buildRecoveryUrlSearch,
   describeRecoveryEmptyState,
   effectiveHideReason,
+  mapCachedToRecoveryArticle,
+  matchesOfflineRecoveryQuery,
   parseRecoveryUrlFilters,
   projectOfflineRecovery,
   toOfflineCacheArticle,
+  type RecoveryArticle,
 } from './recovery';
+import { resolveOfflineHideReason } from '#lib/offline/index.ts';
+import { searchCachedArticles } from '#lib/search-query.ts';
 import type { OfflineArticle } from '#lib/offline/types.ts';
 
 describe('recovery client helpers', () => {
@@ -56,6 +61,113 @@ describe('recovery client helpers', () => {
         appliedQuery: 'category:Tech',
       }),
     ).toBe('?reason=preference_model&feedId=feed-alpha&q=category%3ATech');
+  });
+
+  it('shares hide-reason classification between live RecoveryArticle items and offline cached items', () => {
+    const cases: Array<{
+      live: RecoveryArticle;
+      offline: OfflineArticle;
+      expected:
+        'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open';
+    }> = [
+      {
+        live: {
+          id: 'r-pref',
+          title: 'Auto Hidden',
+          url: 'https://example.com/1',
+          feedTitle: 'Alpha',
+          read: false,
+          saved: false,
+          hidden: true,
+          rejected: false,
+          thumbsDown: false,
+          hideReason: 'preference_model',
+        },
+        offline: {
+          id: 'r-pref',
+          title: 'Auto Hidden',
+          url: 'https://example.com/1',
+          hidden: true,
+          hide_reason: 'preference_model',
+        },
+        expected: 'preference_model',
+      },
+      {
+        live: {
+          id: 'r-manual-fallback',
+          title: 'Manual Fallback',
+          url: 'https://example.com/2',
+          feedTitle: 'Alpha',
+          read: false,
+          saved: false,
+          hidden: true,
+          rejected: false,
+          thumbsDown: false,
+        },
+        offline: {
+          id: 'r-manual-fallback',
+          title: 'Manual Fallback',
+          url: 'https://example.com/2',
+          hidden: true,
+        },
+        expected: 'manual_hide',
+      },
+      {
+        live: {
+          id: 'r-standalone-rejected',
+          title: 'Standalone Rejected',
+          url: 'https://example.com/3',
+          feedTitle: 'Alpha',
+          read: false,
+          saved: false,
+          hidden: false,
+          rejected: true,
+          thumbsDown: false,
+          hideReason: 'preference_model',
+        },
+        offline: {
+          id: 'r-standalone-rejected',
+          title: 'Standalone Rejected',
+          url: 'https://example.com/3',
+          hidden: false,
+          rejected: true,
+          thumbs_down: false,
+          hide_reason: 'preference_model',
+        },
+        expected: 'rejected',
+      },
+      {
+        live: {
+          id: 'r-hide-on-open',
+          title: 'Hidden On Open',
+          url: 'https://example.com/4',
+          feedTitle: 'Alpha',
+          read: true,
+          saved: false,
+          hidden: true,
+          rejected: false,
+          thumbsDown: false,
+          hideReason: 'hide_on_open',
+        },
+        offline: {
+          id: 'r-hide-on-open',
+          title: 'Hidden On Open',
+          url: 'https://example.com/4',
+          read: true,
+          hidden: true,
+          hide_reason: 'hide_on_open',
+        },
+        expected: 'hide_on_open',
+      },
+    ];
+
+    for (const { live, offline, expected } of cases) {
+      expect(effectiveHideReason(live)).toBe(expected);
+      expect(resolveOfflineHideReason(offline)).toBe(expected);
+      expect(resolveOfflineHideReason(toOfflineCacheArticle(live))).toBe(
+        expected,
+      );
+    }
   });
 
   it('explains hidden-on-open-only feeds under Actionable and preserves Load more context on refill errors', () => {
@@ -290,5 +402,219 @@ describe('recovery client helpers', () => {
     expect(matchedAccentedQuery.articles.map((a) => a.id)).toEqual([
       'newer-state-older-cache',
     ]);
+
+    // Whole-word matching prevents substring false positives/negatives, ignores <script>, and prevents cross-field phrases
+    const edgeCases: Array<OfflineArticle & { updatedAt: number }> = [
+      {
+        id: 'edge-1',
+        url: 'https://gamma.example/edge-1',
+        title: 'Category theory overview',
+        author: 'Ada Lovelace',
+        feed_id: 'feed-gamma',
+        summary:
+          '<script>window.secretToken = "hiddenword";</script><p> latency&mdash;budget notes </p>',
+        hidden: true,
+        hide_reason: 'manual_hide',
+        state_changed_at: 5_000,
+        updatedAt: 5_000,
+      },
+    ];
+
+    expect(
+      projectOfflineRecovery(edgeCases, {
+        reason: 'actionable',
+        feedId: '',
+        appliedQuery: 'cat',
+      }).articles,
+    ).toHaveLength(0);
+    expect(
+      projectOfflineRecovery(edgeCases, {
+        reason: 'actionable',
+        feedId: '',
+        appliedQuery: '-cat category',
+      }).articles.map((a) => a.id),
+    ).toEqual(['edge-1']);
+    expect(
+      projectOfflineRecovery(edgeCases, {
+        reason: 'actionable',
+        feedId: '',
+        appliedQuery: 'hiddenword',
+      }).articles,
+    ).toHaveLength(0);
+    expect(
+      projectOfflineRecovery(edgeCases, {
+        reason: 'actionable',
+        feedId: '',
+        appliedQuery: '"latency budget"',
+      }).articles.map((a) => a.id),
+    ).toEqual(['edge-1']);
+    expect(
+      projectOfflineRecovery(edgeCases, {
+        reason: 'actionable',
+        feedId: '',
+        appliedQuery: '"overview Ada"',
+      }).articles,
+    ).toHaveLength(0);
+  });
+
+  it('matches #211 searchCachedArticles on null timestamps, untitled feeds, standalone rejected items, and modal query updates', () => {
+    const cached: Array<OfflineArticle & { updatedAt: number }> = [
+      {
+        id: 'untitled-null-date',
+        url: 'https://untitled.example/1',
+        title: 'Kernel scheduler notes',
+        feed_id: 'feed-untitled',
+        feed_title: '',
+        published_at: null,
+        fetched_at: null,
+        read: false,
+        saved: false,
+        hidden: true,
+        hide_reason: 'preference_model',
+        state_changed_at: Date.parse('2026-01-10T00:00:00Z'),
+        updatedAt: Date.parse('2026-01-10T00:00:00Z'),
+      },
+      {
+        id: 'standalone-rejected-dated',
+        url: 'https://alpha.example/2',
+        title: 'Async io_uring benchmarks',
+        feed_id: 'feed-alpha',
+        feed_title: 'Alpha Kernel',
+        published_at: Date.parse('2026-05-01T00:00:00Z'),
+        fetched_at: Date.parse('2026-05-01T00:00:00Z'),
+        read: false,
+        saved: false,
+        hidden: false,
+        rejected: true,
+        thumbs_down: false,
+        hide_reason: 'rejected',
+        state_changed_at: Date.parse('2026-05-02T00:00:00Z'),
+        updatedAt: Date.parse('2026-05-02T00:00:00Z'),
+      },
+    ];
+    const feeds = [
+      {
+        id: 'feed-untitled',
+        title: '',
+        category: 'Kernel',
+        url: 'https://untitled.example/rss.xml',
+        enabled: true,
+      },
+      {
+        id: 'feed-alpha',
+        title: 'Alpha Kernel',
+        category: 'Kernel',
+        url: 'https://alpha.example/rss.xml',
+        enabled: true,
+      },
+    ];
+
+    // Untitled feed renders 'Unknown source' in UI but NEVER falsely matches q=Unknown or feed:unknown
+    const allProjected = projectOfflineRecovery(
+      cached,
+      { reason: 'all', feedId: '', appliedQuery: '' },
+      [],
+      feeds,
+    );
+    expect(
+      allProjected.articles.find((item) => item.id === 'untitled-null-date')
+        ?.feedTitle,
+    ).toBe('Unknown source');
+    expect(
+      projectOfflineRecovery(
+        cached,
+        { reason: 'all', feedId: '', appliedQuery: 'Unknown' },
+        [],
+        feeds,
+      ).articles,
+    ).toEqual([]);
+    expect(
+      projectOfflineRecovery(
+        cached,
+        { reason: 'all', feedId: '', appliedQuery: 'feed:unknown' },
+        [],
+        feeds,
+      ).articles,
+    ).toEqual([]);
+
+    // Null published_at/fetched_at never falsely matches before: even when state_changed_at is in the past
+    for (const q of [
+      'before:2026-06-01',
+      'after:2026-04-01',
+      'is:rejected',
+      'is:hidden',
+      'category:Kernel is:unread',
+    ]) {
+      const recoveryIds = projectOfflineRecovery(
+        cached,
+        { reason: 'all', feedId: '', appliedQuery: q },
+        [],
+        feeds,
+      ).articles.map((item) => item.id);
+      const searchIds = searchCachedArticles(cached, {
+        query: q,
+        sort: 'recent',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((item) => item.id);
+      expect(new Set(recoveryIds), `parity for ${q}`).toEqual(
+        new Set(searchIds),
+      );
+    }
+
+    // Modal update helper uses the same #211 evaluator
+    const mapped = mapCachedToRecoveryArticle(
+      { ...cached[0], read: true },
+      new Map(feeds.map((f) => [f.id, f])),
+    );
+    expect(
+      matchesOfflineRecoveryQuery(
+        mapped,
+        { feedId: '', appliedQuery: 'category:Kernel is:unread' },
+        feeds,
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineRecoveryQuery(
+        mapped,
+        { feedId: 'feed-untitled', appliedQuery: 'category:Kernel is:read' },
+        feeds,
+      ),
+    ).toBe(true);
+
+    // #163 structured operators (domain:, -feed:, title:, last-state-wins is:, and unsupported is: error reporting)
+    for (const q of [
+      'domain:alpha.example',
+      '-domain:alpha.example',
+      '-feed:"Alpha Kernel"',
+      'title:scheduler',
+      'is:read,unread',
+      '-is:unread',
+    ]) {
+      const recoveryIds = projectOfflineRecovery(
+        cached,
+        { reason: 'all', feedId: '', appliedQuery: q },
+        [],
+        feeds,
+      ).articles.map((item) => item.id);
+      const searchIds = searchCachedArticles(cached, {
+        query: q,
+        sort: 'recent',
+        feeds,
+        constrainToVisibleStream: false,
+      }).articles.map((item) => item.id);
+      expect(new Set(recoveryIds), `#163 parity for ${q}`).toEqual(
+        new Set(searchIds),
+      );
+    }
+
+    const unsupportedState = projectOfflineRecovery(
+      cached,
+      { reason: 'all', feedId: '', appliedQuery: 'is:starred' },
+      [],
+      feeds,
+    );
+    expect(unsupportedState.articles).toEqual([]);
+    expect(unsupportedState.errorMessage).toBe('Unsupported is:starred filter');
   });
 });
