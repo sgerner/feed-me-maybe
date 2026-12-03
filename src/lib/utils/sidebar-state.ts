@@ -1,3 +1,4 @@
+import { normalizeCategory } from '#lib/category.ts';
 import { renameCategoryInSearchQuery } from '#lib/search-query.ts';
 
 export type ArticleStreamSort = 'ranked' | 'newest' | 'oldest';
@@ -99,7 +100,7 @@ function normalizeCategoryList(categories: Iterable<string>): string[] {
   const unique = new Set<string>();
   for (const entry of categories) {
     if (typeof entry !== 'string') continue;
-    const trimmed = entry.trim();
+    const trimmed = normalizeCategory(entry);
     if (trimmed) unique.add(trimmed);
   }
   return Array.from(unique).sort((a, b) => a.localeCompare(b));
@@ -155,7 +156,7 @@ export function toggleSidebarCategoryOpen(
   category: string,
   open: boolean,
 ): string[] {
-  const trimmed = category.trim();
+  const trimmed = normalizeCategory(category);
   if (!trimmed) return getOpenSidebarCategories();
   const next = new Set(getOpenSidebarCategories());
   if (open) {
@@ -170,8 +171,8 @@ export function renameSidebarCategory(
   previousCategory: string,
   nextCategory: string,
 ): string[] {
-  const prevTrimmed = previousCategory.trim();
-  const nextTrimmed = nextCategory.trim();
+  const prevTrimmed = normalizeCategory(previousCategory);
+  const nextTrimmed = normalizeCategory(nextCategory);
   const current = getOpenSidebarCategories();
   if (!prevTrimmed || !current.includes(prevTrimmed)) return current;
   const updated = current.filter((item) => item !== prevTrimmed);
@@ -223,7 +224,7 @@ export function filterSidebarFeedGroups<T extends SidebarFeedItem>(
     if (unreadOnly && unread <= 0) {
       continue;
     }
-    const category = feed.category?.trim() || '';
+    const category = normalizeCategory(feed.category);
     const list = grouped[category] || (grouped[category] = []);
     list.push(feed);
     visibleFeedCount += 1;
@@ -252,7 +253,7 @@ export function resolveAutoExpandedSidebarTargets(
   expandBrowse: boolean;
   expandCategory: string | null;
 } {
-  const categoryParam = searchParams.get('category')?.trim() || '';
+  const categoryParam = normalizeCategory(searchParams.get('category'));
   if (categoryParam) {
     return {
       expandBrowse: true,
@@ -270,7 +271,7 @@ export function resolveAutoExpandedSidebarTargets(
     }
     if (feedId) {
       const matched = feeds.find((feed) => feed.id === feedId);
-      const feedCategory = matched?.category?.trim() || '';
+      const feedCategory = normalizeCategory(matched?.category);
       return {
         expandBrowse: true,
         expandCategory: feedCategory || null,
@@ -320,7 +321,7 @@ export function buildCategoryStreamHref(
   sort: ArticleStreamSort = 'ranked',
 ): string {
   const params = new URLSearchParams();
-  const trimmed = category.trim();
+  const trimmed = normalizeCategory(category);
   if (trimmed) {
     params.set('category', trimmed);
   }
@@ -334,7 +335,7 @@ export function buildCategoryStreamHref(
 
 export function getUnreadToggleHref(url: UrlLike): string | null {
   if (url.pathname === '/' || url.pathname === '/inbox') {
-    const category = url.searchParams.get('category')?.trim() || '';
+    const category = normalizeCategory(url.searchParams.get('category'));
     const sort = getActiveArticleSort(url);
     return buildCategoryStreamHref(category, url.pathname !== '/inbox', sort);
   }
@@ -355,7 +356,7 @@ export function getUnreadToggleHref(url: UrlLike): string | null {
 }
 
 export function buildCategorySearchUnreadHref(category: string): string {
-  const trimmed = category.trim();
+  const trimmed = normalizeCategory(category);
   if (!trimmed) {
     return '/search?q=is%3Aunread';
   }
@@ -417,31 +418,37 @@ export function applyFeedStateMutationToFeeds<
   }
 
   if (mutation.type === 'rename_category') {
-    const fromTrimmed = mutation.category.trim();
-    const toTrimmed = mutation.nextCategory.trim();
+    const fromTrimmed = normalizeCategory(mutation.category);
+    const toTrimmed = normalizeCategory(mutation.nextCategory);
+    if (mutation.feedIds !== undefined && mutation.feedIds.length === 0) {
+      return [...feeds];
+    }
     const idSet = mutation.feedIds?.length ? new Set(mutation.feedIds) : null;
     return feeds.map((feed) => {
       const matches =
         (idSet !== null && idSet.has(feed.id)) ||
-        (feed.category?.trim() || '') === fromTrimmed;
+        normalizeCategory(feed.category) === fromTrimmed;
       return matches ? { ...feed, category: toTrimmed } : feed;
     });
   }
 
   if (mutation.type === 'clear_category') {
-    const fromTrimmed = mutation.category.trim();
+    const fromTrimmed = normalizeCategory(mutation.category);
+    if (mutation.feedIds !== undefined && mutation.feedIds.length === 0) {
+      return [...feeds];
+    }
     const idSet = mutation.feedIds?.length ? new Set(mutation.feedIds) : null;
     return feeds.map((feed) => {
       const matches =
         (idSet !== null && idSet.has(feed.id)) ||
-        (feed.category?.trim() || '') === fromTrimmed;
+        normalizeCategory(feed.category) === fromTrimmed;
       return matches ? { ...feed, category: '' } : feed;
     });
   }
 
   if (mutation.type === 'set_category') {
     const idSet = new Set(mutation.feedIds);
-    const toTrimmed = mutation.category.trim();
+    const toTrimmed = normalizeCategory(mutation.category);
     return feeds.map((feed) =>
       idSet.has(feed.id) ? { ...feed, category: toTrimmed } : feed,
     );
@@ -467,7 +474,7 @@ export function applyFeedStateMutationToFeeds<
       ...feed,
       ...(mutation.title !== undefined ? { title: mutation.title } : {}),
       ...(mutation.category !== undefined
-        ? { category: mutation.category?.trim() ?? '' }
+        ? { category: normalizeCategory(mutation.category) }
         : {}),
       ...(mutation.enabled !== undefined ? { enabled: mutation.enabled } : {}),
     };
@@ -480,19 +487,21 @@ export function applyFeedStateMutationToCategories(
 ): string[] | undefined {
   if (categories === undefined) return undefined;
   const set = new Set(
-    categories.map((entry) => entry.trim()).filter((entry) => entry.length > 0),
+    categories
+      .map((entry) => normalizeCategory(entry))
+      .filter((entry) => entry.length > 0),
   );
   if (mutation.type === 'rename_category') {
-    set.delete(mutation.category.trim());
-    const nextTrimmed = mutation.nextCategory.trim();
+    set.delete(normalizeCategory(mutation.category));
+    const nextTrimmed = normalizeCategory(mutation.nextCategory);
     if (nextTrimmed) set.add(nextTrimmed);
   } else if (mutation.type === 'clear_category') {
-    set.delete(mutation.category.trim());
+    set.delete(normalizeCategory(mutation.category));
   } else if (mutation.type === 'set_category') {
-    const nextTrimmed = mutation.category.trim();
+    const nextTrimmed = normalizeCategory(mutation.category);
     if (nextTrimmed) set.add(nextTrimmed);
   } else if (mutation.type === 'update_feed' && mutation.category) {
-    const nextTrimmed = mutation.category.trim();
+    const nextTrimmed = normalizeCategory(mutation.category);
     if (nextTrimmed) set.add(nextTrimmed);
   }
   return Array.from(set).sort((a, b) => a.localeCompare(b));

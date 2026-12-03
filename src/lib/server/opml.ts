@@ -1,4 +1,5 @@
 import { DOMParser } from 'linkedom';
+import { normalizeCategory } from '#lib/category.ts';
 import { validateCssSelector } from './archive';
 import { getDb } from './db';
 import { isRedditUrl, normalizeRedditUrl } from './sources/reddit';
@@ -123,7 +124,7 @@ export function exportOpml(): string {
   const uncategorized: OpmlExportFeedRow[] = [];
 
   for (const feed of feeds) {
-    const category = feed.category?.trim() || '';
+    const category = normalizeCategory(feed.category);
     if (category) {
       let catFeeds = categorized.get(category);
       if (!catFeeds) {
@@ -196,10 +197,14 @@ export function parseOpml(xml: string): OpmlOutline[] {
       const xmlUrl = getAttr(child, 'xmlUrl');
       const text = getAttr(child, 'text') || getAttr(child, 'title');
       const explicitCategory = getAttr(child, 'category');
-      const category =
+      const normalizedExplicit =
         explicitCategory !== undefined
-          ? explicitCategory.trim() !== ''
-            ? explicitCategory.trim()
+          ? normalizeCategory(explicitCategory)
+          : undefined;
+      const category =
+        normalizedExplicit !== undefined
+          ? normalizedExplicit !== ''
+            ? normalizedExplicit
             : (inheritedCategory ?? '')
           : inheritedCategory;
       if (xmlUrl) {
@@ -235,7 +240,8 @@ export function parseOpml(xml: string): OpmlOutline[] {
         });
       }
 
-      const nextInherited = text?.trim() ? text.trim() : inheritedCategory;
+      const normalizedFolder = normalizeCategory(text);
+      const nextInherited = normalizedFolder || inheritedCategory;
       visit(child, nextInherited);
     }
   }
@@ -378,7 +384,7 @@ export function importOpml(xml: string): {
             const existingCategory = existing.category ?? '';
             const nextCategory =
               outline.category !== undefined
-                ? outline.category.trim()
+                ? normalizeCategory(outline.category)
                 : isFullFmmOutline
                   ? ''
                   : existingCategory;
@@ -598,7 +604,7 @@ export function importOpml(xml: string): {
             outline.description || '',
             safeHttpUrl(outline.htmlUrl) || '',
             safeHttpUrl(outline.fmmIconUrl) || '',
-            outline.category?.trim() || '',
+            normalizeCategory(outline.category),
             redditSource ? 'reddit' : 'rss',
             redditSource
               ? serializeRedditSourceMetadata(redditSource, feedUrl)

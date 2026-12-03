@@ -1,3 +1,4 @@
+import { normalizeCategory } from '#lib/category.ts';
 import { buildPinnedSearchHref } from '#lib/search-query.ts';
 import {
   buildCategoryStreamHref,
@@ -126,13 +127,13 @@ export function buildQuickJumpItems(options: {
     { feedCount: number; unreadCount: number }
   >();
   for (const rawCategory of feedCategories) {
-    const trimmed = rawCategory?.trim() || '';
+    const trimmed = normalizeCategory(rawCategory);
     if (trimmed && !categoryStats.has(trimmed)) {
       categoryStats.set(trimmed, { feedCount: 0, unreadCount: 0 });
     }
   }
   for (const feed of feeds) {
-    const category = feed.category?.trim() || '';
+    const category = normalizeCategory(feed.category);
     if (!category) continue;
     const stats = categoryStats.get(category) ?? {
       feedCount: 0,
@@ -188,7 +189,7 @@ export function buildQuickJumpItems(options: {
     )
     .map((feed) => {
       const title = feed.title?.trim() || 'Untitled';
-      const category = feed.category?.trim() || '';
+      const category = normalizeCategory(feed.category);
       const unread = Math.max(0, Number(feed.unread_count || 0));
       return {
         id: `feed:${feed.id}`,

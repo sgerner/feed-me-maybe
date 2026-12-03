@@ -352,7 +352,7 @@ function buildQueryParts(
   }
   if (filters.category) {
     where.push(
-      "(LOWER(TRIM(COALESCE(f.category, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(a.categories, '')) LIKE '%' || LOWER(TRIM(?)) || '%')",
+      "(lower_category(COALESCE(f.category, '')) = lower_category(?) OR LOWER(COALESCE(a.categories, '')) LIKE '%' || lower_category(?) || '%')",
     );
     params.push(filters.category, filters.category);
   }

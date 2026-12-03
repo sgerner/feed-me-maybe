@@ -1,4 +1,5 @@
 import type { RequestHandler } from './$types';
+import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
 import { renameCategoryInSearchQuery } from '#lib/search-query.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -52,13 +53,14 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   if (action === 'rename_category' || action === 'clear_category') {
     const rawSource =
       typeof body.fromCategory === 'string' ? body.fromCategory : body.category;
-    if (typeof rawSource !== 'string' || !rawSource.trim()) {
+    const sourceCategory =
+      typeof rawSource === 'string' ? normalizeCategory(rawSource) : '';
+    if (!sourceCategory) {
       return Response.json(
         { error: 'category must be a non-empty string' },
         { status: 400 },
       );
     }
-    const sourceCategory = rawSource.trim();
 
     let targetCategory = '';
     if (action === 'rename_category') {
@@ -73,13 +75,14 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                   typeof body.category === 'string'
                 ? body.category
                 : null;
-      if (typeof rawTarget !== 'string' || !rawTarget.trim()) {
+      targetCategory =
+        typeof rawTarget === 'string' ? normalizeCategory(rawTarget) : '';
+      if (!targetCategory) {
         return Response.json(
           { error: 'nextCategory must be a non-empty string' },
           { status: 400 },
         );
       }
-      targetCategory = rawTarget.trim();
       if (targetCategory.length > MAX_CATEGORY_LENGTH) {
         return Response.json(
           {
@@ -95,7 +98,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         const matchedRows = db
           .prepare(
             `SELECT id FROM feeds
-             WHERE category IS NOT NULL AND TRIM(category) = ?
+             WHERE category IS NOT NULL AND normalize_category(category) = ?
              ORDER BY id ASC`,
           )
           .all(sourceCategory) as Array<{ id: string }>;
@@ -105,7 +108,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           .prepare(
             `UPDATE feeds
              SET category = ?, updated_at = ?
-             WHERE category IS NOT NULL AND TRIM(category) = ?`,
+             WHERE category IS NOT NULL AND normalize_category(category) = ?`,
           )
           .run(targetCategory, now, sourceCategory).changes;
 
@@ -120,12 +123,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
               .prepare(
                 `SELECT 1 FROM feeds
                  WHERE category IS NOT NULL
-                   AND TRIM(category) != ''
-                   AND LOWER(TRIM(category)) = LOWER(?)
-                   AND TRIM(category) != ?
+                   AND normalize_category(category) != ''
+                   AND lower_category(category) = ?
+                   AND normalize_category(category) != ?
                  LIMIT 1`,
               )
-              .get(sourceCategory, targetCategory),
+              .get(normalizeCategoryKey(sourceCategory), targetCategory),
           );
           const savedSearchRows = db
             .prepare('SELECT id, query FROM saved_searches')
@@ -211,7 +214,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
     nextCategory =
-      typeof body.category === 'string' ? body.category.trim() : '';
+      typeof body.category === 'string' ? normalizeCategory(body.category) : '';
   }
 
   const placeholders = feedIds.map(() => '?').join(', ');

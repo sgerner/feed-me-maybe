@@ -617,6 +617,9 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const svelteReactivityUrl = pathToFileURL(
       path.join(repoRoot, 'node_modules/svelte/src/reactivity/index-client.js'),
     ).href;
+    const categoryModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/category.ts'),
+    ).href;
     const focusModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus.ts'),
     ).href;
@@ -691,6 +694,10 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       .replace(
         /from\s+['"]\$app\/navigation['"]/g,
         `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
+        /from\s+['"]#lib\/category\.ts['"]/g,
+        `from ${JSON.stringify(categoryModuleUrl)}`,
       )
       .replace(
         /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
@@ -1760,5 +1767,124 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       'error',
     );
     expect(document.activeElement).toBe(ungroupBtn);
+  });
+
+  it('groups legacy feeds with non-ASCII whitespace under one category and accurately reports updated vs zero-row rename outcomes', async () => {
+    const renameSpy = vi.fn();
+    const removeSpy = vi.fn();
+    mocks.renameSidebarCategory = renameSpy;
+    mocks.removeSidebarCategory = removeSpy;
+
+    const target = mountFeedsPage(
+      sampleFeeds([
+        {
+          id: 'legacy-1',
+          url: 'https://legacy1.example.com/rss.xml',
+          title: 'Legacy One',
+          category: '\u00a0Legacy\u3000',
+          enabled: 1,
+        },
+        {
+          id: 'legacy-2',
+          url: 'https://legacy2.example.com/rss.xml',
+          title: 'Legacy Two',
+          category: '\u2003Legacy\u202f',
+          enabled: 0,
+        },
+      ]),
+    );
+
+    const renameBtn = document.getElementById(
+      'feed-group-rename-btn-Legacy',
+    ) as HTMLButtonElement;
+    expect(renameBtn).not.toBeNull();
+    renameBtn.focus();
+    renameBtn.click();
+    await flushUi();
+
+    const renameInput = document.getElementById(
+      'feed-group-rename-input-Legacy',
+    ) as HTMLInputElement;
+    setInputValue(renameInput, '\u00a0Curated\u3000');
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        success: true,
+        action: 'rename_category',
+        updated: 2,
+        category: 'Curated',
+        feedIds: ['legacy-1', 'legacy-2'],
+      }),
+    });
+    dispatchEnterSubmit(renameInput);
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/batch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'rename_category',
+          category: 'Legacy',
+          nextCategory: 'Curated',
+        }),
+      }),
+    );
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledWith(
+      'admin',
+      ['legacy-1', 'legacy-2'],
+      { type: 'update', category: 'Curated' },
+    );
+    expect(renameSpy).toHaveBeenCalledWith('Legacy', 'Curated');
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Renamed Legacy to Curated (2 feeds)',
+      'success',
+    );
+
+    // If a subsequent rename finds 0 matching rows on the server (e.g. modified in another tab),
+    // do not apply a false success toast or mutate sidebar/offline state.
+    mocks.syncOfflineFeedAction.mockClear();
+    renameSpy.mockClear();
+    mocks.addToast.mockClear();
+
+    const curatedRenameBtn = target.querySelector(
+      '#feed-group-rename-btn-Curated',
+    ) as HTMLButtonElement;
+    expect(
+      curatedRenameBtn,
+      Array.from(target.querySelectorAll('[id^="feed-group-"]'))
+        .map((el) => el.id)
+        .join(', '),
+    ).not.toBeNull();
+    curatedRenameBtn.click();
+    await flushUi();
+
+    const curatedInput = document.getElementById(
+      'feed-group-rename-input-Curated',
+    ) as HTMLInputElement;
+    setInputValue(curatedInput, 'Stale Target');
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        success: true,
+        action: 'rename_category',
+        updated: 0,
+        category: 'Stale Target',
+        feedIds: [],
+      }),
+    });
+    dispatchEnterSubmit(curatedInput);
+    await flushUi();
+
+    expect(mocks.syncOfflineFeedAction).not.toHaveBeenCalled();
+    expect(renameSpy).not.toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'No feeds found in Curated to rename.',
+      'info',
+    );
   });
 });

@@ -1,3 +1,5 @@
+import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
+
 export type SearchSort = 'relevance' | 'recent';
 
 export const SEARCH_STATE_FILTERS = [
@@ -217,7 +219,7 @@ export function isSavedSearchLoaded(
 export function formatCategorySearchToken(
   category: string | null | undefined,
 ): string {
-  const trimmed = category?.trim() || '';
+  const trimmed = normalizeCategory(category);
   if (!trimmed) return '';
   if (/[\s"]/.test(trimmed)) {
     return `category:"${trimmed.replace(/"/g, '""')}"`;
@@ -231,14 +233,14 @@ export function renameCategoryInSearchQuery(
   targetCategory: string,
   options: { caseInsensitive?: boolean } = {},
 ): string {
-  const fromTrimmed = sourceCategory.trim();
+  const fromTrimmed = normalizeCategory(sourceCategory);
   const toToken = formatCategorySearchToken(targetCategory);
   if (!fromTrimmed || !toToken || !rawQuery.trim()) {
     return rawQuery;
   }
   const caseInsensitive = options.caseInsensitive !== false;
   const fromNormalized = caseInsensitive
-    ? fromTrimmed.toLowerCase()
+    ? normalizeCategoryKey(fromTrimmed)
     : fromTrimmed;
 
   const tokens = tokenizeSearchInput(rawQuery);
@@ -247,10 +249,10 @@ export function renameCategoryInSearchQuery(
     if (isQuotedToken(token)) return token;
     const match = token.match(/^category\s*:(.*)$/i);
     if (!match) return token;
-    const value = unquoteSearchValue(match[1]).trim();
+    const value = normalizeCategory(unquoteSearchValue(match[1]));
     if (!value) return token;
     const matches = caseInsensitive
-      ? value.toLowerCase() === fromNormalized
+      ? normalizeCategoryKey(value) === fromNormalized
       : value === fromTrimmed;
     if (!matches) return token;
     changed = true;
@@ -272,7 +274,7 @@ export function extractCategorySearchFilter(rawQuery: string): {
     if (!isQuotedToken(token)) {
       const match = token.match(/^category\s*:(.*)$/i);
       if (match) {
-        const value = unquoteSearchValue(match[1]).trim();
+        const value = normalizeCategory(unquoteSearchValue(match[1]));
         if (value) {
           category = value;
           continue;

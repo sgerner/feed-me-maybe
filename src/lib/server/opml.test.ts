@@ -744,17 +744,17 @@ describe('parseOpml', () => {
 
     db.prepare(
       `INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at)
-       VALUES ('curated-folder-feed', ?, 'Curated Feed', '  Engineering  ', 1, ?, ?)`,
+       VALUES ('curated-folder-feed', ?, 'Curated Feed', '\u00a0Engineering\u3000', 1, ?, ?)`,
     ).run(feedUrl, now, now);
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
        VALUES ('curated-folder-art', 'curated-folder-feed', 'https://curated-folder.example/1', 'Folder Post', ?, ?, ?)`,
     ).run(now, now, now);
 
-    // Export trims whitespace around folder names so sidebar folders and OPML match
+    // Export trims non-ASCII whitespace around folder names so sidebar folders and OPML match
     const exported = exportOpml();
     expect(exported).toContain('<outline text="Engineering">');
-    expect(exported).not.toContain('<outline text="  Engineering  ">');
+    expect(exported).not.toContain('\u00a0Engineering\u3000');
 
     // Normalize stored category as atomic rename would
     db.prepare('UPDATE feeds SET category = ? WHERE id = ?').run(

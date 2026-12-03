@@ -1,3 +1,4 @@
+import { normalizeCategoryKey } from '#lib/category.ts';
 import type { OfflineArticle, OfflineMutationType } from './types';
 
 export type OfflineVisibilityFilter = 'visible' | 'hidden' | 'rejected';
@@ -24,17 +25,16 @@ export function matchesOfflineVisibility(
     typeof filterOrOptions === 'string'
       ? filterOrOptions
       : (filterOrOptions.filter ?? 'visible');
-  const category =
+  const categoryKey =
     typeof filterOrOptions === 'string'
       ? ''
-      : (filterOrOptions.category?.trim() ?? '');
+      : normalizeCategoryKey(filterOrOptions.category);
 
   if (article.cleared_at != null && article.saved !== true) return false;
   if (
-    category &&
+    categoryKey &&
     article.feed_category !== undefined &&
-    (article.feed_category?.trim() ?? '').toLowerCase() !==
-      category.toLowerCase()
+    normalizeCategoryKey(article.feed_category) !== categoryKey
   ) {
     return false;
   }

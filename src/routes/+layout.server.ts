@@ -80,9 +80,9 @@ export const load: LayoutServerLoad = async ({ locals, depends }) => {
   const categoryRows = db
     .prepare(
       `
-      SELECT DISTINCT TRIM(category) AS category
+      SELECT DISTINCT normalize_category(category) AS category
       FROM feeds
-      WHERE category IS NOT NULL AND TRIM(category) != ''
+      WHERE category IS NOT NULL AND normalize_category(category) != ''
       ORDER BY category COLLATE NOCASE ASC
     `,
     )

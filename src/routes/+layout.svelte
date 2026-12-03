@@ -112,7 +112,7 @@
     baseFeedsRef: unknown;
     pruneOnNextServerData: boolean;
   };
-  let pendingShellFeedMutations = $state<PendingShellFeedMutation[]>([]);
+  let pendingShellFeedMutations = $state.raw<PendingShellFeedMutation[]>([]);
   let lastServerFeedsRef: unknown = undefined;
 
   const baseShellFeeds = $derived(

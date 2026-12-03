@@ -568,6 +568,213 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(layoutAfterClear.feedCategories).toEqual(['AI']);
   });
 
+  it('normalizes legacy categories with non-ASCII whitespace identically across atomic rename, stream queries, and #263 OPML imports', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { exportOpml, importOpml } = await import('#lib/server/opml.ts');
+    const { createSavedSearch, listSavedSearches } =
+      await import('#lib/server/saved-searches.ts');
+    const { POST } = await import('./batch/+server');
+    const { load: layoutLoad } = await import('../../+layout.server');
+    const { load: homeLoad } = await import('../../+page.server');
+    const { load: inboxLoad } = await import('../../inbox/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    // Seed legacy feeds whose stored category has non-ASCII surrounding whitespace
+    // (U+00A0 NBSP, U+2003 EM SPACE, U+202F NARROW NBSP, U+3000 IDEOGRAPHIC SPACE)
+    // plus an internal NBSP that JavaScript .trim() preserves.
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, custom_title, enabled, category, created_at, updated_at)
+       VALUES ('legacy-active', 'https://legacy-active.example/rss.xml', 'Legacy Active', 1, 1, ?, ?, ?),
+              ('legacy-paused', 'https://legacy-paused.example/rss.xml', 'Legacy Paused', 1, 0, ?, ?, ?)`,
+    ).run(
+      '\u00a0Legacy\u00a0Ops\u3000',
+      now,
+      now,
+      '\u2003Legacy\u00a0Ops\u202f',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, read, hidden, rejected, fetched_at, created_at, updated_at)
+       VALUES ('art-legacy-active', 'legacy-active', 'https://legacy-active.example/1', 'Legacy Active Post', 0, 0, 0, ?, ?, ?),
+              ('art-legacy-paused', 'legacy-paused', 'https://legacy-paused.example/1', 'Legacy Paused Post', 0, 0, 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const legacySearch = createSavedSearch({
+      name: 'Legacy Ops Queue',
+      query: 'category:"Legacy\u00a0Ops" is:unread',
+      pinned: true,
+    });
+
+    // Before rename: +layout.server.ts, /?category=..., /inbox?category=..., and saved search unreadCount
+    // all normalize non-ASCII surrounding whitespace identically to JavaScript .trim().
+    const initialLayout = (await layoutLoad({
+      locals: { sessionId: 'session-1' },
+      depends: () => undefined,
+    } as never)) as {
+      feedCategories: string[];
+      pinnedSearches: Array<{ id: string; unreadCount: number }>;
+    };
+    expect(initialLayout.feedCategories).toEqual(['Legacy\u00a0Ops']);
+    expect(
+      initialLayout.pinnedSearches.find((item) => item.id === legacySearch.id)
+        ?.unreadCount,
+    ).toBe(1);
+
+    const encodedLegacyCategory = encodeURIComponent('Legacy\u00a0Ops');
+    const homeBeforeRename = (await homeLoad({
+      locals: { sessionId: 'session-1' },
+      url: new URL(`http://localhost/?category=${encodedLegacyCategory}`),
+    } as never)) as { articles: Array<{ id: string }> };
+    expect(homeBeforeRename.articles.map((row) => row.id)).toEqual([
+      'art-legacy-active',
+    ]);
+
+    const inboxBeforeRename = (await inboxLoad({
+      locals: { sessionId: 'session-1' },
+      url: new URL(`http://localhost/inbox?category=${encodedLegacyCategory}`),
+    } as never)) as { articles: Array<{ id: string }>; totalArticles: number };
+    expect(inboxBeforeRename.totalArticles).toBe(1);
+    expect(inboxBeforeRename.articles.map((row) => row.id)).toEqual([
+      'art-legacy-active',
+    ]);
+
+    // Rejects source/target strings containing ONLY non-ASCII whitespace
+    expect(
+      (
+        await POST(
+          requestEvent('POST', {
+            action: 'rename_category',
+            category: '\u00a0\u3000',
+            nextCategory: 'Systems',
+          }),
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await POST(
+          requestEvent('POST', {
+            action: 'rename_category',
+            category: 'Legacy\u00a0Ops',
+            nextCategory: '\u00a0\u2003\u3000',
+          }),
+        )
+      ).status,
+    ).toBe(400);
+
+    // Renaming a non-existent category accurately reports updated: 0 and feedIds: []
+    const missingRes = await POST(
+      requestEvent('POST', {
+        action: 'rename_category',
+        category: 'Missing Category',
+        nextCategory: 'Systems',
+      }),
+    );
+    expect(missingRes.status).toBe(200);
+    expect(await missingRes.json()).toEqual({
+      success: true,
+      action: 'rename_category',
+      updated: 0,
+      category: 'Systems',
+      feedIds: [],
+      updatedSavedSearches: 0,
+    });
+
+    // Atomic rename matches both legacy non-ASCII-padded rows, updates feeds + article_search + saved_searches,
+    // and reports the exact row and saved-search counts.
+    const targetCategory = 'Systems\u00a0&\u00a0Infra';
+    const renameRes = await POST(
+      requestEvent('POST', {
+        action: 'rename_category',
+        category: 'Legacy\u00a0Ops',
+        nextCategory: `\u00a0${targetCategory}\u3000`,
+      }),
+    );
+    expect(renameRes.status).toBe(200);
+    expect(await renameRes.json()).toEqual({
+      success: true,
+      action: 'rename_category',
+      updated: 2,
+      category: targetCategory,
+      feedIds: ['legacy-active', 'legacy-paused'],
+      updatedSavedSearches: 1,
+    });
+
+    expect(
+      db.prepare('SELECT id, category FROM feeds ORDER BY id ASC').all(),
+    ).toEqual([
+      { id: 'legacy-active', category: targetCategory },
+      { id: 'legacy-paused', category: targetCategory },
+    ]);
+    expect(
+      db
+        .prepare(
+          'SELECT article_id, category FROM article_search ORDER BY article_id ASC',
+        )
+        .all(),
+    ).toEqual([
+      { article_id: 'art-legacy-active', category: targetCategory },
+      { article_id: 'art-legacy-paused', category: targetCategory },
+    ]);
+
+    const updatedSearches = listSavedSearches();
+    expect(
+      updatedSearches.find((entry) => entry.id === legacySearch.id),
+    ).toMatchObject({
+      query: `category:"${targetCategory}" is:unread`,
+      unreadCount: 1,
+    });
+
+    // Verify the renamed category remains intact through #263 OPML imports:
+    // 1) Flat third-party OPML re-import without folder wrapper or category attribute
+    expect(
+      importOpml(
+        `<opml version="2.0"><body>
+          <outline text="External Active Label" xmlUrl="https://legacy-active.example/rss.xml"/>
+          <outline text="External Paused Label" xmlUrl="https://legacy-paused.example/rss.xml"/>
+        </body></opml>`,
+      ),
+    ).toEqual({ imported: 0, errors: [] });
+    expect(
+      db.prepare('SELECT id, category FROM feeds ORDER BY id ASC').all(),
+    ).toEqual([
+      { id: 'legacy-active', category: targetCategory },
+      { id: 'legacy-paused', category: targetCategory },
+    ]);
+
+    // 2) Full Feed Me Maybe OPML export -> import round-trip is a zero-write no-op
+    const exportedXml = exportOpml();
+    expect(exportedXml).toContain(
+      `<outline text="Systems\u00a0&amp;\u00a0Infra">`,
+    );
+    expect(importOpml(exportedXml)).toEqual({ imported: 0, errors: [] });
+    expect(
+      db.prepare('SELECT id, category FROM feeds ORDER BY id ASC').all(),
+    ).toEqual([
+      { id: 'legacy-active', category: targetCategory },
+      { id: 'legacy-paused', category: targetCategory },
+    ]);
+
+    // 3) External folder-wrapped OPML with surrounding non-ASCII whitespace normalizes identically
+    expect(
+      importOpml(
+        `<opml version="2.0"><body>
+          <outline text="&#160;Systems&#160;&amp;&#160;Infra&#12288;">
+            <outline text="External Active Label" xmlUrl="https://legacy-active.example/rss.xml"/>
+          </outline>
+        </body></opml>`,
+      ),
+    ).toEqual({ imported: 0, errors: [] });
+    expect(
+      db.prepare('SELECT id, category FROM feeds ORDER BY id ASC').all(),
+    ).toEqual([
+      { id: 'legacy-active', category: targetCategory },
+      { id: 'legacy-paused', category: targetCategory },
+    ]);
+  });
+
   it('queues a refresh successor on POST /api/feeds/[id]/refresh and wakes poller on force=false', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { POST: refreshOne } = await import('./[id]/refresh/+server');

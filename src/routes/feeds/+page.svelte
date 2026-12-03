@@ -3,6 +3,7 @@
   import { SvelteSet } from 'svelte/reactivity';
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
+  import { normalizeCategory } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { importOpmlWithToasts } from '#lib/feeds.ts';
   import {
@@ -79,7 +80,7 @@
     baseFeedsRef: Feed[];
     pruneOnNextServerData: boolean;
   };
-  let pendingFeedMutations = $state<PendingLocalFeedMutation[]>([]);
+  let pendingFeedMutations = $state.raw<PendingLocalFeedMutation[]>([]);
   let lastObservedServerFeeds: Feed[] | undefined = undefined;
 
   const openAddFeed = getContext<() => void>('openAddFeed');
@@ -185,7 +186,7 @@
       renamingGroupCategory &&
       groupActionPending !== renamingGroupCategory &&
       !effectiveFeeds.some(
-        (feed) => (feed.category?.trim() || '') === renamingGroupCategory,
+        (feed) => normalizeCategory(feed.category) === renamingGroupCategory,
       )
     ) {
       const renameInput = findElementById(
@@ -314,7 +315,7 @@
     Array.from(
       new Set(
         effectiveFeeds
-          .map((feed) => feed.category?.trim() || '')
+          .map((feed) => normalizeCategory(feed.category))
           .filter((value) => value.length > 0),
       ),
     ).sort((a, b) => a.localeCompare(b)),
@@ -334,7 +335,7 @@
   const groupedFeeds = $derived.by(() => {
     const groups: Record<string, Feed[]> = Object.create(null);
     for (const feed of filteredFeeds) {
-      const name = feed.category?.trim() || 'Unsorted';
+      const name = normalizeCategory(feed.category) || 'Unsorted';
       const group = groups[name] || (groups[name] = []);
       group.push(feed);
     }
@@ -344,7 +345,7 @@
   const totalCategoryCounts = $derived.by(() => {
     const counts: Record<string, number> = Object.create(null);
     for (const feed of effectiveFeeds) {
-      const name = feed.category?.trim() || 'Unsorted';
+      const name = normalizeCategory(feed.category) || 'Unsorted';
       counts[name] = (counts[name] || 0) + 1;
     }
     return counts;
@@ -456,7 +457,8 @@
           : null;
     const focusGuard = createFocusGuard(form ?? activeControl);
 
-    const nextCategory = renamingGroupValue.trim();
+    const sourceCategory = normalizeCategory(category);
+    const nextCategory = normalizeCategory(renamingGroupValue);
     if (!nextCategory) {
       addToast('Enter a category name, or use Ungroup to clear it.', 'error');
       await tick();
@@ -469,7 +471,7 @@
       ]);
       return;
     }
-    if (nextCategory === category) {
+    if (nextCategory === sourceCategory) {
       await cancelGroupRename();
       return;
     }
@@ -490,17 +492,18 @@
     }
 
     let renamed = false;
+    let closedNoop = false;
     groupActionPending = category;
     try {
       const fallbackFeedIds = effectiveFeeds
-        .filter((feed) => (feed.category?.trim() || '') === category)
+        .filter((feed) => normalizeCategory(feed.category) === sourceCategory)
         .map((feed) => feed.id);
       const res = await fetchWithCsrf('/api/feeds/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'rename_category',
-          category,
+          category: sourceCategory,
           nextCategory,
         }),
       });
@@ -508,38 +511,55 @@
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to rename category');
       }
+      const hasExplicitUpdated = typeof result?.updated === 'number';
       const affectedFeedIds = Array.isArray(result?.feedIds)
         ? result.feedIds.filter(
             (id: unknown): id is string => typeof id === 'string',
           )
-        : fallbackFeedIds;
-      const count = Number(result?.updated ?? affectedFeedIds.length);
-      const mutationId = beginLocalFeedMutation({
-        type: 'rename_category',
-        category,
-        nextCategory,
-        feedIds: affectedFeedIds,
-      });
-      await syncOfflineFeedAction(offlineScope(), affectedFeedIds, {
-        type: 'update',
-        category: nextCategory,
-      });
-      renameSidebarCategory(category, nextCategory);
-      addToast(
-        `Renamed ${category} to ${nextCategory} (${count} ${count === 1 ? 'feed' : 'feeds'})`,
-        'success',
-      );
-      renamingGroupCategory = null;
-      renamingGroupValue = '';
-      renamed = true;
-      let refreshSucceeded = false;
-      try {
-        await refreshAll();
-        refreshSucceeded = true;
-      } catch {
-        // Keep post-rename state and focus restoration if background refresh fails.
-      } finally {
-        finishLocalFeedMutation(mutationId, refreshSucceeded);
+        : hasExplicitUpdated && result.updated === 0
+          ? []
+          : fallbackFeedIds;
+      const count = hasExplicitUpdated
+        ? Number(result.updated)
+        : affectedFeedIds.length;
+      if (count === 0) {
+        renamingGroupCategory = null;
+        renamingGroupValue = '';
+        closedNoop = true;
+        addToast(`No feeds found in ${sourceCategory} to rename.`, 'info');
+        try {
+          await refreshAll();
+        } catch {
+          // Keep current view and focus restoration if background refresh fails.
+        }
+      } else {
+        const mutationId = beginLocalFeedMutation({
+          type: 'rename_category',
+          category: sourceCategory,
+          nextCategory,
+          feedIds: affectedFeedIds,
+        });
+        await syncOfflineFeedAction(offlineScope(), affectedFeedIds, {
+          type: 'update',
+          category: nextCategory,
+        });
+        renameSidebarCategory(sourceCategory, nextCategory);
+        addToast(
+          `Renamed ${sourceCategory} to ${nextCategory} (${count} ${count === 1 ? 'feed' : 'feeds'})`,
+          'success',
+        );
+        renamingGroupCategory = null;
+        renamingGroupValue = '';
+        renamed = true;
+        let refreshSucceeded = false;
+        try {
+          await refreshAll();
+          refreshSucceeded = true;
+        } catch {
+          // Keep post-rename state and focus restoration if background refresh fails.
+        } finally {
+          finishLocalFeedMutation(mutationId, refreshSucceeded);
+        }
       }
     } catch (error) {
       addToast(
@@ -559,6 +579,12 @@
       focusGuard.restore([
         () =>
           findElementById(`feed-group-rename-btn-${groupDomKey(nextCategory)}`),
+        () => feedsHeadingEl,
+        () => searchInputEl,
+      ]);
+    } else if (closedNoop) {
+      focusGuard.restore([
+        () => findElementById(`feed-group-rename-btn-${groupDomKey(category)}`),
         () => feedsHeadingEl,
         () => searchInputEl,
       ]);
@@ -598,57 +624,78 @@
       return;
     }
 
+    const sourceCategory = normalizeCategory(category);
     let ungrouped = false;
+    let closedNoop = false;
     groupActionPending = category;
     try {
       const fallbackFeedIds = effectiveFeeds
-        .filter((feed) => (feed.category?.trim() || '') === category)
+        .filter((feed) => normalizeCategory(feed.category) === sourceCategory)
         .map((feed) => feed.id);
       const res = await fetchWithCsrf('/api/feeds/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'clear_category',
-          category,
+          category: sourceCategory,
         }),
       });
       const result = await res.json().catch(() => null);
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to ungroup category');
       }
+      const hasExplicitUpdated = typeof result?.updated === 'number';
       const affectedFeedIds = Array.isArray(result?.feedIds)
         ? result.feedIds.filter(
             (id: unknown): id is string => typeof id === 'string',
           )
-        : fallbackFeedIds;
-      const count = Number(result?.updated ?? affectedFeedIds.length);
-      const mutationId = beginLocalFeedMutation({
-        type: 'clear_category',
-        category,
-        feedIds: affectedFeedIds,
-      });
-      await syncOfflineFeedAction(offlineScope(), affectedFeedIds, {
-        type: 'update',
-        category: '',
-      });
-      removeSidebarCategory(category);
-      if (renamingGroupCategory === category) {
-        renamingGroupCategory = null;
-        renamingGroupValue = '';
-      }
-      addToast(
-        `Ungrouped ${count} ${count === 1 ? 'feed' : 'feeds'} from ${category}`,
-        'success',
-      );
-      ungrouped = true;
-      let refreshSucceeded = false;
-      try {
-        await refreshAll();
-        refreshSucceeded = true;
-      } catch {
-        // Keep post-ungroup state and focus restoration if background refresh fails.
-      } finally {
-        finishLocalFeedMutation(mutationId, refreshSucceeded);
+        : hasExplicitUpdated && result.updated === 0
+          ? []
+          : fallbackFeedIds;
+      const count = hasExplicitUpdated
+        ? Number(result.updated)
+        : affectedFeedIds.length;
+      if (count === 0) {
+        if (renamingGroupCategory === category) {
+          renamingGroupCategory = null;
+          renamingGroupValue = '';
+        }
+        closedNoop = true;
+        addToast(`No feeds found in ${sourceCategory} to ungroup.`, 'info');
+        try {
+          await refreshAll();
+        } catch {
+          // Keep current view and focus restoration if background refresh fails.
+        }
+      } else {
+        const mutationId = beginLocalFeedMutation({
+          type: 'clear_category',
+          category: sourceCategory,
+          feedIds: affectedFeedIds,
+        });
+        await syncOfflineFeedAction(offlineScope(), affectedFeedIds, {
+          type: 'update',
+          category: '',
+        });
+        removeSidebarCategory(sourceCategory);
+        if (renamingGroupCategory === category) {
+          renamingGroupCategory = null;
+          renamingGroupValue = '';
+        }
+        addToast(
+          `Ungrouped ${count} ${count === 1 ? 'feed' : 'feeds'} from ${sourceCategory}`,
+          'success',
+        );
+        ungrouped = true;
+        let refreshSucceeded = false;
+        try {
+          await refreshAll();
+          refreshSucceeded = true;
+        } catch {
+          // Keep post-ungroup state and focus restoration if background refresh fails.
+        } finally {
+          finishLocalFeedMutation(mutationId, refreshSucceeded);
+        }
       }
     } catch (error) {
       addToast(
@@ -666,6 +713,14 @@
     await tick();
     if (ungrouped) {
       focusGuard.restore([() => feedsHeadingEl, () => searchInputEl]);
+    } else if (closedNoop) {
+      focusGuard.restore([
+        triggerEl,
+        () =>
+          findElementById(`feed-group-ungroup-btn-${groupDomKey(category)}`),
+        () => feedsHeadingEl,
+        () => searchInputEl,
+      ]);
     } else {
       focusGuard.restore([
         triggerEl,
@@ -738,7 +793,7 @@
       effectiveFeeds.some(
         (feed) => targetFeedIdSet.has(feed.id) && !feed.enabled,
       );
-    const nextBatchCategory = batchCategory.trim();
+    const nextBatchCategory = normalizeCategory(batchCategory);
     let succeeded = false;
     batchPending = true;
     try {
@@ -857,7 +912,7 @@
   async function startCategoryEdit(feed: Feed) {
     if (savingCategory) return;
     editingCategoryFeedId = feed.id;
-    editingCategoryValue = feed.category?.trim() || '';
+    editingCategoryValue = normalizeCategory(feed.category);
     await tick();
     focusElement(() => findElementById(`feed-category-input-${feed.id}`));
   }
@@ -887,7 +942,7 @@
           : null;
     const focusGuard = createFocusGuard(form ?? activeControl);
 
-    const nextCategoryValue = editingCategoryValue.trim();
+    const nextCategoryValue = normalizeCategory(editingCategoryValue);
     let saved = false;
     savingCategory = true;
     try {
@@ -1331,7 +1386,7 @@
     <div class="space-y-10">
       {#each groupedFeeds as [category, feeds], groupIndex (category)}
         {@const isNamedCategory = feeds.some((feed) =>
-          Boolean(feed.category?.trim()),
+          Boolean(normalizeCategory(feed.category)),
         )}
         {@const allInGroupSelected = areAllGroupFeedsSelected(feeds)}
         {@const totalInCategory = totalCategoryCounts[category] ?? feeds.length}
@@ -1532,7 +1587,7 @@
                       class="flex items-center justify-between gap-2 text-xs"
                     >
                       <span class="min-w-0 truncate text-surface-300">
-                        Category: {feed.category?.trim() ||
+                        Category: {normalizeCategory(feed.category) ||
                           'Unsorted'}{#if Number(feed.saved_count || 0) > 0}
                           · {feed.saved_count} saved{/if}
                       </span>

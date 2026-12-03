@@ -10,6 +10,7 @@
   import { fly, fade } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import { normalizeCategory } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { syncOfflineFeedAction } from '#lib/offline/index.ts';
   import {
@@ -268,11 +269,12 @@
           fetchFullText = Boolean(data.feed.fetch_full_text);
           cssSelector = String(data.feed.css_selector ?? '');
         }
+        const normalizedCategory = normalizeCategory(category);
         const mutationId = emitFeedStateMutation({
           type: 'update_feed',
           feedId: pageData.feedId,
           title,
-          category: category.trim(),
+          category: normalizedCategory,
           enabled,
         });
         await syncOfflineFeedAction(
@@ -282,7 +284,7 @@
             type: 'update',
             enabled,
             title,
-            category: category.trim(),
+            category: normalizedCategory,
             openMode: openMode || null,
           },
           { resumed: wasPaused && enabled },

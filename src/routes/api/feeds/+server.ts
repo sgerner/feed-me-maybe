@@ -1,4 +1,5 @@
 import type { RequestHandler } from './$types';
+import { normalizeCategory } from '#lib/category.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -176,7 +177,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
 
   const category =
-    typeof body.category === 'string' ? body.category.trim() : '';
+    typeof body.category === 'string' ? normalizeCategory(body.category) : '';
   const requestedTitle =
     typeof body.title === 'string' ? body.title.trim() : '';
 
