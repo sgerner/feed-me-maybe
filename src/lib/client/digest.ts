@@ -144,6 +144,10 @@ export function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
       history,
       activeFeeds,
       inclusionCounts,
+      category: data.category ?? null,
+      feedId: data.feedId ?? null,
+      signature: data.signature ?? '',
+      isHistorical: Boolean(data.isHistorical),
       aiEnabled: Boolean(data.aiEnabled),
       aiGenerated: Boolean(data.aiGenerated),
       synthesisStatus,
@@ -153,6 +157,10 @@ export function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
     ...data,
     themes,
     activeFeeds,
+    category: data.category ?? null,
+    feedId: data.feedId ?? null,
+    signature: data.signature ?? '',
+    isHistorical: Boolean(data.isHistorical),
     aiEnabled: Boolean(data.aiEnabled),
     aiGenerated: Boolean(data.aiGenerated),
     synthesisStatus,
@@ -171,22 +179,62 @@ export function briefingFromLegacy(data: WeeklyDigest): WeeklyDigest {
   };
 }
 
+export type CachedBriefingLookupQuery =
+  | number
+  | {
+      days: number;
+      category?: string | null;
+      feedId?: string | null;
+      signature?: string | null;
+    };
+
 export function findMatchingCachedBriefing<
   T extends { id?: string; payload: unknown },
 >(
   cached: readonly T[],
-  selectedDays: number,
+  queryOrDays: CachedBriefingLookupQuery,
   options?: { allowCrossWindowFallback?: boolean },
 ): T | undefined {
-  const matchesWindow = (item: T): boolean => {
+  const query =
+    typeof queryOrDays === 'number'
+      ? {
+          days: queryOrDays,
+          category: null,
+          feedId: null,
+          signature: null,
+        }
+      : {
+          days: queryOrDays.days,
+          category: queryOrDays.category ?? null,
+          feedId: queryOrDays.feedId ?? null,
+          signature: queryOrDays.signature ?? null,
+        };
+
+  if (query.signature) {
+    return cached.find((item) => {
+      if (!item?.payload || typeof item.payload !== 'object') return false;
+      const payload = item.payload as Partial<WeeklyDigest>;
+      return payload.signature === query.signature;
+    });
+  }
+
+  const expectedId = query.category
+    ? `briefing-cat-${query.category}-${query.days}`
+    : query.feedId
+      ? `briefing-feed-${query.feedId}-${query.days}`
+      : `briefing-${query.days}`;
+
+  const matchesScopeAndWindow = (item: T): boolean => {
     if (!item?.payload || typeof item.payload !== 'object') return false;
     const payload = item.payload as Partial<WeeklyDigest>;
-    return (
-      item.id === `briefing-${selectedDays}` ||
-      payload.windowDays === selectedDays
-    );
+    const payloadCategory = payload.category ?? null;
+    const payloadFeedId = payload.feedId ?? null;
+    if (payloadCategory !== query.category || payloadFeedId !== query.feedId) {
+      return false;
+    }
+    return item.id === expectedId || payload.windowDays === query.days;
   };
-  const matchingWindow = cached.filter(matchesWindow);
+  const matchingWindow = cached.filter(matchesScopeAndWindow);
   return (
     matchingWindow.find((item) => {
       const payload = item.payload as Partial<WeeklyDigest>;
@@ -198,7 +246,7 @@ export function findMatchingCachedBriefing<
 }
 
 export type BriefingRequestTracker = {
-  begin: (windowDays: number) => {
+  begin: (scopeKey: number | string) => {
     requestId: number;
     controller: AbortController;
     release: () => void;
@@ -208,14 +256,14 @@ export type BriefingRequestTracker = {
 };
 
 /**
- * Tracks active `/digest` requests by day window:
- * - Immediately aborts stale fetches when the user changes windows or leaves `/digest`.
- * - Keeps same-window in-flight fetches alive during rapid Refresh/Retry clicks
+ * Tracks active `/digest` requests by query key (window + scope + signature):
+ * - Immediately aborts stale fetches when the user changes windows/scopes or leaves `/digest`.
+ * - Keeps same-query in-flight fetches alive during rapid Refresh/Retry clicks
  *   so matching requests coalesce onto the active server synthesis flight.
  */
 export function createBriefingRequestTracker(): BriefingRequestTracker {
   let latestRequestId = 0;
-  let activeWindowDays: number | null = null;
+  let activeScopeKey: string | null = null;
   const activeControllers = new Set<AbortController>();
 
   function abortAll(): void {
@@ -223,15 +271,16 @@ export function createBriefingRequestTracker(): BriefingRequestTracker {
       controller.abort();
     }
     activeControllers.clear();
-    activeWindowDays = null;
+    activeScopeKey = null;
   }
 
   return {
-    begin(windowDays: number) {
-      if (activeWindowDays !== null && activeWindowDays !== windowDays) {
+    begin(scopeKey: number | string) {
+      const normalizedKey = String(scopeKey);
+      if (activeScopeKey !== null && activeScopeKey !== normalizedKey) {
         abortAll();
       }
-      activeWindowDays = windowDays;
+      activeScopeKey = normalizedKey;
       const requestId = ++latestRequestId;
       const controller = new AbortController();
       activeControllers.add(controller);
@@ -241,7 +290,7 @@ export function createBriefingRequestTracker(): BriefingRequestTracker {
         release: () => {
           activeControllers.delete(controller);
           if (activeControllers.size === 0) {
-            activeWindowDays = null;
+            activeScopeKey = null;
           }
         },
       };

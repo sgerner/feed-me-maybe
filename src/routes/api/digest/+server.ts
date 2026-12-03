@@ -1,5 +1,7 @@
 import type { RequestHandler } from './$types';
 import {
+  DigestQueryError,
+  DigestSnapshotNotFoundError,
   getWeeklyDigestArticles,
   parseDigestQuery,
   projectDigestResponse,
@@ -18,8 +20,14 @@ export const GET: RequestHandler = async ({ locals, url, request }) => {
     });
     return Response.json(projectDigestResponse(digest));
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith('days must be')) {
+    if (
+      err instanceof DigestQueryError ||
+      (err instanceof Error && err.message.startsWith('days must be'))
+    ) {
       return Response.json({ error: err.message }, { status: 400 });
+    }
+    if (err instanceof DigestSnapshotNotFoundError) {
+      return Response.json({ error: err.message }, { status: 404 });
     }
     if (request?.signal?.aborted) {
       return Response.json({ error: 'Request aborted' }, { status: 499 });

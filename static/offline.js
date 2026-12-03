@@ -766,21 +766,54 @@
         Number(isAiDigestEntry(right)) - Number(isAiDigestEntry(left)) ||
         right.updatedAt - left.updatedAt,
     );
-    const rawDays = new URLSearchParams(location.search).get('days');
+    const searchParams = new URLSearchParams(location.search);
+    const rawDays = searchParams.get('days');
     const requestedDays =
       rawDays && /^\d+$/.test(rawDays) ? Number(rawDays) : 7;
-    const windowMatches = sorted.filter((entry) => {
-      if (entry.id === 'briefing-' + requestedDays) return true;
-      const payload = entry.payload;
-      return (
-        payload !== null &&
-        typeof payload === 'object' &&
-        !Array.isArray(payload) &&
-        payload.windowDays === requestedDays
-      );
-    });
-    const matched =
-      windowMatches.find(isAiDigestEntry) || windowMatches[0] || sorted[0];
+    const requestedCategory = searchParams.get('category')?.trim() || null;
+    const requestedFeedId = !requestedCategory
+      ? searchParams.get('feedId')?.trim() || null
+      : null;
+    const requestedSignature = searchParams.get('signature')?.trim() || null;
+    const matched = requestedSignature
+      ? sorted.find((entry) => {
+          const payload = entry.payload;
+          return (
+            payload !== null &&
+            typeof payload === 'object' &&
+            !Array.isArray(payload) &&
+            payload.signature === requestedSignature
+          );
+        })
+      : (() => {
+          const windowMatches = sorted.filter((entry) => {
+            const payload = entry.payload;
+            if (
+              payload === null ||
+              typeof payload !== 'object' ||
+              Array.isArray(payload)
+            ) {
+              return false;
+            }
+            if (
+              (payload.category ?? null) !== requestedCategory ||
+              (payload.feedId ?? null) !== requestedFeedId
+            ) {
+              return false;
+            }
+            const matchesId = requestedCategory
+              ? entry.id ===
+                'briefing-cat-' + requestedCategory + '-' + requestedDays
+              : requestedFeedId
+                ? entry.id ===
+                  'briefing-feed-' + requestedFeedId + '-' + requestedDays
+                : entry.id === 'briefing-' + requestedDays;
+            return matchesId || payload.windowDays === requestedDays;
+          });
+          return (
+            windowMatches.find(isAiDigestEntry) || windowMatches[0] || sorted[0]
+          );
+        })();
     const rawPayload = matched?.payload;
     const digest =
       rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)

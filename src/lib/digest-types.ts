@@ -9,8 +9,36 @@ export type DigestArticle = {
   read: number;
   saved: number;
   hidden: number;
+  thumbs_up?: number;
+  thumbs_down?: number;
   author?: string | null;
   summary?: string | null;
+};
+
+export type WeeklyDigestRawTheme = {
+  name: string;
+  summary: string;
+  articleIds: string[];
+};
+
+export type WeeklyDigestRawStory = {
+  articleId: string;
+  reason: string;
+  status?: 'new' | 'ongoing';
+  uncertainty?: string;
+};
+
+export type WeeklyDigestRaw = {
+  headline: string;
+  summary: string;
+  takeaways: string[];
+  themes: WeeklyDigestRawTheme[];
+  topStories: WeeklyDigestRawStory[];
+  missedStories: WeeklyDigestRawStory[];
+  topSignal?: WeeklyDigestRawStory[];
+  worthYourTime?: WeeklyDigestRawStory[];
+  whatChanged?: WeeklyDigestRawStory[];
+  uncertainty?: string[];
 };
 
 export type DigestCluster = {
@@ -67,7 +95,13 @@ export type DigestHistoryEntry = {
   totalArticles: number;
   deduplicatedArticles: number;
   signature: string;
+  category?: string | null;
+  feedId?: string | null;
+  feedTitle?: string | null;
   source?: 'ai' | 'empty' | 'fallback';
+  articleIds?: string[];
+  inclusionCounts?: DigestInclusionCounts;
+  raw?: WeeklyDigestRaw;
 };
 
 export const WEEKLY_DIGEST_LIMIT = 60;
@@ -132,6 +166,10 @@ export type WeeklyDigestResult<TArticle = DigestArticle> = WeeklyDigestStats & {
   inclusionCounts: DigestInclusionCounts;
   history: DigestHistoryEntry[];
   deduplicatedArticles: number;
+  category: string | null;
+  feedId: string | null;
+  signature: string;
+  isHistorical: boolean;
 };
 
 export const EMPTY_DIGEST_INCLUSION_COUNTS: DigestInclusionCounts = {
@@ -185,6 +223,10 @@ export function createEmptyDigest(now = Date.now()): WeeklyDigestResult {
     deduplicatedArticles: 0,
     history: [],
     allArticles: [],
+    category: null,
+    feedId: null,
+    signature: '',
+    isHistorical: false,
   };
 }
 

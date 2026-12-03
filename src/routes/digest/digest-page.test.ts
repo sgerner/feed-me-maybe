@@ -33,14 +33,18 @@ interface ClientBundleModule {
 
 type DigestPageTestMocks = {
   cacheDigest: ReturnType<typeof vi.fn>;
+  cacheArticles: ReturnType<typeof vi.fn>;
   getCachedDigests: ReturnType<typeof vi.fn>;
   getCachedArticles: ReturnType<typeof vi.fn>;
+  applyMutationToCachedArticle: ReturnType<typeof vi.fn>;
+  enqueueOfflineMutation: ReturnType<typeof vi.fn>;
   syncFeeds: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
 };
 
 declare global {
   var __digestPageTestMocks: DigestPageTestMocks | undefined;
+  var __digestPageTestUrl: URL | undefined;
 }
 
 const GLOBAL_DOM_KEYS = [
@@ -175,18 +179,125 @@ function installLinkedomDom() {
   (
     window.Element.prototype as unknown as { scrollIntoView?: () => void }
   ).scrollIntoView ??= () => {};
+  const optionProto = (
+    window as unknown as {
+      HTMLOptionElement?: {
+        prototype: {
+          selected?: boolean;
+          value?: string;
+          getAttribute: (name: string) => string | null;
+          setAttribute: (name: string, val: string) => void;
+          removeAttribute: (name: string) => void;
+          parentElement?: Element | null;
+        };
+      };
+    }
+  ).HTMLOptionElement?.prototype;
+  if (optionProto) {
+    Object.defineProperty(optionProto, 'selected', {
+      configurable: true,
+      get(this: NonNullable<typeof optionProto>) {
+        return this.getAttribute('selected') !== null;
+      },
+      set(this: NonNullable<typeof optionProto>, flag: boolean) {
+        const selectEl = this.parentElement;
+        if (flag && selectEl?.tagName === 'SELECT') {
+          for (const sibling of selectEl.querySelectorAll('option')) {
+            if (sibling !== (this as unknown as Element)) {
+              sibling.removeAttribute('selected');
+            }
+          }
+        }
+        if (flag) this.setAttribute('selected', '');
+        else this.removeAttribute('selected');
+      },
+    });
+  }
+
   const selectProto = (
     window as unknown as {
-      HTMLSelectElement?: { prototype: Record<string, unknown> };
+      HTMLSelectElement?: {
+        prototype: {
+          options?: HTMLOptionElement[];
+          selectedOptions?: HTMLOptionElement[];
+          selectedIndex?: number;
+          value?: string;
+          querySelector: (sel: string) => HTMLOptionElement | null;
+          querySelectorAll: (sel: string) => Iterable<HTMLOptionElement>;
+        };
+      };
     }
   ).HTMLSelectElement?.prototype;
-  if (selectProto && !('selectedOptions' in selectProto)) {
+  if (selectProto) {
+    const origSelectQuerySelector = selectProto.querySelector;
+    const origSelectQuerySelectorAll = selectProto.querySelectorAll;
+    selectProto.querySelector = function (
+      this: NonNullable<typeof selectProto>,
+      sel: string,
+    ) {
+      return origSelectQuerySelector.call(
+        this,
+        sel === ':checked' ? 'option[selected]' : sel,
+      );
+    };
+    selectProto.querySelectorAll = function (
+      this: NonNullable<typeof selectProto>,
+      sel: string,
+    ) {
+      return origSelectQuerySelectorAll.call(
+        this,
+        sel === ':checked' ? 'option[selected]' : sel,
+      );
+    };
+    Object.defineProperty(selectProto, 'options', {
+      configurable: true,
+      get(this: NonNullable<typeof selectProto>) {
+        return [...this.querySelectorAll('option')];
+      },
+    });
     Object.defineProperty(selectProto, 'selectedOptions', {
       configurable: true,
-      get(this: Element) {
-        return Array.from(this.querySelectorAll('option')).filter(
-          (opt) => (opt as HTMLOptionElement).selected,
+      get(this: NonNullable<typeof selectProto>) {
+        return [...this.querySelectorAll('option')].filter(
+          (opt) => opt.getAttribute('selected') !== null,
         );
+      },
+    });
+    Object.defineProperty(selectProto, 'selectedIndex', {
+      configurable: true,
+      get(this: NonNullable<typeof selectProto>) {
+        const opts = [...this.querySelectorAll('option')];
+        return opts.findIndex((opt) => opt.getAttribute('selected') !== null);
+      },
+      set(this: NonNullable<typeof selectProto>, index: number) {
+        const opts = [...this.querySelectorAll('option')];
+        opts.forEach((opt, idx) => {
+          if (idx === index) opt.setAttribute('selected', '');
+          else opt.removeAttribute('selected');
+        });
+      },
+    });
+    Object.defineProperty(selectProto, 'value', {
+      configurable: true,
+      get(this: NonNullable<typeof selectProto>) {
+        const opts = [...this.querySelectorAll('option')];
+        const selected = opts.find(
+          (opt) => opt.getAttribute('selected') !== null,
+        );
+        return selected ? (selected.getAttribute('value') ?? '') : '';
+      },
+      set(this: NonNullable<typeof selectProto>, nextVal: string) {
+        const target = String(nextVal);
+        const opts = [...this.querySelectorAll('option')];
+        let matched = false;
+        for (const opt of opts) {
+          if (!matched && (opt.getAttribute('value') ?? '') === target) {
+            opt.setAttribute('selected', '');
+            matched = true;
+          } else {
+            opt.removeAttribute('selected');
+          }
+        }
       },
     });
   }
@@ -403,7 +514,9 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
                     contents: `
                       export const page = {
                         data: { userId: 'user-digest-test' },
-                        url: new URL('http://localhost/digest'),
+                        get url() {
+                          return globalThis.__digestPageTestUrl ?? new URL('http://localhost/digest');
+                        },
                       };
                     `,
                     loader: 'ts',
@@ -414,6 +527,7 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
                     contents: `
                       export const goto = async () => {};
                       export const afterNavigate = () => {};
+                      export const invalidate = async () => {};
                     `,
                     loader: 'ts',
                   };
@@ -423,10 +537,16 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
                     contents: `
                       export const cacheDigest = (...args) =>
                         globalThis.__digestPageTestMocks.cacheDigest(...args);
+                      export const cacheArticles = (...args) =>
+                        globalThis.__digestPageTestMocks.cacheArticles(...args);
                       export const getCachedDigests = (...args) =>
                         globalThis.__digestPageTestMocks.getCachedDigests(...args);
                       export const getCachedArticles = (...args) =>
                         globalThis.__digestPageTestMocks.getCachedArticles(...args);
+                      export const applyMutationToCachedArticle = (...args) =>
+                        globalThis.__digestPageTestMocks.applyMutationToCachedArticle(...args);
+                      export const enqueueOfflineMutation = (...args) =>
+                        globalThis.__digestPageTestMocks.enqueueOfflineMutation(...args);
                     `,
                     loader: 'ts',
                   };
@@ -478,6 +598,7 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
       await fn?.();
     }
     globalThis.__digestPageTestMocks = undefined;
+    globalThis.__digestPageTestUrl = undefined;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -494,14 +615,21 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
       init?: RequestInit,
     ) => Promise<Response>,
     mockOverrides: Partial<DigestPageTestMocks> = {},
+    mountOptions: { url?: string; props?: Record<string, unknown> } = {},
   ) {
     const dom = installLinkedomDom();
     cleanupFns.push(() => dom.restore());
+    globalThis.__digestPageTestUrl = new URL(
+      mountOptions.url ?? 'http://localhost/digest',
+    );
 
     const mocks: DigestPageTestMocks = {
       cacheDigest: vi.fn(async () => undefined),
+      cacheArticles: vi.fn(async () => undefined),
       getCachedDigests: vi.fn(async () => []),
       getCachedArticles: vi.fn(async () => []),
+      applyMutationToCachedArticle: vi.fn(async () => undefined),
+      enqueueOfflineMutation: vi.fn(async () => undefined),
       syncFeeds: vi.fn(async () => undefined),
       addToast: vi.fn(),
       ...mockOverrides,
@@ -517,6 +645,7 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
 
     const instance = mod.mount(mod.Page, {
       target: dom.target,
+      ...(mountOptions.props ? { props: mountOptions.props } : {}),
     });
     let unmounted = false;
     const unmountPage = async () => {
@@ -829,5 +958,64 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
 
     await ctx.unmountPage();
     expect(unmountRefreshSignal?.aborted).toBe(true);
+  });
+
+  it('renders an explicit unavailable state for unknown or expired ?signature= without falling through to live generation until Return to live briefing is clicked', async () => {
+    const liveDigest = buildDigestFixture({
+      windowDays: 7,
+      headline: 'Live 7-day briefing',
+      articleCount: 5,
+      generatedAt: 1_700_000_050_000,
+    });
+
+    const ctx = await mountDigestPage(
+      async (input) => {
+        const url = String(input);
+        if (url.includes('signature=')) {
+          return new Response(
+            JSON.stringify({
+              error: 'Saved briefing snapshot is no longer available.',
+            }),
+            { status: 404, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify(liveDigest), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+      {},
+      {
+        url: 'http://localhost/digest?signature=expired-sig-99',
+        props: {
+          data: {
+            snapshotUnavailable: true,
+            unavailableSignature: 'expired-sig-99',
+            unavailableError: 'Saved briefing snapshot is no longer available.',
+          },
+        },
+      },
+    );
+
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('[role="alert"]')?.textContent).toBe(
+        'Saved briefing snapshot is no longer available.',
+      );
+    });
+    expect(ctx.fetchMock).not.toHaveBeenCalled();
+
+    const returnBtn = Array.from(ctx.document.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Return to live briefing',
+    );
+    expect(returnBtn).toBeDefined();
+    returnBtn?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Live 7-day briefing',
+      );
+    });
+    expect(ctx.fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(ctx.fetchMock.mock.calls[0]?.[0])).toBe('/api/digest?days=7');
   });
 });

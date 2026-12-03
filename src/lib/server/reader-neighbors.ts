@@ -404,6 +404,12 @@ export function resolveStreamNeighbors(
     const rawDays =
       fromUrl.searchParams.get('days') ??
       fromUrl.searchParams.get('windowDays');
+    const category = fromUrl.searchParams.get('category')?.trim() || null;
+    const feedId =
+      (
+        fromUrl.searchParams.get('feedId') ?? fromUrl.searchParams.get('feed')
+      )?.trim() || null;
+    const signature = fromUrl.searchParams.get('signature')?.trim() || null;
     if (rawDays !== null && rawDays !== '') {
       const trimmed = rawDays.trim();
       const parsedDays = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
@@ -419,15 +425,22 @@ export function resolveStreamNeighbors(
       }
       return {
         returnPath: validFrom,
-        neighbors: getCachedDigestNeighbors(article.id, parsedDays),
+        neighbors: getCachedDigestNeighbors(article.id, {
+          windowDays: parsedDays,
+          category,
+          feedId,
+          signature,
+        }),
       };
     }
     return {
       returnPath: validFrom,
-      neighbors: getCachedDigestNeighbors(
-        article.id,
-        WEEKLY_DIGEST_WINDOW_DAYS,
-      ),
+      neighbors: getCachedDigestNeighbors(article.id, {
+        windowDays: signature ? null : WEEKLY_DIGEST_WINDOW_DAYS,
+        category,
+        feedId,
+        signature,
+      }),
     };
   }
 

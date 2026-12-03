@@ -553,8 +553,9 @@
   ): boolean {
     const path = page.url.pathname;
     if (
-      (href === '/' || href === '/inbox') &&
-      page.url.searchParams.has('category')
+      (href === '/' || href === '/inbox' || href === '/digest') &&
+      (page.url.searchParams.has('category') ||
+        (href === '/digest' && page.url.searchParams.has('feedId')))
     )
       return false;
     if (
@@ -1078,7 +1079,9 @@
               <details
                 class="nav-feed-group"
                 open={page.url.pathname.startsWith('/feeds/') ||
-                  page.url.searchParams.has('category')}
+                  page.url.searchParams.has('category') ||
+                  (page.url.pathname === '/digest' &&
+                    page.url.searchParams.has('feedId'))}
               >
                 <summary class="nav-feed-summary">
                   <span>Browse sources</span>
@@ -1091,7 +1094,10 @@
                     {#if category}
                       <details
                         open={feeds.some(
-                          (feed) => page.url.pathname === `/feeds/${feed.id}`,
+                          (feed) =>
+                            page.url.pathname === `/feeds/${feed.id}` ||
+                            (page.url.pathname === '/digest' &&
+                              page.url.searchParams.get('feedId') === feed.id),
                         ) || page.url.searchParams.get('category') === category}
                       >
                         <summary class="nav-feed-summary">
@@ -1118,6 +1124,19 @@
                           page.url.searchParams.get('category') === category
                             ? 'page'
                             : undefined}>Unread {category}</a
+                        >
+                        <a
+                          class={'nav-item nav-item-subtle' +
+                            (page.url.pathname === '/digest' &&
+                            page.url.searchParams.get('category') === category
+                              ? ' nav-item-active'
+                              : '')}
+                          href="/digest?category={encodeURIComponent(category)}"
+                          data-sveltekit-preload-data
+                          aria-current={page.url.pathname === '/digest' &&
+                          page.url.searchParams.get('category') === category
+                            ? 'page'
+                            : undefined}>{category} briefing</a
                         >
                         {#each feeds as feed (feed.id)}
                           {@render feedLink(feed)}
