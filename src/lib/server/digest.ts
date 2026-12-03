@@ -1,3 +1,4 @@
+import { normalizeCategory } from '#lib/category.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
@@ -1217,7 +1218,7 @@ export function normalizeCalmBriefingResponse(
 export const normalizeDigestResponse = normalizeCalmBriefingResponse;
 
 function articleCategoryBucket(article: FeedArticleRow): string {
-  return (article.feed_category ?? '').trim();
+  return normalizeCategory(article.feed_category);
 }
 
 function selectWithinCategoryBucket(
@@ -2389,7 +2390,7 @@ function queryWindowArticles(
   const cleanCategory = normalizeScopeValue(scope?.category);
   const cleanFeedId = normalizeScopeValue(scope?.feedId);
   if (cleanCategory) {
-    whereParts.push('TRIM(f.category) = ?');
+    whereParts.push('normalize_category(f.category) = ?');
     params.push(cleanCategory);
   }
   if (cleanFeedId) {
