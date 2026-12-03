@@ -83,6 +83,11 @@ describe('provider value normalization', () => {
         '<script src="/bundle.js" /><style href="/theme.css" /><p>Later prose after self-closing tags</p><iframe src="https://example.com"><p>More prose</p>',
       ),
     ).toBe('Later prose after self-closing tags More prose');
+    expect(
+      stripHtml(
+        '<a title="a > b" href=\'/x?y=1>0\'>Quoted angle</a> <img alt=don\'t src=x> <script data-expr="1 > 0">drop()</script><style data-rule="a > b">.x{}</style>kept',
+      ),
+    ).toBe('Quoted angle kept');
   });
 
   it('escapes plain-text summaries and drops incomplete trailing entities within 500 chars', async () => {

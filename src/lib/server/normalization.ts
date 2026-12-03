@@ -188,6 +188,30 @@ function findRawTextCloseEnd(
   return -1;
 }
 
+function findTagEnd(source: string, attrStart: number): number {
+  // HTML5 attribute tokenizer states:
+  // 0 = attribute name / between attributes, 1 = after '=', 2 = unquoted value,
+  // 0x22 = double-quoted value, 0x27 = single-quoted value
+  let state = 0;
+  for (let pos = attrStart; pos < source.length; pos++) {
+    const ch = source.charCodeAt(pos);
+    if (state === 0x22 || state === 0x27) {
+      if (ch === state) state = 0;
+      continue;
+    }
+    if (ch === 0x3e) return pos;
+    if (state === 1) {
+      if (isAsciiWhitespace(ch)) continue;
+      state = ch === 0x22 || ch === 0x27 ? ch : 2;
+    } else if (state === 2) {
+      if (isAsciiWhitespace(ch)) state = 0;
+    } else if (ch === 0x3d) {
+      state = 1;
+    }
+  }
+  return -1;
+}
+
 function isSelfClosingTagEnd(
   source: string,
   attrStart: number,
@@ -251,7 +275,7 @@ export function stripHtml(value: string): string {
     ) {
       if (lt > textStart) chunks.push(value.slice(textStart, lt));
       chunks.push(' ');
-      const tagEnd = value.indexOf('>', lt + 7);
+      const tagEnd = findTagEnd(value, lt + 7);
       if (tagEnd === -1) {
         textStart = value.length;
         break;
@@ -277,7 +301,7 @@ export function stripHtml(value: string): string {
     ) {
       if (lt > textStart) chunks.push(value.slice(textStart, lt));
       chunks.push(' ');
-      const tagEnd = value.indexOf('>', lt + 6);
+      const tagEnd = findTagEnd(value, lt + 6);
       if (tagEnd === -1) {
         textStart = value.length;
         break;
@@ -303,7 +327,7 @@ export function stripHtml(value: string): string {
       if (lt > textStart) chunks.push(value.slice(textStart, lt));
       chunks.push(' ');
       const gtSearchStart = c1 === 0x2f ? lt + 3 : lt + 2;
-      const tagEnd = value.indexOf('>', gtSearchStart);
+      const tagEnd = findTagEnd(value, gtSearchStart);
       if (tagEnd === -1) {
         textStart = value.length;
         break;

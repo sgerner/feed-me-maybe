@@ -12,6 +12,7 @@ import {
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
+  retryAtFromHeader,
 } from './network';
 
 const ARCHIVE_MIRRORS = [
@@ -204,14 +205,12 @@ export function capturePublisherFetchFailure<T>(
   return withPublisherFetchDiagnostics(fn);
 }
 
-function parseRetryAfterHeader(value: string | null): number | undefined {
-  if (!value) return undefined;
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-  const parsed = /^\d+$/.test(trimmed)
-    ? Date.now() + Number(trimmed) * 1000
-    : Date.parse(trimmed);
-  return Number.isSafeInteger(parsed) ? parsed : undefined;
+function parseRetryAfterHeader(
+  value: string | null,
+  now = Date.now(),
+): number | undefined {
+  const parsed = retryAtFromHeader(value, now);
+  return parsed !== undefined && parsed > now ? parsed : undefined;
 }
 
 function plainTextLength(html: string): number {
