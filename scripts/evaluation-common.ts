@@ -321,15 +321,7 @@ export function parseRetryAfterMs(
   headerValue: string | null,
   nowMs = Date.now(),
 ): number | undefined {
-  const trimmed = headerValue?.trim() ?? null;
-  if (!trimmed) return undefined;
-  if (/^\d+$/.test(trimmed)) {
-    const validated = retryAtFromHeader(trimmed);
-    if (validated === undefined) return undefined;
-    const target = nowMs + Number(trimmed) * 1000;
-    return Number.isSafeInteger(target) && target > 0 ? target : undefined;
-  }
-  return retryAtFromHeader(trimmed);
+  return retryAtFromHeader(headerValue, nowMs);
 }
 
 export function computeRateLimitDelayMs(

@@ -12,6 +12,7 @@ export const DEFAULT_OFFLINE_LIMITS = {
   articles: 150,
   savedArticles: 100,
   historyArticles: 50,
+  recoveryArticles: 100,
   digests: 8,
 } as const;
 
@@ -36,6 +37,9 @@ export type OfflineJsonValue =
   | OfflineJsonPrimitive
   | OfflineJsonValue[]
   | { [key: string]: OfflineJsonValue };
+
+export type OfflineHideReason =
+  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open';
 
 export interface OfflineArticle {
   id: string;
@@ -64,9 +68,11 @@ export interface OfflineArticle {
   hidden?: boolean | null;
   hide_on_open?: boolean | null;
   history_cached?: boolean | null;
+  rejected?: boolean | null;
   thumbs_up?: boolean | null;
   thumbs_down?: boolean | null;
-  rejected?: boolean | null;
+  hide_reason?: OfflineHideReason | null;
+  state_changed_at?: number | null;
   heuristic_score?: number | null;
   combined_score?: number | null;
   offline_rank_score?: number | null;
@@ -116,6 +122,7 @@ export interface OfflineStorageLimits {
   articles?: number;
   savedArticles?: number;
   historyArticles?: number;
+  recoveryArticles?: number;
   digests?: number;
 }
 
@@ -123,6 +130,7 @@ export interface OfflineLibrarySnapshot {
   articles?: OfflineArticle[];
   savedArticles?: OfflineArticle[];
   historyArticles?: OfflineArticle[];
+  recoveryArticles?: OfflineArticle[];
   digests?: OfflineDigest[];
 }
 

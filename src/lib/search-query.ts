@@ -1,7 +1,9 @@
-export type SearchSort = 'relevance' | 'recent';
-
 export const MAX_SEARCH_LENGTH = 500;
 export const MAX_SEARCH_QUERY_LENGTH = MAX_SEARCH_LENGTH;
+export const EMPTY_SEARCH_QUERY_MESSAGE =
+  'Enter a search word or supported filter.';
+
+export type SearchSort = 'relevance' | 'recent';
 
 export const SEARCH_STATE_FILTERS = [
   { value: 'all', label: 'Everything', operator: '' },
@@ -125,6 +127,15 @@ export type SearchFilters = {
   saved?: boolean;
   hidden?: boolean;
   rejected?: boolean;
+};
+
+export type SearchFeedMetadata = {
+  id: string;
+  title?: string | null;
+  category?: string | null;
+  url?: string | null;
+  site_url?: string | null;
+  enabled?: boolean | number | null;
 };
 
 export type ParsedSearchQuery = {
@@ -604,14 +615,18 @@ export function normalizeDomainFilter(raw: string): string {
   return cleaned.replace(/^\.+|\.+$/g, '');
 }
 
-function normalizeFtsPhrase(
-  raw: string,
-): { expr: string; term: string } | null {
-  const words = unquoteSearchValue(raw)
+function normalizePhraseWords(raw: string): string[] {
+  return unquoteSearchValue(raw)
     .replace(/[^\p{L}\p{N}_-]+/gu, ' ')
     .trim()
     .split(/\s+/)
     .filter((word) => /[\p{L}\p{N}]/u.test(word));
+}
+
+function normalizeFtsPhrase(
+  raw: string,
+): { expr: string; term: string } | null {
+  const words = normalizePhraseWords(raw);
   if (words.length === 0) return null;
   const term = words.join(' ');
   return {
@@ -713,6 +728,8 @@ export function extractStandaloneNegationFromFts(
   }
   return clauses.map((clause) => `(${clause})`).join(' OR ');
 }
+
+export const extractStandaloneNegation = extractStandaloneNegationFromFts;
 
 export function normalizeFtsSearchQuery(
   rawQuery: string,
@@ -1153,6 +1170,126 @@ export function resolveClientSearchSort(
 
 export const resolveEffectiveSearchSort = resolveClientSearchSort;
 
+const NON_TEXT_FILTER_OPERATORS = new Set([
+  'feed',
+  'from',
+  'category',
+  'before',
+  'after',
+  'date',
+  'is',
+  'url',
+  'inurl',
+  'domain',
+]);
+
+export function extractTextTermsFromTokens(tokens: string[]): string[] {
+  const terms: string[] = [];
+  for (const token of tokens) {
+    const isNotPrefix = token.startsWith('NOT ') && token.length > 4;
+    const body = isNotPrefix
+      ? token.slice(4).trim()
+      : token.startsWith('-') && token.length > 1
+        ? token.slice(1)
+        : token;
+    const negPrefix =
+      isNotPrefix || (token.startsWith('-') && token.length > 1) ? '-' : '';
+    const colonIdx = body.indexOf(':');
+    if (colonIdx > 0) {
+      const op = body.slice(0, colonIdx).toLowerCase();
+      if (NON_TEXT_FILTER_OPERATORS.has(op)) {
+        continue;
+      }
+      if (isKnownOperator(op)) {
+        const val = body.slice(colonIdx + 1).trim();
+        if (val) terms.push(`${negPrefix}${val}`);
+        continue;
+      }
+    }
+    terms.push(token);
+  }
+  return terms;
+}
+
+export function matchesOfflineTextQuery(
+  tokens: string[],
+  rawHaystack: string,
+): boolean {
+  const terms = extractTextTermsFromTokens(tokens);
+  if (terms.length === 0) return true;
+
+  const normalizedHaystack = stripOfflineHtmlAndFold(rawHaystack)
+    .replace(/[^\p{L}\p{N}_-]+/gu, ' ')
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, ' ');
+  const haystackPadded = ` ${normalizedHaystack} `;
+
+  const offlinePhraseWords = (raw: string): string[] =>
+    normalizePhraseWords(stripOfflineHtmlAndFold(unquoteSearchValue(raw)));
+
+  const phraseMatches = (raw: string): boolean => {
+    const words = offlinePhraseWords(raw).map((w) => w.toLowerCase());
+    if (words.length === 0) return false;
+    const target = words.join(' ');
+    return (
+      haystackPadded.includes(` ${target} `) ||
+      normalizedHaystack.includes(target)
+    );
+  };
+
+  const positiveGroups: string[][] = [];
+  const negatedPhrases: string[] = [];
+  let pendingOr = false;
+
+  for (let i = 0; i < terms.length; i += 1) {
+    const token = terms[i];
+    if (token === 'NOT' && i + 1 < terms.length) {
+      const next = terms[i + 1];
+      if (next !== 'OR' && next !== 'NOT') {
+        i += 1;
+        if (offlinePhraseWords(next).length > 0) negatedPhrases.push(next);
+      }
+      pendingOr = false;
+      continue;
+    }
+    if (token.startsWith('NOT ') && token.length > 4) {
+      const stripped = token.slice(4).trim();
+      if (offlinePhraseWords(stripped).length > 0) {
+        negatedPhrases.push(stripped);
+      }
+      pendingOr = false;
+      continue;
+    }
+    if (token.startsWith('-') && token.length > 1) {
+      const stripped = token.slice(1);
+      if (offlinePhraseWords(stripped).length > 0) {
+        negatedPhrases.push(stripped);
+      }
+      pendingOr = false;
+      continue;
+    }
+    if (token === 'OR') {
+      if (positiveGroups.length > 0) pendingOr = true;
+      continue;
+    }
+    if (offlinePhraseWords(token).length === 0) continue;
+    if (pendingOr && positiveGroups.length > 0) {
+      positiveGroups[positiveGroups.length - 1].push(token);
+    } else {
+      positiveGroups.push([token]);
+    }
+    pendingOr = false;
+  }
+
+  for (const neg of negatedPhrases) {
+    if (phraseMatches(neg)) return false;
+  }
+  for (const group of positiveGroups) {
+    if (!group.some(phraseMatches)) return false;
+  }
+  return true;
+}
 export function operatorForStateFilter(value: string): string {
   return (
     SEARCH_STATE_FILTERS.find((filter) => filter.value === value)?.operator ||
@@ -1490,6 +1627,7 @@ export function shouldRemoveOfflineUpdatedArticle(
     saved?: boolean | null;
     hidden?: boolean | null;
     hide_on_open?: boolean | null;
+    hide_reason?: string | null;
     thumbs_down?: boolean | null;
     rejected?: boolean | null;
     cleared_at?: number | null;
@@ -1526,7 +1664,11 @@ export function shouldRemoveOfflineUpdatedArticle(
     if (updated.thumbs_down || updated.rejected) {
       return true;
     }
-    if (updated.hidden && !updated.hide_on_open) {
+    if (
+      updated.hidden &&
+      !updated.hide_on_open &&
+      updated.hide_reason !== 'hide_on_open'
+    ) {
       return true;
     }
     return false;
@@ -2037,6 +2179,7 @@ export type OfflineSearchArticle = {
   saved?: boolean | number | null;
   hidden?: boolean | number | null;
   hide_on_open?: boolean | number | null;
+  hide_reason?: string | null;
   rejected?: boolean | number | null;
   thumbs_up?: boolean | number | null;
   thumbs_down?: boolean | number | null;
@@ -2430,7 +2573,10 @@ export function searchCachedArticles<T extends OfflineSearchArticle>(
     const isRead = Boolean(article.read);
     const isHidden = Boolean(article.hidden);
     const isRejected = Boolean(article.rejected || article.thumbs_down);
-    const isPureHideOnOpen = Boolean(article.hide_on_open) && !isRejected;
+    const isPureHideOnOpen =
+      (Boolean(article.hide_on_open) ||
+        article.hide_reason === 'hide_on_open') &&
+      !isRejected;
 
     // 1. Cleared non-saved rows are never searchable
     if (article.cleared_at != null && !isSaved) continue;

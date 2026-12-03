@@ -1,25 +1,61 @@
-import type { OfflineArticle, OfflineMutationType } from './types';
+import type {
+  OfflineArticle,
+  OfflineHideReason,
+  OfflineMutationType,
+} from './types';
 
 export type OfflineVisibilityFilter =
   'visible' | 'history' | 'searchable' | 'hidden' | 'rejected';
+
+export function isValidOfflineHideReason(
+  value: unknown,
+): value is OfflineHideReason {
+  return (
+    value === 'preference_model' ||
+    value === 'manual_hide' ||
+    value === 'rejected' ||
+    value === 'hide_on_open'
+  );
+}
+
+export function resolveOfflineHideReason(
+  article: Pick<
+    OfflineArticle,
+    'hide_reason' | 'thumbs_down' | 'rejected' | 'hidden'
+  >,
+): OfflineHideReason | null {
+  if (!article.hidden && !article.thumbs_down && !article.rejected) {
+    return null;
+  }
+  if (article.thumbs_down || article.rejected) {
+    return 'rejected';
+  }
+  if (isValidOfflineHideReason(article.hide_reason)) {
+    return article.hide_reason;
+  }
+  return 'manual_hide';
+}
 
 export function matchesOfflineVisibility(
   article: Pick<
     OfflineArticle,
     | 'hidden'
-    | 'thumbs_down'
     | 'rejected'
+    | 'thumbs_down'
     | 'feed_enabled'
     | 'cleared_at'
     | 'saved'
     | 'read'
     | 'hide_on_open'
+    | 'hide_reason'
   >,
   filter: OfflineVisibilityFilter = 'visible',
 ): boolean {
   if (article.cleared_at != null && article.saved !== true) return false;
   if (filter === 'hidden') return article.hidden === true;
   const isRejected = article.rejected === true || article.thumbs_down === true;
+  const isPureHideOnOpen =
+    article.hide_on_open === true || article.hide_reason === 'hide_on_open';
   if (filter === 'rejected') {
     return isRejected;
   }
@@ -27,7 +63,7 @@ export function matchesOfflineVisibility(
     return (
       article.read === true &&
       !isRejected &&
-      (article.hidden !== true || article.hide_on_open === true)
+      (article.hidden !== true || isPureHideOnOpen)
     );
   }
   if (article.feed_enabled === false || article.feed_enabled === 0)
@@ -35,8 +71,7 @@ export function matchesOfflineVisibility(
   if (filter === 'searchable') {
     return (
       !isRejected &&
-      (article.hidden !== true ||
-        (article.read === true && article.hide_on_open === true))
+      (article.hidden !== true || (article.read === true && isPureHideOnOpen))
     );
   }
   return article.hidden !== true && !isRejected;
@@ -78,8 +113,16 @@ export function applyMutationToArticle(
         read: false,
         read_at: null,
         history_cached: false,
-        ...(article.hide_on_open && !article.thumbs_down && !article.rejected
-          ? { hidden: false, hide_on_open: false }
+        ...((article.hide_on_open || article.hide_reason === 'hide_on_open') &&
+        !article.thumbs_down &&
+        !article.rejected
+          ? {
+              hidden: false,
+              hide_on_open: false,
+              ...(article.hide_reason !== undefined
+                ? { hide_reason: null }
+                : {}),
+            }
           : {}),
       };
     case 'save':
@@ -92,21 +135,27 @@ export function applyMutationToArticle(
         hidden: true,
         hide_on_open: false,
         history_cached: false,
+        hide_reason:
+          article.thumbs_down || article.rejected ? 'rejected' : 'manual_hide',
       };
     case 'unhide':
       return {
         ...article,
         hidden: false,
         thumbs_down: false,
-        rejected: false,
-        hide_on_open: false,
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
+        ...(article.hide_on_open !== undefined ? { hide_on_open: false } : {}),
+        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
     case 'thumbs_up':
       return {
         ...article,
         thumbs_up: true,
         thumbs_down: false,
-        rejected: false,
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
+        ...(article.hide_reason === 'rejected'
+          ? { hide_reason: article.hidden ? 'manual_hide' : null }
+          : {}),
       };
     case 'unthumbs_up':
       return { ...article, thumbs_up: false };
@@ -115,9 +164,10 @@ export function applyMutationToArticle(
         ...article,
         thumbs_up: true,
         thumbs_down: false,
-        rejected: false,
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
         hidden: false,
-        hide_on_open: false,
+        ...(article.hide_on_open !== undefined ? { hide_on_open: false } : {}),
+        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
     case 'thumbs_down':
       return {
@@ -128,14 +178,16 @@ export function applyMutationToArticle(
         hidden: true,
         hide_on_open: false,
         history_cached: false,
+        hide_reason: 'rejected',
       };
     case 'restore':
       return {
         ...article,
         thumbs_down: false,
-        rejected: false,
+        ...(article.rejected !== undefined ? { rejected: false } : {}),
         hidden: false,
-        hide_on_open: false,
+        ...(article.hide_on_open !== undefined ? { hide_on_open: false } : {}),
+        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
   }
 }
