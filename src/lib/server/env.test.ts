@@ -131,13 +131,15 @@ describe('private environment configuration and guarded loader', () => {
 
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const { verifyPassword } = await import('./auth/password.ts');
-    const { getConfiguredProxyBaseUrl } = await import('./proxy.ts');
+    const { getConfiguredProxyBaseUrl, hasConfiguredProxy } =
+      await import('./proxy.ts');
 
     expect(verifyPassword('dotenv-password')).toBe(true);
     expect(verifyPassword('wrong-password')).toBe(false);
     expect(getConfiguredProxyBaseUrl()).toBe(
       'https://dotenv-proxy.example.workers.dev/',
     );
+    expect(hasConfiguredProxy()).toBe(true);
 
     touchEnv('APP_PASSWORD', 'rotated-runtime-password');
     expect(verifyPassword('dotenv-password')).toBe(false);
@@ -152,9 +154,19 @@ describe('private environment configuration and guarded loader', () => {
     expect(getConfiguredProxyBaseUrl()).toBe(
       'https://runtime-proxy.example.workers.dev/',
     );
+    expect(hasConfiguredProxy()).toBe(true);
+
+    touchEnv('PROXY_BASE_URL', 'ftp://unsupported-scheme.example.com');
+    touchEnv('REDDIT_BASE_URL', 'https://reddit-fallback.example.workers.dev');
+    expect(getConfiguredProxyBaseUrl()).toBe(
+      'https://reddit-fallback.example.workers.dev/',
+    );
+    expect(hasConfiguredProxy()).toBe(true);
 
     touchEnv('PROXY_BASE_URL', '');
+    touchEnv('REDDIT_BASE_URL', 'not-a-valid-url');
     expect(getConfiguredProxyBaseUrl()).toBeUndefined();
+    expect(hasConfiguredProxy()).toBe(false);
   });
 
   it('uses REDDIT_USER_AGENT from $app/env/private in Reddit source and comments fetches', async () => {
