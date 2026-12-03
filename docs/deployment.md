@@ -10,16 +10,15 @@ not change the selected ranking provider.
 
 ### Building the Image
 
-The project uses a multi-stage Dockerfile to minimize the final image size:
+The project uses a three-stage Dockerfile to isolate cached dependency layers and minimize the final image size:
 
 ```dockerfile
-Stage 1 (builder): node:26-slim + native build tools → npm ci + build + prune dev deps
-Stage 2 (runner):  node:26-slim → copy production dependencies and build output
+Stage 1 (prod-deps): node:26-slim → npm ci --omit=dev --ignore-scripts --no-audit --no-fund + better-sqlite3 prebuild check
+Stage 2 (builder):   node:26-slim → npm ci --ignore-scripts --no-audit --no-fund + npm run build
+Stage 3 (runner):    node:26-slim → copy production node_modules from prod-deps and build output from builder
 ```
 
-The final image has no compiler toolchain and runs the app as the unprivileged
-`node` user. Docker reports the container healthy after the public login page
-returns successfully.
+None of the stages install a compiler toolchain (`better-sqlite3` loads its bundled Linux prebuild), and the final image runs the app as the unprivileged `node` user. Docker reports the container healthy after the public login page returns successfully.
 
 The named `feed-me-maybe-data` volume is created from `/app/data`, which is
 owned by `node`. If an older or bind-mounted data directory is still owned by
