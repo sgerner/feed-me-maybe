@@ -27,18 +27,20 @@ vi.mock('./db', async (importOriginal) => {
         dbMemory.outbox.set(item.id, item);
       }
     },
-    async replaceRecords(name: string, values: OfflineMutation[]) {
-      if (name !== 'outbox') return;
-      dbMemory.outbox.clear();
-      for (const item of values) {
-        dbMemory.outbox.set(item.id, item);
-      }
-    },
     async getMetaValue(key: string) {
       return dbMemory.meta.get(key);
     },
     async putMetaValue(key: string, value: string | number) {
       dbMemory.meta.set(key, value);
+    },
+    async replaceRecords(
+      name: string,
+      records: OfflineMutation[],
+      removedIds: string[] = [],
+    ) {
+      if (name !== 'outbox') return;
+      for (const id of removedIds) dbMemory.outbox.delete(id);
+      for (const item of records) dbMemory.outbox.set(item.id, item);
     },
     async settleOutboxReplay(updated: OfflineMutation[], removedIds: string[]) {
       for (const id of removedIds) dbMemory.outbox.delete(id);
@@ -54,6 +56,7 @@ import {
   calculateRetryDelay,
   clearSupersededOfflineMutations,
   coalesceMutations,
+  enqueueOfflineMutation,
   getOfflineMutations,
   isOfflineQueueDrained,
   replayOfflineMutations,
@@ -233,6 +236,9 @@ describe('offline mutation outbox', () => {
       queuedAt: 500,
     });
     expect(result[2].idempotencyKey).not.toBe('conflict-key');
+    expect(result[2].idempotencyKey).toMatch(
+      /^offline-idempotency-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
     const retryRequest = buildInteractionRequest(result[2]);
     expect(retryRequest.headers).toMatchObject({
       'X-Offline-Queued-At': '500',
@@ -242,6 +248,65 @@ describe('offline mutation outbox', () => {
       type: 'hide',
       queuedAt: 500,
     });
+  });
+
+  it('queues mutations with distinct UUID-formatted mutation and idempotency IDs', async () => {
+    const queued = await enqueueOfflineMutation('test-user', {
+      articleId: 'article-uuid-1',
+      type: 'save',
+      queuedAt: 4_200,
+    });
+
+    expect(queued.id).toMatch(
+      /^offline-mutation-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(queued.idempotencyKey).toMatch(
+      /^offline-idempotency-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(queued.id.slice('offline-mutation-'.length)).not.toBe(
+      queued.idempotencyKey.slice('offline-idempotency-'.length),
+    );
+  });
+
+  it('falls back to timestamp-random IDs when crypto.randomUUID is unavailable in insecure contexts', async () => {
+    const insecureCrypto = {
+      getRandomValues: globalThis.crypto.getRandomValues.bind(
+        globalThis.crypto,
+      ),
+    };
+    vi.stubGlobal('crypto', insecureCrypto);
+
+    const queued = await enqueueOfflineMutation('test-user', {
+      articleId: 'article-lan-1',
+      type: 'save',
+      queuedAt: 4_300,
+    });
+
+    expect(queued.id).toMatch(/^offline-mutation-\d+-[a-z0-9]+$/);
+    expect(queued.idempotencyKey).toMatch(
+      /^offline-idempotency-\d+-[a-z0-9]+$/,
+    );
+    expect(queued.id.slice('offline-mutation-'.length)).not.toBe(
+      queued.idempotencyKey.slice('offline-idempotency-'.length),
+    );
+
+    vi.stubGlobal('crypto', undefined);
+    const conflict = mutation(4, 'article-lan-2', 'hide', {
+      state: 'conflict',
+      lastError: 'idempotency conflict',
+      idempotencyKey: 'conflict-key',
+    });
+    const [requeued] = requeueBlockedMutations([conflict], 600);
+    expect(requeued).toMatchObject({
+      id: conflict.id,
+      state: 'pending',
+      queuedAt: 600,
+      nextAttemptAt: 600,
+    });
+    expect(requeued.idempotencyKey).not.toBe('conflict-key');
+    expect(requeued.idempotencyKey).toMatch(
+      /^offline-idempotency-\d+-[a-z0-9]+$/,
+    );
   });
 
   it('builds a replay request with a stable idempotency identity', () => {
