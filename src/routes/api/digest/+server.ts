@@ -1,5 +1,7 @@
 import type { RequestHandler } from './$types';
 import {
+  DigestQueryError,
+  DigestSnapshotNotFoundError,
   getWeeklyDigestArticles,
   parseDigestQuery,
   projectDigestResponse,
@@ -14,12 +16,24 @@ export const GET: RequestHandler = async ({ locals, url, request }) => {
     const query = parseDigestQuery(url);
     const digest = await getWeeklyDigestArticles({
       ...query,
-      signal: request.signal,
+      signal: request?.signal,
     });
     return Response.json(projectDigestResponse(digest));
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith('days must be')) {
+    if (err instanceof DigestSnapshotNotFoundError) {
+      return Response.json(
+        { error: err.message, code: 'SNAPSHOT_NOT_FOUND' },
+        { status: err.status },
+      );
+    }
+    if (
+      err instanceof DigestQueryError ||
+      (err instanceof Error && err.message.startsWith('days must be'))
+    ) {
       return Response.json({ error: err.message }, { status: 400 });
+    }
+    if (request?.signal?.aborted) {
+      return Response.json({ error: 'Request aborted' }, { status: 499 });
     }
     console.error('[api] Failed to build weekly digest:', err);
     return Response.json(

@@ -154,7 +154,7 @@ describe('weekly digest', () => {
     expect(first.totalFeeds).toBe(2);
     expect(first.topStories.length).toBeGreaterThan(0);
     expect(first.missedStories.length).toBeGreaterThan(0);
-    expect(first.themes.length).toBeGreaterThan(0);
+    expect(first.themes).toEqual([]);
     expect(first.summary).toBeTruthy();
 
     const second = await getWeeklyDigestArticles(now + 1_000);
@@ -803,9 +803,9 @@ describe('weekly digest', () => {
     ).run(
       'recent-high',
       'feed-1',
+      'https://example.com/high',
       'Major update arrives',
       'A major update rolled out this week.',
-      0,
       0,
       0,
       1,
@@ -817,9 +817,29 @@ describe('weekly digest', () => {
       now,
       now,
     );
+    db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, read, saved, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'recent-second',
+      'feed-1',
+      'https://example.com/second',
+      'Major update rollout notes',
+      'Second story sharing object-shaped categories.',
+      0,
+      0,
+      0,
+      now - 1000,
+      now - 1000,
+      85,
+      85,
+      '[{"label":"ai"},{"name":"release"}]',
+      now,
+      now,
+    );
 
     const result = await getWeeklyDigestArticles(now);
     const themeNames = result.themes.map((theme) => theme.name);
+    expect(themeNames.length).toBeGreaterThan(0);
     expect(themeNames).not.toContain('Object Object');
     expect(
       themeNames.every((name) => {
@@ -1657,7 +1677,9 @@ describe('weekly digest', () => {
     expect('clusters' in projected).toBe(false);
     expect(projected.themes.length).toBeGreaterThan(0);
     for (const theme of projected.themes) {
+      expect(theme.articles.length).toBeGreaterThanOrEqual(2);
       expect(theme.articles.length).toBeLessThanOrEqual(3);
+      expect(theme.summary).toContain(`${theme.articles.length} articles`);
     }
 
     const expectedKeys = [
@@ -2425,5 +2447,1123 @@ describe('weekly digest', () => {
       hasCredsSpy.mockRestore();
       clientSpy.mockRestore();
     }
+  });
+
+  it('reuses cached AI briefing across default settings, explicit enable, AI pause, and resume with one LLM call, and synthesizes on unpause', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const modelsDev = await import('#lib/server/ai/models-dev.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    const providerSpy = vi.spyOn(modelsDev, 'getProvider').mockResolvedValue({
+      id: 'openai',
+      name: 'OpenAI',
+      baseUrl: 'https://1.1.1.1/v1',
+      requiredEnvVars: ['OPENAI_API_KEY'],
+      models: [
+        {
+          id: 'gpt-4o-mini',
+          name: 'GPT-4o mini',
+          contextWindow: 128_000,
+          inputPrice: 0.15,
+          outputPrice: 0.6,
+          temperature: true,
+        },
+      ],
+    });
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        Response.json({
+          model: 'gpt-4o-mini',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  headline: 'Paid AI synthesis headline',
+                  summary: 'Synthesized from two stories.',
+                  takeaways: ['Grid storage investments accelerated.'],
+                  topSignal: [
+                    {
+                      articleId: 'pause-1',
+                      reason: 'Grid battery capacity doubled.',
+                      status: 'new',
+                    },
+                  ],
+                  worthYourTime: [
+                    {
+                      articleId: 'pause-2',
+                      reason: 'Transmission permitting update.',
+                      status: 'ongoing',
+                    },
+                  ],
+                  whatChanged: [
+                    {
+                      articleId: 'pause-1',
+                      reason: 'New interconnection rule.',
+                      status: 'new',
+                    },
+                  ],
+                  uncertainty: [],
+                  themes: [
+                    {
+                      name: 'Grid Storage',
+                      summary: 'Two articles cover storage rollouts.',
+                      articleIds: ['pause-1', 'pause-2'],
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const db = getDb();
+      const now = Date.now();
+      db.prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'",
+      ).run();
+      const creds = encrypt(JSON.stringify({ apiKey: 'digest-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'pause-cfg',
+        'openai',
+        'gpt-4o-mini',
+        'https://1.1.1.1/v1',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-pause',
+        'https://example.com/pause.xml',
+        'Pause Feed',
+        now,
+        now,
+      );
+      for (const [id, title] of [
+        ['pause-1', 'Battery storage rollout expands'],
+        ['pause-2', 'Regional transmission rules updated'],
+      ] as const) {
+        db.prepare(
+          'INSERT INTO articles (id, feed_id, url, title, summary, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 85, 85, ?, ?, ?)',
+        ).run(
+          id,
+          'feed-pause',
+          `https://example.com/${id}`,
+          title,
+          `${title} summary`,
+          now - 5_000,
+          now - 5_000,
+          '["energy"]',
+          now,
+          now,
+        );
+      }
+
+      const initial = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(initial.aiEnabled).toBe(true);
+      expect(initial.aiGenerated).toBe(true);
+      expect(initial.cacheHit).toBe(false);
+      expect(initial.headline).toBe('Paid AI synthesis headline');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 100);
+      const afterEnable = await getWeeklyDigestArticles({
+        now: now + 200,
+        windowDays: 7,
+      });
+      expect(afterEnable.cacheHit).toBe(true);
+      expect(afterEnable.aiGenerated).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      ).run(now + 300);
+      const duringPause = await getWeeklyDigestArticles({
+        now: now + 400,
+        windowDays: 7,
+      });
+      expect(duringPause.aiEnabled).toBe(false);
+      expect(duringPause.aiGenerated).toBe(false);
+      expect(duringPause.headline).toBe('A calm look at your reading');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 500);
+      const afterResume = await getWeeklyDigestArticles({
+        now: now + 600,
+        windowDays: 7,
+      });
+      expect(afterResume.cacheHit).toBe(true);
+      expect(afterResume.aiGenerated).toBe(true);
+      expect(afterResume.headline).toBe('Paid AI synthesis headline');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Viewing a cold 14-day window while paused, then enabling AI 1s later synthesizes immediately
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      ).run(now + 700);
+      const paused14 = await getWeeklyDigestArticles({
+        now: now + 700,
+        windowDays: 14,
+      });
+      expect(paused14.aiGenerated).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 800);
+      const unpaused14 = await getWeeklyDigestArticles({
+        now: now + 800,
+        windowDays: 14,
+      });
+      expect(unpaused14.aiGenerated).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      providerSpy.mockRestore();
+      vi.unstubAllGlobals();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
+
+  it('coalesces concurrent forceRefresh requests and isolates active flights across credential key rotation', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const modelsDev = await import('#lib/server/ai/models-dev.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    const providerSpy = vi.spyOn(modelsDev, 'getProvider').mockResolvedValue({
+      id: 'openai',
+      name: 'OpenAI',
+      baseUrl: 'https://1.1.1.1/v1',
+      requiredEnvVars: ['OPENAI_API_KEY'],
+      models: [
+        {
+          id: 'gpt-4o-mini',
+          name: 'GPT-4o mini',
+          contextWindow: 128_000,
+          inputPrice: 0.15,
+          outputPrice: 0.6,
+          temperature: true,
+        },
+      ],
+    });
+
+    const seenBearerTokens: string[] = [];
+    const upstreamSignals: Array<AbortSignal | null | undefined> = [];
+    const resolvers: Array<(value: Response) => void> = [];
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      seenBearerTokens.push(headers.get('authorization') ?? '');
+      upstreamSignals.push(init?.signal);
+      return new Promise<Response>((resolve) => {
+        resolvers.push(resolve);
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const db = getDb();
+      const now = Date.now();
+      db.prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'",
+      ).run();
+      const creds1 = encrypt(JSON.stringify({ apiKey: 'key-gen-1' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'coalesce-cfg',
+        'openai',
+        'gpt-4o-mini',
+        'https://1.1.1.1/v1',
+        creds1.encrypted,
+        creds1.nonce,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-coalesce',
+        'https://example.com/coalesce.xml',
+        'Coalesce Feed',
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, summary, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 90, 90, ?, ?, ?)',
+      ).run(
+        'coalesce-1',
+        'feed-coalesce',
+        'https://example.com/coalesce-1',
+        'Coalesced briefing story',
+        'Coalesced summary',
+        now - 2_000,
+        now - 2_000,
+        '["news"]',
+        now,
+        now,
+      );
+
+      const cancelFirst = new AbortController();
+      const req1 = getWeeklyDigestArticles({
+        now,
+        windowDays: 30,
+        forceRefresh: true,
+        signal: cancelFirst.signal,
+      });
+      const req2 = getWeeklyDigestArticles({
+        now: now + 5,
+        windowDays: 30,
+        forceRefresh: true,
+      });
+
+      await vi.waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      });
+      expect(seenBearerTokens[0]).toBe('Bearer key-gen-1');
+
+      // Canceling one waiter rejects only that waiter while keeping the flight alive for req2
+      cancelFirst.abort();
+      await expect(req1).rejects.toThrow(/abort/i);
+      expect(upstreamSignals[0]?.aborted).toBe(false);
+
+      // Rotate key while req2's flight is still active -> req3 starts a separate flight with key-gen-2
+      const creds2 = encrypt(JSON.stringify({ apiKey: 'key-gen-2' }));
+      db.prepare(
+        'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, updated_at = ? WHERE id = ?',
+      ).run(creds2.encrypted, creds2.nonce, now + 100, 'coalesce-cfg');
+
+      const req3 = getWeeklyDigestArticles({
+        now: now + 110,
+        windowDays: 30,
+        forceRefresh: true,
+      });
+
+      await vi.waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+      expect(seenBearerTokens[1]).toBe('Bearer key-gen-2');
+
+      // Resolve superseded flight AFTER rotated flight to verify superseded flight cannot overwrite cache/history
+      resolvers[1]!(
+        Response.json({
+          model: 'gpt-4o-mini',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  headline: 'Fresh key synthesis',
+                  summary: 'Generated with key-gen-2.',
+                  takeaways: ['Rotated credential used.'],
+                  topSignal: [
+                    {
+                      articleId: 'coalesce-1',
+                      reason: 'Fresh key signal.',
+                      status: 'new',
+                    },
+                  ],
+                  worthYourTime: [],
+                  whatChanged: [],
+                  uncertainty: [],
+                  themes: [],
+                }),
+              },
+            },
+          ],
+        }),
+      );
+      const res3 = await req3;
+      expect(res3.headline).toBe('Fresh key synthesis');
+
+      resolvers[0]!(
+        Response.json({
+          model: 'gpt-4o-mini',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  headline: 'Stale key synthesis',
+                  summary: 'Generated with key-gen-1.',
+                  takeaways: ['Superseded flight.'],
+                  topSignal: [
+                    {
+                      articleId: 'coalesce-1',
+                      reason: 'Stale key signal.',
+                      status: 'new',
+                    },
+                  ],
+                  worthYourTime: [],
+                  whatChanged: [],
+                  uncertainty: [],
+                  themes: [],
+                }),
+              },
+            },
+          ],
+        }),
+      );
+      const res2 = await req2;
+      expect(res2.headline).toBe('Stale key synthesis');
+
+      // Subsequent cached read returns Fresh key synthesis (not overwritten by superseded flight!)
+      const cachedRead = await getWeeklyDigestArticles({
+        now: now + 200,
+        windowDays: 30,
+      });
+      expect(cachedRead.cacheHit).toBe(true);
+      expect(cachedRead.headline).toBe('Fresh key synthesis');
+    } finally {
+      providerSpy.mockRestore();
+      vi.unstubAllGlobals();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
+
+  it('includes feedId in activeFeeds, merges duplicate themes case-insensitively, deduplicates legacy history, and retains AI cache across 8 503 refreshes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { normalizeCalmBriefingResponse } = await import('./digest');
+    const { GET } = await import('../../routes/api/digest/+server');
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    const completeChatMock = vi.fn();
+    const aiSpy = vi
+      .spyOn(runtimeModule, 'getConfiguredAiClient')
+      .mockImplementation(
+        async () =>
+          ({
+            completeChat: completeChatMock,
+          }) as unknown as Awaited<
+            ReturnType<typeof runtimeModule.getConfiguredAiClient>
+          >,
+      );
+
+    try {
+      const db = getDb();
+      const now = Date.now();
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?), (?, ?, ?, 1, ?, ?), (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-untitled',
+        'https://example.com/u.xml',
+        '   ',
+        now,
+        now,
+        'feed-dup-1',
+        'https://example.com/d1.xml',
+        'Daily Tech',
+        now,
+        now,
+        'feed-dup-2',
+        'https://example.com/d2.xml',
+        'Daily Tech',
+        now,
+        now,
+      );
+
+      for (const [id, feedId, title] of [
+        ['art-u', 'feed-untitled', 'Untitled report'],
+        ['art-d1', 'feed-dup-1', 'Duplicate one report'],
+        ['art-d2', 'feed-dup-2', 'Duplicate two report'],
+      ] as const) {
+        db.prepare(
+          `INSERT INTO articles
+             (id, feed_id, url, title, summary, published_at, fetched_at,
+              heuristic_score, combined_score, categories, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 85, 85, '["tech"]', ?, ?)`,
+        ).run(
+          id,
+          feedId,
+          `https://example.com/${id}`,
+          title,
+          `${title} summary`,
+          now - 1_000,
+          now - 1_000,
+          now,
+          now,
+        );
+      }
+
+      const normalized = normalizeCalmBriefingResponse(
+        {
+          headline: 'Theme merge test',
+          summary: 'Grounded summary.',
+          takeaways: [],
+          topSignal: [{ articleId: 'art-d1', reason: 'Lead story.' }],
+          worthYourTime: [],
+          whatChanged: [],
+          uncertainty: [],
+          themes: [
+            {
+              name: 'Policy Update',
+              summary: '',
+              articleIds: ['art-d1', 'art-u'],
+            },
+            {
+              name: '  policy   UPDATE ',
+              summary: 'Combined policy summary.',
+              articleIds: ['art-u', 'art-d2'],
+            },
+          ],
+        },
+        new Set(['art-u', 'art-d1', 'art-d2']),
+      );
+      expect(normalized?.themes).toEqual([
+        {
+          name: 'Policy Update',
+          summary: 'Combined policy summary.',
+          articleIds: ['art-d1', 'art-u', 'art-d2'],
+        },
+      ]);
+
+      // Seed unsigned legacy history rows + AI vs fallback duplicate signature
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('calm_daily_briefing_history', ?, ?)",
+      ).run(
+        JSON.stringify([
+          {
+            generatedAt: now - 50_000,
+            windowDays: 7,
+            headline: 'Unsigned Legacy Briefing',
+            totalArticles: 3,
+            deduplicatedArticles: 3,
+          },
+          {
+            generatedAt: now - 50_000,
+            windowDays: 7,
+            headline: 'Unsigned Legacy Briefing',
+            totalArticles: 3,
+            deduplicatedArticles: 3,
+            signature: '   ',
+          },
+          {
+            generatedAt: now - 30_000,
+            windowDays: 7,
+            headline: 'A calm look at your reading',
+            totalArticles: 3,
+            deduplicatedArticles: 3,
+            signature: 'shared-sig',
+            source: 'fallback',
+          },
+          {
+            generatedAt: now - 35_000,
+            windowDays: 7,
+            headline: 'AI Synthesized Headline',
+            totalArticles: 3,
+            deduplicatedArticles: 3,
+            signature: 'shared-sig',
+            source: 'ai',
+          },
+        ]),
+        now,
+      );
+
+      const creds = encrypt(JSON.stringify({ apiKey: 'digest-503-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'digest-503-cfg',
+        'openai',
+        'gpt-4o-mini',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now);
+
+      completeChatMock.mockResolvedValueOnce(
+        JSON.stringify({
+          headline: 'Grounded Weekly Signal',
+          summary: 'One key resilience development this week.',
+          takeaways: ['Resilience safeguards held steady.'],
+          topSignal: [
+            {
+              articleId: 'art-d1',
+              reason: 'Primary report on resilience.',
+              status: 'new',
+            },
+          ],
+          worthYourTime: [],
+          whatChanged: [],
+          uncertainty: [],
+          themes: [
+            {
+              name: 'System Resilience',
+              summary: 'Coverage on reliability.',
+              articleIds: ['art-d1'],
+            },
+          ],
+        }),
+      );
+
+      const initialRes = await GET({
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/api/digest?refresh=1'),
+        request: new Request('http://localhost/api/digest?refresh=1'),
+      } as never);
+      const initialBody = await initialRes.json();
+      expect(initialBody.aiGenerated).toBe(true);
+      expect(initialBody.headline).toBe('Grounded Weekly Signal');
+      expect(initialBody.activeFeeds).toEqual([
+        { feedId: 'feed-dup-1', title: 'Daily Tech', count: 1 },
+        { feedId: 'feed-dup-2', title: 'Daily Tech', count: 1 },
+        { feedId: 'feed-untitled', title: 'Unknown Feed', count: 1 },
+      ]);
+      expect(
+        initialBody.history.find(
+          (e: { signature: string }) => e.signature === 'shared-sig',
+        )?.headline,
+      ).toBe('AI Synthesized Headline');
+
+      completeChatMock.mockRejectedValue(
+        new ProviderHttpError('Service Unavailable', 503),
+      );
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const refreshRes = await GET({
+          locals: { sessionId: 'sess' },
+          url: new URL('http://localhost/api/digest?refresh=1'),
+          request: new Request('http://localhost/api/digest?refresh=1'),
+        } as never);
+        const refreshBody = await refreshRes.json();
+        expect(refreshBody.aiGenerated).toBe(false);
+        expect(refreshBody.history[0]?.headline).toBe('Grounded Weekly Signal');
+      }
+
+      const cachedRes = await GET({
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/api/digest'),
+        request: new Request('http://localhost/api/digest'),
+      } as never);
+      const cachedBody = await cachedRes.json();
+      expect(cachedBody.cacheHit).toBe(true);
+      expect(cachedBody.aiGenerated).toBe(true);
+      expect(cachedBody.headline).toBe('Grounded Weekly Signal');
+    } finally {
+      aiSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
+
+  it('reserves global prompt slots across categories so 20 News feeds never crowd out 3 Work feeds, and isolates category and feed scopes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      deduplicateDigestArticles,
+      getWeeklyDigestArticles,
+      getWeeklyDigestSelectionPreview,
+    } = await import('./digest');
+    const db = getDb();
+    const now = Date.now();
+
+    const newsSubjects = [
+      'semiconductor',
+      'solar',
+      'maritime',
+      'railways',
+      'aviation',
+      'biotech',
+      'fusion',
+      'robotics',
+      'quantum',
+      'telecom',
+      'agriculture',
+      'hydrology',
+      'geothermal',
+      'satellites',
+      'metallurgy',
+      'ceramics',
+      'photonics',
+      'acoustics',
+      'logistics',
+      'immunology',
+    ];
+    const newsVerbs = ['expands', 'revises', 'benchmarks', 'launches'];
+
+    for (let f = 1; f <= 20; f += 1) {
+      const feedId = `news-feed-${f}`;
+      const subject = newsSubjects[f - 1];
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        feedId,
+        `https://news-${f}.example.com/rss`,
+        `News Source ${f}`,
+        'News',
+        now,
+        now,
+      );
+      for (let a = 1; a <= 4; a += 1) {
+        const id = `news-${f}-${a}`;
+        const verb = newsVerbs[a - 1];
+        const publishedAt = now - (f * 10 + a) * 60_000;
+        db.prepare(
+          `INSERT INTO articles
+             (id, feed_id, url, title, summary, published_at, fetched_at,
+              heuristic_score, combined_score, categories, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '["news"]', ?, ?)`,
+        ).run(
+          id,
+          feedId,
+          `https://news-${f}.example.com/${subject}-${verb}`,
+          `${subject} ${verb} regional milestone ${f * 100 + a}`,
+          `Unique ${subject} ${verb} briefing note.`,
+          publishedAt,
+          publishedAt,
+          95 - a,
+          95 - a,
+          now,
+          now,
+        );
+      }
+    }
+
+    const workSubjects = ['compiler', 'database', 'scheduler'];
+    const workAspects = ['latency', 'migration'];
+
+    for (let f = 1; f <= 3; f += 1) {
+      const feedId = `work-feed-${f}`;
+      const subject = workSubjects[f - 1];
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        feedId,
+        `https://work-${f}.example.com/rss`,
+        `Work Team ${f}`,
+        'Work',
+        now,
+        now,
+      );
+      for (let a = 1; a <= 2; a += 1) {
+        const id = `work-${f}-${a}`;
+        const aspect = workAspects[a - 1];
+        const publishedAt = now - (200 + f * 10 + a) * 60_000;
+        db.prepare(
+          `INSERT INTO articles
+             (id, feed_id, url, title, summary, published_at, fetched_at,
+              heuristic_score, combined_score, categories, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '["engineering"]', ?, ?)`,
+        ).run(
+          id,
+          feedId,
+          `https://work-${f}.example.com/${subject}-${aspect}`,
+          `${subject} ${aspect} retrospectives memo ${f * 10 + a}`,
+          `Quiet folder ${subject} ${aspect} writeup.`,
+          publishedAt,
+          publishedAt,
+          45 - a,
+          45 - a,
+          now,
+          now,
+        );
+      }
+    }
+
+    const globalResult = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    expect(globalResult.limit).toBe(60);
+    expect(globalResult.totalArticles).toBe(86);
+    expect(globalResult.category).toBeNull();
+    expect(globalResult.feedId).toBeNull();
+
+    const { representatives } = deduplicateDigestArticles(
+      globalResult.allArticles,
+    );
+    const selectedPromptItems =
+      getWeeklyDigestSelectionPreview(representatives);
+    expect(selectedPromptItems).toHaveLength(60);
+    const selectedWorkItems = selectedPromptItems.filter((item) =>
+      item.id.startsWith('work-'),
+    );
+    expect(selectedWorkItems).toHaveLength(6);
+    expect(
+      globalResult.topStories.some(
+        (story) => story.article.feed_category === 'Work',
+      ),
+    ).toBe(true);
+
+    const workResult = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      category: 'Work',
+    });
+    expect(workResult.category).toBe('Work');
+    expect(workResult.feedId).toBeNull();
+    expect(workResult.totalFeeds).toBe(3);
+    expect(workResult.totalArticles).toBe(6);
+    expect(
+      workResult.allArticles.every((item) => item.feed_category === 'Work'),
+    ).toBe(true);
+
+    const feedResult = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      feedId: 'work-feed-2',
+    });
+    expect(feedResult.feedId).toBe('work-feed-2');
+    expect(feedResult.category).toBeNull();
+    expect(feedResult.totalFeeds).toBe(1);
+    expect(feedResult.totalArticles).toBe(2);
+    expect(
+      feedResult.allArticles.every((item) => item.feed_id === 'work-feed-2'),
+    ).toBe(true);
+  });
+
+  it('shares exact saved-issue articleIds membership and order with live triage overlay across getCachedOfflineDigests and ?signature= reopen, and rejects unknown or expired signatures without provider calls', async () => {
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      DigestSnapshotNotFoundError,
+      getCachedOfflineDigests,
+      getWeeklyDigestArticles,
+    } = await import('./digest');
+    const db = getDb();
+    const now = Date.now();
+
+    try {
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?), (?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'hist-feed-a',
+        'https://hist-a.example.com/rss',
+        'History Alpha',
+        'Work',
+        now,
+        now,
+        'hist-feed-b',
+        'https://hist-b.example.com/rss',
+        'History Beta',
+        'Work',
+        now,
+        now,
+      );
+
+      for (const [id, feedId, score, offset] of [
+        ['snap-1', 'hist-feed-a', 92, 3_000],
+        ['snap-2', 'hist-feed-a', 82, 6_000],
+        ['snap-3', 'hist-feed-b', 72, 9_000],
+      ] as const) {
+        db.prepare(
+          `INSERT INTO articles
+             (id, feed_id, url, title, summary, published_at, fetched_at,
+              heuristic_score, combined_score, categories, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '["work"]', ?, ?)`,
+        ).run(
+          id,
+          feedId,
+          `https://hist.example.com/${id}`,
+          `Snapshot story ${id}`,
+          `Summary for ${id}`,
+          now - offset,
+          now - offset,
+          score,
+          score,
+          now,
+          now,
+        );
+      }
+
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      ).run(now);
+      const savedIssue = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+        category: 'Work',
+      });
+      const savedSignature = savedIssue.signature;
+      expect(savedIssue.allArticles.map((a) => a.id)).toEqual([
+        'snap-1',
+        'snap-2',
+        'snap-3',
+      ]);
+
+      // Mutate visibility, scores, feed enabled state, AND add a later arrival in the same window:
+      // - snap-1: read=1, saved=1, hidden=1, heuristic_score lowered to 5
+      // - snap-2: thumbs_down=1, rejected=1, cleared_at set
+      // - hist-feed-b: disabled (affecting snap-3)
+      // - snap-later: arrives inside window with score 99
+      db.prepare(
+        'UPDATE articles SET read = 1, saved = 1, hidden = 1, heuristic_score = 5, combined_score = 5 WHERE id = ?',
+      ).run('snap-1');
+      db.prepare(
+        'UPDATE articles SET read = 1, thumbs_down = 1, rejected = 1, cleared_at = ? WHERE id = ?',
+      ).run(now + 1_000, 'snap-2');
+      db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+        'hist-feed-b',
+      );
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, published_at, fetched_at,
+            heuristic_score, combined_score, categories, created_at, updated_at)
+         VALUES ('snap-later', 'hist-feed-a', 'https://hist.example.com/later',
+                 'Later arrival', 'Arrived after snapshot', ?, ?, 99, 99, '["work"]', ?, ?)`,
+      ).run(now - 500, now - 500, now + 1_500, now + 1_500);
+
+      // Enable AI to assert neither offline cache hydration nor snapshot reopen touches the provider
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 2_000);
+      aiSpy.mockClear();
+
+      // 1. Offline cache hydration preserves exact saved-issue membership & order + overlays live triage
+      const offlineDigests = getCachedOfflineDigests(8);
+      expect(aiSpy).not.toHaveBeenCalled();
+      const offlineWork = offlineDigests.find(
+        (d) => d.id === 'briefing-cat-Work-7',
+      );
+      expect(offlineWork).toBeDefined();
+      const offlinePayload = offlineWork!.payload as {
+        allArticles: Array<{
+          id: string;
+          read: number;
+          saved: number;
+          hidden: number;
+          thumbs_down?: number;
+        }>;
+      };
+      expect(offlinePayload.allArticles.map((a) => a.id)).toEqual([
+        'snap-1',
+        'snap-2',
+        'snap-3',
+      ]);
+      expect(offlinePayload.allArticles[0]).toMatchObject({
+        id: 'snap-1',
+        read: 1,
+        saved: 1,
+        hidden: 1,
+      });
+      expect(offlinePayload.allArticles[1]).toMatchObject({
+        id: 'snap-2',
+        read: 1,
+        thumbs_down: 1,
+      });
+
+      // 2. Historical ?signature= reopen uses the exact same contract
+      const reopened = await getWeeklyDigestArticles({
+        now: now + 3_000,
+        signature: savedSignature,
+      });
+      expect(aiSpy).not.toHaveBeenCalled();
+      expect(reopened.isHistorical).toBe(true);
+      expect(reopened.allArticles.map((a) => a.id)).toEqual([
+        'snap-1',
+        'snap-2',
+        'snap-3',
+      ]);
+      expect(reopened.allArticles[0]).toMatchObject({
+        id: 'snap-1',
+        read: 1,
+        saved: 1,
+        hidden: 1,
+      });
+      expect(reopened.allArticles[1]).toMatchObject({
+        id: 'snap-2',
+        read: 1,
+        thumbs_down: 1,
+      });
+
+      // 3. Unknown signature throws DigestSnapshotNotFoundError without provider calls
+      await expect(
+        getWeeklyDigestArticles({
+          now: now + 4_000,
+          signature: 'nonexistent-signature',
+        }),
+      ).rejects.toBeInstanceOf(DigestSnapshotNotFoundError);
+      expect(aiSpy).not.toHaveBeenCalled();
+
+      // 4. Evict savedSignature beyond the 12-snapshot cap and remove scoped cache -> expired signature throws DigestSnapshotNotFoundError without provider calls
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      ).run(now + 5_000);
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'weekly_digest_cache:7:category:Work'",
+      ).run();
+      for (let i = 1; i <= 13; i += 1) {
+        const ts = now + 10_000 + i * 2_000;
+        db.prepare(
+          `INSERT INTO articles
+             (id, feed_id, url, title, summary, published_at, fetched_at,
+              heuristic_score, combined_score, categories, created_at, updated_at)
+           VALUES (?, 'hist-feed-a', ?, ?, ?, ?, ?, 80, 80, '["work"]', ?, ?)`,
+        ).run(
+          `evict-${i}`,
+          `https://hist.example.com/evict-${i}`,
+          `Eviction story ${i}`,
+          `Summary ${i}`,
+          ts - 500,
+          ts - 500,
+          ts,
+          ts,
+        );
+        await getWeeklyDigestArticles({ now: ts, windowDays: 7 });
+      }
+
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 50_000);
+      aiSpy.mockClear();
+
+      await expect(
+        getWeeklyDigestArticles({
+          now: now + 60_000,
+          signature: savedSignature,
+        }),
+      ).rejects.toBeInstanceOf(DigestSnapshotNotFoundError);
+      expect(aiSpy).not.toHaveBeenCalled();
+    } finally {
+      aiSpy.mockRestore();
+    }
+  });
+
+  it('requires >=2 stories for heuristic themes, reconciles projected theme counts, and excludes zero-story windows from briefing history', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getWeeklyDigestArticles, projectDigestResponse } =
+      await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 10, 29, 12, 0, 0);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-hist',
+      'https://example.com/hist.xml',
+      'History Feed',
+      now,
+      now,
+    );
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('calm_daily_briefing_history', ?, ?)",
+    ).run(
+      JSON.stringify([
+        {
+          generatedAt: now - 60_000,
+          windowDays: 1,
+          headline: 'Quiet empty run',
+          totalArticles: 0,
+          deduplicatedArticles: 0,
+          signature: 'sig-zero',
+        },
+      ]),
+      now - 60_000,
+    );
+
+    const emptyDay = await getWeeklyDigestArticles({
+      now,
+      windowDays: 1,
+      forceRefresh: true,
+    });
+    expect(emptyDay.totalArticles).toBe(0);
+    expect(emptyDay.history).toEqual([]);
+
+    const fiveDaysAgo = now - 5 * 24 * 60 * 60 * 1000;
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, published_at, fetched_at,
+          heuristic_score, combined_score, categories, created_at, updated_at)
+       VALUES (?, 'feed-hist', ?, ?, ?, ?, ?, 80, 80, '["solo"]', ?, ?)`,
+    ).run(
+      'solo-7d',
+      'https://example.com/solo-7d',
+      'Standalone quantum compiler benchmark',
+      'Single story in window.',
+      fiveDaysAgo,
+      fiveDaysAgo,
+      now,
+      now,
+    );
+
+    const singleStoryBriefing = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    expect(singleStoryBriefing.themes).toEqual([]);
+    expect(singleStoryBriefing.history).toHaveLength(1);
+    expect(singleStoryBriefing.history[0]).toMatchObject({
+      windowDays: 7,
+      totalArticles: 1,
+    });
+
+    const emptyAgain = await getWeeklyDigestArticles({
+      now: now + 1_000,
+      windowDays: 1,
+      forceRefresh: true,
+    });
+    expect(emptyAgain.history).toHaveLength(1);
+    expect(emptyAgain.history[0]?.windowDays).toBe(7);
+
+    const distinctTitles = [
+      'Grid storage batteries ship nationwide',
+      'Grid storage tariffs shift markets',
+      'Grid storage auctions clear early',
+      'Grid storage permits accelerate deployments',
+    ];
+    for (let i = 1; i <= 4; i += 1) {
+      const ts = now - (4 + i * 0.1) * 24 * 60 * 60 * 1000;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, published_at, fetched_at,
+            heuristic_score, combined_score, categories, created_at, updated_at)
+         VALUES (?, 'feed-hist', ?, ?, ?, ?, ?, ?, ?, '["systems"]', ?, ?)`,
+      ).run(
+        `shared-${i}`,
+        `https://example.com/shared-${i}`,
+        distinctTitles[i - 1],
+        `Shared topic story ${i}.`,
+        ts,
+        ts,
+        95 - i,
+        95 - i,
+        now,
+        now,
+      );
+    }
+
+    const multiStory = await getWeeklyDigestArticles({
+      now: now + 2_000,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    const projected = projectDigestResponse(multiStory);
+    const gridTheme = projected.themes.find(
+      (theme) => theme.name === 'Grid Storage',
+    );
+    expect(gridTheme).toBeDefined();
+    expect(gridTheme?.articles).toHaveLength(3);
+    expect(gridTheme?.summary).toBe('3 articles centered on Grid Storage.');
   });
 });
