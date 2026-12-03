@@ -7,7 +7,10 @@ import {
   isBrokenThumbnailElement,
   isCardControlTarget,
   isCardLinkTarget,
+  MIN_OVERFLOW_MENU_MAX_HEIGHT_PX,
   resolveCardBodyClickAction,
+  resolveOverflowMenuLayout,
+  resolveOverflowMenuMaxHeight,
   resolveOverflowMenuPlacement,
   shouldPreventCardBodyMiddleMouseDown,
   shouldShowCardThumbnail,
@@ -456,7 +459,7 @@ describe('resolveOverflowMenuPlacement', () => {
       }),
     ).toBe('down');
 
-    // Tight viewport where neither side fits: chooses "down" only when bottomClearance > topClearance
+    // Tight viewport where neither side fits: chooses "down" only when bottom clearance > topClearance
     expect(
       resolveOverflowMenuPlacement({
         triggerTop: 120,
@@ -468,6 +471,93 @@ describe('resolveOverflowMenuPlacement', () => {
         mobileNavHeight: 64,
       }),
     ).toBe('down');
+
+    expect(
+      resolveOverflowMenuPlacement({
+        triggerTop: 170,
+        triggerBottom: 210,
+        menuHeight: 152,
+        containerTop: 56,
+        containerBottom: 300,
+        viewportHeight: 300,
+        mobileNavHeight: 64,
+      }),
+    ).toBe('up');
+  });
+
+  it('uses full <main> bounds and computes unclipped maxHeight across 360px-375px landscape viewports', () => {
+    // 667x375 landscape: mid-viewport trigger flips downward over .mobile-core-nav (z-index 35 > 30)
+    // where full <main> clearance fits all three 44px items (154px).
+    const landscape375 = resolveOverflowMenuLayout({
+      triggerTop: 148,
+      triggerBottom: 192,
+      menuHeight: 154,
+      containerTop: 0,
+      containerBottom: 375,
+      viewportHeight: 375,
+      mobileNavHeight: 64,
+    });
+    expect(landscape375).toEqual({
+      placement: 'down',
+      maxHeight: 175,
+    });
+
+    // 740x360 and 640x360 landscape: mid-viewport trigger flips downward with 168px maxHeight (>= 154px).
+    const landscape360Down = resolveOverflowMenuLayout({
+      triggerTop: 140,
+      triggerBottom: 184,
+      menuHeight: 154,
+      containerTop: 0,
+      containerBottom: 360,
+      viewportHeight: 360,
+      mobileNavHeight: 64,
+    });
+    expect(landscape360Down).toEqual({
+      placement: 'down',
+      maxHeight: 168,
+    });
+
+    // Lower trigger on 640x360 opens upward with enough room above for all three 44px buttons.
+    const landscape360Up = resolveOverflowMenuLayout({
+      triggerTop: 220,
+      triggerBottom: 264,
+      menuHeight: 154,
+      containerTop: 0,
+      containerBottom: 360,
+      viewportHeight: 360,
+      mobileNavHeight: 64,
+    });
+    expect(landscape360Up).toEqual({
+      placement: 'up',
+      maxHeight: 212,
+    });
+
+    // Sub-320px ultra-short viewport bounds maxHeight inside <main> while keeping >= 1 full 44px button floor.
+    const ultraShort = resolveOverflowMenuLayout({
+      triggerTop: 96,
+      triggerBottom: 140,
+      menuHeight: 154,
+      containerTop: 0,
+      containerBottom: 280,
+      viewportHeight: 280,
+      mobileNavHeight: 64,
+    });
+    expect(ultraShort).toEqual({
+      placement: 'down',
+      maxHeight: 132,
+    });
+
+    expect(
+      resolveOverflowMenuMaxHeight(
+        {
+          triggerTop: 20,
+          triggerBottom: 64,
+          menuHeight: 154,
+          viewportHeight: 90,
+        },
+        'down',
+      ),
+    ).toBe(MIN_OVERFLOW_MENU_MAX_HEIGHT_PX);
   });
 });
 
