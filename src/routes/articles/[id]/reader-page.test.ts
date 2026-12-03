@@ -1314,4 +1314,80 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       options: { behavior: 'smooth', block: 'start' },
     });
   });
+
+  it('resolves empty <a name> anchors to visible heading targets while honoring target scrollMarginTop fallback and native link focusability', async () => {
+    const {
+      target,
+      mainEl,
+      focusCalls,
+      setScrollMarginTop,
+      flushUi,
+      dispatchPrimaryClick,
+    } = await mountReaderPage({
+      content: [
+        '<h2 id="intro">Introduction</h2>',
+        '<p><a id="fnref-1" href="#legacy-anchor">[1]</a></p>',
+        '<details id="legacy-details"><summary>Archived Notes</summary><a name="legacy-anchor"></a><h2 id="legacy-heading">Legacy Heading</h2><p><a href="#fnref-1">Back to ref</a></p></details>',
+      ].join(''),
+    });
+
+    expect(mainEl).not.toBeNull();
+    mainEl!.scrollTop = 80;
+    attachRect(mainEl!, { top: 0, height: 800, bottom: 800 });
+
+    const legacyDetails = target.querySelector(
+      '#user-content-legacy-details',
+    ) as HTMLDetailsElement;
+    const legacyAnchor = target.querySelector(
+      '#user-content-legacy-anchor',
+    ) as HTMLElement;
+    const legacyHeading = target.querySelector(
+      '#user-content-legacy-heading',
+    ) as HTMLElement;
+    const fnRefLink = target.querySelector(
+      '#user-content-fnref-1',
+    ) as HTMLAnchorElement;
+    const backLink = legacyDetails.querySelector(
+      'a[href="#user-content-fnref-1"]',
+    ) as HTMLAnchorElement;
+
+    // Set scrollMarginTop only on the raw anchor target to verify fallback when focusEl !== targetEl
+    setScrollMarginTop(legacyAnchor, '52px');
+    attachRect(legacyHeading, { top: 500, bottom: 540 });
+    attachRect(fnRefLink, { top: 160, bottom: 184 });
+
+    mainEl!.scrollTo.mockClear();
+    focusCalls.length = 0;
+
+    dispatchPrimaryClick(fnRefLink);
+    await flushUi();
+
+    // 80 + (500 - 0) - 52 = 528; activeHeadingId syncs to resolved focusEl.id
+    expect(legacyDetails.open).toBe(true);
+    expect(mainEl!.scrollTo).toHaveBeenCalledWith({
+      top: 528,
+      behavior: 'smooth',
+    });
+    expect(legacyHeading.getAttribute('tabindex')).toBe('-1');
+    expect(focusCalls[focusCalls.length - 1]).toEqual({
+      target: legacyHeading,
+      options: { preventScroll: true },
+    });
+    const legacyTocLink = target.querySelector(
+      'nav[aria-label="Table of contents"] a[href="#user-content-legacy-heading"]',
+    );
+    expect(legacyTocLink?.getAttribute('aria-current')).toBe('location');
+
+    // Clicking back to natively focusable <a href> preserves native focus without adding tabindex="-1"
+    mainEl!.scrollTo.mockClear();
+    focusCalls.length = 0;
+    dispatchPrimaryClick(backLink);
+    await flushUi();
+
+    expect(fnRefLink.hasAttribute('tabindex')).toBe(false);
+    expect(focusCalls[focusCalls.length - 1]).toEqual({
+      target: fnRefLink,
+      options: { preventScroll: true },
+    });
+  });
 });
