@@ -1236,13 +1236,6 @@
     };
   });
 
-  function escapeCssIdent(value: string): string {
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-      return CSS.escape(value);
-    }
-    return value.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-  }
-
   function syncActiveHeading(
     mainEl?: HTMLElement | null,
     headings: readonly ReaderHeading[] = outlineHeadings,
@@ -1257,7 +1250,7 @@
     let current = headings[0]?.id ?? '';
     for (const heading of headings) {
       const el = articleContentEl.querySelector<HTMLElement>(
-        `#${escapeCssIdent(heading.id)}`,
+        `#${CSS.escape(heading.id)}`,
       );
       if (!el) continue;
       if (el.getBoundingClientRect().top <= threshold) {
@@ -1285,7 +1278,7 @@
     if (!normalizedId) return false;
 
     const targetEl = readerArticleEl.querySelector<HTMLElement>(
-      `#${escapeCssIdent(normalizedId)}`,
+      `#${CSS.escape(normalizedId)}`,
     );
     if (!targetEl) return false;
 
