@@ -73,9 +73,18 @@ function createFixtures(): WebhookFixture[] {
   ];
 }
 
-function stubDomGlobals(): void {
+let stubDomGlobals: () => void = () => {};
+
+beforeAll(async () => {
+  const parsed = parseHTML(
+    '<!doctype html><html><head></head><body></body></html>',
+  );
+  domWindow = parsed.window as unknown as Window & typeof globalThis;
+  domDocument = parsed.document as unknown as Document;
+
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
+  const fallbackClasses = new Map<string, unknown>();
   for (const key of [
     'window',
     'document',
@@ -107,24 +116,23 @@ function stubDomGlobals(): void {
     'Event',
     'CustomEvent',
   ]) {
-    vi.stubGlobal(key, winRecord[key] ?? class extends BaseHtmlElement {});
-  }
-  if (typeof globalThis.requestAnimationFrame !== 'function') {
-    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
-      setTimeout(() => cb(Date.now()), 0),
+    fallbackClasses.set(
+      key,
+      winRecord[key] ?? class extends BaseHtmlElement {},
     );
-    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
   }
-}
 
-beforeAll(async () => {
-  const parsed = parseHTML(
-    '<!doctype html><html><head></head><body></body></html>',
-  );
-  domWindow = parsed.window as unknown as Window & typeof globalThis;
-  domDocument = parsed.document as unknown as Document;
-
-  const winRecord = domWindow as unknown as Record<string, unknown>;
+  stubDomGlobals = () => {
+    for (const [key, value] of fallbackClasses) {
+      vi.stubGlobal(key, value);
+    }
+    if (typeof globalThis.requestAnimationFrame !== 'function') {
+      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
+        setTimeout(() => cb(Date.now()), 0),
+      );
+      vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+    }
+  };
   stubDomGlobals();
 
   // LinkeDOM invokes bubbling listeners with `this === event.target` instead of
@@ -276,6 +284,7 @@ beforeAll(async () => {
 beforeEach(() => {
   stubDomGlobals();
   vi.clearAllMocks();
+  mockRefreshAll.mockImplementation(async () => undefined);
   focusedElement = null;
   domDocument.body.innerHTML = '';
 });

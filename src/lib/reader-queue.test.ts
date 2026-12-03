@@ -4,6 +4,7 @@ import {
   buildQueueNextPageRequest,
   buildReaderArticleHref,
   isActiveArticleReaderPage,
+  isHistoryStreamOrigin,
   isSavedStreamOrigin,
   parseStoredReaderQueue,
   resolveReaderReturnPath,
@@ -74,6 +75,12 @@ describe('reader stream origin validation and returnPath routing', () => {
     expect(isSavedStreamOrigin('/inbox')).toBe(false);
     expect(isSavedStreamOrigin('/search?q=is%3Asaved')).toBe(false);
     expect(isSavedStreamOrigin('//evil.example/saved')).toBe(false);
+    expect(validateStreamOrigin('/history')).toBe('/history');
+    expect(isHistoryStreamOrigin('/history')).toBe(true);
+    expect(isHistoryStreamOrigin('/history?page=2')).toBe(true);
+    expect(isHistoryStreamOrigin('/saved')).toBe(false);
+    expect(isHistoryStreamOrigin('/search?q=is%3Aread')).toBe(false);
+    expect(isHistoryStreamOrigin('//evil.example/history')).toBe(false);
     expect(validateStreamOrigin('/digest')).toBe('/digest');
     expect(validateStreamOrigin('/recovery?kind=hidden')).toBe(
       '/recovery?kind=hidden',
@@ -246,6 +253,46 @@ describe('stale-queue rejection and cross-page reader queues', () => {
         currentOrigin: 'http://localhost',
       }),
     ).not.toBeNull();
+
+    // Normalizes /search default sort=relevance across from and referrer URLs
+    const searchRelevanceRaw = serializeReaderQueue({
+      ids: ['s1', 's2', 's3'],
+      source: '/search?q=is%3Aunread&sort=relevance',
+      pagination: {
+        kind: 'search',
+        nextCursor: 'cursor-1',
+        query: 'is:unread',
+        sort: 'relevance',
+      },
+    });
+    expect(
+      parseStoredReaderQueue(searchRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: '/search?q=is%3Aunread',
+      }),
+    ).not.toBeNull();
+    expect(
+      parseStoredReaderQueue(searchRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: null,
+        referrer: 'http://localhost/search?q=is%3Aunread',
+        currentOrigin: 'http://localhost',
+      }),
+    ).not.toBeNull();
+    expect(
+      parseStoredReaderQueue(searchRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: '/search?q=is%3Aunread&sort=recent',
+      }),
+    ).toBeNull();
+    expect(
+      parseStoredReaderQueue(searchRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: null,
+        referrer: 'http://localhost/search?q=is%3Aunread&sort=recent',
+        currentOrigin: 'http://localhost',
+      }),
+    ).toBeNull();
   });
 
   it('prefetches and appends cross-page /api/articles queues past item 25 while deduplicating IDs', () => {
@@ -394,6 +441,66 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     });
   });
 
+  it('prefetches /history queues with history=1 and adjusts offset when items are marked unread', () => {
+    const historyPageIds = Array.from(
+      { length: 25 },
+      (_, idx) => `hist-${idx + 1}`,
+    );
+    const historyQueue: ReaderQueue = {
+      ids: historyPageIds,
+      source: '/history',
+      pagination: {
+        kind: 'articles',
+        hasMore: true,
+        page: 1,
+        limit: 25,
+        removedCount: 0,
+        initialPage: 1,
+        feedId: null,
+        params: {
+          history: '0',
+          snapshotAt: '1700000000900',
+        },
+      },
+    };
+
+    const dismissedUnread = ['hist-2', 'hist-14'];
+    const requestUrl = buildQueueNextPageRequest(historyQueue, dismissedUnread);
+    expect(requestUrl).toBeTruthy();
+
+    const parsed = new URL(requestUrl!, 'http://localhost');
+    expect(parsed.pathname).toBe('/api/articles');
+    expect(parsed.searchParams.get('history')).toBe('1');
+    expect(parsed.searchParams.get('snapshotAt')).toBe('1700000000900');
+    expect(parsed.searchParams.get('page')).toBe('2');
+    expect(parsed.searchParams.get('offset')).toBe('23');
+    expect(parsed.searchParams.get('limit')).toBe('25');
+
+    const excluded = parsed.searchParams.get('excludeIds')?.split(',') ?? [];
+    expect(excluded).toHaveLength(23);
+    expect(excluded).not.toContain('hist-2');
+    expect(excluded).not.toContain('hist-14');
+
+    const appended = applyQueuePageResponse(
+      historyQueue,
+      {
+        articles: [
+          { id: 'hist-25' },
+          { id: 'hist-2' },
+          { id: 'hist-26' },
+          { id: 'hist-27' },
+        ],
+      },
+      dismissedUnread,
+    );
+    expect(appended.ids.slice(-3)).toEqual(['hist-25', 'hist-26', 'hist-27']);
+    expect(appended.pagination).toMatchObject({
+      kind: 'articles',
+      page: 2,
+      hasMore: false,
+    });
+  });
+
   it('paginates cursor queues for /api/search and /api/article-state/recovery', () => {
     const searchQueue: ReaderQueue = {
       ids: ['s-1', 's-2'],
@@ -414,8 +521,23 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(searchUrl.pathname).toBe('/api/search');
     expect(searchUrl.searchParams.get('q')).toBe('is:unread');
     expect(searchUrl.searchParams.get('cursor')).toBe('cursor-1');
-    // Relevance is omitted so filter-only queries let the server choose recent
-    expect(searchUrl.searchParams.get('sort')).toBeNull();
+    expect(searchUrl.searchParams.get('sort')).toBe('relevance');
+
+    const recentSearchQueue: ReaderQueue = {
+      ...searchQueue,
+      source: '/search?q=is%3Aunread&sort=recent',
+      pagination: {
+        kind: 'search',
+        nextCursor: 'cursor-recent',
+        query: 'is:unread',
+        sort: 'recent',
+      },
+    };
+    const recentSearchUrl = new URL(
+      buildQueueNextPageRequest(recentSearchQueue)!,
+      'http://localhost',
+    );
+    expect(recentSearchUrl.searchParams.get('sort')).toBe('recent');
 
     const updatedSearch = applyQueuePageResponse(searchQueue, {
       articles: [{ id: 's-2' }, { id: 's-3' }, { id: 's-4' }],

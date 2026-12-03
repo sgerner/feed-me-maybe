@@ -862,6 +862,21 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 15,
+    name: 'articles_read_order_and_search_indexes',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_read_order
+          ON articles(COALESCE(read_at, updated_at, fetched_at) DESC, id DESC)
+          WHERE read = 1;
+        CREATE INDEX IF NOT EXISTS idx_articles_search_counts
+          ON articles(read, hidden, cleared_at, feed_id, saved, rejected, thumbs_down, categories, published_at, fetched_at, id);
+        CREATE INDEX IF NOT EXISTS idx_saved_searches_pinned_order
+          ON saved_searches(pinned DESC, lower(name) ASC, updated_at DESC, id, name, query, description, sort, created_at);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -1010,6 +1025,15 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_saved_order ON articles(COALESCE(saved_at, updated_at, fetched_at) DESC, id DESC) WHERE saved = 1',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_read_order ON articles(COALESCE(read_at, updated_at, fetched_at) DESC, id DESC) WHERE read = 1',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_search_counts ON articles(read, hidden, cleared_at, feed_id, saved, rejected, thumbs_down, categories, published_at, fetched_at, id)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_saved_searches_pinned_order ON saved_searches(pinned DESC, lower(name) ASC, updated_at DESC, id, name, query, description, sort, created_at)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_effective_publication ON articles(COALESCE(published_at, fetched_at))',

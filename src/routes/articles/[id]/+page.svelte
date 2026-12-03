@@ -45,11 +45,17 @@
     type ReaderHeading,
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
+  import {
+    applyDomSearchHighlights,
+    getReaderHighlightTermsFromOrigin,
+    READER_HIGHLIGHT_ATTR,
+  } from '#lib/utils/search-highlights.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     executeArticleTriage,
+    invalidateReaderCounts,
     shareArticleLink,
     type TriageAction,
   } from '#lib/client/triage.ts';
@@ -83,15 +89,18 @@
     summary?: string | null;
     content?: string | null;
     image_url?: string | null;
+    categories?: string | null;
     feed_title?: string | null;
     feed_url?: string | null;
     feed_site_url?: string | null;
+    feed_category?: string | null;
     feed_use_proxy?: boolean | number | null;
     feed_open_mode?: string | null;
     published_at?: number | null;
     fetched_at?: number | null;
     feed_id?: string | null;
     read?: boolean | null;
+    read_at?: number | null;
     ai_summary?: string | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
@@ -108,6 +117,7 @@
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
       archiveFailed?: boolean;
+      markedReadOnOpen?: boolean;
     };
   }>();
 
@@ -133,8 +143,11 @@
   let lightboxOpen = $state(false);
   let lightboxIndex = $state(0);
   let articleTitleEl = $state<HTMLHeadingElement | null>(null);
+  let readerAuthorEl = $state<HTMLSpanElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
+  let readerHighlightMatchCount = $state(0);
+  let activeHighlightIndex = $state(0);
   let lightboxBackdropEl = $state<HTMLDivElement | null>(null);
   let lightboxPreviouslyFocused: HTMLElement | null = null;
   let readerMoreOpen = $state(false);
@@ -225,6 +238,9 @@
   const preservedFrom = $derived(
     validatedFrom ??
       (readerIndex >= 0 ? validateStreamOrigin(readerQueue?.source) : null),
+  );
+  const readerHighlightTerms = $derived(
+    getReaderHighlightTermsFromOrigin(preservedFrom),
   );
   const isSavedQueue = $derived(
     isSavedStreamOrigin(readerQueue?.source ?? preservedFrom),
@@ -445,6 +461,8 @@
       heroImageBroken = false;
       outlineHeadings = [];
       activeHeadingId = '';
+      readerHighlightMatchCount = 0;
+      activeHighlightIndex = 0;
       readerMoreOpen = false;
       lightboxOpen = false;
       lightboxIndex = 0;
@@ -452,6 +470,13 @@
       stopSpeech();
       if (hadPreviousArticle) {
         void restoreArticleScrollProgress(nextArticleId);
+      }
+      if (
+        typeof window !== 'undefined' &&
+        navigator.onLine !== false &&
+        pageData.markedReadOnOpen
+      ) {
+        invalidateReaderCounts();
       }
     }
   });
@@ -535,20 +560,34 @@
           feed_id: article.feed_id,
           url: article.url,
           title: article.title,
+          author: article.author,
           summary: article.summary ?? '',
           content: bestContent,
           image_url: article.image_url,
+          categories: article.categories,
           published_at: article.published_at,
           fetched_at: article.fetched_at,
           feed_title: article.feed_title,
           feed_url: article.feed_url,
           feed_site_url: article.feed_site_url,
+          feed_category: article.feed_category,
           feed_open_mode: article.feed_open_mode,
           read: state.read,
+          read_at: state.read
+            ? ((article.read_at as number | null | undefined) ??
+              existing?.read_at ??
+              Date.now())
+            : null,
           saved: state.saved,
           hidden: state.hidden,
+          hide_on_open: state.hidden && !explicitlyHidden && !state.thumbsDown,
+          history_cached:
+            state.read &&
+            !state.thumbsDown &&
+            (!state.hidden || !explicitlyHidden),
           thumbs_up: state.thumbsUp,
           thumbs_down: state.thumbsDown,
+          rejected: state.thumbsDown,
         },
       ]);
     } catch {
@@ -1255,6 +1294,81 @@
     syncActiveHeading(null, headings);
   });
 
+  function collectReaderHighlightMarks(): HTMLElement[] {
+    if (!readerArticleEl) return [];
+    return Array.from(
+      readerArticleEl.querySelectorAll<HTMLElement>(
+        `mark[${READER_HIGHLIGHT_ATTR}]`,
+      ),
+    );
+  }
+
+  function jumpToNextSearchHighlight(): void {
+    const marks = collectReaderHighlightMarks();
+    if (marks.length === 0) return;
+    const nextIdx = (activeHighlightIndex + 1) % marks.length;
+    for (let idx = 0; idx < marks.length; idx += 1) {
+      if (idx === nextIdx) {
+        marks[idx].setAttribute('data-reader-highlight-active', 'true');
+      } else {
+        marks[idx].removeAttribute('data-reader-highlight-active');
+      }
+    }
+    activeHighlightIndex = nextIdx;
+    const targetMark = marks[nextIdx];
+    openClosedDetailsAncestors(targetMark);
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    targetMark.scrollIntoView({
+      behavior: prefersReducedMotion ? 'auto' : 'smooth',
+      block: 'center',
+    });
+  }
+
+  $effect(() => {
+    const terms = readerHighlightTerms;
+    const readerActive = isReaderMode;
+    const titleEl = articleTitleEl;
+    const authorEl = readerAuthorEl;
+    const contentEl = articleContentEl;
+    const rendered = renderedArticleContent;
+    const summaryFallback = !activeBodyContent ? article.summary : null;
+    const hasBodyOrSummary = Boolean(activeBodyContent || summaryFallback);
+    void rendered;
+    void summaryFallback;
+
+    if (!readerActive || terms.length === 0) {
+      readerHighlightMatchCount = 0;
+      activeHighlightIndex = 0;
+      return;
+    }
+
+    const cleanups: Array<() => void> = [];
+    if (titleEl) {
+      cleanups.push(applyDomSearchHighlights(titleEl, terms));
+    }
+    if (authorEl) {
+      cleanups.push(applyDomSearchHighlights(authorEl, terms));
+    }
+    if (contentEl && hasBodyOrSummary) {
+      cleanups.push(applyDomSearchHighlights(contentEl, terms));
+    }
+
+    const marks = collectReaderHighlightMarks();
+    readerHighlightMatchCount = marks.length;
+    activeHighlightIndex = 0;
+    if (marks[0]) {
+      marks[0].setAttribute('data-reader-highlight-active', 'true');
+    }
+
+    return () => {
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
+    };
+  });
+
   $effect(() => {
     const container = readerArticleEl;
     if (!container) return;
@@ -1506,15 +1620,19 @@
       feed_id: article.feed_id,
       url: article.url,
       title: article.title,
+      author: article.author,
       summary: article.summary ?? '',
       content: String(articleContent || article.content || ''),
       image_url: article.image_url,
+      categories: article.categories,
       published_at: article.published_at,
       fetched_at: article.fetched_at,
       feed_title: article.feed_title,
       feed_url: article.feed_url,
       feed_site_url: article.feed_site_url,
+      feed_category: article.feed_category,
       feed_open_mode: article.feed_open_mode,
+      read_at: article.read_at ?? null,
     };
     const visibleArticleIds =
       type === 'thumbs_up' ||
@@ -1609,8 +1727,15 @@
               read: prevRead,
               saved: prevSaved,
               hidden: prevHidden,
+              hide_on_open:
+                prevHidden && !prevExplicitlyHidden && !prevDisliked,
+              history_cached:
+                prevRead &&
+                !prevDisliked &&
+                (!prevHidden || !prevExplicitlyHidden),
               thumbs_up: prevLiked,
               thumbs_down: prevDisliked,
+              rejected: prevDisliked,
             },
           ]).catch(() => undefined);
           if (shouldHide && !page.url.pathname.startsWith('/articles/')) {
@@ -1662,8 +1787,12 @@
             read,
             saved,
             hidden,
+            hide_on_open: hidden && !explicitlyHidden && !disliked,
+            history_cached:
+              read && !disliked && (!hidden || !explicitlyHidden),
             thumbs_up: liked,
             thumbs_down: disliked,
+            rejected: disliked,
           },
         ]).catch(() => undefined);
       }
@@ -1718,9 +1847,15 @@
     if (pendingAction) return;
     const targetArticleId = article.id;
     const prevRead = read;
+    const prevHidden = hidden;
     const nextAction: TriageAction = prevRead ? 'unread' : 'read';
+    const clearsAutoHide =
+      nextAction === 'unread' && prevHidden && !explicitlyHidden && !disliked;
     pendingAction = nextAction;
     read = !prevRead;
+    if (clearsAutoHide) {
+      hidden = false;
+    }
     try {
       const result = await executeArticleTriage({
         articleId: targetArticleId,
@@ -1729,12 +1864,13 @@
         onUndo: () => {
           if (article.id === targetArticleId) {
             read = prevRead;
+            hidden = prevHidden;
           }
           void cacheReaderState(
             {
               read: prevRead,
               saved,
-              hidden,
+              hidden: prevHidden,
               thumbsUp: liked,
               thumbsDown: disliked,
             },
@@ -1748,10 +1884,12 @@
         article.id === targetArticleId
       ) {
         read = result.after.read;
+        hidden = result.after.hidden;
       }
     } catch (err) {
       if (article.id === targetArticleId) {
         read = prevRead;
+        hidden = prevHidden;
       }
       if (!isUnauthorizedError(err)) {
         addToast(
@@ -2011,6 +2149,16 @@
             {showSummaryInstead ? 'Show full text' : 'Show feed summary'}
           </button>
         {/if}
+        {#if isReaderMode && readerHighlightMatchCount > 0}
+          <button
+            type="button"
+            class="btn btn-sm preset-tonal ml-auto"
+            data-reader-highlight-jump
+            onclick={jumpToNextSearchHighlight}
+          >
+            Match {activeHighlightIndex + 1} of {readerHighlightMatchCount}
+          </button>
+        {/if}
         {#if fetchContentError}
           <p role="alert" class="w-full text-sm text-error-300">
             {fetchContentError}
@@ -2081,7 +2229,9 @@
                     r="4"
                   /></svg
                 >
-                {article.author}
+                {#key `${article.id}:${article.author}`}
+                  <span bind:this={readerAuthorEl}>{article.author}</span>
+                {/key}
               </span>
             {/if}
             <span class="flex items-center gap-1">
@@ -2142,15 +2292,17 @@
               </a>
             {/if}
           </div>
-          <h1
-            bind:this={articleTitleEl}
-            class="mt-3 font-bold leading-tight"
-            style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
-              1.5 * fontScale
-            ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
-          >
-            {article.title}
-          </h1>
+          {#key `${article.id}:${article.title}`}
+            <h1
+              bind:this={articleTitleEl}
+              class="mt-3 font-bold leading-tight"
+              style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
+                1.5 * fontScale
+              ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
+            >
+              {article.title}
+            </h1>
+          {/key}
         </div>
 
         {#if article.ai_summary}

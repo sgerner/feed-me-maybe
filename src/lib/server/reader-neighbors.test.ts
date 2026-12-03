@@ -292,7 +292,7 @@ describe('stream-aware reader server neighbors', () => {
       next: 'a-tech-1',
     });
 
-    // 5. `/search?q=sqlite&sort=recent` matches FTS results ordered by recent
+    // 5. `/search` matches both `sort=recent` and `sort=relevance` (text and filter-only)
     const searchLoad = (await load({
       params: { id: 'a-news-1' },
       locals: { sessionId: 'sess' },
@@ -307,6 +307,66 @@ describe('stream-aware reader server neighbors', () => {
     expect(searchLoad.neighbors).toEqual({
       previous: 'a-tech-2',
       next: 'a-tech-1',
+    });
+
+    const { searchArticles } = await import('#lib/server/search.ts');
+    db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+      95,
+      'a-tech-1',
+    );
+    db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+      75,
+      'a-news-1',
+    );
+    db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+      30,
+      'a-tech-2',
+    );
+    expect(
+      searchArticles({ query: 'sqlite', sort: 'relevance' }).articles.map(
+        (article) => article.id,
+      ),
+    ).toEqual(['a-tech-1', 'a-news-1', 'a-tech-2']);
+
+    const searchRelevanceLoad = (await load({
+      params: { id: 'a-news-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/a-news-1?from=%2Fsearch%3Fq%3Dsqlite%26sort%3Drelevance',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(searchRelevanceLoad.returnPath).toBe(
+      '/search?q=sqlite&sort=relevance',
+    );
+    expect(searchRelevanceLoad.neighbors).toEqual({
+      previous: 'a-tech-1',
+      next: 'a-tech-2',
+    });
+
+    expect(
+      searchArticles({ query: 'is:saved', sort: 'relevance' }).articles.map(
+        (article) => article.id,
+      ),
+    ).toEqual(['a-tech-1', 'a-news-1', 'a-tech-2']);
+    const filterRelevanceLoad = (await load({
+      params: { id: 'a-news-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/a-news-1?from=%2Fsearch%3Fq%3Dis%253Asaved%26sort%3Drelevance',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+    expect(filterRelevanceLoad.returnPath).toBe(
+      '/search?q=is%3Asaved&sort=relevance',
+    );
+    expect(filterRelevanceLoad.neighbors).toEqual({
+      previous: 'a-tech-1',
+      next: 'a-tech-2',
     });
 
     // 6. `/recovery` orders hidden/rejected items by `COALESCE(hidden_at, rejected_at, fetched_at) DESC`
@@ -506,6 +566,102 @@ describe('stream-aware reader server neighbors', () => {
       expect(result.returnPath).toBe('/');
       expect(result).not.toHaveProperty('proxyBaseUrl');
     }
+  });
+
+  it('resolves /history neighbors in descending read-time order including pure hide_on_open items and sets returnPath to /history', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { recordInteraction } = await import('./interactions');
+    const { applyArticleState } = await import('./article-state');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+
+    const feedA = insertTestFeed(db, { id: 'hist-feed-a', now });
+    const feedB = insertTestFeed(db, { id: 'hist-feed-b', now });
+
+    insertTestArticle(db, {
+      id: 'hist-newest',
+      feedId: feedA,
+      title: 'Newest Read',
+      publishedAt: now - 50_000,
+      fetchedAt: now - 50_000,
+      read: 0,
+      now,
+    });
+    recordInteraction('hist-newest', 'open');
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 1_000,
+      'hist-newest',
+    );
+
+    insertTestArticle(db, {
+      id: 'hist-middle',
+      feedId: feedB,
+      title: 'Middle Read Marked With M',
+      publishedAt: now - 5_000,
+      fetchedAt: now - 5_000,
+      read: 1,
+      hidden: 0,
+      now,
+    });
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 3_000,
+      'hist-middle',
+    );
+
+    insertTestArticle(db, {
+      id: 'hist-oldest',
+      feedId: feedA,
+      title: 'Oldest Auto Hidden Read',
+      publishedAt: now - 2_000,
+      fetchedAt: now - 2_000,
+      read: 0,
+      now,
+    });
+    recordInteraction('hist-oldest', 'open');
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 5_000,
+      'hist-oldest',
+    );
+
+    // Manually hidden read story in between must be skipped
+    insertTestArticle(db, {
+      id: 'hist-manual-hidden',
+      feedId: feedB,
+      title: 'Skipped Manual Hide',
+      fetchedAt: now - 4_000,
+      read: 0,
+      now,
+    });
+    recordInteraction('hist-manual-hidden', 'open');
+    applyArticleState({
+      articleIds: ['hist-manual-hidden'],
+      action: 'hide',
+    });
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 2_000,
+      'hist-manual-hidden',
+    );
+
+    const middleLoad = (await load({
+      params: { id: 'hist-middle' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/hist-middle?mode=app&from=%2Fhistory',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+      returnPath: string;
+    };
+
+    expect(middleLoad.returnPath).toBe('/history');
+    expect(middleLoad.neighbors).toEqual({
+      previous: 'hist-newest',
+      next: 'hist-oldest',
+    });
   });
 
   it('omits unread AI metadata columns and proxyBaseUrl while preserving ai_summary, returnPath, and 401 guard', async () => {

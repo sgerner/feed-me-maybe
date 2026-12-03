@@ -17,7 +17,12 @@ export const OVERFLOW_FOCUS_SCROLL_GUARD_MS = 250;
 export type CardSwipeDirection =
   'none' | 'undecided' | 'horizontal' | 'vertical';
 
-export type CardSwipeAction = 'save' | 'hide' | 'thumbs_down';
+export type CardSwipeAction =
+  | 'save'
+  | 'hide'
+  | 'unhide'
+  | 'restore'
+  | 'thumbs_down';
 
 export type CardSwipeIndicator =
   | {
@@ -29,8 +34,8 @@ export type CardSwipeIndicator =
     }
   | {
       direction: 'left';
-      label: 'Hide' | 'Dislike + Hide';
-      background: 'var(--color-error-500)';
+      label: 'Hide' | 'Restore' | 'Dislike + Hide';
+      background: 'var(--color-error-500)' | 'var(--color-primary-500)';
       willUnsave: false;
       opacity: number;
     };
@@ -259,6 +264,9 @@ export function resolveCardSwipeAction(input: {
   swipeDirection: CardSwipeDirection;
   savedOnly?: boolean;
   isBoostReview?: boolean;
+  hidden?: boolean | number | null;
+  rejected?: boolean | number | null;
+  thumbsDown?: boolean | number | null;
 }): CardSwipeAction | null {
   if (
     input.swipeDirection !== 'horizontal' ||
@@ -272,6 +280,12 @@ export function resolveCardSwipeAction(input: {
       return 'thumbs_down';
     }
     if (input.dx < -SWIPE_ACTION_THRESHOLD) {
+      if (input.rejected || input.thumbsDown) {
+        return 'restore';
+      }
+      if (input.hidden) {
+        return 'unhide';
+      }
       return 'hide';
     }
   }
@@ -288,6 +302,9 @@ export function getCardSwipeIndicator(input: {
   saved?: boolean | number | null;
   savedOnly?: boolean;
   isBoostReview?: boolean;
+  hidden?: boolean | number | null;
+  rejected?: boolean | number | null;
+  thumbsDown?: boolean | number | null;
 }): CardSwipeIndicator | null {
   if (input.swipeOffset > 0) {
     const willUnsave = Boolean(input.savedOnly || input.saved);
@@ -306,13 +323,21 @@ export function getCardSwipeIndicator(input: {
   }
 
   if (input.swipeOffset < 0 && canSwipeCardLeft(input)) {
+    const isLongLeft = input.swipeOffset < -SWIPE_LONG_LEFT_THRESHOLD;
+    const isHiddenOrRejected = Boolean(
+      input.hidden || input.rejected || input.thumbsDown,
+    );
     return {
       direction: 'left',
-      label:
-        input.swipeOffset < -SWIPE_LONG_LEFT_THRESHOLD
-          ? 'Dislike + Hide'
+      label: isLongLeft
+        ? 'Dislike + Hide'
+        : isHiddenOrRejected
+          ? 'Restore'
           : 'Hide',
-      background: 'var(--color-error-500)',
+      background:
+        !isLongLeft && isHiddenOrRejected
+          ? 'var(--color-primary-500)'
+          : 'var(--color-error-500)',
       willUnsave: false,
       opacity: Math.min(
         Math.abs(input.swipeOffset) / SWIPE_ACTION_THRESHOLD,
