@@ -42,6 +42,7 @@ type TestMocks = {
   syncFeed: ReturnType<typeof vi.fn>;
   syncFeeds: ReturnType<typeof vi.fn>;
   openOpmlImportPicker: ReturnType<typeof vi.fn>;
+  reconcileOpmlOfflineCache: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   getCachedArticles: ReturnType<typeof vi.fn>;
@@ -433,6 +434,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const syncFeed = (...args) => globalThis.__asyncButtonFocusMocks.syncFeed(...args);',
         'export const syncFeeds = (...args) => globalThis.__asyncButtonFocusMocks.syncFeeds(...args);',
         'export const openOpmlImportPicker = (...args) => globalThis.__asyncButtonFocusMocks.openOpmlImportPicker(...args);',
+        'export const reconcileOpmlOfflineCache = (...args) => globalThis.__asyncButtonFocusMocks.reconcileOpmlOfflineCache(...args);',
         'export const importOpmlWithToasts = () => undefined;',
         'export const fetchWithCsrf = (...args) => globalThis.__asyncButtonFocusMocks.fetchWithCsrf(...args);',
         'export const isUnauthorizedError = () => false;',
@@ -453,6 +455,8 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const getOfflineSyncStatus = async () => ({ state: "online", pendingCount: 0, needsSignIn: false });',
         'export const installOfflineSync = () => () => undefined;',
         'export const retryBlockedOfflineMutations = async () => ({ remaining: 0, synced: 0, blocked: 0, conflicts: 0 });',
+        'export const dismissBlockedOfflineMutations = async () => ({ dismissed: 0, remaining: 0 });',
+        'export const OFFLINE_OUTBOX_CHANGE_EVENT = "feed-me-maybe:offline-outbox-change";',
       ].join('\n'),
       'utf8',
     );
@@ -634,6 +638,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       syncFeed: vi.fn().mockResolvedValue('completed'),
       syncFeeds: vi.fn().mockResolvedValue(true),
       openOpmlImportPicker: vi.fn(),
+      reconcileOpmlOfflineCache: vi.fn().mockResolvedValue(undefined),
       fetchWithCsrf: vi.fn().mockResolvedValue({
         ok: true,
         status: 200,
@@ -1972,6 +1977,56 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       expect(nextUrlInput.value).toBe('');
       expect(document.activeElement).toBe(nextUrlInput);
 
+      // Dismissing the persistent modal via Done after the post-create refresh failure closes cleanly and restores focus to opener
+      const doneBtn = findButtonByText(dialog, 'Done');
+      doneBtn.focus();
+      doneBtn.click();
+      await flushUi();
+      expect(target.querySelector('[role="dialog"]')).toBeNull();
+      expect(document.activeElement).toBe(openerBtn);
+
+      // Also verify FeedSubscriptionForm with onCancel when onSuccess rejects without unmounting the form
+      const persistentModalHost = document.createElement('div');
+      target.appendChild(persistentModalHost);
+      const persistentOnCancel = vi.fn();
+      const rejectingModalOnSuccess = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('Modal refresh callback failed'));
+      mountComponent(
+        FeedSubscriptionFormClient,
+        {
+          idPrefix: 'persistent-modal-feed',
+          initialPreviewUrl: 'https://blog.example.com',
+          initialPreviewCandidates: [sampleCandidate],
+          onCancel: persistentOnCancel,
+          onSuccess: rejectingModalOnSuccess,
+        },
+        persistentModalHost,
+      );
+      await flushUi();
+
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 201,
+        json: async () => ({
+          feed: { id: 'feed-persistent-1', title: 'Example Engineering Blog' },
+        }),
+      });
+      const persistentSubmit = persistentModalHost.querySelector(
+        'button[type="submit"]',
+      ) as HTMLButtonElement;
+      persistentSubmit.focus();
+      persistentSubmit.click();
+      await flushUi();
+
+      expect(rejectingModalOnSuccess).toHaveBeenCalledOnce();
+      expect(
+        persistentModalHost.querySelector('#persistent-modal-feed-error'),
+      ).toBeNull();
+      expect(document.activeElement).toBe(
+        persistentModalHost.querySelector('#persistent-modal-feed-url'),
+      );
+
       // Also verify standalone FeedSubscriptionForm directly when onSuccess rejects
       const standaloneHost = document.createElement('div');
       target.appendChild(standaloneHost);
@@ -2149,6 +2204,75 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       expect(target.textContent).toContain('Step 1 of 2');
       expect(document.activeElement).toBe(
         target.querySelector('#onboarding-feed-url'),
+      );
+
+      // OPML import with unchanged > 0 stays on Step 1, renders structured summary, and keeps focus on Import OPML
+      const stepOneImportBtn = findButtonByText(target, 'Import OPML');
+      stepOneImportBtn.focus();
+      stepOneImportBtn.click();
+      await flushUi();
+      const opmlOpts = mocks.openOpmlImportPicker.mock.calls.at(-1)?.[0] as {
+        onStart?: () => void;
+        onSuccess?: (res: Record<string, unknown>) => Promise<void>;
+      };
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          feeds: [
+            { id: 'f1', title: 'Existing Feed', url: 'https://ex.com/rss' },
+          ],
+        }),
+      });
+      opmlOpts.onStart?.();
+      await opmlOpts.onSuccess?.({
+        imported: 0,
+        added: 0,
+        updated: 0,
+        unchanged: 1,
+        errors: [],
+      });
+      await flushUi();
+      expect(target.textContent).toContain('Step 1 of 2');
+      expect(target.textContent).toContain('1 unchanged');
+      expect(document.activeElement).toBe(stepOneImportBtn);
+
+      // OPML import with added + updated > 0 reconciles offline cache, advances to Step 2 with structured summary, and hands off focus to Start reading
+      stepOneImportBtn.click();
+      await flushUi();
+      const secondOpmlOpts = mocks.openOpmlImportPicker.mock.calls.at(
+        -1,
+      )?.[0] as {
+        onStart?: () => void;
+        onSuccess?: (res: Record<string, unknown>) => Promise<void>;
+      };
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          feeds: [
+            { id: 'f1', title: 'Existing Feed', url: 'https://ex.com/rss' },
+            { id: 'f2', title: 'Imported Feed', url: 'https://imp.com/rss' },
+          ],
+        }),
+      });
+      const opmlSuccessResult = {
+        imported: 1,
+        added: 1,
+        updated: 0,
+        unchanged: 1,
+        errors: [],
+      };
+      secondOpmlOpts.onStart?.();
+      await secondOpmlOpts.onSuccess?.(opmlSuccessResult);
+      await flushUi();
+
+      expect(mocks.reconcileOpmlOfflineCache).toHaveBeenCalledWith(
+        'admin',
+        opmlSuccessResult,
+      );
+      expect(target.textContent).toContain('Step 2 of 2');
+      expect(target.textContent).toContain('1 added');
+      expect(document.activeElement).toBe(
+        findButtonByText(target, 'Start reading'),
       );
     });
 

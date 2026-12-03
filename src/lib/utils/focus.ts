@@ -91,6 +91,7 @@ export type KeydownGuardEventLike = {
 
 export type FocusHandoffOptions = FocusOptions & {
   flush?: () => void | Promise<unknown>;
+  guard?: FocusGuard | null;
   preserveWithin?: FocusOrigin | null;
   doc?: FocusDocumentLike | null;
 };
@@ -394,13 +395,19 @@ export async function handoffFocus(
   targets: ReadonlyArray<FocusTargetResolver>,
   options: FocusHandoffOptions = {},
 ): Promise<FocusableElement | null> {
-  const { flush, preserveWithin, doc, ...restFocusOptions } = options;
+  const { flush, guard, preserveWithin, doc, ...restFocusOptions } = options;
+  if (guard && !guard.hadFocus) {
+    return null;
+  }
   const resolvedDoc = getDefaultDocument(doc);
   if (flush) {
     await flush();
   } else {
     await Promise.resolve();
     await Promise.resolve();
+  }
+  if (guard && !guard.shouldRestore()) {
+    return null;
   }
   if (
     preserveWithin !== undefined &&
@@ -423,18 +430,20 @@ export async function runWithFocusHandoff<T>(
   targets: ReadonlyArray<FocusTargetResolver>,
   options: FocusHandoffOptions = {},
 ): Promise<T> {
-  const { preserveWithin, doc, ...restOptions } = options;
+  const { guard, preserveWithin, doc, ...restOptions } = options;
   const resolvedDoc = getDefaultDocument(doc);
   const shouldHandoff =
-    preserveWithin === undefined ||
-    preserveWithin === null ||
-    !resolvedDoc ||
-    isBodyOrMissingFocus(resolvedDoc.activeElement, resolvedDoc) ||
-    isFocusWithin(preserveWithin, resolvedDoc);
+    (!guard || guard.hadFocus) &&
+    (preserveWithin === undefined ||
+      preserveWithin === null ||
+      !resolvedDoc ||
+      isBodyOrMissingFocus(resolvedDoc.activeElement, resolvedDoc) ||
+      isFocusWithin(preserveWithin, resolvedDoc));
   const result = await action();
   if (shouldHandoff) {
     await handoffFocus(targets, {
       ...restOptions,
+      guard,
       preserveWithin,
       doc: resolvedDoc,
     });

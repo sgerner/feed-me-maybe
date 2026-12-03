@@ -264,6 +264,7 @@
         if (focusGuard.shouldRestore()) {
           await handoffFocus([() => urlInputEl, () => submitButtonEl], {
             flush: tick,
+            guard: focusGuard,
           });
         }
         return;
@@ -279,6 +280,7 @@
         if (focusGuard.shouldRestore()) {
           await handoffFocus([() => urlInputEl, () => submitButtonEl], {
             flush: tick,
+            guard: focusGuard,
           });
         }
         return;
@@ -309,7 +311,7 @@
             () => changeUrlButtonEl,
             () => submitButtonEl,
           ],
-          { flush: tick },
+          { flush: tick, guard: focusGuard },
         );
       }
     } catch {
@@ -319,6 +321,7 @@
       if (focusGuard.shouldRestore()) {
         await handoffFocus([() => urlInputEl, () => submitButtonEl], {
           flush: tick,
+          guard: focusGuard,
         });
       }
     } finally {
@@ -388,7 +391,7 @@
               () => submitButtonEl,
               () => changeUrlButtonEl,
             ],
-            { flush: tick },
+            { flush: tick, guard: focusGuard },
           );
         }
         return;
@@ -412,7 +415,7 @@
             () => submitButtonEl,
             () => changeUrlButtonEl,
           ],
-          { flush: tick },
+          { flush: tick, guard: focusGuard },
         );
       }
       return;
@@ -447,9 +450,15 @@
       );
     }
 
-    if ((keepOpen || !onCancel) && focusGuard.shouldRestore()) {
+    const formRemainsActive =
+      Boolean(formEl?.isConnected) && !formEl?.closest?.('[inert]');
+    if (
+      (keepOpen || !onCancel || formRemainsActive) &&
+      focusGuard.shouldRestore()
+    ) {
       await handoffFocus([() => urlInputEl, () => submitButtonEl], {
         flush: tick,
+        guard: focusGuard,
       });
     }
   }
@@ -799,6 +808,8 @@
         required
         readonly={formDisabled}
         aria-disabled={formDisabled ? 'true' : undefined}
+        onkeydown={(event) =>
+          guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
       />
       <span
         id="{idPrefix}-url-help"
@@ -830,6 +841,10 @@
         class="input glass-input w-full"
         readonly={customTitleDisabled}
         aria-disabled={customTitleDisabled ? 'true' : undefined}
+        onkeydown={(event) =>
+          guardAriaDisabledKeydown(event, customTitleDisabled, {
+            keys: ['Enter'],
+          })}
       />
     </label>
 
@@ -848,6 +863,8 @@
         class="input glass-input w-full"
         readonly={formDisabled}
         aria-disabled={formDisabled ? 'true' : undefined}
+        onkeydown={(event) =>
+          guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
       />
     </label>
   </div>

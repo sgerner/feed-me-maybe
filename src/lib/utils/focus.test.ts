@@ -578,6 +578,28 @@ describe('focus utilities', () => {
       const defaultFlushed = await handoffFocus([ariaDisabled]);
       expect(defaultFlushed).toBe(ariaDisabled);
       expect(doc.activeElement).toBe(ariaDisabled);
+
+      // guard option skips handoff when guard never had focus or when user moved focus elsewhere during flush
+      outside.focus();
+      const unownedGuard = createFocusGuard(ariaDisabled, { doc });
+      expect(unownedGuard.hadFocus).toBe(false);
+      expect(await handoffFocus([fallback], { guard: unownedGuard, doc })).toBe(
+        null,
+      );
+      expect(doc.activeElement).toBe(outside);
+
+      ariaDisabled.focus();
+      const activeGuard = createFocusGuard(ariaDisabled, { doc });
+      expect(
+        await handoffFocus([fallback], {
+          guard: activeGuard,
+          doc,
+          flush: () => {
+            outside.focus();
+          },
+        }),
+      ).toBe(null);
+      expect(doc.activeElement).toBe(outside);
     });
 
     it('invokes Escape callback only on unmodified, non-prevented Escape events when enabled', () => {
