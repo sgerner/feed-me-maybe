@@ -221,4 +221,86 @@ describe('articles/[id]/+page.server archive mode', () => {
     expect(loaded.archiveFailed).toBe(false);
     expect(loaded.article.content).toContain('Recovered valid archived body');
   });
+
+  it('fetches trimmed external_url in archive mode, normalizes snapshot and original anchors, and preserves hide_on_open state', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)',
+    ).run(
+      'feed-arch-linkpost',
+      'https://news.ycombinator.com/rss',
+      'HN Linkpost Feed',
+      'article.post-body',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, external_url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      'art-linkpost-archive',
+      'feed-arch-linkpost',
+      'https://news.ycombinator.com/item?id=99999',
+      '  https://publisher.example/deep-dive  ',
+      'Linkpost Deep Dive',
+      'Comments',
+      '<p><a href="https://news.ycombinator.com/item?id=99999">Comments</a></p>',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, summary, processed_at, created_at)
+       VALUES ('ai-meta-arch-1', 'art-linkpost-archive', 'ready', 'Existing concise AI summary.', ?, ?)`,
+    ).run(now, now);
+
+    const archiveSpy = vi
+      .spyOn(archiveMod, 'fetchArchivedArticle')
+      .mockResolvedValueOnce({
+        archiveUrl: 'https://archive.ph/snap99',
+        title: 'Linkpost Deep Dive',
+        content:
+          '<p>Archived linkpost body with a <a href="https://archive.ph/snap99#fn1">mirror footnote</a> and <a href="https://publisher.example/deep-dive#fnref1">original backlink</a>.</p><ol><li id="fn1">Footnote detail text exceeding short summary threshold for full text upgrade.</li></ol>',
+      });
+
+    const loaded = (await load({
+      params: { id: 'art-linkpost-archive' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-linkpost-archive?mode=archive',
+      ),
+    } as never)) as {
+      article: {
+        content: string;
+        archive_url?: string;
+        read: number | boolean;
+        hidden: number | boolean;
+        ai_summary?: string | null;
+      };
+      archiveFailed: boolean;
+    };
+
+    expect(archiveSpy).toHaveBeenCalledWith(
+      'https://publisher.example/deep-dive',
+      'Linkpost Deep Dive',
+      undefined,
+      'article.post-body',
+    );
+    expect(loaded.archiveFailed).toBe(false);
+    expect(loaded.article.archive_url).toBe('https://archive.ph/snap99');
+    expect(Boolean(loaded.article.read)).toBe(true);
+    expect(Boolean(loaded.article.hidden)).toBe(true);
+    expect(loaded.article.ai_summary).toBe('Existing concise AI summary.');
+    expect(loaded.article.content).toContain('href="#user-content-fn1"');
+    expect(loaded.article.content).toContain('href="#user-content-fnref1"');
+    expect(loaded.article.content).toContain('id="user-content-fn1"');
+  });
 });

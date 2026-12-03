@@ -367,6 +367,7 @@ export function applyArticleContentUpgrade(
   options: {
     content: string;
     imageUrl?: string | null;
+    archiveUrl?: string | null;
     source: ContentUpgradeSource;
     expectedCurrentContent?: string | null;
     allowFootnoteIdRepair?: boolean;
@@ -428,7 +429,12 @@ export function applyArticleContentUpgrade(
       }
 
       const baseUrl = getArticlePublisherTargetUrl(fresh) || '';
-      const sanitizedContent = sanitizeHtml(options.content || '', baseUrl);
+      const archiveBaseUrl = options.archiveUrl?.trim() || '';
+      const sanitizedContent = sanitizeHtml(
+        options.content || '',
+        archiveBaseUrl || baseUrl,
+        archiveBaseUrl ? baseUrl || undefined : undefined,
+      );
       const extractedPlainText = stripHtml(sanitizedContent);
       const extractedPlainLength = extractedPlainText.length;
       const previousLength = getStoredPlainTextLength(

@@ -226,7 +226,8 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
 
   let archiveFailed = false;
   if (effectiveMode === 'archive' && !hasStoredFullArticleText(article)) {
-    const targetUrl = String(article.external_url || article.url || '');
+    const targetUrl =
+      String(article.external_url || '').trim() || String(article.url || '');
     const cssSelector =
       typeof article.feed_css_selector === 'string'
         ? article.feed_css_selector.trim() || undefined
@@ -241,6 +242,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     if (archived && archived.content && !isGarbageContent(archived.content)) {
       const sanitizedArchivedContent = sanitizeHtml(
         archived.content,
+        archived.archiveUrl || targetUrl,
         targetUrl,
       );
       const existingLength = Math.max(
@@ -256,6 +258,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
         const upgradeOutcome = applyArticleContentUpgrade(params.id, {
           content: sanitizedArchivedContent,
           imageUrl: archived.imageUrl,
+          archiveUrl: archived.archiveUrl,
           source: 'archive',
           allowFootnoteIdRepair: true,
         });
