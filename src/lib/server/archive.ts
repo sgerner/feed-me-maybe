@@ -1284,7 +1284,6 @@ function extractFromSnapshotPage(
 type MirrorProbeCallbacks = {
   cancelSignal: AbortSignal;
   onFound: (article: ArchivedArticle) => void;
-  onEmptySearch: () => void;
   onChallenge: () => void;
 };
 
@@ -1336,9 +1335,7 @@ async function tryArchiveMirror(
       mirror,
     );
     if (snapshotUrls.length === 0) {
-      if (isArchiveSearchPage(searchPage.html)) {
-        callbacks.onEmptySearch();
-      }
+      // An empty result applies to this mirror only; peer mirrors may have snapshots.
       return null;
     }
 
@@ -1426,9 +1423,6 @@ async function probeArchiveMirrors(
     cancelSignal: mirrorController.signal,
     onFound(article) {
       winningArticle ??= article;
-      mirrorController.abort();
-    },
-    onEmptySearch() {
       mirrorController.abort();
     },
     onChallenge() {
