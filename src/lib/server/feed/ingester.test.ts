@@ -1284,4 +1284,119 @@ describe('feed ingester identity and duplicate handling', () => {
       { id: 'stale-fetching-null-log', status: 'error' },
     ]);
   });
+
+  it('drops Authorization and Cookie on cross-origin permanent redirects and clears stored secrets when migrating feeds.url', async () => {
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const actualFetcher =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { buildBasicAuthorizationHeader, protectFeedSecret } =
+      await import('#lib/server/feed-auth.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, enabled, source_type, auth_username, auth_password, cookie_header, user_agent, created_at, updated_at
+      ) VALUES (?, ?, 1, 'rss', ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'feed-perm-cross-origin',
+      'https://members.example.com/private.xml',
+      'member',
+      protectFeedSecret('member-secret-pass'),
+      protectFeedSecret('sid=member-secret-cookie'),
+      'MemberPoller/1.0',
+      now,
+      now,
+    );
+
+    const observedHops: Array<{
+      url: string;
+      authorization: string | null;
+      cookie: string | null;
+      userAgent: string | null;
+    }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const target = String(input);
+        const headers = new Headers(init?.headers);
+        observedHops.push({
+          url: target,
+          authorization: headers.get('authorization'),
+          cookie: headers.get('cookie'),
+          userAgent: headers.get('user-agent'),
+        });
+        if (target === 'https://members.example.com/private.xml') {
+          return new Response(null, {
+            status: 308,
+            headers: { location: 'https://cdn.public-host.example/feed.xml' },
+          });
+        }
+        return new Response(
+          '<rss version="2.0"><channel><title>Migrated Public Feed</title><item><guid>m-1</guid><title>Post 1</title><link>https://cdn.public-host.example/1</link></item></channel></rss>',
+          { headers: { 'content-type': 'application/rss+xml' } },
+        );
+      }),
+    );
+    vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
+
+    try {
+      const firstPoll = await ingestFeed({ feedId: 'feed-perm-cross-origin' });
+      expect(firstPoll.success).toBe(true);
+      expect(firstPoll.articlesNew).toBe(1);
+
+      expect(observedHops).toEqual([
+        {
+          url: 'https://members.example.com/private.xml',
+          authorization: buildBasicAuthorizationHeader(
+            'member',
+            'member-secret-pass',
+          ),
+          cookie: 'sid=member-secret-cookie',
+          userAgent: 'MemberPoller/1.0',
+        },
+        {
+          url: 'https://cdn.public-host.example/feed.xml',
+          authorization: null,
+          cookie: null,
+          userAgent: 'MemberPoller/1.0',
+        },
+      ]);
+
+      const migratedRow = db
+        .prepare(
+          'SELECT url, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE id = ?',
+        )
+        .get('feed-perm-cross-origin');
+      expect(migratedRow).toEqual({
+        url: 'https://cdn.public-host.example/feed.xml',
+        auth_username: '',
+        auth_password: '',
+        cookie_header: '',
+        user_agent: 'MemberPoller/1.0',
+      });
+
+      // Subsequent poll hits the migrated cross-origin URL directly without any old-origin credentials
+      observedHops.length = 0;
+      const secondPoll = await ingestFeed({ feedId: 'feed-perm-cross-origin' });
+      expect(secondPoll.success).toBe(true);
+      expect(observedHops).toEqual([
+        {
+          url: 'https://cdn.public-host.example/feed.xml',
+          authorization: null,
+          cookie: null,
+          userAgent: 'MemberPoller/1.0',
+        },
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+      dnsSpy.mockRestore();
+    }
+  });
 });

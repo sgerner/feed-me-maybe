@@ -14,6 +14,7 @@ import {
   extractFeedUrlCredentials,
   protectFeedSecret,
   redactFeedSecrets,
+  redactUrlCredentials,
   resolvePlainFeedOutboundHeaders,
   revealFeedSecret,
   validateFeedAuthPassword,
@@ -312,14 +313,16 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     embeddedPassword.length > 0;
   const newCookieExplicitlyProvided =
     typeof body.cookie_header === 'string' && cookieValidation.value.length > 0;
+  const clearPasswordRequested =
+    body.auth_password === null || body.clear_auth_password === true;
+  const clearCookieRequested =
+    body.cookie_header === null || body.clear_cookie_header === true;
 
   let nextAuthUsername = existing.auth_username ?? '';
+  let shouldWriteAuthUsername = false;
   if (body.auth_username === null) {
     nextAuthUsername = '';
-    authOrHeadersChanged ||=
-      nextAuthUsername !== (existing.auth_username ?? '');
-    updates.push('auth_username = ?');
-    values.push('');
+    shouldWriteAuthUsername = true;
   } else if (
     crossOriginUrlChange &&
     !newPasswordExplicitlyProvided &&
@@ -328,88 +331,62 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       explicitUsernameValidation.value === (existing.auth_username ?? ''))
   ) {
     nextAuthUsername = '';
-    if (existing.auth_username) {
-      authOrHeadersChanged = true;
-      updates.push('auth_username = ?');
-      values.push('');
-    }
+    shouldWriteAuthUsername = Boolean(existing.auth_username);
   } else if (body.auth_username !== undefined) {
     nextAuthUsername =
       explicitUsernameValidation.value.length > 0
         ? explicitUsernameValidation.value
         : embeddedUsername;
-    authOrHeadersChanged ||=
-      nextAuthUsername !== (existing.auth_username ?? '');
-    updates.push('auth_username = ?');
-    values.push(nextAuthUsername);
+    shouldWriteAuthUsername = true;
   } else if (embeddedUsername.length > 0 || hadEmbeddedUrlCredentials) {
     nextAuthUsername = embeddedUsername;
-    authOrHeadersChanged ||=
-      nextAuthUsername !== (existing.auth_username ?? '');
-    updates.push('auth_username = ?');
-    values.push(nextAuthUsername);
+    shouldWriteAuthUsername = true;
   }
 
   let effectivePlainPassword = crossOriginUrlChange
     ? ''
     : revealFeedSecret(existing.auth_password);
-  const clearPasswordRequested =
-    body.auth_password === null || body.clear_auth_password === true;
+  let passwordUpdateMode: 'set' | 'clear' | 'noop' | 'none' = 'none';
   if (
     typeof body.auth_password === 'string' &&
     explicitPasswordValidation.value.length > 0
   ) {
     effectivePlainPassword = explicitPasswordValidation.value;
-    authOrHeadersChanged = true;
-    updates.push('auth_password = ?');
-    values.push(protectFeedSecret(explicitPasswordValidation.value));
+    passwordUpdateMode = 'set';
   } else if (clearPasswordRequested) {
     effectivePlainPassword = '';
-    authOrHeadersChanged ||= Boolean(existing.auth_password);
-    updates.push('auth_password = ?');
-    values.push('');
+    passwordUpdateMode = 'clear';
   } else if (embeddedPassword.length > 0) {
     effectivePlainPassword = embeddedPassword;
-    authOrHeadersChanged = true;
-    updates.push('auth_password = ?');
-    values.push(protectFeedSecret(embeddedPassword));
+    passwordUpdateMode = 'set';
   } else if (crossOriginUrlChange && existing.auth_password) {
     effectivePlainPassword = '';
-    authOrHeadersChanged = true;
-    updates.push('auth_password = ?');
-    values.push('');
+    passwordUpdateMode = 'clear';
   } else if (
     body.auth_password !== undefined ||
     body.clear_auth_password !== undefined
   ) {
-    updates.push('auth_password = auth_password');
+    passwordUpdateMode = 'noop';
   }
 
   let effectivePlainCookie = crossOriginUrlChange
     ? ''
     : revealFeedSecret(existing.cookie_header);
-  const clearCookieRequested =
-    body.cookie_header === null || body.clear_cookie_header === true;
+  let cookieUpdateMode: 'set' | 'clear' | 'noop' | 'none' = 'none';
   if (newCookieExplicitlyProvided) {
     effectivePlainCookie = cookieValidation.value;
-    authOrHeadersChanged = true;
-    updates.push('cookie_header = ?');
-    values.push(protectFeedSecret(cookieValidation.value));
+    cookieUpdateMode = 'set';
   } else if (clearCookieRequested) {
     effectivePlainCookie = '';
-    authOrHeadersChanged ||= Boolean(existing.cookie_header);
-    updates.push('cookie_header = ?');
-    values.push('');
+    cookieUpdateMode = 'clear';
   } else if (crossOriginUrlChange && existing.cookie_header) {
     effectivePlainCookie = '';
-    authOrHeadersChanged = true;
-    updates.push('cookie_header = ?');
-    values.push('');
+    cookieUpdateMode = 'clear';
   } else if (
     body.cookie_header !== undefined ||
     body.clear_cookie_header !== undefined
   ) {
-    updates.push('cookie_header = cookie_header');
+    cookieUpdateMode = 'noop';
   }
 
   let nextUserAgent = existing.user_agent ?? '';
@@ -453,6 +430,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   let urlChanged = false;
   let validatedUrlResult: FetchResult | null = null;
+  let resolvedUrlCrossedOrigin = false;
   if (parsedBodyUrl !== undefined) {
     let url = parsedBodyUrl;
     if (url === existing.url) {
@@ -496,10 +474,27 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           : {}),
       });
       if (!discovered.ok) {
-        return Response.json({ error: discovered.error }, { status: 422 });
+        return Response.json(
+          { error: redactUrlCredentials(discovered.error) },
+          { status: 422 },
+        );
       }
 
       url = discovered.normalizedUrl;
+      if (url !== existing.url) {
+        const duplicate = db
+          .prepare('SELECT id FROM feeds WHERE url = ? AND id != ?')
+          .get(url, params.id) as { id: string } | undefined;
+        if (duplicate) {
+          return Response.json(
+            { error: 'Feed URL already exists', field: 'url' },
+            { status: 409 },
+          );
+        }
+      }
+      resolvedUrlCrossedOrigin =
+        url !== parsedBodyUrl && !isSameFeedAuthScope(url, parsedBodyUrl);
+
       validatedUrlResult = discovered.fetchResult;
       if (discovered.sourceType === 'reddit') {
         updates.push('source_metadata = ?');
@@ -543,6 +538,61 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         );
       }
     }
+  }
+
+  if (resolvedUrlCrossedOrigin) {
+    nextAuthUsername = '';
+    shouldWriteAuthUsername = Boolean(
+      existing.auth_username ||
+      body.auth_username !== undefined ||
+      hadEmbeddedUrlCredentials,
+    );
+    effectivePlainPassword = '';
+    passwordUpdateMode =
+      existing.auth_password ||
+      body.auth_password !== undefined ||
+      body.clear_auth_password !== undefined ||
+      embeddedPassword.length > 0
+        ? 'clear'
+        : 'none';
+    effectivePlainCookie = '';
+    cookieUpdateMode =
+      existing.cookie_header ||
+      body.cookie_header !== undefined ||
+      body.clear_cookie_header !== undefined
+        ? 'clear'
+        : 'none';
+  }
+
+  if (shouldWriteAuthUsername) {
+    authOrHeadersChanged ||=
+      nextAuthUsername !== (existing.auth_username ?? '');
+    updates.push('auth_username = ?');
+    values.push(nextAuthUsername);
+  }
+
+  if (passwordUpdateMode === 'set') {
+    authOrHeadersChanged = true;
+    updates.push('auth_password = ?');
+    values.push(protectFeedSecret(effectivePlainPassword));
+  } else if (passwordUpdateMode === 'clear') {
+    authOrHeadersChanged ||= Boolean(existing.auth_password);
+    updates.push('auth_password = ?');
+    values.push('');
+  } else if (passwordUpdateMode === 'noop') {
+    updates.push('auth_password = auth_password');
+  }
+
+  if (cookieUpdateMode === 'set') {
+    authOrHeadersChanged = true;
+    updates.push('cookie_header = ?');
+    values.push(protectFeedSecret(effectivePlainCookie));
+  } else if (cookieUpdateMode === 'clear') {
+    authOrHeadersChanged ||= Boolean(existing.cookie_header);
+    updates.push('cookie_header = ?');
+    values.push('');
+  } else if (cookieUpdateMode === 'noop') {
+    updates.push('cookie_header = cookie_header');
   }
 
   if (!urlChanged && (useProxyChanged || reEnabled || authOrHeadersChanged)) {

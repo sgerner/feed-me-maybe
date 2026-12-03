@@ -3099,10 +3099,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema reflects latest migration version 14 (feed_encrypted_auth_and_headers)
+    // Schema reflects latest migration version 172 (feed_encrypted_auth_and_headers)
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(14);
+    ).toBe(172);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(

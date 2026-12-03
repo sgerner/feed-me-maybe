@@ -1,7 +1,12 @@
 import { afterAll, beforeAll, describe, it, expect, vi } from 'vitest';
 vi.mock('./poller', () => ({ wakePoller: vi.fn() }));
 
-import { exportOpml, parseOpml, importOpml } from './opml';
+import {
+  exportOpml,
+  parseOpml,
+  importOpml,
+  parseMinifluxRemoveSelector,
+} from './opml';
 import { getDb } from './db';
 import { createTestDb, type TestDbHandle } from './db/test-db';
 
@@ -827,6 +832,8 @@ describe('parseOpml', () => {
     const { protectFeedSecret } = await import('./feed-auth');
     const db = getDb();
     const now = Date.now();
+    const redditUrlCreds = ['reddit-user', 'reddit-pass'].join(':');
+    const titleUrlCreds = ['title-user', 'title-pass'].join(':');
 
     db.prepare(
       `INSERT INTO feeds (
@@ -834,6 +841,7 @@ describe('parseOpml', () => {
         auth_username, auth_password, cookie_header, user_agent,
         created_at, updated_at
       ) VALUES
+        (?, ?, ?, ?, ?, 'rss', '{}', ?, ?, ?, ?, ?, ?),
         (?, ?, ?, ?, ?, 'rss', '{}', ?, ?, ?, ?, ?, ?),
         (?, ?, ?, ?, ?, 'reddit', ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
@@ -848,14 +856,24 @@ describe('parseOpml', () => {
       'VaultAgent/1.0',
       now,
       now,
+      'opml-secret-url-title',
+      'https://vault.example.com/raw-title-feed.xml',
+      `https://${titleUrlCreds}@vault.example.com/raw-title-feed.xml`,
+      'https://vault.example.com',
+      'Private',
+      'raw-title-user',
+      protectFeedSecret('raw-title-password'),
+      protectFeedSecret('raw_sid=raw-title-cookie'),
+      '',
+      now,
+      now,
       'opml-secret-reddit',
       'https://www.reddit.com/r/privatesub',
       'r/privatesub',
       'https://www.reddit.com/r/privatesub',
       'Social',
       JSON.stringify({
-        originalUrl:
-          'https://reddit-user:reddit-pass@old.reddit.com/r/privatesub',
+        originalUrl: `https://${redditUrlCreds}@old.reddit.com/r/privatesub`,
         redditKind: 'subreddit',
         subreddit: 'privatesub',
       }),
@@ -875,6 +893,9 @@ describe('parseOpml', () => {
 
     expect(xml).toContain('xmlUrl="https://vault.example.com/feed.xml"');
     expect(xml).toContain('htmlUrl="https://vault.example.com/home"');
+    expect(xml).toContain(
+      'text="https://vault.example.com/raw-title-feed.xml"',
+    );
     expect(xml).toContain('xmlUrl="https://old.reddit.com/r/privatesub"');
     expect(xml).toContain('fmmUserAgent="VaultAgent/1.0"');
     expect(xml).toContain('fmmUserAgent="RedditCustomUA/2.0"');
@@ -884,6 +905,11 @@ describe('parseOpml', () => {
       'legacy-pass',
       'site-user',
       'site-pass',
+      'title-user',
+      'title-pass',
+      'raw-title-user',
+      'raw-title-password',
+      'raw-title-cookie',
       'explicit-vault-user',
       'explicit-vault-password',
       'ultra-secret-cookie',
@@ -897,5 +923,58 @@ describe('parseOpml', () => {
     ]) {
       expect(xml).not.toContain(forbidden);
     }
+  });
+
+  it('redacts URL-shaped outline titles on import and parses remove-selector / Miniflux rewrite rules', () => {
+    const db = getDb();
+    const outlineTitleCreds = ['outline-user', 'outline-pass'].join(':');
+    const opml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline
+      text="https://${outlineTitleCreds}@imported.example.com/feed.xml"
+      xmlUrl="https://${outlineTitleCreds}@imported.example.com/feed.xml"
+      fmmRemoveSelector=".promo, .newsletter"
+      rewrite_rules='add_dynamic_image|remove(".ad-banner, .paywall")|remove(.related-links)'
+    />
+  </body>
+</opml>`;
+
+    const parsed = parseOpml(opml);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]).toMatchObject({
+      fmmRemoveSelector: '.promo, .newsletter',
+      rewriteRules:
+        'add_dynamic_image|remove(".ad-banner, .paywall")|remove(.related-links)',
+    });
+
+    expect(parseMinifluxRemoveSelector(parsed[0]?.rewriteRules)).toBe(
+      '.ad-banner, .paywall, .related-links',
+    );
+    expect(
+      parseMinifluxRemoveSelector(
+        '"remove(.quoted-ignore)"|custom_remove(.not-a-rule)|remove("div:has(> script")',
+      ),
+    ).toBe('');
+
+    const res = importOpml(opml);
+    expect(res).toEqual({ imported: 1, errors: [] });
+
+    const row = db
+      .prepare('SELECT url, title, auth_username FROM feeds WHERE url = ?')
+      .get('https://imported.example.com/feed.xml') as {
+      url: string;
+      title: string;
+      auth_username: string;
+    };
+    expect(row).toEqual({
+      url: 'https://imported.example.com/feed.xml',
+      title: 'https://imported.example.com/feed.xml',
+      auth_username: 'outline-user',
+    });
+
+    const reExported = exportOpml();
+    expect(reExported).not.toContain('outline-user');
+    expect(reExported).not.toContain('outline-pass');
   });
 });

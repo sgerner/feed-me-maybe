@@ -1046,6 +1046,111 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       expect(text).not.toContain('redir-secret');
       expect(text).not.toContain('never-cross-origin');
       expect(text).not.toContain('Basic ');
+
+      // Permanent 301 cross-origin redirect drops sensitive headers, hits preview cache on confirm, and clears stored credentials on the created feed
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const db = getDb();
+      observedHops.length = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL, init?: RequestInit) => {
+          const target = String(input);
+          const headers = new Headers(init?.headers);
+          observedHops.push({
+            url: target,
+            authorization: headers.get('authorization'),
+            cookie: headers.get('cookie'),
+            userAgent: headers.get('user-agent'),
+          });
+          if (target === 'https://origin-a.example.com/permanent-feed.xml') {
+            return new Response(null, {
+              status: 301,
+              headers: {
+                location: 'https://cdn-b.example.net/permanent-public.xml',
+              },
+            });
+          }
+          return new Response(
+            '<rss version="2.0"><channel><title>Permanent Redirected Feed</title><item><guid>p-1</guid><title>Perm Item 1</title><link>https://cdn-b.example.net/p1</link></item></channel></rss>',
+            { headers: { 'content-type': 'application/rss+xml' } },
+          );
+        }),
+      );
+      vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
+
+      const permCreds = ['perm-user', 'perm-secret'].join(':');
+      const permPreviewRes = await sendPreview({
+        url: `https://${permCreds}@origin-a.example.com/permanent-feed.xml`,
+        cookie_header: 'perm_sid=never-persist-cross-origin',
+        user_agent: 'PermPreviewAgent/1.0',
+      });
+      expect(permPreviewRes.status).toBe(200);
+      expect(observedHops).toEqual([
+        {
+          url: 'https://origin-a.example.com/permanent-feed.xml',
+          authorization: `Basic ${Buffer.from(permCreds, 'utf8').toString('base64')}`,
+          cookie: 'perm_sid=never-persist-cross-origin',
+          userAgent: 'PermPreviewAgent/1.0',
+        },
+        {
+          url: 'https://cdn-b.example.net/permanent-public.xml',
+          authorization: null,
+          cookie: null,
+          userAgent: 'PermPreviewAgent/1.0',
+        },
+      ]);
+
+      const permPreviewRaw = await permPreviewRes.text();
+      for (const secret of [
+        'perm-user',
+        'perm-secret',
+        'never-persist-cross-origin',
+        'Basic ',
+        'v1:',
+      ]) {
+        expect(permPreviewRaw).not.toContain(secret);
+      }
+      const permPreviewBody = JSON.parse(permPreviewRaw) as FeedPreviewResponse;
+      expect(permPreviewBody.candidates[0]?.url).toBe(
+        'https://cdn-b.example.net/permanent-public.xml',
+      );
+
+      // Confirming subscription hits preview cache (zero extra upstream HTTP hops!) and does not persist old-origin secrets
+      observedHops.length = 0;
+      const permConfirmRes = await sendCreate({
+        url: 'https://cdn-b.example.net/permanent-public.xml',
+        origin_url: 'https://origin-a.example.com/permanent-feed.xml',
+        auth_username: 'perm-user',
+        auth_password: 'perm-secret',
+        cookie_header: 'perm_sid=never-persist-cross-origin',
+        user_agent: 'PermPreviewAgent/1.0',
+      });
+      expect(permConfirmRes.status).toBe(201);
+      expect(observedHops).toEqual([]);
+
+      const permConfirmRaw = await permConfirmRes.text();
+      for (const secret of [
+        'perm-user',
+        'perm-secret',
+        'never-persist-cross-origin',
+        'Basic ',
+        'v1:',
+      ]) {
+        expect(permConfirmRaw).not.toContain(secret);
+      }
+
+      const permStored = db
+        .prepare(
+          'SELECT url, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE url = ?',
+        )
+        .get('https://cdn-b.example.net/permanent-public.xml');
+      expect(permStored).toEqual({
+        url: 'https://cdn-b.example.net/permanent-public.xml',
+        auth_username: '',
+        auth_password: '',
+        cookie_header: '',
+        user_agent: 'PermPreviewAgent/1.0',
+      });
     } finally {
       vi.unstubAllGlobals();
       dnsSpy.mockRestore();

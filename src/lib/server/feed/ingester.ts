@@ -45,7 +45,10 @@ import {
   enqueueJevProcess,
 } from '#lib/server/feed/job-queue.ts';
 import { normalizeFeedUrl } from '#lib/server/feed-management.ts';
-import { resolveStoredFeedOutboundHeaders } from '#lib/server/feed-auth.ts';
+import {
+  isSameHttpOrigin,
+  resolveStoredFeedOutboundHeaders,
+} from '#lib/server/feed-auth.ts';
 import crypto from 'node:crypto';
 
 interface IngestOptions {
@@ -307,6 +310,12 @@ export async function ingestFeed(
       };
     }
 
+    let migratedRedirect: {
+      url: string;
+      redirectedFromUrl: string;
+      clearSensitiveCredentials: boolean;
+    } | null = null;
+
     if (sourceType === 'reddit') {
       const normalizedUrl = normalizeRedditUrl(canonicalUrl).normalizedUrl;
       if (feedRecord.url !== normalizedUrl) {
@@ -317,6 +326,36 @@ export async function ingestFeed(
           db.prepare(
             'UPDATE feeds SET url = ?, updated_at = ? WHERE id = ?',
           ).run(normalizedUrl, Date.now(), feedId);
+        }
+      }
+    } else if (fetchResult.success) {
+      const targetUrl =
+        fetchResult.subscriptionUrl && fetchResult.permanentRedirect
+          ? normalizeFeedUrl(fetchResult.subscriptionUrl)
+          : canonicalUrl;
+      const permanentlyRedirected = targetUrl !== canonicalUrl;
+      if (permanentlyRedirected) {
+        const duplicateFeed = db
+          .prepare('SELECT id FROM feeds WHERE url = ? AND id != ?')
+          .get(targetUrl, feedId) as { id: string } | undefined;
+        if (!duplicateFeed) {
+          migratedRedirect = {
+            url: targetUrl,
+            redirectedFromUrl: feedRecord.url,
+            clearSensitiveCredentials: !isSameHttpOrigin(
+              targetUrl,
+              feedRecord.url,
+            ),
+          };
+        }
+      } else if (feedRecord.url !== canonicalUrl) {
+        const duplicateFeed = db
+          .prepare('SELECT id FROM feeds WHERE url = ? AND id != ?')
+          .get(canonicalUrl, feedId) as { id: string } | undefined;
+        if (!duplicateFeed) {
+          db.prepare(
+            'UPDATE feeds SET url = ?, updated_at = ? WHERE id = ?',
+          ).run(canonicalUrl, Date.now(), feedId);
         }
       }
     } else if (feedRecord.url !== canonicalUrl) {
@@ -333,16 +372,50 @@ export async function ingestFeed(
     }
 
     if (fetchResult.notModified) {
+      const now = Date.now();
+      if (migratedRedirect) {
+        db.prepare(
+          `UPDATE feeds
+           SET url = ?,
+               ${migratedRedirect.clearSensitiveCredentials ? "auth_username = '', auth_password = '', cookie_header = ''," : ''}
+               etag = ?,
+               last_modified_header = ?,
+               last_fetch_status = 'success',
+               error_count = 0,
+               last_error = '',
+               fetch_count_since_change = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(
+          migratedRedirect.url,
+          fetchResult.etag ?? null,
+          fetchResult.lastModified ?? null,
+          (feedRecord?.fetch_count_since_change || 0) + 1,
+          now,
+          feedId,
+        );
+      } else {
+        db.prepare(
+          `UPDATE feeds
+           SET etag = COALESCE(?, etag),
+               last_modified_header = COALESCE(?, last_modified_header),
+               last_fetch_status = 'success',
+               error_count = 0,
+               last_error = '',
+               fetch_count_since_change = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(
+          fetchResult.etag ?? null,
+          fetchResult.lastModified ?? null,
+          (feedRecord?.fetch_count_since_change || 0) + 1,
+          now,
+          feedId,
+        );
+      }
       db.prepare(
         'UPDATE feed_fetch_logs SET status = ?, articles_found = 0, articles_new = 0, completed_at = ? WHERE id = ?',
-      ).run('success', Date.now(), logId);
-      db.prepare(
-        "UPDATE feeds SET last_fetch_status = 'success', error_count = 0, last_error = '', fetch_count_since_change = ?, updated_at = ? WHERE id = ?",
-      ).run(
-        (feedRecord?.fetch_count_since_change || 0) + 1,
-        Date.now(),
-        feedId,
-      );
+      ).run('success', now, logId);
       return {
         success: true,
         articlesFound: 0,
@@ -393,6 +466,7 @@ export async function ingestFeed(
       logId,
       customTitle: Boolean(feedRecord?.custom_title),
       fetchCountSinceChange: feedRecord?.fetch_count_since_change || 0,
+      migratedRedirect: migratedRedirect ?? undefined,
     });
   } catch (err) {
     const errorMessage =
@@ -432,6 +506,11 @@ export function commitFetchedFeedResult(options: {
   startedAt?: number;
   customTitle?: boolean;
   fetchCountSinceChange?: number;
+  migratedRedirect?: {
+    url: string;
+    redirectedFromUrl: string;
+    clearSensitiveCredentials?: boolean;
+  };
 }): IngestResult {
   const db = getDb();
   const { feedId, fetchResult } = options;
@@ -442,6 +521,17 @@ export function commitFetchedFeedResult(options: {
 
   const updates: string[] = [];
   const values: (string | number | null)[] = [];
+  if (options.migratedRedirect) {
+    updates.push('url = ?');
+    values.push(options.migratedRedirect.url);
+    if (options.migratedRedirect.clearSensitiveCredentials) {
+      updates.push(
+        "auth_username = ''",
+        "auth_password = ''",
+        "cookie_header = ''",
+      );
+    }
+  }
   if (coercedTitle && !options.customTitle) {
     updates.push('title = ?');
     values.push(coercedTitle);

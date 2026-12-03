@@ -1980,6 +1980,8 @@ describe('Feed Fetcher', () => {
     expect(crossOriginResult).toMatchObject({
       success: true,
       title: 'Cross-Origin Redirected Feed',
+      permanentRedirect: false,
+      subscriptionUrl: 'https://members.example.com/feed.xml',
     });
     expect(hopLog).toEqual([
       {
@@ -1988,6 +1990,37 @@ describe('Feed Fetcher', () => {
         cookie: 'session=member-secret-token',
         userAgent: 'CustomFeedBot/4.0',
       },
+      {
+        url: 'https://members.example.com/v2/feed.xml',
+        authorization: 'Basic dXNlcjpzZWNyZXQ=',
+        cookie: 'session=member-secret-token',
+        userAgent: 'CustomFeedBot/4.0',
+      },
+      {
+        url: 'https://cdn.other-host.example/feed.xml',
+        authorization: null,
+        cookie: null,
+        userAgent: 'CustomFeedBot/4.0',
+      },
+    ]);
+
+    // 1b. Pure 301/308 cross-origin permanent redirect drops Authorization + Cookie and updates subscriptionUrl
+    hopLog.length = 0;
+    const purePermanentResult = await fetchFeed(
+      'https://members.example.com/v2/feed.xml',
+      {
+        authorization: 'Basic dXNlcjpzZWNyZXQ=',
+        cookie: 'session=member-secret-token',
+        userAgent: 'CustomFeedBot/4.0',
+      },
+    );
+    expect(purePermanentResult).toMatchObject({
+      success: true,
+      title: 'Cross-Origin Redirected Feed',
+      permanentRedirect: true,
+      subscriptionUrl: 'https://cdn.other-host.example/feed.xml',
+    });
+    expect(hopLog).toEqual([
       {
         url: 'https://members.example.com/v2/feed.xml',
         authorization: 'Basic dXNlcjpzZWNyZXQ=',

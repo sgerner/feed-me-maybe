@@ -753,7 +753,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 14,
+    version: 172,
     name: 'feed_encrypted_auth_and_headers',
     apply: (db) => {
       ensureColumn(db, 'feeds', 'auth_username', "TEXT DEFAULT ''");

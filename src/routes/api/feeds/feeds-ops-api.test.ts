@@ -925,6 +925,99 @@ describe('feed settings, refresh, and batch APIs', () => {
       auth_password: '',
       cookie_header: '',
     });
+
+    // 7. URL edit that permanently 301-redirects across origins drops sensitive headers (even if submitted for the pre-redirect URL) and requires explicit reauthorization on the redirected origin
+    db.prepare(
+      `UPDATE feeds
+       SET url = 'https://members.example.com/rss',
+           auth_username = ?, auth_password = ?, cookie_header = ?, user_agent = ?
+       WHERE id = 'feed-secrets'`,
+    ).run(
+      'alice',
+      protectFeedSecret('same-origin-pass'),
+      protectFeedSecret('sid=same-origin-cookie'),
+      'PortableUA/2.0',
+    );
+    fetcherMocks.fetchFeed.mockImplementationOnce(async (url, opts) => {
+      expect(url).toBe('https://members.example.com/moved-away.xml');
+      expect(opts?.authorization).toBeDefined();
+      expect(opts?.cookie).toBe('sid=rotated-origin-a-cookie');
+      return {
+        success: true,
+        permanentRedirect: true,
+        subscriptionUrl: 'https://cdn-other.example.net/public.xml',
+        title: 'Moved Public Feed',
+        items: [],
+      };
+    });
+
+    const redirectedCrossOriginPatch = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://members.example.com/moved-away.xml',
+          auth_username: 'alice',
+          auth_password: 'rotated-origin-a-pass',
+          cookie_header: 'sid=rotated-origin-a-cookie',
+        },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(redirectedCrossOriginPatch.status).toBe(200);
+    const redirectedPatchRaw = await redirectedCrossOriginPatch.text();
+    expect(redirectedPatchRaw).not.toContain('same-origin-pass');
+    expect(redirectedPatchRaw).not.toContain('rotated-origin-a-pass');
+    expect(redirectedPatchRaw).not.toContain('rotated-origin-a-cookie');
+    const redirectedPatchBody = JSON.parse(redirectedPatchRaw);
+    expect(redirectedPatchBody.feed).toMatchObject({
+      url: 'https://cdn-other.example.net/public.xml',
+      auth_username: '',
+      has_auth_password: false,
+      has_cookie_header: false,
+      user_agent: 'PortableUA/2.0',
+    });
+    expect('auth_password' in redirectedPatchBody.feed).toBe(false);
+    expect('cookie_header' in redirectedPatchBody.feed).toBe(false);
+    expect(
+      db
+        .prepare(
+          'SELECT url, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE id = ?',
+        )
+        .get('feed-secrets'),
+    ).toEqual({
+      url: 'https://cdn-other.example.net/public.xml',
+      auth_username: '',
+      auth_password: '',
+      cookie_header: '',
+      user_agent: 'PortableUA/2.0',
+    });
+
+    // Explicit reauthorization targeting the new origin stores encrypted credentials and returns masked booleans
+    const reauthorizeNewOrigin = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          auth_username: 'cdn-member',
+          auth_password: 'cdn-explicit-password',
+          cookie_header: 'cdn_sid=explicit-reauth',
+        },
+        { id: 'feed-secrets' },
+      ),
+    );
+    expect(reauthorizeNewOrigin.status).toBe(200);
+    const reauthRaw = await reauthorizeNewOrigin.text();
+    expect(reauthRaw).not.toContain('cdn-explicit-password');
+    expect(reauthRaw).not.toContain('explicit-reauth');
+    expect(reauthRaw).not.toContain('v1:');
+    const reauthBody = JSON.parse(reauthRaw);
+    expect(reauthBody.feed).toMatchObject({
+      url: 'https://cdn-other.example.net/public.xml',
+      auth_username: 'cdn-member',
+      has_auth_password: true,
+      has_cookie_header: true,
+    });
+    expect('auth_password' in reauthBody.feed).toBe(false);
+    expect('cookie_header' in reauthBody.feed).toBe(false);
   });
 
   it('counts in-flight forced refreshes under alreadyActive and reuses active forced jobs across refresh endpoints', async () => {

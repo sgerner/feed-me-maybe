@@ -67,10 +67,34 @@ type ExistingOpmlFeedRow = {
   poll_interval_mins: number | null;
 };
 
+export { redactUrlCredentials };
+
+function parseHttpXmlUrl(value: string): URL | null {
+  if (!value.trim()) return null;
+  try {
+    const url = new URL(value.trim());
+    if (!['http:', 'https:'].includes(url.protocol)) return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeOpmlTitle(rawTitle: string | undefined): string {
+  if (!rawTitle) return '';
+  return parseHttpXmlUrl(rawTitle)
+    ? redactUrlCredentials(rawTitle.trim())
+    : rawTitle;
+}
+
 function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   const xmlUrl = redactUrlCredentials(getExportUrl(feed));
+  const title = feed.title || xmlUrl;
+  const exportTitle = parseHttpXmlUrl(title)
+    ? redactUrlCredentials(title)
+    : title;
   const attrs: string[] = [
-    `text="${escapeXml(feed.title || xmlUrl)}"`,
+    `text="${escapeXml(exportTitle)}"`,
     'type="rss"',
     `xmlUrl="${escapeXml(xmlUrl)}"`,
   ];
@@ -184,11 +208,13 @@ export interface OpmlOutline {
   fmmUseProxy?: string;
   fmmFetchFullText?: string;
   fmmCssSelector?: string;
+  fmmRemoveSelector?: string;
   fmmUserAgent?: string;
   frssUserAgent?: string;
   frssCookie?: string;
   crawler?: string;
   scraperRules?: string;
+  rewriteRules?: string;
   fmmOpenMode?: string;
   fmmEnabled?: string;
   fmmPollIntervalMins?: string;
@@ -224,6 +250,7 @@ export function parseOpml(xml: string): OpmlOutline[] {
         const fmmUseProxy = getAttr(child, 'fmmUseProxy');
         const fmmFetchFullText = getAttr(child, 'fmmFetchFullText');
         const fmmCssSelector = getAttr(child, 'fmmCssSelector');
+        const fmmRemoveSelector = getAttr(child, 'fmmRemoveSelector');
         const fmmUserAgent = getAttr(child, 'fmmUserAgent');
         const frssUserAgent =
           getAttr(child, 'frss:CURLOPT_USERAGENT') ??
@@ -234,6 +261,8 @@ export function parseOpml(xml: string): OpmlOutline[] {
         const crawler = getAttr(child, 'crawler');
         const scraperRules =
           getAttr(child, 'scraper_rules') ?? getAttr(child, 'scraperRules');
+        const rewriteRules =
+          getAttr(child, 'rewrite_rules') ?? getAttr(child, 'rewriteRules');
         const fmmOpenMode = getAttr(child, 'fmmOpenMode');
         const fmmEnabled = getAttr(child, 'fmmEnabled');
         const fmmPollIntervalMins = getAttr(child, 'fmmPollIntervalMins');
@@ -249,11 +278,13 @@ export function parseOpml(xml: string): OpmlOutline[] {
           ...(fmmUseProxy !== undefined ? { fmmUseProxy } : {}),
           ...(fmmFetchFullText !== undefined ? { fmmFetchFullText } : {}),
           ...(fmmCssSelector !== undefined ? { fmmCssSelector } : {}),
+          ...(fmmRemoveSelector !== undefined ? { fmmRemoveSelector } : {}),
           ...(fmmUserAgent !== undefined ? { fmmUserAgent } : {}),
           ...(frssUserAgent !== undefined ? { frssUserAgent } : {}),
           ...(frssCookie !== undefined ? { frssCookie } : {}),
           ...(crawler !== undefined ? { crawler } : {}),
           ...(scraperRules !== undefined ? { scraperRules } : {}),
+          ...(rewriteRules !== undefined ? { rewriteRules } : {}),
           ...(fmmOpenMode !== undefined ? { fmmOpenMode } : {}),
           ...(fmmEnabled !== undefined ? { fmmEnabled } : {}),
           ...(fmmPollIntervalMins !== undefined ? { fmmPollIntervalMins } : {}),
@@ -286,6 +317,88 @@ function parseOpmlPollInterval(value: string | undefined): number | null {
   const parsed = Number(value.trim());
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 1440) return null;
   return parsed;
+}
+
+export function parseMinifluxRemoveSelector(
+  rewriteRules: string | undefined,
+): string {
+  if (!rewriteRules || !rewriteRules.trim()) return '';
+  const selectors: string[] = [];
+  let i = 0;
+  const n = rewriteRules.length;
+
+  while (i < n) {
+    const ch = rewriteRules[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < n && rewriteRules[i] !== quote) {
+        if (rewriteRules[i] === '\\') i += 1;
+        i += 1;
+      }
+      i += 1;
+      continue;
+    }
+
+    const match = rewriteRules
+      .slice(i)
+      .match(/^(?<![A-Za-z0-9_-])remove\s*\(/i);
+    const prevChar = i > 0 ? rewriteRules[i - 1] : '';
+    if (match && !/[A-Za-z0-9_-]/.test(prevChar)) {
+      let j = i + match[0].length;
+      while (j < n && /\s/.test(rewriteRules[j])) j += 1;
+      if (j < n && (rewriteRules[j] === '"' || rewriteRules[j] === "'")) {
+        const quote = rewriteRules[j];
+        j += 1;
+        let arg = '';
+        while (j < n && rewriteRules[j] !== quote) {
+          if (rewriteRules[j] === '\\' && j + 1 < n) {
+            j += 1;
+          }
+          arg += rewriteRules[j];
+          j += 1;
+        }
+        if (j < n && rewriteRules[j] === quote) {
+          j += 1;
+          while (j < n && /\s/.test(rewriteRules[j])) j += 1;
+          if (j < n && rewriteRules[j] === ')') {
+            const validated = validateCssSelector(arg);
+            if (validated.valid && validated.normalized) {
+              selectors.push(validated.normalized);
+            }
+            i = j + 1;
+            continue;
+          }
+        }
+      } else {
+        let depth = 1;
+        let arg = '';
+        while (j < n && depth > 0) {
+          if (rewriteRules[j] === '(') depth += 1;
+          else if (rewriteRules[j] === ')') {
+            depth -= 1;
+            if (depth === 0) break;
+          }
+          arg += rewriteRules[j];
+          j += 1;
+        }
+        if (depth === 0) {
+          const validated = validateCssSelector(arg);
+          if (validated.valid && validated.normalized) {
+            selectors.push(validated.normalized);
+          }
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+
+    i += 1;
+  }
+
+  if (selectors.length === 0) return '';
+  const combined = validateCssSelector(selectors.join(', '));
+  return combined.valid ? combined.normalized : '';
 }
 
 function resolveUpdatedHttpUrl(
@@ -383,29 +496,35 @@ export function importOpml(xml: string): {
             let nextCustomTitle = existingCustomTitle;
             let nextTitle = existingTitle;
 
+            const sanitizedOutlineText = sanitizeOpmlTitle(outline.text);
             if (outline.fmmCustomTitle !== undefined) {
               nextCustomTitle =
                 parseOpmlBoolean(outline.fmmCustomTitle, false) &&
-                Boolean(outline.text?.trim())
+                Boolean(sanitizedOutlineText.trim())
                   ? 1
                   : 0;
               if (
-                outline.text &&
+                sanitizedOutlineText &&
                 !(
                   existingTitle === '' &&
-                  outline.text === outline.xmlUrl &&
+                  (outline.text === outline.xmlUrl ||
+                    sanitizedOutlineText === extractedCredentials.cleanUrl) &&
                   !nextCustomTitle
                 )
               ) {
-                nextTitle = outline.text;
+                nextTitle = sanitizedOutlineText;
               }
             } else if (!existingCustomTitle) {
               nextCustomTitle = 0;
               if (
-                outline.text &&
-                !(existingTitle === '' && outline.text === outline.xmlUrl)
+                sanitizedOutlineText &&
+                !(
+                  existingTitle === '' &&
+                  (outline.text === outline.xmlUrl ||
+                    sanitizedOutlineText === extractedCredentials.cleanUrl)
+                )
               ) {
-                nextTitle = outline.text;
+                nextTitle = sanitizedOutlineText;
               }
             }
 
@@ -676,9 +795,10 @@ export function importOpml(xml: string): {
           const authPassword = passwordValidation.value
             ? protectFeedSecret(passwordValidation.value)
             : '';
+          const sanitizedOutlineText = sanitizeOpmlTitle(outline.text);
           const customTitle =
             parseOpmlBoolean(outline.fmmCustomTitle, false) &&
-            Boolean(outline.text?.trim())
+            Boolean(sanitizedOutlineText.trim())
               ? 1
               : 0;
           const openMode =
@@ -700,7 +820,7 @@ export function importOpml(xml: string): {
           ).run(
             id,
             storedUrl,
-            outline.text || '',
+            sanitizedOutlineText,
             outline.description || '',
             safeHttpUrl(outline.htmlUrl) || '',
             safeHttpUrl(outline.fmmIconUrl) || '',

@@ -98,6 +98,7 @@ function upsertCachedStream(
     proxyBaseUrl?: string;
     authFingerprint?: string;
     aliasUrls?: string[];
+    extraAliasKeys?: string[];
     nowMs: number;
   },
 ): void {
@@ -122,6 +123,11 @@ function upsertCachedStream(
     );
     if (!aliases.includes(aliasKey)) {
       aliases.push(aliasKey);
+    }
+  }
+  for (const extraAliasKey of options.extraAliasKeys ?? []) {
+    if (extraAliasKey && !aliases.includes(extraAliasKey)) {
+      aliases.push(extraAliasKey);
     }
   }
 
@@ -223,6 +229,12 @@ export function cacheDiscoveredFeedPreview(input: {
         aliasUrls:
           singleStream && candidateFingerprint === fullFingerprint
             ? [cleanRequestedUrl]
+            : [],
+        extraAliasKeys:
+          singleStream &&
+          candidateFingerprint !== fullFingerprint &&
+          cleanRequestedUrl
+            ? [buildCacheKey(cleanRequestedUrl, proxyBaseUrl, fullFingerprint)]
             : [],
         nowMs,
       },

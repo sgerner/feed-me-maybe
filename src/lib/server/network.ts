@@ -14,6 +14,7 @@ export const MAX_JSON_RESPONSE_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_MAX_REDIRECTS = 4;
 
 const HTTP_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const PERMANENT_REDIRECT_STATUSES = new Set([301, 308]);
 const BLOCKED_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.test'];
 
 type SafeFetchErrorCode =
@@ -387,13 +388,18 @@ export async function fetchSafe(
   targetUrl: string,
   init: RequestInit = {},
   options: SafeFetchOptions = {},
-): Promise<{ response: Response; finalUrl: string }> {
+): Promise<{
+  response: Response;
+  finalUrl: string;
+  permanentRedirect: boolean;
+}> {
   const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   let target = await resolvePublicNetworkUrl(targetUrl);
   const proxy = options.proxyBaseUrl
     ? validatePublicUrl(options.proxyBaseUrl).href
     : undefined;
   let requestInit = init;
+  let allPermanentRedirects = true;
 
   for (let redirectCount = 0; ; redirectCount += 1) {
     const request = proxy
@@ -411,6 +417,9 @@ export async function fetchSafe(
       await response.body?.cancel();
       if (redirectCount >= maxRedirects) {
         throw new SafeFetchError('Too many redirects', 'too_many_redirects');
+      }
+      if (!PERMANENT_REDIRECT_STATUSES.has(response.status)) {
+        allPermanentRedirects = false;
       }
       const location = response.headers.get('location');
       if (!location) {
@@ -456,6 +465,10 @@ export async function fetchSafe(
         'response_too_large',
       );
     }
-    return { response, finalUrl: target.url.href };
+    return {
+      response,
+      finalUrl: target.url.href,
+      permanentRedirect: redirectCount > 0 && allPermanentRedirects,
+    };
   }
 }

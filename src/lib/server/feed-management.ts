@@ -1,5 +1,6 @@
 import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
 import {
   fetchFeed,
   type FeedFormat,
@@ -748,7 +749,10 @@ export async function discoverAndValidateFeedSource(input: {
         siteUrl: result.link,
         description: coerceText(result.description) || undefined,
         fetchResult: result,
-        usedSensitiveAuthHeaders: hasSensitiveAuthHeaders,
+        usedSensitiveAuthHeaders: Boolean(
+          hasSensitiveAuthHeaders &&
+          isSameHttpOrigin(normalizedCandidateUrl, url),
+        ),
       },
     ];
   }
