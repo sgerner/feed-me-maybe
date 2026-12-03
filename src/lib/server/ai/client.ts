@@ -15,6 +15,8 @@ import { ProviderHttpError, retryAtFromHeader } from './provider-error';
 import { redactSecrets } from './redact';
 
 const ERROR_BODY_MAX_BYTES = 16 * 1024;
+const MAX_JSON_OBJECT_CANDIDATES = 32;
+const MAX_JSON_CANDIDATE_CHARS = 64 * 1024;
 
 export class AiTruncationError extends Error {
   readonly permanent = true;
@@ -37,184 +39,16 @@ export type ArticleAnalysisWithMeta = {
   usage?: Record<string, number>;
 };
 
-function isJsonWhitespace(code: number): boolean {
-  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
-}
-
-function isWhitespaceChar(text: string, index: number): boolean {
-  const code = text.charCodeAt(index);
-  if (code <= 0x7f) {
-    return code === 0x20 || (code >= 0x09 && code <= 0x0d);
-  }
-  return /\s/.test(text[index]);
-}
-
-function isAsciiWordChar(code: number): boolean {
-  return (
-    (code >= 0x30 && code <= 0x39) ||
-    (code >= 0x41 && code <= 0x5a) ||
-    (code >= 0x61 && code <= 0x7a) ||
-    code === 0x5f
-  );
-}
-
-function isFenceLangChar(code: number): boolean {
-  return isAsciiWordChar(code) || code === 0x2d;
-}
-
 function escapeControlCharsInJsonStrings(text: string): string {
-  let inString = false;
-  let escaped = false;
-  let emitFrom = 0;
-  let parts: string[] | undefined;
-
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    if (!inString) {
-      if (code === 0x22) {
-        inString = true;
-      }
-      continue;
-    }
-
-    if (code === 0x0d || code === 0x0a || code === 0x09) {
-      escaped = false;
-      parts ??= [];
-      if (index > emitFrom) {
-        parts.push(text.slice(emitFrom, index));
-      }
-      parts.push(code === 0x0d ? '\\r' : code === 0x0a ? '\\n' : '\\t');
-      emitFrom = index + 1;
-      continue;
-    }
-
-    if (escaped) {
-      escaped = false;
-    } else if (code === 0x5c) {
-      escaped = true;
-    } else if (code === 0x22) {
-      inString = false;
-    }
-  }
-
-  if (parts === undefined) return text;
-  if (emitFrom < text.length) {
-    parts.push(text.slice(emitFrom));
-  }
-  return parts.join('');
+  return text.replace(/"(?:[^"\\]|\\[\s\S])*"/g, (quoted) =>
+    quoted.replace(/\r/g, '\\r').replace(/\n/g, '\\n').replace(/\t/g, '\\t'),
+  );
 }
 
 function stripTrailingCommas(text: string): string {
-  let inString = false;
-  let escaped = false;
-  let emitFrom = 0;
-  let parts: string[] | undefined;
-
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (code === 0x5c) {
-        escaped = true;
-      } else if (code === 0x22) {
-        inString = false;
-      }
-      continue;
-    }
-
-    if (code === 0x22) {
-      inString = true;
-      continue;
-    }
-
-    if (code === 0x2c) {
-      let lookahead = index + 1;
-      while (lookahead < text.length && isWhitespaceChar(text, lookahead)) {
-        lookahead += 1;
-      }
-      const nextCode =
-        lookahead < text.length ? text.charCodeAt(lookahead) : -1;
-      if (nextCode === 0x7d || nextCode === 0x5d) {
-        parts ??= [];
-        if (index > emitFrom) {
-          parts.push(text.slice(emitFrom, index));
-        }
-        emitFrom = lookahead;
-      }
-      index = lookahead - 1;
-    }
-  }
-
-  if (parts === undefined) return text;
-  if (emitFrom < text.length) {
-    parts.push(text.slice(emitFrom));
-  }
-  return parts.join('');
-}
-
-function isThinkOpenTagStart(text: string, index: number): boolean {
-  if (index + 6 > text.length) return false;
-  if (
-    text.charCodeAt(index) !== 0x3c ||
-    (text.charCodeAt(index + 1) | 0x20) !== 0x74 ||
-    (text.charCodeAt(index + 2) | 0x20) !== 0x68 ||
-    (text.charCodeAt(index + 3) | 0x20) !== 0x69 ||
-    (text.charCodeAt(index + 4) | 0x20) !== 0x6e ||
-    (text.charCodeAt(index + 5) | 0x20) !== 0x6b
-  ) {
-    return false;
-  }
-  return (
-    index + 6 === text.length || !isAsciiWordChar(text.charCodeAt(index + 6))
+  return text.replace(/"(?:[^"\\]|\\[\s\S])*"|,\s*(?=[}\]])/g, (match) =>
+    match.startsWith(',') ? '' : match,
   );
-}
-
-function isThinkCloseTagPrefix(text: string, index: number): boolean {
-  return (
-    index + 7 <= text.length &&
-    text.charCodeAt(index) === 0x3c &&
-    text.charCodeAt(index + 1) === 0x2f &&
-    (text.charCodeAt(index + 2) | 0x20) === 0x74 &&
-    (text.charCodeAt(index + 3) | 0x20) === 0x68 &&
-    (text.charCodeAt(index + 4) | 0x20) === 0x69 &&
-    (text.charCodeAt(index + 5) | 0x20) === 0x6e &&
-    (text.charCodeAt(index + 6) | 0x20) === 0x6b
-  );
-}
-
-function findLeadingUnclosedThinkIndex(text: string): number {
-  let lineBreakStart = 0;
-  let cursor = 0;
-
-  while (cursor <= text.length) {
-    let pos = cursor;
-    while (pos < text.length) {
-      const code = text.charCodeAt(pos);
-      if (code !== 0x20 && code !== 0x09) break;
-      pos += 1;
-    }
-
-    if (isThinkOpenTagStart(text, pos)) {
-      const closeBracket = text.indexOf('>', pos + 6);
-      return closeBracket >= 0 ? lineBreakStart : -1;
-    }
-
-    while (pos < text.length) {
-      const code = text.charCodeAt(pos);
-      if (code === 0x7b || code === 0x22) return -1;
-      if (code === 0x0a) {
-        lineBreakStart =
-          pos > cursor && text.charCodeAt(pos - 1) === 0x0d ? pos - 1 : pos;
-        cursor = pos + 1;
-        break;
-      }
-      pos += 1;
-    }
-    if (pos >= text.length) break;
-  }
-
-  return -1;
 }
 
 function stripThinkingTraces(value: string): {
@@ -222,234 +56,135 @@ function stripThinkingTraces(value: string): {
   hadThinking: boolean;
   unclosedThinking: boolean;
 } {
+  const parts: string[] = [];
   let hadThinking = false;
-  let cursor = 0;
-  let emitFrom = 0;
-  let parts: string[] | undefined;
-
-  while (cursor < value.length) {
-    const lt = value.indexOf('<', cursor);
-    if (lt < 0) break;
-    if (!isThinkOpenTagStart(value, lt)) {
-      cursor = lt + 1;
-      continue;
-    }
-
-    const openGt = value.indexOf('>', lt + 6);
-    if (openGt < 0) {
-      break;
-    }
-
-    let searchPos = openGt + 1;
-    let closeEnd = -1;
-    while (searchPos < value.length) {
-      const closeLt = value.indexOf('<', searchPos);
-      if (closeLt < 0) break;
-      if (!isThinkCloseTagPrefix(value, closeLt)) {
-        searchPos = closeLt + 1;
-        continue;
-      }
-      let wsEnd = closeLt + 7;
-      while (wsEnd < value.length && isWhitespaceChar(value, wsEnd)) {
-        wsEnd += 1;
-      }
-      if (wsEnd < value.length && value.charCodeAt(wsEnd) === 0x3e) {
-        closeEnd = wsEnd + 1;
-        break;
-      }
-      searchPos = wsEnd;
-    }
-
-    if (closeEnd < 0) {
-      break;
-    }
-
-    hadThinking = true;
-    parts ??= [];
-    if (lt > emitFrom) {
-      parts.push(value.slice(emitFrom, lt));
-    }
-    emitFrom = closeEnd;
-    cursor = closeEnd;
-  }
-
-  let withoutClosed = value;
-  if (parts !== undefined) {
-    if (emitFrom < value.length) {
-      parts.push(value.slice(emitFrom));
-    }
-    withoutClosed = parts.join('');
-  }
-
   let unclosedThinking = false;
-  let cleaned = withoutClosed;
-  const unclosedIndex = findLeadingUnclosedThinkIndex(withoutClosed);
-  if (unclosedIndex >= 0) {
-    hadThinking = true;
-    unclosedThinking = true;
-    cleaned = withoutClosed.slice(0, unclosedIndex);
-  }
-
-  return { text: cleaned, hadThinking, unclosedThinking };
-}
-
-type JsonCandidate = {
-  start: number;
-  end: number;
-  fenced: boolean;
-};
-
-function isFencedObjectStart(text: string, objectStart: number): boolean {
-  let pos = objectStart - 1;
-  while (pos >= 0 && isWhitespaceChar(text, pos)) {
-    pos -= 1;
-  }
-  while (pos >= 0 && isFenceLangChar(text.charCodeAt(pos))) {
-    pos -= 1;
-  }
-  return (
-    pos >= 2 &&
-    text.charCodeAt(pos) === 0x60 &&
-    text.charCodeAt(pos - 1) === 0x60 &&
-    text.charCodeAt(pos - 2) === 0x60
-  );
-}
-
-function discoverBalancedCandidates(
-  text: string,
-  resetStringOnNewline: boolean,
-): { candidates: JsonCandidate[]; sawNewlineInString: boolean } {
-  const starts: number[] = [];
-  const ends: number[] = [];
-  const states: number[] = [];
-  const stack: number[] = [];
-
+  let jsonDepth = 0;
   let inString = false;
   let escaped = false;
-  let sawNewlineInString = false;
+  let retainedStart = 0;
+  let retainedEnd = value.length;
+  let sawJsonSyntax = false;
 
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
     if (inString) {
-      if (code === 0x0a || code === 0x0d) {
-        sawNewlineInString = true;
-        if (resetStringOnNewline) {
-          inString = false;
-          escaped = false;
-          continue;
-        }
-      }
       if (escaped) {
         escaped = false;
-      } else if (code === 0x5c) {
+      } else if (char === '\\') {
         escaped = true;
-      } else if (code === 0x22) {
+      } else if (char === '"') {
         inString = false;
       }
       continue;
     }
 
-    if (stack.length > 0) {
-      const topId = stack[stack.length - 1];
-      if (states[topId] === 0 && !isJsonWhitespace(code)) {
-        states[topId] =
-          code === 0x22 || code === 0x7d || code === 0x2c ? 1 : -1;
+    if (
+      char === '<' &&
+      value.slice(index, index + 6).toLowerCase() === '<think'
+    ) {
+      const boundary = value[index + 6];
+      if (!boundary || !/[a-z0-9_]/i.test(boundary)) {
+        const openingEnd = value.indexOf('>', index + 6);
+        if (openingEnd === -1) break;
+        let closingEnd = -1;
+        for (let cursor = openingEnd + 1; cursor < value.length; cursor += 1) {
+          if (
+            value[cursor] !== '<' ||
+            value.slice(cursor, cursor + 7).toLowerCase() !== '</think'
+          ) {
+            continue;
+          }
+          let closingCursor = cursor + 7;
+          while (/\s/.test(value[closingCursor] ?? '')) closingCursor += 1;
+          if (value[closingCursor] === '>') {
+            closingEnd = closingCursor;
+            break;
+          }
+        }
+
+        if (closingEnd >= 0) {
+          parts.push(value.slice(retainedStart, index));
+          retainedStart = closingEnd + 1;
+          hadThinking = true;
+          index = closingEnd;
+          continue;
+        }
+
+        const lineStart = value.lastIndexOf('\n', index - 1) + 1;
+        const linePrefix = value.slice(lineStart, index);
+        if (/^[ \t]*$/.test(linePrefix) && !sawJsonSyntax) {
+          hadThinking = true;
+          unclosedThinking = true;
+          retainedEnd = index;
+        }
+
+        break;
       }
     }
 
-    if (code === 0x22) {
-      if (stack.length > 0) {
-        inString = true;
-      }
-    } else if (code === 0x7b) {
-      const id = starts.length;
-      starts.push(index);
-      ends.push(-1);
-      states.push(0);
-      stack.push(id);
-    } else if (code === 0x7d) {
-      if (stack.length > 0) {
-        const id = stack.pop()!;
-        ends[id] = index;
-      }
+    if (char === '"' || char === '{') sawJsonSyntax = true;
+    if (char === '"' && jsonDepth > 0) {
+      inString = true;
+    } else if (char === '{') {
+      jsonDepth += 1;
+    } else if (char === '}' && jsonDepth > 0) {
+      jsonDepth -= 1;
     }
   }
 
-  const candidates: JsonCandidate[] = [];
-  for (let id = 0; id < starts.length; id += 1) {
-    const start = starts[id];
-    const end = ends[id];
-    if (end > start && states[id] === 1) {
-      candidates.push({
-        start,
-        end,
-        fenced: isFencedObjectStart(text, start),
-      });
-    }
-  }
-
-  return { candidates, sawNewlineInString };
+  parts.push(value.slice(retainedStart, retainedEnd));
+  return { text: parts.join(''), hadThinking, unclosedThinking };
 }
 
-function parseJsonRecord(text: string): Record<string, unknown> | undefined {
-  try {
-    const parsed = JSON.parse(text);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
+function findBalancedObjectEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  const endLimit = Math.min(text.length, start + MAX_JSON_CANDIDATE_CHARS);
+  for (let index = start; index < endLimit; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === '\\') {
+        escaped = true;
+      } else if (char === '"') {
+        inString = false;
+      }
+      continue;
     }
-  } catch {
-    // Caller tries next repair pass if needed.
+
+    if (char === '"') {
+      inString = true;
+    } else if (char === '{') {
+      depth += 1;
+    } else if (char === '}') {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
   }
-  return undefined;
+
+  return -1;
 }
 
 function tryParseJsonObject(
   candidate: string,
 ): Record<string, unknown> | undefined {
-  try {
-    const parsed = JSON.parse(candidate);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return undefined;
-  } catch (error) {
-    if (error instanceof RangeError) return undefined;
-  }
-
-  const withoutCommas = stripTrailingCommas(candidate);
-  if (withoutCommas !== candidate) {
-    const repairedCommas = parseJsonRecord(withoutCommas);
-    if (repairedCommas) return repairedCommas;
-  }
-
-  const escapedControls = escapeControlCharsInJsonStrings(candidate);
-  if (escapedControls !== candidate) {
-    const repairedControls =
-      withoutCommas === candidate
-        ? escapedControls
-        : stripTrailingCommas(escapedControls);
-    return parseJsonRecord(repairedControls);
-  }
-
-  return undefined;
-}
-
-function selectValidCandidate(
-  text: string,
-  candidates: JsonCandidate[],
-  budget: { remaining: number },
-): Record<string, unknown> | undefined {
-  for (const preferFenced of [true, false]) {
-    for (const candidate of candidates) {
-      if (candidate.fenced !== preferFenced) continue;
-      const length = candidate.end - candidate.start + 1;
-      if (length > budget.remaining) continue;
-      budget.remaining -= length;
-      const parsed = tryParseJsonObject(
-        text.slice(candidate.start, candidate.end + 1),
-      );
-      if (parsed) return parsed;
+  const attempts = [
+    candidate,
+    stripTrailingCommas(candidate),
+    stripTrailingCommas(escapeControlCharsInJsonStrings(candidate)),
+  ];
+  for (const attempt of attempts) {
+    try {
+      const parsed = JSON.parse(attempt);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Try next safe repair pass.
     }
   }
   return undefined;
@@ -457,22 +192,30 @@ function selectValidCandidate(
 
 export function parseLlmJsonObject(result: string): unknown {
   const { text: cleaned } = stripThinkingTraces(result);
-  const budget = { remaining: Math.max(cleaned.length * 2, 65_536) };
+  let firstValid: Record<string, unknown> | undefined;
+  let candidateCount = 0;
+  const scanLimit = Math.min(cleaned.length, MAX_JSON_RESPONSE_BYTES);
 
-  const firstPass = discoverBalancedCandidates(cleaned, false);
-  const parsed = selectValidCandidate(cleaned, firstPass.candidates, budget);
-  if (parsed) return parsed;
+  for (
+    let index = 0;
+    index < scanLimit && candidateCount < MAX_JSON_OBJECT_CANDIDATES;
+    index += 1
+  ) {
+    if (cleaned[index] !== '{') continue;
+    candidateCount += 1;
+    const end = findBalancedObjectEnd(cleaned, index);
+    if (end < 0) continue;
 
-  if (firstPass.sawNewlineInString) {
-    const secondPass = discoverBalancedCandidates(cleaned, true);
-    const fallbackParsed = selectValidCandidate(
-      cleaned,
-      secondPass.candidates,
-      budget,
-    );
-    if (fallbackParsed) return fallbackParsed;
+    const parsed = tryParseJsonObject(cleaned.slice(index, end + 1));
+    if (!parsed) continue;
+
+    const isFenced = /```[a-z0-9_-]*\s*$/i.test(cleaned.slice(0, index));
+    if (isFenced) return parsed;
+    if (!firstValid) firstValid = parsed;
+    index = end;
   }
 
+  if (firstValid) return firstValid;
   throw new Error('AI provider returned invalid JSON');
 }
 

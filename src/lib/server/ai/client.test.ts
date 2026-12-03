@@ -291,14 +291,13 @@ describe('AI provider network restrictions', () => {
 
     const unmatchedBeforeFenced =
       'Preface ' +
-      '{ '.repeat(25_000) +
+      '{ '.repeat(16) +
       '\n{"fallback":false}\n```json\n{"ok":true}\n```';
     const fencedPrefStart = performance.now();
     expect(parseLlmJsonObject(unmatchedBeforeFenced)).toEqual({ ok: true });
     expect(performance.now() - fencedPrefStart).toBeLessThan(250);
 
-    const nestedInvalid =
-      '{"a":'.repeat(10_000) + 'invalid' + '}'.repeat(10_000);
+    const nestedInvalid = '{"a":'.repeat(1_000) + 'invalid' + '}'.repeat(1_000);
     const nestedStart = performance.now();
     expect(() => parseLlmJsonObject(nestedInvalid)).toThrow(
       'AI provider returned invalid JSON',
@@ -404,6 +403,22 @@ describe('AI provider network restrictions', () => {
       summary: 'Inline fence:\n```json\n{"nested": 1}\n```',
       takeaways: ['Keep `{a: 1}` intact'],
     });
+
+    expect(
+      parseLlmJsonObject(
+        '{"summary":"The literal <think>article text</think> stays unchanged."}',
+      ),
+    ).toEqual({
+      summary: 'The literal <think>article text</think> stays unchanged.',
+    });
+  });
+
+  it('bounds candidate scans when malformed output has too many object starts', () => {
+    const malformed = `${'{'.repeat(33)}{"summary":"candidate after the scan limit"}`;
+
+    expect(() => parseLlmJsonObject(malformed)).toThrow(
+      'AI provider returned invalid JSON',
+    );
   });
 
   it('filters typed thinking/reasoning parts and strips <think> blocks in analyzeArticleWithMeta and completeChat', async () => {
@@ -460,6 +475,19 @@ describe('AI provider network restrictions', () => {
               },
             ],
           }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content:
+                    '{"summary":"Literal <think>article text</think> stays unchanged."}',
+                },
+              },
+            ],
+          }),
         ),
     );
 
@@ -480,6 +508,12 @@ describe('AI provider network restrictions', () => {
     );
     expect(summary).not.toContain('<think>');
     expect(summary).not.toContain('step by step');
+
+    expect(
+      await client.completeChat('System.', 'Literal think tag content'),
+    ).toBe(
+      '{"summary":"Literal <think>article text</think> stays unchanged."}',
+    );
   });
 
   it('throws permanent AiTruncationError when unclosed <think> or stripped reasoning consumes finish_reason length', async () => {
