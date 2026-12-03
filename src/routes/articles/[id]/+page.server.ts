@@ -4,6 +4,9 @@ import {
   isArticleOpenMode,
   type ArticleOpenMode,
 } from '#lib/constants/article-open-modes.ts';
+import { isArticleEligibleForInteractiveAi } from '#lib/server/ai/eligibility.ts';
+import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   applyArticleContentUpgrade,
@@ -20,9 +23,9 @@ import {
   ARTICLE_CRAWL_JOB_TYPE,
   DEFAULT_RETRY_BASE_MS,
   doesCrawlPayloadMatchSettings,
+  enqueueAiProcess,
   enqueueArticleCrawl,
   normalizeCrawlSettings,
-  recoverIncompleteAiEnrichment,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
@@ -305,6 +308,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     url.searchParams.get('mode'),
     article.feed_open_mode,
   );
+  let upgradedInApp = false;
   if (effectiveMode === 'app') {
     const now = Date.now();
     const crawlDecision = inspectAppModeCrawlDecision(
@@ -386,6 +390,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
         );
       }
       if (outcome.status === 'upgraded') {
+        upgradedInApp = true;
         article.content = outcome.content;
         if ('body_origin' in article) {
           article.body_origin = 'crawled';
@@ -400,6 +405,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   }
 
   let archiveFailed = false;
+  let upgradedInArchive = false;
   if (effectiveMode === 'archive') {
     if (!hasStoredFullText(article)) {
       const cssSelector =
@@ -431,9 +437,11 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
         article.image_url = archived.imageUrl || article.image_url;
 
         if (archivedLength >= existingLength || !existingLength) {
-          article.title = archived.title || article.title;
+          const nextTitle = archived.title || String(article.title || '');
+          article.title = nextTitle;
           const commitOutcome = applyArticleContentUpgrade(params.id, {
             content: archived.content,
+            nextTitle,
             imageUrl: archived.imageUrl ?? null,
             archiveUrl: archived.archiveUrl,
             interactive: true,
@@ -449,6 +457,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
             article.body_origin = 'crawled';
           }
           if (commitOutcome.upgraded) {
+            upgradedInArchive = true;
             refreshArticleUpgradeState(db, article, params.id);
           } else {
             settleArticleCrawlJob(params.id, 'completed', {
@@ -495,9 +504,59 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
     }
   }
 
-  if (wasOpenable && Boolean(article.hidden) && !article.ai_summary) {
-    if (recoverIncompleteAiEnrichment([params.id], { db }) > 0) {
-      wakePoller();
+  if (
+    !upgradedInApp &&
+    !upgradedInArchive &&
+    (effectiveMode === 'app' || effectiveMode === 'archive') &&
+    wasOpenable &&
+    Boolean(article.hidden) &&
+    isAiProcessingConfigured() &&
+    hasArticleAnalysisText(
+      (article.summary as string | null) ?? null,
+      (article.content as string | null) ?? null,
+    ) &&
+    isArticleEligibleForInteractiveAi(params.id, db)
+  ) {
+    const existingAiRow = db
+      .prepare(
+        'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get(params.id) as
+      | { analysis_status: string | null; processed_at: number | null }
+      | undefined;
+    const needsInteractiveAi =
+      !existingAiRow ||
+      existingAiRow.analysis_status !== 'ready' ||
+      existingAiRow.processed_at === null;
+    if (needsInteractiveAi) {
+      const hasActiveCrawl = db
+        .prepare(
+          `SELECT 1 FROM jobs
+           WHERE type = ?
+             AND status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.articleId') END = ?
+           LIMIT 1`,
+        )
+        .get(ARTICLE_CRAWL_JOB_TYPE, params.id);
+      if (!hasActiveCrawl) {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_status = 'pending',
+               analysis_error = '',
+               processed_at = NULL
+           WHERE article_id = ?
+             AND analysis_status IN ('failed', 'skipped')`,
+        ).run(params.id);
+        if (
+          enqueueAiProcess(params.id, {
+            feedId: String(article.feed_id || ''),
+            interactive: true,
+          })
+        ) {
+          wakePoller();
+        }
+      }
     }
   }
 

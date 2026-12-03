@@ -2,7 +2,13 @@ import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
-import { decodeHtmlEntities, sanitizeHtml } from '#lib/utils/format.ts';
+import {
+  escapeHtmlAttribute,
+  findTagEnd,
+  parseOpeningTagAttributes,
+  sanitizeHtml,
+  skipHtmlProlog,
+} from '#lib/utils/format.ts';
 import {
   MAX_HTML_RESPONSE_BYTES,
   SafeFetchError,
@@ -21,14 +27,6 @@ function safeOrigin(value: string): string {
   } catch {
     return 'invalid';
   }
-}
-
-function escapeHtmlAttribute(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
 }
 
 const PROXY_SHELL_STYLES = [
@@ -109,149 +107,19 @@ function normalizeBcp47Tag(raw: string | null | undefined): string | null {
   }
 }
 
-function findTagEnd(html: string, startIndex: number): number {
-  let quote: '"' | "'" | null = null;
-  for (let i = startIndex; i < html.length; i++) {
-    const ch = html[i];
-    if (quote) {
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '>') {
-      return i;
-    }
-  }
-  return -1;
-}
-
-function findDoctypeEnd(html: string, startIndex: number): number {
-  let quote: '"' | "'" | null = null;
-  let bracketDepth = 0;
-  for (let i = startIndex; i < html.length; i++) {
-    const ch = html[i];
-    if (quote) {
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '[') {
-      bracketDepth++;
-    } else if (ch === ']' && bracketDepth > 0) {
-      bracketDepth--;
-    } else if (ch === '>' && bracketDepth === 0) {
-      return i;
-    }
-  }
-  return -1;
-}
-
-function parseOpeningTagAttributes(attrSource: string): Record<string, string> {
-  const cleaned = attrSource.replace(/\/\s*$/, '');
-  const attrs: Record<string, string> = {};
-  let i = 0;
-
-  while (i < cleaned.length) {
-    while (i < cleaned.length && /\s/.test(cleaned[i])) {
-      i++;
-    }
-    if (i >= cleaned.length) break;
-
-    const firstChar = cleaned[i];
-    if (firstChar === '"' || firstChar === "'") {
-      const closeQuote = cleaned.indexOf(firstChar, i + 1);
-      i = closeQuote === -1 ? cleaned.length : closeQuote + 1;
-      continue;
-    }
-    if (firstChar === '=' || firstChar === '/' || firstChar === '>') {
-      i++;
-      continue;
-    }
-
-    const nameStart = i;
-    while (i < cleaned.length && !/[\s=/>"']/.test(cleaned[i])) {
-      i++;
-    }
-    const name = cleaned.slice(nameStart, i).toLowerCase();
-
-    while (i < cleaned.length && /\s/.test(cleaned[i])) {
-      i++;
-    }
-
-    let rawValue = '';
-    if (i < cleaned.length && cleaned[i] === '=') {
-      i++;
-      while (i < cleaned.length && /\s/.test(cleaned[i])) {
-        i++;
-      }
-      if (i < cleaned.length && (cleaned[i] === '"' || cleaned[i] === "'")) {
-        const quote = cleaned[i];
-        i++;
-        const valueStart = i;
-        const closeQuote = cleaned.indexOf(quote, i);
-        if (closeQuote === -1) {
-          rawValue = cleaned.slice(valueStart);
-          i = cleaned.length;
-        } else {
-          rawValue = cleaned.slice(valueStart, closeQuote);
-          i = closeQuote + 1;
-        }
-      } else {
-        const valueStart = i;
-        while (i < cleaned.length && !/\s/.test(cleaned[i])) {
-          i++;
-        }
-        rawValue = cleaned.slice(valueStart, i);
-      }
-    }
-
-    if (name && !(name in attrs)) {
-      attrs[name] = decodeHtmlEntities(rawValue);
-    }
-  }
-
-  return attrs;
-}
-
 function extractRootHtmlLang(rawHtml: string): string | null {
-  let i = rawHtml.charCodeAt(0) === 0xfeff ? 1 : 0;
-
-  while (i < rawHtml.length) {
-    while (i < rawHtml.length && /\s/.test(rawHtml[i])) {
-      i++;
-    }
-    if (i >= rawHtml.length) return null;
-
-    if (rawHtml.startsWith('<!--', i)) {
-      const commentEnd = rawHtml.indexOf('-->', i + 4);
-      if (commentEnd === -1) return null;
-      i = commentEnd + 3;
-      continue;
-    }
-
-    if (rawHtml.startsWith('<?', i)) {
-      const piEnd = rawHtml.indexOf('?>', i + 2);
-      if (piEnd === -1) return null;
-      i = piEnd + 2;
-      continue;
-    }
-
-    if (/^<!doctype(?=[\s>])/i.test(rawHtml.slice(i, i + 10))) {
-      const doctypeEnd = findDoctypeEnd(rawHtml, i + 9);
-      if (doctypeEnd === -1) return null;
-      i = doctypeEnd + 1;
-      continue;
-    }
-
-    break;
-  }
-
-  if (!/^<html(?=[\s/>])/i.test(rawHtml.slice(i, i + 6))) {
+  const tagStart = skipHtmlProlog(rawHtml);
+  if (
+    tagStart === -1 ||
+    !/^<html(?=[\s/>])/i.test(rawHtml.slice(tagStart, tagStart + 6))
+  ) {
     return null;
   }
 
-  const tagEnd = findTagEnd(rawHtml, i + 5);
+  const tagEnd = findTagEnd(rawHtml, tagStart + 5);
   if (tagEnd === -1) return null;
 
-  const attrs = parseOpeningTagAttributes(rawHtml.slice(i + 5, tagEnd));
+  const attrs = parseOpeningTagAttributes(rawHtml.slice(tagStart + 5, tagEnd));
   return normalizeBcp47Tag(attrs.lang) ?? normalizeBcp47Tag(attrs['xml:lang']);
 }
 

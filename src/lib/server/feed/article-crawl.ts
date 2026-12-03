@@ -1,10 +1,7 @@
-import { getAiConfigRevision } from '#lib/server/ai/config-revision.ts';
 import {
-  isArticleEligibleForAiEnrichment,
-  settlePendingAiMetadataIfIneligible,
+  isArticleEligibleForInteractiveAi,
+  settlePendingAiMetadataAsSkipped,
 } from '#lib/server/ai/eligibility.ts';
-import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
-import { recordDisabledAiPromptDivergence } from '#lib/server/ai/prompt-snapshots.ts';
 import {
   areArticlePromptInputsEquivalent,
   areRankingExcerptsEquivalent,
@@ -32,10 +29,8 @@ import {
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
-import {
-  getRankingFeedbackRevision,
-  markArticleForRankingRefresh,
-} from '#lib/server/ranking-freshness.ts';
+import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
+import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import {
   countUserContentIds,
   restoresUserContentIds,
@@ -117,11 +112,11 @@ export type CommitArticleContentUpgradeOutcome = ContentUpgradeOutcome;
 export type ArticleCrawlRow = {
   id: string;
   feed_id: string;
+  url: string;
+  external_url: string | null;
   title: string | null;
   author: string | null;
   categories: string | null;
-  url: string;
-  external_url: string | null;
   summary: string | null;
   content: string | null;
   body_origin?: string | null;
@@ -138,6 +133,7 @@ export type ArticleCrawlRow = {
   feed_fetch_full_text: number | null;
   feed_css_selector: string | null;
   ai_analysis_status: string | null;
+  ai_summary: string | null;
 };
 
 export { hasArticleBodyOriginColumn };
@@ -210,7 +206,8 @@ export function getArticleCrawlRow(
                f.use_proxy AS feed_use_proxy,
                f.fetch_full_text AS feed_fetch_full_text,
                f.css_selector AS feed_css_selector,
-               am.analysis_status AS ai_analysis_status
+               am.analysis_status AS ai_analysis_status,
+               am.summary AS ai_summary
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         LEFT JOIN article_ai_metadata am ON am.article_id = a.id
@@ -287,8 +284,9 @@ export function updateArticleExtractedContent(
     imageUrl?: string | null;
     now?: number;
     clearJev?: boolean;
+    deleteQueuedJevJobs?: boolean;
     expectedContent?: string | null;
-    resetAiMetadata?: boolean;
+    markReadyAiStale?: boolean;
   },
   db = getDb(),
 ): boolean {
@@ -338,7 +336,17 @@ export function updateArticleExtractedContent(
 
   if (!update.changes) return false;
 
-  if (options.clearJev) {
+  if (options.deleteQueuedJevJobs) {
+    db.prepare(
+      `
+        DELETE FROM jobs
+        WHERE type = 'jev_process'
+          AND status != 'processing'
+          AND json_valid(payload) = 1
+          AND json_extract(payload, '$.articleId') = ?
+      `,
+    ).run(articleId);
+  } else if (options.clearJev) {
     db.prepare(
       `
         DELETE FROM jobs
@@ -350,14 +358,14 @@ export function updateArticleExtractedContent(
     ).run(articleId);
   }
 
-  if (options.resetAiMetadata) {
+  if (options.markReadyAiStale) {
     db.prepare(
       `
         UPDATE article_ai_metadata
-        SET analysis_status = 'pending',
-            analysis_error = '',
+        SET analysis_error = '',
             processed_at = NULL
         WHERE article_id = ?
+          AND analysis_status = 'ready'
       `,
     ).run(articleId);
   }
@@ -394,6 +402,7 @@ export function applyArticleContentUpgrade(
   articleId: string,
   options: {
     content: string;
+    nextTitle?: string | null;
     imageUrl?: string | null;
     archiveUrl?: string | null;
     force?: boolean;
@@ -410,7 +419,6 @@ export function applyArticleContentUpgrade(
 ): ContentUpgradeOutcome {
   const db = getDb();
   const queueAi = isAiProcessingConfigured();
-  const rankingConfigured = isRankingProviderConfigured();
   const commitNow = options.now ?? Date.now();
   const rawSource =
     options.source ?? (options.interactive ? 'app_open' : 'background_crawl');
@@ -446,7 +454,7 @@ export function applyArticleContentUpgrade(
           } satisfies ContentUpgradeOutcome,
           shouldQueueAi: false,
           shouldQueueJev: false,
-          hasWakeableRefresh: false,
+          shouldRefreshRanking: false,
           feedId: '',
         };
       }
@@ -464,7 +472,7 @@ export function applyArticleContentUpgrade(
           } satisfies ContentUpgradeOutcome,
           shouldQueueAi: false,
           shouldQueueJev: false,
-          hasWakeableRefresh: false,
+          shouldRefreshRanking: false,
           feedId: fresh.feed_id,
         };
       }
@@ -483,7 +491,7 @@ export function applyArticleContentUpgrade(
           } satisfies ContentUpgradeOutcome,
           shouldQueueAi: false,
           shouldQueueJev: false,
-          hasWakeableRefresh: false,
+          shouldRefreshRanking: false,
           feedId: fresh.feed_id,
         };
       }
@@ -522,7 +530,11 @@ export function applyArticleContentUpgrade(
         !textUpgraded &&
         Boolean(allowFootnoteRepair) &&
         extractedPlainLength > 0 &&
-        (restoresUserContentIds(sanitizedContent, fresh.content) ||
+        (restoresUserContentIds(
+          sanitizedContent,
+          fresh.content,
+          previousLength,
+        ) ||
           (extractedPlainLength === previousLength &&
             stripHtml(sanitizedContent) === stripHtml(fresh.content || '') &&
             countUserContentIds(sanitizedContent) >
@@ -542,7 +554,7 @@ export function applyArticleContentUpgrade(
           } satisfies ContentUpgradeOutcome,
           shouldQueueAi: false,
           shouldQueueJev: false,
-          hasWakeableRefresh: false,
+          shouldRefreshRanking: false,
           feedId: fresh.feed_id,
         };
       }
@@ -559,6 +571,7 @@ export function applyArticleContentUpgrade(
             content: sanitizedContent,
             imageUrl: options.imageUrl,
             now: commitNow,
+            deleteQueuedJevJobs: Boolean(fresh.hidden),
             ...(hasExpectedContent
               ? { expectedContent: expectedContentValue ?? null }
               : {}),
@@ -575,7 +588,7 @@ export function applyArticleContentUpgrade(
             } satisfies ContentUpgradeOutcome,
             shouldQueueAi: false,
             shouldQueueJev: false,
-            hasWakeableRefresh: false,
+            shouldRefreshRanking: false,
             feedId: fresh.feed_id,
           };
         }
@@ -609,199 +622,61 @@ export function applyArticleContentUpgrade(
           } satisfies ContentUpgradeOutcome,
           shouldQueueAi: false,
           shouldQueueJev: false,
-          hasWakeableRefresh: false,
+          shouldRefreshRanking: false,
           feedId: fresh.feed_id,
         };
       }
 
+      const isRead = Boolean(fresh.read);
+      const isSaved = Boolean(fresh.saved);
+      const effectiveNextTitle = options.nextTitle ?? fresh.title;
+      const promptChanged = !areArticlePromptInputsEquivalent(
+        {
+          title: fresh.title,
+          author: fresh.author,
+          categories: fresh.categories,
+          summary: fresh.summary,
+          content: fresh.content,
+        },
+        {
+          title: effectiveNextTitle,
+          author: fresh.author,
+          categories: fresh.categories,
+          summary: fresh.summary,
+          content: sanitizedContent,
+        },
+      );
+      const rankingExcerptChanged = !areRankingExcerptsEquivalent(
+        fresh.content,
+        sanitizedContent,
+      );
+      const keepReadyAi =
+        fresh.ai_analysis_status === 'ready' && !promptChanged;
+      const hasAnalysisText = hasArticleAnalysisText(
+        fresh.summary,
+        sanitizedContent,
+      );
       let isVisible =
         Boolean(fresh.feed_enabled) &&
         fresh.cleared_at == null &&
         !fresh.hidden &&
         !fresh.rejected &&
         !fresh.thumbs_down;
+      const skipOrdinaryReadArchive = !interactive && isRead && !isSaved;
+      const candidateQueueAi =
+        !skipOrdinaryReadArchive && queueAi && hasAnalysisText && !keepReadyAi;
+      const shouldClearJev =
+        !isRead && isVisible && (rankingExcerptChanged || candidateQueueAi);
 
-      const hasAnalysisText = hasArticleAnalysisText(
-        fresh.summary,
-        sanitizedContent,
-      );
-      const preUpgradePromptCandidate = {
-        title: fresh.title,
-        author: fresh.author,
-        categories: fresh.categories,
-        summary: fresh.summary,
-        content: fresh.content,
-      };
-      const postUpgradePromptCandidate = {
-        title: fresh.title,
-        author: fresh.author,
-        categories: fresh.categories,
-        summary: fresh.summary,
-        content: sanitizedContent,
-      };
-      const promptChanged = !areArticlePromptInputsEquivalent(
-        preUpgradePromptCandidate,
-        postUpgradePromptCandidate,
-      );
-      const rankingExcerptChanged = !areRankingExcerptsEquivalent(
-        { summary: fresh.summary, content: fresh.content },
-        { summary: fresh.summary, content: sanitizedContent },
-      );
-
-      if (isVisible) {
-        const allowReadScope =
-          interactive || !fresh.read || Boolean(fresh.saved);
-        const needsAiWorkBeforePref =
-          hasAnalysisText &&
-          allowReadScope &&
-          (fresh.ai_analysis_status !== 'ready' || promptChanged);
-        const willClearJevOnUpdate =
-          (rankingExcerptChanged && (!fresh.read || Boolean(fresh.saved))) ||
-          (queueAi && needsAiWorkBeforePref);
-
-        if (!queueAi && fresh.ai_analysis_status === 'ready' && promptChanged) {
-          recordDisabledAiPromptDivergence(
-            articleId,
-            preUpgradePromptCandidate,
-            {
-              revision: getAiConfigRevision(db),
-              now: commitNow,
-              db,
-            },
-          );
-        }
-
-        const updated = updateArticleExtractedContent(
-          articleId,
-          {
-            content: sanitizedContent,
-            imageUrl: options.imageUrl,
-            now: commitNow,
-            clearJev: willClearJevOnUpdate,
-            ...(hasExpectedContent
-              ? { expectedContent: expectedContentValue ?? null }
-              : {}),
-          },
-          db,
-        );
-        if (!updated) {
-          return {
-            outcome: {
-              status: 'conflict',
-              upgraded: false,
-              bodyReplaced: false,
-              queuedWork: false,
-            } satisfies ContentUpgradeOutcome,
-            shouldQueueAi: false,
-            shouldQueueJev: false,
-            hasWakeableRefresh: false,
-            feedId: fresh.feed_id,
-          };
-        }
-
-        if (settleCrawl) {
-          settleArticleCrawlJob(articleId, 'completed', {
-            feedId: fresh.feed_id,
-            cssSelector: fresh.feed_css_selector,
-            useProxy: fresh.feed_use_proxy,
-            recordIfMissing: recordCrawlIfMissing,
-            result: {
-              upgraded: true,
-              bodyReplaced: true,
-              status: 'upgraded',
-              source: normalizedSource,
-            },
-            now: commitNow,
-          });
-        }
-
-        if (!interactive && !fresh.read && !fresh.saved && !fresh.thumbs_up) {
-          applyPreferenceModelToArticle(articleId);
-          const refreshed = db
-            .prepare(
-              'SELECT hidden, rejected, thumbs_down FROM articles WHERE id = ?',
-            )
-            .get(articleId) as
-            | { hidden: number; rejected: number; thumbs_down: number }
-            | undefined;
-          isVisible =
-            Boolean(refreshed) &&
-            !refreshed?.hidden &&
-            !refreshed?.rejected &&
-            !refreshed?.thumbs_down;
-          if (!isVisible) {
-            settlePendingAiMetadataIfIneligible(
-              articleId,
-              'Skipped because article was auto-hidden by preference model',
-              { now: commitNow, db },
-            );
-          }
-        }
-
-        const shouldQueueAi =
-          queueAi &&
-          needsAiWorkBeforePref &&
-          isArticleEligibleForAiEnrichment(articleId, { db });
-
-        if (shouldQueueAi) {
-          db.prepare(
-            `
-              UPDATE article_ai_metadata
-              SET analysis_status = 'pending',
-                  analysis_error = '',
-                  processed_at = NULL
-              WHERE article_id = ?
-            `,
-          ).run(articleId);
-        }
-
-        updateHeuristicScore(articleId);
-
-        const shouldRefreshRanking =
-          isVisible &&
-          ((rankingExcerptChanged && (!fresh.read || Boolean(fresh.saved))) ||
-            shouldQueueAi);
-        const shouldQueueJev =
-          shouldRefreshRanking && !interactive && !shouldQueueAi;
-        let hasWakeableRefresh = false;
-        if (shouldRefreshRanking && interactive) {
-          const currentRevision = getRankingFeedbackRevision();
-          markArticleForRankingRefresh(articleId, currentRevision, commitNow);
-          db.prepare(
-            `UPDATE ranking_refresh_queue
-             SET heuristic_revision = ?
-             WHERE article_id = ? AND requested_revision = ?`,
-          ).run(currentRevision, articleId, currentRevision);
-          hasWakeableRefresh = rankingConfigured;
-        }
-
-        return {
-          outcome: {
-            status: 'upgraded',
-            upgraded: true,
-            bodyReplaced: true,
-            content: sanitizedContent,
-            imageUrl: nextImageUrl,
-            extractedLength: extractedPlainLength,
-            previousLength,
-            queuedWork: false,
-          } satisfies ContentUpgradeOutcome,
-          shouldQueueAi,
-          shouldQueueJev,
-          hasWakeableRefresh,
-          feedId: fresh.feed_id,
-        };
-      }
-
-      // Hidden or inactive article upgrade (e.g. `hide_on_open` reader upgrade):
-      // preserve `jev_score` and `ready` AI metadata, skip `applyPreferenceModelToArticle`,
-      // and recompute heuristic + combined scores via `updateHeuristicScore`.
       const updated = updateArticleExtractedContent(
         articleId,
         {
           content: sanitizedContent,
           imageUrl: options.imageUrl,
           now: commitNow,
+          clearJev: shouldClearJev,
+          deleteQueuedJevJobs: Boolean(fresh.hidden),
+          markReadyAiStale: promptChanged && (!fresh.hidden || isSaved),
           ...(hasExpectedContent
             ? { expectedContent: expectedContentValue ?? null }
             : {}),
@@ -818,7 +693,7 @@ export function applyArticleContentUpgrade(
           } satisfies ContentUpgradeOutcome,
           shouldQueueAi: false,
           shouldQueueJev: false,
-          hasWakeableRefresh: false,
+          shouldRefreshRanking: false,
           feedId: fresh.feed_id,
         };
       }
@@ -839,25 +714,61 @@ export function applyArticleContentUpgrade(
         });
       }
 
-      const shouldQueueHiddenInitialAi =
-        queueAi &&
-        fresh.ai_analysis_status !== 'ready' &&
-        hasAnalysisText &&
-        isArticleEligibleForAiEnrichment(articleId, { db });
-
-      if (shouldQueueHiddenInitialAi) {
-        db.prepare(
-          `
-            UPDATE article_ai_metadata
-            SET analysis_status = 'pending',
-                analysis_error = '',
-                processed_at = NULL
-            WHERE article_id = ? AND analysis_status != 'ready'
-          `,
-        ).run(articleId);
+      if (
+        !interactive &&
+        isVisible &&
+        !isRead &&
+        !isSaved &&
+        !fresh.thumbs_up
+      ) {
+        applyPreferenceModelToArticle(articleId);
+        const refreshed = db
+          .prepare(
+            'SELECT hidden, rejected, thumbs_down FROM articles WHERE id = ?',
+          )
+          .get(articleId) as
+          { hidden: number; rejected: number; thumbs_down: number } | undefined;
+        isVisible =
+          Boolean(refreshed) &&
+          !refreshed?.hidden &&
+          !refreshed?.rejected &&
+          !refreshed?.thumbs_down;
+        if (!isVisible) {
+          db.prepare(
+            `DELETE FROM jobs
+             WHERE type = 'jev_process'
+               AND status != 'processing'
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.articleId') = ?`,
+          ).run(articleId);
+          settlePendingAiMetadataAsSkipped(articleId, commitNow, db);
+        }
       }
 
       updateHeuristicScore(articleId);
+      refreshCombinedScore(articleId);
+
+      const aiEligible =
+        interactive || isSaved
+          ? isArticleEligibleForInteractiveAi(articleId, db)
+          : isVisible && !isRead;
+      const shouldQueueAi = aiEligible && candidateQueueAi;
+      if (shouldQueueAi) {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_status = 'pending',
+               analysis_error = '',
+               processed_at = NULL
+           WHERE article_id = ?
+             AND analysis_status IN ('failed', 'skipped')`,
+        ).run(articleId);
+      }
+
+      const shouldRefreshRanking =
+        !isRead && isVisible && (rankingExcerptChanged || shouldQueueAi);
+      if (shouldRefreshRanking) {
+        markArticleForRankingRefresh(articleId, undefined, commitNow);
+      }
 
       return {
         outcome: {
@@ -870,22 +781,23 @@ export function applyArticleContentUpgrade(
           previousLength,
           queuedWork: false,
         } satisfies ContentUpgradeOutcome,
-        shouldQueueAi: shouldQueueHiddenInitialAi,
-        shouldQueueJev: false,
-        hasWakeableRefresh: false,
+        shouldQueueAi,
+        shouldQueueJev: !interactive && shouldRefreshRanking && !shouldQueueAi,
+        shouldRefreshRanking,
         feedId: fresh.feed_id,
       };
     })
     .immediate();
 
   if (txResult.outcome.upgraded) {
-    let queuedJob = txResult.hasWakeableRefresh;
+    let queuedJob = txResult.shouldRefreshRanking;
     if (txResult.shouldQueueAi) {
       queuedJob =
         Boolean(
           enqueueAiProcess(articleId, {
             feedId: txResult.feedId,
             now: commitNow,
+            ...(interactive ? { interactive: true } : {}),
           }),
         ) || queuedJob;
     } else if (txResult.shouldQueueJev) {
@@ -910,6 +822,7 @@ export function commitArticleContentUpgrade(
   articleId: string,
   options: {
     content: string;
+    nextTitle?: string | null;
     imageUrl?: string | null;
     archiveUrl?: string | null;
     force?: boolean;

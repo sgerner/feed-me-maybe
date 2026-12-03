@@ -1,210 +1,269 @@
+import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
+import { hasExplicitHide } from '#lib/server/preferences.ts';
 
+type ExistingArticleAiRow = {
+  read: number | null;
+  saved: number | null;
+  hidden: number | null;
+  rejected: number | null;
+  thumbs_down: number | null;
+  cleared_at: number | null;
+  feed_enabled: number | null;
+  analysis_status: string | null;
+  processed_at: number | null;
+};
+
+const INTERACTIVE_CRAWL_SOURCES = new Set(['app_open', 'manual', 'archive']);
 const SAFE_INTERACTION_METADATA_SQL =
   "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
 
-export function buildExplicitHideCheckSql(articleAlias: string): string {
-  return `COALESCE((
-    SELECT ui.interaction_type
-    FROM user_interactions ui
-    WHERE ui.article_id = ${articleAlias}.id
-      AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
-      AND (
-        ui.interaction_type != 'hide'
-        OR COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.auto'), 0) = 0
-      )
-      AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.undone_at'), 0) = 0
-    ORDER BY ui.timestamp DESC, ui.rowid DESC
-    LIMIT 1
-  ), '') = 'hide'`;
-}
-
-export function buildPreferenceModelAutoHideCheckSql(
-  articleAlias: string,
-): string {
-  return `COALESCE((
-    SELECT CASE
-      WHEN ui.interaction_type = 'hide'
-        AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.auto'), 0) = 1
-        AND json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.reason') = 'preference_model'
-      THEN 1
-      ELSE 0
-    END
-    FROM user_interactions ui
-    WHERE ui.article_id = ${articleAlias}.id
-      AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
-      AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.undone_at'), 0) = 0
-    ORDER BY ui.timestamp DESC, ui.rowid DESC
-    LIMIT 1
-  ), 0) = 1`;
-}
-
-export function buildInteractiveReaderUpgradeExistsSql(
-  articleAlias: string,
-): string {
-  return `EXISTS (
-    SELECT 1 FROM jobs crawl
-    WHERE crawl.type = 'article_crawl'
-      AND crawl.status = 'completed'
-      AND CASE WHEN json_valid(crawl.payload) = 1
-               THEN json_extract(crawl.payload, '$.articleId') END = +${articleAlias}.id
-      AND CASE WHEN json_valid(crawl.result) = 1
-               THEN COALESCE(json_extract(crawl.result, '$.upgraded'), 0) END = 1
-      AND CASE WHEN json_valid(crawl.result) = 1
-               THEN json_extract(crawl.result, '$.source') END IN ('app_open', 'manual', 'archive')
-  )`;
+export function hasPreferenceModelAutoHide(
+  articleId: string,
+  db: Database.Database = getDb(),
+): boolean {
+  if (!articleId) return false;
+  const row = db
+    .prepare(
+      `SELECT CASE
+         WHEN ui.interaction_type = 'hide'
+           AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.auto'), 0) = 1
+           AND json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.reason') = 'preference_model'
+         THEN 1
+         ELSE 0
+       END AS is_pref_auto_hide
+       FROM user_interactions ui
+       WHERE ui.article_id = ?
+         AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+         AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.undone_at'), 0) = 0
+       ORDER BY ui.timestamp DESC, ui.rowid DESC
+       LIMIT 1`,
+    )
+    .get(articleId) as { is_pref_auto_hide: number } | undefined;
+  return row?.is_pref_auto_hide === 1;
 }
 
 /**
- * SQL predicate expecting `articles a`, `feeds f`, and `LEFT JOIN article_ai_metadata am ON am.article_id = a.id`.
- *
- * - Visible active articles (`hidden = 0`) are always eligible for AI enrichment and re-enrichment.
- * - Hidden articles (`hidden = 1`) are eligible ONLY when:
- *   1. Their existing AI metadata is NOT `'ready'` (preserving hidden `hide_on_open` `'ready'` metadata & scores),
- *   2. They were NOT explicitly hidden by the user, AND
- *   3. They are saved, interactively upgraded in the reader (`app_open` / `manual` / `archive`),
- *      or read via non-preference-model auto-hide (`hide_on_open`).
+ * True when an article is not explicitly hidden and has a completed interactive
+ * full-text extraction recorded (`source` in `'app_open' | 'manual' | 'archive'`).
  */
-export const AI_ELIGIBLE_VISIBILITY_SQL = `(
-  f.enabled = 1
-  AND a.cleared_at IS NULL
-  AND COALESCE(a.rejected, 0) = 0
-  AND COALESCE(a.thumbs_down, 0) = 0
-  AND (
-    COALESCE(a.hidden, 0) = 0
-    OR (
-      COALESCE(am.analysis_status, '') != 'ready'
-      AND NOT (${buildExplicitHideCheckSql('a')})
-      AND (
-        COALESCE(a.saved, 0) = 1
-        OR ${buildInteractiveReaderUpgradeExistsSql('a')}
-        OR (
-          COALESCE(a.read, 0) = 1
-          AND NOT (${buildPreferenceModelAutoHideCheckSql('a')})
-        )
-      )
-    )
-  )
-)`;
-
-export function isArticleEligibleForAiEnrichment(
+export function hasInteractiveCrawlUpgrade(
   articleId: string,
-  options: {
-    db?: ReturnType<typeof getDb>;
-    allowMissingArticle?: boolean;
-  } = {},
+  db: Database.Database = getDb(),
 ): boolean {
-  if (!articleId) return false;
-  const db = options.db ?? getDb();
-  const row = db
+  if (!articleId || hasExplicitHide(articleId)) return false;
+  const rows = db
     .prepare(
-      `SELECT CASE WHEN ${AI_ELIGIBLE_VISIBILITY_SQL} THEN 1 ELSE 0 END AS eligible
+      `SELECT result FROM jobs
+       WHERE type = 'article_crawl'
+         AND status = 'completed'
+         AND CASE WHEN json_valid(payload) = 1
+                  THEN json_extract(payload, '$.articleId') END = ?`,
+    )
+    .all(articleId) as Array<{ result: string | null }>;
+
+  for (const row of rows) {
+    if (!row.result) continue;
+    try {
+      const parsed = JSON.parse(row.result) as {
+        upgraded?: unknown;
+        source?: unknown;
+      };
+      if (
+        (parsed.upgraded === true || parsed.upgraded === 1) &&
+        typeof parsed.source === 'string' &&
+        INTERACTIVE_CRAWL_SOURCES.has(parsed.source)
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed job result JSON.
+    }
+  }
+  return false;
+}
+
+function readExistingArticleAiRow(
+  articleId: string,
+  db: Database.Database,
+): ExistingArticleAiRow | undefined {
+  return db
+    .prepare(
+      `SELECT a.read,
+              a.saved,
+              a.hidden,
+              a.rejected,
+              a.thumbs_down,
+              a.cleared_at,
+              f.enabled AS feed_enabled,
+              am.analysis_status,
+              am.processed_at
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        LEFT JOIN article_ai_metadata am ON am.article_id = a.id
        WHERE a.id = ?`,
     )
-    .get(articleId) as { eligible: number } | undefined;
-
-  if (!row) {
-    return Boolean(options.allowMissingArticle);
-  }
-  return row.eligible === 1;
+    .get(articleId) as ExistingArticleAiRow | undefined;
 }
 
-export function shouldBlockAiEnrichmentForExistingArticle(
+function evaluateRowAiEligibility(
   articleId: string,
-  db = getDb(),
+  row: ExistingArticleAiRow,
+  options: { interactive?: boolean; db: Database.Database },
 ): boolean {
-  return !isArticleEligibleForAiEnrichment(articleId, {
+  if (
+    !row.feed_enabled ||
+    row.cleared_at != null ||
+    Boolean(row.rejected) ||
+    Boolean(row.thumbs_down)
+  ) {
+    return false;
+  }
+
+  if (!row.hidden) {
+    return true;
+  }
+
+  if (hasExplicitHide(articleId)) {
+    return false;
+  }
+
+  if (row.saved) {
+    return true;
+  }
+
+  if (row.analysis_status === 'ready') {
+    return false;
+  }
+
+  if (
+    Boolean(options.interactive) ||
+    hasInteractiveCrawlUpgrade(articleId, options.db)
+  ) {
+    return true;
+  }
+
+  return (
+    Boolean(row.read) && !hasPreferenceModelAutoHide(articleId, options.db)
+  );
+}
+
+/**
+ * Determine whether an article may enqueue or execute `ai_process`.
+ * Returns `true` when no `articles` row exists so synthetic queue unit tests
+ * without seeded articles continue to pass through the queue layer.
+ */
+export function canAnalyzeExistingArticle(
+  articleId: string,
+  options: { interactive?: boolean; db?: Database.Database } = {},
+): boolean {
+  const db = options.db ?? getDb();
+  const row = readExistingArticleAiRow(articleId, db);
+  if (!row) return true;
+  return evaluateRowAiEligibility(articleId, row, {
+    interactive: options.interactive,
     db,
-    allowMissingArticle: true,
   });
 }
 
-export function settlePendingAiMetadataAsSkipped(
-  articleIds: string[],
-  reason: string,
-  options: { now?: number; db?: ReturnType<typeof getDb> } = {},
-): number {
-  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
-  if (uniqueIds.length === 0) return 0;
-
-  const db = options.db ?? getDb();
-  const now = options.now ?? Date.now();
-  let updated = 0;
-
-  for (let offset = 0; offset < uniqueIds.length; offset += 400) {
-    const chunk = uniqueIds.slice(offset, offset + 400);
-    const result = db
-      .prepare(
-        `UPDATE article_ai_metadata
-         SET analysis_status = 'skipped',
-             analysis_error = ?,
-             processed_at = ?
-         WHERE analysis_status = 'pending'
-           AND article_id IN (${chunk.map(() => '?').join(', ')})`,
-      )
-      .run(reason, now, ...chunk);
-    updated += result.changes;
-  }
-
-  return updated;
+/**
+ * Determine whether an existing article in SQLite is eligible for interactive
+ * reader AI enrichment (`app_open`, `manual` content load, or `archive` mode).
+ */
+export function isArticleEligibleForInteractiveAi(
+  articleId: string,
+  db: Database.Database = getDb(),
+): boolean {
+  const row = readExistingArticleAiRow(articleId, db);
+  if (!row) return false;
+  return evaluateRowAiEligibility(articleId, row, {
+    interactive: true,
+    db,
+  });
 }
 
+/**
+ * Settle an existing `'pending'` `article_ai_metadata` row to `'skipped'` so no
+ * item remains stranded in `'pending'` when enrichment is skipped or cancelled.
+ * Never overwrites `'ready'` metadata.
+ */
+export function settlePendingAiMetadataAsSkipped(
+  articleId: string,
+  now = Date.now(),
+  db: Database.Database = getDb(),
+): boolean {
+  const result = db
+    .prepare(
+      `UPDATE article_ai_metadata
+       SET analysis_status = 'skipped',
+           analysis_error = '',
+           processed_at = COALESCE(processed_at, ?)
+       WHERE article_id = ?
+         AND analysis_status = 'pending'`,
+    )
+    .run(now, articleId);
+  return result.changes > 0;
+}
+
+/**
+ * Transition `'pending'` `article_ai_metadata` rows to `'skipped'` for any
+ * ineligible articles that have no active `ai_process` job.
+ */
 export function settlePendingAiMetadataIfIneligibleForArticles(
-  articleIds: string[],
-  reason: string,
-  options: { now?: number; db?: ReturnType<typeof getDb> } = {},
+  articleIds: readonly string[],
+  now = Date.now(),
+  db: Database.Database = getDb(),
 ): number {
-  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
-  if (uniqueIds.length === 0) return 0;
+  const uniqueIds = [
+    ...new Set(articleIds.map((id) => id.trim()).filter(Boolean)),
+  ];
+  if (!uniqueIds.length) return 0;
 
-  const db = options.db ?? getDb();
-  const now = options.now ?? Date.now();
+  const pendingRows = db
+    .prepare(
+      `SELECT am.article_id
+       FROM article_ai_metadata am
+       WHERE am.analysis_status = 'pending'
+         AND am.article_id IN (SELECT value FROM json_each(?))
+         AND NOT EXISTS (
+           SELECT 1 FROM jobs j
+           WHERE j.type = 'ai_process'
+             AND j.status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(j.payload) = 1
+                      THEN json_extract(j.payload, '$.articleId') END = am.article_id
+         )`,
+    )
+    .all(JSON.stringify(uniqueIds)) as Array<{ article_id: string }>;
+
+  if (pendingRows.length === 0) return 0;
+
   const ineligibleIds: string[] = [];
-
-  for (let offset = 0; offset < uniqueIds.length; offset += 400) {
-    const chunk = uniqueIds.slice(offset, offset + 400);
-    const rows = db
-      .prepare(
-        `SELECT a.id
-         FROM articles a
-         JOIN feeds f ON f.id = a.feed_id
-         LEFT JOIN article_ai_metadata am ON am.article_id = a.id
-         WHERE a.id IN (${chunk.map(() => '?').join(', ')})
-           AND am.analysis_status = 'pending'
-           AND NOT (${AI_ELIGIBLE_VISIBILITY_SQL})`,
-      )
-      .all(...chunk) as Array<{ id: string }>;
-    for (const row of rows) {
-      ineligibleIds.push(row.id);
+  for (const row of pendingRows) {
+    if (!canAnalyzeExistingArticle(row.article_id, { db })) {
+      ineligibleIds.push(row.article_id);
     }
   }
-
   if (ineligibleIds.length === 0) return 0;
 
-  const serializedIds = JSON.stringify(ineligibleIds);
-  db.prepare(
-    `DELETE FROM jobs
-     WHERE type = 'ai_process'
-       AND status = 'queued'
-       AND CASE WHEN json_valid(payload) = 1
-                THEN json_extract(payload, '$.articleId') END IN (
-         SELECT value FROM json_each(?)
-       )`,
-  ).run(serializedIds);
-
-  return settlePendingAiMetadataAsSkipped(ineligibleIds, reason, { now, db });
+  const result = db
+    .prepare(
+      `UPDATE article_ai_metadata
+       SET analysis_status = 'skipped',
+           analysis_error = '',
+           processed_at = COALESCE(processed_at, ?)
+       WHERE article_id IN (SELECT value FROM json_each(?))
+         AND analysis_status = 'pending'`,
+    )
+    .run(now, JSON.stringify(ineligibleIds));
+  return result.changes;
 }
 
 export function settlePendingAiMetadataIfIneligible(
   articleId: string,
-  reason: string,
-  options: { now?: number; db?: ReturnType<typeof getDb> } = {},
-): number {
-  return settlePendingAiMetadataIfIneligibleForArticles([articleId], reason, {
-    now: options.now,
-    db: options.db,
-  });
+  now = Date.now(),
+  db: Database.Database = getDb(),
+): boolean {
+  return (
+    settlePendingAiMetadataIfIneligibleForArticles([articleId], now, db) > 0
+  );
 }

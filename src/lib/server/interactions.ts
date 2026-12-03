@@ -1,7 +1,7 @@
 import { getDb } from '#lib/server/db/index.ts';
 import crypto from 'node:crypto';
-import { settlePendingAiMetadataIfIneligible } from '#lib/server/ai/eligibility.ts';
-import { recoverIncompleteAiEnrichment } from '#lib/server/feed/job-queue.ts';
+import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
+import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
   reversePreferenceMemoryDeltas,
@@ -319,28 +319,14 @@ export function recordInteraction(
             supersededTypes.includes('thumbs_down') ||
             supersededTypes.includes('hide'),
         });
-        if (type === 'hide' || type === 'thumbs_down') {
-          settlePendingAiMetadataIfIneligible(
-            articleId,
-            type === 'thumbs_down'
-              ? 'Skipped because article was disliked'
-              : 'Skipped because article was hidden',
-            { now, db },
-          );
-          return { skipped: false as const, recoveredAi: 0 };
-        }
-        const recoveredAi = recoverIncompleteAiEnrichment([articleId], {
-          now,
-          db,
-        });
-        return { skipped: false as const, recoveredAi };
+        return { skipped: false as const };
       }
 
       if (type === 'open' && !firstOpen) {
         // A prior unread action may have changed the heuristic inputs since the
         // first open, even though this visit adds no new preference evidence.
         updateHeuristicScore(articleId);
-        return { skipped: false as const, recoveredAi: 0 };
+        return { skipped: false as const };
       }
 
       const preferenceDeltas: PreferenceMemoryDelta[] = [];
@@ -376,25 +362,22 @@ export function recordInteraction(
       } else {
         updateHeuristicScore(articleId);
       }
-
-      if (type === 'unsave') {
-        settlePendingAiMetadataIfIneligible(
-          articleId,
-          'Skipped because article is hidden',
-          { now, db },
-        );
-      }
-      const recoveredAi =
-        type === 'unhide'
-          ? recoverIncompleteAiEnrichment([articleId], { now, db })
-          : 0;
-      return { skipped: false as const, recoveredAi };
+      return { skipped: false as const };
     })
     .immediate();
 
   if (outcome.skipped) return;
-  if (outcome.recoveredAi > 0) {
-    wakePoller();
+  if (type === 'hide' || type === 'thumbs_down' || type === 'unsave') {
+    settlePendingAiMetadataIfIneligibleForArticles([articleId], now, db);
+  } else if (
+    type === 'save' ||
+    type === 'unhide' ||
+    type === 'boost' ||
+    type === 'thumbs_up'
+  ) {
+    if (enqueueAiForEligibleArticles([articleId], { now }) > 0) {
+      wakePoller();
+    }
   }
   if (!pendingWebhook) return;
   const article = db

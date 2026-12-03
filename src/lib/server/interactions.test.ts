@@ -810,7 +810,7 @@ describe('interaction side effects', () => {
         db.prepare("SELECT status FROM jobs WHERE id = 'crawl-arch-hoo'").get(),
       ).toEqual({ status: 'completed' });
 
-      // 2. hide_on_open = 'false': invalidates stale AI metadata + jev_score, queues refresh, settles crawl
+      // 2. hide_on_open = 'false': marks ready AI metadata stale while keeping last-good summary, queues interactive AI refresh, settles crawl
       db.prepare(
         "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
       ).run(now + 1);
@@ -836,11 +836,14 @@ describe('interaction side effects', () => {
       expect(
         db
           .prepare(
-            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+            'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
           )
-          .pluck()
           .get('art-archive-vis'),
-      ).toBe('pending');
+      ).toEqual({
+        analysis_status: 'ready',
+        summary: 'Cached AI',
+        processed_at: null,
+      });
       expect(
         db
           .prepare(
@@ -851,10 +854,10 @@ describe('interaction side effects', () => {
       expect(
         db
           .prepare(
-            "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+            "SELECT status, json_extract(payload, '$.interactive') as interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
           )
           .get('art-archive-vis'),
-      ).toEqual({ status: 'queued' });
+      ).toEqual({ status: 'queued', interactive: 1 });
       expect(
         db.prepare("SELECT status FROM jobs WHERE id = 'crawl-arch-vis'").get(),
       ).toEqual({ status: 'completed' });

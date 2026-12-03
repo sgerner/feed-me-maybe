@@ -431,7 +431,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       content: string;
       ai_summary: string | null;
     };
-    expect(manualBody.ai_summary).toBeNull();
+    expect(manualBody.ai_summary).toBe('Old stub AI summary.');
 
     // Revision must remain unchanged while manual content fetch runs
     expect(getRankingFeedbackRevision()).toBe(revisionBeforeManualFetch);
@@ -519,7 +519,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       summary: 'Keep this ready summary intact.',
       topics: '["preserved"]',
       analysis_status: 'ready',
-      processed_at: preservedTimestamp,
+      processed_at: null,
     });
   });
 
@@ -568,7 +568,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     recordInteraction('art-archive', 'open');
     db.prepare('DELETE FROM ranking_refresh_queue').run();
     db.prepare(
-      "UPDATE articles SET jev_score = 0.77 WHERE id = 'art-sibling'",
+      "UPDATE articles SET jev_score = CASE WHEN id = 'art-archive' THEN 0.42 ELSE 0.77 END WHERE id IN ('art-archive', 'art-sibling')",
     ).run();
     const revisionBefore = getRankingFeedbackRevision();
 
@@ -615,7 +615,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       '.archive-body',
     );
     expect(loaded.archiveFailed).toBe(false);
-    expect(loaded.article.ai_summary).toBeNull();
+    expect(loaded.article.ai_summary).toBe('Stale paywall teaser summary.');
     expect(loaded.article.content).toContain(
       'semiconductor supply chain capacity through 2027',
     );
@@ -624,6 +624,12 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     expect(
       db.prepare("SELECT status FROM jobs WHERE id = 'crawl-arch-1'").get(),
     ).toEqual({ status: 'completed' });
+    expect(
+      db
+        .prepare("SELECT jev_score FROM articles WHERE id = 'art-archive'")
+        .pluck()
+        .get(),
+    ).toBeCloseTo(0.42, 5);
 
     expect(getRankingFeedbackRevision()).toBe(revisionBefore);
     expect(
@@ -633,7 +639,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
         )
         .pluck()
         .all(),
-    ).toEqual(['art-archive']);
+    ).toEqual([]);
     expect(
       db
         .prepare("SELECT jev_score FROM articles WHERE id = 'art-sibling'")
@@ -1081,9 +1087,9 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     expect(
       db
         .prepare(
-          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
         )
         .get('art-force-clean'),
-    ).toEqual({ analysis_status: 'pending' });
+    ).toEqual({ analysis_status: 'ready', processed_at: null });
   });
 });
