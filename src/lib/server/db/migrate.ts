@@ -938,6 +938,15 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, scheduled_at)',
   ).run();
   db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_jobs_article_lookup
+     ON jobs(
+       type,
+       CASE WHEN json_valid(payload) = 1
+            THEN json_extract(payload, '$.articleId') END,
+       status
+     )`,
+  ).run();
+  db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_interactions_article ON user_interactions(article_id)',
   ).run();
   db.prepare(
