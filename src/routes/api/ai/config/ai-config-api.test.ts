@@ -255,6 +255,27 @@ describe('AI configuration API', () => {
       >[0])
     ).json();
     expect(afterRetry.aiJobCounts.failed).toBe(0);
+
+    // Oversized multi-year cooldowns are clamped to MAX_RETRY_DELAY_MS at config entry points
+    const { MAX_RETRY_DELAY_MS } =
+      await import('#lib/server/feed/job-queue.ts');
+    db.prepare(
+      `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+       VALUES ('provider_cooldown_ai_process', '3590751278000', ?)`,
+    ).run(now);
+    const beforeClamp = Date.now();
+    await post({ retryFailed: true });
+    const clampedConfig = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(clampedConfig.aiCooldownUntil).toBeGreaterThanOrEqual(
+      beforeClamp + MAX_RETRY_DELAY_MS,
+    );
+    expect(clampedConfig.aiCooldownUntil).toBeLessThanOrEqual(
+      Date.now() + MAX_RETRY_DELAY_MS,
+    );
   });
 
   it('keeps only one active provider row after saving a duplicate', async () => {
@@ -441,6 +462,27 @@ describe('AI configuration API', () => {
     expect(status.aiJobCounts.queued).toBe(1);
     expect(status.analysisCounts.pending).toBe(1);
     expect(status.oldestQueuedJobAt).toBeTypeOf('number');
+
+    const { MAX_RETRY_DELAY_MS } =
+      await import('#lib/server/feed/job-queue.ts');
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('provider_cooldown_ai_process', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run('3590751278000', now);
+
+    const beforeGet = Date.now();
+    const boundedStatus = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(boundedStatus.aiCooldownUntil).toBeGreaterThanOrEqual(
+      beforeGet + MAX_RETRY_DELAY_MS,
+    );
+    expect(boundedStatus.aiCooldownUntil).toBeLessThanOrEqual(
+      Date.now() + MAX_RETRY_DELAY_MS,
+    );
   });
 
   it('removes stale legacy apiKey entries on named key rotation and sends the newest credential', async () => {

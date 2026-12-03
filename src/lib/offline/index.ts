@@ -1,5 +1,6 @@
 export {
   activateOfflineUser,
+  applyMutationsToCachedArticles,
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
@@ -8,6 +9,7 @@ export {
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
+  OFFLINE_ARTICLES_CHANGED_EVENT,
   reconcileCachedFeed,
   reconcileCachedFeeds,
   reconcileCachedFeedUpdates,
@@ -20,6 +22,7 @@ export {
 export {
   dismissBlockedOfflineMutations,
   enqueueOfflineMutation,
+  enqueueOfflineMutations,
   getOfflineSyncStatus,
   OFFLINE_OUTBOX_CHANGE_EVENT,
   retryBlockedOfflineMutations,
@@ -27,9 +30,19 @@ export {
   type OfflineOutboxChangeDetail,
 } from './outbox';
 export { installOfflineSync } from './sync';
-export { applyMutationToArticle, matchesOfflineVisibility } from './state';
+export {
+  applyMutationToArticle,
+  isValidOfflineHideReason,
+  matchesOfflineVisibility,
+  resolveOfflineHideReason,
+  type OfflineVisibilityFilter,
+  type OfflineVisibilityOptions,
+} from './state';
 export type {
+  GetCachedArticlesOptions,
   OfflineArticle,
+  OfflineArticleSort,
+  OfflineHideReason,
   OfflineJsonValue,
   OfflineMutationType,
 } from './types';

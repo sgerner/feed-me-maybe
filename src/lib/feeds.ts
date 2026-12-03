@@ -35,6 +35,7 @@ export type UpdatedOpmlFeed = {
   id: string;
   enabled: boolean;
   title: string | null;
+  category?: string | null;
   openMode: string | null;
 };
 
@@ -59,7 +60,7 @@ export type OpmlImportOptions = {
 };
 
 export type OpmlToastImportOptions = {
-  userScope?: string;
+  userScope?: string | null;
   isBusy?: () => boolean;
   setBusy?: (busy: boolean) => void;
   onStart?: () => void;
@@ -86,6 +87,7 @@ function parseUpdatedFeeds(raw: unknown): UpdatedOpmlFeed[] {
       id?: unknown;
       enabled?: unknown;
       title?: unknown;
+      category?: unknown;
       openMode?: unknown;
     };
     if (typeof candidate.id !== 'string' || !candidate.id) continue;
@@ -93,6 +95,9 @@ function parseUpdatedFeeds(raw: unknown): UpdatedOpmlFeed[] {
       id: candidate.id,
       enabled: Boolean(candidate.enabled),
       title: typeof candidate.title === 'string' ? candidate.title : null,
+      ...(typeof candidate.category === 'string' || candidate.category === null
+        ? { category: candidate.category }
+        : {}),
       openMode:
         typeof candidate.openMode === 'string' ? candidate.openMode : null,
     });
@@ -139,7 +144,7 @@ export function formatOpmlImportSummary(result: OpmlImportResult): {
 }
 
 export async function reconcileOpmlOfflineCache(
-  userScope: string | undefined,
+  userScope: string | null | undefined,
   result: OpmlImportResult,
 ): Promise<void> {
   if (result.added + result.updated <= 0 && result.imported <= 0) return;
@@ -156,6 +161,7 @@ export async function reconcileOpmlOfflineCache(
       type: 'update',
       enabled: feed.enabled,
       title: feed.title,
+      ...(feed.category !== undefined ? { category: feed.category } : {}),
       openMode: feed.openMode,
     }).catch(() => undefined);
   }

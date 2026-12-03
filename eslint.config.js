@@ -47,8 +47,8 @@ export default [
     ignores: [
       'build/',
       '.svelte-kit/',
-      'dist/',
-      '.wrangler/',
+      '**/dist/',
+      '**/.wrangler/',
       '.opencode/',
       '.venv/',
       'data/',
@@ -76,13 +76,6 @@ export default [
             'Do not place aria-label or aria-labelledby on unroled generic or text containers (<div>, <span>, <pre>, <p>, <code>). Use a semantic element or add a valid ARIA role.',
         },
       ],
-    },
-  },
-  {
-    // Temporary exclusion while a separate /search accessibility task owns src/routes/search/+page.svelte.
-    files: ['src/routes/search/+page.svelte'],
-    rules: {
-      'no-restricted-syntax': 'off',
     },
   },
   {
@@ -233,9 +226,15 @@ export default [
       ],
     },
   },
-  // Vitest unit test suites (Node runner with stubbed DOM/worker globals)
+  // Vitest setup and unit test suites (Node runner with stubbed DOM/worker globals)
   {
-    files: ['**/*.test.ts', '**/*.test.js', '**/*.spec.ts', '**/*.spec.js'],
+    files: [
+      'src/test-setup.ts',
+      '**/*.test.ts',
+      '**/*.test.js',
+      '**/*.spec.ts',
+      '**/*.spec.js',
+    ],
     languageOptions: {
       globals: {
         ...globals.browser,

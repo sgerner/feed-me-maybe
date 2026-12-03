@@ -162,11 +162,11 @@ describe('shared OPML import client helpers', () => {
       expect(busy).toBe(false);
     };
 
-    // Added + updated success -> reconciles updated feed in IndexedDB, refreshes offline bodies, then calls onImported
+    // Added + updated success -> reconciles updated feeds (including category & Unsorted reset) in IndexedDB, refreshes offline bodies, then calls onImported
     await runScenario({
-      imported: 2,
+      imported: 3,
       added: 1,
-      updated: 1,
+      updated: 2,
       unchanged: 4,
       errors: [],
       updatedFeeds: [
@@ -174,7 +174,15 @@ describe('shared OPML import client helpers', () => {
           id: 'feed-updated-1',
           enabled: true,
           title: 'Updated Feed Title',
+          category: 'Security',
           openMode: 'tab',
+        },
+        {
+          id: 'feed-updated-unsorted',
+          enabled: false,
+          title: 'Paused Unsorted Feed',
+          category: '',
+          openMode: null,
         },
       ],
     });
@@ -184,23 +192,38 @@ describe('shared OPML import client helpers', () => {
       body: JSON.stringify({ opml: '<opml version="1.0"/>' }),
     });
     expect(mocks.addToast).toHaveBeenLastCalledWith(
-      'OPML imported: 1 added, 1 updated, 4 unchanged.',
+      'OPML imported: 1 added, 2 updated, 4 unchanged.',
       'success',
       3000,
       undefined,
     );
-    expect(mocks.reconcileCachedFeed).toHaveBeenCalledWith(
+    expect(mocks.reconcileCachedFeed).toHaveBeenNthCalledWith(
+      1,
       'admin',
       'feed-updated-1',
       {
         type: 'update',
         enabled: true,
         title: 'Updated Feed Title',
+        category: 'Security',
         openMode: 'tab',
+      },
+    );
+    expect(mocks.reconcileCachedFeed).toHaveBeenNthCalledWith(
+      2,
+      'admin',
+      'feed-updated-unsorted',
+      {
+        type: 'update',
+        enabled: false,
+        title: 'Paused Unsorted Feed',
+        category: '',
+        openMode: null,
       },
     );
     expect(mocks.refreshOfflineArticleBodies).toHaveBeenCalledWith('admin');
     expect(callOrder).toEqual([
+      'reconcileCachedFeed',
       'reconcileCachedFeed',
       'refreshOfflineArticleBodies',
       'onImported',
@@ -273,6 +296,68 @@ describe('shared OPML import client helpers', () => {
       { label: 'View errors', run: onInspectErrors },
     );
     expect(onImported).toHaveBeenCalledTimes(2);
+
+    // Sequential re-enable -> re-disable OPML imports reconcile the same feed's enabled + category state in IndexedDB
+    mocks.reconcileCachedFeed.mockClear();
+    mocks.refreshOfflineArticleBodies.mockClear();
+    await runScenario({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'feed-flip-client',
+          enabled: true,
+          title: 'Flip Client Feed',
+          category: 'Security',
+          openMode: 'tab',
+        },
+      ],
+    });
+    await runScenario({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'feed-flip-client',
+          enabled: false,
+          title: 'Flip Client Feed',
+          category: '',
+          openMode: 'tab',
+        },
+      ],
+    });
+    expect(mocks.reconcileCachedFeed).toHaveBeenNthCalledWith(
+      1,
+      'admin',
+      'feed-flip-client',
+      {
+        type: 'update',
+        enabled: true,
+        title: 'Flip Client Feed',
+        category: 'Security',
+        openMode: 'tab',
+      },
+    );
+    expect(mocks.reconcileCachedFeed).toHaveBeenNthCalledWith(
+      2,
+      'admin',
+      'feed-flip-client',
+      {
+        type: 'update',
+        enabled: false,
+        title: 'Flip Client Feed',
+        category: '',
+        openMode: 'tab',
+      },
+    );
+    expect(mocks.refreshOfflineArticleBodies).toHaveBeenCalledTimes(2);
+    expect(onImported).toHaveBeenCalledTimes(4);
   });
 
   it('handles HTTP JSON errors, non-JSON HTTP errors, 401 redirects, and network failures in toast mode', async () => {
@@ -960,5 +1045,80 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
       },
     );
     expect(mocks.refreshOfflineArticleBodies).toHaveBeenCalledWith('admin');
+  });
+
+  it('leaves in-flight syncFeed and offline cache untouched when OPML import rolls back with HTTP 500', async () => {
+    vi.useFakeTimers();
+    const inputs: Array<{
+      files: Array<{ text: () => Promise<string> }> | null;
+      onchange: (() => Promise<void> | void) | null;
+      click: ReturnType<typeof vi.fn>;
+    }> = [];
+    vi.stubGlobal('document', {
+      activeElement: null,
+      body: {},
+      createElement: vi.fn(() => {
+        const input = {
+          type: '',
+          accept: '',
+          files: null,
+          onchange: null,
+          click: vi.fn(),
+        };
+        inputs.push(input);
+        return input;
+      }),
+    });
+
+    // Start an in-flight syncFeed before triggering OPML import
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          queued: true,
+          job: { id: 'job-survives-opml-rollback', status: 'queued' },
+        },
+        { status: 202 },
+      ),
+    );
+    const pollFetch = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        job: { id: 'job-survives-opml-rollback', status: 'completed' },
+      }),
+    );
+    vi.stubGlobal('fetch', pollFetch);
+    const inFlightSync = syncFeed('feed-active-1');
+    await vi.advanceTimersByTimeAsync(100);
+
+    // Simulate atomic server rollback (500) on POST /api/opml/import
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ error: 'Failed to import OPML' }, { status: 500 }),
+    );
+    const onError = vi.fn();
+    const onImported = vi.fn();
+    const onResult = vi.fn();
+
+    importOpmlWithToasts({
+      userScope: 'admin',
+      onError,
+      onImported,
+      onResult,
+    });
+    const picker = inputs.at(-1)!;
+    picker.files = [{ text: async () => '<opml version="2.0"><body/></opml>' }];
+    await picker.onchange?.();
+
+    expect(onError).toHaveBeenCalledWith('Failed to import OPML');
+    expect(onResult).not.toHaveBeenCalled();
+    expect(onImported).not.toHaveBeenCalled();
+    expect(mocks.reconcileCachedFeed).not.toHaveBeenCalled();
+    expect(mocks.refreshOfflineArticleBodies).not.toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Failed to import OPML',
+      'error',
+    );
+
+    // In-flight syncFeed was NOT canceled by the rolled-back OPML import
+    await vi.advanceTimersByTimeAsync(800);
+    await expect(inFlightSync).resolves.toBe('completed');
   });
 });

@@ -4,6 +4,7 @@
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import type { DiscoveredCandidateOption } from '#lib/components/FeedSubscriptionForm.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
@@ -22,7 +23,11 @@
   import { page as pageStore } from '$app/state';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { syncOfflineFeedAction } from '#lib/offline/index.ts';
-  import { createFocusGuard } from '#lib/utils/focus.ts';
+  import {
+    createFocusGuard,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+  } from '#lib/utils/focus.ts';
 
   type FeedArticle = {
     id: string;
@@ -101,10 +106,13 @@
   let deleteButtonEl = $state<HTMLButtonElement | null>(null);
   let clearButtonEl = $state<HTMLButtonElement | null>(null);
 
+  type SaveSettingsField = 'url' | 'poll_interval_mins' | 'css_selector';
+
   // Settings form state
   let title = $state('');
   let feedUrl = $state('');
   let saveError = $state('');
+  let saveErrorField = $state<SaveSettingsField | null>(null);
   let category = $state('');
   let enabled = $state(true);
   let openMode = $state('');
@@ -136,6 +144,9 @@
     isSelectingCandidate &&
       urlCandidates.every((candidate) => Boolean(candidate.alreadySubscribed)),
   );
+  const saveInactive = $derived(
+    saving || (isSelectingCandidate ? !selectedCandidate : !feedUrl.trim()),
+  );
 
   function formatBadgeLabel(format: string | undefined): string {
     if (format === 'atom') return 'Atom';
@@ -144,10 +155,12 @@
   }
 
   async function resetCandidateSelection() {
+    if (saving) return;
     urlCandidates = [];
     selectedCandidateUrl = '';
     submittedDiscoveryUrl = '';
     saveError = '';
+    saveErrorField = null;
     await tick();
     feedUrlInputEl?.focus();
   }
@@ -155,6 +168,46 @@
   let syncing = $state(false);
   let syncStatusAnnouncement = $state('');
   let activeSyncRunId = 0;
+  let refreshButtonEl = $state<HTMLButtonElement | null>(null);
+  let settingsPanelEl = $state<HTMLDivElement | null>(null);
+
+  const SELECT_ACTIVATION_KEYS: ReadonlyArray<string> = [
+    ' ',
+    'Spacebar',
+    'Enter',
+    'ArrowUp',
+    'ArrowDown',
+    'ArrowLeft',
+    'ArrowRight',
+    'Home',
+    'End',
+    'PageUp',
+    'PageDown',
+  ];
+
+  function inferSaveErrorField(
+    explicitField: unknown,
+    message: string,
+  ): SaveSettingsField | null {
+    if (
+      explicitField === 'url' ||
+      explicitField === 'poll_interval_mins' ||
+      explicitField === 'css_selector'
+    ) {
+      return explicitField;
+    }
+    const lower = message.toLowerCase();
+    if (lower.includes('css') || lower.includes('selector')) {
+      return 'css_selector';
+    }
+    if (lower.includes('poll') || lower.includes('interval')) {
+      return 'poll_interval_mins';
+    }
+    if (lower.includes('url')) {
+      return 'url';
+    }
+    return null;
+  }
 
   function cancelActiveClientSync(targetFeedId = pageData.feedId) {
     activeSyncRunId += 1;
@@ -302,6 +355,8 @@
       return 'skipped' as const;
     }
     const runId = ++activeSyncRunId;
+    const focusGuard = createFocusGuard(refreshButtonEl);
+    let shouldRestoreRefreshFocus = focusGuard.hadFocus;
     syncing = true;
     syncStatusAnnouncement = 'Syncing feed.';
     try {
@@ -309,6 +364,7 @@
       if (runId !== activeSyncRunId) {
         return 'canceled' as const;
       }
+      shouldRestoreRefreshFocus = focusGuard.shouldRestore();
       syncStatusAnnouncement = getFeedSyncAnnouncement(result);
       if (
         result === 'completed' ||
@@ -326,7 +382,10 @@
                 pageStore.url?.search ||
                 (typeof window !== 'undefined' ? window.location.search : ''),
             });
-            await goto(targetHref, { replace: false });
+            await goto(targetHref, {
+              replace: false,
+              ...(shouldRestoreRefreshFocus ? { reset: false } : {}),
+            });
           } else {
             await refreshAll();
           }
@@ -338,11 +397,16 @@
     } finally {
       if (runId === activeSyncRunId) {
         syncing = false;
+        if (shouldRestoreRefreshFocus) {
+          await tick();
+          focusGuard.restore(() => refreshButtonEl);
+        }
       }
     }
   }
 
   async function saveSettings() {
+    if (saving) return;
     const submittingCandidate = isSelectingCandidate;
     const targetUrl = submittingCandidate
       ? selectedCandidateUrl.trim()
@@ -351,20 +415,37 @@
       saveError = submittingCandidate
         ? 'Select an available feed stream to continue.'
         : 'Enter a public HTTP or HTTPS feed URL';
+      saveErrorField = submittingCandidate ? null : 'url';
       return;
     }
     if (submittingCandidate && !selectedCandidate) {
       saveError = 'Select an available feed stream to continue.';
+      saveErrorField = null;
       return;
     }
 
-    const focusGuard = createFocusGuard(saveButtonEl);
+    const previousActive =
+      typeof document !== 'undefined'
+        ? (document.activeElement as HTMLElement | null)
+        : null;
+    const focusGuard = createFocusGuard(settingsPanelEl ?? saveButtonEl);
+    const restoreSettingsFocus = () =>
+      focusGuard.restore([
+        () =>
+          previousActive &&
+          previousActive !== settingsPanelEl &&
+          settingsPanelEl?.contains(previousActive)
+            ? previousActive
+            : null,
+        () => saveButtonEl,
+      ]);
+
     saving = true;
     saveSuccess = false;
     saveError = '';
+    saveErrorField = null;
     const wasEnabled = Boolean(feed.enabled);
     const previousUrl = String(feed.url ?? '');
-    let saved = false;
     try {
       const existingTitle = String(feed.title ?? '').trim();
       const payload: Record<string, unknown> = {
@@ -399,6 +480,7 @@
           parsedInterval < 1 ||
           parsedInterval > 1440
         ) {
+          saveErrorField = 'poll_interval_mins';
           throw new Error(
             'Poll interval must be a whole number from 1 to 1440 minutes.',
           );
@@ -412,113 +494,124 @@
         body: JSON.stringify(payload),
         timeoutMs: null,
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data?.candidates) && data.candidates.length > 1) {
-          if (unmounted) return;
-          const discoveredCandidates =
-            data.candidates as DiscoveredCandidateOption[];
-          const firstUnsubscribed = discoveredCandidates.find(
-            (candidate) => !candidate.alreadySubscribed,
-          );
-          urlCandidates = discoveredCandidates;
-          submittedDiscoveryUrl = targetUrl;
-          selectedCandidateUrl = firstUnsubscribed?.url ?? '';
-          saving = false;
-          await tick();
-          if (firstUnsubscribed) {
-            const focusTarget =
-              candidateFieldsetEl?.querySelector<HTMLInputElement>(
-                'input[type="radio"]:checked',
-              ) ??
-              candidateFieldsetEl?.querySelector<HTMLInputElement>(
-                'input[type="radio"]:not(:disabled)',
-              );
-            focusTarget?.focus();
-          } else {
-            changeCandidateUrlBtnEl?.focus();
-          }
-          return;
-        }
-
-        if (!data?.feed || typeof data.feed !== 'object') {
-          throw new Error('Failed to save settings');
-        }
-
-        if (!unmounted) {
-          urlCandidates = [];
-          selectedCandidateUrl = '';
-          submittedDiscoveryUrl = '';
-          saveSuccess = true;
-          feed = data.feed;
-          title = data.feed.title || '';
-          feedUrl = data.feed.url || '';
-          category = data.feed.category || '';
-          enabled = !!data.feed.enabled;
-          openMode = data.feed.open_mode ?? '';
-          pollInterval =
-            data.feed.poll_interval_mins == null
-              ? ''
-              : String(data.feed.poll_interval_mins);
-          useProxy = Boolean(data.feed.use_proxy);
-          fetchFullText = Boolean(data.feed.fetch_full_text);
-          cssSelector = String(data.feed.css_selector ?? '');
-        }
-        const urlChanged = Boolean(feedUrl) && feedUrl !== previousUrl;
-        if ((wasEnabled && !enabled) || urlChanged) {
-          cancelActiveClientSync();
-          if (!enabled) {
-            syncStatusAnnouncement = 'Feed is paused. Enable it to sync.';
-          } else {
-            syncStatusAnnouncement = '';
-          }
-        }
-        await syncOfflineFeedAction(
-          offlineScope,
-          [pageData.feedId],
-          {
-            type: 'update',
-            enabled,
-            title,
-            category: category.trim(),
-            openMode: openMode || null,
-          },
-          { resumed: !wasEnabled && enabled },
-        ).catch(() => undefined);
-        saved = true;
-        setTimeout(() => {
-          saveSuccess = false;
-        }, 2000);
-      } else {
-        const result = await res.json().catch(() => null);
-        throw new Error(result?.error || 'Failed to save settings');
+      if (!res.ok) {
+        const result = (await res.json().catch(() => null)) as {
+          error?: string;
+          field?: string;
+        } | null;
+        const message = result?.error || 'Failed to save settings';
+        saveErrorField = inferSaveErrorField(result?.field, message);
+        throw new Error(message);
       }
+
+      const data = await res.json();
+      if (Array.isArray(data?.candidates) && data.candidates.length > 1) {
+        if (unmounted) return;
+        const discoveredCandidates =
+          data.candidates as DiscoveredCandidateOption[];
+        const firstUnsubscribed = discoveredCandidates.find(
+          (candidate) => !candidate.alreadySubscribed,
+        );
+        urlCandidates = discoveredCandidates;
+        submittedDiscoveryUrl = targetUrl;
+        selectedCandidateUrl = firstUnsubscribed?.url ?? '';
+        saving = false;
+        await tick();
+        if (firstUnsubscribed) {
+          const focusTarget =
+            candidateFieldsetEl?.querySelector<HTMLInputElement>(
+              'input[type="radio"]:checked',
+            ) ??
+            candidateFieldsetEl?.querySelector<HTMLInputElement>(
+              'input[type="radio"]:not(:disabled)',
+            );
+          focusTarget?.focus();
+        } else {
+          changeCandidateUrlBtnEl?.focus();
+        }
+        return;
+      }
+
+      if (!data?.feed || typeof data.feed !== 'object') {
+        throw new Error('Failed to save settings');
+      }
+
+      if (!unmounted) {
+        urlCandidates = [];
+        selectedCandidateUrl = '';
+        submittedDiscoveryUrl = '';
+        saveSuccess = true;
+        feed = data.feed;
+        title = data.feed.title || '';
+        feedUrl = data.feed.url || '';
+        category = data.feed.category || '';
+        enabled = !!data.feed.enabled;
+        openMode = data.feed.open_mode ?? '';
+        pollInterval =
+          data.feed.poll_interval_mins == null
+            ? ''
+            : String(data.feed.poll_interval_mins);
+        useProxy = Boolean(data.feed.use_proxy);
+        fetchFullText = Boolean(data.feed.fetch_full_text);
+        cssSelector = String(data.feed.css_selector ?? '');
+        saving = false;
+      }
+      const urlChanged = Boolean(feedUrl) && feedUrl !== previousUrl;
+      if ((wasEnabled && !enabled) || urlChanged) {
+        cancelActiveClientSync();
+        if (!enabled) {
+          syncStatusAnnouncement = 'Feed is paused. Enable it to sync.';
+        } else {
+          syncStatusAnnouncement = '';
+        }
+      }
+      await syncOfflineFeedAction(
+        offlineScope,
+        [pageData.feedId],
+        {
+          type: 'update',
+          enabled,
+          title,
+          category: category.trim(),
+          openMode: openMode || null,
+        },
+        { resumed: !wasEnabled && enabled },
+      ).catch(() => undefined);
     } catch (error) {
       if (unmounted) return;
       saveError =
         error instanceof Error ? error.message : 'Failed to save settings';
+      saving = false;
+      if (focusGuard.shouldRestore()) {
+        await tick();
+        restoreSettingsFocus();
+      }
+      return;
     } finally {
       if (!unmounted) {
         saving = false;
       }
     }
 
-    if (saved) {
-      try {
-        await refreshAll();
-      } catch {
-        // Isolate post-mutation UI refresh errors from save status.
-      }
+    try {
+      await refreshAll();
+    } catch {
+      // Isolate post-mutation UI refresh errors from save status.
     }
 
-    if (!unmounted) {
+    if (!unmounted && focusGuard.shouldRestore()) {
       try {
         await tick();
-        focusGuard.restore([() => saveButtonEl]);
+        restoreSettingsFocus();
       } catch {
         // Ignore focus restoration errors.
       }
     }
+    setTimeout(() => {
+      if (!unmounted) {
+        saveSuccess = false;
+      }
+    }, 2000);
   }
 
   function requestDeleteFeed() {
@@ -576,6 +669,10 @@
       addToast('Failed to delete feed', 'error');
     } finally {
       deleting = false;
+      if (!deleted && focusGuard.shouldRestore()) {
+        await tick();
+        focusGuard.retain(() => deleteButtonEl);
+      }
     }
 
     if (deleted) {
@@ -625,6 +722,10 @@
       addToast('Failed to clear feed items', 'error');
     } finally {
       clearing = false;
+      if (focusGuard.shouldRestore()) {
+        await tick();
+        focusGuard.retain(() => clearButtonEl);
+      }
     }
 
     if (clearedOk) {
@@ -729,18 +830,18 @@
     {/snippet}
 
     {#snippet actions()}
-      <button
-        type="button"
-        class="btn preset-filled-surface-200-800 h-10 px-3"
+      <SpinnerButton
+        bind:buttonEl={refreshButtonEl}
+        baseClass="btn preset-filled-surface-200-800 inline-flex h-10 items-center justify-center gap-2 px-3"
+        busy={syncing}
+        disabled={!feed.enabled}
+        label="Refresh feed"
+        busyLabel="Refreshing…"
         onclick={handleSync}
-        disabled={syncing || !feed.enabled}
-        aria-busy={syncing}
         title={!feed.enabled
           ? 'Feed is paused. Enable it in Settings to refresh.'
           : undefined}
-      >
-        {syncing ? 'Refreshing…' : 'Refresh feed'}
-      </button>
+      />
       <ToggleButton
         class="btn flex h-10 w-10 items-center justify-center p-0 lg:w-auto lg:gap-2 lg:px-3.5"
         pressedClass="border border-primary-400/45 bg-primary-500/20 text-primary-100"
@@ -883,14 +984,31 @@
   {/if}
 
   {#if showSettings}
-    <div class="glass-card mb-12 p-6" in:fly={{ y: -10, duration: 200 }}>
+    <div
+      bind:this={settingsPanelEl}
+      class="glass-card mb-12 p-6"
+      aria-busy={saving || undefined}
+      in:fly={{ y: -10, duration: 200 }}
+    >
       {#if saveError}
-        <p class="mb-4 text-sm text-error-300" role="alert">{saveError}</p>
+        <p
+          id="feed-settings-error"
+          class="mb-4 text-sm text-error-300"
+          role="alert"
+        >
+          {saveError}
+        </p>
       {/if}
       <div class="grid grid-cols-1 gap-6 md:grid-cols-2">
         <label class="label">
           <span class="mb-1 block text-sm font-medium">Title</span>
-          <input class="input glass-input" type="text" bind:value={title} />
+          <input
+            class="input glass-input"
+            type="text"
+            bind:value={title}
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+          />
         </label>
         {#if isSelectingCandidate}
           <div class="space-y-3 md:col-span-2">
@@ -912,8 +1030,12 @@
                 bind:this={changeCandidateUrlBtnEl}
                 type="button"
                 class="shrink-0 text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
-                onclick={resetCandidateSelection}
-                disabled={saving}
+                aria-disabled={saving}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, saving)) return;
+                  void resetCandidateSelection();
+                }}
+                onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
               >
                 Change URL
               </button>
@@ -922,7 +1044,8 @@
             <fieldset
               bind:this={candidateFieldsetEl}
               class="space-y-2"
-              disabled={saving}
+              aria-busy={saving || undefined}
+              aria-disabled={saving ? 'true' : undefined}
             >
               <legend class="mb-1 block text-sm font-medium text-surface-200">
                 Select a feed stream
@@ -943,10 +1066,22 @@
                     value={candidate.url}
                     bind:group={selectedCandidateUrl}
                     onchange={() => {
+                      if (saving) return;
                       saveError = '';
                     }}
                     class="mt-1 shrink-0 accent-primary-500"
-                    disabled={saving || isSubscribed}
+                    disabled={isSubscribed}
+                    aria-disabled={!isSubscribed && saving ? 'true' : undefined}
+                    onclick={(event) => {
+                      if (!isSubscribed) guardAriaDisabledClick(event, saving);
+                    }}
+                    onkeydown={(event) => {
+                      if (!isSubscribed) {
+                        guardAriaDisabledKeydown(event, saving, {
+                          keys: SELECT_ACTIVATION_KEYS,
+                        });
+                      }
+                    }}
                   />
                   <span class="min-w-0 flex-1">
                     <span class="flex flex-wrap items-center gap-2">
@@ -1004,8 +1139,17 @@
               bind:value={feedUrl}
               oninput={() => {
                 saveError = '';
+                if (saveErrorField === 'url') {
+                  saveErrorField = null;
+                }
               }}
               required
+              readonly={saving}
+              aria-disabled={saving ? 'true' : undefined}
+              aria-invalid={saveErrorField === 'url' ? 'true' : undefined}
+              aria-describedby={saveErrorField === 'url' && saveError
+                ? 'feed-settings-error'
+                : undefined}
             />
           </label>
         {/if}
@@ -1018,6 +1162,8 @@
             autocomplete="off"
             bind:value={category}
             placeholder="e.g., Technology, News"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
           />
         </label>
         <datalist id="feed-detail-categories">
@@ -1027,7 +1173,17 @@
         </datalist>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">Open Mode Override</span>
-          <select class="select glass-input" bind:value={openMode}>
+          <select
+            class="select glass-input"
+            bind:value={openMode}
+            aria-disabled={saving ? 'true' : undefined}
+            onmousedown={(event) => guardAriaDisabledClick(event, saving)}
+            onclick={(event) => guardAriaDisabledClick(event, saving)}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, saving, {
+                keys: SELECT_ACTIVATION_KEYS,
+              })}
+          >
             <option value="">Use Global Default</option>
             {#each ARTICLE_OPEN_MODES as option (option.value)}
               <option value={option.value}>{option.label}</option>
@@ -1044,11 +1200,33 @@
             min="1"
             max="1440"
             bind:value={pollInterval}
+            oninput={() => {
+              if (saveErrorField === 'poll_interval_mins') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
             placeholder="Use global default"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'poll_interval_mins'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'poll_interval_mins' &&
+            saveError
+              ? 'feed-settings-error'
+              : undefined}
           />
         </label>
         <label class="flex items-center gap-3 pt-5">
-          <input type="checkbox" bind:checked={enabled} class="checkbox" />
+          <input
+            type="checkbox"
+            bind:checked={enabled}
+            class="checkbox"
+            aria-disabled={saving ? 'true' : undefined}
+            onclick={(event) => guardAriaDisabledClick(event, saving)}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+          />
           <span class="text-sm">Feed enabled</span>
         </label>
         <div class="flex flex-col gap-2 pt-5">
@@ -1058,6 +1236,19 @@
               bind:checked={useProxy}
               class="checkbox"
               disabled={!pageData.proxyAvailable}
+              aria-disabled={pageData.proxyAvailable && saving
+                ? 'true'
+                : undefined}
+              onclick={(event) => {
+                if (pageData.proxyAvailable) {
+                  guardAriaDisabledClick(event, saving);
+                }
+              }}
+              onkeydown={(event) => {
+                if (pageData.proxyAvailable) {
+                  guardAriaDisabledKeydown(event, saving);
+                }
+              }}
             />
             <span class="text-sm">Fetch through proxy</span>
           </label>
@@ -1073,6 +1264,9 @@
               type="checkbox"
               bind:checked={fetchFullText}
               class="checkbox"
+              aria-disabled={saving ? 'true' : undefined}
+              onclick={(event) => guardAriaDisabledClick(event, saving)}
+              onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
             />
             <span class="text-sm">Fetch full text automatically</span>
           </label>
@@ -1088,9 +1282,24 @@
             class="input glass-input font-mono text-sm"
             type="text"
             bind:value={cssSelector}
+            oninput={() => {
+              if (saveErrorField === 'css_selector') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
             placeholder="e.g., article .post-body, [itemprop=&quot;articleBody&quot;]"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'css_selector'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'css_selector' && saveError
+              ? 'feed-css-selector-help feed-settings-error'
+              : 'feed-css-selector-help'}
           />
           <span
+            id="feed-css-selector-help"
             class="mt-1 block text-xs"
             style="color: var(--color-surface-300);"
           >
@@ -1102,12 +1311,20 @@
       <div class="mt-6 flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-4">
           <button
-            class="btn preset-filled-primary-500"
             bind:this={saveButtonEl}
-            onclick={saveSettings}
-            disabled={saving ||
-              (isSelectingCandidate ? !selectedCandidate : !feedUrl.trim())}
+            class="btn preset-filled-primary-500"
+            aria-disabled={saveInactive}
             aria-busy={saving}
+            aria-describedby={saveError
+              ? 'feed-settings-error'
+              : saveSuccess
+                ? 'feed-settings-saved'
+                : undefined}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, saveInactive)) return;
+              void saveSettings();
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, saveInactive)}
             type="button"
           >
             {saving
@@ -1117,28 +1334,43 @@
                 : 'Save Changes'}
           </button>
           {#if saveSuccess}
-            <span class="text-sm text-success-400" role="status" in:fade
-              >Settings saved!</span
+            <span
+              id="feed-settings-saved"
+              class="text-sm text-success-400"
+              role="status"
+              in:fade>Settings saved!</span
             >
           {/if}
         </div>
         <div class="flex flex-wrap items-center gap-3">
           <button
+            bind:this={clearButtonEl}
             type="button"
             class="btn action-btn"
             style="border-color: color-mix(in oklch, var(--color-warning-500) 20%, transparent); background: color-mix(in oklch, var(--color-warning-500) 10%, transparent); color: var(--color-warning-300);"
-            bind:this={clearButtonEl}
-            onclick={requestClearFeedItems}
-            disabled={clearing || deleting}
+            aria-disabled={clearing || deleting}
+            aria-busy={clearing}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, clearing || deleting)) return;
+              requestClearFeedItems();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, clearing || deleting)}
           >
             {clearing ? 'Clearing...' : 'Clear Items'}
           </button>
           <button
+            bind:this={deleteButtonEl}
             type="button"
             class="btn preset-tonal-error"
-            bind:this={deleteButtonEl}
-            onclick={requestDeleteFeed}
-            disabled={deleting || clearing}
+            aria-disabled={deleting || clearing}
+            aria-busy={deleting}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, deleting || clearing)) return;
+              requestDeleteFeed();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, deleting || clearing)}
           >
             {deleting ? 'Deleting...' : 'Delete Feed'}
           </button>

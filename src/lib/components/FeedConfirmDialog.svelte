@@ -1,6 +1,10 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import {
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+  } from '#lib/utils/focus.ts';
+  import {
     hasShortcutModifiers,
     isEditableTarget,
     isModalTargetOrOpen,
@@ -116,8 +120,13 @@
       style={tone === 'warning'
         ? 'border-color: color-mix(in oklch, var(--color-warning-500) 28%, transparent); background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-200);'
         : undefined}
-      onclick={(event) => void onConfirm(event.currentTarget)}
-      disabled={busy}
+      aria-disabled={busy}
+      aria-busy={busy}
+      onclick={(event) => {
+        if (guardAriaDisabledClick(event, busy)) return;
+        void onConfirm(event.currentTarget);
+      }}
+      onkeydown={(event) => guardAriaDisabledKeydown(event, busy)}
     >
       {busy ? busyLabel : confirmLabel}
     </button>
@@ -125,8 +134,12 @@
       type="button"
       class="btn preset-tonal px-3 py-1.5 text-xs"
       bind:this={cancelButtonEl}
-      onclick={() => void onCancel()}
-      disabled={busy}
+      aria-disabled={busy}
+      onclick={(event) => {
+        if (guardAriaDisabledClick(event, busy)) return;
+        void onCancel();
+      }}
+      onkeydown={(event) => guardAriaDisabledKeydown(event, busy)}
     >
       {cancelLabel}
     </button>

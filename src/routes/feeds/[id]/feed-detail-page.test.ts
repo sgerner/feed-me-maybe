@@ -451,6 +451,10 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       'src/lib/components/FeedConfirmDialog.svelte',
       'FeedConfirmDialog.mjs',
     );
+    const spinnerButtonUrl = await compileFile(
+      'src/lib/components/SpinnerButton.svelte',
+      'SpinnerButton.mjs',
+    );
     const streamHeaderUrl = await compileFile(
       'src/lib/components/StreamHeader.svelte',
       'StreamHeader.mjs',
@@ -476,6 +480,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         '#lib/components/PullToRefresh.svelte': pullToRefreshUrl,
         '#lib/components/ArticleList.svelte': stubArticleListUrl,
         '#lib/components/FeedConfirmDialog.svelte': feedConfirmDialogUrl,
+        '#lib/components/SpinnerButton.svelte': spinnerButtonUrl,
         '#lib/components/StreamHeader.svelte': streamHeaderUrl,
         '#lib/components/FeedToolbar.svelte': feedToolbarUrl,
         '#lib/components/ToggleButton.svelte': toggleButtonUrl,
@@ -593,10 +598,14 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     });
 
     const refreshBtn = findButtonByText(target, 'Refresh feed');
-    expect(refreshBtn.disabled).toBe(true);
+    expect(refreshBtn.hasAttribute('disabled')).toBe(false);
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
     expect(refreshBtn.getAttribute('title')).toBe(
       'Feed is paused. Enable it in Settings to refresh.',
     );
+    refreshBtn.click();
+    await flushUi();
+    expect(mocks.syncFeed).not.toHaveBeenCalled();
 
     const presentation = target.querySelector(
       '[role="presentation"]',
@@ -635,7 +644,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     });
 
     const enabledRefreshBtn = findButtonByText(target, 'Refresh feed');
-    expect(enabledRefreshBtn.disabled).toBe(false);
+    expect(enabledRefreshBtn.getAttribute('aria-disabled')).toBe('false');
     enabledRefreshBtn.click();
     await flushUi();
 
@@ -885,7 +894,8 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     refreshBtn.click();
     await flushUi();
     expect(mocks.syncFeed).toHaveBeenCalledTimes(1);
-    expect(refreshBtn.disabled).toBe(true);
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
     expect(statusRegion.textContent?.trim()).toBe('Syncing feed.');
 
     // 2. Open Settings and pause the feed -> cancels feed sync and clears syncing
@@ -950,20 +960,23 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     refreshBtn.click();
     await flushUi();
     expect(mocks.syncFeed).toHaveBeenCalledTimes(2);
-    expect(refreshBtn.disabled).toBe(true);
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
     expect(statusRegion.textContent?.trim()).toBe('Syncing feed.');
 
     // 4. Settle canceled run 1 (even with 'failed') -> must NOT clear syncing or overwrite run 2's status
     resolveRun1('failed');
     await flushUi();
-    expect(refreshBtn.disabled).toBe(true);
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
     expect(statusRegion.textContent?.trim()).toBe('Syncing feed.');
     expect(mocks.refreshAll).not.toHaveBeenCalled();
 
     // 5. Settle run 2 -> updates status to finished and releases syncing
     resolveRun2('completed');
     await flushUi();
-    expect(refreshBtn.disabled).toBe(false);
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('false');
     expect(statusRegion.textContent?.trim()).toBe('Feed sync finished.');
     expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
   });

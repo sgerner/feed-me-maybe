@@ -340,6 +340,95 @@ describe('offline article cache', () => {
     replaceSpy.mockRestore();
   });
 
+  it('preserves hide_reason across recovery snapshots, partial updates, and cached mutations without bumping DB version', async () => {
+    const { OFFLINE_DB_VERSION } = await import('./types');
+    const { applyMutationToCachedArticle } = await import('./store');
+    expect(OFFLINE_DB_VERSION).toBe(1);
+
+    await refreshOfflineArticleBodies('reader', async () =>
+      Response.json({
+        articles: [
+          {
+            id: 'unread-1',
+            url: 'https://example.com/u1',
+            title: 'Unread 1',
+            read: false,
+            hidden: false,
+            offline_rank_score: 90,
+          },
+        ],
+        savedArticles: [],
+        recoveryArticles: [
+          {
+            id: 'open-1',
+            url: 'https://example.com/open-1',
+            title: 'Opened 1',
+            feed_id: 'feed-open',
+            feed_title: 'Open Feed',
+            read: true,
+            hidden: 1,
+            hide_reason: 'hide_on_open',
+            fetched_at: 200,
+          },
+          {
+            id: 'pref-1',
+            url: 'https://example.com/pref-1',
+            title: 'Auto Hidden 1',
+            feed_id: 'feed-alpha',
+            feed_title: 'Alpha',
+            read: false,
+            hidden: 1,
+            hide_reason: 'preference_model',
+            fetched_at: 100,
+          },
+        ],
+      }),
+    );
+
+    // Partial reader cache update without hide_reason preserves preference_model
+    await cacheArticles('reader', [
+      {
+        id: 'pref-1',
+        url: 'https://example.com/pref-1',
+        title: 'Auto Hidden 1',
+        content: '<p>Upgraded reader body</p>',
+        read: true,
+        saved: false,
+        hidden: true,
+        thumbs_up: false,
+        thumbs_down: false,
+      },
+    ]);
+
+    await applyMutationToCachedArticle('reader', 'pref-1', 'save');
+
+    const cached = await getCachedArticles('reader');
+    const pref = cached.find((item) => item.id === 'pref-1');
+    const opened = cached.find((item) => item.id === 'open-1');
+    expect(pref).toMatchObject({
+      id: 'pref-1',
+      read: true,
+      saved: true,
+      hidden: true,
+      hide_reason: 'preference_model',
+      content: '<p>Upgraded reader body</p>',
+    });
+    expect(opened).toMatchObject({
+      id: 'open-1',
+      hidden: true,
+      hide_reason: 'hide_on_open',
+    });
+
+    await applyMutationToCachedArticle('reader', 'pref-1', 'restore');
+    const afterRestore = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'pref-1',
+    );
+    expect(afterRestore).toMatchObject({
+      hidden: false,
+      hide_reason: null,
+    });
+  });
+
   it('writes only the incoming digest record and deletes evicted keys beyond 8 briefings', async () => {
     vi.useFakeTimers();
     const replaceSpy = vi.spyOn(memory, 'replaceRecords');
@@ -896,6 +985,63 @@ describe('offline article cache', () => {
     }
   });
 
+  it('retains a bounded 100-item recovery slice ordered by actionable reason and state_changed_at and applies batched mutations in one write', async () => {
+    const { DEFAULT_OFFLINE_LIMITS } = await import('./types');
+    const { applyMutationsToCachedArticles } = await import('./store');
+    expect(DEFAULT_OFFLINE_LIMITS.recoveryArticles).toBe(100);
+
+    const recoveryInput = Array.from({ length: 120 }, (_, index) => ({
+      id: `rec-${String(index + 1).padStart(3, '0')}`,
+      url: `https://example.com/rec-${index + 1}`,
+      title: `Recovery ${index + 1}`,
+      hidden: true,
+      hide_reason: (index < 15 ? 'hide_on_open' : 'preference_model') as
+        'hide_on_open' | 'preference_model',
+      state_changed_at: 10_000 + index,
+      published_at: 1_000,
+    }));
+
+    await refreshOfflineArticleBodies('reader', async () =>
+      Response.json({
+        articles: [],
+        savedArticles: [],
+        recoveryArticles: recoveryInput,
+      }),
+    );
+
+    const cached = await getCachedArticles('reader');
+    expect(cached).toHaveLength(100);
+    // All 105 actionable preference_model items take priority over hide_on_open, keeping the newest 100 (rec-021..rec-120)
+    expect(cached.some((item) => item.hide_reason === 'hide_on_open')).toBe(
+      false,
+    );
+    expect(cached.some((item) => item.id === 'rec-120')).toBe(true);
+    expect(cached.some((item) => item.id === 'rec-021')).toBe(true);
+    expect(cached.some((item) => item.id === 'rec-020')).toBe(false);
+
+    const putSpy = vi.spyOn(memory, 'putRecords');
+    try {
+      await applyMutationsToCachedArticles('reader', [
+        { articleId: 'rec-120', type: 'restore' },
+        { articleId: 'rec-119', type: 'restore' },
+      ]);
+      expect(putSpy).toHaveBeenCalledTimes(1);
+      expect(putSpy.mock.calls[0][1]).toHaveLength(2);
+    } finally {
+      putSpy.mockRestore();
+    }
+
+    const afterBatch = await getCachedArticles('reader');
+    expect(afterBatch.find((item) => item.id === 'rec-120')).toMatchObject({
+      hidden: false,
+      hide_reason: null,
+    });
+    expect(afterBatch.find((item) => item.id === 'rec-119')).toMatchObject({
+      hidden: false,
+      hide_reason: null,
+    });
+  });
+
   it('preserves authoritative server flags across cacheArticles, cacheSavedArticles, and cacheOfflineSnapshot when outbox entries are conflict or blocked', async () => {
     const outbox = memory.stores.get('outbox')!;
     const conflictSave: OfflineMutation = {
@@ -1071,5 +1217,362 @@ describe('offline article cache', () => {
     expect(afterSnapshot[0]?.updatedAt).toBe(afterSnapshot[1]?.updatedAt);
     expect(afterSnapshot.map((item) => item.id)).not.toContain('art-ghost');
     expect(await getCachedSavedArticles('reader')).toEqual([]);
+  });
+
+  it('handles offline bulk updates across protected outbox/local-only bookmarks, recovery slice articles, category filtering, and change events', async () => {
+    const { OFFLINE_ARTICLES_CHANGED_EVENT } = await import('./store');
+    const dispatchedEvents: string[] = [];
+    vi.stubGlobal('dispatchEvent', (event: Event) => {
+      dispatchedEvents.push(event.type);
+      return true;
+    });
+    const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+
+    try {
+      const outbox = memory.stores.get('outbox')!;
+      const pendingSave: OfflineMutation = {
+        id: 'bulk-pending-save',
+        idempotencyKey: 'key-bulk-pending-save',
+        scope: 'reader',
+        articleId: 'a-pending-save',
+        type: 'save',
+        dedupeKey: 'a-pending-save:save',
+        sequence: 1,
+        queuedAt: 100,
+        attempts: 0,
+        nextAttemptAt: 100,
+        state: 'pending',
+      };
+      const authBlockedSave: OfflineMutation = {
+        id: 'bulk-auth-blocked-save',
+        idempotencyKey: 'key-bulk-auth-blocked-save',
+        scope: 'reader',
+        articleId: 'b-auth-blocked-save',
+        type: 'save',
+        dedupeKey: 'b-auth-blocked-save:save',
+        sequence: 2,
+        queuedAt: 110,
+        attempts: 1,
+        nextAttemptAt: 110,
+        state: 'blocked',
+        blockedStatus: 401,
+      };
+      const conflictSave: OfflineMutation = {
+        id: 'bulk-conflict-save',
+        idempotencyKey: 'key-bulk-conflict-save',
+        scope: 'reader',
+        articleId: 'a-conflict-save',
+        type: 'save',
+        dedupeKey: 'a-conflict-save:save',
+        sequence: 3,
+        queuedAt: 120,
+        attempts: 1,
+        nextAttemptAt: 120,
+        state: 'conflict',
+        blockedStatus: 409,
+      };
+      const permanentBlockedSave: OfflineMutation = {
+        id: 'bulk-400-blocked-save',
+        idempotencyKey: 'key-bulk-400-blocked-save',
+        scope: 'reader',
+        articleId: 'b-bad-blocked-save',
+        type: 'save',
+        dedupeKey: 'b-bad-blocked-save:save',
+        sequence: 4,
+        queuedAt: 130,
+        attempts: 1,
+        nextAttemptAt: 130,
+        state: 'blocked',
+        blockedStatus: 400,
+      };
+      outbox.set(pendingSave.id, pendingSave);
+      outbox.set(authBlockedSave.id, authBlockedSave);
+      outbox.set(conflictSave.id, conflictSave);
+      outbox.set(permanentBlockedSave.id, permanentBlockedSave);
+
+      await cacheOfflineSnapshot('reader', {
+        articles: [
+          {
+            id: 'a-unsaved',
+            feed_id: 'feed-a',
+            feed_title: 'Feed A',
+            feed_category: 'General',
+            feed_enabled: true,
+            url: 'https://example.com/a-unsaved',
+            title: 'A Unsaved',
+            read: false,
+            saved: false,
+          },
+          {
+            id: 'a-pending-save',
+            feed_id: 'feed-a',
+            feed_title: 'Feed A',
+            feed_category: 'General',
+            feed_enabled: true,
+            url: 'https://example.com/a-pending-save',
+            title: 'A Pending Save',
+            read: false,
+            saved: false,
+          },
+          {
+            id: 'a-conflict-save',
+            feed_id: 'feed-a',
+            feed_title: 'Feed A',
+            feed_category: 'General',
+            feed_enabled: true,
+            url: 'https://example.com/a-conflict-save',
+            title: 'A Conflict Save',
+            read: false,
+            saved: false,
+          },
+          {
+            id: 'b-unsaved',
+            feed_id: 'feed-b',
+            feed_title: 'Feed B',
+            feed_category: 'General',
+            feed_enabled: true,
+            url: 'https://example.com/b-unsaved',
+            title: 'B Unsaved',
+            read: false,
+            saved: false,
+          },
+          {
+            id: 'b-auth-blocked-save',
+            feed_id: 'feed-b',
+            feed_title: 'Feed B',
+            feed_category: 'General',
+            feed_enabled: true,
+            url: 'https://example.com/b-auth-blocked-save',
+            title: 'B 401 Blocked Save',
+            read: false,
+            saved: false,
+          },
+          {
+            id: 'b-bad-blocked-save',
+            feed_id: 'feed-b',
+            feed_title: 'Feed B',
+            feed_category: 'General',
+            feed_enabled: true,
+            url: 'https://example.com/b-bad-blocked-save',
+            title: 'B 400 Blocked Save',
+            read: false,
+            saved: false,
+          },
+          {
+            id: 'c-unsaved',
+            feed_id: 'feed-c',
+            feed_title: 'Feed C',
+            feed_category: 'General',
+            feed_enabled: true,
+            url: 'https://example.com/c-unsaved',
+            title: 'C Unsaved',
+            read: false,
+            saved: false,
+          },
+          {
+            id: 'u-unsaved',
+            feed_id: 'feed-untouched',
+            feed_title: 'Untouched Feed',
+            feed_category: 'Keep',
+            feed_enabled: true,
+            url: 'https://example.com/u-unsaved',
+            title: 'Untouched Story',
+            read: false,
+            saved: false,
+          },
+        ],
+        savedArticles: [
+          {
+            id: 'a-server-saved',
+            feed_id: 'feed-a',
+            feed_title: 'Feed A',
+            feed_category: 'General',
+            feed_enabled: true,
+            url: 'https://example.com/a-server-saved',
+            title: 'A Server Saved',
+            read: false,
+            saved: true,
+          },
+        ],
+        recoveryArticles: [
+          {
+            id: 'c-recovery-pref',
+            feed_id: 'feed-c',
+            feed_title: 'Feed C',
+            feed_category: 'General',
+            feed_enabled: true,
+            url: 'https://example.com/c-recovery-pref',
+            title: 'C Recovery Pref',
+            hidden: true,
+            hide_reason: 'preference_model',
+            state_changed_at: 42_000,
+          },
+          {
+            id: 'a-recovery-saved',
+            feed_id: 'feed-a',
+            feed_title: 'Feed A',
+            feed_category: 'General',
+            feed_enabled: true,
+            url: 'https://example.com/a-recovery-saved',
+            title: 'A Recovery Saved',
+            saved: true,
+            hidden: true,
+            hide_reason: 'hide_on_open',
+            state_changed_at: 43_000,
+          },
+        ],
+      });
+
+      // Also seed a local_only saved bookmark (#142) directly in the articles store
+      const localOnlyRecord = {
+        ...cachedArticle('b-local-only-saved', 500),
+        feed_id: 'feed-b',
+        feed_title: 'Feed B',
+        feed_category: 'General',
+        feed_enabled: true,
+        saved: true,
+        local_only: true,
+      };
+      memory.stores.get('articles')!.set(localOnlyRecord.key, localOnlyRecord);
+
+      // 1. Bulk heterogeneous metadata update updates recovery + active articles in 1 pass and emits 1 change event
+      dispatchedEvents.length = 0;
+      replaceSpy.mockClear();
+      await reconcileCachedFeedUpdates('reader', [
+        {
+          id: 'feed-a',
+          title: 'Feed A Renamed',
+          category: 'Security',
+          openMode: 'reader',
+        },
+        {
+          id: 'feed-b',
+          title: 'Feed B Renamed',
+          category: 'Security',
+          openMode: 'tab',
+        },
+        {
+          id: 'feed-c',
+          title: 'Feed C Renamed',
+          category: 'Sécurité',
+          openMode: 'app',
+        },
+      ]);
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      expect(dispatchedEvents).toEqual([OFFLINE_ARTICLES_CHANGED_EVENT]);
+
+      // Repeating identical bulk metadata update is a no-op (zero writes, zero events)
+      dispatchedEvents.length = 0;
+      replaceSpy.mockClear();
+      await reconcileCachedFeedUpdates('reader', [
+        {
+          id: 'feed-a',
+          title: 'Feed A Renamed',
+          category: 'Security',
+          openMode: 'reader',
+        },
+      ]);
+      expect(replaceSpy).toHaveBeenCalledWith('articles', [], []);
+      expect(dispatchedEvents).toEqual([]);
+
+      // Verify recovery slice metadata was preserved across bulk update and category filter works
+      const securityFiltered = await getCachedArticles('reader', {
+        unreadOnly: true,
+        visibleOnly: true,
+        category: '  SECURITY ',
+      });
+      expect(securityFiltered.map((item) => item.id)).toContain('a-unsaved');
+      expect(securityFiltered.map((item) => item.id)).not.toContain(
+        'u-unsaved',
+      );
+      const afterMeta = await getCachedArticles('reader');
+      expect(
+        afterMeta.find((item) => item.id === 'c-recovery-pref'),
+      ).toMatchObject({
+        feed_title: 'Feed C Renamed',
+        feed_category: 'Sécurité',
+        feed_open_mode: 'app',
+        hidden: true,
+        hide_reason: 'preference_model',
+        state_changed_at: 42_000,
+      });
+
+      // 2. Bulk disable evicts unsaved + 409/400 non-active saves while preserving server-saved, pending save, 401-blocked save, and local_only saved items
+      dispatchedEvents.length = 0;
+      replaceSpy.mockClear();
+      await syncOfflineFeedAction('reader', ['feed-a', 'feed-b'], {
+        type: 'update',
+        enabled: false,
+      });
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      expect(dispatchedEvents).toEqual([OFFLINE_ARTICLES_CHANGED_EVENT]);
+
+      const afterBulkDisable = await getCachedArticles('reader');
+      const idsAfterDisable = afterBulkDisable.map((item) => item.id).sort();
+      expect(idsAfterDisable).toEqual([
+        'a-pending-save',
+        'a-recovery-saved',
+        'a-server-saved',
+        'b-auth-blocked-save',
+        'b-local-only-saved',
+        'c-recovery-pref',
+        'c-unsaved',
+        'u-unsaved',
+      ]);
+      for (const keptId of [
+        'a-pending-save',
+        'a-recovery-saved',
+        'a-server-saved',
+        'b-auth-blocked-save',
+        'b-local-only-saved',
+      ]) {
+        expect(
+          afterBulkDisable.find((item) => item.id === keptId),
+        ).toMatchObject({
+          saved: true,
+          feed_enabled: false,
+        });
+      }
+      expect(
+        afterBulkDisable.find((item) => item.id === 'a-recovery-saved'),
+      ).toMatchObject({
+        hide_reason: 'hide_on_open',
+        state_changed_at: 43_000,
+      });
+
+      // 3. Bulk clear across ['feed-b', 'feed-c'] drops unsaved items on feed-c while keeping protected saved items on feed-b
+      dispatchedEvents.length = 0;
+      replaceSpy.mockClear();
+      await syncOfflineFeedAction('reader', ['feed-b', 'feed-c'], {
+        type: 'clear',
+      });
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      expect(dispatchedEvents).toEqual([OFFLINE_ARTICLES_CHANGED_EVENT]);
+      expect(
+        (await getCachedArticles('reader')).map((item) => item.id).sort(),
+      ).toEqual([
+        'a-pending-save',
+        'a-recovery-saved',
+        'a-server-saved',
+        'b-auth-blocked-save',
+        'b-local-only-saved',
+        'u-unsaved',
+      ]);
+
+      // 4. Bulk delete across ['feed-a', 'feed-b', 'feed-c'] purges all target feed items in 1 pass, leaving feed-untouched intact
+      dispatchedEvents.length = 0;
+      replaceSpy.mockClear();
+      await syncOfflineFeedAction('reader', ['feed-a', 'feed-b', 'feed-c'], {
+        type: 'delete',
+      });
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      expect(dispatchedEvents).toEqual([OFFLINE_ARTICLES_CHANGED_EVENT]);
+      expect(
+        (await getCachedArticles('reader')).map((item) => item.id),
+      ).toEqual(['u-unsaved']);
+    } finally {
+      replaceSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 });
