@@ -127,6 +127,52 @@ export type SearchFilterClauses = {
   hasPositiveFts: boolean;
 };
 
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+function feedPredicateSql(): string {
+  return "(LOWER(TRIM(f.id)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.title, ''))) = LOWER(TRIM(?)) OR LOWER(TRIM(f.url)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.site_url, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(f.title, '')) LIKE ? ESCAPE '\\')";
+}
+
+function pushFeedPredicateParams(
+  params: Array<string | number>,
+  feedValue: string,
+): void {
+  const trimmedLower = feedValue.trim().toLowerCase();
+  params.push(
+    feedValue,
+    feedValue,
+    feedValue,
+    feedValue,
+    `%${escapeLikePattern(trimmedLower)}%`,
+  );
+}
+
+function categoryPredicateSql(): string {
+  return "(lower_category(COALESCE(f.category, '')) = lower_category(?) OR LOWER(COALESCE(a.categories, '')) LIKE ? ESCAPE '\\')";
+}
+
+function pushCategoryPredicateParams(
+  params: Array<string | number>,
+  categoryValue: string,
+): void {
+  const trimmedLower = categoryValue.trim().toLowerCase();
+  params.push(categoryValue, `%${escapeLikePattern(trimmedLower)}%`);
+}
+
+function articleUrlHostSql(): string {
+  const afterScheme =
+    "CASE WHEN INSTR(LOWER(a.url), '://') > 0 THEN SUBSTR(LOWER(a.url), INSTR(LOWER(a.url), '://') + 3) ELSE LOWER(a.url) END";
+  const beforeSlash = `CASE WHEN INSTR(${afterScheme}, '/') > 0 THEN SUBSTR(${afterScheme}, 1, INSTR(${afterScheme}, '/') - 1) ELSE ${afterScheme} END`;
+  const beforeQuery = `CASE WHEN INSTR(${beforeSlash}, '?') > 0 THEN SUBSTR(${beforeSlash}, 1, INSTR(${beforeSlash}, '?') - 1) ELSE ${beforeSlash} END`;
+  const beforeHash = `CASE WHEN INSTR(${beforeQuery}, '#') > 0 THEN SUBSTR(${beforeQuery}, 1, INSTR(${beforeQuery}, '#') - 1) ELSE ${beforeQuery} END`;
+  const withoutUser = `CASE WHEN INSTR(${beforeHash}, '@') > 0 THEN SUBSTR(${beforeHash}, INSTR(${beforeHash}, '@') + 1) ELSE ${beforeHash} END`;
+  return `CASE WHEN INSTR(${withoutUser}, ':') > 0 THEN SUBSTR(${withoutUser}, 1, INSTR(${withoutUser}, ':') - 1) ELSE ${withoutUser} END`;
+}
+
+const ARTICLE_URL_HOST_SQL = articleUrlHostSql();
+
 export function appendSearchFilterClauses(
   parsed: ParsedSearchQuery,
   options: {
@@ -138,9 +184,12 @@ export function appendSearchFilterClauses(
   const { filters } = parsed;
   const params: Array<string | number> = [];
   const whereParts: string[] = [];
-  const standaloneNegation = parsed.text
-    ? extractStandaloneNegation(parsed.text)
-    : null;
+  const standaloneNegation =
+    parsed.standaloneNegation !== undefined
+      ? parsed.standaloneNegation
+      : parsed.text
+        ? extractStandaloneNegation(parsed.text)
+        : null;
   const hasPositiveFts = Boolean(parsed.text && !standaloneNegation);
   const searchJoin = hasPositiveFts
     ? 'JOIN article_search ON article_search.rowid = a.rowid'
@@ -156,22 +205,54 @@ export function appendSearchFilterClauses(
     params.push(standaloneNegation);
   }
   if (filters.feed) {
-    whereParts.push(
-      "(LOWER(TRIM(f.id)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.title, ''))) = LOWER(TRIM(?)) OR LOWER(TRIM(f.url)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.site_url, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(f.title, '')) LIKE '%' || LOWER(TRIM(?)) || '%')",
-    );
-    params.push(
-      filters.feed,
-      filters.feed,
-      filters.feed,
-      filters.feed,
-      filters.feed,
-    );
+    whereParts.push(feedPredicateSql());
+    pushFeedPredicateParams(params, filters.feed);
+  }
+  if (filters.excludeFeeds && filters.excludeFeeds.length > 0) {
+    for (const feedVal of filters.excludeFeeds) {
+      whereParts.push(`NOT ${feedPredicateSql()}`);
+      pushFeedPredicateParams(params, feedVal);
+    }
   }
   if (filters.category) {
-    whereParts.push(
-      "(LOWER(TRIM(COALESCE(f.category, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(a.categories, '')) LIKE '%' || LOWER(TRIM(?)) || '%')",
-    );
-    params.push(filters.category, filters.category);
+    whereParts.push(categoryPredicateSql());
+    pushCategoryPredicateParams(params, filters.category);
+  }
+  if (filters.excludeCategories && filters.excludeCategories.length > 0) {
+    for (const catVal of filters.excludeCategories) {
+      whereParts.push(`NOT ${categoryPredicateSql()}`);
+      pushCategoryPredicateParams(params, catVal);
+    }
+  }
+  if (filters.url && filters.url.length > 0) {
+    for (const urlVal of filters.url) {
+      whereParts.push("LOWER(a.url) LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(urlVal.trim().toLowerCase())}%`);
+    }
+  }
+  if (filters.excludeUrl && filters.excludeUrl.length > 0) {
+    for (const urlVal of filters.excludeUrl) {
+      whereParts.push("LOWER(a.url) NOT LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(urlVal.trim().toLowerCase())}%`);
+    }
+  }
+  if (filters.domain && filters.domain.length > 0) {
+    for (const domVal of filters.domain) {
+      const normalizedDom = domVal.trim().toLowerCase();
+      whereParts.push(
+        `((${ARTICLE_URL_HOST_SQL}) = ? OR (${ARTICLE_URL_HOST_SQL}) LIKE ? ESCAPE '\\')`,
+      );
+      params.push(normalizedDom, `%.${escapeLikePattern(normalizedDom)}`);
+    }
+  }
+  if (filters.excludeDomain && filters.excludeDomain.length > 0) {
+    for (const domVal of filters.excludeDomain) {
+      const normalizedDom = domVal.trim().toLowerCase();
+      whereParts.push(
+        `NOT ((${ARTICLE_URL_HOST_SQL}) = ? OR (${ARTICLE_URL_HOST_SQL}) LIKE ? ESCAPE '\\')`,
+      );
+      params.push(normalizedDom, `%.${escapeLikePattern(normalizedDom)}`);
+    }
   }
   if (filters.before !== undefined) {
     whereParts.push(`${dateExpression()} < ?`);
@@ -202,9 +283,13 @@ export function appendSearchFilterClauses(
     }
     // Hidden articles are discoverable through an explicit state filter, and
     // saved bookmarks remain findable under is:saved even if previously hidden.
-    if (!filters.hidden && !filters.rejected && !filters.saved) {
+    if (filters.excludeHidden) {
+      whereParts.push('a.hidden = 0');
+    } else if (!filters.hidden && !filters.rejected && !filters.saved) {
       whereParts.push('a.hidden = 0');
     }
+  } else if (filters.excludeHidden) {
+    whereParts.push('a.hidden = 0');
   }
   if (filters.hidden) whereParts.push('a.hidden = 1');
   if (filters.rejected)

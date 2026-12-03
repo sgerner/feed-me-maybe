@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { getContext, onMount } from 'svelte';
-  import { SvelteURLSearchParams } from 'svelte/reactivity';
+  import { getContext } from 'svelte';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
@@ -8,8 +7,14 @@
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { syncFeeds } from '#lib/feeds.ts';
-  import { getCachedArticles } from '#lib/offline/index.ts';
-  import { buildUnreadSearchQuery } from '#lib/search-query.ts';
+  import {
+    getCachedArticles,
+    matchesOfflineVisibility,
+  } from '#lib/offline/index.ts';
+  import {
+    buildCategorySearchUnreadHref,
+    buildCategoryStreamHref,
+  } from '#lib/utils/sidebar-state.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
@@ -96,11 +101,9 @@
     return params;
   });
 
-  const unreadSearchHref = $derived.by(() => {
-    const params = new SvelteURLSearchParams();
-    params.set('q', buildUnreadSearchQuery(data.category));
-    return `/search?${params.toString()}`;
-  });
+  const searchUnreadHref = $derived(
+    buildCategorySearchUnreadHref(data.category || ''),
+  );
 
   function setSort(nextSort: ArticleSort) {
     const next = new URL(pageStore.url.href);
@@ -110,8 +113,19 @@
       next.searchParams.set('sort', nextSort);
     }
     next.searchParams.delete('page');
-    const target = `${next.pathname}${next.search}`;
-    void goto(target, { replaceState: true, reset: false });
+    void goto(`${next.pathname}${next.search}`, {
+      replace: true,
+      reset: false,
+    });
+  }
+
+  function setCategoryUnreadMode(unreadOnly: boolean) {
+    if (!data.category || unreadOnly) return;
+    const target = buildCategoryStreamHref(data.category, false, currentSort);
+    void goto(target, {
+      replace: true,
+      reset: false,
+    });
   }
 
   // Count refreshes can replace page data while reusing the loaded articles.
@@ -149,31 +163,52 @@
   }
 
   async function handleSync() {
-    if (syncing) return;
+    if (syncing) return false;
     syncing = true;
     try {
-      await syncFeeds();
+      return await syncFeeds();
     } finally {
       syncing = false;
     }
   }
 
-  onMount(() => {
-    if (navigator.onLine !== false || articles.length > 0) return;
+  $effect(() => {
+    const activeCategory = data.category?.trim() || '';
+    if (
+      typeof navigator === 'undefined' ||
+      navigator.onLine !== false ||
+      loadedArticles.length > 0
+    ) {
+      return;
+    }
+    const feedCategoryById: Record<string, string> = Object.create(null);
+    if (Array.isArray(pageStore.data.feeds)) {
+      for (const feed of pageStore.data.feeds) {
+        if (feed?.id && typeof feed.category === 'string') {
+          feedCategoryById[feed.id] = feed.category.trim();
+        }
+      }
+    }
     void getCachedArticles(String(pageStore.data.userId || 'admin'), {
       limit: 150,
     })
       .then((cached) => {
-        if (articles.length === 0) {
-          const unread = cached.filter(
-            (article) =>
-              article.read !== true &&
-              article.hidden !== true &&
-              article.thumbs_down !== true,
+        if (loadedArticles.length > 0) return;
+        const unread = cached.filter((article) => {
+          const effectiveArticle =
+            article.feed_category === undefined &&
+            article.feed_id &&
+            feedCategoryById[article.feed_id] !== undefined
+              ? { ...article, feed_category: feedCategoryById[article.feed_id] }
+              : article;
+          return (
+            matchesOfflineVisibility(effectiveArticle, {
+              category: activeCategory,
+            }) && article.read !== true
           );
-          articles = unread;
-          baseUnreadCount = unread.length;
-        }
+        });
+        articles = unread;
+        baseUnreadCount = unread.length;
       })
       .catch(() => undefined);
   });
@@ -191,6 +226,26 @@
     subtitle={`${unreadCount} unread ${unreadCount === 1 ? 'story' : 'stories'}.`}
   />
   <FeedToolbar>
+    {#if data.category}
+      <div
+        class="feed-sort-tabs"
+        role="group"
+        aria-label="Filter category stories"
+      >
+        <button
+          type="button"
+          class="feed-sort-tab"
+          aria-pressed={false}
+          onclick={() => setCategoryUnreadMode(false)}>All</button
+        >
+        <button
+          type="button"
+          class="feed-sort-tab feed-sort-tab-active"
+          aria-pressed={true}
+          onclick={() => setCategoryUnreadMode(true)}>Unread</button
+        >
+      </div>
+    {/if}
     <div class="feed-sort-tabs" role="group" aria-label="Sort unread stories">
       {#each SORT_OPTIONS as option (option.value)}
         <button
@@ -203,7 +258,7 @@
       {/each}
     </div>
     {#snippet actions()}
-      <a href={unreadSearchHref} class="btn preset-tonal no-underline"
+      <a href={searchUnreadHref} class="btn preset-tonal no-underline"
         >Search unread</a
       >
     {/snippet}

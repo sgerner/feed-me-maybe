@@ -159,6 +159,8 @@ function getFeedbackTargets(
       `SELECT a.id FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        WHERE f.enabled = 1
+         AND a.cleared_at IS NULL
+         AND COALESCE(a.read, 0) = 0
          AND a.jev_score IS NULL
          AND COALESCE(a.hidden, 0) = 0
          AND COALESCE(a.rejected, 0) = 0
@@ -174,6 +176,8 @@ function getFeedbackTargets(
       `SELECT a.id, a.feed_id FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        WHERE f.enabled = 1
+         AND a.cleared_at IS NULL
+         AND COALESCE(a.read, 0) = 0
          AND COALESCE(a.hidden, 0) = 0
          AND COALESCE(a.rejected, 0) = 0
          AND COALESCE(a.thumbs_down, 0) = 0
@@ -638,7 +642,14 @@ export async function flushRankingRefreshQueue(
 ): Promise<number> {
   const db = getDb();
   const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
+  const { isAiProcessingConfigured } =
+    await import('#lib/server/ai/runtime.ts');
+  const { AI_PROCESS_JOB_TYPE, getProviderCooldown } =
+    await import('#lib/server/feed/job-queue.ts');
   const rankingProviderConfigured = isRankingProviderConfigured();
+  const aiCanRunNow =
+    isAiProcessingConfigured() &&
+    getProviderCooldown(AI_PROCESS_JOB_TYPE, db) <= now;
   // Normally the foreign key removes these with their articles. Clean up
   // leftovers from databases where foreign-key enforcement was disabled so
   // they cannot keep the poller waking on work that can never be processed.
@@ -666,11 +677,31 @@ export async function flushRankingRefreshQueue(
                         THEN json_extract(crawl.payload, '$.articleId') END = q.article_id
            )
          )
+         AND (
+           ? = 0
+           OR f.enabled = 0
+           OR NOT EXISTS (
+             SELECT 1 FROM jobs ai
+             WHERE ai.type = 'ai_process'
+               AND (
+                 ai.status = 'processing'
+                 OR (
+                   ai.status = 'queued'
+                   AND ai.attempts < ai.max_attempts
+                   AND (ai.scheduled_at IS NULL OR ai.scheduled_at <= ?)
+                 )
+               )
+               AND CASE WHEN json_valid(ai.payload) = 1
+                        THEN json_extract(ai.payload, '$.articleId') END = q.article_id
+           )
+         )
        ORDER BY q.created_at ASC, q.article_id ASC
        LIMIT ?`,
     )
     .all(
       rankingProviderConfigured ? 1 : 0,
+      now,
+      aiCanRunNow ? 1 : 0,
       now,
       Math.max(1, Math.floor(limit)),
     ) as Array<{
