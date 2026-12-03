@@ -9,7 +9,9 @@ import {
 import {
   extractArticleImages,
   extractFirstContentImageSrc,
+  shouldShowArticleHero,
 } from './article-images';
+import { formatContent, renderContent } from './format';
 
 const mockPage = vi.hoisted(() => ({
   url: new URL('http://127.0.0.1/articles/test-article'),
@@ -80,6 +82,144 @@ describe('extractArticleImages', () => {
     ]);
   });
 
+  it('extracts <picture><source srcset>, ignores non-image <source> MIME types, and captures <figcaption>', () => {
+    const content = `
+      <figure>
+        <picture>
+          <source srcset="/media/clip.mp4 1920w" type="video/mp4">
+          <source srcset="/img/chart-400.webp 400w, //cdn.example.com/chart-1200.webp 1200w" type="image/webp">
+          <img src="/img/chart-160.jpg" srcset="/img/chart-320.jpg 320w" alt="Quarterly chart">
+        </picture>
+        <figcaption>Figure 1: <em>Quarterly</em> revenue &amp; margin</figcaption>
+      </figure>
+    `;
+
+    const images = extractArticleImages({
+      articleUrl: 'https://example.com/posts/q3',
+      content,
+    });
+
+    expect(images).toHaveLength(1);
+    expect(images[0]).toEqual({
+      src: 'https://cdn.example.com/chart-1200.webp',
+      alt: 'Quarterly chart',
+      caption: 'Figure 1: Quarterly revenue & margin',
+      matchUrls: [
+        'https://cdn.example.com/chart-1200.webp',
+        'https://example.com/img/chart-400.webp',
+        'https://example.com/img/chart-320.jpg',
+        'https://example.com/img/chart-160.jpg',
+      ],
+      source: 'content',
+    });
+  });
+
+  it('upgrades standalone image links, preserves non-image linkHref, and skips icons inside text links', () => {
+    const content = [
+      '<p><a href="https://example.com/author"><img src="/icons/avatar.png" alt=""> Jane Doe</a></p>',
+      '<figure><a href="/photos/full-res.jpg"><img src="/photos/thumb.jpg" alt="Mountain ridge"></a><figcaption>Tap to inspect full resolution</figcaption></figure>',
+      '<p><a href="https://example.com/interactive-dashboard"><img src="/img/dashboard-preview.png" alt="Interactive dashboard"></a></p>',
+      '[![Markdown zoom](/img/md-thumb.png)](/img/md-full.png)',
+    ].join('\n');
+
+    const rendered = renderContent(content, 'https://example.com/blog/entry');
+    expect(rendered).toContain(
+      'href="https://example.com/photos/full-res.jpg"',
+    );
+    expect(rendered).toContain('data-image-link="true"');
+    expect((rendered.match(/data-image-link="true"/g) ?? []).length).toBe(2);
+
+    const renderedMarkdown = formatContent(
+      '[![Markdown zoom](/img/md-thumb.png)](/img/md-full.png)',
+      'https://example.com/blog/entry',
+    );
+    expect(renderedMarkdown).toContain('data-image-link="true"');
+
+    const images = extractArticleImages({
+      articleUrl: 'https://example.com/blog/entry',
+      content,
+    });
+
+    expect(images).toEqual([
+      {
+        src: 'https://example.com/photos/full-res.jpg',
+        alt: 'Mountain ridge',
+        caption: 'Tap to inspect full resolution',
+        matchUrls: [
+          'https://example.com/photos/full-res.jpg',
+          'https://example.com/photos/thumb.jpg',
+        ],
+        source: 'content',
+      },
+      {
+        src: 'https://example.com/img/dashboard-preview.png',
+        alt: 'Interactive dashboard',
+        linkHref: 'https://example.com/interactive-dashboard',
+        matchUrls: ['https://example.com/img/dashboard-preview.png'],
+        source: 'content',
+      },
+      {
+        src: 'https://example.com/img/md-full.png',
+        alt: 'Markdown zoom',
+        matchUrls: [
+          'https://example.com/img/md-full.png',
+          'https://example.com/img/md-thumb.png',
+        ],
+        source: 'content',
+      },
+    ]);
+  });
+
+  it('strips CDN sizing query parameters during deduplication while keeping identity parameters distinct', () => {
+    const deduped = extractArticleImages({
+      articleUrl: 'https://example.com/post',
+      heroUrl: 'https://cdn.example.com/lead.jpg?w=640&fit=crop&auto=format',
+      content:
+        '<figure><img src="https://cdn.example.com/lead.jpg?w=1600&amp;q=85" alt="Lead photo"><figcaption>Lead caption</figcaption></figure>',
+    });
+
+    expect(deduped).toEqual([
+      {
+        src: 'https://cdn.example.com/lead.jpg?w=1600&q=85',
+        alt: 'Lead photo',
+        caption: 'Lead caption',
+        matchUrls: [
+          'https://cdn.example.com/lead.jpg?w=640&fit=crop&auto=format',
+          'https://cdn.example.com/lead.jpg?w=1600&q=85',
+        ],
+        source: 'hero',
+      },
+    ]);
+    expect(
+      shouldShowArticleHero({
+        articleUrl: 'https://example.com/post',
+        heroUrl: 'https://cdn.example.com/lead.jpg?w=640&fit=crop&auto=format',
+        content:
+          '<p><a href="https://example.com/bio"><img src="/avatar.png"> Byline</a></p><picture><source srcset="https://cdn.example.com/lead.webp 1200w" type="image/webp"><img src="https://cdn.example.com/lead.jpg?w=400"></picture>',
+      }),
+    ).toBe(false);
+
+    const distinctById = extractArticleImages({
+      articleUrl: 'https://example.com/post',
+      heroUrl: 'https://example.com/media/image.php?id=1&w=800',
+      content:
+        '<img src="https://example.com/media/image.php?id=2&amp;w=800" alt="Second item">',
+    });
+
+    expect(distinctById.map((image) => image.src)).toEqual([
+      'https://example.com/media/image.php?id=1&w=800',
+      'https://example.com/media/image.php?id=2&w=800',
+    ]);
+    expect(
+      shouldShowArticleHero({
+        articleUrl: 'https://example.com/post',
+        heroUrl: 'https://example.com/media/image.php?id=1&w=800',
+        content:
+          '<img src="https://example.com/media/image.php?id=2&amp;w=800" alt="Second item">',
+      }),
+    ).toBe(true);
+  });
+
   it('requires whitespace or slash after <img and &lt;img and supports quote-aware attributes', () => {
     const images = extractArticleImages({
       articleUrl: 'https://example.com/post',
@@ -95,11 +235,13 @@ describe('extractArticleImages', () => {
       {
         src: 'https://example.com/slash-delim.jpg',
         alt: 'A > B & C < D',
+        matchUrls: ['https://example.com/slash-delim.jpg'],
         source: 'content',
       },
       {
         src: 'https://example.com/upper-escaped.jpg',
         alt: 'Upper',
+        matchUrls: ['https://example.com/upper-escaped.jpg'],
         source: 'content',
       },
     ]);
@@ -125,13 +267,16 @@ describe('extractArticleImages', () => {
     ]);
   });
 
-  it('extracts markdown images with optional titles and recovers cleanly from unclosed delimiters', () => {
+  it('extracts markdown images with optional titles and recovers cleanly from unclosed delimiters across HTML and Markdown', () => {
     const content = [
       '&lt;img src="https://example.com/unclosed-line-one.jpg"',
       '&lt;img src="https://example.com/line-two.jpg" alt="Line Two"&gt;',
       '<img data-broken <img src="https://example.com/restarted.jpg" alt="Restarted">',
+      '<figure><picture><source srcset="https://cdn.example.com/recovered-1200.webp 1200w" <source srcset="https://cdn.example.com/valid-1200.webp 1200w" type="image/webp"><img src="https://example.com/fallback.jpg" alt="Recovered pic"></picture><figcaption>Recovered caption</figcaption></figure>',
+      '`![InCode](https://example.com/in-code.png)`',
       '![Titled &amp; Quoted](https://example.com/titled.png " Diagram title ")',
       '![EmptyTitle](https://example.com/empty-title.png "")',
+      '[![LinkedTitle](https://example.com/linked-thumb.png "Thumb")](https://example.com/linked-full.png "Full")',
       '![unclosed-bracket without close',
       `${'![prefix'.repeat(200)}] ![AfterBracket](https://example.com/after-bracket.png)`,
       '<img src="https://example.com/unclosed-eof.jpg"',
@@ -146,26 +291,50 @@ describe('extractArticleImages', () => {
       {
         src: 'https://example.com/line-two.jpg',
         alt: 'Line Two',
+        matchUrls: ['https://example.com/line-two.jpg'],
         source: 'content',
       },
       {
         src: 'https://example.com/restarted.jpg',
         alt: 'Restarted',
+        matchUrls: ['https://example.com/restarted.jpg'],
+        source: 'content',
+      },
+      {
+        src: 'https://cdn.example.com/valid-1200.webp',
+        alt: 'Recovered pic',
+        caption: 'Recovered caption',
+        matchUrls: [
+          'https://cdn.example.com/valid-1200.webp',
+          'https://example.com/fallback.jpg',
+        ],
         source: 'content',
       },
       {
         src: 'https://example.com/titled.png',
         alt: 'Titled & Quoted',
+        matchUrls: ['https://example.com/titled.png'],
         source: 'content',
       },
       {
         src: 'https://example.com/empty-title.png',
         alt: 'EmptyTitle',
+        matchUrls: ['https://example.com/empty-title.png'],
+        source: 'content',
+      },
+      {
+        src: 'https://example.com/linked-full.png',
+        alt: 'LinkedTitle',
+        matchUrls: [
+          'https://example.com/linked-full.png',
+          'https://example.com/linked-thumb.png',
+        ],
         source: 'content',
       },
       {
         src: 'https://example.com/after-bracket.png',
         alt: 'AfterBracket',
+        matchUrls: ['https://example.com/after-bracket.png'],
         source: 'content',
       },
     ]);
@@ -223,7 +392,7 @@ describe('extractArticleImages', () => {
     );
   });
 
-  it('renders GET /articles/[id] in linear time on unclosed &lt;img, ![a, trailing ], and trailing " inputs without stalling concurrent GET /login', async () => {
+  it('renders GET /articles/[id] in linear time on unclosed &lt;img, ![a, [![a, backtick, trailing ], and trailing " inputs without stalling concurrent GET /login', async () => {
     const N_SMALL = 6000;
     const N_LARGE = 24000;
     const entityItem = {
@@ -238,10 +407,24 @@ describe('extractArticleImages', () => {
     const markdownItemSmall = `<p>${'![a'.repeat(N_SMALL)}</p>`;
     const trailingBracketLarge = `<p>${'![a'.repeat(N_LARGE)}]</p>`;
     const trailingQuoteLarge = `<p>${'![a](x'.repeat(N_LARGE)} "</p>`;
+    const linkedMarkdownLarge = `<p>${'[![a'.repeat(N_LARGE)}]</p>`;
+    const unclosedBacktickLarge = `${'`a\n'.repeat(N_SMALL)}![a`;
 
-    for (const adversarial of [trailingBracketLarge, trailingQuoteLarge]) {
+    for (const adversarial of [
+      trailingBracketLarge,
+      trailingQuoteLarge,
+      linkedMarkdownLarge,
+      unclosedBacktickLarge,
+    ]) {
       const start = performance.now();
       expect(extractFirstContentImageSrc(adversarial)).toBeNull();
+      expect(
+        shouldShowArticleHero({
+          articleUrl: 'https://publisher.example/post',
+          heroUrl: 'https://publisher.example/hero.jpg',
+          content: adversarial,
+        }),
+      ).toBe(true);
       expect(
         extractArticleImages({
           articleUrl: 'https://publisher.example/post',
