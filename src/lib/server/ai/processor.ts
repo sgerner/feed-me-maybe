@@ -346,15 +346,17 @@ function findReusableAnalysis(
     if (hasConflictingSameFeedGuid(article, cached)) continue;
     const candidateSnapshot = snapshots[cached.candidate_id];
     if (
-      candidateSnapshot &&
-      candidateSnapshot.promptHash !==
-        hashArticlePromptInput({
-          title: cached.article_title,
-          author: cached.article_author,
-          categories: cached.article_categories,
-          summary: cached.article_summary,
-          content: cached.article_content,
-        })
+      (!candidateSnapshot && startedRevision > 0) ||
+      (candidateSnapshot &&
+        (candidateSnapshot.rev !== startedRevision ||
+          candidateSnapshot.promptHash !==
+            hashArticlePromptInput({
+              title: cached.article_title,
+              author: cached.article_author,
+              categories: cached.article_categories,
+              summary: cached.article_summary,
+              content: cached.article_content,
+            })))
     ) {
       continue;
     }

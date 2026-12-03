@@ -6,7 +6,12 @@ import {
   createAiClient,
   parseLlmJsonObject,
 } from './client';
-import { ProviderHttpError } from './provider-error';
+import {
+  DEFAULT_MAX_RETRY_DELAY_MS,
+  parseRetryValue,
+  ProviderHttpError,
+  retryAtFromHeader,
+} from './provider-error';
 
 const validAnalysis = {
   summary: 'A concise article summary.',
@@ -84,6 +89,116 @@ describe('AI provider network restrictions', () => {
       .catch((error) => error);
     expect(error.retryAt).toBeGreaterThanOrEqual(before + 90_000);
     expect(error.retryAt).toBeLessThanOrEqual(Date.now() + 90_000);
+  });
+
+  it('normalizes decimal, padded, duplicate, HTTP-date, and large Retry-After headers with a 1-hour cap', async () => {
+    const now = Date.parse('2026-11-22T19:27:49.000Z'); // 1795375669000
+
+    expect(retryAtFromHeader('120.5', now)).toBe(now + 120_500);
+    expect(retryAtFromHeader('  90  ', now)).toBe(now + 90_000);
+    expect(retryAtFromHeader('0', now)).toBe(now);
+    expect(retryAtFromHeader('0.0', now)).toBe(now);
+    expect(retryAtFromHeader('60, 120.5', now)).toBe(now + 120_500);
+    expect(retryAtFromHeader('120, 60', now)).toBe(now + 120_000);
+
+    // IMF-fixdate HTTP-dates (including commas and duplicate headers)
+    expect(retryAtFromHeader('Sun, 22 Nov 2026 19:28:49 GMT', now)).toBe(
+      now + 60_000,
+    );
+    expect(
+      retryAtFromHeader(
+        'Sun, 22 Nov 2026 19:28:49 GMT, Sun, 22 Nov 2026 19:30:00 GMT',
+        now,
+      ),
+    ).toBe(Date.parse('2026-11-22T19:30:00.000Z'));
+
+    // Numeric Retry-After values are delays. Provider reset values can be epochs.
+    expect(retryAtFromHeader('1795375729', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(parseRetryValue('1795375729', now)).toBe(now + 60_000);
+    expect(parseRetryValue(String(now + 60_000), now)).toBe(now + 60_000);
+
+    // Clamp large delays and distant HTTP dates.
+    expect(retryAtFromHeader('86400', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(retryAtFromHeader('Mon, 23 Nov 2026 19:27:49 GMT', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(retryAtFromHeader('2500000000', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(retryAtFromHeader('3590751278000', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+
+    // parseRetryValue shares the same 1-hour cap for numbers, durations, and headers
+    expect(parseRetryValue(60, now)).toBe(now + 60_000);
+    expect(parseRetryValue(86_400, now)).toBe(now + DEFAULT_MAX_RETRY_DELAY_MS);
+    expect(parseRetryValue('90s', now)).toBe(now + 90_000);
+    expect(parseRetryValue('24h', now)).toBe(now + DEFAULT_MAX_RETRY_DELAY_MS);
+    expect(parseRetryValue(3_590_751_278_000, now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(parseRetryValue('0', now)).toBeUndefined();
+    expect(parseRetryValue(0, now)).toBeUndefined();
+
+    // Rejects negative, past, or malformed Retry-After headers
+    expect(retryAtFromHeader(null, now)).toBeUndefined();
+    expect(retryAtFromHeader('   ', now)).toBeUndefined();
+    expect(retryAtFromHeader('-5', now)).toBeUndefined();
+    expect(retryAtFromHeader('+10', now)).toBeUndefined();
+    expect(retryAtFromHeader('120.5.1', now)).toBeUndefined();
+    expect(retryAtFromHeader('invalid', now)).toBeUndefined();
+    expect(retryAtFromHeader('HTTP 2099', now)).toBeUndefined();
+    expect(
+      retryAtFromHeader('Sun, 22 Nov 2026 19:26:49 GMT', now),
+    ).toBeUndefined();
+    expect(retryAtFromHeader('1795375600', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(parseRetryValue('1795375600', now)).toBeUndefined();
+
+    // End-to-end through createAiClient: decimal and oversized delay headers
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('Rate limited', {
+          status: 429,
+          headers: { 'retry-after': '120.5' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('Rate limited', {
+          status: 429,
+          headers: { 'retry-after': '2500000000' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'test',
+    });
+
+    const beforeDecimal = Date.now();
+    const decimalErr = await client
+      .completeChat('System.', 'article text')
+      .catch((err) => err);
+    expect(decimalErr.retryAt).toBeGreaterThanOrEqual(beforeDecimal + 120_500);
+    expect(decimalErr.retryAt).toBeLessThanOrEqual(Date.now() + 120_500);
+
+    const beforeLargeDelay = Date.now();
+    const largeDelayErr = await client
+      .completeChat('System.', 'article text')
+      .catch((err) => err);
+    expect(largeDelayErr.retryAt).toBeGreaterThanOrEqual(
+      beforeLargeDelay + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(largeDelayErr.retryAt).toBeLessThanOrEqual(
+      Date.now() + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
   });
 
   it('repairs trailing commas without changing quoted content', async () => {
@@ -466,7 +581,7 @@ describe('AI provider network restrictions', () => {
   });
 
   it('throws redacted ProviderHttpError on HTTP 200 data.error and choices[0].error even with partial content', async () => {
-    const resetEpochMs = Date.now() + 120_000;
+    const resetLargeDelayMs = Date.now() + 120_000;
     vi.stubGlobal(
       'fetch',
       vi
@@ -490,7 +605,7 @@ describe('AI provider network restrictions', () => {
                   message: 'Upstream rate limit for my-custom-secret',
                   metadata: {
                     headers: {
-                      'X-RateLimit-Reset': String(resetEpochMs),
+                      'X-RateLimit-Reset': String(resetLargeDelayMs),
                     },
                   },
                 },
@@ -533,7 +648,7 @@ describe('AI provider network restrictions', () => {
     expect(rateErr).toBeInstanceOf(ProviderHttpError);
     expect(rateErr.status).toBe(429);
     expect(rateErr.permanent).toBe(false);
-    expect(rateErr.retryAt).toBe(resetEpochMs);
+    expect(rateErr.retryAt).toBe(resetLargeDelayMs);
     expect(rateErr.message).not.toContain('my-custom-secret');
 
     await expect(client.completeChat('System.', 'ok')).resolves.toBe(
@@ -753,5 +868,309 @@ describe('AI provider network restrictions', () => {
       );
     }
     expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // createAiClient also enforces maxRedirects: 0 and allowLoopback && isLoopbackUrl(endpoint),
+    // so a public origin returning a 302 to loopback rejects immediately without following the redirect,
+    // while direct IPv4-mapped IPv6 loopback succeeds without Authorization.
+    const publicAiWithOptIn = createAiClient({
+      baseUrl: 'https://api.public-ai.example/v1',
+      apiKey: 'sk-public',
+      model: 'gpt-4o-mini',
+      allowLoopback: true,
+    });
+    lookupSpy.mockResolvedValueOnce([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, {
+        status: 302,
+        headers: {
+          location: 'http://[::ffff:127.0.0.1]:11434/v1/chat/completions',
+        },
+      }),
+    );
+    await expect(
+      publicAiWithOptIn.completeChat('Sys', 'Hello'),
+    ).rejects.toMatchObject({
+      code: 'too_many_redirects',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    const mappedLoopbackAi = createAiClient({
+      baseUrl: 'http://[::ffff:127.0.0.1]:11434/v1',
+      apiKey: '',
+      model: 'llama3.2:3b',
+      allowLoopback: true,
+    });
+    await expect(mappedLoopbackAi.completeChat('Sys', 'Hello')).resolves.toBe(
+      'AI ok.',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(
+      new Headers(
+        (fetchMock.mock.calls[3] as unknown as [string, RequestInit])[1]
+          ?.headers,
+      ).get('authorization'),
+    ).toBeNull();
+  });
+
+  it('caps HTTP 200 inline error X-RateLimit-Reset and retryAfter durations at DEFAULT_MAX_RETRY_DELAY_MS', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 429,
+              message: 'Rate limited until 2083',
+              metadata: {
+                headers: {
+                  'X-RateLimit-Reset': '3590751278000',
+                },
+              },
+            },
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'error',
+                error: {
+                  code: 503,
+                  message: 'Upstream overloaded',
+                  retryAfter: '24h',
+                },
+              },
+            ],
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'openrouter/auto',
+    });
+
+    const beforeReset = Date.now();
+    const resetErr = await client
+      .analyzeArticle({ title: 'Oversized reset' })
+      .catch((e) => e);
+    expect(resetErr).toBeInstanceOf(ProviderHttpError);
+    expect(resetErr.status).toBe(429);
+    expect(resetErr.retryAt).toBeGreaterThanOrEqual(
+      beforeReset + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(resetErr.retryAt).toBeLessThanOrEqual(
+      Date.now() + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+
+    const beforeDuration = Date.now();
+    const durationErr = await client
+      .completeChat('System.', 'Oversized duration')
+      .catch((e) => e);
+    expect(durationErr).toBeInstanceOf(ProviderHttpError);
+    expect(durationErr.status).toBe(503);
+    expect(durationErr.retryAt).toBeGreaterThanOrEqual(
+      beforeDuration + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(durationErr.retryAt).toBeLessThanOrEqual(
+      Date.now() + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+  });
+
+  it('treats a large numeric Retry-After header as delay-seconds and caps it at 1 hour', async () => {
+    const fixedNow = 1_795_375_669_000;
+    const sameNumericInput = '1795375759'; // +90s if interpreted as epoch, ~56.9y if delay-seconds
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('Too many requests', {
+            status: 429,
+            headers: { 'retry-after': sameNumericInput },
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 429,
+              message: 'Inline Retry-After delay',
+              metadata: {
+                headers: {
+                  'Retry-After': sameNumericInput,
+                },
+              },
+            },
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'openrouter/auto',
+    });
+
+    const httpErr = await client
+      .completeChat('System.', 'HTTP Retry-After')
+      .catch((e) => e);
+    expect(httpErr).toBeInstanceOf(ProviderHttpError);
+    expect(httpErr.retryAt).toBe(fixedNow + DEFAULT_MAX_RETRY_DELAY_MS);
+
+    const inlineErr = await client
+      .analyzeArticle({ title: 'Inline Retry-After' })
+      .catch((e) => e);
+    expect(inlineErr).toBeInstanceOf(ProviderHttpError);
+    expect(inlineErr.retryAt).toBe(fixedNow + DEFAULT_MAX_RETRY_DELAY_MS);
+  });
+
+  it('treats the same numeric input in X-RateLimit-Reset as a Unix epoch timestamp', async () => {
+    const fixedNow = 1_795_375_669_000;
+    const sameNumericInput = '1795375759'; // fixedNow + 90_000 ms
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('Too many requests', {
+            status: 429,
+            headers: { 'x-ratelimit-reset': sameNumericInput },
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 429,
+              message: 'Inline X-RateLimit-Reset epoch',
+              metadata: {
+                headers: {
+                  'X-RateLimit-Reset': sameNumericInput,
+                },
+              },
+            },
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'openrouter/auto',
+    });
+
+    const httpErr = await client
+      .completeChat('System.', 'http x-ratelimit-reset')
+      .catch((caught) => caught);
+    expect(httpErr).toBeInstanceOf(ProviderHttpError);
+    expect(httpErr.retryAt).toBe(fixedNow + 90_000);
+
+    const inlineErr = await client
+      .completeChat('System.', 'inline x-ratelimit-reset')
+      .catch((caught) => caught);
+    expect(inlineErr).toBeInstanceOf(ProviderHttpError);
+    expect(inlineErr.retryAt).toBe(fixedNow + 90_000);
+  });
+
+  it('treats the same numeric input in RateLimit-Reset as a Unix epoch timestamp', async () => {
+    const fixedNow = 1_795_375_669_000;
+    const sameNumericInput = '1795375759'; // fixedNow + 90_000 ms
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('Too many requests', {
+            status: 429,
+            headers: { 'ratelimit-reset': sameNumericInput },
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 429,
+              message: 'Inline RateLimit-Reset epoch',
+              metadata: {
+                headers: {
+                  'RateLimit-Reset': sameNumericInput,
+                },
+              },
+            },
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'openrouter/auto',
+    });
+
+    const httpErr = await client
+      .completeChat('System.', 'http ratelimit-reset')
+      .catch((caught) => caught);
+    expect(httpErr).toBeInstanceOf(ProviderHttpError);
+    expect(httpErr.retryAt).toBe(fixedNow + 90_000);
+
+    const inlineErr = await client
+      .completeChat('System.', 'inline ratelimit-reset')
+      .catch((caught) => caught);
+    expect(inlineErr).toBeInstanceOf(ProviderHttpError);
+    expect(inlineErr.retryAt).toBe(fixedNow + 90_000);
+  });
+
+  it('treats the same numeric input in typed provider fields as a Unix epoch timestamp', async () => {
+    const fixedNow = 1_795_375_669_000;
+    const sameNumericInput = '1795375759'; // fixedNow + 90_000 ms
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 429,
+              message: 'Typed provider reset_at epoch',
+              reset_at: Number(sameNumericInput),
+            },
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 429,
+              message: 'Typed provider metadata.retryAfter epoch',
+              metadata: {
+                retryAfter: sameNumericInput,
+              },
+            },
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'openrouter/auto',
+    });
+
+    const resetAtErr = await client
+      .completeChat('System.', 'typed reset_at')
+      .catch((caught) => caught);
+    expect(resetAtErr).toBeInstanceOf(ProviderHttpError);
+    expect(resetAtErr.retryAt).toBe(fixedNow + 90_000);
+
+    const retryAfterFieldErr = await client
+      .completeChat('System.', 'typed metadata.retryAfter')
+      .catch((caught) => caught);
+    expect(retryAfterFieldErr).toBeInstanceOf(ProviderHttpError);
+    expect(retryAfterFieldErr.retryAt).toBe(fixedNow + 90_000);
   });
 });

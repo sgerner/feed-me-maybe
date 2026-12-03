@@ -932,7 +932,8 @@ describe('AI settings model search combobox and listbox accessibility', () => {
         },
       });
 
-    // 1. Keyless loopback config renders optional placeholder + loopback help text without missing-credential warning.
+    // 1. Keyless loopback config renders optional placeholder + loopback help text without missing-credential warning,
+    // including when typing or hydrating IPv4-mapped IPv6 loopback URLs.
     expect(input.value).toBe('llama3.2:3b');
     expect(target.textContent).not.toContain(
       'Add new credentials below and save again',
@@ -940,6 +941,15 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     const openAiCredInput = target.querySelector(
       '#ai-credential-api-key',
     ) as HTMLInputElement | null;
+    expect(openAiCredInput?.getAttribute('placeholder')).toBe(
+      'Optional for loopback endpoints',
+    );
+    const initialBaseUrlInput = target.querySelector(
+      '#ai-custom-base-url',
+    ) as HTMLInputElement | null;
+    initialBaseUrlInput!.value = 'http://[::ffff:127.0.0.1]:11434/v1';
+    initialBaseUrlInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    mod.flushSync();
     expect(openAiCredInput?.getAttribute('placeholder')).toBe(
       'Optional for loopback endpoints',
     );

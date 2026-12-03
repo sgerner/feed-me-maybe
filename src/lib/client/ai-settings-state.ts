@@ -15,13 +15,24 @@ function isIpv4LoopbackHost(hostname: string): boolean {
 }
 
 function isIpv4MappedLoopbackHost(hostname: string): boolean {
-  if (!hostname.startsWith('::ffff:')) return false;
-  const suffix = hostname.slice('::ffff:'.length);
+  const prefixMatch = /^(?:::ffff:|0:0:0:0:0:ffff:)/i.exec(hostname);
+  if (!prefixMatch) return false;
+  const suffix = hostname.slice(prefixMatch[0].length);
   if (isIpv4LoopbackHost(suffix)) return true;
   const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(suffix);
   if (!hexMatch) return false;
   const high = Number.parseInt(hexMatch[1], 16);
   return (high & 0xff00) === 0x7f00;
+}
+
+function normalizeComparableBaseUrl(value: string | null | undefined): string {
+  const trimmed = (value ?? '').trim();
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).href.replace(/\/+$/, '');
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
 }
 
 export function isLoopbackBaseUrl(value: string | null | undefined): boolean {
@@ -39,7 +50,7 @@ export function isLoopbackBaseUrl(value: string | null | undefined): boolean {
     .replace(/^\[|\]$/g, '')
     .toLowerCase()
     .replace(/\.$/, '');
-  if (!hostname) return false;
+  if (!hostname || hostname.includes('%')) return false;
   if (
     hostname === 'localhost' ||
     hostname === '::1' ||
@@ -139,8 +150,8 @@ export function buildSaveAiConfigPayload(input: {
   const targetSavedEntry = input.savedProviders?.[input.selectedProviderId];
   const matchesTargetSavedUrl =
     targetSavedEntry !== undefined &&
-    targetSavedEntry.customBaseUrl.trim().replace(/\/+$/, '') ===
-      input.customBaseUrl.trim().replace(/\/+$/, '');
+    normalizeComparableBaseUrl(targetSavedEntry.customBaseUrl) ===
+      normalizeComparableBaseUrl(input.customBaseUrl);
   const effectiveCustomBaseUrl =
     isDifferingFromSaved && !input.customBaseUrlEdited && !matchesTargetSavedUrl
       ? ''

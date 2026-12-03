@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { isLoopbackUrl } from '#lib/server/network.ts';
 import type { AiProvider } from '#lib/server/ai/types.ts';
 import {
   buildSaveAiConfigPayload,
@@ -119,26 +120,73 @@ describe('AI settings provider transitions', () => {
     });
   });
 
-  it('detects strict HTTP/HTTPS loopback base URLs in browser state without accepting subdomains or RFC1918 IPs', () => {
-    expect(isLoopbackBaseUrl('http://localhost:11434/v1')).toBe(true);
-    expect(isLoopbackBaseUrl('https://localhost:8443/v1')).toBe(true);
-    expect(isLoopbackBaseUrl('http://127.0.0.1:11434/v1')).toBe(true);
-    expect(isLoopbackBaseUrl('https://127.255.255.254:8000/v1')).toBe(true);
-    expect(isLoopbackBaseUrl('http://[::1]:11434/v1')).toBe(true);
-    expect(isLoopbackBaseUrl('https://[::1]:8443/v1')).toBe(true);
-    expect(isLoopbackBaseUrl('http://[::ffff:127.0.0.1]:11434/v1')).toBe(true);
+  it('maintains exact browser/server loopback parity across IPv4, IPv6, and IPv4-mapped IPv6 URLs', () => {
+    const validLoopbackUrls = [
+      'http://localhost:11434/v1',
+      'https://localhost:8443/v1',
+      'http://localhost.:11434/v1',
+      'http://127.0.0.1:11434/v1',
+      'https://127.255.255.254:8000/v1',
+      'http://[::1]:11434/v1',
+      'https://[::1]:8443/v1',
+      'http://[0:0:0:0:0:0:0:1]:11434/v1',
+      'http://[::ffff:127.0.0.1]:11434/v1',
+      'https://[::ffff:127.255.255.254]:8443/v1',
+      'http://[::ffff:7f00:1]:11434/v1',
+      'http://[0:0:0:0:0:ffff:127.0.0.1]:11434/v1',
+    ];
+    for (const candidate of validLoopbackUrls) {
+      expect(isLoopbackBaseUrl(candidate)).toBe(true);
+      expect(isLoopbackBaseUrl(candidate)).toBe(isLoopbackUrl(candidate));
+    }
 
-    expect(isLoopbackBaseUrl('')).toBe(false);
-    expect(isLoopbackBaseUrl('http://sub.localhost:11434/v1')).toBe(false);
-    expect(isLoopbackBaseUrl('http://user:pw@localhost:11434/v1')).toBe(false);
-    expect(isLoopbackBaseUrl('http://0.0.0.0:11434/v1')).toBe(false);
-    expect(isLoopbackBaseUrl('http://192.168.1.10:11434/v1')).toBe(false);
-    expect(isLoopbackBaseUrl('http://[::ffff:93.184.216.34]:11434/v1')).toBe(
-      false,
-    );
-    expect(isLoopbackBaseUrl('http://[::ffff:10.0.0.1]:11434/v1')).toBe(false);
-    expect(isLoopbackBaseUrl('http://127.256.0.1:11434/v1')).toBe(false);
-    expect(isLoopbackBaseUrl('ftp://localhost:11434/v1')).toBe(false);
+    const rejectedUrls = [
+      '',
+      '   ',
+      'http://sub.localhost:11434/v1',
+      'http://user:pw@localhost:11434/v1',
+      'http://user:pw@[::ffff:127.0.0.1]:11434/v1',
+      'http://0.0.0.0:11434/v1',
+      'http://192.168.1.10:11434/v1',
+      'http://[::ffff:0.0.0.0]:11434/v1',
+      'http://[::ffff:10.0.0.1]:11434/v1',
+      'http://[::ffff:192.168.1.1]:11434/v1',
+      'http://[::ffff:169.254.169.254]:11434/v1',
+      'http://[::ffff:93.184.216.34]:11434/v1',
+      'http://[::ffff:126.255.255.255]:11434/v1',
+      'http://[::ffff:128.0.0.1]:11434/v1',
+      'http://[::127.0.0.1]:11434/v1',
+      'http://[::7f00:1]:11434/v1',
+      'http://127.256.0.1:11434/v1',
+      'ftp://localhost:11434/v1',
+    ];
+    for (const candidate of rejectedUrls) {
+      expect(isLoopbackBaseUrl(candidate)).toBe(false);
+      expect(isLoopbackBaseUrl(candidate)).toBe(isLoopbackUrl(candidate));
+    }
+
+    // Canonicalized IPv4-mapped IPv6 saved URL matches dotted-quad input without stripping or confirmCustomBaseUrl.
+    expect(
+      buildSaveAiConfigPayload({
+        selectedProviderId: 'deepseek',
+        effectiveModelId: 'qwen2.5-coder:7b',
+        envConfig: {},
+        customBaseUrl: 'http://[::ffff:127.0.0.1]:11434/v1/',
+        customBaseUrlEdited: false,
+        savedProviderId: 'openrouter',
+        savedProviders: {
+          deepseek: {
+            customBaseUrl: 'http://[::ffff:7f00:1]:11434/v1',
+            hasCredential: false,
+          },
+        },
+      }),
+    ).toEqual({
+      providerId: 'deepseek',
+      modelId: 'qwen2.5-coder:7b',
+      config: {},
+      customBaseUrl: 'http://[::ffff:127.0.0.1]:11434/v1/',
+    });
   });
 
   it('restores per-provider credentials and customBaseUrl across multiple savedProviders while clearing unsaved providers', () => {

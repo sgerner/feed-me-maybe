@@ -325,6 +325,27 @@ describe('AI configuration API', () => {
       >[0])
     ).json();
     expect(afterRetry.aiJobCounts.failed).toBe(0);
+
+    // Oversized multi-year cooldowns are clamped to MAX_RETRY_DELAY_MS at config entry points
+    const { MAX_RETRY_DELAY_MS } =
+      await import('#lib/server/feed/job-queue.ts');
+    db.prepare(
+      `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+       VALUES ('provider_cooldown_ai_process', '3590751278000', ?)`,
+    ).run(now);
+    const beforeClamp = Date.now();
+    await post({ retryFailed: true });
+    const clampedConfig = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(clampedConfig.aiCooldownUntil).toBeGreaterThanOrEqual(
+      beforeClamp + MAX_RETRY_DELAY_MS,
+    );
+    expect(clampedConfig.aiCooldownUntil).toBeLessThanOrEqual(
+      Date.now() + MAX_RETRY_DELAY_MS,
+    );
   });
 
   it('keeps only one active provider row after saving a duplicate', async () => {
@@ -511,6 +532,27 @@ describe('AI configuration API', () => {
     expect(status.aiJobCounts.queued).toBe(1);
     expect(status.analysisCounts.pending).toBe(1);
     expect(status.oldestQueuedJobAt).toBeTypeOf('number');
+
+    const { MAX_RETRY_DELAY_MS } =
+      await import('#lib/server/feed/job-queue.ts');
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('provider_cooldown_ai_process', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run('3590751278000', now);
+
+    const beforeGet = Date.now();
+    const boundedStatus = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(boundedStatus.aiCooldownUntil).toBeGreaterThanOrEqual(
+      beforeGet + MAX_RETRY_DELAY_MS,
+    );
+    expect(boundedStatus.aiCooldownUntil).toBeLessThanOrEqual(
+      Date.now() + MAX_RETRY_DELAY_MS,
+    );
   });
 
   it('strips unconfirmed cross-provider custom URLs, preserves inactive provider rows as disabled, and routes outbound requests only to the target provider', async () => {
@@ -1278,7 +1320,8 @@ describe('AI configuration API', () => {
     const retryRes = await post({ retryFailed: true });
     expect(retryRes.status).toBe(200);
 
-    // 2. Keyless HTTPS loopback save also succeeds and strips trailing slash.
+    // 2. Keyless HTTPS loopback and IPv4-mapped IPv6 loopback saves also succeed and strip trailing slashes,
+    // while non-loopback IPv4-mapped IPv6 addresses reject.
     const keylessHttps = await post({
       providerId: 'generic-provider',
       modelId: 'qwen2.5-coder:7b',
@@ -1296,6 +1339,32 @@ describe('AI configuration API', () => {
       model_id: 'qwen2.5-coder:7b',
       custom_base_url: 'https://[::1]:8443/v1',
     });
+
+    const keylessMappedIpv6 = await post({
+      providerId: 'generic-provider',
+      modelId: 'qwen2.5-coder:7b',
+      config: {},
+      customBaseUrl: 'http://[::ffff:127.0.0.1]:11434/v1/',
+    });
+    expect(keylessMappedIpv6.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT model_id, custom_base_url FROM provider_configs WHERE enabled = 1',
+        )
+        .get(),
+    ).toEqual({
+      model_id: 'qwen2.5-coder:7b',
+      custom_base_url: 'http://[::ffff:7f00:1]:11434/v1',
+    });
+
+    const nonLoopbackMappedIpv6 = await post({
+      providerId: 'generic-provider',
+      modelId: 'qwen2.5-coder:7b',
+      config: { apiKey: 'sk-private-mapped' },
+      customBaseUrl: 'http://[::ffff:10.0.0.1]:11434/v1',
+    });
+    expect(nonLoopbackMappedIpv6.status).toBe(400);
 
     // 3. Clearing customBaseUrl or switching to a non-loopback endpoint without credentials fails with 400.
     const clearedWithoutKey = await post({

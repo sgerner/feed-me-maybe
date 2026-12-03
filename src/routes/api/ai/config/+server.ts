@@ -9,8 +9,10 @@ import {
 } from '#lib/server/network.ts';
 import { getProvider } from '#lib/server/ai/models-dev.ts';
 import {
+  AI_PROCESS_JOB_TYPE,
   enqueueAiBackfill,
   enqueueAiProcess,
+  getProviderCooldown,
 } from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
@@ -155,9 +157,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       )
       .all() as Array<{ article_id: string; feed_id: string }>;
 
+    const retryNow = Date.now();
+    getProviderCooldown(AI_PROCESS_JOB_TYPE, db, retryNow);
     let queued = 0;
     for (const article of candidates) {
-      if (!enqueueAiProcess(article.article_id, { feedId: article.feed_id })) {
+      if (
+        !enqueueAiProcess(article.article_id, {
+          feedId: article.feed_id,
+          now: retryNow,
+        })
+      ) {
         continue;
       }
       db.prepare(
@@ -297,8 +306,15 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
   const rawCustomBaseUrl =
     typeof customBaseUrl === 'string' ? customBaseUrl.trim() : '';
-  const normalizeComparableUrl = (value: string | null | undefined) =>
-    (value ?? '').trim().replace(/\/+$/, '');
+  const normalizeComparableUrl = (value: string | null | undefined) => {
+    const trimmed = (value ?? '').trim();
+    if (!trimmed) return '';
+    try {
+      return new URL(trimmed).href.replace(/\/+$/, '');
+    } catch {
+      return trimmed.replace(/\/+$/, '');
+    }
+  };
   const isCrossProviderSwitch = Boolean(
     previousActive && previousActive.provider_id !== providerIdValue,
   );
@@ -330,7 +346,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     : rawCustomBaseUrl;
 
   let validatedBaseUrl: string | null =
-    customBaseUrl === undefined ? (existing?.custom_base_url ?? null) : null;
+    customBaseUrl === undefined || stripUnconfirmedCrossProviderUrl
+      ? (existing?.custom_base_url ?? null)
+      : null;
   if (effectiveCustomBaseUrl) {
     let parsedCustomUrl: URL;
     try {
@@ -633,12 +651,8 @@ export const GET: RequestHandler = async ({ locals }) => {
        WHERE type = 'ai_process' AND status = 'queued'`,
     )
     .get() as { oldest: number | null } | undefined;
-  const cooldownRow = db
-    .prepare(
-      "SELECT CAST(value AS INTEGER) AS due FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
-    )
-    .get() as { due: number } | undefined;
-  const cooldownUntil = Number(cooldownRow?.due || 0);
+  const now = Date.now();
+  const cooldownUntil = getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now);
   const recentFailures = db
     .prepare(
       `SELECT am.article_id, a.title, f.title AS feed_title,
@@ -725,7 +739,7 @@ export const GET: RequestHandler = async ({ locals }) => {
       Number.isFinite(oldestQueuedRow.oldest)
         ? oldestQueuedRow.oldest
         : null,
-    aiCooldownUntil: cooldownUntil > Date.now() ? cooldownUntil : null,
+    aiCooldownUntil: cooldownUntil > now ? cooldownUntil : null,
     recentFailures: recentFailures.map((item) => ({
       ...item,
       title: String(item.title || 'Untitled article').slice(0, 180),
