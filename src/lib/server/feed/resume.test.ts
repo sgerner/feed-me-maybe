@@ -35,7 +35,14 @@ vi.mock('node:dns/promises', () => ({
   },
 }));
 vi.mock('#lib/server/poller.ts', () => pollerMocks);
-vi.mock('#lib/server/feed/fetcher.ts', () => fetcherMocks);
+vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/feed/fetcher.ts')>();
+  return {
+    ...actual,
+    ...fetcherMocks,
+  };
+});
 vi.mock('#lib/server/archive.ts', () => archiveMocks);
 vi.mock('#lib/server/ai/runtime.ts', async (importOriginal) => {
   const actual =
@@ -866,6 +873,10 @@ describe('synchronous feed resume reconciliation', () => {
         `INSERT INTO articles (id, feed_id, url, title, summary, content, categories, fetched_at, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
+      const insJob = db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, ?, ?, ?, 1, 3, ?, ?)`,
+      );
       for (let f = 0; f < 500; f += 1) {
         const feedId = `bulk-feed-${f}`;
         feedIds.push(feedId);
@@ -875,6 +886,31 @@ describe('synchronous feed resume reconciliation', () => {
           `Bulk Feed ${f}`,
           now,
           now,
+        );
+        // Seed retained completed/failed jobs across feeds so article lookups run against retained job history
+        insJob.run(
+          `hist-fetch-${f}`,
+          'feed_fetch',
+          'completed',
+          JSON.stringify({ feedId }),
+          now - 60_000,
+          now - 60_000,
+        );
+        insJob.run(
+          `hist-crawl-${f}`,
+          'article_crawl',
+          f % 2 === 0 ? 'completed' : 'failed',
+          JSON.stringify({ articleId: `hist-art-${f}`, feedId }),
+          now - 60_000,
+          now - 60_000,
+        );
+        insJob.run(
+          `hist-ai-${f}`,
+          'ai_process',
+          f % 3 === 0 ? 'failed' : 'completed',
+          JSON.stringify({ articleId: `hist-art-${f}`, feedId }),
+          now - 60_000,
+          now - 60_000,
         );
         // 4 articles per feed = 2,000 visible articles total; newest article on first 50 feeds is disliked
         for (let a = 0; a < 4; a += 1) {
@@ -897,11 +933,32 @@ describe('synchronous feed resume reconciliation', () => {
       }
     })();
 
+    const executedStatements: Array<{ sql: string; args: unknown[] }> = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              executedStatements.push({ sql, args });
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
     const startEnable = performance.now();
     const enableRes = await batchPost(
       feedBatchEvent({ feedIds, action: 'enable' }),
     );
     const enableElapsedMs = performance.now() - startEnable;
+    prepareSpy.mockRestore();
 
     expect(enableRes.status).toBe(200);
     expect(await enableRes.json()).toEqual({
@@ -909,7 +966,36 @@ describe('synchronous feed resume reconciliation', () => {
       action: 'enable',
       updated: 500,
     });
+    expect(executedStatements.length).toBeLessThan(80);
     expect(enableElapsedMs).toBeLessThan(1_000);
+
+    const candidateStatement = executedStatements.find((entry) =>
+      entry.sql.includes('has_any_crawl_job'),
+    );
+    expect(candidateStatement).toBeDefined();
+    const planDetails = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${candidateStatement!.sql}`)
+        .all(...candidateStatement!.args) as Array<{ detail: string }>
+    ).map((row) => row.detail);
+    expect(planDetails).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining(
+          'SEARCH crawl USING COVERING INDEX idx_jobs_article_lookup',
+        ),
+        expect.stringContaining(
+          'SEARCH ai USING COVERING INDEX idx_jobs_article_lookup',
+        ),
+      ]),
+    );
+    expect(
+      planDetails.some(
+        (detail) =>
+          detail.includes('SCAN crawl') ||
+          detail.includes('SCAN ai') ||
+          detail.includes('idx_jobs_feed_latest'),
+      ),
+    ).toBe(false);
 
     // All 50 feeds whose newest item matched the negative preference had that item hidden synchronously
     const hiddenBulkCount = db
@@ -951,5 +1037,1020 @@ describe('synchronous feed resume reconciliation', () => {
         .pluck()
         .get(),
     ).toBe(0);
+  });
+
+  it('updates heuristics across all items and queues refreshes for all saved bookmarks on a 105-article feed while bounding crawl and AI jobs to 100 non-saved items', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+    const t0 = now - 60_000;
+
+    await configureAiProvider(now);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('train-deep', 'https://train-deep.example/rss', 'Train Deep', 1, 0, ?, ?),
+              ('deep-105-feed', 'https://deep-105.example/rss', 'Deep 105 Feed', 0, 1, ?, ?)`,
+    ).run(t0, t0, t0, t0);
+
+    const prose =
+      'Deep systems compiler optimization writeup with ample prose for enrichment.';
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, content, categories, saved, jev_score, jev_processed_at, ranking_refreshed_at, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'deep-105-feed', ?, ?, ?, ?, '["compilers"]', ?, 0.82, ?, ?, 50, 76, ?, ?, ?)`,
+    );
+    // 100 newer non-saved items (ranks 1..100) + 5 older saved bookmarks (ranks 101..105)
+    for (let i = 1; i <= 105; i += 1) {
+      const isBookmark = i > 100;
+      insertArticle.run(
+        `deep-art-${i}`,
+        `https://deep-105.example/${i}`,
+        `Compiler Optimization Study ${i}`,
+        prose,
+        `<p>${prose}</p>`,
+        isBookmark ? 1 : 0,
+        t0,
+        t0,
+        now - i * 1_000,
+        t0,
+        t0,
+      );
+    }
+
+    // Train positive preference on compilers while deep-105-feed is paused
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, categories, fetched_at, created_at, updated_at)
+       VALUES ('train-compiler-pos', 'train-deep', 'https://train-deep.example/1', 'Compiler IR Pass', '["compilers"]', ?, ?, ?)`,
+    ).run(now, now, now);
+    recordInteraction('train-compiler-pos', 'boost');
+
+    let statementCount = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              statementCount += 1;
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    const res = await PATCH(feedPatchEvent('deep-105-feed', { enabled: true }));
+    prepareSpy.mockRestore();
+    expect(res.status).toBe(200);
+    expect(statementCount).toBeLessThan(60);
+
+    // All 5 saved bookmarks past rank 100 updated heuristic_score (> 60 with saved +10 and positive compilers preference), cleared stale jev_score, and queued ranking_refresh_queue
+    const bookmarkRows = db
+      .prepare(
+        `SELECT a.id, a.heuristic_score, a.jev_score,
+                CASE WHEN q.article_id IS NOT NULL THEN 1 ELSE 0 END AS in_refresh_queue
+         FROM articles a
+         LEFT JOIN ranking_refresh_queue q ON q.article_id = a.id
+         WHERE a.feed_id = 'deep-105-feed' AND a.saved = 1
+         ORDER BY a.id`,
+      )
+      .all() as Array<{
+      id: string;
+      heuristic_score: number;
+      jev_score: number | null;
+      in_refresh_queue: number;
+    }>;
+    expect(bookmarkRows).toHaveLength(5);
+    for (const row of bookmarkRows) {
+      expect(row.heuristic_score).toBeGreaterThan(60);
+      expect(row.jev_score).toBeNull();
+      expect(row.in_refresh_queue).toBe(1);
+    }
+
+    // Immediate crawl and AI jobs remain bounded to 100 recent non-saved items
+    const crawlCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      )
+      .pluck()
+      .get() as number;
+    const aiCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+      )
+      .pluck()
+      .get() as number;
+    expect(crawlCount).toBe(100);
+    expect(aiCount).toBe(100);
+  });
+
+  it('hides all 750 disliked unread articles across 25 resumed feeds and lets enqueueJevBackfill rescore visible overflow items', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { enqueueJevBackfill, runDueJobs, JEV_PROCESS_JOB_TYPE } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { POST: batchPost } =
+      await import('../../../routes/api/feeds/batch/+server');
+    const db = getDb();
+    const now = Date.now();
+    const t0 = now - 120_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('pref-25-seed', 'https://pref-25.example/rss', 'Pref Seed', 1, ?, ?)`,
+    ).run(t0, t0);
+
+    const feedIds: string[] = [];
+    db.transaction(() => {
+      const insFeed = db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, 0, ?, ?)`,
+      );
+      const insDisliked = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, read, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'Celebrity gossip tabloid recap', '["tabloid_gossip","celebrity_drama"]', 0, 0, ?, ?, ?)`,
+      );
+      const insVisible = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, categories, read, hidden, jev_score, jev_processed_at, ranking_refreshed_at, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'Database storage engine internals', '<p>Database storage engine internals</p>', '["databases"]', 0, 0, 0.71, ?, ?, ?, ?, ?)`,
+      );
+      const insBackfillJob = db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, ?, 'completed', ?, '{"processed":true,"feedbackRevision":0,"feedbackTimestamp":0}', 1, 4, ?, ?)`,
+      );
+
+      for (let f = 0; f < 25; f += 1) {
+        const feedId = `batch25-feed-${f}`;
+        feedIds.push(feedId);
+        insFeed.run(
+          feedId,
+          `https://batch25-${f}.example/rss`,
+          `Batch 25 Feed ${f}`,
+          t0,
+          t0,
+        );
+        // 22 visible scored database articles per feed = 550 visible articles (50+ overflow past 500 cap)
+        for (let v = 0; v < 22; v += 1) {
+          const artId = `batch25-vis-${f}-${v}`;
+          insVisible.run(
+            artId,
+            feedId,
+            `https://batch25-${f}.example/vis-${v}`,
+            `Storage B-Tree Notes ${f}-${v}`,
+            t0,
+            t0,
+            now - v * 1_000 - f,
+            t0,
+            t0,
+          );
+          insBackfillJob.run(
+            `prior-bf-${f}-${v}`,
+            JEV_PROCESS_JOB_TYPE,
+            JSON.stringify({ articleId: artId, feedId, backfill: true }),
+            t0,
+            t0,
+          );
+        }
+        // 30 disliked unread articles per feed = 750 disliked unread articles total
+        for (let d = 0; d < 30; d += 1) {
+          insDisliked.run(
+            `batch25-dis-${f}-${d}`,
+            feedId,
+            `https://batch25-${f}.example/dis-${d}`,
+            `Tabloid Gossip Drama ${f}-${d}`,
+            now - 30_000 - d * 1_000 - f,
+            t0,
+            t0,
+          );
+        }
+      }
+    })();
+
+    // Train strong negative preference against tabloid_gossip + celebrity_drama after t0
+    for (let i = 0; i < 4; i += 1) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'pref-25-seed', ?, ?, 'Celebrity gossip tabloid recap', '["tabloid_gossip","celebrity_drama"]', ?, ?, ?)`,
+      ).run(
+        `pref-25-neg-${i}`,
+        `https://pref-25.example/${i}`,
+        `Tabloid Gossip Drama ${i}`,
+        now - i,
+        now,
+        now,
+      );
+      recordInteraction(`pref-25-neg-${i}`, 'thumbs_down');
+    }
+
+    let statementCount = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              statementCount += 1;
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    const res = await batchPost(feedBatchEvent({ feedIds, action: 'enable' }));
+    prepareSpy.mockRestore();
+    expect(res.status).toBe(200);
+    expect(statementCount).toBeLessThan(80);
+
+    // All 750 disliked unread articles hidden synchronously (0 unfiltered items)
+    const hiddenDisliked = db
+      .prepare(
+        "SELECT COUNT(*) FROM articles WHERE id LIKE 'batch25-dis-%' AND hidden = 1",
+      )
+      .pluck()
+      .get() as number;
+    expect(hiddenDisliked).toBe(750);
+
+    // All 550 visible items had stale jev_score invalidated; 500 queued in ranking_refresh_queue and 50 are overflow
+    const invalidatedVisible = db
+      .prepare(
+        "SELECT COUNT(*) FROM articles WHERE id LIKE 'batch25-vis-%' AND jev_score IS NULL AND hidden = 0",
+      )
+      .pluck()
+      .get() as number;
+    expect(invalidatedVisible).toBe(550);
+
+    const overflowRows = db
+      .prepare(
+        `SELECT a.id FROM articles a
+         WHERE a.id LIKE 'batch25-vis-%'
+           AND a.jev_score IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM ranking_refresh_queue r WHERE r.article_id = a.id
+           )`,
+      )
+      .all() as Array<{ id: string }>;
+    expect(overflowRows.length).toBeGreaterThanOrEqual(50);
+
+    // Clear active jobs from the 500 immediate items to verify enqueueJevBackfill directly picks up the overflow items
+    db.prepare(
+      "DELETE FROM jobs WHERE type = 'feed_fetch' AND status = 'queued'",
+    ).run();
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.8 WHERE id LIKE 'batch25-vis-%' AND id NOT IN (SELECT value FROM json_each(?))",
+    ).run(JSON.stringify(overflowRows.map((r) => r.id)));
+
+    const backfilled = enqueueJevBackfill({ now: now + 5_000, limit: 4 });
+    expect(backfilled).toBe(4);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({ answers: { would_open: { noul: 0.91 } } }),
+          { status: 200 },
+        ),
+    );
+    await runDueJobs({ now: now + 6_000, maxJobs: 4 });
+
+    const rescoredOverflow = db
+      .prepare(
+        `SELECT COUNT(*) FROM articles
+         WHERE id IN (SELECT value FROM json_each(?))
+           AND jev_score = 0.91`,
+      )
+      .pluck()
+      .get(JSON.stringify(overflowRows.map((r) => r.id))) as number;
+    expect(rescoredOverflow).toBe(4);
+  });
+
+  it('unhides decayed preference_model auto-hides on resume while keeping manual hides hidden', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+    // 180 days > 4 * 45-day half-life -> strength 1.0 decays to 0.0625 (well below auto-hide threshold)
+    const decayedPast = now - 180 * 24 * 60 * 60 * 1_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('decay-paused-feed', 'https://decay.example/rss', 'Decay Paused Feed', 0, ?, ?)`,
+    ).run(decayedPast, decayedPast);
+
+    db.prepare(
+      `INSERT INTO user_preference_memory
+        (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at)
+       VALUES ('decayed-neg-pref', 'topic:old_fad', 'topic', 'negative', 0.9, 4, ?, '', ?)`,
+    ).run(decayedPast, decayedPast);
+
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, categories, read, hidden, hidden_at, state_version, heuristic_score, fetched_at, created_at, updated_at)
+       VALUES
+        ('art-decayed-autohide', 'decay-paused-feed', 'https://decay.example/1', 'Old Fad Retrospective', 'Summary', '["old_fad"]', 0, 1, ?, 2, 20, ?, ?, ?),
+        ('art-manual-hide', 'decay-paused-feed', 'https://decay.example/2', 'Old Fad Manual Hide', 'Summary', '["old_fad"]', 0, 0, NULL, 1, 50, ?, ?, ?)`,
+    ).run(
+      decayedPast,
+      now - 1_000,
+      decayedPast,
+      decayedPast,
+      now - 2_000,
+      decayedPast,
+      decayedPast,
+    );
+
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('decayed-autohide-ui', 'art-decayed-autohide', 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+    ).run(decayedPast);
+
+    db.transaction(() => {
+      const insArt = db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, summary, categories, read, hidden, hidden_at, state_version, heuristic_score, fetched_at, created_at, updated_at)
+         VALUES (?, 'decay-paused-feed', ?, ?, 'Summary', '["old_fad"]', 0, 1, ?, 2, 20, ?, ?, ?)`,
+      );
+      const insUi = db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES (?, ?, 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+      );
+      for (let i = 0; i < 120; i += 1) {
+        const id = `art-decayed-bulk-${i}`;
+        insArt.run(
+          id,
+          `https://decay.example/bulk-${i}`,
+          `Old Fad Bulk ${i}`,
+          decayedPast,
+          now - 3_000 - i,
+          decayedPast,
+          decayedPast,
+        );
+        insUi.run(`decayed-ui-bulk-${i}`, id, decayedPast);
+      }
+    })();
+
+    applyArticleState({
+      articleIds: ['art-manual-hide'],
+      action: 'hide',
+      idempotencyKey: 'manual-hide-stay-hidden',
+    });
+
+    let decayStatements = 0;
+    const scoreWriteSqls: string[] = [];
+    const origPrepareDecay = db.prepare.bind(db);
+    const prepareSpyDecay = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepareDecay(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              decayStatements += 1;
+              if (
+                /\bUPDATE\s+articles\b/i.test(sql) &&
+                /\bheuristic_score\s*=/i.test(sql)
+              ) {
+                scoreWriteSqls.push(sql);
+              }
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    const res = await PATCH(
+      feedPatchEvent('decay-paused-feed', { enabled: true }),
+    );
+    prepareSpyDecay.mockRestore();
+    expect(res.status).toBe(200);
+    expect(decayStatements).toBeLessThan(40);
+    // Recovered auto-hidden rows are scored once in reconcileFeedArticlesPreferences without duplicate score writes
+    expect(scoreWriteSqls).toHaveLength(1);
+    expect(scoreWriteSqls[0]).toContain(
+      'WITH scores(id, heuristic_score, combined_score)',
+    );
+
+    expect(
+      db
+        .prepare(
+          'SELECT hidden, hidden_at, heuristic_score FROM articles WHERE id = ?',
+        )
+        .get('art-decayed-autohide'),
+    ).toEqual({
+      hidden: 0,
+      hidden_at: null,
+      heuristic_score: expect.any(Number),
+    });
+    expect(
+      (
+        db
+          .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+          .get('art-decayed-autohide') as { heuristic_score: number }
+      ).heuristic_score,
+    ).toBeGreaterThan(20);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM articles WHERE id LIKE 'art-decayed-bulk-%' AND hidden = 0 AND heuristic_score > 20",
+        )
+        .pluck()
+        .get(),
+    ).toBe(120);
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('art-manual-hide'),
+    ).toEqual({ hidden: 1 });
+  });
+
+  it('coordinates resumed-feed reconciliation with startup claim refunds, lease-expiry retry backoff, and per-feed cancellation', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      AI_PROCESS_LEASE_MS,
+      getJob,
+      getRetryDelayMs,
+      reclaimInterruptedProcessingJobs,
+      recoverAbandonedJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const { POST: batchPost } =
+      await import('../../../routes/api/feeds/batch/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    await configureAiProvider(now);
+
+    const prose =
+      'Detailed distributed consensus protocol analysis with sufficient length for crawl and AI enrichment.';
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('resume-fair-a', 'https://fair-a.example/rss', 'Fair Feed A', 0, 1, ?, ?),
+              ('resume-fair-b', 'https://fair-b.example/rss', 'Fair Feed B', 0, 1, ?, ?)`,
+    ).run(now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, saved, jev_score, jev_processed_at, ranking_refreshed_at, fetched_at, created_at, updated_at)
+       VALUES ('fair-art-a', 'resume-fair-a', 'https://fair-a.example/1', 'Consensus Paper A', ?, ?, 1, 0.75, ?, ?, ?, ?, ?),
+              ('fair-art-b', 'resume-fair-b', 'https://fair-b.example/1', 'Consensus Paper B', ?, ?, 1, 0.75, ?, ?, ?, ?, ?)`,
+    ).run(
+      prose,
+      `<p>${prose}</p>`,
+      now - 10_000,
+      now - 10_000,
+      now - 1_000,
+      now - 10_000,
+      now - 10_000,
+      prose,
+      `<p>${prose}</p>`,
+      now - 10_000,
+      now - 10_000,
+      now - 2_000,
+      now - 10_000,
+      now - 10_000,
+    );
+
+    const enableRes = await batchPost(
+      feedBatchEvent({
+        feedIds: ['resume-fair-a', 'resume-fair-b'],
+        action: 'enable',
+      }),
+    );
+    expect(enableRes.status).toBe(200);
+
+    const crawlA = db
+      .prepare(
+        "SELECT id FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'fair-art-a'",
+      )
+      .pluck()
+      .get() as string;
+    const aiB = db
+      .prepare(
+        "SELECT id FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'fair-art-b'",
+      )
+      .pluck()
+      .get() as string;
+
+    // Simulate interrupted final-attempt crawl on Feed A across restart -> refunded to queued (1/2)
+    db.prepare(
+      "UPDATE jobs SET status = 'processing', attempts = 2, max_attempts = 2, started_at = ? WHERE id = ?",
+    ).run(now + 100, crawlA);
+    expect(reclaimInterruptedProcessingJobs(now + 200)).toMatchObject({
+      jobsRequeued: 1,
+      jobsFailed: 0,
+    });
+    expect(getJob(crawlA)).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      maxAttempts: 2,
+      scheduledAt: now + 200,
+    });
+
+    // Simulate expired AI lease on Feed B -> requeued with exponential backoff
+    const leaseStartedAt = now + 300;
+    db.prepare(
+      "UPDATE jobs SET status = 'processing', attempts = 1, max_attempts = 3, started_at = ? WHERE id = ?",
+    ).run(leaseStartedAt, aiB);
+    const atExpiry = leaseStartedAt + AI_PROCESS_LEASE_MS;
+    expect(recoverAbandonedJobs(atExpiry)).toMatchObject({
+      jobsRequeued: 1,
+      jobsFailed: 0,
+    });
+    expect(getJob(aiB)).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      scheduledAt: atExpiry + getRetryDelayMs(1),
+    });
+
+    // Pausing Feed A cancels only Feed A's queued enrichment & refresh rows, preserving Feed B
+    const disableARes = await batchPost(
+      feedBatchEvent({ feedIds: ['resume-fair-a'], action: 'disable' }),
+    );
+    expect(disableARes.status).toBe(200);
+
+    expect(getJob(crawlA)).toBeNull();
+    expect(getJob(aiB)).toMatchObject({ status: 'queued', attempts: 1 });
+    const remainingRefreshes = db
+      .prepare(
+        'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id',
+      )
+      .all() as Array<{ article_id: string }>;
+    expect(remainingRefreshes).toEqual([{ article_id: 'fair-art-b' }]);
+  });
+
+  it('recomputes AI fallback combined_score on stale-score clear, guards tie lookups, and forwards explicit db handles', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const Database = (await import('better-sqlite3')).default;
+    const { registerDbFunctions } = await import('#lib/server/db/index.ts');
+
+    const standaloneDir = mkdtempSync(
+      join(tmpdir(), 'feed-me-maybe-resume-standalone-'),
+    );
+    const standalonePath = join(standaloneDir, 'standalone.db');
+    await testDb.db.backup(standalonePath);
+    const db = new Database(standalonePath);
+    registerDbFunctions(db);
+    try {
+      const { reconcileResumedFeeds } =
+        await import('#lib/server/feed/resume.ts');
+      const t0 = 1_700_000_000_000;
+      const feedbackTs = t0 + 10_000;
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+         VALUES ('fb-src', 'https://fb-src.example/rss', 'FB', 1, 0, ?, ?),
+                ('res-1', 'https://res-1.example/rss', 'Res 1', 1, 1, ?, ?)`,
+      ).run(t0, t0, t0, t0);
+
+      db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, summary, content, jev_score, jev_processed_at, ranking_refreshed_at, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES
+          ('fb-art', 'fb-src', 'https://fb-src.example/1', 'Feedback Source', 'Summary', 'Content', NULL, NULL, NULL, 50, NULL, ?, ?, ?),
+          ('stale-with-ai', 'res-1', 'https://res-1.example/1', 'Stale With AI', 'Readable summary text for AI processing.', '<p>Readable summary text for AI processing.</p>', 0.95, ?, ?, 60, 84, ?, ?, ?),
+          ('tie-fresh', 'res-1', 'https://res-1.example/2', 'Exact Tie Fresh', 'Readable summary text for AI processing.', '<p>Readable summary text for AI processing.</p>', 0.88, ?, ?, 50, 77, ?, ?, ?)`,
+      ).run(
+        t0,
+        t0,
+        t0,
+        t0,
+        t0,
+        t0,
+        t0,
+        t0,
+        feedbackTs,
+        feedbackTs,
+        feedbackTs,
+        feedbackTs,
+        feedbackTs,
+      );
+
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+          (id, article_id, summary, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
+         VALUES ('am-stale', 'stale-with-ai', 'AI Summary', 0.8, 0.7, 0.6, 'ready', ?, ?)`,
+      ).run(t0, t0);
+
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ranking_feedback_revision', '2', ?)
+         ON CONFLICT(key) DO UPDATE SET value = '2', updated_at = excluded.updated_at`,
+      ).run(feedbackTs);
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES ('ui-fb', 'fb-art', 'thumbs_up', ?, '{}')`,
+      ).run(feedbackTs);
+
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES ('jev-tie-ok', 'jev_process', 'completed', ?, ?, 1, 4, ?, ?)`,
+      ).run(
+        JSON.stringify({ articleId: 'tie-fresh', feedId: 'res-1' }),
+        JSON.stringify({
+          feedbackRevision: 2,
+          feedbackTimestamp: feedbackTs,
+        }),
+        feedbackTs,
+        feedbackTs,
+      );
+
+      const result = reconcileResumedFeeds(['res-1'], {
+        now: feedbackTs + 5_000,
+        db,
+      });
+
+      expect(result.staleScoresCleared).toBe(1);
+      const staleRow = db
+        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .get('stale-with-ai') as {
+        jev_score: number | null;
+        combined_score: number | null;
+      };
+      expect(staleRow.jev_score).toBeNull();
+      expect(staleRow.combined_score).toBeGreaterThan(0);
+
+      const tieRow = db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('tie-fresh') as { jev_score: number | null };
+      expect(tieRow.jev_score).toBe(0.88);
+    } finally {
+      db.close();
+      rmSync(standaloneDir, { recursive: true, force: true });
+    }
+  });
+
+  it('compares idx_jobs_article_lookup against partial idx_jobs_crawl_article_id across actual SQLite query plans', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const Database = (await import('better-sqlite3')).default;
+    const { registerDbFunctions } = await import('#lib/server/db/index.ts');
+
+    const planDir = mkdtempSync(join(tmpdir(), 'feed-me-maybe-qplan-compare-'));
+    const planPath = join(planDir, 'qplan.db');
+    await testDb.db.backup(planPath);
+    const db = new Database(planPath);
+    registerDbFunctions(db);
+
+    try {
+      const now = 1_700_500_000_000;
+      expect(
+        db
+          .prepare('SELECT name FROM schema_migrations WHERE version = 14')
+          .pluck()
+          .get(),
+      ).toBe('article_job_lookup_index');
+      expect(
+        db
+          .prepare('SELECT MAX(version) FROM schema_migrations')
+          .pluck()
+          .get() as number,
+      ).toBeGreaterThanOrEqual(15);
+
+      const initialJobIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+        )
+        .pluck()
+        .all() as string[];
+      expect(initialJobIndexes).toContain('idx_jobs_article_lookup');
+      expect(initialJobIndexes).not.toContain('idx_jobs_crawl_article_id');
+
+      db.transaction(() => {
+        db.prepare(
+          `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+           VALUES ('qp-feed', 'https://qp.example/rss', 'QP Feed', 1, 1, ?, ?)`,
+        ).run(now, now);
+        const insArt = db.prepare(
+          `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+           VALUES (?, 'qp-feed', ?, ?, ?, ?, ?)`,
+        );
+        const insJob = db.prepare(
+          `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+           VALUES (?, ?, ?, ?, 1, 3, ?, ?)`,
+        );
+        for (let i = 0; i < 400; i += 1) {
+          const artId = `qp-art-${i}`;
+          insArt.run(
+            artId,
+            `https://qp.example/${i}`,
+            `QP ${i}`,
+            now - i,
+            now,
+            now,
+          );
+          insJob.run(
+            `qp-crawl-${i}`,
+            'article_crawl',
+            i % 3 === 0 ? 'failed' : 'completed',
+            JSON.stringify({ articleId: artId, feedId: 'qp-feed' }),
+            now,
+            now,
+          );
+          insJob.run(
+            `qp-ai-${i}`,
+            'ai_process',
+            i % 4 === 0 ? 'failed' : 'completed',
+            JSON.stringify({ articleId: artId, feedId: 'qp-feed' }),
+            now,
+            now,
+          );
+          insJob.run(
+            `qp-jev-${i}`,
+            'jev_process',
+            'completed',
+            JSON.stringify({ articleId: artId, feedId: 'qp-feed' }),
+            now,
+            now,
+          );
+        }
+      })();
+
+      const explain = (sql: string, ...args: unknown[]): string[] =>
+        (
+          db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{
+            detail: string;
+          }>
+        ).map((row) => row.detail);
+
+      const ingesterBatchCrawlSql = `
+        SELECT je.value AS article_id
+        FROM json_each(?) je
+        WHERE EXISTS (
+          SELECT 1 FROM jobs j
+          WHERE j.type = 'article_crawl'
+            AND CASE WHEN json_valid(j.payload) = 1
+                     THEN json_extract(j.payload, '$.articleId') END = je.value
+        )
+      `;
+      const settleCrawlLiteralSql = `
+        SELECT 1 FROM jobs
+        WHERE type = 'article_crawl'
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+        LIMIT 1
+      `;
+      const settleCrawlParamSql = `
+        SELECT 1 FROM jobs
+        WHERE type = ?
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+        LIMIT 1
+      `;
+      const ingesterReconcileJevDeleteSql = `
+        DELETE FROM jobs
+        WHERE type = 'jev_process'
+          AND status != 'processing'
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+      `;
+      const resumeSubqueriesSql = `
+        SELECT a.id,
+               CASE WHEN EXISTS (
+                 SELECT 1 FROM jobs crawl
+                 WHERE crawl.type = 'article_crawl'
+                   AND CASE WHEN json_valid(crawl.payload) = 1
+                            THEN json_extract(crawl.payload, '$.articleId') END = +a.id
+               ) THEN 1 ELSE 0 END AS has_crawl,
+               CASE WHEN EXISTS (
+                 SELECT 1 FROM jobs ai
+                 WHERE ai.type = 'ai_process'
+                   AND ai.status IN ('queued', 'processing', 'failed')
+                   AND CASE WHEN json_valid(ai.payload) = 1
+                            THEN json_extract(ai.payload, '$.articleId') END = +a.id
+               ) THEN 1 ELSE 0 END AS has_ai,
+               CASE WHEN EXISTS (
+                 SELECT 1 FROM jobs jev_done
+                 WHERE jev_done.type = 'jev_process'
+                   AND jev_done.status = 'completed'
+                   AND CASE WHEN json_valid(jev_done.payload) = 1
+                            THEN json_extract(jev_done.payload, '$.articleId') END = +a.id
+               ) THEN 1 ELSE 0 END AS has_completed_jev,
+               CASE WHEN EXISTS (
+                 SELECT 1 FROM jobs jev_block
+                 WHERE jev_block.type = 'jev_process'
+                   AND CASE WHEN json_valid(jev_block.payload) = 1
+                            THEN json_extract(jev_block.payload, '$.articleId') END = +a.id
+                   AND (
+                     jev_block.status IN ('queued', 'processing')
+                     OR (
+                       jev_block.status = 'failed'
+                       AND (
+                         CASE WHEN json_valid(jev_block.payload) = 1
+                              THEN json_extract(jev_block.payload, '$.backfillRecovery') END = 1
+                         OR COALESCE(jev_block.completed_at, jev_block.created_at) > ?
+                       )
+                     )
+                   )
+               ) THEN 1 ELSE 0 END AS has_blocked_jev
+        FROM articles a
+        WHERE a.feed_id = ?
+      `;
+
+      // 1. Partial crawl index only (#240 initial candidate): non-covering heap fetches on crawl and settle, unindexed-by-articleId scans on ai_process and jev_process delete, and non-covering idx_jobs_jev_article_id on jev_done/jev_block
+      db.exec('DROP INDEX idx_jobs_article_lookup');
+      db.exec(`
+        CREATE INDEX idx_jobs_crawl_article_id
+        ON jobs(CASE WHEN json_valid(payload) = 1 THEN json_extract(payload, '$.articleId') END)
+        WHERE type = 'article_crawl'
+      `);
+      db.exec('ANALYZE');
+
+      const partialIngesterPlan = explain(
+        ingesterBatchCrawlSql,
+        JSON.stringify(['qp-art-1', 'qp-art-2']),
+      );
+      expect(partialIngesterPlan).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            'SEARCH j EXISTS USING INDEX idx_jobs_crawl_article_id',
+          ),
+        ]),
+      );
+      expect(
+        partialIngesterPlan.some((d) => d.includes('COVERING INDEX')),
+      ).toBe(false);
+
+      const partialLiteralSettlePlan = explain(
+        settleCrawlLiteralSql,
+        'qp-art-1',
+      );
+      expect(partialLiteralSettlePlan).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            'SEARCH jobs USING INDEX idx_jobs_crawl_article_id',
+          ),
+        ]),
+      );
+      expect(
+        partialLiteralSettlePlan.some((d) => d.includes('COVERING INDEX')),
+      ).toBe(false);
+
+      const partialParamSettlePlan = explain(
+        settleCrawlParamSql,
+        'article_crawl',
+        'qp-art-1',
+      );
+      expect(partialParamSettlePlan).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            'SEARCH jobs USING INDEX idx_jobs_crawl_article_id',
+          ),
+        ]),
+      );
+      expect(
+        partialParamSettlePlan.some((d) => d.includes('COVERING INDEX')),
+      ).toBe(false);
+
+      const partialJevDeletePlan = explain(
+        ingesterReconcileJevDeleteSql,
+        'qp-art-1',
+      );
+      expect(
+        partialJevDeletePlan.some((d) =>
+          d.includes('idx_jobs_crawl_article_id'),
+        ),
+      ).toBe(false);
+
+      const partialResumePlan = explain(
+        resumeSubqueriesSql,
+        now - 60_000,
+        'qp-feed',
+      );
+      expect(partialResumePlan.some((d) => d.includes('COVERING INDEX'))).toBe(
+        false,
+      );
+      expect(
+        partialResumePlan.some(
+          (d) =>
+            d.includes('SEARCH ai USING INDEX idx_jobs_status') ||
+            d.includes('SEARCH ai USING INDEX idx_jobs_feed_latest'),
+        ),
+      ).toBe(true);
+      expect(partialResumePlan).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            'SEARCH crawl USING INDEX idx_jobs_crawl_article_id',
+          ),
+          expect.stringContaining(
+            'SEARCH jev_done USING INDEX idx_jobs_jev_article_id',
+          ),
+        ]),
+      );
+
+      // 2. Both indexes present (pre- and post-ANALYZE): SQLite chooses idx_jobs_article_lookup over partial idx_jobs_crawl_article_id on every query
+      db.exec(`
+        CREATE INDEX idx_jobs_article_lookup
+        ON jobs(
+          type,
+          CASE WHEN json_valid(payload) = 1 THEN json_extract(payload, '$.articleId') END,
+          status
+        )
+      `);
+
+      for (const runAnalyze of [false, true]) {
+        if (runAnalyze) db.exec('ANALYZE');
+        for (const plan of [
+          explain(
+            ingesterBatchCrawlSql,
+            JSON.stringify(['qp-art-1', 'qp-art-2']),
+          ),
+          explain(settleCrawlLiteralSql, 'qp-art-1'),
+          explain(settleCrawlParamSql, 'article_crawl', 'qp-art-1'),
+          explain(resumeSubqueriesSql, now - 60_000, 'qp-feed'),
+        ]) {
+          expect(
+            plan.some((d) => d.includes('idx_jobs_crawl_article_id')),
+          ).toBe(false);
+          expect(
+            plan.some((d) =>
+              d.includes('USING COVERING INDEX idx_jobs_article_lookup'),
+            ),
+          ).toBe(true);
+        }
+        const bothDeletePlan = explain(
+          ingesterReconcileJevDeleteSql,
+          'qp-art-1',
+        );
+        expect(
+          bothDeletePlan.some((d) => d.includes('idx_jobs_article_lookup')),
+        ).toBe(true);
+      }
+
+      // 3. Sole chosen index idx_jobs_article_lookup (migration v14): covers ingester batch preload, settle (literal & bound), crawl, ai, jev_done, jev_block, and jev delete
+      db.exec('DROP INDEX idx_jobs_crawl_article_id');
+      db.exec('ANALYZE');
+
+      expect(
+        explain(
+          ingesterBatchCrawlSql,
+          JSON.stringify(['qp-art-1', 'qp-art-2']),
+        ),
+      ).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            'SEARCH j EXISTS USING COVERING INDEX idx_jobs_article_lookup',
+          ),
+        ]),
+      );
+      expect(explain(settleCrawlLiteralSql, 'qp-art-1')).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            'SEARCH jobs USING COVERING INDEX idx_jobs_article_lookup',
+          ),
+        ]),
+      );
+      expect(explain(settleCrawlParamSql, 'article_crawl', 'qp-art-1')).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            'SEARCH jobs USING COVERING INDEX idx_jobs_article_lookup',
+          ),
+        ]),
+      );
+      expect(explain(ingesterReconcileJevDeleteSql, 'qp-art-1')).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            'SEARCH jobs USING INDEX idx_jobs_article_lookup',
+          ),
+        ]),
+      );
+      expect(explain(resumeSubqueriesSql, now - 60_000, 'qp-feed')).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            'SEARCH crawl USING COVERING INDEX idx_jobs_article_lookup',
+          ),
+          expect.stringContaining(
+            'SEARCH ai USING COVERING INDEX idx_jobs_article_lookup',
+          ),
+          expect.stringContaining(
+            'SEARCH jev_done USING COVERING INDEX idx_jobs_article_lookup',
+          ),
+          expect.stringContaining(
+            'SEARCH jev_block USING INDEX idx_jobs_article_lookup',
+          ),
+        ]),
+      );
+    } finally {
+      db.close();
+      rmSync(planDir, { recursive: true, force: true });
+    }
   });
 });

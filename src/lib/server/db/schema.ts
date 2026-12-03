@@ -78,6 +78,7 @@ export const articles = sqliteTable(
     content: text('content').default(''),
     imageUrl: text('image_url').default(''),
     externalUrl: text('external_url').default(''),
+    commentsUrl: text('comments_url').default(''),
     categories: text('categories').default(''), // JSON array of category strings
     publishedAt: integer('published_at', { mode: 'timestamp' }),
     fetchedAt: integer('fetched_at', { mode: 'timestamp' }).notNull(),
@@ -147,6 +148,16 @@ export const articles = sqliteTable(
         .on(table.feedId, recoveryOrderExpr, sql`${table.id} DESC`)
         .where(
           sql`${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1`,
+        ),
+      index('idx_articles_recovery_uncleared_order')
+        .on(recoveryOrderExpr, sql`${table.id} DESC`)
+        .where(
+          sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
+        ),
+      index('idx_articles_feed_recovery_uncleared_order')
+        .on(table.feedId, recoveryOrderExpr, sql`${table.id} DESC`)
+        .where(
+          sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
         ),
     ];
   },
@@ -272,6 +283,11 @@ export const jobs = sqliteTable(
       index('idx_jobs_active_type_status')
         .on(table.type, table.status)
         .where(sql`${table.status} IN ('queued', 'processing')`),
+      index('idx_jobs_article_lookup').on(
+        table.type,
+        jobArticleIdExpr,
+        table.status,
+      ),
       index('idx_jobs_active_article_lookup')
         .on(table.type, jobArticleIdExpr, table.status, table.createdAt)
         .where(sql`${table.status} IN ('queued', 'processing')`),
@@ -317,13 +333,26 @@ export const userInteractions = sqliteTable(
     timestamp: integer('timestamp', { mode: 'timestamp' }).notNull(),
     metadata: text('metadata').default('{}'), // JSON for extra data
   },
-  (table) => [
-    index('idx_interactions_article').on(table.articleId),
-    index('idx_user_interactions_type_article').on(
-      table.interactionType,
-      table.articleId,
-    ),
-  ],
+  (table) => {
+    const visibilityTypePredicate = sql`(${table.interactionType} = 'hide' OR ${table.interactionType} = 'unhide' OR ${table.interactionType} = 'restore' OR ${table.interactionType} = 'unreject' OR ${table.interactionType} = 'boost')`;
+    const activeUndonePredicate = sql`CASE WHEN json_valid(${table.metadata}) = 1 AND (${table.metadata} ->> '$.undone_at') IS NOT NULL THEN (${table.metadata} ->> '$.undone_at') ELSE 0 END = 0`;
+    const manualHidePredicate = sql`(${table.interactionType} != 'hide' OR CASE WHEN json_valid(${table.metadata}) = 1 AND (${table.metadata} ->> '$.auto') IS NOT NULL THEN (${table.metadata} ->> '$.auto') ELSE 0 END = 0)`;
+    return [
+      index('idx_interactions_article').on(table.articleId),
+      index('idx_user_interactions_type_article').on(
+        table.interactionType,
+        table.articleId,
+      ),
+      index('idx_user_interactions_visibility_active')
+        .on(table.articleId, sql`${table.timestamp} DESC`)
+        .where(sql`${visibilityTypePredicate} AND ${activeUndonePredicate}`),
+      index('idx_user_interactions_visibility_manual')
+        .on(table.articleId, sql`${table.timestamp} DESC`)
+        .where(
+          sql`${visibilityTypePredicate} AND ${manualHidePredicate} AND ${activeUndonePredicate}`,
+        ),
+    ];
+  },
 );
 
 // ── User Preference Memory ──

@@ -574,19 +574,100 @@ describe('preference learning model', () => {
 
     expect(reconcileAutoHiddenArticles()).toBe(0);
     db.prepare(
+      "UPDATE articles SET heuristic_score = 15, combined_score = 15 WHERE id = 'auto-hidden-reconcile'",
+    ).run();
+    db.prepare(
       "DELETE FROM user_preference_memory WHERE id IN ('pref-reconcile', 'pref-reconcile-obit')",
     ).run();
+
+    const executedArticleUpdates: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'all' || prop === 'get') {
+            return (...args: unknown[]) => {
+              if (/\bUPDATE\s+articles\b/i.test(sql)) {
+                executedArticleUpdates.push(sql);
+              }
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
     expect(reconcileAutoHiddenArticles()).toBe(1);
+    prepareSpy.mockRestore();
+
+    // Standalone recovery folds hidden=0 and refreshed scores into a single UPDATE articles statement
+    expect(executedArticleUpdates).toHaveLength(1);
     expect(
       db
-        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .prepare(
+          'SELECT hidden, heuristic_score, combined_score FROM articles WHERE id = ?',
+        )
         .get('auto-hidden-reconcile'),
-    ).toEqual({ hidden: 0 });
+    ).toEqual({
+      hidden: 0,
+      heuristic_score: 50,
+      combined_score: expect.any(Number),
+    });
     expect(
       db
         .prepare('SELECT hidden FROM articles WHERE id = ?')
         .get('manual-hidden-reconcile'),
     ).toEqual({ hidden: 1 });
+
+    // Re-seed an auto-hidden item and verify skipScoreUpdate: true leaves score writes to the caller
+    db.prepare(
+      "UPDATE articles SET hidden = 1, heuristic_score = 19, combined_score = 19 WHERE id = 'auto-hidden-reconcile'",
+    ).run();
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'auto-hide-evt-2',
+      'auto-hidden-reconcile',
+      'hide',
+      now + 100,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    const skipUpdates: string[] = [];
+    const skipSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'all' || prop === 'get') {
+            return (...args: unknown[]) => {
+              if (/\bUPDATE\s+articles\b/i.test(sql)) {
+                skipUpdates.push(sql);
+              }
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    expect(reconcileAutoHiddenArticles({ skipScoreUpdate: true })).toBe(1);
+    skipSpy.mockRestore();
+
+    expect(skipUpdates).toHaveLength(1);
+    expect(skipUpdates[0]).not.toContain('heuristic_score');
+    expect(
+      db
+        .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+        .get('auto-hidden-reconcile'),
+    ).toEqual({ hidden: 0, heuristic_score: 19 });
   });
 
   it('retains active preference rows on partial reversals after multiple boosts', async () => {
@@ -845,5 +926,170 @@ describe('preference learning model', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('batches scoring and unread auto-hide exemptions in applyPreferenceModelToArticles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyPreferenceModelToArticles,
+      updatePreferenceMemoryFromInteraction,
+    } = await import('./preferences');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-batch-pref',
+      'https://example.com/batch-pref',
+      'Batch',
+      now,
+      now,
+    );
+
+    const insArt = db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, summary, categories, read, saved, hidden, thumbs_up, heuristic_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-batch-pref', ?, ?, 'Sponsored sweepstakes giveaway', '["sweepstakes_spam","casino_promo"]', ?, ?, ?, ?, 50, ?, ?, ?)`,
+    );
+
+    insArt.run(
+      'bp-train',
+      'https://example.com/bp-train',
+      'Sweepstakes Giveaway Promo',
+      0,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    for (let i = 0; i < 4; i += 1) {
+      updatePreferenceMemoryFromInteraction('bp-train', 'thumbs_down');
+    }
+
+    insArt.run(
+      'bp-unread',
+      'https://example.com/bp-unread',
+      'Sweepstakes Giveaway Alert',
+      0,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insArt.run(
+      'bp-read',
+      'https://example.com/bp-read',
+      'Sweepstakes Giveaway Read',
+      1,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insArt.run(
+      'bp-saved',
+      'https://example.com/bp-saved',
+      'Sweepstakes Giveaway Saved',
+      0,
+      1,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insArt.run(
+      'bp-upvoted',
+      'https://example.com/bp-upvoted',
+      'Sweepstakes Giveaway Upvoted',
+      0,
+      0,
+      0,
+      1,
+      now,
+      now,
+      now,
+    );
+    insArt.run(
+      'bp-restored-history',
+      'https://example.com/bp-restored-history',
+      'Sweepstakes Giveaway History Restored',
+      0,
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insArt.run(
+      'bp-already-hidden',
+      'https://example.com/bp-already-hidden',
+      'Sweepstakes Giveaway Already Hidden',
+      0,
+      0,
+      1,
+      0,
+      now,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO article_state_history
+        (id, operation_id, idempotency_key, article_id, action, before_state, after_state, created_at, undone_at)
+       VALUES ('ash-bp-1', 'op-bp-1', 'idem-bp-1', 'bp-restored-history', 'restore', '{}', '{}', ?, NULL)`,
+    ).run(now);
+
+    const hiddenIds = applyPreferenceModelToArticles(
+      [
+        'bp-unread',
+        'bp-read',
+        'bp-saved',
+        'bp-upvoted',
+        'bp-restored-history',
+        'bp-already-hidden',
+      ],
+      { db, now },
+    );
+
+    expect([...hiddenIds]).toEqual(['bp-unread']);
+
+    const states = db
+      .prepare(
+        `SELECT id, hidden, heuristic_score FROM articles
+         WHERE id IN ('bp-unread', 'bp-read', 'bp-saved', 'bp-upvoted', 'bp-restored-history', 'bp-already-hidden')
+         ORDER BY id`,
+      )
+      .all() as Array<{ id: string; hidden: number; heuristic_score: number }>;
+    const byId = new Map(states.map((row) => [row.id, row]));
+
+    expect(byId.get('bp-unread')?.hidden).toBe(1);
+    expect(byId.get('bp-unread')?.heuristic_score).toBeLessThan(40);
+    expect(byId.get('bp-read')?.hidden).toBe(0);
+    expect(byId.get('bp-read')?.heuristic_score).toBeLessThan(40);
+    expect(byId.get('bp-saved')?.hidden).toBe(0);
+    expect(byId.get('bp-upvoted')?.hidden).toBe(0);
+    expect(byId.get('bp-restored-history')?.hidden).toBe(0);
+    expect(byId.get('bp-already-hidden')?.hidden).toBe(1);
+
+    const autoHideInteractions = db
+      .prepare(
+        "SELECT article_id, metadata FROM user_interactions WHERE article_id LIKE 'bp-%' AND interaction_type = 'hide'",
+      )
+      .all() as Array<{ article_id: string; metadata: string }>;
+    expect(autoHideInteractions).toEqual([
+      {
+        article_id: 'bp-unread',
+        metadata: '{"auto":true,"reason":"preference_model"}',
+      },
+    ]);
   });
 });

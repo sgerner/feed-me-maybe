@@ -46,6 +46,11 @@
     disclosureMenu,
   } from '#lib/utils/disclosure-menu.ts';
   import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
+  import {
+    resolveArticleDiscussionUrl,
+    resolveArticlePrimaryExternalUrl,
+    resolveOverflowMenuDiscussionHeightAllowance,
+  } from '#lib/utils/article-links.ts';
   import { getContext, onMount, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { fade } from 'svelte/transition';
@@ -104,7 +109,14 @@
     validateStreamOrigin,
     type ReaderQueuePagination,
   } from '#lib/reader-queue.ts';
+  import PaginationControl from '#lib/components/PaginationControl.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
+  import {
+    createFocusGuard,
+    findArticleCardAnchor,
+    findElementById,
+    restorePaginationFocus,
+  } from '#lib/utils/focus.ts';
   import {
     isUnreadOnlyStream,
     shouldRemoveArticleFromStream,
@@ -119,6 +131,8 @@
   type Article = {
     id: string;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     summary?: string | null;
     title_highlight?: string | null;
@@ -375,7 +389,11 @@
     };
 
     if (mode === 'tab') {
-      window.open(article.url, '_blank', 'noopener,noreferrer');
+      window.open(
+        articleExternalHref(article),
+        '_blank',
+        'noopener,noreferrer',
+      );
       openingTimeout = setTimeout(() => {
         if (openingArticle?.id === article.id) {
           openingArticle = null;
@@ -467,6 +485,8 @@
   let removedFromPage = $state(0);
   let loadingMore = $state(false);
   let loadMoreError = $state(false);
+  let retryingLoadMore = $state(false);
+  let retryButtonEl = $state<HTMLButtonElement | null>(null);
   let hasMore = $state(false);
   let pendingLiveArticleIds = new SvelteSet<string>();
   let liveArticleFetchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -653,6 +673,7 @@
     page = initialPage;
     removedFromPage = 0;
     loadMoreError = false;
+    retryingLoadMore = false;
     if (snapshotAt !== lastSnapshotAt) {
       liveOnlyArticleIds.clear();
       lastSnapshotAt = snapshotAt;
@@ -984,6 +1005,13 @@
       void openArticle(focusedArticle, { forceTab: true });
       return true;
     }
+    if (e.key === 'c') {
+      const targetDiscussionHref = resolveArticleDiscussionUrl(focusedArticle);
+      if (!targetDiscussionHref) return false;
+      e.preventDefault();
+      window.open(targetDiscussionHref, '_blank', 'noopener,noreferrer');
+      return true;
+    }
     if (e.key === 'h' && !savedOnly) {
       e.preventDefault();
       void interact(focusedArticle.id, 'hide');
@@ -1013,7 +1041,10 @@
   }
 
   async function shareArticle(article: Article) {
-    await shareArticleLink(article, 'Link copied');
+    await shareArticleLink(
+      { title: article.title, url: articleExternalHref(article) },
+      'Link copied',
+    );
   }
 
   function currentStreamOrigin(): string {
@@ -1069,10 +1100,14 @@
     );
   }
 
+  function articleExternalHref(article: Article): string {
+    return resolveArticlePrimaryExternalUrl(article) || article.url;
+  }
+
   function articleHref(article: Article): string {
     const mode = articleMode(article);
     return mode === 'tab'
-      ? article.url
+      ? articleExternalHref(article)
       : buildReaderArticleHref(article.id, {
           mode,
           from: currentStreamOrigin(),
@@ -1246,6 +1281,7 @@
 
   function computeOverflowLayoutForDetails(
     details: HTMLDetailsElement,
+    article?: Article,
   ): OverflowMenuLayout {
     const summary = details.querySelector<HTMLElement>('summary');
     const menu = details.querySelector<HTMLElement>('[role="group"]');
@@ -1254,8 +1290,11 @@
       scrollContainerEl ??
       details.closest('main');
     const triggerRect = (summary ?? details).getBoundingClientRect();
-    const fallbackMenuHeight =
+    const baseFallbackMenuHeight =
       savedOnly || window.innerWidth >= 768 ? 106 : 154;
+    const fallbackMenuHeight =
+      baseFallbackMenuHeight +
+      (article ? resolveOverflowMenuDiscussionHeightAllowance(article) : 0);
     const measuredMenuHeight = menu
       ? Math.max(
           menu.scrollHeight + (menu.offsetHeight - menu.clientHeight),
@@ -1298,15 +1337,15 @@
 
   function prepareOverflowPointerDown(
     event: PointerEvent,
-    articleId: string,
+    article: Article,
   ): void {
     lastMenuPointerDownScrollTop = scrollContainerEl?.scrollTop ?? null;
     lastMenuPointerDownAt = performance.now();
     const details = event.currentTarget as HTMLDetailsElement | null;
     if (!details || details.open) return;
     applyOverflowMenuLayout(
-      articleId,
-      computeOverflowLayoutForDetails(details),
+      article.id,
+      computeOverflowLayoutForDetails(details, article),
     );
   }
 
@@ -1314,12 +1353,12 @@
     armOverflowFocusScrollGuard();
   }
 
-  function handleOverflowToggle(event: Event, articleId: string): void {
+  function handleOverflowToggle(event: Event, article: Article): void {
     const details = event.currentTarget as HTMLDetailsElement | null;
     if (!details) return;
 
     if (!details.open) {
-      clearClosedOverflowMenuState(articleId);
+      clearClosedOverflowMenuState(article.id);
       return;
     }
 
@@ -1336,10 +1375,10 @@
         }
       });
 
-    openOverflowArticleId = articleId;
+    openOverflowArticleId = article.id;
     applyOverflowMenuLayout(
-      articleId,
-      computeOverflowLayoutForDetails(details),
+      article.id,
+      computeOverflowLayoutForDetails(details, article),
     );
   }
 
@@ -1399,12 +1438,23 @@
     return false;
   }
 
-  async function loadMore() {
+  async function loadMore(
+    options: { manualRetry?: boolean; trigger?: HTMLElement | null } = {},
+  ) {
+    const { manualRetry = false, trigger = null } = options;
     if (loadingMore || !hasMore || Object.keys(pendingArticleIds).length > 0)
       return;
+    const focusGuard = manualRetry
+      ? createFocusGuard(trigger ?? retryButtonEl)
+      : null;
+    const requestPaginationKey = buildPaginationKey();
+    if (manualRetry) {
+      retryingLoadMore = true;
+    }
     loadingMore = true;
     loadMoreError = false;
     let advanced = false;
+    let firstNewItemId: string | null = null;
     try {
       const existingIds = articles.map((article: Article) => article.id);
       const url = buildArticlesUrl({
@@ -1416,8 +1466,10 @@
       const res = await fetch(url.toString(), {
         signal: AbortSignal.timeout(12_000),
       });
+      if (buildPaginationKey() !== requestPaginationKey) return;
       if (res.ok) {
         const data = await res.json();
+        if (buildPaginationKey() !== requestPaginationKey) return;
         if (data.articles.length === 0) {
           hasMore = false;
           writeReaderQueue();
@@ -1432,23 +1484,66 @@
               return true;
             },
           );
+          firstNewItemId = nextArticles[0]?.id ?? null;
           articles = [...articles, ...nextArticles];
           page += 1;
           advanced = true;
           if (data.articles.length < 25) hasMore = false;
           writeReaderQueue();
         }
+        loadingMore = false;
+        retryingLoadMore = false;
+        if (focusGuard) {
+          await tick();
+          restorePaginationFocus({
+            guard: focusGuard,
+            firstNewItemId,
+            lastItemId: articles[articles.length - 1]?.id ?? null,
+            resolveItemAnchor: (id) => findArticleCardAnchor(id),
+            paginationButton: () => retryButtonEl,
+            fallbackTarget: () => findElementById('main-content'),
+          });
+        }
       } else {
         console.error('Failed to load more articles', res.status);
         loadMoreError = true;
         await appendCachedFallbackArticles();
+        loadingMore = false;
+        retryingLoadMore = false;
+        if (focusGuard && buildPaginationKey() === requestPaginationKey) {
+          await tick();
+          restorePaginationFocus({
+            guard: focusGuard,
+            failed: true,
+            lastItemId: articles[articles.length - 1]?.id ?? null,
+            resolveItemAnchor: (id) => findArticleCardAnchor(id),
+            paginationButton: () => retryButtonEl,
+            fallbackTarget: () => findElementById('main-content'),
+          });
+        }
       }
     } catch (err) {
-      console.error(err);
-      loadMoreError = true;
-      await appendCachedFallbackArticles();
+      if (buildPaginationKey() === requestPaginationKey) {
+        console.error(err);
+        loadMoreError = true;
+        await appendCachedFallbackArticles();
+        loadingMore = false;
+        retryingLoadMore = false;
+        if (focusGuard && buildPaginationKey() === requestPaginationKey) {
+          await tick();
+          restorePaginationFocus({
+            guard: focusGuard,
+            failed: true,
+            lastItemId: articles[articles.length - 1]?.id ?? null,
+            resolveItemAnchor: (id) => findArticleCardAnchor(id),
+            paginationButton: () => retryButtonEl,
+            fallbackTarget: () => findElementById('main-content'),
+          });
+        }
+      }
     } finally {
       loadingMore = false;
+      retryingLoadMore = false;
       if (
         advanced &&
         !loadMoreError &&
@@ -2092,6 +2187,7 @@
       {@const overflowPlacement = overflowMenuPlacements[article.id] ?? 'up'}
       {@const overflowMaxHeight = overflowMenuMaxHeights[article.id] ?? null}
       {@const isOverflowOpen = openOverflowArticleId === article.id}
+      {@const discussionHref = resolveArticleDiscussionUrl(article)}
       <div
         class="article-card-wrapper relative overflow-x-clip md:rounded-sm"
         class:z-[35]={isOverflowOpen}
@@ -2432,6 +2528,35 @@
                     >
                   {/snippet}
                 </ToggleButton>
+                {#if discussionHref}
+                  <a
+                    href={discussionHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-card-action
+                    class="card-action-btn card-action-desktop no-underline"
+                    aria-label="Discuss {article.title}"
+                    title="Open discussion (c)"
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => e.stopPropagation()}
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                      /></svg
+                    >
+                    <span class="hidden md:inline">Discuss</span>
+                  </a>
+                {/if}
               </div>
               <div
                 role="presentation"
@@ -2508,10 +2633,9 @@
                 <details
                   class="relative"
                   data-article-overflow
-                  onpointerdown={(e) =>
-                    prepareOverflowPointerDown(e, article.id)}
+                  onpointerdown={(e) => prepareOverflowPointerDown(e, article)}
                   onfocusin={handleOverflowFocusIn}
-                  ontoggle={(e) => handleOverflowToggle(e, article.id)}
+                  ontoggle={(e) => handleOverflowToggle(e, article)}
                   use:disclosureMenu={{
                     groupSelector: '[data-article-overflow]',
                     onOpenChange: (open) => {
@@ -2580,6 +2704,35 @@
                         >
                         Hide
                       </button>
+                    {/if}
+                    {#if discussionHref}
+                      <a
+                        href={discussionHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="article-menu-item no-underline"
+                        aria-label="Open discussion for {article.title}"
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                        }}
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                          ><path
+                            d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                          /></svg
+                        >
+                        Open discussion
+                      </a>
                     {/if}
                     <button
                       type="button"
@@ -2678,10 +2831,22 @@
 {#if showInfiniteScroll}
   <div
     bind:this={sentinelEl}
-    class="flex h-32 items-center justify-center"
+    class="flex min-h-32 items-center justify-center"
     aria-busy={loadingMore}
   >
-    {#if loadingMore}
+    {#if loadMoreError || retryingLoadMore}
+      <PaginationControl
+        bind:buttonEl={retryButtonEl}
+        label="Retry"
+        busyLabel="Loading…"
+        busyAnnouncement="Loading more articles."
+        busy={loadingMore}
+        disabled={Object.keys(pendingArticleIds).length > 0}
+        error={loadMoreError ? 'Could not load more articles.' : ''}
+        onActivate={(button) =>
+          loadMore({ manualRetry: true, trigger: button })}
+      />
+    {:else if loadingMore}
       <div
         class="flex flex-col items-center gap-3 text-sm"
         style="color: var(--color-surface-300);"
@@ -2703,20 +2868,6 @@
           ></div>
           <span class="font-medium">Loading more articles...</span>
         </div>
-      </div>
-    {:else if loadMoreError}
-      <div class="flex flex-col items-center gap-3 text-center" role="status">
-        <p class="text-sm text-surface-300">Could not load more articles.</p>
-        <button
-          type="button"
-          class="btn preset-tonal px-4 py-2 text-xs font-semibold"
-          onclick={() => {
-            loadMoreError = false;
-            void loadMore();
-          }}
-        >
-          Retry
-        </button>
       </div>
     {:else if !hasMore && articles.length > 0}
       <p class="text-sm" style="color: var(--color-surface-400);" role="status">

@@ -4,9 +4,29 @@ export type FocusableElement = {
   closest?: (selector: string) => unknown;
   isConnected?: boolean;
   disabled?: boolean;
+  inert?: boolean;
   hidden?: boolean | string;
   tagName?: string;
   getAttribute?: (name: string) => string | null;
+  hasAttribute?: (name: string) => boolean;
+  setAttribute?: (name: string, value: string) => void;
+  removeAttribute?: (name: string) => void;
+  addEventListener?: (
+    type: string,
+    listener: () => void,
+    options?: boolean | AddEventListenerOptions,
+  ) => void;
+  removeEventListener?: (
+    type: string,
+    listener: () => void,
+    options?: boolean | EventListenerOptions,
+  ) => void;
+};
+
+export type FocusTarget = FocusableElement;
+
+export type FocusContainerLike = {
+  contains?: (other: Node | null) => boolean;
 };
 
 export type QueryableElement = FocusableElement & {
@@ -25,6 +45,8 @@ export type FocusTargetResolver =
   | null
   | undefined
   | (() => FocusableElement | null | undefined);
+
+export type FocusCandidate = FocusTargetResolver;
 
 export type FocusOrigin =
   unknown | (() => unknown) | ReadonlyArray<unknown | (() => unknown)>;
@@ -63,7 +85,31 @@ export type ClickGuardEventLike = {
   currentTarget?: unknown;
   preventDefault: () => void;
   stopPropagation?: () => void;
+  stopImmediatePropagation?: () => void;
 };
+
+export type KeydownGuardEventLike = {
+  key: string;
+  currentTarget?: unknown;
+  defaultPrevented?: boolean;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+  isComposing?: boolean;
+  preventDefault: () => void;
+  stopPropagation?: () => void;
+  stopImmediatePropagation?: () => void;
+};
+
+export type FocusHandoffOptions = FocusOptions & {
+  flush?: () => void | Promise<unknown>;
+  guard?: FocusGuard | null;
+  preserveWithin?: FocusOrigin | null;
+  doc?: FocusDocumentLike | null;
+};
+
+export type HandoffFocusOptions = FocusHandoffOptions;
 
 export interface FocusGuard {
   readonly hadFocus: boolean;
@@ -111,12 +157,16 @@ function isElementUnavailable(value: unknown): boolean {
   const node = value as {
     isConnected?: unknown;
     disabled?: unknown;
+    inert?: unknown;
     hidden?: unknown;
     getAttribute?: (name: string) => string | null;
     closest?: (selector: string) => unknown;
   };
   if (node.isConnected === false) return true;
   if (node.disabled === true || hasBooleanAttribute(node, 'disabled')) {
+    return true;
+  }
+  if (node.inert === true || hasBooleanAttribute(node, 'inert')) {
     return true;
   }
   if (
@@ -126,7 +176,10 @@ function isElementUnavailable(value: unknown): boolean {
   ) {
     return true;
   }
-  if (typeof node.closest === 'function' && Boolean(node.closest('[hidden]'))) {
+  if (
+    typeof node.closest === 'function' &&
+    Boolean(node.closest('[hidden]') || node.closest('[inert]'))
+  ) {
     return true;
   }
   return false;
@@ -136,6 +189,16 @@ function resolveTarget(target: FocusTargetResolver): FocusableElement | null {
   const candidate = typeof target === 'function' ? target() : target;
   if (!candidate || isElementUnavailable(candidate)) return null;
   return asFocusableElement(candidate);
+}
+
+export function isConnectedFocusable(
+  candidate: unknown,
+): candidate is FocusableElement {
+  return Boolean(
+    candidate &&
+    !isElementUnavailable(candidate) &&
+    asFocusableElement(candidate),
+  );
 }
 
 export function isAriaDisabled(target: unknown): boolean {
@@ -158,6 +221,46 @@ export function guardAriaDisabledClick(
   }
   event.preventDefault();
   event.stopPropagation?.();
+  event.stopImmediatePropagation?.();
+  return true;
+}
+
+export const guardAriaDisabled = guardAriaDisabledClick;
+
+const DEFAULT_ACTIVATION_KEYS: ReadonlyArray<string> = [
+  'Enter',
+  ' ',
+  'Spacebar',
+];
+
+export function isActivationKey(
+  event: Pick<
+    KeydownGuardEventLike,
+    'key' | 'altKey' | 'ctrlKey' | 'metaKey' | 'isComposing'
+  >,
+  keys: ReadonlyArray<string> = DEFAULT_ACTIVATION_KEYS,
+): boolean {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) {
+    return false;
+  }
+  return keys.includes(event.key);
+}
+
+export function guardAriaDisabledKeydown(
+  event: KeydownGuardEventLike,
+  inactive = false,
+  options: { keys?: ReadonlyArray<string> } = {},
+): boolean {
+  if (!inactive && !isAriaDisabled(event.currentTarget)) {
+    return false;
+  }
+  const keys = options.keys ?? DEFAULT_ACTIVATION_KEYS;
+  if (!isActivationKey(event, keys)) {
+    return false;
+  }
+  event.preventDefault();
+  event.stopPropagation?.();
+  event.stopImmediatePropagation?.();
   return true;
 }
 
@@ -265,12 +368,109 @@ export function isFocusWithin(
   return false;
 }
 
+const NATIVE_FORM_CONTROLS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA']);
+
+const temporaryTabIndexElements = new WeakSet<FocusableElement>();
+
+function hasAttributeCompat(el: FocusableElement, name: string): boolean {
+  if (typeof el.hasAttribute === 'function') {
+    return el.hasAttribute(name);
+  }
+  if (typeof el.getAttribute === 'function') {
+    return el.getAttribute(name) !== null;
+  }
+  return false;
+}
+
+function isDisabledFormControl(
+  el: FocusableElement,
+  upperTag: string,
+): boolean {
+  if (!NATIVE_FORM_CONTROLS.has(upperTag)) return false;
+  if (el.disabled === true) return true;
+  return hasAttributeCompat(el, 'disabled');
+}
+
+function isNativelyFocusableElement(
+  el: FocusableElement,
+  upperTag: string,
+): boolean {
+  if (NATIVE_FORM_CONTROLS.has(upperTag)) {
+    return !isDisabledFormControl(el, upperTag);
+  }
+  if (upperTag === 'SUMMARY' || upperTag === 'IFRAME') {
+    return true;
+  }
+  if (upperTag === 'A' || upperTag === 'AREA') {
+    if (
+      typeof el.hasAttribute !== 'function' &&
+      typeof el.getAttribute !== 'function'
+    ) {
+      return true;
+    }
+    return hasAttributeCompat(el, 'href');
+  }
+  if (typeof el.getAttribute === 'function') {
+    const contentEditable = el.getAttribute('contenteditable');
+    if (
+      contentEditable === '' ||
+      contentEditable === 'true' ||
+      contentEditable === 'plaintext-only'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function focusElement(
   target: FocusTargetResolver,
   options?: FocusOptions,
 ): boolean {
   const resolved = resolveTarget(target);
   if (!resolved) return false;
+  resolved.focus(options);
+  return true;
+}
+
+export function focusContentElement(
+  target: FocusTargetResolver,
+  options?: FocusOptions,
+): boolean {
+  const resolved = resolveTarget(target);
+  if (!resolved) return false;
+
+  const upperTag =
+    typeof resolved.tagName === 'string' ? resolved.tagName.toUpperCase() : '';
+  if (isDisabledFormControl(resolved, upperTag)) {
+    return false;
+  }
+
+  const hasAuthorTabIndex =
+    !temporaryTabIndexElements.has(resolved) &&
+    hasAttributeCompat(resolved, 'tabindex');
+
+  if (
+    !hasAuthorTabIndex &&
+    !isNativelyFocusableElement(resolved, upperTag) &&
+    !temporaryTabIndexElements.has(resolved)
+  ) {
+    temporaryTabIndexElements.add(resolved);
+    resolved.setAttribute?.('tabindex', '-1');
+    const cleanup = () => {
+      temporaryTabIndexElements.delete(resolved);
+      resolved.removeEventListener?.('blur', cleanup);
+      const currentTabIndex =
+        typeof resolved.getAttribute === 'function'
+          ? resolved.getAttribute('tabindex')
+          : '-1';
+      if (currentTabIndex === '-1') {
+        resolved.removeAttribute?.('tabindex');
+      }
+    };
+    resolved.addEventListener?.('blur', cleanup, { once: true });
+  }
+
   resolved.focus(options);
   return true;
 }
@@ -285,6 +485,80 @@ export function focusFirstAvailable(
     }
   }
   return false;
+}
+
+export function focusFirstConnected(
+  targets: ReadonlyArray<FocusTargetResolver>,
+  options: FocusOptions = { preventScroll: true },
+): FocusableElement | null {
+  for (const target of targets) {
+    const resolved = resolveTarget(target);
+    if (resolved) {
+      resolved.focus(options);
+      return resolved;
+    }
+  }
+  return null;
+}
+
+export async function handoffFocus(
+  targets: ReadonlyArray<FocusTargetResolver>,
+  options: FocusHandoffOptions = {},
+): Promise<FocusableElement | null> {
+  const { flush, guard, preserveWithin, doc, ...restFocusOptions } = options;
+  if (guard && !guard.hadFocus) {
+    return null;
+  }
+  const resolvedDoc = getDefaultDocument(doc);
+  if (flush) {
+    await flush();
+  } else {
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+  if (guard && !guard.shouldRestore()) {
+    return null;
+  }
+  if (
+    preserveWithin !== undefined &&
+    preserveWithin !== null &&
+    resolvedDoc &&
+    !isBodyOrMissingFocus(resolvedDoc.activeElement, resolvedDoc) &&
+    !isFocusWithin(preserveWithin, resolvedDoc)
+  ) {
+    return asFocusableElement(resolvedDoc.activeElement);
+  }
+  const focusOptions: FocusOptions =
+    Object.keys(restFocusOptions).length > 0
+      ? restFocusOptions
+      : { preventScroll: true };
+  return focusFirstConnected(targets, focusOptions);
+}
+
+export async function runWithFocusHandoff<T>(
+  action: () => T | Promise<T>,
+  targets: ReadonlyArray<FocusTargetResolver>,
+  options: FocusHandoffOptions = {},
+): Promise<T> {
+  const { guard, preserveWithin, doc, ...restOptions } = options;
+  const resolvedDoc = getDefaultDocument(doc);
+  const shouldHandoff =
+    (!guard || guard.hadFocus) &&
+    (preserveWithin === undefined ||
+      preserveWithin === null ||
+      !resolvedDoc ||
+      isBodyOrMissingFocus(resolvedDoc.activeElement, resolvedDoc) ||
+      isFocusWithin(preserveWithin, resolvedDoc));
+  const result = await action();
+  if (shouldHandoff) {
+    await handoffFocus(targets, {
+      ...restOptions,
+      guard,
+      preserveWithin,
+      doc: resolvedDoc,
+    });
+  }
+  return result;
 }
 
 function toTargetResolvers(

@@ -1,13 +1,26 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
+  import { tick } from 'svelte';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import FeedSubscriptionForm, {
     type FeedSubscriptionSuccessMeta,
   } from '#lib/components/FeedSubscriptionForm.svelte';
+  import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
-  import { openOpmlImportPicker } from '#lib/feeds.ts';
+  import {
+    openOpmlImportPicker,
+    reconcileOpmlOfflineCache,
+    type OpmlImportResult,
+  } from '#lib/feeds.ts';
+  import {
+    createFocusGuard,
+    findElementById,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+    runWithFocusHandoff,
+  } from '#lib/utils/focus.ts';
 
   type AddedOnboardingFeed = {
     id: string;
@@ -41,41 +54,74 @@
     }
     return seeded;
   }
-
   let step = $state(1);
   const totalSteps = 2;
-  let loading = $state(false);
+  let submittingFeed = $state(false);
+  let finishingSetup = $state(false);
   let importing = $state(false);
   let opmlError = $state('');
-  let feedImportStatus = $state('');
-  let feedImportStatusKind = $state<'success' | 'warning' | 'error' | 'info'>(
-    'info',
-  );
+  let feedImportResult = $state<OpmlImportResult | null>(null);
+  let feedImportErrorsOpen = $state(false);
   let setupError = $state('');
   let addedFeeds = $state<AddedOnboardingFeed[]>(
     seedAddedFeedsFromPageData(page.data.feeds),
   );
+  let importedFeedCount = $state(0);
+  let importOpmlButtonEl = $state<HTMLButtonElement | null>(null);
+  let continueButtonEl = $state<HTMLButtonElement | null>(null);
+  let skipButtonEl = $state<HTMLButtonElement | null>(null);
+  let backButtonEl = $state<HTMLButtonElement | null>(null);
+  let startReadingButtonEl = $state<HTMLButtonElement | null>(null);
+  let configureAiButtonEl = $state<HTMLButtonElement | null>(null);
 
-  const existingCategories = $derived.by<string[]>(() => {
+  const stepOneBusy = $derived(submittingFeed || importing);
+
+  const onboardingCategories = $derived.by<string[]>(() => {
     const base = Array.isArray(page.data.feedCategories)
       ? (page.data.feedCategories as string[])
       : [];
     const fromAdded = addedFeeds
       .map((feed) => feed.category || '')
       .filter((category) => category.length > 0);
-    return Array.from(new Set([...base, ...fromAdded]));
+    return Array.from(new Set([...base, ...fromAdded])).sort((left, right) =>
+      left.localeCompare(right),
+    );
   });
+  const hasAddedFeeds = $derived(
+    addedFeeds.length > 0 || importedFeedCount > 0,
+  );
 
-  function finishFeeds(preserveImportStatus = false) {
-    step = 2;
-    opmlError = '';
-    setupError = '';
-    if (!preserveImportStatus) feedImportStatus = '';
+  async function finishFeeds(preserveImportStatus = false) {
+    await runWithFocusHandoff(
+      () => {
+        step = 2;
+        opmlError = '';
+        setupError = '';
+        if (!preserveImportStatus) {
+          feedImportResult = null;
+          feedImportErrorsOpen = false;
+        }
+      },
+      [() => startReadingButtonEl, () => backButtonEl],
+      { flush: tick },
+    );
   }
 
-  function returnToFeedsStep() {
-    step = 1;
-    setupError = '';
+  async function returnToFeedsStep() {
+    if (finishingSetup) return;
+    await runWithFocusHandoff(
+      () => {
+        step = 1;
+        setupError = '';
+      },
+      [
+        () => findElementById('onboarding-feed-url'),
+        () => continueButtonEl,
+        () => importOpmlButtonEl,
+        () => skipButtonEl,
+      ],
+      { flush: tick },
+    );
   }
 
   function recordAddedFeeds(
@@ -119,6 +165,44 @@
     opmlError = '';
   }
 
+  function syncAddedFeedsFromServerRows(
+    serverFeeds: Array<Record<string, unknown>>,
+  ) {
+    const parsedServer = seedAddedFeedsFromPageData(serverFeeds);
+    if (parsedServer.length === 0) return;
+
+    const matchedServer = Array.from(
+      { length: parsedServer.length },
+      () => false,
+    );
+    const reconciled: AddedOnboardingFeed[] = [];
+
+    for (const existing of addedFeeds) {
+      const matchIndex = parsedServer.findIndex(
+        (candidate, idx) =>
+          !matchedServer[idx] &&
+          (candidate.id === existing.id ||
+            (Boolean(existing.url) &&
+              Boolean(candidate.url) &&
+              candidate.url === existing.url)),
+      );
+      if (matchIndex >= 0) {
+        matchedServer[matchIndex] = true;
+        reconciled.push(parsedServer[matchIndex]);
+      } else {
+        reconciled.push(existing);
+      }
+    }
+
+    for (let idx = 0; idx < parsedServer.length; idx += 1) {
+      if (!matchedServer[idx]) {
+        reconciled.push(parsedServer[idx]);
+      }
+    }
+
+    addedFeeds = reconciled;
+  }
+
   async function refreshAddedFeedsFromServer() {
     try {
       const response = await fetch('/api/feeds');
@@ -127,24 +211,28 @@
         feeds?: Array<Record<string, unknown>>;
       };
       if (Array.isArray(payload.feeds) && payload.feeds.length > 0) {
-        recordAddedFeeds(payload.feeds[0], {
-          feeds: payload.feeds,
-          addAnother: false,
-        });
+        syncAddedFeedsFromServerRows(payload.feeds);
       }
     } catch {
       // Keep client-side list if background refresh fails
     }
   }
-
   function importOpml() {
     openOpmlImportPicker({
-      isBusy: () => loading || importing,
+      isBusy: () => stepOneBusy,
       setBusy: (busy) => {
         importing = busy;
       },
+      trigger: () => importOpmlButtonEl,
+      fallbackFocus: [
+        () => startReadingButtonEl,
+        () => continueButtonEl,
+        () => findElementById('onboarding-feed-url'),
+      ],
       onStart: () => {
         opmlError = '';
+        feedImportResult = null;
+        feedImportErrorsOpen = false;
       },
       onHttpError: (message) => {
         opmlError = message || 'Failed to import OPML';
@@ -152,34 +240,35 @@
       onNetworkError: () => {
         opmlError = 'Connection error';
       },
-      onSuccess: async ({ imported: importedCount, errors: importErrors }) => {
-        if (importErrors.length > 0) {
-          const firstError = importErrors[0];
-          feedImportStatus =
-            importedCount > 0
-              ? `Imported ${importedCount} feed${importedCount === 1 ? '' : 's'}. ${importErrors.length} could not be imported: ${firstError}`
-              : `No feeds were imported. ${importErrors.length} could not be imported: ${firstError}`;
-          feedImportStatusKind = importedCount > 0 ? 'warning' : 'error';
-        } else if (importedCount > 0) {
-          feedImportStatus = `Imported ${importedCount} feed${importedCount === 1 ? '' : 's'}.`;
-          feedImportStatusKind = 'success';
-        } else {
-          feedImportStatus = 'No new feeds were imported.';
-          feedImportStatusKind = 'info';
-        }
+      onSuccess: async (result) => {
+        feedImportResult = result;
+        const changedCount = result.added + result.updated;
+        feedImportErrorsOpen = changedCount === 0 && result.errors.length > 0;
 
-        if (importedCount > 0) {
+        if (changedCount > 0 || result.imported > 0) {
+          importedFeedCount += Math.max(changedCount, result.imported);
+          await reconcileOpmlOfflineCache(
+            String(page.data.userId || 'admin'),
+            result,
+          );
           await refreshAddedFeedsFromServer();
-          finishFeeds(true);
+          await finishFeeds(true);
+        } else if (result.unchanged > 0) {
+          await refreshAddedFeedsFromServer();
         }
       },
     });
   }
 
-  async function finishSetup(destination: string) {
-    if (loading) return;
-    loading = true;
+  async function finishSetup(
+    destination: string,
+    trigger?: HTMLButtonElement | null,
+  ) {
+    if (finishingSetup) return;
+    const focusGuard = createFocusGuard(trigger ?? startReadingButtonEl);
+    finishingSetup = true;
     setupError = '';
+    let navigated = false;
 
     try {
       const response = await fetchWithCsrf('/api/settings', {
@@ -188,11 +277,20 @@
         body: JSON.stringify({ key: 'setup_complete', value: 'true' }),
       });
       if (!response.ok) throw new Error('Setup could not be saved');
+      navigated = true;
       await goto(destination, { refreshAll: true });
     } catch {
+      navigated = false;
       setupError = 'Could not finish setup. Please try again.';
     } finally {
-      loading = false;
+      finishingSetup = false;
+      if (!navigated && focusGuard.shouldRestore()) {
+        await tick();
+        focusGuard.retain([
+          () => startReadingButtonEl,
+          () => configureAiButtonEl,
+        ]);
+      }
     }
   }
 </script>
@@ -251,12 +349,12 @@
 
       <FeedSubscriptionForm
         idPrefix="onboarding-feed"
-        categories={existingCategories}
+        categories={onboardingCategories}
         submitLabel="Add feed"
         submittingLabel="Adding feed..."
         disabled={importing}
         onBusyChange={(busy) => {
-          loading = busy;
+          submittingFeed = busy;
         }}
         onSuccess={(feed, meta) => {
           recordAddedFeeds(feed, meta);
@@ -288,7 +386,7 @@
                   <p class="truncate font-medium text-surface-100">
                     {added.title}
                   </p>
-                  {#if added.url}
+                  {#if added.url && added.url !== added.title}
                     <p class="truncate text-[11px] text-surface-400">
                       {added.url}
                     </p>
@@ -311,47 +409,58 @@
         class="mt-5 flex flex-col gap-3 border-t border-white/10 pt-5 sm:flex-row sm:items-center sm:justify-between"
       >
         <button
+          bind:this={importOpmlButtonEl}
           type="button"
           class="action-btn min-h-11 px-4 py-2"
-          onclick={importOpml}
-          disabled={loading || importing}
+          aria-disabled={stepOneBusy}
+          aria-busy={importing}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, stepOneBusy)) return;
+            importOpml();
+          }}
+          onkeydown={(event) => guardAriaDisabledKeydown(event, stepOneBusy)}
           aria-describedby={opmlError ? 'opml-error' : undefined}
         >
           {#if importing}Importing...{:else}Import OPML{/if}
         </button>
-
-        {#if addedFeeds.length > 0}
+        {#if hasAddedFeeds}
           <button
+            bind:this={continueButtonEl}
             type="button"
             class="btn preset-filled-primary-500 min-h-11 px-5"
-            onclick={() => finishFeeds(true)}
-            disabled={loading || importing}
+            aria-disabled={stepOneBusy}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, stepOneBusy)) return;
+              void finishFeeds(Boolean(feedImportResult));
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, stepOneBusy)}
           >
-            Continue ({addedFeeds.length})
+            {addedFeeds.length > 0
+              ? `Continue (${addedFeeds.length})`
+              : 'Continue'}
           </button>
         {:else}
           <button
+            bind:this={skipButtonEl}
             type="button"
             class="min-h-11 px-2 py-2 text-sm text-surface-300 underline decoration-surface-500 underline-offset-4 hover:text-surface-100"
-            onclick={() => finishFeeds()}
-            disabled={loading || importing}
+            aria-disabled={stepOneBusy}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, stepOneBusy)) return;
+              void finishFeeds();
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, stepOneBusy)}
           >
             I'll add feeds later
           </button>
         {/if}
       </div>
-      {#if feedImportStatus}
-        <p
-          class="mt-3 text-sm {feedImportStatusKind === 'error'
-            ? 'text-error-300'
-            : 'text-surface-200'}"
-          role={feedImportStatusKind === 'warning' ||
-          feedImportStatusKind === 'error'
-            ? 'alert'
-            : 'status'}
-        >
-          {feedImportStatus}
-        </p>
+      {#if feedImportResult}
+        <OpmlImportSummary
+          result={feedImportResult}
+          bind:errorsOpen={feedImportErrorsOpen}
+          class="mt-3"
+        />
       {/if}
       {#if opmlError}
         <p id="opml-error" class="mt-3 text-sm text-error-300" role="alert">
@@ -390,43 +499,49 @@
         AI summaries and recommendations are optional. You can configure them in
         Settings.
       </p>
-      {#if feedImportStatus}
-        <p
-          class="mx-auto mt-4 max-w-lg text-sm {feedImportStatusKind === 'error'
-            ? 'text-error-300'
-            : 'text-surface-200'}"
-          role={feedImportStatusKind === 'warning' ||
-          feedImportStatusKind === 'error'
-            ? 'alert'
-            : 'status'}
-        >
-          {feedImportStatus}
-        </p>
+      {#if feedImportResult}
+        <OpmlImportSummary
+          result={feedImportResult}
+          bind:errorsOpen={feedImportErrorsOpen}
+          class="mx-auto mt-4 max-w-lg"
+        />
       {/if}
       <div
         class="mt-8 flex flex-col items-stretch justify-center gap-3 sm:flex-row sm:items-center"
       >
         <button
+          bind:this={backButtonEl}
           type="button"
-          onclick={returnToFeedsStep}
-          disabled={loading}
-          class="btn preset-tonal min-h-11 px-4"
+          aria-disabled={finishingSetup}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, finishingSetup)) return;
+            void returnToFeedsStep();
+          }}
+          onkeydown={(event) => guardAriaDisabledKeydown(event, finishingSetup)}
+          class="btn preset-tonal inline-flex min-h-11 items-center justify-center px-4"
         >
           Back
         </button>
         <SpinnerButton
+          bind:buttonEl={startReadingButtonEl}
+          id="onboarding-start-reading"
           type="button"
-          busy={loading}
-          disabled={loading}
+          busy={finishingSetup}
+          disabled={finishingSetup}
           label="Start reading"
           busyLabel="Opening your reader..."
-          onclick={() => finishSetup('/')}
+          onclick={(event) => finishSetup('/', event.currentTarget)}
           aria-describedby={setupError ? 'setup-error' : undefined}
         />
         <button
+          bind:this={configureAiButtonEl}
           type="button"
-          onclick={() => finishSetup('/settings/ai')}
-          disabled={loading}
+          aria-disabled={finishingSetup}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, finishingSetup)) return;
+            void finishSetup('/settings/ai', event.currentTarget);
+          }}
+          onkeydown={(event) => guardAriaDisabledKeydown(event, finishingSetup)}
           class="min-h-11 px-3 py-2 text-sm text-surface-300 underline decoration-surface-500 underline-offset-4 hover:text-surface-100"
           aria-describedby={setupError ? 'setup-error' : undefined}
         >

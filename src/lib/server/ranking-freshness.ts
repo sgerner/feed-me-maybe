@@ -30,8 +30,8 @@ function parseRevision(value: string | null | undefined): number {
   return Number.isSafeInteger(revision) && revision >= 0 ? revision : 0;
 }
 
-export function getRankingFeedbackRevision(): number {
-  const row = getDb()
+export function getRankingFeedbackRevision(db = getDb()): number {
+  const row = db
     .prepare('SELECT value FROM app_settings WHERE key = ?')
     .get(FEEDBACK_REVISION_SETTING) as { value: string | null } | undefined;
   return parseRevision(row?.value);
@@ -890,7 +890,7 @@ export function refreshRankingAfterGlobalProfileMutation(
             ...recentArticles.map((row) => row.id),
             ...savedArticles.map((row) => row.id),
           ],
-          { interactionsCleared },
+          { interactionsCleared, now, db },
         );
         const overridesJson = JSON.stringify(
           Object.fromEntries(personalizedScores),

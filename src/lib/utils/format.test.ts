@@ -2,18 +2,24 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { parseHTML } from 'linkedom';
-import { describe, expect, it } from 'vitest';
+import { marked } from 'marked';
+import { describe, expect, it, vi } from 'vitest';
 import {
   MAX_OPEN_TAG_DEPTH,
   countUserContentIds,
+  decodeHtmlEntities,
   extractArticleHeadings,
+  extractSameDocumentFragment,
   formatContent,
+  normalizeComparablePathname,
   normalizeFragmentHref,
   normalizeUserContentId,
+  parseSrcsetCandidates,
   renderContent,
   resolveReaderAnchorFocusTarget,
   restoresUserContentIds,
   sanitizeHtml,
+  serializeSrcsetCandidates,
   shouldToggleReaderOutline,
   stripHtmlToText,
 } from './format';
@@ -26,6 +32,49 @@ describe('formatContent', () => {
     expect(html).toContain(
       '<a href="https://example.com" target="_blank" rel="noopener noreferrer">link</a>',
     );
+  });
+
+  it('reuses a module-scoped marked.Renderer without per-call allocations while preserving link and GFM behavior', () => {
+    const parseSpy = vi.spyOn(marked, 'parse');
+    try {
+      const seenRenderers = new Set<unknown>();
+
+      const first = formatContent(
+        'See [section](#intro "Intro") and [Reddit](/r/sveltejs "Subreddit")\nline two',
+        'https://www.reddit.com',
+      );
+      const second = formatContent(
+        'Autolink https://example.org/docs and `inline` **markdown**',
+        'https://www.reddit.com',
+      );
+
+      expect(parseSpy).toHaveBeenCalledTimes(2);
+      for (const [, options] of parseSpy.mock.calls) {
+        expect(options).toMatchObject({
+          gfm: true,
+          breaks: true,
+          async: false,
+        });
+        seenRenderers.add((options as { renderer?: unknown })?.renderer);
+      }
+      expect(seenRenderers.size).toBe(1);
+
+      expect(first).toContain(
+        '<a href="#user-content-intro" title="Intro">section</a>',
+      );
+      expect(first).not.toContain('href="#user-content-intro" target="_blank"');
+      expect(first).toContain(
+        '<a href="https://www.reddit.com/r/sveltejs" title="Subreddit" target="_blank" rel="noopener noreferrer">Reddit</a>',
+      );
+      expect(first).toContain('<br />');
+      expect(second).toContain(
+        '<a href="https://example.org/docs" target="_blank" rel="noopener noreferrer">https://example.org/docs</a>',
+      );
+      expect(second).toContain('<code>inline</code>');
+      expect(second).toContain('<strong>markdown</strong>');
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 
   it('preserves literal HTML while normalizing links', () => {
@@ -58,6 +107,14 @@ describe('formatContent', () => {
     expect(html).toBe(
       '<p><a href="https://example.com" target="_blank" rel="noopener noreferrer">example</a></p>',
     );
+    expect(decodeHtmlEntities('Plain ASCII without ampersands')).toBe(
+      'Plain ASCII without ampersands',
+    );
+    expect(
+      decodeHtmlEntities(
+        '&ldquo;Smart&rdquo; &lsquo;quotes&rsquo; &ndash; &mdash; &hellip;',
+      ),
+    ).toBe('“Smart” ‘quotes’ – — …');
   });
 
   it('preserves table structure, prefixed header IDs, fragment links, details/summary, focusable pre, and image link aria-labels', () => {
@@ -78,6 +135,87 @@ describe('formatContent', () => {
     expect(html).not.toContain('href="#user-content-col-name" target="_blank"');
     expect(html).toContain('aria-label="Revenue chart"');
     expect(html).toContain('aria-label="https://example.com/raw"');
+    expect(html).toContain(
+      '<a href="https://example.com/chart" target="_blank" rel="noopener noreferrer" aria-label="Revenue chart" data-image-link="true">',
+    );
+    expect(html).toContain(
+      '<a href="https://example.com/raw" target="_blank" rel="noopener noreferrer" aria-label="https://example.com/raw" data-image-link="true">',
+    );
+  });
+
+  it('parses srcset candidates consistently and marks only standalone web image anchors with data-image-link', () => {
+    const candidates = parseSrcsetCandidates(
+      'javascript:alert(1) 1x, /img/small.webp 400w,//cdn.example.com/large.webp 1200w, data:image/gif;base64,AAAA 2x, /img/retina.webp 2x',
+      (raw) => {
+        if (!raw) return undefined;
+        if (raw.startsWith('//')) return `https:${raw}`;
+        try {
+          return new URL(raw, 'https://example.com/posts/1').href;
+        } catch {
+          return raw;
+        }
+      },
+    );
+
+    expect(candidates).toEqual([
+      {
+        url: 'https://example.com/img/small.webp',
+        descriptor: '400w',
+        width: 400,
+      },
+      {
+        url: 'https://cdn.example.com/large.webp',
+        descriptor: '1200w',
+        width: 1200,
+      },
+      {
+        url: 'https://example.com/img/retina.webp',
+        descriptor: '2x',
+        density: 2,
+      },
+    ]);
+
+    expect(
+      serializeSrcsetCandidates(
+        'javascript:alert(1) 1x, https://example.com/a.webp 400w, https://example.com/b.webp 2x',
+      ),
+    ).toBe('https://example.com/a.webp 400w, https://example.com/b.webp 2x');
+
+    const mixedHtml = [
+      '<a href="https://example.com/full.jpg" aria-label="Author label"><picture><source srcset="/img/pic.webp 800w" type="image/webp"><img src="/img/pic.jpg" alt="Pic"></picture></a>',
+      '<a href="https://example.com/article" data-image-link="true"><img src="/img/icon.png" alt=""> Read article</a>',
+      '<a href="#section-1"><img src="/img/jump.png" alt="Jump"></a>',
+      '<a href="mailto:test@example.com"><img src="/img/mail.png" alt="Email"></a>',
+      '<a href="https://example.com/broken"><img src="javascript:alert(1)" alt="Broken"></a>',
+      '<a name="fig-1" data-image-link="true"><img src="/img/fig-1.png" alt="Figure 1"></a>',
+      '<a href="https://example.com/text" data-image-link="true">Plain link</a>',
+    ].join('');
+
+    const once = sanitizeHtml(mixedHtml, 'https://example.com/blog/');
+    const twice = renderContent(once, 'https://example.com/blog/');
+
+    expect(once).toBe(twice);
+    expect(once).toContain(
+      '<a href="https://example.com/full.jpg" aria-label="Author label" target="_blank" rel="noopener noreferrer" data-image-link="true">',
+    );
+    expect(once).not.toContain(
+      'href="https://example.com/article" target="_blank" rel="noopener noreferrer" data-image-link',
+    );
+    expect(once).not.toContain(
+      'href="#user-content-section-1" aria-label="Jump" data-image-link',
+    );
+    expect(once).not.toContain(
+      'mailto:test@example.com" target="_blank" rel="noopener noreferrer" aria-label="Email" data-image-link',
+    );
+    expect(once).not.toContain(
+      'href="https://example.com/broken" target="_blank" rel="noopener noreferrer" aria-label="Broken" data-image-link',
+    );
+    expect(once).toContain(
+      '<a id="user-content-fig-1"><img src="https://example.com/img/fig-1.png" alt="Figure 1" /></a>',
+    );
+    expect(once).toContain(
+      '<a href="https://example.com/text" target="_blank" rel="noopener noreferrer">Plain link</a>',
+    );
   });
 
   it('prefixes safe footnote IDs idempotently across elements and rewrites #fragment links without target="_blank"', () => {
@@ -279,6 +417,196 @@ describe('formatContent', () => {
 
     const md = formatContent('[Post](post/2)', 'https://example.com/blog/');
     expect(md).toContain('href="https://example.com/blog/post/2"');
+  });
+
+  it('normalizes relative and absolute same-article #fragment links against baseUrl without target="_blank"', () => {
+    const baseUrl = 'https://publisher.example.com/essays/deep-dive';
+
+    expect(extractSameDocumentFragment('/essays/deep-dive#fn2', baseUrl)).toBe(
+      'fn2',
+    );
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/essays/deep-dive#fn2',
+        `${baseUrl}#intro`,
+      ),
+    ).toBe('fn2');
+    expect(
+      extractSameDocumentFragment(
+        '//publisher.example.com/essays/deep-dive#fn%3A2',
+        baseUrl,
+      ),
+    ).toBe('fn%3A2');
+    expect(
+      extractSameDocumentFragment('/essays/other-essay#fn2', baseUrl),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment('/essays/deep-dive?page=2#fn2', baseUrl),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment(
+        'https://other.example.com/essays/deep-dive#fn2',
+        baseUrl,
+      ),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/essays/deep-dive',
+        baseUrl,
+      ),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment('javascript:alert(1)#fn2', 'about:blank'),
+    ).toBeNull();
+
+    expect(normalizeFragmentHref('/essays/deep-dive#fn2', baseUrl)).toBe(
+      '#user-content-fn2',
+    );
+    expect(
+      normalizeFragmentHref(
+        'https://publisher.example.com/essays/deep-dive#user-content-fn2',
+        baseUrl,
+      ),
+    ).toBe('#user-content-fn2');
+
+    const html = renderContent(
+      [
+        '<p>Citations <sup id="fnref2"><a href="/essays/deep-dive#fn2">[2]</a></sup> and <a href="https://publisher.example.com/essays/deep-dive#fn3">[3]</a>.</p>',
+        '<p>External <a href="/essays/other#fn2">other path</a>, <a href="/essays/deep-dive?view=print#fn2">other query</a>, <a href="https://elsewhere.example.org/essays/deep-dive#fn2">other origin</a>, <a href="https://publisher.example.com/essays/deep-dive">canonical self</a>.</p>',
+        '<ol><li id="fn2">Second <a href="https://publisher.example.com/essays/deep-dive#fnref2">↩</a></li><li id="fn3">Third</li></ol>',
+      ].join(''),
+      baseUrl,
+    );
+
+    expect(html).toContain('<a href="#user-content-fn2">[2]</a>');
+    expect(html).toContain('<a href="#user-content-fn3">[3]</a>');
+    expect(html).toContain('<a href="#user-content-fnref2">↩</a>');
+    expect(html).not.toContain('href="#user-content-fn2" target="_blank"');
+    expect(html).toContain(
+      '<a href="https://publisher.example.com/essays/other#fn2" target="_blank" rel="noopener noreferrer">other path</a>',
+    );
+    expect(html).toContain(
+      '<a href="https://publisher.example.com/essays/deep-dive?view=print#fn2" target="_blank" rel="noopener noreferrer">other query</a>',
+    );
+    expect(html).toContain(
+      '<a href="https://elsewhere.example.org/essays/deep-dive#fn2" target="_blank" rel="noopener noreferrer">other origin</a>',
+    );
+    expect(html).toContain(
+      '<a href="https://publisher.example.com/essays/deep-dive" target="_blank" rel="noopener noreferrer">canonical self</a>',
+    );
+
+    const md = formatContent(
+      'See [fn2](/essays/deep-dive#fn2), [fn3](https://publisher.example.com/essays/deep-dive#fn3), and [other](/essays/other#fn2).',
+      baseUrl,
+    );
+    expect(md).toContain('<a href="#user-content-fn2">fn2</a>');
+    expect(md).toContain('<a href="#user-content-fn3">fn3</a>');
+    expect(md).toContain(
+      '<a href="https://publisher.example.com/essays/other#fn2" target="_blank" rel="noopener noreferrer">other</a>',
+    );
+  });
+
+  it('matches canonical scheme, www, trailing slash, tracking params, and archive alternateSameDocUrl without treating %2F as /', () => {
+    const baseUrl =
+      'https://publisher.example.com/essays/deep-dive/?utm_source=rss&utm_medium=feed';
+
+    expect(
+      extractSameDocumentFragment(
+        'http://www.publisher.example.com/essays/deep-dive#fn1',
+        baseUrl,
+      ),
+    ).toBe('fn1');
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/essays/deep-dive?fbclid=abc123&ref=rss#fn1',
+        baseUrl,
+      ),
+    ).toBe('fn1');
+
+    // Non-delimiter percent encodings (e.g. UTF-8 characters) normalize across forms
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/essays/caf%C3%A9#fn1',
+        'https://publisher.example.com/essays/café',
+      ),
+    ).toBe('fn1');
+
+    // Encoded path delimiters (%2F / %2f) must NEVER be treated as raw '/' or collide with %252F
+    expect(normalizeComparablePathname('/posts/a%2Fb/')).toBe('/posts/a%2Fb');
+    expect(normalizeComparablePathname('/posts/a%2fb')).toBe('/posts/a%2Fb');
+    expect(normalizeComparablePathname('/posts/a%252Fb')).toBe(
+      '/posts/a%252Fb',
+    );
+    expect(normalizeComparablePathname('/posts/a/b')).toBe('/posts/a/b');
+    expect(normalizeComparablePathname('/%2F')).toBe('/%2F');
+    expect(normalizeComparablePathname('//')).toBe('/');
+    expect(normalizeComparablePathname('/posts/notes%2F')).toBe(
+      '/posts/notes%2F',
+    );
+    expect(normalizeComparablePathname('/posts/notes/')).toBe('/posts/notes');
+
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/posts/a%2Fb#fn1',
+        'https://publisher.example.com/posts/a/b',
+      ),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/posts/a%252Fb#fn1',
+        'https://publisher.example.com/posts/a%2Fb',
+      ),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/posts/a/b#fn1',
+        'https://publisher.example.com/posts/a%2Fb',
+      ),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/posts/notes%2F#fn1',
+        'https://publisher.example.com/posts/notes/',
+      ),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/posts/notes%2F#fn1',
+        'https://publisher.example.com/posts/notes',
+      ),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/posts/a%2fb#fn1',
+        'https://publisher.example.com/posts/a%2Fb',
+      ),
+    ).toBe('fn1');
+
+    // Archive snapshots: explicit archive self-links match alternateSameDocUrl,
+    // while relative links resolve against canonical baseUrl rather than archive root.
+    const archiveUrl = 'https://archive.is/abc12';
+    const canonicalArticleUrl =
+      'https://publisher.example.com/essays/deep-dive';
+    expect(
+      normalizeFragmentHref(
+        'https://archive.is/abc12#fn4',
+        canonicalArticleUrl,
+        archiveUrl,
+      ),
+    ).toBe('#user-content-fn4');
+    expect(
+      normalizeFragmentHref('/abc12#fn4', canonicalArticleUrl, archiveUrl),
+    ).toBeUndefined();
+
+    const rendered = renderContent(
+      '<p><a href="https://archive.is/abc12#fn4">[4]</a> <a href="https://publisher.example.com/essays%2Fdeep-dive#fn4">encoded</a></p>',
+      canonicalArticleUrl,
+      archiveUrl,
+    );
+    expect(rendered).toContain('<a href="#user-content-fn4">[4]</a>');
+    expect(rendered).toContain(
+      '<a href="https://publisher.example.com/essays%2Fdeep-dive#fn4" target="_blank" rel="noopener noreferrer">encoded</a>',
+    );
   });
 
   it('strips closed and repeated unclosed DOCTYPE declarations in bounded linear time', () => {
@@ -652,5 +980,22 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     );
     expect(parentBlockResolved?.tagName).toBe('P');
     expect(parentBlockResolved?.getAttribute('tabindex')).toBe('-1');
+
+    const { document: imageAnchorDoc } = parseHTML(
+      '<div id="reader"><figure><a id="user-content-fig-1"><img src="https://cdn.example/fig.png" alt="Figure 1"></a></figure></div>',
+    );
+    const imageAnchor = imageAnchorDoc.getElementById('user-content-fig-1')!;
+    // Chromium reports HTMLAnchorElement.tabIndex === 0 even without href,
+    // while still refusing focus() unless tabindex="-1" is explicitly set.
+    Object.defineProperty(imageAnchor, 'tabIndex', {
+      configurable: true,
+      get: () => 0,
+    });
+    const imageAnchorResolved = resolveReaderAnchorFocusTarget(
+      imageAnchor,
+      imageAnchorDoc.getElementById('reader'),
+    );
+    expect(imageAnchorResolved).toBe(imageAnchor);
+    expect(imageAnchorResolved?.getAttribute('tabindex')).toBe('-1');
   });
 });

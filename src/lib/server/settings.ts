@@ -106,7 +106,7 @@ export function applySettingsMutation(
          FROM user_preference_memory`,
       ).run(now);
       db.prepare('DELETE FROM user_preference_memory').run();
-      reconcileAutoHiddenArticles();
+      reconcileAutoHiddenArticles({ now, db, skipScoreUpdate: true });
       db.prepare('DELETE FROM user_interactions').run();
       refreshRankingAfterGlobalProfileMutation({ interactionsCleared: true });
     }).immediate();
@@ -131,7 +131,7 @@ export function applySettingsMutation(
         .prepare('DELETE FROM user_preference_memory WHERE id = ?')
         .run(prefId);
       if (deleted.changes > 0) {
-        reconcileAutoHiddenArticles();
+        reconcileAutoHiddenArticles({ now, db, skipScoreUpdate: true });
         refreshRankingAfterGlobalProfileMutation();
       }
     }).immediate();
