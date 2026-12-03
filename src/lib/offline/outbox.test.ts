@@ -1086,6 +1086,183 @@ describe('offline mutation outbox', () => {
     }
   });
 
+  it('replays submitArticleOpenIntent fallback opens through a 409 conflict while preserving hide_on_open retry provenance across server recovery and offline cache', async () => {
+    const { submitArticleOpenIntent } =
+      await import('#lib/client/open-article.ts');
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, listRecoveryArticles } =
+      await import('#lib/server/article-state.ts');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+    const { GET: getOfflineBootstrap } =
+      await import('../../routes/api/offline/articles/+server');
+
+    const testDb = createTestDb('feed-me-maybe-outbox-open-conflict-prov-');
+    try {
+      const db = getDb();
+      const baseTime = Date.now();
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-conflict-open',
+        'https://example.com/conflict-feed.xml',
+        'Conflict Open Feed',
+        baseTime - 30_000,
+        baseTime - 30_000,
+      );
+      db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, author, categories, fetched_at, created_at, updated_at)
+         VALUES ('conflict-open-1', 'feed-conflict-open', 'https://example.com/conflict-open-1', 'Conflict Open Story', 'Conflict Provenance Author', '["systems"]', ?, ?, ?)`,
+      ).run(baseTime - 20_000, baseTime - 20_000, baseTime - 20_000);
+
+      // Online external-tab open drops mid-flight (502) and falls back to offline outbox with captured hideOnOpen=true
+      const fallbackOutcome = await submitArticleOpenIntent({
+        scope: 'test-user',
+        article: {
+          id: 'conflict-open-1',
+          url: 'https://example.com/conflict-open-1',
+          title: 'Conflict Open Story',
+          feed_id: 'feed-conflict-open',
+          feed_title: 'Conflict Open Feed',
+          read: false,
+          saved: false,
+          hidden: false,
+        },
+        hideOnOpen: true,
+        queuedAt: baseTime - 10_000,
+        isOnline: true,
+        fetchImpl: async () => new Response('Bad gateway', { status: 502 }),
+      });
+      expect(fallbackOutcome.mode).toBe('queued');
+
+      // Server receives an intervening read -> unread edit (creating a 409 conflict) and flips hide_on_open to 'false'
+      applyArticleState({
+        articleIds: ['conflict-open-1'],
+        action: 'read',
+      });
+      applyArticleState({
+        articleIds: ['conflict-open-1'],
+        action: 'unread',
+      });
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
+      ).run(baseTime - 2_000);
+
+      const fetchImpl: typeof fetch = async (input, init) => {
+        const urlStr = String(input);
+        if (urlStr === '/api/interactions') {
+          return postInteractions({
+            request: new Request('http://localhost/api/interactions', init),
+            locals: { sessionId: 'sess-conflict-open', userId: 'test-user' },
+          } as never);
+        }
+        if (urlStr.startsWith('/api/offline/articles')) {
+          return getOfflineBootstrap({
+            url: new URL(urlStr, 'http://localhost'),
+            locals: { sessionId: 'sess-conflict-open', userId: 'test-user' },
+          } as never);
+        }
+        return Response.json({ articles: [], savedArticles: [] });
+      };
+
+      const firstReplay = await replayOfflineMutations('test-user', {
+        fetchImpl,
+        now: baseTime,
+      });
+      expect(firstReplay).toMatchObject({
+        state: 'blocked',
+        synced: 0,
+        conflicts: 1,
+        remaining: 1,
+      });
+      const [conflictedMutation] = await getOfflineMutations('test-user');
+      expect(conflictedMutation).toMatchObject({
+        articleId: 'conflict-open-1',
+        type: 'open',
+        state: 'conflict',
+        blockedStatus: 409,
+        hideOnOpen: true,
+        idempotencyKey: fallbackOutcome.idempotencyKey,
+      });
+
+      const retried = await retryBlockedOfflineMutations('test-user', {
+        fetchImpl,
+        now: baseTime + 5_000,
+      });
+      expect(retried).toMatchObject({
+        state: 'idle',
+        synced: 1,
+        conflicts: 0,
+        remaining: 0,
+      });
+
+      expect(getArticleState('conflict-open-1')).toMatchObject({
+        read: true,
+        hidden: true,
+      });
+
+      // Server preserves hide_on_open auto-hide provenance (excluded from actionable default recovery, included under reason='hide_on_open')
+      expect(
+        listRecoveryArticles({ reason: 'actionable' }).articles.map(
+          (a) => a.id,
+        ),
+      ).not.toContain('conflict-open-1');
+      const openHiddenRecovery = listRecoveryArticles({
+        reason: 'hide_on_open',
+      });
+      expect(
+        openHiddenRecovery.articles.find((a) => a.id === 'conflict-open-1'),
+      ).toMatchObject({
+        id: 'conflict-open-1',
+        hideReason: 'hide_on_open',
+      });
+
+      // Refreshed IndexedDB snapshot also preserves hide_reason: 'hide_on_open'
+      const cachedRecovery = await getCachedArticles('test-user');
+      expect(
+        cachedRecovery.find((a) => a.id === 'conflict-open-1'),
+      ).toMatchObject({
+        id: 'conflict-open-1',
+        read: true,
+        hidden: true,
+        hide_reason: 'hide_on_open',
+      });
+
+      // Cross-channel online retry with the original idempotencyKey hits existingMutation (idempotent: true) and keeps evidence_count at 1
+      const crossChannelDuplicate = await postInteractions({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Idempotency-Key': fallbackOutcome.idempotencyKey,
+          },
+          body: JSON.stringify({
+            articleId: 'conflict-open-1',
+            type: 'open',
+            idempotencyKey: fallbackOutcome.idempotencyKey,
+            hideOnOpen: true,
+          }),
+        }),
+        locals: { sessionId: 'sess-conflict-open', userId: 'test-user' },
+      } as never);
+      expect(crossChannelDuplicate.status).toBe(200);
+      expect(await crossChannelDuplicate.json()).toMatchObject({
+        idempotent: true,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT polarity, evidence_count FROM user_preference_memory WHERE label = 'author:conflict_provenance_author'",
+          )
+          .all(),
+      ).toEqual([{ polarity: 'positive', evidence_count: 1 }]);
+    } finally {
+      testDb.cleanup();
+    }
+  });
+
   it('advances queuedAt on conflict retries (rotating non-open keys while keeping open keys stable) and preserves queuedAt on HTTP 401 and 404 blocked records', () => {
     const unauthorized = mutation(1, 'article-1', 'save', {
       state: 'blocked',
