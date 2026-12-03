@@ -25,10 +25,7 @@ import {
   normalizeRedditUrl,
   fetchRedditSource,
 } from '#lib/server/sources/reddit.ts';
-import {
-  applyPreferenceModelToArticle,
-  updateHeuristicScore,
-} from '#lib/server/preferences.ts';
+import * as preferencesMod from '#lib/server/preferences.ts';
 import {
   coerceText,
   parseJsonTextArray,
@@ -40,9 +37,9 @@ import { broadcast } from '#lib/server/realtime.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import {
-  enqueueAiProcess,
-  enqueueArticleCrawl,
-  enqueueJevProcess,
+  enqueueAiProcessBatch,
+  enqueueArticleCrawlBatch,
+  enqueueJevProcessBatch,
 } from '#lib/server/feed/job-queue.ts';
 import {
   normalizeFeedUrl,
@@ -88,41 +85,54 @@ function isFetchLogStillActive(
   feedId: string,
   logId: string,
   expectedUrl?: string,
+  includeFetchFullText = false,
 ):
-  { active: true } | { active: false; disabled: boolean; feedExists: boolean } {
-  const currentFeed = db
-    .prepare('SELECT url, enabled FROM feeds WHERE id = ?')
-    .get(feedId) as { url: string; enabled: number | null } | undefined;
-  if (!currentFeed) {
+  | { active: true; fetchFullText: boolean }
+  | { active: false; disabled: boolean; feedExists: boolean } {
+  const row = db
+    .prepare(
+      `
+        SELECT f.url,
+               f.enabled,
+               ${includeFetchFullText ? 'f.fetch_full_text' : '0'} AS fetch_full_text,
+               l.status AS log_status,
+               CASE
+                 WHEN l.rowid IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM feed_fetch_logs n
+                   WHERE n.feed_id = f.id AND n.rowid > l.rowid
+                 ) THEN 1
+                 ELSE 0
+               END AS has_newer_log
+        FROM feeds f
+        LEFT JOIN feed_fetch_logs l ON l.id = ?
+        WHERE f.id = ?
+      `,
+    )
+    .get(logId, feedId) as
+    | {
+        url: string;
+        enabled: number | null;
+        fetch_full_text: number | null;
+        log_status: string | null;
+        has_newer_log: number;
+      }
+    | undefined;
+  if (!row) {
     return { active: false, disabled: false, feedExists: false };
   }
-  const logRow = db
-    .prepare('SELECT rowid, status FROM feed_fetch_logs WHERE id = ?')
-    .get(logId) as { rowid: number; status: string } | undefined;
-  if (!logRow || logRow.status !== 'fetching') {
-    return {
-      active: false,
-      disabled: !currentFeed.enabled,
-      feedExists: true,
-    };
-  }
-  const newerLog = db
-    .prepare(
-      'SELECT 1 FROM feed_fetch_logs WHERE feed_id = ? AND rowid > ? LIMIT 1',
-    )
-    .get(feedId, logRow.rowid);
   if (
-    newerLog ||
-    !currentFeed.enabled ||
-    (expectedUrl !== undefined && currentFeed.url !== expectedUrl)
+    row.log_status !== 'fetching' ||
+    row.has_newer_log === 1 ||
+    !row.enabled ||
+    (expectedUrl !== undefined && row.url !== expectedUrl)
   ) {
     return {
       active: false,
-      disabled: !currentFeed.enabled,
+      disabled: !row.enabled,
       feedExists: true,
     };
   }
-  return { active: true };
+  return { active: true, fetchFullText: Boolean(row.fetch_full_text) };
 }
 
 function cancelFetchLogIfActive(
@@ -189,20 +199,68 @@ function parseSourceMetadata(value: string | null | undefined): {
   }
 }
 
+const ARTICLE_INSERT_CHUNK_SIZE = 50;
+const ARTICLE_SELECT_CHUNK_SIZE = 400;
+const WEBHOOK_SELECT_CHUNK_SIZE = 500;
+const ALLOWED_WEBHOOK_EVENTS = new Set([
+  'article.saved',
+  'article.read',
+  'article.thumbs_up',
+  'article.ingested',
+]);
+const tableColumnsByDb = new WeakMap<
+  ReturnType<typeof getDb>,
+  Map<string, Set<string>>
+>();
+
+function getTableColumns(table: 'articles' | 'feeds'): Set<string> {
+  const db = getDb();
+  let byTable = tableColumnsByDb.get(db);
+  if (!byTable) {
+    byTable = new Map();
+    tableColumnsByDb.set(db, byTable);
+  }
+  let columns = byTable.get(table);
+  if (!columns || columns.size === 0) {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+      name: string;
+    }>;
+    columns = new Set(rows.map((row) => row.name));
+    if (columns.size > 0) {
+      byTable.set(table, columns);
+    }
+  }
+  return columns;
+}
+
 function hasArticleColumn(column: string): boolean {
-  const columns = getDb()
-    .prepare('PRAGMA table_info(articles)')
-    .all() as Array<{
-    name: string;
-  }>;
-  return columns.some((candidate) => candidate.name === column);
+  return getTableColumns('articles').has(column);
 }
 
 function hasFeedColumn(column: string): boolean {
-  const columns = getDb().prepare('PRAGMA table_info(feeds)').all() as Array<{
-    name: string;
-  }>;
-  return columns.some((candidate) => candidate.name === column);
+  return getTableColumns('feeds').has(column);
+}
+
+function hasEnabledWebhookForEvent(eventType: string): boolean {
+  const rows = getDb()
+    .prepare('SELECT events FROM webhooks WHERE enabled = 1')
+    .all() as Array<{ events: string }>;
+  return rows.some((row) => {
+    try {
+      const parsed: unknown = JSON.parse(row.events);
+      return (
+        Array.isArray(parsed) &&
+        parsed.length > 0 &&
+        parsed.every(
+          (event) =>
+            typeof event === 'string' && ALLOWED_WEBHOOK_EVENTS.has(event),
+        ) &&
+        parsed.includes(eventType)
+      );
+    } catch {
+      return false;
+    }
+  });
 }
 
 export async function ingestFeed(
@@ -391,21 +449,26 @@ export async function ingestFeed(
       });
     }
 
-    const preCommitCheck = db
-      .transaction(() => {
-        const now = Date.now();
-        const state = isFetchLogStillActive(db, feedId, logId, feedRecord.url);
-        if (!state.active) {
-          cancelFetchLogIfActive(db, feedId, logId, now, state.feedExists);
-          return { canceled: true as const, disabled: state.disabled };
-        }
+    const normalizedUrl =
+      sourceType === 'reddit'
+        ? normalizeRedditUrl(canonicalUrl).normalizedUrl
+        : canonicalUrl;
+    if (feedRecord.url !== normalizedUrl) {
+      const preCommitCheck = db
+        .transaction(() => {
+          const now = Date.now();
+          const state = isFetchLogStillActive(
+            db,
+            feedId,
+            logId,
+            feedRecord.url,
+          );
+          if (!state.active) {
+            cancelFetchLogIfActive(db, feedId, logId, now, state.feedExists);
+            return { canceled: true as const, disabled: state.disabled };
+          }
 
-        const normalizedUrl =
-          sourceType === 'reddit'
-            ? normalizeRedditUrl(canonicalUrl).normalizedUrl
-            : canonicalUrl;
-        let nextExpectedUrl = feedRecord.url;
-        if (feedRecord.url !== normalizedUrl) {
+          let nextExpectedUrl = feedRecord.url;
           const duplicateFeed = db
             .prepare('SELECT id FROM feeds WHERE url = ? AND id != ?')
             .get(normalizedUrl, feedId) as { id: string } | undefined;
@@ -419,15 +482,15 @@ export async function ingestFeed(
               nextExpectedUrl = normalizedUrl;
             }
           }
-        }
-        return { canceled: false as const, expectedUrl: nextExpectedUrl };
-      })
-      .immediate();
+          return { canceled: false as const, expectedUrl: nextExpectedUrl };
+        })
+        .immediate();
 
-    if (preCommitCheck.canceled) {
-      return makeCanceledIngestResult(preCommitCheck.disabled);
+      if (preCommitCheck.canceled) {
+        return makeCanceledIngestResult(preCommitCheck.disabled);
+      }
+      effectiveExpectedUrl = preCommitCheck.expectedUrl;
     }
-    effectiveExpectedUrl = preCommitCheck.expectedUrl;
 
     if (fetchResult.notModified) {
       const notModifiedOutcome = db
@@ -621,27 +684,30 @@ export function commitFetchedFeedResult(options: {
   const coercedTitle = coerceText(fetchResult.title) || undefined;
   const coercedDescription = coerceText(fetchResult.description) || undefined;
 
-  const updates: string[] = [];
-  const values: (string | number | null)[] = [];
+  const metadataUpdates: string[] = [];
+  const metadataValues: (string | number | null)[] = [];
   if (coercedTitle && !options.customTitle) {
-    updates.push('title = ?');
-    values.push(coercedTitle);
+    metadataUpdates.push('title = ?');
+    metadataValues.push(coercedTitle);
   }
   if (coercedDescription) {
-    updates.push('description = ?');
-    values.push(coercedDescription);
+    metadataUpdates.push('description = ?');
+    metadataValues.push(coercedDescription);
   }
   if (fetchResult.link) {
-    updates.push('site_url = ?');
-    values.push(fetchResult.link);
+    metadataUpdates.push('site_url = ?');
+    metadataValues.push(fetchResult.link);
   }
   if (fetchResult.imageUrl) {
-    updates.push('icon_url = ?');
-    values.push(fetchResult.imageUrl);
+    metadataUpdates.push('icon_url = ?');
+    metadataValues.push(fetchResult.imageUrl);
   }
 
-  updates.push('etag = ?', 'last_modified_header = ?');
-  values.push(fetchResult.etag || null, fetchResult.lastModified || null);
+  metadataUpdates.push('etag = ?', 'last_modified_header = ?');
+  metadataValues.push(
+    fetchResult.etag || null,
+    fetchResult.lastModified || null,
+  );
 
   const newArticleIds: string[] = [];
   const webhookArticles: Record<string, unknown>[] = [];
@@ -652,12 +718,14 @@ export function commitFetchedFeedResult(options: {
   const supportsFetchFullText = hasFeedColumn('fetch_full_text');
 
   const ingestTx = db.transaction(() => {
+    let queueFullTextCrawl = false;
     if (options.logId) {
       const state = isFetchLogStillActive(
         db,
         feedId,
         options.logId,
         options.expectedUrl,
+        supportsFetchFullText,
       );
       if (!state.active) {
         cancelFetchLogIfActive(
@@ -669,20 +737,20 @@ export function commitFetchedFeedResult(options: {
         );
         return { canceled: true as const, disabled: state.disabled };
       }
+      queueFullTextCrawl = Boolean(
+        fetchResult.items.length > 0 && state.fetchFullText,
+      );
+    } else if (supportsFetchFullText) {
+      const feedCrawlConfig = db
+        .prepare('SELECT enabled, fetch_full_text FROM feeds WHERE id = ?')
+        .get(feedId) as
+        { enabled: number | null; fetch_full_text: number | null } | undefined;
+      queueFullTextCrawl = Boolean(
+        fetchResult.items.length > 0 &&
+        feedCrawlConfig?.enabled &&
+        feedCrawlConfig?.fetch_full_text,
+      );
     }
-
-    const feedCrawlConfig = supportsFetchFullText
-      ? (db
-          .prepare('SELECT enabled, fetch_full_text FROM feeds WHERE id = ?')
-          .get(feedId) as
-          | { enabled: number | null; fetch_full_text: number | null }
-          | undefined)
-      : undefined;
-    const queueFullTextCrawl = Boolean(
-      fetchResult.items.length > 0 &&
-      feedCrawlConfig?.enabled &&
-      feedCrawlConfig?.fetch_full_text,
-    );
 
     const logId = options.logId ?? crypto.randomUUID();
     if (!options.logId) {
@@ -858,6 +926,138 @@ export function commitFetchedFeedResult(options: {
       );
     };
 
+    const matchedPairs: Array<{
+      existing: ExistingArticle;
+      prepared: PreparedItem;
+    }> = [];
+    for (const prepared of preparedItems) {
+      const match = prepared.guid
+        ? existingByGuid.get(prepared.guid) ||
+          existingById.get(prepared.articleId) ||
+          existingById.get(prepared.legacyId) ||
+          findUrlMatch(
+            prepared.normalizedUrl,
+            prepared.item.title,
+            prepared.guid,
+          )
+        : findUrlMatch(
+            prepared.normalizedUrl,
+            prepared.item.title,
+            prepared.guid,
+          ) ||
+          existingById.get(prepared.articleId) ||
+          existingById.get(prepared.legacyId);
+      if (match) {
+        matchedPairs.push({ existing: match, prepared });
+      }
+    }
+
+    const preloadedCrawlCheckSet = new Set<string>();
+    const priorCrawlIds = new Set<string>();
+    if (queueFullTextCrawl && matchedPairs.length > 0) {
+      const crawlCheckIds = [
+        ...new Set(
+          matchedPairs
+            .filter(
+              ({ existing }) =>
+                !existing.hidden &&
+                !existing.rejected &&
+                !existing.thumbs_down &&
+                !existing.read,
+            )
+            .map(({ existing }) => existing.id),
+        ),
+      ];
+      for (const id of crawlCheckIds) {
+        preloadedCrawlCheckSet.add(id);
+      }
+      if (crawlCheckIds.length > 0) {
+        const crawlRows = db
+          .prepare(
+            `SELECT je.value AS article_id
+             FROM json_each(?) je
+             WHERE EXISTS (
+               SELECT 1 FROM jobs j
+               WHERE j.type = 'article_crawl'
+                 AND CASE WHEN json_valid(j.payload) = 1
+                          THEN json_extract(j.payload, '$.articleId') END = je.value
+             )`,
+          )
+          .all(JSON.stringify(crawlCheckIds)) as Array<{ article_id: string }>;
+        for (const row of crawlRows) {
+          priorCrawlIds.add(row.article_id);
+        }
+      }
+    }
+
+    const storedContentById = new Map<string, string | null>();
+    const contentPreloadIds = new Set<string>();
+    for (const { existing, prepared } of matchedPairs) {
+      if (
+        queueFullTextCrawl &&
+        !existing.hidden &&
+        !existing.rejected &&
+        !existing.thumbs_down &&
+        !existing.read &&
+        !priorCrawlIds.has(existing.id)
+      ) {
+        contentPreloadIds.add(existing.id);
+        continue;
+      }
+      const rawBodies = getRawFetchedItemBodies(prepared.item);
+      const hasCandidateContent = rawBodies
+        ? Boolean(rawBodies.rawContent)
+        : Boolean(prepared.item.content);
+      if (
+        hasCandidateContent &&
+        !(existing.saved && existing.has_content) &&
+        existing.has_content
+      ) {
+        const lowerLength = Number(existing.content_length_lower || 0);
+        const candidateRaw = rawBodies
+          ? rawBodies.rawContent
+          : prepared.item.content!;
+        const tagCount = rawBodies
+          ? candidateRaw.match(/<(?:a|img|source)\b/gi)?.length || 0
+          : 0;
+        const maxPossibleLen = rawBodies
+          ? candidateRaw.length + tagCount * (rawBodies.contentBase.length + 50)
+          : candidateRaw.length;
+        if (
+          maxPossibleLen > lowerLength + 50 ||
+          (candidateRaw.length !== lowerLength &&
+            hasArticleAnalysisText(null, candidateRaw))
+        ) {
+          contentPreloadIds.add(existing.id);
+        }
+      }
+    }
+
+    if (contentPreloadIds.size > 0) {
+      const preloadList = [...contentPreloadIds];
+      for (
+        let offset = 0;
+        offset < preloadList.length;
+        offset += ARTICLE_SELECT_CHUNK_SIZE
+      ) {
+        const chunk = preloadList.slice(
+          offset,
+          offset + ARTICLE_SELECT_CHUNK_SIZE,
+        );
+        const rows = db
+          .prepare(
+            `SELECT id, content FROM articles WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+          )
+          .all(...chunk) as Array<{ id: string; content: string | null }>;
+        for (const row of rows) {
+          storedContentById.set(row.id, row.content ?? null);
+        }
+      }
+    }
+
+    const crawlCandidateIds: string[] = [];
+    const aiCandidateIds: string[] = [];
+
     const reconcileExisting = (
       existing: ExistingArticle,
       prepared: PreparedItem,
@@ -868,6 +1068,15 @@ export function commitFetchedFeedResult(options: {
       let rankingInputChanged = false;
       const articleUpdates: string[] = [];
       const params: unknown[] = [];
+
+      const getStoredContent = (): string | null => {
+        if (!storedContentById.has(existing.id)) {
+          const row = readExistingContent.get(existing.id) as
+            { content: string | null } | undefined;
+          storedContentById.set(existing.id, row?.content ?? null);
+        }
+        return storedContentById.get(existing.id) ?? null;
+      };
 
       const effectiveGuid = normalizeGuid(existing.guid || undefined) || guid;
       if (existing.url !== normalizedUrl) {
@@ -944,16 +1153,6 @@ export function commitFetchedFeedResult(options: {
             ? candidateRaw.length +
               tagCount * (rawBodies.contentBase.length + 50)
             : candidateRaw.length;
-
-          let storedContent: string | null | undefined;
-          const getStoredContent = () => {
-            if (storedContent === undefined) {
-              const row = readExistingContent.get(existing.id) as
-                { content: string | null } | undefined;
-              storedContent = row?.content ?? null;
-            }
-            return storedContent;
-          };
 
           if (maxPossibleLen > lowerLength + 50) {
             const newContent = item.content || '';
@@ -1054,6 +1253,7 @@ export function commitFetchedFeedResult(options: {
         const upgradedContent = item.content;
         articleUpdates.push('content = ?');
         params.push(upgradedContent);
+        storedContentById.set(existing.id, upgradedContent ?? null);
         existing.has_content = upgradedContent ? 1 : 0;
         existing.content_length_lower = upgradedContent?.length || 0;
         existing.content_length_upper = upgradedContent?.length || 0;
@@ -1079,22 +1279,26 @@ export function commitFetchedFeedResult(options: {
         !existing.hidden && !existing.rejected && !existing.thumbs_down;
 
       if (queueFullTextCrawl && existingVisible && !existing.read) {
-        const hasPriorCrawl = db
-          .prepare(
-            `SELECT 1 FROM jobs
-             WHERE type = 'article_crawl'
-               AND CASE WHEN json_valid(payload) = 1
-                        THEN json_extract(payload, '$.articleId') END = ?
-             LIMIT 1`,
-          )
-          .get(existing.id);
+        const hasPriorCrawl = preloadedCrawlCheckSet.has(existing.id)
+          ? priorCrawlIds.has(existing.id)
+          : Boolean(
+              db
+                .prepare(
+                  `SELECT 1 FROM jobs
+                   WHERE type = 'article_crawl'
+                     AND CASE WHEN json_valid(payload) = 1
+                              THEN json_extract(payload, '$.articleId') END = ?
+                   LIMIT 1`,
+                )
+                .get(existing.id),
+            );
         if (!hasPriorCrawl) {
-          const currentRow = readExistingContent.get(existing.id) as
-            { content: string | null } | undefined;
-          const currentPlainLen = stripHtml(currentRow?.content || '').length;
+          const currentPlainLen = stripHtml(getStoredContent() || '').length;
           const summaryPlainLen = stripHtml(existing.summary || '').length;
           if (currentPlainLen <= summaryPlainLen) {
-            enqueueArticleCrawl(existing.id, { feedId });
+            crawlCandidateIds.push(existing.id);
+            priorCrawlIds.add(existing.id);
+            preloadedCrawlCheckSet.add(existing.id);
           }
         }
       }
@@ -1108,8 +1312,8 @@ export function commitFetchedFeedResult(options: {
         db.prepare(
           `DELETE FROM jobs
            WHERE type = 'jev_process' AND status != 'processing'
-             AND json_valid(payload) = 1
-             AND json_extract(payload, '$.articleId') = ?`,
+             AND CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.articleId') END = ?`,
         ).run(existing.id);
         if (queueAi) {
           db.prepare(
@@ -1124,7 +1328,7 @@ export function commitFetchedFeedResult(options: {
           !existing.read &&
           !existing.saved
         ) {
-          applyPreferenceModelToArticle(existing.id);
+          preferencesMod.applyPreferenceModelToArticle(existing.id);
           const refreshedVisibility = db
             .prepare(
               'SELECT hidden, rejected, thumbs_down FROM articles WHERE id = ?',
@@ -1141,7 +1345,7 @@ export function commitFetchedFeedResult(options: {
           existing.rejected = refreshedVisibility?.rejected ? 1 : 0;
           existing.thumbs_down = refreshedVisibility?.thumbs_down ? 1 : 0;
         }
-        updateHeuristicScore(existing.id);
+        preferencesMod.updateHeuristicScore(existing.id);
         refreshCombinedScore(existing.id);
         if (existingVisible) rankingArticleIds.add(existing.id);
       }
@@ -1157,7 +1361,7 @@ export function commitFetchedFeedResult(options: {
             rawBodies ? rawBodies.rawContent : item.content,
           ));
       if (shouldQueueAi) {
-        enqueueAiProcess(existing.id, { feedId });
+        aiCandidateIds.push(existing.id);
         aiQueuedArticleIds.add(existing.id);
       }
     };
@@ -1179,6 +1383,31 @@ export function commitFetchedFeedResult(options: {
       }
     }
 
+    const articleColumns = supportsExternalUrl
+      ? 'id, feed_id, guid, url, title, author, summary, content, image_url, external_url, categories, published_at, fetched_at, created_at, updated_at'
+      : 'id, feed_id, guid, url, title, author, summary, content, image_url, categories, published_at, fetched_at, created_at, updated_at';
+    const rowPlaceholder = supportsExternalUrl
+      ? '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      : '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+    const pendingInsertRows: Array<Array<string | number | null>> = [];
+    const newlyInsertedMeta: Array<{
+      articleId: string;
+      hasAnalysisText: boolean;
+    }> = [];
+
+    const flushPendingInserts = () => {
+      if (!pendingInsertRows.length) return;
+      const valuesSql = pendingInsertRows.map(() => rowPlaceholder).join(', ');
+      const flatParams: Array<string | number | null> = [];
+      for (const rowValues of pendingInsertRows) {
+        flatParams.push(...rowValues);
+      }
+      db.prepare(
+        `INSERT INTO articles (${articleColumns}) VALUES ${valuesSql}`,
+      ).run(...flatParams);
+      pendingInsertRows.length = 0;
+    };
+
     for (const prepared of deferredItems) {
       const { item, itemIndex, normalizedUrl, guid, articleId, legacyId } =
         prepared;
@@ -1187,6 +1416,7 @@ export function commitFetchedFeedResult(options: {
         existingById.get(articleId) ||
         existingById.get(legacyId);
       if (existing) {
+        flushPendingInserts();
         reconcileExisting(existing, prepared);
         continue;
       }
@@ -1206,9 +1436,6 @@ export function commitFetchedFeedResult(options: {
         ? item.author.slice(0, MAX_AUTHOR_LENGTH)
         : '';
 
-      const articleColumns = supportsExternalUrl
-        ? 'id, feed_id, guid, url, title, author, summary, content, image_url, external_url, categories, published_at, fetched_at, created_at, updated_at'
-        : 'id, feed_id, guid, url, title, author, summary, content, image_url, categories, published_at, fetched_at, created_at, updated_at';
       const articleValues = supportsExternalUrl
         ? [
             articleId,
@@ -1243,40 +1470,20 @@ export function commitFetchedFeedResult(options: {
             batchFetchedAt,
             batchFetchedAt,
           ];
-      db.prepare(
-        `INSERT INTO articles (${articleColumns}) VALUES (${articleValues.map(() => '?').join(', ')})`,
-      ).run(...articleValues);
-      applyPreferenceModelToArticle(articleId);
-      const visibility = db
-        .prepare(
-          'SELECT hidden, rejected, thumbs_down FROM articles WHERE id = ?',
-        )
-        .get(articleId) as
-        { hidden: number; rejected: number; thumbs_down: number } | undefined;
-      const isVisible =
-        Boolean(visibility) &&
-        !visibility?.hidden &&
-        !visibility?.rejected &&
-        !visibility?.thumbs_down;
-      if (isVisible && queueFullTextCrawl) {
-        enqueueArticleCrawl(articleId, { feedId });
+      pendingInsertRows.push(articleValues);
+      if (pendingInsertRows.length >= ARTICLE_INSERT_CHUNK_SIZE) {
+        flushPendingInserts();
       }
-      if (
-        isVisible &&
-        queueAi &&
-        hasArticleAnalysisText(sanitizedSummary, sanitizedContent)
-      ) {
-        enqueueAiProcess(articleId, { feedId });
-        aiQueuedArticleIds.add(articleId);
-      }
-
-      const newArticle = db
-        .prepare('SELECT * FROM articles WHERE id = ?')
-        .get(articleId) as Record<string, unknown> | undefined;
-      if (newArticle) webhookArticles.push(newArticle);
 
       newArticleIds.push(articleId);
-      if (isVisible) rankingArticleIds.add(articleId);
+      newlyInsertedMeta.push({
+        articleId,
+        hasAnalysisText:
+          queueAi && hasArticleAnalysisText(sanitizedSummary, sanitizedContent),
+      });
+      storedContentById.set(articleId, sanitizedContent);
+      preloadedCrawlCheckSet.add(articleId);
+
       const inserted: ExistingArticle = {
         id: articleId,
         url: normalizedUrl,
@@ -1290,9 +1497,9 @@ export function commitFetchedFeedResult(options: {
         has_summary: sanitizedSummary ? 1 : 0,
         read: 0,
         saved: 0,
-        hidden: visibility?.hidden ? 1 : 0,
-        rejected: visibility?.rejected ? 1 : 0,
-        thumbs_down: visibility?.thumbs_down ? 1 : 0,
+        hidden: 0,
+        rejected: 0,
+        thumbs_down: 0,
         author: boundedAuthor || null,
         categories: item.categories.length
           ? JSON.stringify(item.categories)
@@ -1305,6 +1512,130 @@ export function commitFetchedFeedResult(options: {
       articlesNew++;
     }
 
+    flushPendingInserts();
+
+    if (newArticleIds.length > 0) {
+      let batchHiddenIds: Set<string> | null = null;
+      if (
+        'applyPreferenceModelToArticles' in preferencesMod &&
+        typeof preferencesMod.applyPreferenceModelToArticles === 'function'
+      ) {
+        const result = preferencesMod.applyPreferenceModelToArticles(
+          newArticleIds,
+          { db },
+        );
+        if (result instanceof Set) {
+          batchHiddenIds = result;
+        }
+      } else {
+        for (const articleId of newArticleIds) {
+          preferencesMod.applyPreferenceModelToArticle(articleId);
+        }
+      }
+
+      const visibilityById = new Map<
+        string,
+        { hidden: number; rejected: number; thumbs_down: number }
+      >();
+      if (batchHiddenIds === null) {
+        for (
+          let offset = 0;
+          offset < newArticleIds.length;
+          offset += ARTICLE_SELECT_CHUNK_SIZE
+        ) {
+          const chunk = newArticleIds.slice(
+            offset,
+            offset + ARTICLE_SELECT_CHUNK_SIZE,
+          );
+          const rows = db
+            .prepare(
+              `SELECT id, hidden, rejected, thumbs_down
+               FROM articles
+               WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+            )
+            .all(...chunk) as Array<{
+            id: string;
+            hidden: number;
+            rejected: number;
+            thumbs_down: number;
+          }>;
+          for (const row of rows) {
+            visibilityById.set(row.id, row);
+          }
+        }
+      }
+
+      for (const { articleId, hasAnalysisText } of newlyInsertedMeta) {
+        const isVisible =
+          batchHiddenIds !== null
+            ? !batchHiddenIds.has(articleId)
+            : (() => {
+                const visibility = visibilityById.get(articleId);
+                return (
+                  Boolean(visibility) &&
+                  !visibility?.hidden &&
+                  !visibility?.rejected &&
+                  !visibility?.thumbs_down
+                );
+              })();
+        const existingEntry = existingById.get(articleId);
+        if (existingEntry && !isVisible) {
+          existingEntry.hidden = 1;
+        }
+        if (isVisible) {
+          if (queueFullTextCrawl) {
+            crawlCandidateIds.push(articleId);
+          }
+          if (queueAi && hasAnalysisText) {
+            aiCandidateIds.push(articleId);
+            aiQueuedArticleIds.add(articleId);
+          }
+          rankingArticleIds.add(articleId);
+        } else {
+          rankingArticleIds.delete(articleId);
+          aiQueuedArticleIds.delete(articleId);
+        }
+      }
+    }
+
+    if (crawlCandidateIds.length > 0) {
+      enqueueArticleCrawlBatch(crawlCandidateIds, { feedId });
+    }
+    if (aiCandidateIds.length > 0) {
+      enqueueAiProcessBatch(aiCandidateIds, { feedId });
+    }
+
+    if (
+      newArticleIds.length > 0 &&
+      hasEnabledWebhookForEvent('article.ingested')
+    ) {
+      const articlesById = new Map<string, Record<string, unknown>>();
+      for (
+        let offset = 0;
+        offset < newArticleIds.length;
+        offset += WEBHOOK_SELECT_CHUNK_SIZE
+      ) {
+        const chunk = newArticleIds.slice(
+          offset,
+          offset + WEBHOOK_SELECT_CHUNK_SIZE,
+        );
+        const rows = db
+          .prepare(
+            `SELECT * FROM articles WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+          )
+          .all(...chunk) as Array<Record<string, unknown>>;
+        for (const row of rows) {
+          if (typeof row.id === 'string') {
+            articlesById.set(row.id, row);
+          }
+        }
+      }
+      for (const articleId of newArticleIds) {
+        const article = articlesById.get(articleId);
+        if (article) webhookArticles.push(article);
+      }
+    }
+
     const completedAt = Date.now();
     const fetchCompletedAt = options.logId
       ? completedAt
@@ -1313,25 +1644,24 @@ export function commitFetchedFeedResult(options: {
       'UPDATE feed_fetch_logs SET status = ?, articles_found = ?, articles_new = ?, completed_at = ? WHERE id = ?',
     ).run('success', fetchResult.items.length, articlesNew, completedAt, logId);
 
+    const feedUpdates: string[] = [
+      "last_fetch_status = 'success'",
+      'last_fetch_at = ?',
+      'error_count = 0',
+      "last_error = ''",
+    ];
+    const feedValues: (string | number | null)[] = [fetchCompletedAt];
     if (articlesNew > 0) {
-      db.prepare(
-        "UPDATE feeds SET last_fetch_status = 'success', last_fetch_at = ?, error_count = 0, last_error = '', last_changed_at = ?, fetch_count_since_change = 0, updated_at = ? WHERE id = ?",
-      ).run(fetchCompletedAt, completedAt, completedAt, feedId);
+      feedUpdates.push('last_changed_at = ?', 'fetch_count_since_change = 0');
+      feedValues.push(completedAt);
     } else {
-      db.prepare(
-        "UPDATE feeds SET last_fetch_status = 'success', last_fetch_at = ?, error_count = 0, last_error = '', fetch_count_since_change = ?, updated_at = ? WHERE id = ?",
-      ).run(
-        fetchCompletedAt,
-        (options.fetchCountSinceChange || 0) + 1,
-        completedAt,
-        feedId,
-      );
+      feedUpdates.push('fetch_count_since_change = ?');
+      feedValues.push((options.fetchCountSinceChange || 0) + 1);
     }
-
-    updates.push('updated_at = ?');
-    values.push(completedAt, feedId);
-    db.prepare(`UPDATE feeds SET ${updates.join(', ')} WHERE id = ?`).run(
-      ...values,
+    feedUpdates.push(...metadataUpdates, 'updated_at = ?');
+    feedValues.push(...metadataValues, completedAt, feedId);
+    db.prepare(`UPDATE feeds SET ${feedUpdates.join(', ')} WHERE id = ?`).run(
+      ...feedValues,
     );
 
     return { canceled: false as const, articlesNew };
@@ -1365,15 +1695,20 @@ export function commitFetchedFeedResult(options: {
     });
   }
 
+  const jevArticleIds: string[] = [];
   for (const articleId of rankingArticleIds) {
-    if (aiQueuedArticleIds.has(articleId)) continue;
+    if (!aiQueuedArticleIds.has(articleId)) {
+      jevArticleIds.push(articleId);
+    }
+  }
+  if (jevArticleIds.length > 0) {
     try {
-      enqueueJevProcess(articleId, { feedId });
+      enqueueJevProcessBatch(jevArticleIds, { feedId });
     } catch (err) {
       recordAppError({
         source: 'feed.ingester.jev.enqueue',
         error: err,
-        details: { articleId, feedId },
+        details: { articleIds: jevArticleIds, feedId },
       });
     }
   }
