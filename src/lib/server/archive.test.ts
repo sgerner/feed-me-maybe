@@ -1991,6 +1991,40 @@ describe('archive fetching safety and challenge detection', () => {
       'https://93.184.216.34/covers/first.jpg',
     );
 
+    const emptyFirstDuplicateMetaHtml =
+      '<!DOCTYPE html [ <!ENTITY cmt "<!--"> ]><html><head>' +
+      '<meta property="og:title" content="   " content="Recovered After Empty" content="Ignored Third">' +
+      '<meta property="og:image" content="" content="/covers/after-empty.jpg" content="/covers/ignored.jpg">' +
+      '</head><body><article class="story"><p>' +
+      body +
+      '</p></article></body></html>';
+    const emptyFirstExtracted = extractWithCssSelector(
+      emptyFirstDuplicateMetaHtml,
+      'https://93.184.216.34/posts/empty-first-meta',
+      '.story',
+    );
+    expect(emptyFirstExtracted?.title).toBe('Recovered After Empty');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(emptyFirstDuplicateMetaHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const emptyFirstPublisher = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/empty-first-meta',
+      undefined,
+      '.story',
+    );
+    expect(emptyFirstPublisher?.title).toBe('Recovered After Empty');
+    expect(emptyFirstPublisher?.imageUrl).toBe(
+      'https://93.184.216.34/covers/after-empty.jpg',
+    );
+
     const incompleteDoctypeHtml =
       '<!DOCTYPE html [ <!ENTITY cmp "a > b"> <meta property="og:title" content="Leaked"><article class="story"><p>' +
       body +

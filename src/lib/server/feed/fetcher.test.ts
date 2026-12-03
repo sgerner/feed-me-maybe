@@ -822,11 +822,11 @@ describe('Feed Fetcher', () => {
       ),
     ).toBe('../media/recovered.jpg');
 
-    // Strips closed and incomplete DOCTYPE subsets (including quoted >) before scanning <img>
+    // Strips closed and incomplete DOCTYPE subsets (including quoted > and <!--) and preserves quote sync
     expect(
       extractFirstImgSrc(
-        '<!DOCTYPE html [ <!ENTITY hero \'<img src="https://cdn.example.com/doctype-spoof.jpg">\'> ]>' +
-          '<img data-cmp="2 > 1" src="https://cdn.example.com/post-doctype.jpg">',
+        '<!DOCTYPE html [ <!ENTITY hero \'<img src="https://cdn.example.com/doctype-spoof.jpg">\'> <!ENTITY cmt "<!--"> ]>' +
+          '<img data-cmp="2 > 1\n3 < 4=" data-x=1"2 3" src="https://cdn.example.com/post-doctype.jpg">',
       ),
     ).toBe('https://cdn.example.com/post-doctype.jpg');
     expect(

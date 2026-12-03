@@ -334,7 +334,7 @@ function extractSnapshotIdsFromSearchPage(
 }
 
 function cleanArchiveHtml(html: string): string {
-  return stripDoctypeDeclarations(stripHtmlComments(html));
+  return stripHtmlComments(stripDoctypeDeclarations(html));
 }
 
 function extractMetaContentFromLower(
@@ -351,7 +351,10 @@ function extractMetaContentFromLower(
     'meta',
     (attrSource) => {
       if (!attrSource) return;
-      const attrs = parseOpeningTagAttributes(attrSource);
+      const attrs = parseOpeningTagAttributes(attrSource, {
+        acceptValue: (name, value) =>
+          name !== 'content' || value.trim().length > 0,
+      });
       const propName = attrs.property
         ? toAsciiLowerCase(attrs.property.trim())
         : '';

@@ -25,6 +25,7 @@ import {
   sanitizeHtml,
   scanNamedOpeningTags,
   scanOpeningTagEnd,
+  serializeSrcsetCandidates,
   shouldToggleReaderOutline,
   skipHtmlProlog,
   stripDoctypeDeclarations,
@@ -762,11 +763,17 @@ describe('shared HTML scanner and entity helpers', () => {
         density: 2,
       },
     ]);
+    expect(
+      serializeSrcsetCandidates(
+        ' /1x.jpg 1x, https://example.com/2x.jpg 2x, javascript:alert(1) 3x ',
+        (u) => (u ? new URL(u, 'https://example.com/posts/1').href : undefined),
+      ),
+    ).toBe('https://example.com/1x.jpg 1x, https://example.com/2x.jpg 2x');
 
     expect(
-      stripDoctypeDeclarations(
-        stripHtmlComments(
-          '<!-- <p>hidden</p> --><!DOCTYPE html [ <!ENTITY x "a > b"> ]><p>visible</p>',
+      stripHtmlComments(
+        stripDoctypeDeclarations(
+          '<!-- <p>hidden</p> --><!DOCTYPE html [ <!ENTITY x "a > b"> <!ENTITY cmt "<!--"> ]><p>visible</p>',
         ),
       ),
     ).toBe('<p>visible</p>');
@@ -829,14 +836,15 @@ describe('shared HTML scanner and entity helpers', () => {
 
   it('preserves quoted >, first-wins duplicate attributes, and strips incomplete DOCTYPE subsets through sanitizeHtml and renderContent', () => {
     const html = renderContent(
-      '<!DOCTYPE html [ <!ENTITY x "a > b"> ]>' +
-        '<p><a title="2 > 1" href="https://example.com/first" href="https://example.com/second">Link</a>' +
-        '<img alt="3 > 2" src="https://example.com/one.jpg" src="https://example.com/two.jpg"></p>',
+      '<!DOCTYPE html [ <!ENTITY x "a > b"> <!ENTITY cmt "<!--"> ]>' +
+        '<p title="a > b\nc < d="><a title="2 > 1" data-x=1"2 3" href="https://example.com/first" href="https://example.com/second">Link</a>' +
+        '<img alt="3 > 2\n4 < 5=" data-x=1\'2 3\' src="https://example.com/one.jpg" src="https://example.com/two.jpg"></p>',
     );
     expect(html).toContain('href="https://example.com/first"');
     expect(html).not.toContain('https://example.com/second');
     expect(html).toContain('src="https://example.com/one.jpg"');
     expect(html).not.toContain('https://example.com/two.jpg');
+    expect(html).toContain('>Link</a>');
 
     expect(
       sanitizeHtml(

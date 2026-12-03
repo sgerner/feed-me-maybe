@@ -383,9 +383,9 @@ export function parseSrcsetCandidates(
   return entries;
 }
 
-function serializeSrcsetCandidates(
+export function serializeSrcsetCandidates(
   raw: string,
-  resolveUrl: (value: string | undefined) => string | undefined,
+  resolveUrl?: (value: string | undefined) => string | undefined,
 ): string | undefined {
   const entries = parseSrcsetCandidates(raw, resolveUrl);
   if (!entries.length) return undefined;
@@ -482,11 +482,11 @@ export function scanOpeningTagEnd(
         }
         return { tagEnd: -1, nextIndex: html.length };
       }
-      const recoveryGt = findUnclosedQuoteRecoveryGt(html, i, closeQuote);
-      if (recoveryGt !== -1) {
-        return recover
-          ? { tagEnd: recoveryGt, nextIndex: recoveryGt + 1 }
-          : { tagEnd: -1, nextIndex: recoveryGt + 1 };
+      if (recover) {
+        const recoveryGt = findUnclosedQuoteRecoveryGt(html, i, closeQuote);
+        if (recoveryGt !== -1) {
+          return { tagEnd: recoveryGt, nextIndex: recoveryGt + 1 };
+        }
       }
       i = closeQuote;
     } else if (ch === '<' && restartOnLt) {
@@ -791,7 +791,12 @@ export function parseOpeningTagAttributes(
         i = closeQuote + 1;
       } else {
         const valueStart = i;
-        while (i < end && !isHtmlWhitespace(attrSource[i])) {
+        while (
+          i < end &&
+          !isHtmlWhitespace(attrSource[i]) &&
+          attrSource[i] !== '"' &&
+          attrSource[i] !== "'"
+        ) {
           i++;
         }
         rawValue = attrSource.slice(valueStart, i);
@@ -875,8 +880,8 @@ export function sanitizeHtml(
   const resolveUrl = (value: string | undefined): string | undefined =>
     resolveHtmlUrl(value, baseUrl);
 
-  // Strip comments, declarations, and processing instructions first.
-  const stripped = stripDoctypeDeclarations(stripHtmlComments(html))
+  // Strip declarations, comments, and processing instructions first.
+  const stripped = stripHtmlComments(stripDoctypeDeclarations(html))
     .replace(/<\?[\s\S]*?(?:\?>|$)/g, '')
     .replace(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, '$1');
 

@@ -120,9 +120,9 @@ describe('GET /api/proxy', () => {
 
   it('preserves first-wins duplicate attributes, quoted >, and strips incomplete DOCTYPE subsets through GET /api/proxy', async () => {
     mockUpstreamHtml(
-      '<!DOCTYPE html [ <!ENTITY cmp "a > b"> ]>' +
-        '<html data-cmp="2 > 1" lang="fr-CA" lang="de-DE">' +
-        '<body><p><a data-cmp="3 > 2" href="https://example.com/first" href="https://example.com/second">Read</a></p></body></html>',
+      '<!DOCTYPE html [ <!ENTITY cmp "a > b"> <!ENTITY cmt "<!--"> ]>' +
+        '<html data-cmp="2 > 1\n3 < 4=" data-x=1"2 3" lang="fr-CA" lang="de-DE">' +
+        '<body><p><a data-cmp="3 > 2\n4 < 5=" href="https://example.com/first" href="https://example.com/second">Read</a></p></body></html>',
     );
     const dupResponse = await callProxy();
     const dupText = await dupResponse.text();

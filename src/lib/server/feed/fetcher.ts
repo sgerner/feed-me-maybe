@@ -733,7 +733,7 @@ export function extractFirstImgSrc(html: string, baseUrl?: string): string {
   const cleaned =
     html.indexOf('<!') === -1
       ? html
-      : stripDoctypeDeclarations(stripHtmlComments(html));
+      : stripHtmlComments(stripDoctypeDeclarations(html));
 
   let foundSrc = '';
   scanNamedOpeningTags(cleaned, 'img', (attrSource) => {
