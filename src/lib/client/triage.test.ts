@@ -187,4 +187,89 @@ describe('shared client triage helper', () => {
     );
     vi.unstubAllGlobals();
   });
+
+  it('tracks online save in the server timestamp domain, clears protection on Undo, and rolls back on failure', async () => {
+    const { clearOnlineSaves, getProtectedOnlineSaveIds } =
+      await import('#lib/offline/online-saves.ts');
+    clearOnlineSaves();
+
+    const serverSavedAt = 1_800_000_050_000;
+    const onUndo = vi.fn();
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-save-1',
+          changes: [
+            {
+              changed: true,
+              createdAt: serverSavedAt,
+              after: {
+                read: false,
+                saved: true,
+                savedAt: serverSavedAt,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ restoredArticleIds: ['art-save-1'], conflicts: [] }),
+      );
+
+    await executeArticleTriage({
+      articleId: 'art-save-1',
+      action: 'save',
+      scope: 'user-save',
+      onUndo,
+    });
+
+    // Protected against stale snapshots taken at or before serverSavedAt, but not newer snapshots
+    expect(
+      getProtectedOnlineSaveIds('user-save', serverSavedAt - 1_000).has(
+        'art-save-1',
+      ),
+    ).toBe(true);
+    expect(
+      getProtectedOnlineSaveIds('user-save', serverSavedAt).has('art-save-1'),
+    ).toBe(true);
+    expect(
+      getProtectedOnlineSaveIds('user-save', serverSavedAt + 1_000).has(
+        'art-save-1',
+      ),
+    ).toBe(false);
+
+    // Undoing the save clears settled online-save protection immediately
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+    expect(onUndo).toHaveBeenCalledOnce();
+    expect(
+      getProtectedOnlineSaveIds('user-save', serverSavedAt - 1_000).has(
+        'art-save-1',
+      ),
+    ).toBe(false);
+
+    // Failed online save rolls back in-flight protection and optimistic cached bookmark
+    mocks.fetchWithCsrf.mockRejectedValueOnce(new Error('Network down'));
+    await expect(
+      executeArticleTriage({
+        articleId: 'art-save-fail',
+        action: 'save',
+        scope: 'user-save',
+      }),
+    ).rejects.toThrow('Network down');
+    expect(getProtectedOnlineSaveIds('user-save').has('art-save-fail')).toBe(
+      false,
+    );
+    expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
+      'user-save',
+      'art-save-fail',
+      'unsave',
+    );
+    clearOnlineSaves();
+  });
 });

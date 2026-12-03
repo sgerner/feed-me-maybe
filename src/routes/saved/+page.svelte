@@ -1,10 +1,15 @@
 <script lang="ts">
   import { page } from '$app/state';
+  import { SvelteSet } from 'svelte/reactivity';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
     cacheArticles,
     cacheSavedArticles,
+    getCachedArticles,
+    getProtectedOnlineSaveIds,
+    hasInFlightOnlineSaves,
+    waitForInFlightOnlineSaves,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
   import { DEFAULT_OFFLINE_LIMITS } from '#lib/offline/types.ts';
@@ -22,6 +27,7 @@
   }>();
   let articles = $state<OfflineArticle[]>([]);
   let snapshotCountDelta = $state(0);
+  let mergedProtectedCount = $state(0);
   let baseSavedCount = $state(0);
   let savedSnapshotAt = $state<number | null>(null);
 
@@ -32,7 +38,9 @@
           0,
           (savedSnapshotAt === null
             ? (data.totalArticles ?? data.articles.length)
-            : baseSavedCount) + snapshotCountDelta,
+            : baseSavedCount) +
+            mergedProtectedCount +
+            snapshotCountDelta,
         ),
   );
 
@@ -50,6 +58,23 @@
   const loadedArticles = $derived(data.articles);
   let lastLoadedArticles: OfflineArticle[] | null = null;
 
+  async function mergeProtectedBookmarks(
+    scope: string,
+    snapshotAt?: number,
+  ): Promise<void> {
+    const protectedIds = getProtectedOnlineSaveIds(scope, snapshotAt);
+    if (protectedIds.size === 0) return;
+    const cachedSaved = await getCachedArticles(scope, { savedOnly: true });
+    const existingIds = new SvelteSet(articles.map((item) => item.id));
+    const missing = cachedSaved.filter(
+      (item) => protectedIds.has(item.id) && !existingIds.has(item.id),
+    );
+    if (missing.length > 0) {
+      mergedProtectedCount += missing.length;
+      articles = [...missing, ...articles];
+    }
+  }
+
   $effect(() => {
     if (loadedArticles === lastLoadedArticles) return;
     lastLoadedArticles = loadedArticles;
@@ -57,8 +82,21 @@
       savedSnapshotAt = data.snapshotAt;
       snapshotCountDelta = 0;
     }
+    mergedProtectedCount = 0;
     baseSavedCount = data.totalArticles ?? loadedArticles.length;
     articles = loadedArticles;
+    if (
+      data.snapshotAt > 0 &&
+      (data.page ?? 1) === 1 &&
+      page.data.sessionId &&
+      page.data.sessionId !== 'offline' &&
+      navigator.onLine !== false
+    ) {
+      const scope = String(page.data.userId || 'admin');
+      void mergeProtectedBookmarks(scope, data.snapshotAt).catch(
+        () => undefined,
+      );
+    }
   });
 
   function applySnapshotCountDelta(delta: number): void {
@@ -75,19 +113,74 @@
       return;
     }
     const scope = String(page.data.userId || 'admin');
+    const snapshotArticles = data.articles;
+    const snapshotAt = data.snapshotAt;
+    const onFirstPage = (data.page ?? 1) === 1;
     const isFullSinglePage =
-      data.page === 1 && !data.initialHasMore && data.totalPages <= 1;
+      onFirstPage && !data.initialHasMore && data.totalPages <= 1;
+    let disposed = false;
+
     if (isFullSinglePage) {
-      void cacheSavedArticles(scope, data.articles).catch(() => undefined);
-      return;
+      if (hasInFlightOnlineSaves(scope)) {
+        void (async () => {
+          await mergeProtectedBookmarks(scope, snapshotAt);
+          await waitForInFlightOnlineSaves(scope);
+          if (disposed) return;
+          await mergeProtectedBookmarks(scope, snapshotAt);
+          if (disposed) return;
+          await cacheSavedArticles(scope, snapshotArticles, { snapshotAt });
+        })().catch(() => undefined);
+        return () => {
+          disposed = true;
+        };
+      }
+
+      void (async () => {
+        await cacheSavedArticles(scope, snapshotArticles, { snapshotAt });
+        if (disposed) return;
+        await mergeProtectedBookmarks(scope, snapshotAt);
+      })().catch(() => undefined);
+
+      return () => {
+        disposed = true;
+      };
     }
-    const batch = (articles.length > 0 ? articles : data.articles).slice(
+
+    const batch = (articles.length > 0 ? articles : snapshotArticles).slice(
       0,
       DEFAULT_OFFLINE_LIMITS.savedArticles,
     );
-    if (batch.length > 0) {
-      void cacheArticles(scope, batch).catch(() => undefined);
+    if (hasInFlightOnlineSaves(scope)) {
+      void (async () => {
+        if (onFirstPage) {
+          await mergeProtectedBookmarks(scope, snapshotAt);
+        }
+        await waitForInFlightOnlineSaves(scope);
+        if (disposed) return;
+        if (onFirstPage) {
+          await mergeProtectedBookmarks(scope, snapshotAt);
+        }
+        if (disposed) return;
+        if (batch.length > 0) {
+          await cacheArticles(scope, batch);
+        }
+      })().catch(() => undefined);
+      return () => {
+        disposed = true;
+      };
     }
+
+    void (async () => {
+      if (batch.length > 0) {
+        await cacheArticles(scope, batch);
+      }
+      if (disposed || !onFirstPage) return;
+      await mergeProtectedBookmarks(scope, snapshotAt);
+    })().catch(() => undefined);
+
+    return () => {
+      disposed = true;
+    };
   });
 </script>
 

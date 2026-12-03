@@ -2,14 +2,19 @@ import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import type { OfflineArticle } from '#lib/offline/types.ts';
 import { getDb } from '#lib/server/db/index.ts';
-import { encodeArticleCursor } from '#lib/server/ranking.ts';
+import {
+  encodeArticleCursor,
+  savedOrderByClause,
+  savedTimestampExpression,
+} from '#lib/server/ranking.ts';
 
 type SavedRowWithCursor = OfflineArticle & {
   _cursor_ts: number;
 };
 
-export const load: PageServerLoad = async ({ locals, url }) => {
+export const load: PageServerLoad = async ({ locals, url, depends }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
+  depends?.('app:reader-counts');
   const db = getDb();
   const page = Math.max(
     1,
@@ -18,8 +23,8 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   const limit = 25;
   const offset = (page - 1) * limit;
   const snapshotAt = Date.now();
-  const whereClause =
-    'a.saved = 1 AND COALESCE(a.saved_at, a.updated_at, a.fetched_at) <= ?';
+  const savedTs = savedTimestampExpression('a');
+  const whereClause = `a.saved = 1 AND ${savedTs} <= ?`;
 
   const totalResult = db
     .prepare(
@@ -31,11 +36,11 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     .prepare(
       `
     SELECT a.id, a.feed_id, a.title, a.url, a.summary, a.image_url, a.published_at, a.fetched_at, a.saved, a.read, a.hidden, a.thumbs_up, a.thumbs_down,
-           COALESCE(a.saved_at, a.updated_at, a.fetched_at) AS _cursor_ts,
+           ${savedTs} AS _cursor_ts,
            f.title as feed_title, f.open_mode as feed_open_mode
     FROM articles a JOIN feeds f ON f.id = a.feed_id
     WHERE ${whereClause}
-    ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+    ORDER BY ${savedOrderByClause('a')}
     LIMIT ? OFFSET ?
   `,
     )

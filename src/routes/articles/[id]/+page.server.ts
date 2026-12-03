@@ -1,9 +1,6 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
-import {
-  isArticleOpenMode,
-  type ArticleOpenMode,
-} from '#lib/constants/article-open-modes.ts';
+import type { ArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   crawlAndSaveArticleFullText,
@@ -18,21 +15,34 @@ import { recordInteraction } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
+import { validateStreamOrigin } from '#lib/reader-queue.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
 import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
+
+type ReaderRenderMode = Exclude<ArticleOpenMode, 'tab'>;
+
+function isReaderRenderMode(value: unknown): value is ReaderRenderMode {
+  return (
+    value === 'app' ||
+    value === 'iframe' ||
+    value === 'proxy' ||
+    value === 'archive'
+  );
+}
 
 function resolveEffectiveOpenMode(
   db: ReturnType<typeof getDb>,
   requestedMode: string | null,
   feedOpenMode: unknown,
-): ArticleOpenMode | 'archive' {
-  if (requestedMode === 'archive') return 'archive';
-  if (isArticleOpenMode(requestedMode)) return requestedMode;
-  if (isArticleOpenMode(feedOpenMode)) return feedOpenMode;
+): ReaderRenderMode {
+  if (isReaderRenderMode(requestedMode)) return requestedMode;
+  if (requestedMode === 'tab') return 'app';
+  if (isReaderRenderMode(feedOpenMode)) return feedOpenMode;
+  if (feedOpenMode === 'tab') return 'app';
   const globalRow = db
     .prepare("SELECT value FROM app_settings WHERE key = 'article_open_mode'")
     .get() as { value: string | null } | undefined;
-  return isArticleOpenMode(globalRow?.value) ? globalRow.value : 'app';
+  return isReaderRenderMode(globalRow?.value) ? globalRow.value : 'app';
 }
 
 function shouldExtractImmediatelyInAppMode(
@@ -75,7 +85,12 @@ function shouldExtractImmediatelyInAppMode(
   return contentLength <= summaryLength;
 }
 
-export const load: PageServerLoad = async ({ params, locals, url }) => {
+export const load: PageServerLoad = async ({
+  params,
+  locals,
+  url,
+  isDataRequest,
+}) => {
   if (!locals.sessionId) {
     throw error(401, 'Unauthorized');
   }
@@ -139,16 +154,24 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
 
   // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
   // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
-  const { neighbors, returnPath } = resolveStreamNeighbors(
-    db,
-    {
-      id: String(article.id),
-      feed_id: String(article.feed_id),
-      published_at: (article.published_at as number | null) ?? null,
-      fetched_at: (article.fetched_at as number | null) ?? null,
-    },
-    url.searchParams.get('from'),
-  );
+  // Skip server neighbor SQL when an active client queue drives a `/__data.json` transition.
+  const rawFrom = url.searchParams.get('from');
+  const { neighbors, returnPath } =
+    isDataRequest && url.searchParams.get('queued') === '1'
+      ? {
+          neighbors: { previous: null, next: null },
+          returnPath: validateStreamOrigin(rawFrom) ?? '/',
+        }
+      : resolveStreamNeighbors(
+          db,
+          {
+            id: String(article.id),
+            feed_id: String(article.feed_id),
+            published_at: (article.published_at as number | null) ?? null,
+            fetched_at: (article.fetched_at as number | null) ?? null,
+          },
+          rawFrom,
+        );
 
   if (!article.hidden && !article.rejected && !article.thumbs_down) {
     recordInteraction(params.id, 'open');
@@ -165,7 +188,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   article.explicitly_hidden = hasExplicitHide(params.id);
 
   let archiveFailed = false;
-  if (url.searchParams.get('mode') === 'archive') {
+  if (effectiveMode === 'archive') {
     const archived = await fetchArchivedArticle(
       String(article.external_url || article.url || ''),
       String(article.title || 'Archived Article'),
@@ -212,6 +235,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
 
   return {
     article,
+    effectiveMode,
     neighbors,
     returnPath,
     archiveFailed,

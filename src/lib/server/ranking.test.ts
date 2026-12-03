@@ -391,4 +391,111 @@ describe('ranking recency boost for undated articles', () => {
       );
     }
   });
+
+  it('retains diversity ranks across hide_on_open, explicit hide, and thumbs_down between pages without promoting low-score auto-hides', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const { buildSnapshotVisibleClause, queryGlobalArticlePage } =
+      await import('./ranking');
+    const db = getDb();
+    const now = Date.now();
+
+    const visibleClause = buildSnapshotVisibleClause('a', now);
+    expect(visibleClause.params).toHaveLength(4);
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?), (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'prolific-m',
+      'https://pm.example/rss',
+      'Prolific Mutated',
+      now,
+      now,
+      'peer-m',
+      'https://peerm.example/rss',
+      'Peer Mutated',
+      now,
+      now,
+    );
+
+    const seed = (
+      id: string,
+      feedId: string,
+      score: number,
+      offsetMs: number,
+    ) => {
+      const ts = now - offsetMs;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, jev_score, combined_score, heuristic_score, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        feedId,
+        `https://example.com/${id}`,
+        id,
+        score,
+        score,
+        score,
+        ts,
+        ts,
+        now,
+        now,
+      );
+    };
+
+    // Prolific items: pm-1 (95), pm-2 (94), pm-3 (93) -> effective 103, 99.5, 96 (+8 recency boost)
+    // pm-4 has score 88 -> feed_rank=4 (-7.5) -> effective 88 + 8 - 7.5 = 88.5 (below peer-1's 90.0!)
+    // Without post-snapshot diversity retention, hiding/opening pm-1..pm-3 would promote pm-4 to feed_rank=1 (96 > 90) and skip pm-4!
+    seed('pm-1', 'prolific-m', 95, 1_000);
+    seed('pm-2', 'prolific-m', 94, 2_000);
+    seed('pm-3', 'prolific-m', 93, 3_000);
+    seed('pm-4', 'prolific-m', 88, 4_000);
+
+    // Peer feed: peer-1 (82 -> +8 = 90.0, ends Page 1), peer-2 (80 -> feed_rank=2 -> 80 + 8 - 2.5 = 85.5),
+    // plus a low-scoring junk item (20) that gets auto-hidden after snapshotAt and must NOT demote peer-2!
+    seed('peer-1', 'peer-m', 82, 5_000);
+    seed('peer-2', 'peer-m', 80, 6_000);
+    seed('peer-junk', 'peer-m', 20, 7_000);
+
+    const page1 = queryGlobalArticlePage<{ id: string }>(db, {
+      snapshotAt: now,
+      limit: 4,
+    });
+    expect(page1.articles.map((a) => a.id)).toEqual([
+      'pm-1',
+      'pm-2',
+      'pm-3',
+      'peer-1',
+    ]);
+    expect(page1.nextCursor).toBeTruthy();
+
+    // Between Page 1 and Page 2:
+    // 1. Open pm-1 with hide_on_open=true (read=1, hidden=1, heuristic_score recalculated)
+    recordInteraction('pm-1', 'open');
+    // 2. Explicitly hide pm-2 and reject pm-3 on Page 1
+    db.prepare(
+      'UPDATE articles SET hidden = 1, hidden_at = ? WHERE id = ?',
+    ).run(now + 50, 'pm-2');
+    db.prepare(
+      'UPDATE articles SET thumbs_down = 1, rejected = 1, rejected_at = ?, hidden = 1, hidden_at = ? WHERE id = ?',
+    ).run(now + 60, now + 60, 'pm-3');
+    // 3. Auto-hide low-scoring peer-junk after snapshotAt
+    applyArticleState({
+      action: 'hide',
+      articleIds: ['peer-junk'],
+    });
+
+    const page2 = queryGlobalArticlePage<{ id: string }>(db, {
+      cursor: page1.nextCursor!,
+      limit: 4,
+    });
+    // pm-4 is NOT skipped above peer-1's cursor, and peer-2 is NOT demoted by peer-junk!
+    expect(page2.articles.map((a) => a.id)).toEqual(['pm-4', 'peer-2']);
+    expect(page2.nextCursor).toBeNull();
+  });
 });

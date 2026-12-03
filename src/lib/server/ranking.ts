@@ -1,4 +1,19 @@
 import type Database from 'better-sqlite3';
+import {
+  ArticleCursorError,
+  parseArticleSort,
+  parseStrictArticleSort,
+  type ArticleCursor,
+  type ArticleSort,
+} from '#lib/constants/article-sort.ts';
+
+export {
+  ArticleCursorError,
+  parseArticleSort,
+  parseStrictArticleSort,
+  type ArticleCursor,
+  type ArticleSort,
+};
 
 /**
  * Ranking expressions shared by the reading list, inbox, feed view, and API.
@@ -11,6 +26,21 @@ import type Database from 'better-sqlite3';
  */
 export function effectiveScoreExpression(alias = 'a'): string {
   return `COALESCE(NULLIF(${alias}.combined_score, 0), ${alias}.heuristic_score, 0)`;
+}
+
+export function effectiveTimestampExpression(alias = 'a'): string {
+  const prefix = alias ? `${alias}.` : '';
+  return `COALESCE(${prefix}published_at, ${prefix}fetched_at)`;
+}
+
+export function savedTimestampExpression(alias = 'a'): string {
+  const prefix = alias ? `${alias}.` : '';
+  return `COALESCE(${prefix}saved_at, ${prefix}updated_at, ${prefix}fetched_at)`;
+}
+
+export function savedOrderByClause(alias = 'a'): string {
+  const prefix = alias ? `${alias}.` : '';
+  return `${savedTimestampExpression(alias)} DESC, ${prefix}id DESC`;
 }
 
 function resolveReferenceTimeExpression(referenceTimeMs?: number): string {
@@ -29,7 +59,7 @@ function articleAgeDaysExpression(
   referenceTimeMs?: number,
 ): string {
   const nowExpr = resolveReferenceTimeExpression(referenceTimeMs);
-  return `(MAX(0.0, (${nowExpr} - COALESCE(${alias}.published_at, ${alias}.fetched_at)) / 86400000.0))`;
+  return `(MAX(0.0, (${nowExpr} - ${effectiveTimestampExpression(alias)}) / 86400000.0))`;
 }
 
 export function rankingScoreExpression(
@@ -50,45 +80,22 @@ export function rankingScoreExpression(
   return `(${effective} + ${recentBoost} - ${agePenalty})`;
 }
 
-export type ArticleSort = 'ranked' | 'newest' | 'oldest';
-
-export class ArticleCursorError extends Error {
-  constructor(message = 'Invalid article cursor') {
-    super(message);
-    this.name = 'ArticleCursorError';
-  }
+export function chronologicalOrderByClause(
+  sort: 'newest' | 'oldest',
+  alias = 'a',
+): string {
+  const dir = sort === 'oldest' ? 'ASC' : 'DESC';
+  const prefix = alias ? `${alias}.` : '';
+  return `${effectiveTimestampExpression(alias)} ${dir}, ${prefix}id ${dir}`;
 }
 
-export type ArticleCursor = {
-  sort: ArticleSort;
-  snapshotAt: number;
-  score?: number;
-  timestamp: number;
-  id: string;
-};
-
-export function parseArticleSort(
-  value: string | null | undefined,
-): ArticleSort {
-  if (value === 'newest' || value === 'latest') return 'newest';
-  if (value === 'oldest') return 'oldest';
-  return 'ranked';
+export function diversifiedScoreExpression(alias?: string): string {
+  const prefix = alias ? `${alias}.` : '';
+  return `(${prefix}rank_score - MIN((${prefix}feed_rank - 1) * 2.5, 15))`;
 }
 
-export function parseStrictArticleSort(
-  value: string | null | undefined,
-): ArticleSort {
-  if (
-    value === null ||
-    value === undefined ||
-    value === '' ||
-    value === 'ranked'
-  ) {
-    return 'ranked';
-  }
-  if (value === 'newest' || value === 'latest') return 'newest';
-  if (value === 'oldest') return 'oldest';
-  throw new ArticleCursorError('sort must be ranked, newest, or oldest');
+export function diversifiedOrderByClause(alias?: string): string {
+  return `${diversifiedScoreExpression(alias)} DESC, ${chronologicalOrderByClause('newest', alias ?? '')}`;
 }
 
 export function encodeArticleCursor(cursor: ArticleCursor): string {
@@ -183,6 +190,172 @@ export function buildSnapshotUnreadClause(
   };
 }
 
+export function buildSnapshotVisibleClause(
+  alias: string,
+  snapshotAt: number,
+): { sql: string; params: [number, number, number, number] } {
+  const snapshotSecondMs = Math.floor(snapshotAt / 1000) * 1000;
+  return {
+    sql: `((${alias}.hidden = 0 OR (${alias}.hidden_at IS NOT NULL AND (${alias}.hidden_at >= ? OR (${alias}.hidden_at % 1000 = 0 AND ${alias}.hidden_at >= ?)))) AND (${alias}.thumbs_down = 0 OR (${alias}.rejected_at IS NOT NULL AND (${alias}.rejected_at >= ? OR (${alias}.rejected_at % 1000 = 0 AND ${alias}.rejected_at >= ?)))))`,
+    params: [snapshotAt, snapshotSecondMs, snapshotAt, snapshotSecondMs],
+  };
+}
+
+export function buildArticleCursorWhereClause(
+  cursor: ArticleCursor,
+  options: {
+    idExpr?: string;
+    timestampExpr?: string;
+    scoreExpr?: string;
+  } = {},
+): { sql: string; params: Array<string | number> } {
+  const idExpr = options.idExpr ?? 'id';
+  const tsExpr = options.timestampExpr ?? 'effective_ts';
+  if (cursor.sort === 'ranked') {
+    const scoreExpr = options.scoreExpr ?? 'effective_score';
+    const cursorScore = Number(cursor.score ?? 0);
+    return {
+      sql: `${idExpr} != ? AND (${scoreExpr} < ? OR (${scoreExpr} = ? AND ${tsExpr} < ?) OR (${scoreExpr} = ? AND ${tsExpr} = ? AND ${idExpr} < ?))`,
+      params: [
+        cursor.id,
+        cursorScore,
+        cursorScore,
+        cursor.timestamp,
+        cursorScore,
+        cursor.timestamp,
+        cursor.id,
+      ],
+    };
+  }
+
+  const cmp = cursor.sort === 'oldest' ? '>' : '<';
+  return {
+    sql: `${idExpr} != ? AND (${tsExpr} ${cmp} ? OR (${tsExpr} = ? AND ${idExpr} ${cmp} ?))`,
+    params: [cursor.id, cursor.timestamp, cursor.timestamp, cursor.id],
+  };
+}
+
+export function buildFeedDiversityCte(
+  whereClause: string,
+  options: {
+    cteName?: string;
+    partitionBy?: string;
+    referenceTimeMs?: number;
+    windowOrderPrefix?: string;
+  } = {},
+): string {
+  const cteName = options.cteName ?? 'ranked_article_ids';
+  const partitionBy = options.partitionBy ?? 'a.feed_id, a.read';
+  const score = rankingScoreExpression('a', options.referenceTimeMs);
+  const windowOrderPrefix = options.windowOrderPrefix ?? '';
+  return `${cteName} AS (
+      SELECT a.id, a.feed_id, a.read, a.hidden, a.thumbs_down, a.published_at, a.fetched_at,
+             ${score} AS rank_score,
+             ROW_NUMBER() OVER (
+               PARTITION BY ${partitionBy}
+               ORDER BY ${windowOrderPrefix}${score} DESC,
+                        ${chronologicalOrderByClause('newest', 'a')}
+             ) AS feed_rank
+      FROM articles a
+      JOIN feeds f ON f.id = a.feed_id
+      WHERE ${whereClause}
+    )`;
+}
+
+export type GlobalStreamFilterOptions = {
+  category?: string | null;
+  unreadOnly?: boolean;
+  unreadSnapshotAt?: number;
+  visibleSnapshotAt?: number;
+  includeArticleId?: string;
+  anchorVisibility?: boolean;
+  feedId?: string | null;
+  snapshotAt?: number;
+  excludeIds?: readonly string[];
+};
+
+export function buildGlobalStreamFilter(
+  options: GlobalStreamFilterOptions = {},
+): { whereClause: string; params: Array<string | number> } {
+  const parts: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (!options.feedId) {
+    parts.push('f.enabled = 1');
+  }
+  if (
+    options.visibleSnapshotAt !== undefined &&
+    Number.isSafeInteger(options.visibleSnapshotAt)
+  ) {
+    const snapshotVisible = buildSnapshotVisibleClause(
+      'a',
+      options.visibleSnapshotAt,
+    );
+    parts.push(snapshotVisible.sql);
+    params.push(...snapshotVisible.params);
+  } else if (options.includeArticleId && options.anchorVisibility !== false) {
+    parts.push('((a.hidden = 0 AND a.thumbs_down = 0) OR a.id = ?)');
+    params.push(options.includeArticleId);
+  } else {
+    parts.push('a.hidden = 0', 'a.thumbs_down = 0');
+  }
+
+  const category = options.category?.trim();
+  if (category) {
+    parts.push('TRIM(f.category) = ?');
+    params.push(category);
+  }
+
+  if (options.unreadOnly) {
+    if (
+      options.unreadSnapshotAt !== undefined &&
+      Number.isSafeInteger(options.unreadSnapshotAt)
+    ) {
+      const snapshotUnread = buildSnapshotUnreadClause(
+        'a',
+        options.unreadSnapshotAt,
+      );
+      parts.push(snapshotUnread.sql);
+      params.push(...snapshotUnread.params);
+    } else if (options.includeArticleId) {
+      parts.push('(a.read = 0 OR a.id = ?)');
+      params.push(options.includeArticleId);
+    } else {
+      parts.push('a.read = 0');
+    }
+  }
+
+  if (options.feedId) {
+    parts.push('a.feed_id = ?');
+    params.push(options.feedId);
+  }
+
+  if (
+    options.snapshotAt !== undefined &&
+    Number.isSafeInteger(options.snapshotAt)
+  ) {
+    parts.push('a.fetched_at <= ?');
+    params.push(options.snapshotAt);
+  }
+
+  const excludeIds = Array.from(
+    new Set(
+      (options.excludeIds ?? []).filter(
+        (id) => typeof id === 'string' && id.length > 0 && id.length <= 128,
+      ),
+    ),
+  ).slice(0, 200);
+  if (excludeIds.length > 0) {
+    parts.push(`a.id NOT IN (${excludeIds.map(() => '?').join(', ')})`);
+    params.push(...excludeIds);
+  }
+
+  return {
+    whereClause: parts.join(' AND '),
+    params,
+  };
+}
+
 const ARTICLE_COLUMNS = `
   a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url, a.categories,
   a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
@@ -267,7 +440,7 @@ function executeGlobalArticleQuery(
 
   if (sort === 'newest' || sort === 'oldest') {
     const dir = sort === 'oldest' ? 'ASC' : 'DESC';
-    const cmp = sort === 'oldest' ? '>' : '<';
+    const tsExpr = effectiveTimestampExpression('a');
     const whereParts = [`(${preWindowWhere})`];
     const queryParams: unknown[] = [...preWindowParams];
 
@@ -276,16 +449,12 @@ function executeGlobalArticleQuery(
     }
 
     if (decodedCursor) {
-      const tsExpr = 'COALESCE(a.published_at, a.fetched_at, 0)';
-      whereParts.push(
-        `a.id != ? AND (${tsExpr} ${cmp} ? OR (${tsExpr} = ? AND a.id ${cmp} ?))`,
-      );
-      queryParams.push(
-        decodedCursor.id,
-        decodedCursor.timestamp,
-        decodedCursor.timestamp,
-        decodedCursor.id,
-      );
+      const cursorClause = buildArticleCursorWhereClause(decodedCursor, {
+        idExpr: 'a.id',
+        timestampExpr: tsExpr,
+      });
+      whereParts.push(cursorClause.sql);
+      queryParams.push(...cursorClause.params);
     } else if (cleanExcludeIds.length > 0) {
       whereParts.push(
         `a.id NOT IN (${cleanExcludeIds.map(() => '?').join(', ')})`,
@@ -296,12 +465,11 @@ function executeGlobalArticleQuery(
     const query = `
       WITH page AS (
         SELECT a.id,
-               COALESCE(a.published_at, a.fetched_at, 0) AS effective_ts
+               ${tsExpr} AS effective_ts
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE ${whereParts.join(' AND ')}
-        ORDER BY effective_ts ${dir},
-                 a.id ${dir}
+        ORDER BY ${chronologicalOrderByClause(sort, 'a')}
         LIMIT ? OFFSET ?
       )
       SELECT ${ARTICLE_COLUMNS},
@@ -309,16 +477,14 @@ function executeGlobalArticleQuery(
       FROM page p
       JOIN articles a ON a.id = p.id
       JOIN feeds f ON f.id = a.feed_id
-      ORDER BY p.effective_ts ${dir},
-               p.id ${dir}
+      ORDER BY p.effective_ts ${dir}, p.id ${dir}
     `;
     return db
       .prepare(query)
       .all(...queryParams, limit, effectiveOffset) as InternalScoredRow[];
   }
 
-  const score = rankingScoreExpression('a', referenceTimeMs);
-  const postWhereParts = ['1 = 1'];
+  const postWhereParts = ['hidden = 0', 'thumbs_down = 0'];
   const postWhereParams: unknown[] = [];
 
   if (postWindowUnreadOnly) {
@@ -326,19 +492,9 @@ function executeGlobalArticleQuery(
   }
 
   if (decodedCursor) {
-    const cursorScore = decodedCursor.score as number;
-    postWhereParts.push(
-      'id != ? AND (effective_score < ? OR (effective_score = ? AND effective_ts < ?) OR (effective_score = ? AND effective_ts = ? AND id < ?))',
-    );
-    postWhereParams.push(
-      decodedCursor.id,
-      cursorScore,
-      cursorScore,
-      decodedCursor.timestamp,
-      cursorScore,
-      decodedCursor.timestamp,
-      decodedCursor.id,
-    );
+    const cursorClause = buildArticleCursorWhereClause(decodedCursor);
+    postWhereParts.push(cursorClause.sql);
+    postWhereParams.push(...cursorClause.params);
   } else if (cleanExcludeIds.length > 0) {
     postWhereParts.push(
       `id NOT IN (${cleanExcludeIds.map(() => '?').join(', ')})`,
@@ -346,48 +502,37 @@ function executeGlobalArticleQuery(
     postWhereParams.push(...cleanExcludeIds);
   }
 
-  // In snapshot-bounded unread streams, preWindowWhere already restricts rows
-  // to items that were unread at snapshotAt. Keeping newly-read items
-  // (`a.read = 1`) ahead of remaining unread siblings in ROW_NUMBER() preserves
-  // initial diversity penalties even after `recordInteraction` clears `jev_score`
-  // or recalculates `heuristic_score` on opened/read items, while post-window
-  // `read = 0` omits them from the returned page.
+  // In snapshot-bounded continuations, preWindowWhere retains items that were
+  // read, hidden, or rejected after snapshotAt so prolific feeds keep their
+  // initial diversity penalties across pages. Ordering newly-read/opened items
+  // ahead of unconsumed siblings in the unread-at-snapshot partition preserves
+  // leading slots after `open` / `hide_on_open` score updates without promoting
+  // lower-scoring hidden or auto-hidden items ahead of higher-scoring stories.
   const windowOrderPrefix =
-    postWindowUnreadOnly && referenceTimeMs !== undefined
-      ? 'a.read DESC, '
-      : '';
+    referenceTimeMs !== undefined ? 'a.read DESC, ' : '';
+
+  const diversityCte = buildFeedDiversityCte(preWindowWhere, {
+    partitionBy: `a.feed_id, ${partitionReadExpr}`,
+    referenceTimeMs,
+    windowOrderPrefix,
+  });
 
   const query = `
-    WITH ranked_article_ids AS (
-      SELECT a.id,
-             a.feed_id,
-             a.read,
-             COALESCE(a.published_at, a.fetched_at, 0) AS effective_ts,
-             ${score} AS rank_score,
-             ROW_NUMBER() OVER (
-               PARTITION BY a.feed_id, ${partitionReadExpr}
-               ORDER BY ${windowOrderPrefix}${score} DESC,
-                        COALESCE(a.published_at, a.fetched_at, 0) DESC,
-                        a.id DESC
-             ) AS feed_rank
-      FROM articles a
-      JOIN feeds f ON f.id = a.feed_id
-      WHERE ${preWindowWhere}
-    ),
+    WITH ${diversityCte},
     scored_articles AS (
       SELECT id,
              read,
-             effective_ts,
-             (rank_score - MIN((feed_rank - 1) * 2.5, 15)) AS effective_score
+             hidden,
+             thumbs_down,
+             ${effectiveTimestampExpression('')} AS effective_ts,
+             ${diversifiedScoreExpression()} AS effective_score
       FROM ranked_article_ids
     ),
     page AS (
       SELECT id, effective_score, effective_ts
       FROM scored_articles
       WHERE ${postWhereParts.join(' AND ')}
-      ORDER BY effective_score DESC,
-               effective_ts DESC,
-               id DESC
+      ORDER BY effective_score DESC, effective_ts DESC, id DESC
       LIMIT ? OFFSET ?
     )
     SELECT ${ARTICLE_COLUMNS},
@@ -396,9 +541,7 @@ function executeGlobalArticleQuery(
     FROM page p
     JOIN articles a ON a.id = p.id
     JOIN feeds f ON f.id = a.feed_id
-    ORDER BY p.effective_score DESC,
-             p.effective_ts DESC,
-             p.id DESC
+    ORDER BY p.effective_score DESC, p.effective_ts DESC, p.id DESC
   `;
 
   return db
@@ -450,39 +593,46 @@ export function queryGlobalArticlePage<
       ? options.snapshotAt
       : Date.now());
 
-  const preWhereParts = options.feedId
-    ? ['a.hidden = 0', 'a.thumbs_down = 0', 'a.feed_id = ?']
-    : ['f.enabled = 1', 'a.hidden = 0', 'a.thumbs_down = 0'];
-  const preWhereParams: unknown[] = options.feedId ? [options.feedId] : [];
-
-  const category = options.category?.trim();
-  if (category) {
-    preWhereParts.push('TRIM(f.category) = ?');
-    preWhereParams.push(category);
-  }
-
-  preWhereParts.push('a.fetched_at <= ?');
-  preWhereParams.push(snapshotAt);
-
   const unreadOnly = Boolean(options.unreadOnly);
-  const snapshotUnread = buildSnapshotUnreadClause('a', snapshotAt);
+  const useSnapshotRetention = Boolean(
+    decodedCursor ||
+    (options.offset ?? 0) > 0 ||
+    (options.excludeIds?.length ?? 0) > 0,
+  );
+  const { whereClause: preWindowWhere, params: preWindowParams } =
+    buildGlobalStreamFilter({
+      category: options.category,
+      feedId: options.feedId,
+      visibleSnapshotAt:
+        sort === 'ranked' && useSnapshotRetention ? snapshotAt : undefined,
+      unreadOnly:
+        sort === 'ranked' ? unreadOnly && useSnapshotRetention : unreadOnly,
+      unreadSnapshotAt:
+        sort === 'ranked' && unreadOnly && useSnapshotRetention
+          ? snapshotAt
+          : undefined,
+      ...(sort === 'ranked' && unreadOnly && !useSnapshotRetention
+        ? { unreadOnly: true }
+        : {}),
+      snapshotAt,
+    });
+
   let partitionReadExpr = 'a.read';
   let partitionParams: unknown[] = [];
 
   if (sort === 'ranked') {
     if (unreadOnly) {
-      preWhereParts.push(snapshotUnread.sql);
-      preWhereParams.push(...snapshotUnread.params);
       partitionReadExpr = '0';
-    } else {
+    } else if (useSnapshotRetention) {
+      const snapshotUnread = buildSnapshotUnreadClause('a', snapshotAt);
       partitionReadExpr = `CASE WHEN ${snapshotUnread.sql} THEN 0 ELSE 1 END`;
       partitionParams = [...snapshotUnread.params];
     }
   }
 
   const rows = executeGlobalArticleQuery(db, {
-    preWindowWhere: preWhereParts.join(' AND '),
-    preWindowParams: preWhereParams,
+    preWindowWhere,
+    preWindowParams,
     partitionReadExpr,
     partitionParams,
     postWindowUnreadOnly: unreadOnly,
@@ -596,41 +746,24 @@ export function queryGlobalArticleRankingByIds(
 
   const idPlaceholders = articleIds.map(() => '?').join(', ');
   if (sort === 'newest' || sort === 'oldest') {
-    const dir = sort === 'oldest' ? 'ASC' : 'DESC';
     const query = `
       SELECT ${ARTICLE_COLUMNS}
       FROM articles a
       JOIN feeds f ON f.id = a.feed_id
       WHERE (${whereClause}) AND a.id IN (${idPlaceholders})
-      ORDER BY COALESCE(a.published_at, a.fetched_at) ${dir},
-               a.id ${dir}
+      ORDER BY ${chronologicalOrderByClause(sort, 'a')}
     `;
     return db.prepare(query).all(...whereParams, ...articleIds);
   }
 
-  const score = rankingScoreExpression('a');
   const query = `
-    WITH ranked_article_ids AS (
-      SELECT a.id, a.feed_id, a.published_at, a.fetched_at,
-             ${score} AS rank_score,
-             ROW_NUMBER() OVER (
-               PARTITION BY a.feed_id, a.read
-               ORDER BY ${score} DESC,
-                        COALESCE(a.published_at, a.fetched_at) DESC,
-                        a.id DESC
-             ) AS feed_rank
-      FROM articles a
-      JOIN feeds f ON f.id = a.feed_id
-      WHERE ${whereClause}
-    )
+    WITH ${buildFeedDiversityCte(whereClause)}
     SELECT ${ARTICLE_COLUMNS}
     FROM ranked_article_ids p
     JOIN articles a ON a.id = p.id
     JOIN feeds f ON f.id = a.feed_id
     WHERE p.id IN (${idPlaceholders})
-    ORDER BY p.rank_score - MIN((p.feed_rank - 1) * 2.5, 15) DESC,
-             COALESCE(p.published_at, p.fetched_at) DESC,
-             p.id DESC
+    ORDER BY ${diversifiedOrderByClause('p')}
   `;
 
   return db.prepare(query).all(...whereParams, ...articleIds);

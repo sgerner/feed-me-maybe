@@ -4,12 +4,15 @@ import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import {
   ArticleCursorError,
+  buildGlobalStreamFilter,
   decodeArticleCursor,
   encodeArticleCursor,
   parseArticleSort,
   parseStrictArticleSort,
   queryGlobalArticlePage,
   queryGlobalArticleRankingByIds,
+  savedOrderByClause,
+  savedTimestampExpression,
   type ArticleCursor,
   type ArticleSort,
 } from '#lib/server/ranking.ts';
@@ -142,26 +145,25 @@ export const GET: RequestHandler = async ({ locals, url }) => {
           FROM articles a
           JOIN feeds f ON f.id = a.feed_id
           WHERE ${savedWhere} AND a.id IN (${placeholders})
-          ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+          ORDER BY ${savedOrderByClause('a')}
         `,
         )
         .all(...savedParams, ...articleIds);
       return Response.json({ articles, nextCursor: null });
     }
 
+    const savedTs = savedTimestampExpression('a');
     const savedSnapshotAt = decodedCursor?.snapshotAt ?? snapshotAt;
     if (
       savedSnapshotAt !== undefined &&
       Number.isSafeInteger(savedSnapshotAt)
     ) {
-      savedWhere +=
-        ' AND COALESCE(a.saved_at, a.updated_at, a.fetched_at) <= ?';
+      savedWhere += ` AND ${savedTs} <= ?`;
       savedParams.push(savedSnapshotAt);
     }
 
     if (decodedCursor) {
-      savedWhere +=
-        ' AND (COALESCE(a.saved_at, a.updated_at, a.fetched_at), a.id) < (?, ?)';
+      savedWhere += ` AND (${savedTs}, a.id) < (?, ?)`;
       savedParams.push(decodedCursor.timestamp, decodedCursor.id);
     } else if (excludeIds.length > 0) {
       savedWhere += ` AND a.id NOT IN (${excludeIds.map(() => '?').join(', ')})`;
@@ -174,12 +176,12 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         SELECT a.id, a.feed_id, a.title, a.url, a.summary, a.image_url,
                a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
                a.thumbs_up, a.thumbs_down,
-               COALESCE(a.saved_at, a.updated_at, a.fetched_at) AS _cursor_ts,
+               ${savedTs} AS _cursor_ts,
                f.title as feed_title, f.open_mode as feed_open_mode
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE ${savedWhere}
-        ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+        ORDER BY ${savedOrderByClause('a')}
         LIMIT ? OFFSET ?
       `,
       )
@@ -213,22 +215,11 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   const category = url.searchParams.get('category');
 
   if (isArticleIdRequest) {
-    let whereClause = feedId
-      ? 'a.hidden = 0 AND a.thumbs_down = 0'
-      : 'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0';
-    const params: unknown[] = [];
-
-    if (category) {
-      whereClause += ' AND TRIM(f.category) = ?';
-      params.push(category);
-    }
-    if (unreadOnly) {
-      whereClause += ' AND a.read = 0';
-    }
-    if (feedId) {
-      whereClause += ' AND a.feed_id = ?';
-      params.push(feedId);
-    }
+    const { whereClause, params } = buildGlobalStreamFilter({
+      category,
+      unreadOnly,
+      feedId,
+    });
 
     const articleIds = Array.from(
       new Set(requestedIds.filter((id) => id.length > 0 && id.length <= 128)),

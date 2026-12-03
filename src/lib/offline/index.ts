@@ -12,6 +12,15 @@ export {
   refreshOfflineArticleBodies,
 } from './store';
 export {
+  beginOnlineSave,
+  clearOnlineSaves,
+  clearSettledOnlineSave,
+  getProtectedOnlineSaveIds,
+  getProtectedOnlineSaveKeys,
+  hasInFlightOnlineSaves,
+  waitForInFlightOnlineSaves,
+} from './online-saves';
+export {
   dismissBlockedOfflineMutations,
   enqueueOfflineMutation,
   getOfflineSyncStatus,

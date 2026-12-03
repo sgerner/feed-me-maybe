@@ -95,6 +95,7 @@
     type CardSwipeDirection,
   } from '#lib/utils/article-card-ui.ts';
   import {
+    applyMutationToCachedArticle,
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
@@ -103,9 +104,12 @@
   } from '#lib/offline/index.ts';
   import {
     buildReaderArticleHref,
+    canSkipServerNeighbors,
+    normalizeReaderQueue,
     READER_QUEUE_STORAGE_KEY,
     serializeReaderQueue,
     validateStreamOrigin,
+    type ReaderQueue,
     type ReaderQueuePagination,
   } from '#lib/reader-queue.ts';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
@@ -310,6 +314,29 @@
     return '';
   }
 
+  function stripQuotedSearchSegments(rawQuery: string): string {
+    return rawQuery.replace(/"[^"]*"/g, ' ');
+  }
+
+  function streamAllowsHiddenArticles(): boolean {
+    if (savedOnly || isBoostReview) return true;
+    if (
+      pageStore.url.pathname.startsWith('/feeds/') &&
+      pageStore.url.searchParams.get('showHidden') === '1'
+    ) {
+      return true;
+    }
+    if (pageStore.url.pathname === '/search') {
+      const rawSearch =
+        pageStore.url.searchParams.get('q') ||
+        pageStore.url.searchParams.get('query') ||
+        '';
+      const unquoted = stripQuotedSearchSegments(rawSearch);
+      return /(?:^|\s)is:(?:hidden|rejected)(?=\s|$)/i.test(unquoted);
+    }
+    return false;
+  }
+
   async function openArticle(
     article: Article,
     options: { forceTab?: boolean } = {},
@@ -360,19 +387,21 @@
     const globalMode = pageStore.data.globalSettings?.articleOpenMode || 'app';
     const hideOnOpen = Boolean(pageStore.data.globalSettings?.hideOnOpen);
     const mode = forceTab ? 'tab' : article.feed_open_mode || globalMode;
-    const willHideOnOpen = hideOnOpen && !article.saved && !isBoostReview;
-    const shouldRemoveOpened =
-      !savedOnly && mode === 'tab' && (willHideOnOpen || isUnreadOnlyView);
-    const articleIndex = shouldRemoveOpened
-      ? articles.findIndex((a: Article) => a.id === article.id)
-      : -1;
-    const previousArticle =
-      shouldRemoveOpened && articleIndex >= 0 ? articles[articleIndex] : null;
+    const willHideOnOpen =
+      hideOnOpen &&
+      !savedOnly &&
+      !article.saved &&
+      !article.hidden &&
+      !streamAllowsHiddenArticles();
+    const shouldRemoveOnTabOpen =
+      mode === 'tab' && !savedOnly && (willHideOnOpen || isUnreadOnlyView);
+    const articleIndex = articles.findIndex(
+      (a: Article) => a.id === article.id,
+    );
+    const previousArticle = articleIndex >= 0 ? articles[articleIndex] : null;
 
     writeScrollRestoreState();
-    if (mode !== 'tab') {
-      writeReaderQueue();
-    }
+    const writtenQueue = mode !== 'tab' ? writeReaderQueue() : null;
 
     if (openingTimeout) clearTimeout(openingTimeout);
     openingArticle = {
@@ -388,7 +417,7 @@
         }
       }, 1200);
 
-      if (shouldRemoveOpened && previousArticle) {
+      if (shouldRemoveOnTabOpen && previousArticle) {
         const card = document.getElementById(`article-${article.id}`);
         const focusedInCard = card?.contains(document.activeElement);
         articles = articles.filter((a: Article) => a.id !== article.id);
@@ -410,10 +439,17 @@
         } else {
           onSnapshotCountDelta?.(-1);
         }
-      } else if (!article.read) {
-        articles = articles.map((item: Article) =>
-          item.id === article.id ? { ...item, read: true } : item,
+      } else if (previousArticle && !previousArticle.read) {
+        articles = articles.map((a: Article) =>
+          a.id === article.id ? { ...a, read: true } : a,
         );
+        if (savedOnly) {
+          void applyMutationToCachedArticle(
+            offlineScope(),
+            article.id,
+            'read',
+          ).catch(() => undefined);
+        }
       }
 
       try {
@@ -447,6 +483,7 @@
           buildReaderArticleHref(article.id, {
             mode,
             from: currentStreamOrigin(),
+            queued: canSkipServerNeighbors(writtenQueue, article.id),
           }),
         );
       } catch (err) {
@@ -698,8 +735,17 @@
     try {
       const raw = sessionStorage.getItem(READER_QUEUE_STORAGE_KEY);
       if (!raw) return;
-      const parsed = JSON.parse(raw) as { source?: unknown } | null;
-      if (validateStreamOrigin(parsed?.source) === activeOrigin) {
+      const parsed = JSON.parse(raw) as {
+        source?: unknown;
+        scope?: unknown;
+      } | null;
+      const activeScope = offlineScope();
+      const storedScope =
+        typeof parsed?.scope === 'string' ? parsed.scope.trim() : '';
+      if (
+        (!storedScope || storedScope === activeScope) &&
+        validateStreamOrigin(parsed?.source) === activeOrigin
+      ) {
         writeReaderQueue();
       }
     } catch {
@@ -1052,18 +1098,22 @@
     };
   }
 
-  function writeReaderQueue(): void {
+  function writeReaderQueue(): ReaderQueue | null {
     try {
-      const serialized = serializeReaderQueue({
+      const queue = normalizeReaderQueue({
         ids: articles.map((item: Article) => item.id),
         source: currentStreamOrigin(),
+        scope: offlineScope(),
         pagination: currentQueuePagination(),
       });
-      if (serialized) {
-        sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
-      }
+      if (!queue) return null;
+      const serialized = serializeReaderQueue(queue);
+      if (!serialized) return null;
+      sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
+      return queue;
     } catch {
       // Direct reader navigation still works without session storage.
+      return null;
     }
   }
 

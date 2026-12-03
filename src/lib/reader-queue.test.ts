@@ -9,9 +9,14 @@ import {
   applyQueuePageResponse,
   buildQueueNextPageRequest,
   buildReaderArticleHref,
+  canSkipServerNeighbors,
+  extendReaderQueue,
+  getQueueDismissalChange,
   isActiveArticleReaderPage,
+  isArticleDismissedFromStream,
   isSavedStreamOrigin,
   parseStoredReaderQueue,
+  readDismissedQueueIds,
   resolveReaderReturnPath,
   serializeReaderQueue,
   shouldPrefetchReaderQueue,
@@ -635,5 +640,131 @@ describe('stale-queue rejection and cross-page reader queues', () => {
         nextCursor: null,
       });
     });
+  });
+
+  it('isolates stored queues and dismissed IDs across user scopes and supports Undo slot restoration', () => {
+    const rawUserA = serializeReaderQueue({
+      ids: ['q-1', 'q-2', 'q-3'],
+      dismissedIds: ['q-2'],
+      source: '/saved',
+      scope: 'user-a',
+      pagination: {
+        kind: 'articles',
+        nextCursor: 'saved-cur-1',
+        initialPage: 2,
+        limit: 25,
+      },
+    });
+    expect(rawUserA).toBeTruthy();
+
+    // Matching scope preserves ids, dismissedIds, scope, and initialPage
+    const parsedSameScope = parseStoredReaderQueue(rawUserA, {
+      articleId: 'q-2',
+      rawFrom: '/saved',
+      scope: 'user-a',
+    });
+    expect(parsedSameScope).toMatchObject({
+      ids: ['q-1', 'q-2', 'q-3'],
+      dismissedIds: ['q-2'],
+      source: '/saved',
+      scope: 'user-a',
+      pagination: {
+        kind: 'articles',
+        nextCursor: 'saved-cur-1',
+        initialPage: 2,
+      },
+    });
+    expect(readDismissedQueueIds(rawUserA, '/saved', 'user-a')).toEqual([
+      'q-2',
+    ]);
+
+    // Switching user/offline scope rejects the previous user's queue and dismissed IDs
+    expect(
+      parseStoredReaderQueue(rawUserA, {
+        articleId: 'q-1',
+        rawFrom: '/saved',
+        scope: 'user-b',
+      }),
+    ).toBeNull();
+    expect(readDismissedQueueIds(rawUserA, '/saved', 'user-b')).toEqual([]);
+
+    // Boundary rules for skipping server neighbors (`queued=1`)
+    expect(canSkipServerNeighbors(parsedSameScope, 'q-1', ['q-2'])).toBe(false); // initialPage=2 has uncached prior page
+    expect(canSkipServerNeighbors(parsedSameScope, 'q-2', ['q-2'])).toBe(false); // dismissed item cannot skip
+    expect(canSkipServerNeighbors(parsedSameScope, 'q-3', ['q-2'])).toBe(false); // end of queue with nextCursor cannot skip
+
+    const pageOneQueue: ReaderQueue = {
+      ids: ['q-1', 'q-2', 'q-3'],
+      source: '/inbox',
+      scope: 'user-a',
+      pagination: {
+        kind: 'articles',
+        nextCursor: 'inbox-cur-1',
+        limit: 25,
+      },
+    };
+    expect(canSkipServerNeighbors(pageOneQueue, 'q-1')).toBe(true); // Page 1 start has known null previous and queued q-2 next
+    expect(canSkipServerNeighbors(pageOneQueue, 'q-2')).toBe(true); // Interior item has both neighbors in queue
+    expect(canSkipServerNeighbors(pageOneQueue, 'q-3')).toBe(false); // Tail needs nextCursor prefetch
+    expect(
+      buildReaderArticleHref('q-2', {
+        mode: null,
+        from: '/inbox',
+        queued: true,
+      }),
+    ).toBe('/articles/q-2?from=%2Finbox&queued=1');
+
+    //Fallback neighbor extension splices into the exact relative neighbor slot
+    const extendedBefore = extendReaderQueue(pageOneQueue, 'q-0', {
+      neighbors: { next: 'q-1' },
+    });
+    expect(extendedBefore.ids).toEqual(['q-0', 'q-1', 'q-2', 'q-3']);
+
+    // Dismissal and Undo transitions across streams keep ids intact while toggling dismissed state
+    expect(getQueueDismissalChange('/saved', 'unsave')).toBe(true);
+    expect(getQueueDismissalChange('/saved', 'save')).toBe(false); // Undo unsave restores slot!
+    expect(getQueueDismissalChange('/saved', 'hide')).toBeNull();
+
+    expect(getQueueDismissalChange('/recovery', 'restore')).toBe(true);
+    expect(getQueueDismissalChange('/recovery', 'hide')).toBe(false); // Undo restore!
+    expect(
+      getQueueDismissalChange('/recovery?reason=hide_on_open', 'hide'),
+    ).toBe(true);
+    expect(getQueueDismissalChange('/feeds/f-1?showHidden=1', 'restore')).toBe(
+      true,
+    );
+    expect(getQueueDismissalChange('/feeds/f-1?showHidden=1', 'hide')).toBe(
+      true,
+    );
+
+    expect(getQueueDismissalChange('/search?q=is%3Asaved', 'unsave')).toBe(
+      true,
+    );
+    expect(getQueueDismissalChange('/search?q=is%3Asaved', 'save')).toBe(false);
+    expect(getQueueDismissalChange('/search?q=is%3Ahidden', 'restore')).toBe(
+      true,
+    );
+    expect(getQueueDismissalChange('/search?q=is%3Ahidden', 'hide')).toBe(
+      false,
+    );
+    expect(getQueueDismissalChange('/inbox', 'hide')).toBe(true);
+    expect(getQueueDismissalChange('/inbox', 'restore')).toBe(false);
+
+    expect(
+      isArticleDismissedFromStream('/inbox', {
+        saved: false,
+        hidden: true,
+        explicitlyHidden: false,
+        disliked: false,
+      }),
+    ).toBe(false); // hide_on_open does NOT count as explicit dismissal on normal streams
+    expect(
+      isArticleDismissedFromStream('/inbox', {
+        saved: false,
+        hidden: true,
+        explicitlyHidden: true,
+        disliked: false,
+      }),
+    ).toBe(true);
   });
 });

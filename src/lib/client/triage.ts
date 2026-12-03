@@ -12,6 +12,10 @@ import {
   type OfflineArticle,
   type OfflineMutationType,
 } from '#lib/offline/index.ts';
+import {
+  beginOnlineSave,
+  clearSettledOnlineSave,
+} from '#lib/offline/online-saves.ts';
 
 export type TriageAction =
   | 'read'
@@ -29,9 +33,11 @@ export type TriageAction =
 export type ArticleStatePayload = {
   read: boolean;
   saved: boolean;
+  savedAt?: number | null;
   hidden: boolean;
   thumbsUp: boolean;
   thumbsDown: boolean;
+  stateVersion?: number;
 };
 
 const ACTION_LABELS: Record<TriageAction, string> = {
@@ -96,30 +102,81 @@ export async function executeArticleTriage(options: {
     return { mode: 'offline' };
   }
 
-  const res = await fetchWithCsrf('/api/article-state', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      articleId,
-      action: toStateAction(action),
-      ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
-    }),
-  });
-  if (res.status === 401) {
-    await redirectToLoginOnUnauthorized();
-    throw new UnauthorizedError();
+  if (action === 'unsave') {
+    clearSettledOnlineSave(scope, articleId);
   }
-  if (!res.ok) {
-    throw new Error('Request failed');
+  const finishOnlineSave =
+    action === 'save' ? beginOnlineSave(scope, articleId) : null;
+  if (action === 'save') {
+    if (cacheSnapshot) {
+      void cacheArticles(scope, [{ ...cacheSnapshot, saved: true }]).catch(
+        () => undefined,
+      );
+    } else {
+      void applyMutationToCachedArticle(scope, articleId, 'save').catch(
+        () => undefined,
+      );
+    }
   }
 
-  const result = (await res.json()) as {
+  let res: Response;
+  try {
+    res = await fetchWithCsrf('/api/article-state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        articleId,
+        action: toStateAction(action),
+        ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
+      }),
+    });
+    if (res.status === 401) {
+      if (finishOnlineSave) {
+        finishOnlineSave({ committed: false });
+        void applyMutationToCachedArticle(scope, articleId, 'unsave').catch(
+          () => undefined,
+        );
+      }
+      await redirectToLoginOnUnauthorized();
+      throw new UnauthorizedError();
+    }
+    if (!res.ok) {
+      throw new Error('Request failed');
+    }
+  } catch (error) {
+    if (finishOnlineSave) {
+      finishOnlineSave({ committed: false });
+      void applyMutationToCachedArticle(scope, articleId, 'unsave').catch(
+        () => undefined,
+      );
+    }
+    throw error;
+  }
+
+  let result: {
     operationId: string;
     changes: Array<{
       changed: boolean;
+      createdAt?: number;
       after?: ArticleStatePayload;
     }>;
   };
+  try {
+    result = (await res.json()) as {
+      operationId: string;
+      changes: Array<{
+        changed: boolean;
+        createdAt?: number;
+        after?: ArticleStatePayload;
+      }>;
+    };
+  } catch (error) {
+    if (finishOnlineSave) {
+      finishOnlineSave({ committed: false });
+    }
+    throw error;
+  }
+
   const change = result.changes[0];
   const after = change?.after;
   const changed = result.changes.some((item) => item.changed);
@@ -128,12 +185,42 @@ export async function executeArticleTriage(options: {
     cacheSnapshot &&
     (action === 'save' || action === 'thumbs_up' || action === 'boost')
   ) {
-    void cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
-  } else {
-    void applyMutationToCachedArticle(scope, articleId, offlineType).catch(
+    const nextSnapshot =
+      action === 'save'
+        ? { ...cacheSnapshot, saved: after?.saved ?? true }
+        : cacheSnapshot;
+    const writePromise = cacheArticles(scope, [nextSnapshot]).catch(
       () => undefined,
     );
+    if (action === 'save') {
+      await writePromise;
+    } else {
+      void writePromise;
+    }
+  } else {
+    const updatePromise = applyMutationToCachedArticle(
+      scope,
+      articleId,
+      offlineType,
+    ).catch(() => undefined);
+    if (action === 'save') {
+      await updatePromise;
+    } else {
+      void updatePromise;
+    }
   }
+
+  const serverSaveTimestamp =
+    typeof after?.savedAt === 'number' && Number.isFinite(after.savedAt)
+      ? after.savedAt
+      : typeof change?.createdAt === 'number' &&
+          Number.isFinite(change.createdAt)
+        ? change.createdAt
+        : null;
+  finishOnlineSave?.({
+    committed: after ? after.saved : true,
+    serverTimestamp: serverSaveTimestamp,
+  });
 
   invalidateReaderCounts();
 
@@ -163,6 +250,9 @@ export async function executeArticleTriage(options: {
           ) {
             addToast('Article changed since this action', 'warning');
             return;
+          }
+          if (action === 'save') {
+            clearSettledOnlineSave(scope, articleId);
           }
           await onUndo();
           invalidateReaderCounts();

@@ -1,7 +1,10 @@
 import { getDb } from '#lib/server/db/index.ts';
 import {
   ArticleCursorError,
+  buildArticleCursorWhereClause,
+  chronologicalOrderByClause,
   decodeArticleCursor,
+  effectiveTimestampExpression,
   encodeArticleCursor,
   parseArticleSort,
   rankingOrderExpression,
@@ -55,7 +58,7 @@ type FeedArticlesQueryOptions = {
   sort?: ArticleSort;
   snapshotAt?: number;
   cursor?: string | ArticleCursor;
-  excludeIds?: string[];
+  excludeIds?: readonly string[];
 };
 
 export function buildAutoHiddenWhereClause(alias: string): string {
@@ -85,15 +88,40 @@ export function buildAutoHiddenWhereClause(alias: string): string {
   `;
 }
 
-function buildFeedArticleSelect(): string {
+const FEED_ARTICLE_COLUMNS = `
+  a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url, a.categories,
+  a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
+  a.heuristic_score, a.combined_score,
+  f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode
+`;
+
+export function buildAutoHiddenFeedQuery(
+  selectColumns: string,
+  options: { includeArticleId?: boolean } = {},
+): string {
+  const autoHiddenPredicate = options.includeArticleId
+    ? `((${buildAutoHiddenWhereClause('a')}) OR a.id = ?)`
+    : buildAutoHiddenWhereClause('a');
   return `
-    SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url, a.categories,
-           a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
-           a.heuristic_score, a.combined_score,
-           f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode
+    SELECT ${selectColumns}
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
+    WHERE a.feed_id = ?
+      AND ${autoHiddenPredicate}
+    ORDER BY ${effectiveTimestampExpression('a')} DESC, a.fetched_at DESC
+    LIMIT ?
   `;
+}
+
+export function buildFeedOrderByClause(
+  sort: ArticleSort,
+  alias = 'a',
+  referenceTimeMs?: number,
+): string {
+  if (sort === 'newest' || sort === 'oldest') {
+    return chronologicalOrderByClause(sort, alias);
+  }
+  return `${rankingOrderExpression(alias, referenceTimeMs)} DESC, ${chronologicalOrderByClause('newest', alias)}`;
 }
 
 export function getFeedArticles(
@@ -115,15 +143,7 @@ export function getFeedArticles(
       .get(options.feedId) as { count: number };
 
     const articles = db
-      .prepare(
-        `
-        ${buildFeedArticleSelect()}
-        WHERE a.feed_id = ?
-          AND ${buildAutoHiddenWhereClause('a')}
-        ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.fetched_at DESC
-        LIMIT ?
-      `,
-      )
+      .prepare(buildAutoHiddenFeedQuery(FEED_ARTICLE_COLUMNS))
       .all(options.feedId, HIDDEN_FEED_CONTENT_LIMIT) as FeedArticleRow[];
 
     return {
@@ -190,32 +210,13 @@ export function getFeedArticles(
   const postParams: Array<string | number> = [];
 
   if (decodedCursor) {
-    if (sort === 'ranked') {
-      const cursorScore = decodedCursor.score as number;
-      postWhere.push(
-        's.id != ? AND (s.effective_score < ? OR (s.effective_score = ? AND s.effective_ts < ?) OR (s.effective_score = ? AND s.effective_ts = ? AND s.id < ?))',
-      );
-      postParams.push(
-        decodedCursor.id,
-        cursorScore,
-        cursorScore,
-        decodedCursor.timestamp,
-        cursorScore,
-        decodedCursor.timestamp,
-        decodedCursor.id,
-      );
-    } else {
-      const cmp = sort === 'oldest' ? '>' : '<';
-      postWhere.push(
-        `s.id != ? AND (s.effective_ts ${cmp} ? OR (s.effective_ts = ? AND s.id ${cmp} ?))`,
-      );
-      postParams.push(
-        decodedCursor.id,
-        decodedCursor.timestamp,
-        decodedCursor.timestamp,
-        decodedCursor.id,
-      );
-    }
+    const cursorClause = buildArticleCursorWhereClause(decodedCursor, {
+      idExpr: 's.id',
+      timestampExpr: 's.effective_ts',
+      scoreExpr: 's.effective_score',
+    });
+    postWhere.push(cursorClause.sql);
+    postParams.push(...cursorClause.params);
   } else {
     const excludeIds = Array.from(
       new Set((options.excludeIds || []).filter(Boolean)),
@@ -247,7 +248,7 @@ export function getFeedArticles(
       `
       WITH scored AS (
         SELECT a.id,
-               COALESCE(a.published_at, a.fetched_at, 0) AS effective_ts,
+               ${effectiveTimestampExpression('a')} AS effective_ts,
                ${scoreExpr} AS effective_score
         FROM articles a
         WHERE ${filterWhere.join(' AND ')}
@@ -259,10 +260,7 @@ export function getFeedArticles(
         ORDER BY ${orderBy}
         LIMIT ? OFFSET ?
       )
-      SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url, a.categories,
-             a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.thumbs_down,
-             a.heuristic_score, a.combined_score,
-             f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode,
+      SELECT ${FEED_ARTICLE_COLUMNS},
              p.effective_score AS _cursor_score,
              p.effective_ts AS _cursor_ts
       FROM page p

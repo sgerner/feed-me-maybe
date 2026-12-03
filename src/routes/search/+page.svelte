@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { tick } from 'svelte';
-  import { SvelteURLSearchParams } from 'svelte/reactivity';
-  import { goto } from '$app/navigation';
+  import { onDestroy, onMount, tick } from 'svelte';
+  import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
+  import { beforeNavigate, goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
@@ -23,12 +23,18 @@
     getCachedArticles,
     matchesOfflineVisibility,
   } from '#lib/offline/index.ts';
-  import type { ReaderQueuePagination } from '#lib/reader-queue.ts';
+  import {
+    READER_QUEUE_STORAGE_KEY,
+    readDismissedQueueIds,
+    type ReaderQueuePagination,
+  } from '#lib/reader-queue.ts';
   import {
     applyMatchCountDelta,
     buildSearchQuery as composeSearchQuery,
+    canonicalizeSearchQuery,
     findActiveSavedSearchId,
     isSavedSearchLoaded,
+    resolveClientSearchSort,
     SEARCH_STATE_FILTERS,
     splitPrimaryStateFilter,
     type SearchSort,
@@ -78,6 +84,20 @@
     nextCursor?: string | null;
     sort?: SearchSort;
   };
+
+  type SearchSessionSnapshot = {
+    articles: Article[];
+    nextCursor: string | null;
+    total: number;
+    sort: SearchSort;
+    activeSearchQuery: string;
+    activeSearchSort: SearchSort;
+    scrollTop: number;
+  };
+
+  const MAX_SNAPSHOT_ITEMS = 250;
+  const SEARCH_SNAPSHOT_KEY_PREFIX = 'feed-me-maybe:search-snapshot:';
+  const ARTICLE_LIST_SCROLL_KEY_PREFIX = 'feed-me-maybe:article-list-scroll:';
 
   const FILTERS = SEARCH_STATE_FILTERS;
 
@@ -130,6 +150,7 @@
   let articles = $state<Article[]>([]);
   let total = $state(0);
   let nextCursor = $state<string | null>(null);
+  let boundedNextCursor = $state<string | null>(null);
   let loading = $state(false);
   let loadingMore = $state(false);
   let searched = $state(false);
@@ -161,6 +182,10 @@
   let searchSequence = 0;
   let searchController: AbortController | null = null;
   let loadMoreController: AbortController | null = null;
+  let scrollContainerEl: HTMLElement | null = null;
+  let lastKnownScrollTop = 0;
+  let restoringSearchScroll = false;
+  let scrollSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
 
   function toListArticle(article: Record<string, unknown>): Article {
     return {
@@ -279,6 +304,165 @@
     return fallback;
   }
 
+  function buildCanonicalSearchOrigin(
+    rawQuery: string,
+    searchSort: SearchSort,
+  ): string {
+    const canonical = canonicalizeSearchQuery(rawQuery);
+    const effectiveSort = resolveClientSearchSort(canonical, searchSort);
+    const params = new SvelteURLSearchParams();
+    if (canonical) params.set('q', canonical);
+    if (effectiveSort === 'recent') params.set('sort', 'recent');
+    return `/search${params.toString() ? `?${params}` : ''}`;
+  }
+
+  function searchSnapshotKey(origin: string): string {
+    return `${SEARCH_SNAPSHOT_KEY_PREFIX}${origin}`;
+  }
+
+  function readArticleListScrollFallback(): number | null {
+    try {
+      const currentKey = `${ARTICLE_LIST_SCROLL_KEY_PREFIX}${pageStore.url.pathname}${pageStore.url.search}`;
+      const raw = sessionStorage.getItem(currentKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { scrollTop?: unknown } | null;
+      const value = Number(parsed?.scrollTop);
+      return Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function clearArticleListScrollKeys(canonicalOrigin: string): void {
+    try {
+      sessionStorage.removeItem(
+        `${ARTICLE_LIST_SCROLL_KEY_PREFIX}${pageStore.url.pathname}${pageStore.url.search}`,
+      );
+      sessionStorage.removeItem(
+        `${ARTICLE_LIST_SCROLL_KEY_PREFIX}${canonicalOrigin}`,
+      );
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function writeSearchSnapshot(explicitScrollTop?: number): void {
+    if (typeof window === 'undefined' || !searched) return;
+    const origin = buildCanonicalSearchOrigin(
+      activeSearchQuery,
+      activeSearchSort,
+    );
+    const scrollTop =
+      explicitScrollTop !== undefined
+        ? Math.max(0, Math.round(explicitScrollTop))
+        : lastKnownScrollTop;
+    const boundedArticles = articles.slice(0, MAX_SNAPSHOT_ITEMS);
+    const cursorForSnapshot =
+      articles.length <= MAX_SNAPSHOT_ITEMS ? nextCursor : boundedNextCursor;
+    const snapshot: SearchSessionSnapshot = {
+      articles: boundedArticles,
+      nextCursor: cursorForSnapshot,
+      total,
+      sort,
+      activeSearchQuery,
+      activeSearchSort,
+      scrollTop,
+    };
+    try {
+      sessionStorage.setItem(
+        searchSnapshotKey(origin),
+        JSON.stringify(snapshot),
+      );
+    } catch {
+      // Session snapshot is a convenience enhancement; ignore quota failures.
+    }
+  }
+
+  function readSearchSnapshot(origin: string): SearchSessionSnapshot | null {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = sessionStorage.getItem(searchSnapshotKey(origin));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<SearchSessionSnapshot> | null;
+      if (!parsed || !Array.isArray(parsed.articles)) return null;
+      const parsedSort: SearchSort =
+        parsed.sort === 'recent' ? 'recent' : 'relevance';
+      const parsedActiveSort: SearchSort =
+        parsed.activeSearchSort === 'recent' ? 'recent' : parsedSort;
+      return {
+        articles: parsed.articles
+          .slice(0, MAX_SNAPSHOT_ITEMS)
+          .map((item) =>
+            toListArticle(item as unknown as Record<string, unknown>),
+          ),
+        nextCursor:
+          typeof parsed.nextCursor === 'string' && parsed.nextCursor.trim()
+            ? parsed.nextCursor
+            : null,
+        total: Math.max(0, Number(parsed.total ?? parsed.articles.length) || 0),
+        sort: parsedSort,
+        activeSearchQuery: String(parsed.activeSearchQuery ?? ''),
+        activeSearchSort: parsedActiveSort,
+        scrollTop: Math.max(0, Math.round(Number(parsed.scrollTop ?? 0) || 0)),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function clearSearchSnapshot(origin: string): void {
+    if (typeof window === 'undefined') return;
+    try {
+      sessionStorage.removeItem(searchSnapshotKey(origin));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function resetSearchScrollAndSnapshot(): void {
+    const origin = buildCanonicalSearchOrigin(
+      buildSearchQuery(),
+      preferredSort,
+    );
+    clearSearchSnapshot(origin);
+    lastKnownScrollTop = 0;
+    if (scrollContainerEl) {
+      scrollContainerEl.scrollTop = 0;
+    }
+  }
+
+  function flushSearchSnapshot(): void {
+    if (scrollSnapshotTimer) {
+      clearTimeout(scrollSnapshotTimer);
+      scrollSnapshotTimer = null;
+    }
+    if (!searched) return;
+    const domScroll = scrollContainerEl
+      ? Math.max(0, Math.round(scrollContainerEl.scrollTop))
+      : 0;
+    const fallbackScroll =
+      domScroll > 0
+        ? domScroll
+        : (readArticleListScrollFallback() ?? lastKnownScrollTop);
+    lastKnownScrollTop = fallbackScroll;
+    writeSearchSnapshot(fallbackScroll);
+  }
+
+  async function restoreSearchScrollPosition(targetTop: number): Promise<void> {
+    restoringSearchScroll = true;
+    lastKnownScrollTop = Math.max(0, Math.round(targetTop));
+    await tick();
+    await tick();
+    const container =
+      scrollContainerEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
+    scrollContainerEl = container;
+    if (container) {
+      container.scrollTop = lastKnownScrollTop;
+    }
+    restoringSearchScroll = false;
+  }
+
   function clearSavedSearchError() {
     savedSearchError = '';
     savedSearchErrorId = null;
@@ -363,16 +547,19 @@
       activeSearchSort = sort;
       total = payload.total ?? payload.totalArticles ?? articles.length;
       nextCursor = payload.nextCursor ?? null;
+      boundedNextCursor = nextCursor;
       searched = true;
       showFilters = true;
       statusAnnouncement = `${total} ${total === 1 ? 'match' : 'matches'} found.`;
+      lastKnownScrollTop = 0;
+      writeSearchSnapshot(0);
 
       if (updateUrl) {
         const target = `/search${params.toString() ? `?${params}` : ''}`;
         const current = `${pageStore.url.pathname}${pageStore.url.search}`;
         if (target !== current) {
           lastAppliedUrlSearch = params.toString() ? `?${params}` : '';
-          await goto(target, { replaceState: true, reset: false });
+          await goto(target, { replace: true, reset: false });
         }
       }
     } catch {
@@ -411,6 +598,7 @@
         activeSearchSort = sort;
         total = articles.length;
         nextCursor = null;
+        boundedNextCursor = null;
         searched = true;
         showFilters = true;
         errorMessage = articles.length
@@ -464,15 +652,21 @@
       if (payload.sort === 'recent' || payload.sort === 'relevance') {
         sort = payload.sort;
       }
-      const existingIds = new Set(articles.map((item) => item.id));
+      const existingIds = new SvelteSet(articles.map((item) => item.id));
       const incoming = (payload.articles || []).map((article) =>
         toListArticle(article as unknown as Record<string, unknown>),
       );
       const deduped = incoming.filter((item) => !existingIds.has(item.id));
       const firstNewItemId = deduped[0]?.id ?? null;
-      articles = [...articles, ...deduped];
+      const nextArticles = [...articles, ...deduped];
+      const incomingCursor = payload.nextCursor ?? null;
+      if (nextArticles.length <= MAX_SNAPSHOT_ITEMS) {
+        boundedNextCursor = incomingCursor;
+      }
+      articles = nextArticles;
       const lastItemId = articles[articles.length - 1]?.id ?? null;
-      nextCursor = payload.nextCursor ?? null;
+      nextCursor = incomingCursor;
+      writeSearchSnapshot();
       statusAnnouncement = `Loaded more results. ${articles.length} articles shown.`;
       loadMoreController = null;
       loadingMore = false;
@@ -836,6 +1030,7 @@
     preferredSort = search.sort;
     sort = search.sort;
     showFilters = parsed.primaryFilter !== 'all' || showFilters;
+    resetSearchScrollAndSnapshot();
     void runSearch();
   }
 
@@ -843,6 +1038,7 @@
     query = splitPrimaryStateFilter(query).textQuery;
     activeFilter = value;
     showFilters = true;
+    resetSearchScrollAndSnapshot();
     void runSearch();
   }
 
@@ -850,9 +1046,54 @@
     preferredSort = nextSort;
     sort = nextSort;
     if (searched || buildSearchQuery()) {
+      resetSearchScrollAndSnapshot();
       void runSearch();
     }
   }
+
+  beforeNavigate(() => {
+    flushSearchSnapshot();
+  });
+
+  onMount(() => {
+    scrollContainerEl = document.querySelector<HTMLElement>(
+      '#main-content, main',
+    );
+    const onScroll = () => {
+      if (restoringSearchScroll || !scrollContainerEl || !searched) return;
+      lastKnownScrollTop = Math.max(0, Math.round(scrollContainerEl.scrollTop));
+      if (scrollSnapshotTimer) clearTimeout(scrollSnapshotTimer);
+      scrollSnapshotTimer = setTimeout(() => {
+        scrollSnapshotTimer = null;
+        writeSearchSnapshot(lastKnownScrollTop);
+      }, 150);
+    };
+    const onPageHide = () => {
+      flushSearchSnapshot();
+    };
+    scrollContainerEl?.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      scrollContainerEl?.removeEventListener('scroll', onScroll);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  });
+
+  onDestroy(() => {
+    if (scrollSnapshotTimer) {
+      clearTimeout(scrollSnapshotTimer);
+      scrollSnapshotTimer = null;
+    }
+  });
+
+  $effect(() => {
+    if (!searched || loading || loadingMore) return;
+    void articles.length;
+    if (articles.length <= MAX_SNAPSHOT_ITEMS) {
+      boundedNextCursor = nextCursor;
+    }
+    writeSearchSnapshot();
+  });
 
   $effect(() => {
     const url = pageStore.url;
@@ -886,6 +1127,7 @@
       articles = [];
       total = 0;
       nextCursor = null;
+      boundedNextCursor = null;
       searched = false;
       errorMessage = '';
       loadMoreError = '';
@@ -911,6 +1153,53 @@
     preferredSort = urlSort;
     sort = urlSort;
     showFilters = nextFilter !== 'all' || showFilters;
+
+    const canonicalOrigin = buildCanonicalSearchOrigin(initialQuery, urlSort);
+    const snapshot = readSearchSnapshot(canonicalOrigin);
+    if (snapshot && navigator.onLine !== false) {
+      const dismissedIds = new SvelteSet(
+        readDismissedQueueIds(
+          sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
+          canonicalOrigin,
+          String(pageStore.data.userId || 'admin'),
+        ),
+      );
+      const restoredArticles =
+        dismissedIds.size > 0
+          ? snapshot.articles.filter((item) => !dismissedIds.has(item.id))
+          : snapshot.articles;
+      const prunedCount = snapshot.articles.length - restoredArticles.length;
+      if (!(
+        restoredArticles.length === 0 &&
+        prunedCount > 0 &&
+        snapshot.nextCursor
+      )) {
+        clearArticleListScrollKeys(canonicalOrigin);
+        searchSequence += 1;
+        searchController?.abort();
+        loadMoreController?.abort();
+        loading = false;
+        loadingMore = false;
+        errorMessage = '';
+        loadMoreError = '';
+        sort = snapshot.sort;
+        preferredSort = urlSort;
+        activeSearchQuery =
+          snapshot.activeSearchQuery || canonicalizeSearchQuery(initialQuery);
+        activeSearchSort = snapshot.activeSearchSort;
+        articles = restoredArticles;
+        nextCursor = snapshot.nextCursor;
+        boundedNextCursor = snapshot.nextCursor;
+        total = Math.max(restoredArticles.length, snapshot.total - prunedCount);
+        searched = true;
+        showFilters = true;
+        statusAnnouncement = `${total} ${total === 1 ? 'match' : 'matches'} found.`;
+        writeSearchSnapshot(snapshot.scrollTop);
+        void restoreSearchScrollPosition(snapshot.scrollTop);
+        return;
+      }
+    }
+
     void runSearch(false);
   });
 
@@ -992,6 +1281,7 @@
     class="mb-5"
     onsubmit={(event) => {
       event.preventDefault();
+      resetSearchScrollAndSnapshot();
       void runSearch();
     }}
   >
@@ -1426,7 +1716,10 @@
       <button
         class="btn preset-tonal mt-4"
         type="button"
-        onclick={() => void runSearch()}>Try again</button
+        onclick={() => {
+          resetSearchScrollAndSnapshot();
+          void runSearch();
+        }}>Try again</button
       >
     </div>
   {:else if loading}
