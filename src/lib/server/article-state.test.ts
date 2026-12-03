@@ -1413,6 +1413,97 @@ describe('article state foundation', () => {
     });
   });
 
+  it('clears pure hide_on_open hides on unread and state_change read:false, supports undo without negative preference deltas, and preserves manual/model/rejected hides', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyArticleState,
+      getArticleState,
+      listRecoveryArticles,
+      undoArticleState,
+    } = await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+    db.prepare(
+      "UPDATE articles SET author = 'Ada Reader' WHERE id = 'state-a'",
+    ).run();
+
+    // Open state-a so it is marked read=1 and hidden=1 via hide_on_open
+    recordInteraction('state-a', 'open');
+    expect(getArticleState('state-a')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    // Default recovery view ('actionable') continues to exclude pure hide_on_open items
+    expect(
+      listRecoveryArticles({ reason: 'actionable' }).articles.map((a) => a.id),
+    ).not.toContain('state-a');
+
+    // Marking unread clears pure hide_on_open in a single action
+    const unreadMutation = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'unread',
+    });
+    expect(unreadMutation.changes[0]?.after).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+    expect(getArticleState('state-a')).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+
+    // Undoing that unread restores read=true, hidden=true and pure hide_on_open reason without negative preference memory
+    const undone = undoArticleState({
+      operationId: unreadMutation.operationId,
+    });
+    expect(undone.restoredArticleIds).toEqual(['state-a']);
+    expect(getArticleState('state-a')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM user_preference_memory WHERE polarity = 'negative'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+    expect(
+      listRecoveryArticles({ reason: 'hide_on_open' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toContain('state-a');
+
+    // Quoted NOT inside negated phrase in listRecoveryArticles stays valid FTS
+    expect(() =>
+      listRecoveryArticles({ reason: 'hide_on_open', q: '-"do NOT merge"' }),
+    ).not.toThrow();
+
+    // state_change { read: false } also clears pure hide_on_open
+    const stateChangeUnread = applyArticleState(['state-a'], { read: false });
+    expect(stateChangeUnread.changes[0]?.after).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+
+    // Opened-then-manually-hidden story preserves hidden = true on unread
+    recordInteraction('state-b', 'open');
+    applyArticleState({ articleIds: ['state-b'], action: 'hide' });
+    const manualUnread = applyArticleState({
+      articleIds: ['state-b'],
+      action: 'unread',
+    });
+    expect(manualUnread.changes[0]?.after).toMatchObject({
+      read: false,
+      hidden: true,
+    });
+  });
+
   it('replays offline save, read, hide, and restore with HTTP 200 after SSR opens and preference_model auto-hides', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applyArticleState, getArticleState } =

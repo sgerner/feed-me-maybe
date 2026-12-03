@@ -2,7 +2,7 @@ import {
   extractPhraseWords,
   extractPositiveHighlightTerms,
   foldSearchDiacritics,
-} from '#lib/search-dsl.ts';
+} from '#lib/search-query.ts';
 
 const SKIP_HIGHLIGHT_TAGS = new Set([
   'code',

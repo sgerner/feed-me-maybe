@@ -2,25 +2,30 @@ import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import type { OfflineArticle } from '#lib/offline/types.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import {
+  buildHistoryVisibleWhereClause,
+  readOrderExpression,
+} from '#lib/server/history.ts';
 import { rankingOrderExpression } from '#lib/server/ranking.ts';
 
 const SAVED_ARTICLE_LIMIT = 100;
 const UNREAD_ARTICLE_LIMIT = 150;
+const HISTORY_ARTICLE_LIMIT = 50;
 const MAX_BODY_CHARS = 30_000;
 
 export const GET: RequestHandler = async ({ locals }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
 
   const db = getDb();
-  const columns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
+  const columns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.categories,
                    substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
-                   a.image_url, a.published_at, a.fetched_at, a.read, a.saved,
-                   a.hidden, a.thumbs_up, a.thumbs_down, a.cleared_at,
-                   a.heuristic_score, a.combined_score,
+                   a.image_url, a.published_at, a.fetched_at, a.updated_at, a.read, a.read_at,
+                   a.saved, a.hidden, a.rejected, a.thumbs_up, a.thumbs_down,
+                   a.cleared_at, a.heuristic_score, a.combined_score,
                    f.title AS feed_title, f.url AS feed_url,
-                   f.site_url AS feed_site_url, f.open_mode AS feed_open_mode,
-                   f.enabled AS feed_enabled`;
+                   f.site_url AS feed_site_url, f.category AS feed_category,
+                   f.open_mode AS feed_open_mode, f.enabled AS feed_enabled`;
   const savedSort = `ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC`;
   const savedArticles = db
     .prepare(
@@ -67,8 +72,21 @@ export const GET: RequestHandler = async ({ locals }) => {
     )
     .all(UNREAD_ARTICLE_LIMIT, MAX_BODY_CHARS) as OfflineArticle[];
 
+  const historyOrder = readOrderExpression('a');
+  const historyArticles = db
+    .prepare(
+      `SELECT ${columns},
+              CASE WHEN a.hidden = 1 THEN 1 ELSE 0 END AS hide_on_open
+       FROM articles a
+       JOIN feeds f ON f.id = a.feed_id
+       WHERE ${buildHistoryVisibleWhereClause('a')}
+       ORDER BY ${historyOrder} DESC, a.id DESC
+       LIMIT ?`,
+    )
+    .all(MAX_BODY_CHARS, HISTORY_ARTICLE_LIMIT) as OfflineArticle[];
+
   return Response.json(
-    { articles, savedArticles },
+    { articles, savedArticles, historyArticles },
     {
       headers: {
         'Cache-Control': 'private, no-store, max-age=0',

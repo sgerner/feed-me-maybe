@@ -2,6 +2,7 @@ import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
+import { listHistoryArticles } from '#lib/server/history.ts';
 import {
   parseArticleSort,
   queryGlobalArticleRanking,
@@ -21,6 +22,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   const feedId = url.searchParams.get('feedId');
   const unreadOnly = url.searchParams.get('unread') === '1';
   const savedOnly = url.searchParams.get('saved') === '1';
+  const historyOnly = url.searchParams.get('history') === '1';
   const sort = parseArticleSort(url.searchParams.get('sort'));
   const requestedIds = url.searchParams.getAll('id');
   const isArticleIdRequest = requestedIds.length > 0;
@@ -75,10 +77,13 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       const articles = db
         .prepare(
           `
-          SELECT a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url,
-                 a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
-                 a.thumbs_up, a.thumbs_down,
-                 f.title as feed_title, f.open_mode as feed_open_mode
+          SELECT a.id, a.feed_id, a.title, a.author, a.categories, a.url,
+                 a.external_url, a.comments_url,
+                 a.summary, a.image_url, a.published_at, a.fetched_at,
+                 a.saved, a.read, a.hidden, a.rejected, a.thumbs_up, a.thumbs_down,
+                 f.title as feed_title, f.url as feed_url,
+                 f.site_url as feed_site_url, f.category as feed_category,
+                 f.open_mode as feed_open_mode, f.enabled as feed_enabled
           FROM articles a
           JOIN feeds f ON f.id = a.feed_id
           WHERE ${savedWhere} AND a.id IN (${placeholders})
@@ -103,10 +108,13 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     const articles = db
       .prepare(
         `
-        SELECT a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url,
-               a.published_at, a.fetched_at, a.saved, a.read, a.hidden,
-               a.thumbs_up, a.thumbs_down,
-               f.title as feed_title, f.open_mode as feed_open_mode
+        SELECT a.id, a.feed_id, a.title, a.author, a.categories, a.url,
+               a.external_url, a.comments_url,
+               a.summary, a.image_url, a.published_at, a.fetched_at,
+               a.saved, a.read, a.hidden, a.rejected, a.thumbs_up, a.thumbs_down,
+               f.title as feed_title, f.url as feed_url,
+               f.site_url as feed_site_url, f.category as feed_category,
+               f.open_mode as feed_open_mode, f.enabled as feed_enabled
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE ${savedWhere}
@@ -117,6 +125,22 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       .all(...savedParams, limit, effectiveOffset);
 
     return Response.json({ articles });
+  }
+
+  if (historyOnly) {
+    return Response.json(
+      listHistoryArticles({
+        page,
+        limit,
+        offset: effectiveOffset,
+        snapshotAt:
+          snapshotAt !== undefined && Number.isSafeInteger(snapshotAt)
+            ? snapshotAt
+            : undefined,
+        excludeIds,
+        requestedIds: isArticleIdRequest ? requestedIds : undefined,
+      }),
+    );
   }
 
   if (feedId && !isArticleIdRequest) {

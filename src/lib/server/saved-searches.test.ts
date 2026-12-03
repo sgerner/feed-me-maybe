@@ -25,6 +25,7 @@ import {
   updateSavedSearch,
 } from './saved-searches';
 import { load as loadLayout } from '../../routes/+layout.server';
+import { load as loadSearchPage } from '../../routes/search/+page.server';
 
 describe('saved searches service, counts, and migration', () => {
   let testDb: TestDbHandle;
@@ -141,7 +142,7 @@ describe('saved searches service, counts, and migration', () => {
     testDb.cleanup();
   });
 
-  it('persists sort modes and coerces filter-only or negation-only queries to recent', () => {
+  it('persists sort modes and preserves relevance on non-empty filter-only and negation-only queries', () => {
     const newestText = createSavedSearch({
       name: 'Quantum Newest',
       query: 'quantum',
@@ -163,7 +164,15 @@ describe('saved searches service, counts, and migration', () => {
       sort: 'relevance',
       pinned: true,
     });
-    expect(filterOnly.sort).toBe('recent');
+    expect(filterOnly.sort).toBe('relevance');
+
+    const savedRelevance = createSavedSearch({
+      name: 'Saved Ranked',
+      query: 'is:saved',
+      sort: 'relevance',
+      pinned: true,
+    });
+    expect(savedRelevance.sort).toBe('relevance');
 
     const negationOnly = createSavedSearch({
       name: 'No Clickbait',
@@ -171,13 +180,19 @@ describe('saved searches service, counts, and migration', () => {
       sort: 'relevance',
       pinned: false,
     });
-    expect(negationOnly.sort).toBe('recent');
+    expect(negationOnly.sort).toBe('relevance');
 
-    // Updating a relevance search to a filter-only query without passing sort coerces to recent
+    // Updating a relevance search to a filter-only query without passing sort preserves relevance
     const updatedToFilter = updateSavedSearch(defaultRelevance.id, {
       query: 'is:unread category:science',
     });
-    expect(updatedToFilter.sort).toBe('recent');
+    expect(updatedToFilter.sort).toBe('relevance');
+
+    // Explicit sort=recent on filter-only search is also preserved
+    const updatedToRecent = updateSavedSearch(defaultRelevance.id, {
+      sort: 'recent',
+    });
+    expect(updatedToRecent.sort).toBe('recent');
 
     // Validation errors on invalid sort, name, query, description, or non-field IDs
     expect(() =>
@@ -269,15 +284,23 @@ describe('saved searches service, counts, and migration', () => {
     expect(standard.unreadCount).toBe(1);
     expect(standard.totalCount).toBe(3);
 
-    // is:saved includes hidden/paused/rejected bookmarks in totalCount (4 saved items),
-    // but unread badge still excludes paused, hidden, and rejected items (only art-unread counts).
+    // is:saved includes unread non-rejected bookmarks across active, hidden, and paused feeds,
+    // while still excluding rejected items (art-unread + art-hidden + art-paused = 3 unread out of 4 saved).
     const savedBookmarks = createSavedSearch({
       name: 'Saved Quantum',
       query: 'quantum is:saved',
       pinned: true,
     });
     expect(savedBookmarks.totalCount).toBe(4);
-    expect(savedBookmarks.unreadCount).toBe(1);
+    expect(savedBookmarks.unreadCount).toBe(3);
+
+    const filterSaved = createSavedSearch({
+      name: 'All Saved',
+      query: 'is:saved',
+      pinned: true,
+    });
+    expect(filterSaved.totalCount).toBe(4);
+    expect(filterSaved.unreadCount).toBe(3);
 
     // Explicitly targeting a paused feed includes its unread non-hidden non-rejected items.
     const explicitPausedFeed = createSavedSearch({
@@ -366,11 +389,12 @@ describe('saved searches service, counts, and migration', () => {
     const db = getDb();
     const now = Date.now();
 
-    // Simulate legacy rows prior to migration 12 with invalid/mismatched sort values
+    // Simulate legacy rows prior to migration 12 with filter-only, invalid, and empty sort values
     db.prepare(
       `INSERT INTO saved_searches (id, name, query, description, sort, pinned, created_at, updated_at)
        VALUES (?, ?, ?, '', 'relevance', 1, ?, ?),
-              (?, ?, ?, '', 'invalid_mode', 1, ?, ?)`,
+              (?, ?, ?, '', 'invalid_mode', 1, ?, ?),
+              (?, ?, ?, '', 'relevance', 0, ?, ?)`,
     ).run(
       'legacy-filter',
       'Legacy Filter',
@@ -380,6 +404,11 @@ describe('saved searches service, counts, and migration', () => {
       'legacy-text',
       'Legacy Text',
       'quantum',
+      now,
+      now,
+      'legacy-empty',
+      'Legacy Empty',
+      '   ',
       now,
       now,
     );
@@ -392,19 +421,20 @@ describe('saved searches service, counts, and migration', () => {
       .prepare('SELECT id, sort FROM saved_searches ORDER BY id ASC')
       .all() as Array<{ id: string; sort: string }>;
     expect(migrated).toEqual([
-      { id: 'legacy-filter', sort: 'recent' },
+      { id: 'legacy-empty', sort: 'recent' },
+      { id: 'legacy-filter', sort: 'relevance' },
       { id: 'legacy-text', sort: 'relevance' },
     ]);
   });
 
-  it('evaluates field, domain, source, and rolling relative date queries dynamically on schema v13 without migration', () => {
+  it('evaluates field, domain, source, and rolling relative date queries dynamically on schema v17 without extra saved-search schema changes', () => {
     const db = getDb();
     const now = Date.now();
 
     const maxMigration = db
       .prepare('SELECT MAX(version) AS version FROM schema_migrations')
       .get() as { version: number };
-    expect(maxMigration.version).toBe(13);
+    expect(maxMigration.version).toBe(17);
 
     insertTestFeed(db, {
       id: 'feed-noise',
@@ -466,8 +496,216 @@ describe('saved searches service, counts, and migration', () => {
       'https://example.com/fresh-quantum',
       'art-old-quantum',
     );
-    const refreshed = listPinnedSavedSearches()[0];
-    expect(refreshed?.unreadCount).toBe(2);
-    expect(refreshed?.totalCount).toBe(4);
+    const refreshedPinned = listPinnedSavedSearches()[0];
+    expect(refreshedPinned?.unreadCount).toBe(2);
+    expect(refreshedPinned?.totalCount).toBe(0);
+    const refreshedFull = listSavedSearches()[0];
+    expect(refreshedFull?.unreadCount).toBe(2);
+    expect(refreshedFull?.totalCount).toBe(4);
+  });
+
+  it('batches saved-search counts in <= 2 statements using covering indexes, shares request locals, and enforces parser parity on pinned badges and legacy rows', async () => {
+    const db = getDb();
+    const now = Date.now();
+
+    createSavedSearch({
+      name: 'Unread Science',
+      query: 'category:science is:read is:unread',
+      pinned: true,
+    });
+    createSavedSearch({
+      name: 'Read Science',
+      query: 'quantum is:unread is:read',
+      pinned: true,
+    });
+    createSavedSearch({
+      name: 'Saved Override',
+      query: 'quantum is:unread,saved',
+      pinned: true,
+    });
+    createSavedSearch({
+      name: 'Negated Clickbait',
+      query: '-hype',
+      pinned: true,
+    });
+    createSavedSearch({
+      name: 'Another Negated Clickbait',
+      query: '-hype category:science',
+      pinned: false,
+    });
+
+    // Reject unsupported is: tokens on create
+    for (const invalid of [
+      'quantum is:starred',
+      'quantum is:unread,starred',
+      'quantum -is:saved',
+    ]) {
+      expect(() =>
+        createSavedSearch({
+          name: 'Invalid State',
+          query: invalid,
+          pinned: true,
+        }),
+      ).toThrow(SavedSearchError);
+    }
+
+    let preparedSql: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      preparedSql.push(sql);
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    try {
+      const allSaved = listSavedSearches();
+      expect(preparedSql.length).toBeLessThanOrEqual(2);
+      expect(allSaved).toHaveLength(5);
+      expect(preparedSql.some((sql) => sql.includes('FROM articles a'))).toBe(
+        true,
+      );
+
+      preparedSql = [];
+      const readOnlyPinned = allSaved.find((s) => s.name === 'Read Science')!;
+      const pinnedWithReadOnly = listPinnedSavedSearches();
+      expect(preparedSql.length).toBeLessThanOrEqual(2);
+
+      // `quantum is:unread is:read` has effective state `read`: totalCount=1, unreadCount=0
+      expect(
+        pinnedWithReadOnly.find((s) => s.id === readOnlyPinned.id),
+      ).toMatchObject({
+        unreadCount: 0,
+        totalCount: 1,
+      });
+      // `category:science is:read is:unread` has effective state `unread`: unreadCount=1
+      expect(
+        pinnedWithReadOnly.find((s) => s.name === 'Unread Science')
+          ?.unreadCount,
+      ).toBe(1);
+      // `quantum is:unread,saved` has effective state `saved`: unreadCount=3 (active + hidden + paused)
+      expect(
+        pinnedWithReadOnly.find((s) => s.name === 'Saved Override')
+          ?.unreadCount,
+      ).toBe(3);
+
+      prepareSpy.mockRestore();
+      updateSavedSearch(readOnlyPinned.id, { pinned: false });
+
+      preparedSql = [];
+      const unreadSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+        sql: string,
+      ) => {
+        preparedSql.push(sql);
+        return origPrepare(sql);
+      }) as typeof db.prepare);
+      try {
+        const pinnedUnreadOnly = listPinnedSavedSearches();
+        expect(preparedSql.length).toBeLessThanOrEqual(2);
+        expect(pinnedUnreadOnly).toHaveLength(3);
+
+        const selectPinnedSql = preparedSql[0]!;
+        const pinnedPlan = origPrepare(`EXPLAIN QUERY PLAN ${selectPinnedSql}`)
+          .all()
+          .map((r) => String((r as { detail: string }).detail))
+          .join('\n');
+        expect(pinnedPlan).toContain('idx_saved_searches_pinned_order');
+
+        unreadSpy.mockRestore();
+        const secondNeg = allSaved.find(
+          (s) => s.name === 'Another Negated Clickbait',
+        )!;
+        updateSavedSearch(secondNeg.id, { pinned: true });
+
+        const capturedPlans: Array<{ sql: string; params: unknown[] }> = [];
+        const paramSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+          sql: string,
+        ) => {
+          const stmt = origPrepare(sql);
+          const origGet = stmt.get.bind(stmt);
+          stmt.get = ((...params: unknown[]) => {
+            if (sql.includes('FROM articles a')) {
+              capturedPlans.push({ sql, params });
+            }
+            return origGet(...params);
+          }) as typeof stmt.get;
+          return stmt;
+        }) as typeof db.prepare);
+        try {
+          listPinnedSavedSearches();
+          expect(capturedPlans).toHaveLength(1);
+          const { sql, params } = capturedPlans[0]!;
+          const batchPlan = origPrepare(`EXPLAIN QUERY PLAN ${sql}`)
+            .all(...params)
+            .map((r) => String((r as { detail: string }).detail))
+            .join('\n');
+          expect(batchPlan).toContain(
+            'COVERING INDEX idx_articles_search_counts',
+          );
+          expect(batchPlan.match(/MATERIALIZE fts_neg_/g)?.length ?? 0).toBe(1);
+        } finally {
+          paramSpy.mockRestore();
+        }
+      } finally {
+        unreadSpy.mockRestore();
+      }
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    // Verify per-request locals sharing between +layout.server.ts and /search/+page.server.ts
+    let layoutAndPageQueries = 0;
+    const countSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (
+        sql.includes('FROM saved_searches') ||
+        sql.includes('FROM articles a')
+      ) {
+        layoutAndPageQueries++;
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+    try {
+      const sharedLocals: Record<string, unknown> = {
+        sessionId: 'sess-shared',
+      };
+      const depends = vi.fn();
+      const pageData = (await loadSearchPage({
+        locals: sharedLocals,
+        depends,
+      } as never)) as { savedSearches: unknown[] };
+      const layoutData = (await loadLayout({
+        locals: sharedLocals,
+        depends,
+      } as never)) as { pinnedSearches: unknown[] };
+      expect(pageData.savedSearches.length).toBeGreaterThan(0);
+      expect(layoutData.pinnedSearches.length).toBeGreaterThan(0);
+      expect(layoutAndPageQueries).toBe(2);
+    } finally {
+      countSpy.mockRestore();
+    }
+
+    // Legacy invalid saved-search row allows metadata-only updates without throwing while blocking invalid query edits
+    db.prepare(
+      `INSERT INTO saved_searches (id, name, query, description, sort, pinned, created_at, updated_at)
+       VALUES (?, ?, ?, '', 'relevance', 1, ?, ?)`,
+    ).run('legacy-invalid-op', 'Old Broken', 'quantum is:starred', now, now);
+
+    const renamedLegacy = updateSavedSearch('legacy-invalid-op', {
+      name: 'Old Broken Unpinned',
+      pinned: false,
+    });
+    expect(renamedLegacy).toMatchObject({
+      id: 'legacy-invalid-op',
+      name: 'Old Broken Unpinned',
+      pinned: false,
+      sort: 'recent',
+      totalCount: 0,
+      unreadCount: 0,
+    });
+    expect(() =>
+      updateSavedSearch('legacy-invalid-op', { query: 'quantum is:starred' }),
+    ).toThrow(SavedSearchError);
   });
 });

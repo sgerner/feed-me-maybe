@@ -1,14 +1,21 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
-  import { goto } from '$app/navigation';
+  import { goto, replaceState } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import type { PageProps } from './$types';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    createSavedSearchesLoader,
+    normalizeSavedSearchItem,
+    sortSavedSearches,
+    type SavedSearchItem,
+  } from '#lib/client/saved-searches.ts';
   import {
     createFocusGuard,
     escapeDismiss,
@@ -21,13 +28,12 @@
   import { invalidateReaderCounts } from '#lib/client/triage.ts';
   import {
     getCachedArticles,
-    matchesOfflineVisibility,
+    searchCachedArticles,
   } from '#lib/offline/index.ts';
   import {
     applyOperatorSuggestionToQuery,
     deriveToolbarStateFromQuery,
     getSearchOperatorSuggestions,
-    matchesOfflineSearchArticle,
     parseSearchQuery,
     SearchQueryError,
     setQueryCategoryFilter,
@@ -46,13 +52,17 @@
   import type { ReaderQueuePagination } from '#lib/reader-queue.ts';
   import {
     applyMatchCountDelta,
+    buildSearchOriginUrl,
     findActiveSavedSearchId,
+    isReadOnlySearchQuery,
     isSavedSearchLoaded,
+    resolveEffectiveSearchSort,
     SEARCH_STATE_FILTERS,
-    splitPrimaryStateFilter,
     type SearchSort,
     type SearchStateFilter,
   } from '#lib/search-query.ts';
+
+  let { data: pageData }: Partial<PageProps> = $props();
 
   type Article = {
     id: string;
@@ -61,6 +71,8 @@
     external_url?: string | null;
     comments_url?: string | null;
     title: string;
+    author?: string | null;
+    categories?: string | null;
     summary?: string | null;
     image_url?: string | null;
     published_at?: number | null;
@@ -70,27 +82,22 @@
     title_highlight?: string | null;
     summary_highlight?: string | null;
     content_highlight?: string | null;
+    feed_site_url?: string | null;
+    feed_category?: string | null;
     feed_open_mode?: string | null;
     feed_url?: string | null;
+    feed_enabled?: boolean | number | null;
     saved?: boolean | null;
     read?: boolean | null;
+    read_at?: number | null;
     hidden?: boolean | null;
+    rejected?: boolean | null;
+    hide_on_open?: boolean | null;
     thumbs_up?: boolean | null;
     thumbs_down?: boolean | null;
   };
 
   type SavedSearchErrorField = 'name' | 'query' | 'sort' | 'form';
-
-  type SavedSearchItem = {
-    id: string;
-    name: string;
-    query: string;
-    sort: SearchSort;
-    pinned: boolean;
-    unreadCount: number;
-    totalCount: number;
-    updatedAt?: number;
-  };
 
   type SearchResponse = {
     articles?: Article[];
@@ -127,38 +134,33 @@
     { value: 'recent', label: 'Newest' },
   ];
 
-  function normalizeSavedSearchItem(
-    raw: Partial<SavedSearchItem>,
-  ): SavedSearchItem {
-    return {
-      id: String(raw.id || ''),
-      name: String(raw.name || ''),
-      query: String(raw.query || ''),
-      sort: raw.sort === 'recent' ? 'recent' : 'relevance',
-      pinned: Boolean(raw.pinned),
-      unreadCount: Number(raw.unreadCount ?? 0),
-      totalCount: Number(raw.totalCount ?? 0),
-      updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : undefined,
-    };
-  }
-
-  function sortSavedSearches(items: SavedSearchItem[]): SavedSearchItem[] {
-    return [...items].sort(
-      (left, right) =>
-        Number(right.pinned) - Number(left.pinned) ||
-        left.name.toLowerCase().localeCompare(right.name.toLowerCase()) ||
-        (right.updatedAt ?? 0) - (left.updatedAt ?? 0),
-    );
-  }
-
   function sortLabel(value: SearchSort): string {
     return value === 'recent' ? 'Newest' : 'Relevance';
   }
 
-  const initialPinnedSearches = sortSavedSearches(
+  const SortLabelUnused = sortLabel;
+  void SortLabelUnused;
+
+  function canQueryUseRelevance(rawQuery: string): boolean {
+    const trimmed = rawQuery.trim();
+    if (!trimmed) return false;
+    return resolveEffectiveSearchSort(trimmed, 'relevance') === 'relevance';
+  }
+
+  const initialSavedSearches = sortSavedSearches(
     (
-      (pageStore.data.pinnedSearches as
-        Partial<SavedSearchItem>[] | undefined) || []
+      untrack(
+        () =>
+          pageData?.savedSearches ??
+          (pageStore.data?.savedSearches as
+            Partial<SavedSearchItem>[] | undefined),
+      ) ||
+      untrack(
+        () =>
+          (pageData?.pinnedSearches ?? pageStore.data?.pinnedSearches) as
+            Partial<SavedSearchItem>[] | undefined,
+      ) ||
+      []
     ).map(normalizeSavedSearchItem),
   );
 
@@ -173,15 +175,16 @@
   let loading = $state(false);
   let loadingMore = $state(false);
   let searched = $state(false);
+  let offlineResults = $state(false);
   let errorMessage = $state('');
   let loadMoreError = $state('');
   let statusAnnouncement = $state('');
-  let savedSearches = $state<SavedSearchItem[]>(initialPinnedSearches);
+  let savedSearches = $state<SavedSearchItem[]>(initialSavedSearches);
   let showSaveSearch = $state(false);
   let savingSearch = $state(false);
   let pinningSavedSearchIds = $state<Record<string, boolean>>({});
-  let showSavedSearchDetails = $state(initialPinnedSearches.length > 0);
-  let autoExpandedSavedSearches = initialPinnedSearches.length > 0;
+  let showSavedSearchDetails = $state(initialSavedSearches.length > 0);
+  let autoExpandedSavedSearches = initialSavedSearches.length > 0;
   let showFilters = $state(true);
   let saveSearchName = $state('');
   let savedSearchError = $state('');
@@ -200,10 +203,22 @@
   let editingSavedSearchQuery = $state('');
   let editingSavedSearchSort = $state<SearchSort>('relevance');
   let editingSavedSearchPinned = $state(false);
-  let lastAppliedUrlSearch = $state<string | null>(null);
+  let lastAppliedUrlSearch: string | null = null;
+  let lastServerSavedSearchesRef: unknown = untrack(
+    () => pageData?.savedSearches ?? pageStore.data?.savedSearches,
+  );
   let searchSequence = 0;
   let searchController: AbortController | null = null;
   let loadMoreController: AbortController | null = null;
+  const savedSearchesLoader = createSavedSearchesLoader({
+    onLoaded: (next) => {
+      savedSearches = next;
+      if (next.length > 0 && !autoExpandedSavedSearches) {
+        showSavedSearchDetails = true;
+        autoExpandedSavedSearches = true;
+      }
+    },
+  });
 
   const availableFeeds = $derived.by<FeedPickerOption[]>(() => {
     const rawFeeds =
@@ -239,16 +254,6 @@
     return unique.sort((a, b) => a.localeCompare(b));
   });
 
-  const feedCategoryById = $derived.by<Record<string, string>>(() => {
-    const map: Record<string, string> = Object.create(null);
-    for (const feed of availableFeeds) {
-      if (feed.id && feed.category) {
-        map[feed.id] = feed.category;
-      }
-    }
-    return map;
-  });
-
   const derivedToolbar = $derived(
     deriveToolbarStateFromQuery(query, availableFeeds, availableCategories),
   );
@@ -257,6 +262,14 @@
   const activeFeed = $derived(derivedToolbar.feedValue);
   const activeCategory = $derived(derivedToolbar.categoryValue);
   const activeDatePreset = $derived(derivedToolbar.datePreset);
+  const currentBuiltQuery = $derived(stripIncompleteTrailingOperators(query));
+  const canSortByRelevance = $derived(canQueryUseRelevance(currentBuiltQuery));
+  const effectiveSort = $derived<SearchSort>(
+    canSortByRelevance ? (searched ? sort : preferredSort) : 'recent',
+  );
+  const editingCanSortByRelevance = $derived(
+    canQueryUseRelevance(editingSavedSearchQuery),
+  );
 
   const operatorSuggestions = $derived<SearchOperatorSuggestion[]>(
     inputFocused
@@ -290,6 +303,8 @@
         (article.comments_url as string | null) ??
         null,
       title: String(article.title || 'Untitled'),
+      author: (article.author as string | null) ?? null,
+      categories: (article.categories as string | null) ?? null,
       summary: (article.summary as string | null) ?? null,
       image_url:
         (article.imageUrl as string | null) ??
@@ -323,6 +338,14 @@
         (article.contentHighlight as string | null) ??
         (article.content_highlight as string | null) ??
         null,
+      feed_site_url:
+        (article.feedSiteUrl as string | null) ??
+        (article.feed_site_url as string | null) ??
+        null,
+      feed_category:
+        (article.feedCategory as string | null) ??
+        (article.feed_category as string | null) ??
+        null,
       feed_open_mode:
         (article.feedOpenMode as string | null) ??
         (article.feed_open_mode as string | null) ??
@@ -331,11 +354,21 @@
         (article.feedUrl as string | null) ??
         (article.feed_url as string | null) ??
         null,
+      feed_enabled:
+        (article.feedEnabled as boolean | number | null) ??
+        (article.feed_enabled as boolean | number | null) ??
+        null,
       read: Boolean(article.read),
+      read_at:
+        (article.readAt as number | null) ??
+        (article.read_at as number | null) ??
+        null,
       saved: Boolean(article.saved),
       hidden: Boolean(article.hidden),
-      thumbs_up: Boolean(article.thumbsUp),
-      thumbs_down: Boolean(article.thumbsDown),
+      rejected: Boolean(article.rejected),
+      hide_on_open: Boolean(article.hideOnOpen ?? article.hide_on_open),
+      thumbs_up: Boolean(article.thumbsUp ?? article.thumbs_up),
+      thumbs_down: Boolean(article.thumbsDown ?? article.thumbs_down),
     };
   }
 
@@ -353,15 +386,12 @@
     return Object.values(seen);
   });
 
-  const activeSearchOrigin = $derived.by(() => {
-    const params = new SvelteURLSearchParams();
-    if (activeSearchQuery) params.set('q', activeSearchQuery);
-    if (activeSearchSort === 'recent') params.set('sort', 'recent');
-    return `/search${params.toString() ? `?${params}` : ''}`;
-  });
+  const activeSearchOrigin = $derived(
+    buildSearchOriginUrl(activeSearchQuery, activeSearchSort),
+  );
 
   const searchQueuePagination = $derived<ReaderQueuePagination | null>(
-    searched
+    searched && !offlineResults
       ? {
           kind: 'search',
           nextCursor,
@@ -371,9 +401,14 @@
       : null,
   );
 
-  const activeSearchFilter = $derived(
-    splitPrimaryStateFilter(activeSearchQuery).primaryFilter,
-  );
+  const activeParsedFilters = $derived.by(() => {
+    if (!searched || !activeSearchQuery) return null;
+    try {
+      return parseSearchQuery(activeSearchQuery).filters;
+    } catch {
+      return null;
+    }
+  });
 
   function handleSnapshotCountDelta(delta: number) {
     total = applyMatchCountDelta(total, delta);
@@ -488,6 +523,79 @@
     }
   }
 
+  async function syncSearchUrl(params: SvelteURLSearchParams): Promise<void> {
+    const nextSearch = params.toString() ? `?${params}` : '';
+    const target = `/search${nextSearch}`;
+    const current =
+      typeof window !== 'undefined'
+        ? `${window.location.pathname}${window.location.search}`
+        : `${pageStore.url.pathname}${pageStore.url.search}`;
+    if (target === current) return;
+    lastAppliedUrlSearch = nextSearch;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      try {
+        replaceState(target, pageStore.state);
+      } catch {
+        // Non-navigation test contexts may not have a router state.
+      }
+      return;
+    }
+    await goto(target, { replace: true, reset: false });
+  }
+
+  async function runOfflineCachedSearch(options: {
+    sequence: number;
+    searchQuery: string;
+    requestedSort: SearchSort;
+    updateUrl: boolean;
+    params: SvelteURLSearchParams;
+  }): Promise<void> {
+    const { sequence, searchQuery, requestedSort, updateUrl, params } = options;
+    try {
+      const cached = await getCachedArticles(
+        String(pageStore.data.userId || 'admin'),
+      ).catch(() => []);
+      if (sequence !== searchSequence) return;
+      const result = searchCachedArticles(cached, {
+        query: searchQuery,
+        sort: requestedSort,
+        feeds: availableFeeds,
+      });
+      articles = result.articles.map((article) =>
+        toListArticle(article as unknown as Record<string, unknown>),
+      );
+      sort = result.sort;
+      activeSearchQuery = searchQuery;
+      activeSearchSort = result.sort;
+      total = result.total;
+      nextCursor = null;
+      searched = true;
+      offlineResults = true;
+      showFilters = true;
+      errorMessage = '';
+      params.set('sort', result.sort);
+      statusAnnouncement = result.articles.length
+        ? `Showing ${result.total} ${result.total === 1 ? 'cached match' : 'cached matches'} from your offline reading shelf.`
+        : 'No cached stories match this search.';
+      if (updateUrl) {
+        await syncSearchUrl(params);
+      }
+    } catch (offlineError) {
+      if (sequence !== searchSequence) return;
+      offlineResults = false;
+      articles = [];
+      total = 0;
+      nextCursor = null;
+      if (offlineError instanceof SearchQueryError) {
+        errorMessage = offlineError.message;
+        statusAnnouncement = '';
+      } else {
+        errorMessage = 'Offline search is unavailable right now.';
+        statusAnnouncement = errorMessage;
+      }
+    }
+  }
+
   async function runSearch(
     updateUrl = true,
     options: { allowIncompleteStrip?: boolean } = {},
@@ -504,13 +612,26 @@
     statusAnnouncement = 'Searching your library.';
 
     const searchQuery = buildSearchQuery(Boolean(options.allowIncompleteStrip));
-    const requestedSort = preferredSort;
+    const requestedSort = resolveEffectiveSearchSort(
+      searchQuery,
+      preferredSort,
+    );
     const params = new SvelteURLSearchParams();
     if (searchQuery) params.set('q', searchQuery);
     params.set('sort', requestedSort);
 
     let httpErrorMessage: string | null = null;
     try {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        await runOfflineCachedSearch({
+          sequence,
+          searchQuery,
+          requestedSort,
+          updateUrl,
+          params,
+        });
+        return;
+      }
       const response = await fetch(`/api/search?${params.toString()}`, {
         headers: { Accept: 'application/json' },
         signal: AbortSignal.any([
@@ -540,86 +661,26 @@
       total = payload.total ?? payload.totalArticles ?? articles.length;
       nextCursor = payload.nextCursor ?? null;
       searched = true;
+      offlineResults = false;
       showFilters = true;
+      params.set('sort', sort);
       statusAnnouncement = `${total} ${total === 1 ? 'match' : 'matches'} found.`;
 
       if (updateUrl) {
-        const target = `/search${params.toString() ? `?${params}` : ''}`;
-        const current = `${pageStore.url.pathname}${pageStore.url.search}`;
-        if (target !== current) {
-          lastAppliedUrlSearch = params.toString() ? `?${params}` : '';
-          await goto(target, { replace: true, reset: false });
-        }
+        await syncSearchUrl(params);
       }
     } catch {
       if (controller.signal.aborted || sequence !== searchSequence) return;
       if (httpErrorMessage === null) {
-        const cached = await getCachedArticles(
-          String(pageStore.data.userId || 'admin'),
-          { limit: 150 },
-        ).catch(() => []);
-        if (sequence !== searchSequence) return;
-        let parsedOffline: ReturnType<typeof parseSearchQuery> | null = null;
-        if (searchQuery) {
-          try {
-            parsedOffline = parseSearchQuery(searchQuery);
-          } catch (parseErr) {
-            errorMessage =
-              parseErr instanceof SearchQueryError
-                ? parseErr.message
-                : 'Enter a search word or supported filter.';
-            articles = [];
-            total = 0;
-            statusAnnouncement = '';
-            return;
-          }
-        }
-        const filtered = cached.filter((article) => {
-          if (!parsedOffline) {
-            return (
-              matchesOfflineVisibility(article, 'visible') &&
-              article.feed_enabled !== false &&
-              article.feed_enabled !== 0
-            );
-          }
-          const visibilityFilter = parsedOffline.filters.hidden
-            ? 'hidden'
-            : parsedOffline.filters.rejected
-              ? 'rejected'
-              : 'visible';
-          if (
-            !parsedOffline.filters.saved &&
-            !matchesOfflineVisibility(article, visibilityFilter)
-          ) {
-            return false;
-          }
-          return matchesOfflineSearchArticle(
-            article,
-            parsedOffline,
-            feedCategoryById,
-          );
+        await runOfflineCachedSearch({
+          sequence,
+          searchQuery,
+          requestedSort,
+          updateUrl,
+          params,
         });
-        articles = filtered.map((article) =>
-          toListArticle(article as unknown as Record<string, unknown>),
-        );
-        activeSearchQuery = searchQuery;
-        const hasPositiveTerms = Boolean(
-          parsedOffline?.positiveTerms &&
-          parsedOffline.positiveTerms.length > 0,
-        );
-        sort = hasPositiveTerms ? requestedSort : 'recent';
-        activeSearchSort = sort;
-        total = articles.length;
-        nextCursor = null;
-        searched = true;
-        showFilters = true;
-        errorMessage = articles.length
-          ? ''
-          : 'No cached stories match this search.';
-        statusAnnouncement = articles.length
-          ? `${total} ${total === 1 ? 'cached match' : 'cached matches'} found.`
-          : errorMessage;
       } else {
+        offlineResults = false;
         errorMessage = httpErrorMessage;
         articles = [];
         total = 0;
@@ -644,9 +705,9 @@
     loadMoreError = '';
     try {
       const params = new SvelteURLSearchParams({
-        q: buildSearchQuery(),
+        q: activeSearchQuery,
         cursor,
-        sort,
+        sort: activeSearchSort,
       });
       const response = await fetch(`/api/search?${params}`, {
         signal: AbortSignal.any([
@@ -663,6 +724,7 @@
       if (sequence !== searchSequence) return;
       if (payload.sort === 'recent' || payload.sort === 'relevance') {
         sort = payload.sort;
+        activeSearchSort = payload.sort;
       }
       const existingIds = new Set(articles.map((item) => item.id));
       const incoming = (payload.articles || []).map((article) =>
@@ -713,7 +775,7 @@
     searched
       ? findActiveSavedSearchId(savedSearches, {
           query: activeSearchQuery,
-          sort,
+          sort: activeSearchSort,
         })
       : null,
   );
@@ -734,35 +796,18 @@
         query: candidate.query,
         sort: candidate.sort,
       },
-      { query: activeSearchQuery, sort },
+      { query: activeSearchQuery, sort: activeSearchSort },
       savedSearches,
     );
   }
 
   async function loadSavedSearches() {
-    try {
-      const response = await fetch('/api/searches');
-      if (response.ok) {
-        const payload = (await response.json()) as {
-          searches?: Partial<SavedSearchItem>[];
-        };
-        const next = sortSavedSearches(
-          (payload.searches || []).map(normalizeSavedSearchItem),
-        );
-        savedSearches = next;
-        if (next.length > 0 && !autoExpandedSavedSearches) {
-          showSavedSearchDetails = true;
-          autoExpandedSavedSearches = true;
-        }
-      }
-    } catch {
-      // Saved searches are an enhancement; the main search remains available.
-    }
+    await savedSearchesLoader.load();
   }
 
   async function saveCurrentSearch() {
     const name = saveSearchName.trim();
-    const searchQuery = buildSearchQuery();
+    const searchQuery = buildSearchQuery(false);
     if (savingSearch) return;
     if (!name) {
       savedSearchError = 'Enter a name for this saved search.';
@@ -781,7 +826,7 @@
         body: JSON.stringify({
           name,
           query: searchQuery,
-          sort,
+          sort: resolveEffectiveSearchSort(searchQuery, preferredSort),
           pinned: true,
         }),
       });
@@ -838,7 +883,10 @@
     editingSavedSearchId = search.id;
     editingSavedSearchName = search.name;
     editingSavedSearchQuery = search.query;
-    editingSavedSearchSort = search.sort;
+    editingSavedSearchSort = resolveEffectiveSearchSort(
+      search.query,
+      search.sort,
+    );
     editingSavedSearchPinned = search.pinned;
     clearSavedSearchError();
     void tick().then(() =>
@@ -874,6 +922,9 @@
         body: JSON.stringify({ id, ...updates }),
       });
       if (!response.ok) {
+        if (response.status === 404) {
+          void loadSavedSearches();
+        }
         const failed = await savedSearchResponseError(
           response,
           'Could not update this saved search.',
@@ -963,7 +1014,7 @@
     const updated = await updateSavedSearch(previous.id, {
       name,
       query: nextQuery,
-      sort: editingSavedSearchSort,
+      sort: resolveEffectiveSearchSort(nextQuery, editingSavedSearchSort),
       pinned: editingSavedSearchPinned,
     });
     if (updated) {
@@ -991,6 +1042,9 @@
         body: JSON.stringify({ id }),
       });
       if (!response.ok) {
+        if (response.status === 404) {
+          void loadSavedSearches();
+        }
         const failed = await savedSearchResponseError(
           response,
           'Could not delete this saved search.',
@@ -1032,8 +1086,9 @@
   function loadSavedSearch(search: Pick<SavedSearchItem, 'query' | 'sort'>) {
     query = search.query.trim();
     cursorIndex = query.length;
-    preferredSort = search.sort;
-    sort = search.sort;
+    const nextSort = resolveEffectiveSearchSort(query, search.sort);
+    preferredSort = nextSort;
+    sort = nextSort;
     showFilters = true;
     void runSearch();
   }
@@ -1133,6 +1188,7 @@
   }
 
   function applySort(nextSort: SearchSort) {
+    if (nextSort === 'relevance' && !canSortByRelevance) return;
     preferredSort = nextSort;
     sort = nextSort;
     if (searched || buildSearchQuery(true)) {
@@ -1173,6 +1229,7 @@
       total = 0;
       nextCursor = null;
       searched = false;
+      offlineResults = false;
       errorMessage = '';
       loadMoreError = '';
       statusAnnouncement = '';
@@ -1180,25 +1237,51 @@
     }
 
     const initialQuery = (url.searchParams.get('q') || '').trim();
+    const currentQuery = untrack(() => query.trim());
+    const currentPreferredSort = untrack(() => preferredSort);
+    const hasSearched = untrack(() => searched);
 
     if (
-      initialQuery === query.trim() &&
-      urlSort === preferredSort &&
-      searched
+      initialQuery === currentQuery &&
+      urlSort === currentPreferredSort &&
+      hasSearched
     ) {
       return;
     }
     query = initialQuery;
     cursorIndex = initialQuery.length;
     preferredSort = urlSort;
-    sort = urlSort;
+    sort = resolveEffectiveSearchSort(initialQuery, urlSort);
     showFilters = true;
     void runSearch(false);
   });
 
   $effect(() => {
-    void pageStore.data.pinnedSearches;
+    const serverSearches =
+      pageData?.savedSearches ??
+      (pageStore.data?.savedSearches as Partial<SavedSearchItem>[] | undefined);
+    if (Array.isArray(serverSearches)) {
+      if (serverSearches === lastServerSavedSearchesRef) return;
+      lastServerSavedSearchesRef = serverSearches;
+      savedSearchesLoader.cancel();
+      const next = sortSavedSearches(
+        serverSearches.map(normalizeSavedSearchItem),
+      );
+      savedSearches = next;
+      if (next.length > 0 && !autoExpandedSavedSearches) {
+        showSavedSearchDetails = true;
+        autoExpandedSavedSearches = true;
+      }
+      return;
+    }
+    void (pageData?.pinnedSearches ?? pageStore.data?.pinnedSearches);
     void loadSavedSearches();
+  });
+
+  $effect(() => {
+    return () => {
+      savedSearchesLoader.cancel();
+    };
   });
 
   async function dismissSaveSearchForm(origin?: unknown) {
@@ -1396,11 +1479,17 @@
   <FeedToolbar>
     <div class="feed-sort-tabs" role="group" aria-label="Sort search results">
       {#each SORT_OPTIONS as option (option.value)}
+        {@const isRelevanceDisabled =
+          option.value === 'relevance' && !canSortByRelevance}
         <button
           type="button"
           class="feed-sort-tab"
-          class:feed-sort-tab-active={sort === option.value}
-          aria-pressed={sort === option.value}
+          class:feed-sort-tab-active={effectiveSort === option.value}
+          aria-pressed={effectiveSort === option.value}
+          disabled={isRelevanceDisabled}
+          title={isRelevanceDisabled
+            ? 'Enter a search term or filter to sort by relevance'
+            : undefined}
           onclick={() => applySort(option.value)}>{option.label}</button
         >
       {/each}
@@ -1421,7 +1510,14 @@
     {#snippet actions()}
       {#if searched}
         <span class="text-xs text-surface-400"
-          >{total} {total === 1 ? 'match' : 'matches'}</span
+          >{total}
+          {offlineResults
+            ? total === 1
+              ? 'cached match'
+              : 'cached matches'
+            : total === 1
+              ? 'match'
+              : 'matches'}</span
         >
         {#if buildSearchQuery(true)}
           <button
@@ -1697,6 +1793,12 @@
                         bind:value={editingSavedSearchQuery}
                         oninput={() => {
                           if (
+                            !canQueryUseRelevance(editingSavedSearchQuery) &&
+                            editingSavedSearchSort === 'relevance'
+                          ) {
+                            editingSavedSearchSort = 'recent';
+                          }
+                          if (
                             savedSearchErrorId === savedSearch.id &&
                             (savedSearchErrorField === 'query' ||
                               savedSearchErrorField === 'form')
@@ -1746,7 +1848,11 @@
                           : undefined}
                       >
                         {#each SORT_OPTIONS as option (option.value)}
-                          <option value={option.value}>{option.label}</option>
+                          <option
+                            value={option.value}
+                            disabled={option.value === 'relevance' &&
+                              !editingCanSortByRelevance}>{option.label}</option
+                          >
                         {/each}
                       </select>
                     </label>
@@ -1802,12 +1908,14 @@
                       class="rounded-full border border-white/10 bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-surface-200"
                       >{sortLabel(savedSearch.sort)}</span
                     >
-                    <span
-                      class={savedSearch.unreadCount > 0
-                        ? 'rounded-full bg-primary-500/15 px-2.5 py-0.5 text-[11px] font-bold text-primary-300'
-                        : 'rounded-full bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-surface-300'}
-                      >{savedSearch.unreadCount} unread</span
-                    >
+                    {#if !isReadOnlySearchQuery(savedSearch.query)}
+                      <span
+                        class={savedSearch.unreadCount > 0
+                          ? 'rounded-full bg-primary-500/15 px-2.5 py-0.5 text-[11px] font-bold text-primary-300'
+                          : 'rounded-full bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-surface-300'}
+                        >{savedSearch.unreadCount} unread</span
+                      >
+                    {/if}
                     <span class="text-xs text-surface-300"
                       >{savedSearch.totalCount}
                       {savedSearch.totalCount === 1 ? 'match' : 'matches'}</span
@@ -1877,6 +1985,20 @@
         </div>
       {/if}
     </details>
+  {/if}
+
+  {#if searched && offlineResults}
+    <div
+      class="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-warning-400/30 bg-warning-500/10 px-4 py-2.5 text-xs text-warning-200"
+      role="status"
+      data-offline-search-notice
+    >
+      <span>
+        <strong class="font-semibold text-warning-100">Cached stories:</strong>
+        Offline search checks your synced reading shelf (recent unread, saved, and
+        cached stories), not your full server archive.
+      </span>
+    </div>
   {/if}
 
   {#if errorMessage}
@@ -1965,17 +2087,39 @@
       bind:articles
       totalPages={1}
       showInfiniteScroll={false}
-      unreadOnly={activeSearchFilter === 'unread'}
-      savedOnly={activeSearchFilter === 'saved'}
+      allowOfflineFallback={false}
+      unreadOnly={Boolean(
+        activeParsedFilters?.unread && !activeParsedFilters?.read,
+      )}
+      savedOnly={Boolean(
+        activeParsedFilters?.saved &&
+        !activeParsedFilters?.unread &&
+        !activeParsedFilters?.read &&
+        !activeParsedFilters?.hidden &&
+        !activeParsedFilters?.rejected,
+      )}
+      removeOnUnsave={Boolean(activeParsedFilters?.saved)}
+      removeOnRestore={Boolean(
+        activeParsedFilters?.hidden || activeParsedFilters?.rejected,
+      )}
+      keepHiddenCards={Boolean(
+        activeParsedFilters?.saved ||
+        activeParsedFilters?.hidden ||
+        activeParsedFilters?.rejected,
+      )}
       onSnapshotCountDelta={handleSnapshotCountDelta}
       queuePagination={searchQueuePagination}
       streamOrigin={activeSearchOrigin}
-      emptyTitle={buildSearchQuery()
-        ? 'No stories matched'
-        : 'No stories found'}
-      emptyMessage={buildSearchQuery()
-        ? 'Try fewer words, a different source, or a wider date range.'
-        : 'Search by title, source, or full text to find a story.'}
+      emptyTitle={offlineResults
+        ? 'No cached stories matched'
+        : buildSearchQuery()
+          ? 'No stories matched'
+          : 'No stories found'}
+      emptyMessage={offlineResults
+        ? 'Offline search checks your synced reading shelf. Reconnect to search your full server archive.'
+        : buildSearchQuery()
+          ? 'Try fewer words, a different source, or a wider date range.'
+          : 'Search by title, source, or full text to find a story.'}
       emptyCtaHref="/"
       emptyCtaLabel="Return to the feed"
     />

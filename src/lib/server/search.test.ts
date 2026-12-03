@@ -1,4 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
 describe('personal search engine', () => {
@@ -207,7 +215,7 @@ describe('personal search engine', () => {
     });
 
     const result = searchArticles({ query, sort: 'relevance' });
-    expect(result.sort).toBe('recent');
+    expect(result.sort).toBe('relevance');
     expect(result.total).toBe(1);
     expect(result.articles.map((article) => article.id)).toEqual([
       'article-quoted-unread',
@@ -460,16 +468,16 @@ describe('personal search engine', () => {
       '<strong>Bold</strong>',
     );
 
-    // 3. Filter-only, empty, and standalone negation queries fall back to recent sort without throwing on sort=relevance
+    // 3. Filter-only and standalone negation queries preserve sort=relevance with personalized ranking, while empty queries fall back to recent
     const filterOnly = searchArticles({
       query: 'is:unread',
       sort: 'relevance',
       limit: 2,
     });
-    expect(filterOnly.sort).toBe('recent');
+    expect(filterOnly.sort).toBe('relevance');
     expect(filterOnly.articles.map((a) => a.id)).toEqual([
       'article-title-markdown',
-      'article-body-only',
+      'article-quantum',
     ]);
     expect(filterOnly.nextCursor).toBeTruthy();
 
@@ -478,9 +486,9 @@ describe('personal search engine', () => {
       sort: 'relevance',
       cursor: filterOnly.nextCursor!,
     });
-    expect(filterOnlyNextPage.sort).toBe('recent');
+    expect(filterOnlyNextPage.sort).toBe('relevance');
     expect(filterOnlyNextPage.articles.map((a) => a.id)).toEqual([
-      'article-quantum',
+      'article-body-only',
     ]);
 
     const emptyQueryRelevance = searchArticles({
@@ -493,7 +501,12 @@ describe('personal search engine', () => {
       query: '-quantum',
       sort: 'relevance',
     });
-    expect(negationRelevance.sort).toBe('recent');
+    expect(negationRelevance.sort).toBe('relevance');
+    expect(negationRelevance.articles.map((a) => a.id)).toEqual([
+      'article-title-markdown',
+      'article-body-only',
+      'article-climate',
+    ]);
 
     expect(() =>
       searchArticles({ query: 'quantum', sort: 'invalid' as never }),
@@ -603,12 +616,18 @@ describe('personal search engine', () => {
       'article-climate',
     ]);
 
-    // Multi-is: composition (is:unread is:saved)
-    const unreadSaved = searchArticles({
+    // Repeated is: tokens enforce last-recognized-state-wins
+    const savedWins = searchArticles({
       query: 'is:unread is:saved',
       sort: 'recent',
     });
-    expect(unreadSaved.articles.map((a) => a.id)).toEqual(['article-quantum']);
+    expect(savedWins.articles.map((a) => a.id)).toEqual(['article-quantum']);
+
+    const readWins = searchArticles({
+      query: 'is:unread is:read',
+      sort: 'recent',
+    });
+    expect(readWins.articles.map((a) => a.id)).toEqual(['article-climate']);
 
     // Plain-text FTS5 searches index article.categories as well as feed.category
     const byArticleCategory = searchArticles({
@@ -951,20 +970,20 @@ describe('personal search engine', () => {
     // Negated -feed: excludes Science Feed while still keeping paused feeds excluded
     const q = '-feed:"Science Feed" after:7d';
     const hits = searchArticles({ query: q, sort: 'relevance' });
-    expect(hits.sort).toBe('recent');
+    expect(hits.sort).toBe('relevance');
     expect(hits.articles.map((a) => a.id)).toEqual(['article-tech-1']);
 
     const counts = countSearchMatches(q);
     expect(counts).toEqual({ totalCount: 1, unreadCount: 1 });
 
-    // Negated -category:tech leaves Science Feed articles (1 unread: article-quantum, 1 read: article-climate)
+    // Negated -category:tech leaves Science Feed articles (1 unread: article-quantum score 80, 1 read: article-climate score 70)
     const catExclQuery = 'NOT category:tech -domain:evil.org';
     expect(countSearchMatches(catExclQuery)).toEqual({
       totalCount: 2,
       unreadCount: 1,
     });
 
-    // findSearchNeighbors coerces relevance -> recent when query has no positive FTS terms
+    // findSearchNeighbors preserves personalized relevance ordering on filter/negation queries
     const neighbors = findSearchNeighbors('article-quantum', {
       query: catExclQuery,
       sort: 'relevance',
@@ -973,6 +992,285 @@ describe('personal search engine', () => {
       previous: null,
       next: 'article-climate',
     });
+  });
+
+  it('ranks high-score title and long-body matches above low-score feed_title and category matches and respects column weights', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { searchArticles } = await import('./search');
+    const db = getDb();
+
+    const insertFeed = db.prepare(
+      'INSERT INTO feeds (id, url, title, category, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    insertFeed.run(
+      'feed-rust-weekly',
+      'https://example.com/rust-weekly.xml',
+      'Rust Weekly',
+      'rust',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-systems',
+      'https://example.com/systems.xml',
+      'Systems Engineering',
+      'engineering',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    for (let idx = 0; idx < 10; idx += 1) {
+      insertArticle.run(
+        `filler-${idx}`,
+        'feed-science',
+        `https://example.com/filler-${idx}`,
+        `Oceanography report ${idx}`,
+        'Research Team',
+        'Salinity and current measurements.',
+        'Extended oceanography field notes and sensor calibration details.',
+        '["earth"]',
+        now - 10_000 - idx,
+        now - 10_000 - idx,
+        0,
+        0,
+        0,
+        0,
+        50,
+        50,
+        now,
+        now,
+      );
+    }
+
+    insertArticle.run(
+      'article-sponsor-merch',
+      'feed-rust-weekly',
+      'https://example.com/sponsor-merch',
+      'Weekly sponsor merch discount',
+      'Promo Partner',
+      'Save 20% on hoodies this weekend.',
+      'Use our discount code at checkout for stickers and apparel.',
+      '["rust"]',
+      now - 100,
+      now - 100,
+      0,
+      0,
+      0,
+      0,
+      12,
+      12,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'article-category-only',
+      'feed-systems',
+      'https://example.com/category-only',
+      'Weekend link roundup',
+      'Editor',
+      'Assorted links from around the web.',
+      'Short notes on terminal tools and editors.',
+      '["rust"]',
+      now - 200,
+      now - 200,
+      0,
+      0,
+      0,
+      0,
+      30,
+      30,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'article-kernel-deep-dive',
+      'feed-systems',
+      'https://example.com/kernel-deep-dive',
+      'Memory safety in modern kernel drivers',
+      'Linus Torvalds',
+      'Architectural review of DMA lifetimes and driver isolation.',
+      `${'Detailed kernel subsystem architecture benchmark and invariant discussion. '.repeat(80)}Rust abstractions eliminate whole classes of driver lifecycle bugs.`,
+      '["kernel"]',
+      now - 500,
+      now - 500,
+      0,
+      0,
+      0,
+      0,
+      96,
+      96,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'article-rust-title-feature',
+      'feed-systems',
+      'https://example.com/rust-title',
+      'Rust async traits in production services',
+      'Niko Matsakis',
+      'Lessons from shipping async traits at scale.',
+      'Compiler diagnostics, trait bounds, and latency numbers.',
+      '["systems"]',
+      now - 600,
+      now - 600,
+      0,
+      0,
+      0,
+      0,
+      90,
+      90,
+      now,
+      now,
+    );
+
+    const result = searchArticles({ query: 'rust', sort: 'relevance' });
+    const ids = result.articles.map((article) => article.id);
+    expect(ids.slice(0, 2)).toEqual([
+      'article-rust-title-feature',
+      'article-kernel-deep-dive',
+    ]);
+    expect(ids.indexOf('article-kernel-deep-dive')).toBeLessThan(
+      ids.indexOf('article-sponsor-merch'),
+    );
+    expect(ids.indexOf('article-kernel-deep-dive')).toBeLessThan(
+      ids.indexOf('article-category-only'),
+    );
+  });
+
+  it('anchors filter-only relevance cursors to snapshotAt, counts paused/hidden saved badges, and resolves relevance neighbors', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      countSearchMatches,
+      findSearchNeighbors,
+      resolveSearchSort,
+      parseSearchQuery,
+      searchArticles,
+    } = await import('./search');
+    const db = getDb();
+
+    expect(resolveSearchSort(parseSearchQuery('is:unread'), 'relevance')).toBe(
+      'relevance',
+    );
+    expect(resolveSearchSort(parseSearchQuery('is:saved'))).toBe('relevance');
+    expect(
+      resolveSearchSort(parseSearchQuery('category:science'), 'relevance'),
+    ).toBe('relevance');
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)',
+    ).run(
+      'feed-paused-bookmarks',
+      'https://example.com/paused-bookmarks.xml',
+      'Paused Bookmarks',
+      'science',
+      now,
+      now,
+    );
+    const insertBookmark = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, content, published_at, fetched_at,
+         read, saved, hidden, rejected, thumbs_down, heuristic_score, combined_score,
+         created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Summary', 'Content', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertBookmark.run(
+      'saved-paused-unread',
+      'feed-paused-bookmarks',
+      'https://example.com/saved-paused',
+      'Paused saved story',
+      now - 23 * 3_600_000,
+      now - 23 * 3_600_000,
+      0,
+      0,
+      0,
+      0,
+      74,
+      74,
+      now,
+      now,
+    );
+    insertBookmark.run(
+      'saved-hidden-unread',
+      'feed-science',
+      'https://example.com/saved-hidden',
+      'Hidden saved story',
+      now - 2 * 86_400_000,
+      now - 2 * 86_400_000,
+      0,
+      1,
+      0,
+      0,
+      76,
+      76,
+      now,
+      now,
+    );
+    insertBookmark.run(
+      'saved-rejected-unread',
+      'feed-science',
+      'https://example.com/saved-rejected',
+      'Rejected saved story',
+      now - 500,
+      now - 500,
+      0,
+      0,
+      1,
+      1,
+      20,
+      20,
+      now,
+      now,
+    );
+
+    expect(countSearchMatches('is:saved')).toEqual({
+      totalCount: 4,
+      unreadCount: 3,
+    });
+
+    const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const page1 = searchArticles({
+        query: 'is:saved',
+        sort: 'relevance',
+        limit: 2,
+      });
+      expect(page1.sort).toBe('relevance');
+      expect(page1.articles.map((a) => a.id)).toEqual([
+        'article-quantum',
+        'saved-paused-unread',
+      ]);
+      expect(
+        findSearchNeighbors('saved-paused-unread', {
+          query: 'is:saved',
+          sort: 'relevance',
+        }),
+      ).toEqual({
+        previous: 'article-quantum',
+        next: 'saved-hidden-unread',
+      });
+
+      dateNowSpy.mockReturnValue(now + 4 * 3_600_000);
+      const page2 = searchArticles({
+        query: 'is:saved',
+        sort: 'relevance',
+        limit: 5,
+        cursor: page1.nextCursor!,
+      });
+      expect(page2.articles.map((a) => a.id)).toEqual([
+        'saved-hidden-unread',
+        'saved-rejected-unread',
+      ]);
+    } finally {
+      dateNowSpy.mockRestore();
+    }
   });
 
   it('projects externalUrl and commentsUrl on search results', async () => {
@@ -995,5 +1293,461 @@ describe('personal search engine', () => {
       externalUrl: 'https://publisher.example/quantum-paper',
       commentsUrl: 'https://news.ycombinator.com/item?id=4242',
     });
+  });
+
+  it('maintains parity across online search, offline snapshots, saved-search counts, and pinned badges for repeated filters and unsupported tokens', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const {
+      createSavedSearch,
+      listPinnedSavedSearches,
+      listSavedSearches,
+      SavedSearchError,
+    } = await import('./saved-searches');
+    const {
+      countSearchMatches,
+      countSearchMatchesBatch,
+      parseSearchQuery,
+      searchArticles,
+      SearchQueryError,
+    } = await import('./search');
+    const { isReadOnlySearchQuery, searchCachedArticles } =
+      await import('#lib/search-query.ts');
+    const db = getDb();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)',
+    ).run(
+      'feed-paused',
+      'https://example.com/paused.xml',
+      'Paused Archive',
+      'archive',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, read_at, saved, hidden, thumbs_down, rejected,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'article-hide-on-open',
+      'feed-science',
+      'https://example.com/quantum-hoo',
+      'Quantum history note',
+      'Niels Bohr',
+      'Opened story hidden via hide_on_open.',
+      'Quantum history body.',
+      '["history"]',
+      now - 5_000,
+      now - 5_000,
+      0,
+      null,
+      0,
+      0,
+      0,
+      0,
+      72,
+      72,
+      now,
+      now,
+      'article-paused-saved',
+      'feed-paused',
+      'https://example.com/quantum-paused',
+      'Quantum bookmark from paused feed',
+      'Max Planck',
+      'Saved bookmark from paused feed.',
+      'Quantum saved body.',
+      '["bookmarks"]',
+      now - 6_000,
+      now - 6_000,
+      0,
+      null,
+      1,
+      0,
+      0,
+      0,
+      75,
+      75,
+      now,
+      now,
+      'article-read-saved',
+      'feed-science',
+      'https://sub.example.org/quantum-read-saved',
+      'Quantum read bookmark',
+      'Paul Dirac',
+      'Already read and saved quantum note.',
+      'Quantum read saved body with do NOT merge phrase.',
+      '["bookmarks"]',
+      now - 7_000,
+      now - 7_000,
+      1,
+      now - 800,
+      1,
+      0,
+      0,
+      0,
+      65,
+      65,
+      now,
+      now,
+    );
+    recordInteraction('article-hide-on-open', 'open');
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 500,
+      'article-hide-on-open',
+    );
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 1_500,
+      'article-climate',
+    );
+
+    const rows = db
+      .prepare(
+        `SELECT a.*, f.title AS feed_title, f.url AS feed_url, f.site_url AS feed_site_url,
+                f.category AS feed_category, f.enabled AS feed_enabled
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    const snapshot = rows.map((row) => ({
+      id: String(row.id),
+      feed_id: String(row.feed_id),
+      feed_title: String(row.feed_title),
+      feed_url: String(row.feed_url),
+      feed_site_url: (row.feed_site_url as string | null) ?? null,
+      feed_category: (row.feed_category as string | null) ?? null,
+      feed_enabled: Number(row.feed_enabled) === 1,
+      url: String(row.url),
+      title: String(row.title),
+      author: (row.author as string | null) ?? null,
+      summary: (row.summary as string | null) ?? null,
+      content: (row.content as string | null) ?? null,
+      categories: (row.categories as string | null) ?? null,
+      published_at: (row.published_at as number | null) ?? null,
+      fetched_at: Number(row.fetched_at),
+      updatedAt: Number(row.updated_at),
+      read_at: (row.read_at as number | null) ?? null,
+      read: Number(row.read) === 1,
+      saved: Number(row.saved) === 1,
+      hidden: Number(row.hidden) === 1,
+      hide_on_open: row.id === 'article-hide-on-open',
+      thumbs_down: Number(row.thumbs_down) === 1,
+      rejected: Number(row.rejected) === 1,
+      heuristic_score: (row.heuristic_score as number | null) ?? null,
+      combined_score: (row.combined_score as number | null) ?? null,
+    }));
+
+    const queries = [
+      'quantum',
+      'quantum is:unread is:read',
+      'quantum is:read is:unread',
+      'quantum is:unread,read',
+      'quantum is:read,unread',
+      'quantum is:unread,saved',
+      'quantum is:saved,unread',
+      'quantum is:hidden is:rejected',
+      'quantum is:rejected is:hidden',
+      'quantum is:hidden -is:hidden',
+      'quantum -is:hidden is:hidden',
+      'quantum -is:unread',
+      'quantum -is:read',
+      'quantum NOT is:unread',
+      'is:saved',
+      'is:read',
+      'feed:"World Feed" feed:"Science Feed" quantum',
+      'category:world category:science',
+      'domain:example.org domain:example.com',
+      'date:2020-01-01 date:7d quantum',
+      '-"do NOT merge" quantum',
+    ];
+
+    const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const batchCounts = countSearchMatchesBatch(
+        queries.map((query) => parseSearchQuery(query, { now })),
+        {
+          includeTotal: true,
+        },
+      );
+
+      const createdIds: string[] = [];
+      for (let idx = 0; idx < queries.length; idx += 1) {
+        const query = queries[idx]!;
+        const onlineIds = searchArticles({
+          query,
+          sort: 'recent',
+          limit: 50,
+        }).articles.map((a) => a.id);
+        const offlineIds = searchCachedArticles(snapshot, {
+          query,
+          sort: 'recent',
+          now,
+        }).articles.map((a) => a.id);
+
+        expect(offlineIds, `offline parity for "${query}"`).toEqual(onlineIds);
+
+        const singleCount = countSearchMatches(query);
+        const batchedCount = batchCounts[idx];
+        expect(batchedCount, `batch count parity for "${query}"`).toEqual(
+          singleCount,
+        );
+        expect(singleCount.totalCount, `totalCount parity for "${query}"`).toBe(
+          onlineIds.length,
+        );
+
+        const saved = createSavedSearch({
+          name: `Parity ${idx}`,
+          query,
+          sort: 'recent',
+          pinned: true,
+        });
+        createdIds.push(saved.id);
+      }
+
+      const listed = listSavedSearches();
+      const pinned = listPinnedSavedSearches();
+      for (let idx = 0; idx < queries.length; idx += 1) {
+        const query = queries[idx]!;
+        const id = createdIds[idx]!;
+        const expected = countSearchMatches(query);
+        const fullItem = listed.find((s) => s.id === id);
+        const pinnedItem = pinned.find((s) => s.id === id);
+        expect(
+          {
+            totalCount: fullItem?.totalCount,
+            unreadCount: fullItem?.unreadCount,
+          },
+          `listSavedSearches parity for "${query}"`,
+        ).toEqual(expected);
+        if (isReadOnlySearchQuery(query)) {
+          expect(
+            {
+              totalCount: pinnedItem?.totalCount,
+              unreadCount: pinnedItem?.unreadCount,
+            },
+            `pinned read-only badge parity for "${query}"`,
+          ).toEqual({
+            totalCount: expected.totalCount,
+            unreadCount: 0,
+          });
+        } else {
+          expect(
+            pinnedItem?.unreadCount,
+            `pinned unread badge parity for "${query}"`,
+          ).toBe(expected.unreadCount);
+        }
+      }
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+
+    // Unsupported is: tokens fail identically across online search, offline search, counts, and saved searches
+    for (const invalid of [
+      'is:',
+      'is:""',
+      'is:,',
+      'is:unread,',
+      'quantum is:starred',
+      'quantum is:unread,unknown',
+      'quantum is:unread is:starred',
+      'quantum -is:saved',
+      'quantum -is:rejected',
+      'quantum NOT is:saved',
+    ]) {
+      expect(
+        () => searchArticles({ query: invalid }),
+        `online "${invalid}"`,
+      ).toThrow(SearchQueryError);
+      expect(
+        () => searchCachedArticles(snapshot, { query: invalid, now }),
+        `offline "${invalid}"`,
+      ).toThrow(SearchQueryError);
+      expect(() => countSearchMatches(invalid), `count "${invalid}"`).toThrow(
+        SearchQueryError,
+      );
+      expect(
+        () =>
+          createSavedSearch({
+            name: 'Invalid',
+            query: invalid,
+            pinned: true,
+          }),
+        `savedSearch "${invalid}"`,
+      ).toThrow(SavedSearchError);
+    }
+  });
+
+  it('migrates legacy pre-v16/v17 rows cleanly and preserves FTS integrity and read-scope ordering across rowid churn', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
+    const { searchArticles } = await import('./search');
+    const db = getDb();
+
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, read_at, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, 0, 0, 0, 68, 68, ?, ?)`,
+    ).run(
+      'article-legacy-read',
+      'feed-science',
+      'https://example.com/legacy-read',
+      'Legacy quantum notebook',
+      'Emmy Noether',
+      'Migrated read story without read_at timestamp.',
+      'Symmetry conservation laws in quantum mechanics.',
+      '["physics"]',
+      now - 20_000,
+      now - 20_000,
+      now - 20_000,
+      now - 100,
+    );
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 2_000,
+      'article-climate',
+    );
+
+    db.exec(`
+      DROP TRIGGER IF EXISTS articles_search_after_insert;
+      DROP TRIGGER IF EXISTS articles_search_after_delete;
+      DROP TRIGGER IF EXISTS articles_search_after_update;
+      DROP TRIGGER IF EXISTS feeds_search_after_update;
+      DROP TABLE IF EXISTS article_search;
+      DROP TABLE IF EXISTS article_search_map;
+      DROP INDEX IF EXISTS idx_articles_read_order;
+      DROP INDEX IF EXISTS idx_articles_search_counts;
+      CREATE VIRTUAL TABLE article_search USING fts5(
+        title, author, summary, content, feed_title, category,
+        content='articles', content_rowid='rowid',
+        tokenize='unicode61 remove_diacritics 2'
+      );
+      DELETE FROM schema_migrations WHERE version IN (16, 17);
+    `);
+
+    initializeDatabase();
+
+    const versions = db
+      .prepare(
+        'SELECT version, name FROM schema_migrations WHERE version IN (16, 17) ORDER BY version ASC',
+      )
+      .all();
+    expect(versions).toEqual([
+      { version: 16, name: 'decouple_fts_keys_and_triggers' },
+      { version: 17, name: 'articles_read_order_index' },
+    ]);
+
+    // Trigger rowid churn via DELETE + INSERT OR REPLACE + VACUUM
+    db.prepare('DELETE FROM articles WHERE id = ?').run('article-rejected');
+    db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 0, 0, 88, 88, ?, ?)`,
+    ).run(
+      'article-quantum',
+      'feed-science',
+      'https://example.com/quantum',
+      'Quantum computing breakthrough revised',
+      'Ada Lovelace',
+      'Updated quantum processor summary after replace.',
+      'Researchers explain the revised quantum error correction result.',
+      '["research"]',
+      now - 900,
+      now - 900,
+      now,
+      now,
+    );
+    db.exec('VACUUM');
+
+    const ftsRes = searchArticles({ query: 'quantum', sort: 'relevance' });
+    expect(ftsRes.articles.map((a) => a.id)).toEqual([
+      'article-quantum',
+      'article-legacy-read',
+    ]);
+    expect(ftsRes.articles[0]?.titleHighlight).toContain(
+      '<mark>Quantum</mark>',
+    );
+
+    // Legacy read=1 row with read_at=NULL sorts via COALESCE(read_at, updated_at, fetched_at)
+    // between newer read_at rows and older read_at rows across online search, /history, and offline snapshots
+    const { listHistoryArticles } = await import('./history');
+    const { searchCachedArticles } = await import('#lib/search-query.ts');
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, read_at, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, 0, 0, 74, 74, ?, ?)`,
+    ).run(
+      'article-newer-read',
+      'feed-science',
+      'https://example.com/newer-read',
+      'Recent quantum recap',
+      'Richard Feynman',
+      'Read after the legacy row.',
+      'Path integral formulation notes.',
+      '["physics"]',
+      now - 10_000,
+      now - 10_000,
+      now - 50,
+      now - 10_000,
+      now - 50,
+    );
+
+    const readRes = searchArticles({ query: 'is:read', sort: 'recent' });
+    expect(readRes.articles.map((a) => a.id)).toEqual([
+      'article-newer-read',
+      'article-legacy-read',
+      'article-climate',
+    ]);
+    expect(listHistoryArticles().articles.map((a) => a.id)).toEqual([
+      'article-newer-read',
+      'article-legacy-read',
+      'article-climate',
+    ]);
+
+    const offlineSnapshot = (
+      db
+        .prepare(
+          `SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.content,
+                  a.categories, a.published_at, a.fetched_at, a.updated_at,
+                  a.read, a.read_at, a.saved, a.hidden, a.thumbs_down, a.rejected,
+                  f.title AS feed_title, f.url AS feed_url, f.site_url AS feed_site_url,
+                  f.category AS feed_category, f.enabled AS feed_enabled
+           FROM articles a
+           JOIN feeds f ON f.id = a.feed_id`,
+        )
+        .all() as Array<Record<string, unknown>>
+    ).map((row) => ({
+      ...row,
+      id: String(row.id),
+      title: String(row.title),
+      url: String(row.url),
+      feed_enabled: Number(row.feed_enabled) === 1,
+      read: Number(row.read) === 1,
+      saved: Number(row.saved) === 1,
+      hidden: Number(row.hidden) === 1,
+      thumbs_down: Number(row.thumbs_down) === 1,
+      rejected: Number(row.rejected) === 1,
+      // Simulate IndexedDB cache write timestamp much newer than all read timestamps
+      updatedAt: now + 60_000,
+    }));
+
+    expect(
+      searchCachedArticles(offlineSnapshot, {
+        query: 'is:read',
+        sort: 'recent',
+        now,
+      }).articles.map((a) => a.id),
+    ).toEqual(['article-newer-read', 'article-legacy-read', 'article-climate']);
   });
 });

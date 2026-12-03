@@ -1552,6 +1552,11 @@ main::-webkit-scrollbar-thumb,
     background-color var(--fmm-duration-fast) ease-out;
 }
 
+.feed-sort-tab:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .feed-sort-tab-active {
   color: var(--color-surface-50);
   font-weight: 600;
@@ -1569,7 +1574,7 @@ main::-webkit-scrollbar-thumb,
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .feed-sort-tab:hover {
+  .feed-sort-tab:not(:disabled):hover {
     color: var(--color-surface-100);
   }
 }
