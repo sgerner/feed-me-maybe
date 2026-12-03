@@ -622,4 +622,104 @@ describe('AI configuration API', () => {
       decryptProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
     ).toEqual({ apiKey: 'sk-rotated-during-outage' });
   });
+
+  it('skips truncation tombstones on retryFailed, clears superseded transient failed jobs, and resets truncation tombstones only when provider or model changes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const db = getDb();
+    const now = Date.now();
+    const creds = encrypt(JSON.stringify({ TEST_API_KEY: 'sk-initial' }));
+
+    db.prepare(
+      `INSERT INTO provider_configs
+       (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('trunc-cfg', 'test-provider', 'test-model', ?, ?, NULL, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('trunc-api-feed', 'https://example.com/trunc-api', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, read, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-api-transient', 'trunc-api-feed', 'https://example.com/t1', 'Transient', 'Readable summary text', 0, 0, ?, ?, ?),
+              ('art-api-trunc', 'trunc-api-feed', 'https://example.com/t2', 'Truncated', 'Readable summary text', 0, 0, ?, ?, ?)`,
+    ).run(now, now, now, now - 1, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-transient', 'art-api-transient', 'failed', 'HTTP 503', ?, ?),
+              ('meta-trunc', 'art-api-trunc', 'failed', 'Truncated output', ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('failed-job-transient', 'ai_process', 'failed', ?, '{}', 3, 3, ?, ?),
+              ('failed-job-trunc', 'ai_process', 'failed', ?, ?, 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-api-transient',
+        feedId: 'trunc-api-feed',
+      }),
+      now,
+      now,
+      JSON.stringify({
+        articleId: 'art-api-trunc',
+        feedId: 'trunc-api-feed',
+      }),
+      JSON.stringify({ truncation: true }),
+      now,
+      now,
+    );
+
+    // 1. retryFailed queues only transient failure, deletes superseded transient failed job, and preserves truncation tombstone
+    const retryRes = await post({ retryFailed: true });
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toMatchObject({ queued: 1 });
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-transient'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-trunc'")
+        .pluck()
+        .get(),
+    ).toBe(1);
+
+    // 2. Rotating credentials on the same (providerId, modelId) keeps truncation tombstone intact
+    const sameModelSave = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-rotated' },
+    });
+    expect(sameModelSave.status).toBe(200);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-trunc'")
+        .pluck()
+        .get(),
+    ).toBe(1);
+
+    // 3. Changing modelId clears truncation tombstone and schedules art-api-trunc for fresh analysis
+    const switchedModelSave = await post({
+      providerId: 'test-provider',
+      modelId: 'local-qwen:32b',
+      config: { TEST_API_KEY: 'sk-rotated' },
+      customBaseUrl: 'http://127.0.0.1:11434/v1',
+    });
+    expect(switchedModelSave.status).toBe(200);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-trunc'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'art-api-trunc'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+  });
 });

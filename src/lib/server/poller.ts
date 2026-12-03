@@ -7,6 +7,7 @@ import {
   recoverAbandonedJobs,
   runDueJobs,
   setFeedFetchSettledHandler,
+  wakeActiveWorker,
   type JobRecord,
   type RunJobsResult,
 } from '#lib/server/feed/job-queue.ts';
@@ -28,7 +29,7 @@ let pollStarted = false;
 let wakeRequested = false;
 let startupReclaimed = false;
 let nextHistoryPruneAt = 0;
-let pollCycle: Promise<PollCycleResult> | null = null;
+let activePollCycles = 0;
 
 export type PollCycleResult = {
   checked: number;
@@ -41,7 +42,7 @@ export function startPolling(): void {
   if (building || pollStarted) return;
   pollStarted = true;
   setFeedFetchSettledHandler(() => {
-    if (pollStarted && !pollCycle) {
+    if (pollStarted && activePollCycles === 0) {
       scheduleNextPoll();
     }
   });
@@ -70,7 +71,8 @@ export function stopPolling(): void {
 }
 
 export function wakePoller(): void {
-  if (pollCycle) {
+  wakeActiveWorker({ maxJobs: DEFAULT_JOB_BATCH_SIZE });
+  if (activePollCycles > 0) {
     wakeRequested = true;
   }
   scheduleNextPoll(INITIAL_POLL_DELAY_MS);
@@ -174,6 +176,9 @@ async function runPollCycle(
   const worker = await runDueJobs({
     ...(explicitWorkerNow !== undefined ? { now: explicitWorkerNow } : {}),
     maxJobs: Math.max(DEFAULT_JOB_BATCH_SIZE, dueJobs.length),
+    onPark: () => {
+      if (pollStarted) scheduleNextPoll();
+    },
   });
 
   return {
@@ -185,20 +190,18 @@ async function runPollCycle(
 }
 
 /**
- * Runs one poll cycle. Calls made while a cycle is in progress share the same
- * promise, so manual refreshes and the timer cannot create duplicate workers.
+ * Runs one poll cycle. Concurrent calls enqueue newly due feeds and wake or
+ * join the shared background worker without creating duplicate job loops.
  */
 export function pollFeeds(now?: number): Promise<PollCycleResult> {
-  if (pollCycle) return pollCycle;
-
   const cycleStartNow = now ?? Date.now();
   // Recovery is intentionally performed before selecting due feeds. This
   // makes a newly restarted process safe even if the first poll interval has
   // not elapsed yet.
   recoverAbandonedJobs(cycleStartNow);
-  pollCycle = runPollCycle(cycleStartNow, now).finally(() => {
-    pollCycle = null;
+  activePollCycles += 1;
+  return runPollCycle(cycleStartNow, now).finally(() => {
+    activePollCycles = Math.max(0, activePollCycles - 1);
     if (pollStarted) scheduleNextPoll();
   });
-  return pollCycle;
 }

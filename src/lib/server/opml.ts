@@ -7,7 +7,9 @@ import {
   cancelQueuedCrawlWorkForFeeds,
   enqueueFeedFetch,
 } from './feed/job-queue';
+import { reconcileResumedFeeds } from './feed/resume';
 import {
+  cancelActiveFetchLogsForFeeds,
   findExistingRedditFeedId,
   normalizeFeedUrl,
   parseRedditSourceMetadata,
@@ -267,6 +269,32 @@ function resolveUpdatedHttpUrl(
   return trimmed === existingUrl ? existingUrl : safe;
 }
 
+function isFallbackUrlTitle(
+  candidateTitle: string | undefined,
+  rawXmlUrl: string | undefined,
+  storedUrl: string,
+): boolean {
+  const trimmed = candidateTitle?.trim();
+  if (!trimmed) return false;
+  if (rawXmlUrl && trimmed === rawXmlUrl.trim()) return true;
+  if (trimmed === storedUrl) return true;
+  const safeCandidate = safeHttpUrl(trimmed);
+  if (!safeCandidate) return false;
+  try {
+    const normalized = normalizeFeedUrl(safeCandidate);
+    if (normalized === storedUrl) return true;
+    if (
+      isRedditUrl(normalized) &&
+      normalizeRedditUrl(normalized).normalizedUrl === storedUrl
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function importOpml(xml: string): {
   imported: number;
   errors: string[];
@@ -274,6 +302,7 @@ export function importOpml(xml: string): {
   const db = getDb();
   const outlines = parseOpml(xml);
   const changedFeedIds = new Set<string>();
+  const needsResumeReconcile = new Set<string>();
   let shouldWakePoller = false;
   const errors: string[] = [];
   const importTx = db.transaction(() => {
@@ -333,7 +362,7 @@ export function importOpml(xml: string): {
                 outline.text &&
                 !(
                   existingTitle === '' &&
-                  outline.text === outline.xmlUrl &&
+                  isFallbackUrlTitle(outline.text, outline.xmlUrl, storedUrl) &&
                   !nextCustomTitle
                 )
               ) {
@@ -343,7 +372,10 @@ export function importOpml(xml: string): {
               nextCustomTitle = 0;
               if (
                 outline.text &&
-                !(existingTitle === '' && outline.text === outline.xmlUrl)
+                !(
+                  existingTitle === '' &&
+                  isFallbackUrlTitle(outline.text, outline.xmlUrl, storedUrl)
+                )
               ) {
                 nextTitle = outline.text;
               }
@@ -368,7 +400,10 @@ export function importOpml(xml: string): {
             );
 
             const existingCategory = existing.category ?? '';
-            const nextCategory = outline.category || '';
+            const nextCategory =
+              Boolean(outline.category) || isFullFmmOutline
+                ? outline.category || ''
+                : existingCategory;
 
             const existingEnabled = existing.enabled ? 1 : 0;
             const nextEnabled =
@@ -529,13 +564,17 @@ export function importOpml(xml: string): {
 
             if (disabledNow) {
               cancelQueuedArticleWorkForFeeds([existing.id], db);
+              cancelActiveFetchLogsForFeeds([existing.id], now, db);
+              needsResumeReconcile.delete(existing.id);
             } else if (fullTextDisabledNow) {
               cancelQueuedCrawlWorkForFeeds([existing.id], db);
             }
 
             const needsPollerWake =
               (useProxyChanged || reEnabled) && Boolean(nextEnabled);
-            if (needsPollerWake) {
+            if (reEnabled && Boolean(nextEnabled)) {
+              needsResumeReconcile.add(existing.id);
+            } else if (useProxyChanged && Boolean(nextEnabled)) {
               enqueueFeedFetch(existing.id, { force: true, now });
             }
 
@@ -613,6 +652,12 @@ export function importOpml(xml: string): {
         const message = err instanceof Error ? err.message : 'Unknown error';
         errors.push(`Error importing ${outline.xmlUrl}: ${message}`);
       }
+    }
+    if (needsResumeReconcile.size > 0) {
+      reconcileResumedFeeds([...needsResumeReconcile], {
+        now: Date.now(),
+        db,
+      });
     }
   });
   importTx();

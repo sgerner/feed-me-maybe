@@ -458,4 +458,123 @@ describe('poller scheduling and startup reclaim', () => {
       ingestSpy.mockRestore();
     }
   });
+
+  it('wakes the active worker non-blockingly so newly due feeds fetch immediately while another feed drains full-text crawls', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds, startPolling } = await import('./poller');
+    const fetcher = await import('#lib/server/feed/fetcher.ts');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, last_fetch_at, created_at, updated_at) VALUES (?, ?, ?, 1, 1, NULL, ?, ?)',
+    ).run(
+      'feed-crawl-burst',
+      'https://crawl-burst.example/rss',
+      'Crawl Burst',
+      now,
+      now,
+    );
+
+    let releaseCrawls!: () => void;
+    const crawlGate = new Promise<void>((resolve) => {
+      releaseCrawls = resolve;
+    });
+    let crawlsStarted = 0;
+
+    const fetchSpy = vi
+      .spyOn(fetcher, 'fetchFeed')
+      .mockImplementation(async (url) => {
+        if (url.includes('crawl-burst.example')) {
+          return {
+            success: true,
+            title: 'Crawl Burst',
+            items: Array.from({ length: 6 }, (_, i) => ({
+              guid: `burst-item-${i}`,
+              title: `Burst Story ${i}`,
+              url: `https://crawl-burst.example/posts/${i}`,
+              summary: 'Short teaser summary.',
+              content: '<p>Short teaser summary.</p>',
+              categories: [],
+            })),
+          };
+        }
+        return {
+          success: true,
+          title: 'Concurrent Newly Enabled Feed',
+          items: [
+            {
+              guid: 'concurrent-item-1',
+              title: 'Immediate Concurrent Story',
+              url: 'https://concurrent-wake.example/posts/1',
+              summary: 'Fetched without waiting on crawl burst.',
+              content: '<p>Fetched without waiting on crawl burst.</p>',
+              categories: [],
+            },
+          ],
+        };
+      });
+
+    const crawlSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async () => {
+        crawlsStarted += 1;
+        await crawlGate;
+        return {
+          title: 'Expanded Burst Story',
+          content:
+            '<p>Expanded full-text publisher content completed after concurrent feed fetch.</p>',
+          imageUrl: undefined,
+        };
+      });
+
+    try {
+      startPolling();
+      // Initial 1s poll ingests feed-crawl-burst and starts 1 processing crawl for that feed
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(crawlsStarted).toBe(1);
+
+      // While feed-crawl-burst's worker batch is blocked inside article_crawl, add a new due feed and call pollFeeds()
+      await vi.advanceTimersByTimeAsync(2_000);
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, last_fetch_at, created_at, updated_at) VALUES (?, ?, ?, 1, 0, NULL, ?, ?)',
+      ).run(
+        'feed-concurrent-wake',
+        'https://concurrent-wake.example/rss',
+        'Concurrent Wake',
+        Date.now(),
+        Date.now(),
+      );
+
+      // Non-blocking pollFeeds() enqueues feed-concurrent-wake and wakes the active worker immediately!
+      const wakePromise = pollFeeds();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(crawlsStarted).toBe(1);
+
+      const concurrentTitles = db
+        .prepare('SELECT title FROM articles WHERE feed_id = ?')
+        .pluck()
+        .all('feed-concurrent-wake');
+      expect(concurrentTitles).toEqual(['Immediate Concurrent Story']);
+
+      // Release blocked crawls and let the worker drain cleanly
+      releaseCrawls();
+      await vi.advanceTimersByTimeAsync(0);
+      const wakeResult = await wakePromise;
+      expect(wakeResult.due).toBe(1);
+      expect(wakeResult.enqueued).toHaveLength(1);
+
+      const remainingCrawls = db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status IN ('queued', 'processing')",
+        )
+        .pluck()
+        .get();
+      expect(remainingCrawls).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+      crawlSpy.mockRestore();
+    }
+  });
 });

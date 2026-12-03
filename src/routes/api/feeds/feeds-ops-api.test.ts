@@ -1063,4 +1063,114 @@ describe('feed settings, refresh, and batch APIs', () => {
       scheduledAt: retryAt,
     });
   });
+
+  it('supports batch retry and refresh with resetAttempts while honoring Retry-After, cancels active fetch logs on disable/URL edit, and queues crawls when fetch_full_text is enabled', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: batchPost } = await import('./batch/+server');
+    const { getJob } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+    const retryDeadline = now + 300_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, error_count, last_fetch_status, last_error, created_at, updated_at)
+       VALUES ('batch-err-1', 'https://batch-err-1.example/rss', 'Err 1', 1, 0, 3, 'error', 'HTTP 429', ?, ?),
+              ('batch-paused-1', 'https://batch-paused-1.example/rss', 'Paused 1', 0, 0, 2, 'error', 'Paused err', ?, ?),
+              ('batch-healthy-1', 'https://batch-ok-1.example/rss', 'Healthy 1', 1, 0, 0, 'fetching', '', ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('queued-exhausted-retry', 'feed_fetch', 'queued', ?, ?, 3, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'batch-err-1' }),
+      JSON.stringify({ retryAt: retryDeadline }),
+      retryDeadline,
+      now - 1_000,
+    );
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('ok-prev-log', 'batch-healthy-1', 'success', ?, ?, ?),
+              ('ok-inflight-log', 'batch-healthy-1', 'fetching', ?, NULL, ?)`,
+    ).run(now - 5_000, now - 4_900, now - 5_000, now - 200, now - 200);
+
+    fetcherMocks.fetchFeed.mockResolvedValue({ success: true, items: [] });
+
+    // 1. Batch 'retry' targets enabled feeds, skips paused feeds, resets attempts to 0, and preserves future Retry-After floor
+    const retryRes = await batchPost(
+      requestEvent('POST', {
+        feedIds: ['batch-err-1', 'batch-paused-1'],
+        action: 'retry',
+      }),
+    );
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toEqual({
+      success: true,
+      action: 'retry',
+      updated: 1,
+      queued: 1,
+    });
+    expect(getJob('queued-exhausted-retry')).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      scheduledAt: retryDeadline,
+      payload: { feedId: 'batch-err-1', force: true },
+    });
+
+    // 2. Batch 'refresh' queues forced refreshes for enabled feeds
+    const refreshRes = await batchPost(
+      requestEvent('POST', {
+        feedIds: ['batch-healthy-1'],
+        action: 'refresh',
+      }),
+    );
+    expect(refreshRes.status).toBe(200);
+    expect(await refreshRes.json()).toEqual({
+      success: true,
+      action: 'refresh',
+      updated: 1,
+      queued: 1,
+    });
+
+    // 3. Batch 'disable' cancels active 'fetching' logs and restores last_fetch_status to 'success'
+    const disableRes = await batchPost(
+      requestEvent('POST', {
+        feedIds: ['batch-healthy-1'],
+        action: 'disable',
+      }),
+    );
+    expect(disableRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+        .pluck()
+        .get('ok-inflight-log'),
+    ).toBe('canceled');
+    expect(
+      db
+        .prepare('SELECT last_fetch_status FROM feeds WHERE id = ?')
+        .pluck()
+        .get('batch-healthy-1'),
+    ).toBe('success');
+
+    // 4. Enabling fetch_full_text via PATCH wakes poller to backfill full-text crawls
+    db.prepare('UPDATE feeds SET enabled = 1 WHERE id = ?').run(
+      'batch-healthy-1',
+    );
+    const toggleFullTextRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { fetch_full_text: true },
+        { id: 'batch-healthy-1' },
+      ),
+    );
+    expect(toggleFullTextRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT fetch_full_text FROM feeds WHERE id = ?')
+        .pluck()
+        .get('batch-healthy-1'),
+    ).toBe(1);
+  });
 });

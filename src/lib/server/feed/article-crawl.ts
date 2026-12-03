@@ -56,6 +56,7 @@ export type ArticleCrawlRow = {
   rejected: number | null;
   thumbs_down: number | null;
   cleared_at: number | null;
+  jev_score: number | null;
   feed_enabled: number | null;
   feed_use_proxy: number | null;
   feed_fetch_full_text: number | null;
@@ -65,7 +66,7 @@ export type ArticleCrawlRow = {
 const ARTICLE_CRAWL_SELECT_SQL = `
   SELECT a.id, a.feed_id, a.url, a.external_url, a.summary, a.content,
          a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
-         a.cleared_at,
+         a.cleared_at, a.jev_score,
          f.enabled AS feed_enabled,
          f.use_proxy AS feed_use_proxy,
          f.fetch_full_text AS feed_fetch_full_text,
@@ -139,6 +140,7 @@ export function updateArticleExtractedContent(
     imageUrl?: string | null;
     now?: number;
     clearJev?: boolean;
+    clearAiJobs?: boolean;
     expectedContent?: string | null;
     resetAiMetadata?: boolean;
   },
@@ -189,6 +191,18 @@ export function updateArticleExtractedContent(
       `
         DELETE FROM jobs
         WHERE type = 'jev_process'
+          AND status IN ('completed', 'failed')
+          AND json_valid(payload) = 1
+          AND json_extract(payload, '$.articleId') = ?
+      `,
+    ).run(articleId);
+  }
+
+  if (options.clearAiJobs) {
+    db.prepare(
+      `
+        DELETE FROM jobs
+        WHERE type = 'ai_process'
           AND status IN ('completed', 'failed')
           AND json_valid(payload) = 1
           AND json_extract(payload, '$.articleId') = ?
@@ -278,16 +292,54 @@ export async function crawlAndSaveArticleFullText(
             reason: 'article_not_found',
           }) satisfies ArticleCrawlOutcome,
           shouldQueueScoring: false,
+          allowAutomaticAi: false,
+          needsAiOnUnchanged: false,
+          needsJevOnUnchanged: false,
           feedId: fresh?.feed_id ?? initial.feed_id,
           summary: fresh?.summary ?? null,
         };
       }
+
+      let isVisible =
+        Boolean(fresh.feed_enabled) &&
+        fresh.cleared_at == null &&
+        !fresh.hidden &&
+        !fresh.rejected &&
+        !fresh.thumbs_down;
+      const allowAutomaticAi =
+        queueAi &&
+        (Boolean(options.interactive) || !fresh.read || Boolean(fresh.saved));
 
       const previousLength = getStoredPlainTextLength(
         fresh.content,
         fresh.summary,
       );
       if (extractedPlainLength <= previousLength) {
+        let needsAiOnUnchanged = false;
+        if (isVisible && allowAutomaticAi) {
+          const aiMeta = db
+            .prepare(
+              'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+            )
+            .get(articleId) as { analysis_status: string | null } | undefined;
+          const hasFailedAiJob = Boolean(
+            db
+              .prepare(
+                `SELECT 1 FROM jobs
+                 WHERE type = 'ai_process'
+                   AND status = 'failed'
+                   AND json_valid(payload) = 1
+                   AND json_extract(payload, '$.articleId') = ?
+                 LIMIT 1`,
+              )
+              .get(articleId),
+          );
+          needsAiOnUnchanged =
+            (!aiMeta ||
+              aiMeta.analysis_status === 'pending' ||
+              aiMeta.analysis_status === 'skipped') &&
+            !hasFailedAiJob;
+        }
         return {
           outcome: {
             status: 'unchanged',
@@ -297,7 +349,10 @@ export async function crawlAndSaveArticleFullText(
             extractedLength: extractedPlainLength,
             previousLength,
           } satisfies ArticleCrawlOutcome,
-          shouldQueueScoring: false,
+          shouldQueueScoring: isVisible,
+          allowAutomaticAi,
+          needsAiOnUnchanged,
+          needsJevOnUnchanged: isVisible && fresh.jev_score == null,
           feedId: fresh.feed_id,
           summary: fresh.summary,
         };
@@ -313,17 +368,11 @@ export async function crawlAndSaveArticleFullText(
           imageUrl: extracted.imageUrl,
           now: commitNow,
           clearJev: true,
-          resetAiMetadata: queueAi,
+          clearAiJobs: allowAutomaticAi,
+          resetAiMetadata: allowAutomaticAi,
         },
         db,
       );
-
-      let isVisible =
-        Boolean(fresh.feed_enabled) &&
-        fresh.cleared_at == null &&
-        !fresh.hidden &&
-        !fresh.rejected &&
-        !fresh.thumbs_down;
 
       if (isVisible && !fresh.read && !fresh.saved) {
         applyPreferenceModelToArticle(articleId);
@@ -353,19 +402,35 @@ export async function crawlAndSaveArticleFullText(
           previousLength,
         } satisfies ArticleCrawlOutcome,
         shouldQueueScoring: isVisible,
+        allowAutomaticAi,
+        needsAiOnUnchanged: false,
+        needsJevOnUnchanged: false,
         feedId: fresh.feed_id,
         summary: fresh.summary,
       };
     })
     .immediate();
 
-  if (txResult.outcome.upgraded && txResult.shouldQueueScoring) {
+  if (txResult.outcome.status === 'upgraded' && txResult.shouldQueueScoring) {
     if (
-      queueAi &&
+      txResult.allowAutomaticAi &&
       hasArticleAnalysisText(txResult.summary, txResult.outcome.content)
     ) {
       enqueueAiProcess(articleId, { feedId: txResult.feedId, now: commitNow });
     } else {
+      enqueueJevProcess(articleId, { feedId: txResult.feedId, now: commitNow });
+    }
+  } else if (
+    txResult.outcome.status === 'unchanged' &&
+    txResult.shouldQueueScoring
+  ) {
+    if (
+      txResult.allowAutomaticAi &&
+      txResult.needsAiOnUnchanged &&
+      hasArticleAnalysisText(txResult.summary, txResult.outcome.content)
+    ) {
+      enqueueAiProcess(articleId, { feedId: txResult.feedId, now: commitNow });
+    } else if (txResult.needsJevOnUnchanged) {
       enqueueJevProcess(articleId, { feedId: txResult.feedId, now: commitNow });
     }
   }

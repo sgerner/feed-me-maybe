@@ -117,6 +117,14 @@ export const POST: RequestHandler = async ({ request, locals }) => {
              AND COALESCE(a.hidden, 0) = 0
              AND COALESCE(a.rejected, 0) = 0
              AND COALESCE(a.thumbs_down, 0) = 0
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs jt
+               WHERE jt.type = 'ai_process' AND jt.status = 'failed'
+                 AND CASE WHEN json_valid(jt.payload) = 1
+                          THEN json_extract(jt.payload, '$.articleId') END = +a.id
+                 AND CASE WHEN json_valid(jt.result) = 1
+                          THEN json_extract(jt.result, '$.truncation') END = 1
+             )
            UNION
            SELECT a.id AS article_id, a.feed_id,
                   COALESCE(j.completed_at, j.created_at) AS failed_at
@@ -127,6 +135,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
            END
            JOIN feeds f ON f.id = a.feed_id
            WHERE j.type = 'ai_process' AND j.status = 'failed'
+             AND COALESCE(CASE WHEN json_valid(j.result) = 1
+                               THEN json_extract(j.result, '$.truncation') END, 0) != 1
              AND f.enabled = 1
              AND a.cleared_at IS NULL
              AND COALESCE(a.hidden, 0) = 0
@@ -144,6 +154,14 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       if (!enqueueAiProcess(article.article_id, { feedId: article.feed_id })) {
         continue;
       }
+      db.prepare(
+        `DELETE FROM jobs
+         WHERE type = 'ai_process' AND status = 'failed'
+           AND CASE WHEN json_valid(payload) = 1
+                    THEN json_extract(payload, '$.articleId') END = ?
+           AND COALESCE(CASE WHEN json_valid(result) = 1
+                             THEN json_extract(result, '$.truncation') END, 0) != 1`,
+      ).run(article.article_id);
       db.prepare(
         `UPDATE article_ai_metadata
          SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
@@ -179,7 +197,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       )
       .run(String(enabled), now);
     if (enabled) {
-      enqueueAiBackfill({ now, limit: 25 });
+      enqueueAiBackfill({
+        now,
+        limit: 25,
+        includeFailed: true,
+        ignoreCooldown: true,
+      });
       wakePoller();
     }
     return Response.json({ success: true, aiEnabled: enabled });
@@ -364,6 +387,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     nonce = result.nonce;
   }
 
+  const previousActiveConfig = db
+    .prepare(
+      'SELECT provider_id, model_id FROM provider_configs WHERE enabled = 1 ORDER BY updated_at DESC, id DESC LIMIT 1',
+    )
+    .get() as { provider_id: string; model_id: string } | undefined;
+  const modelChanged =
+    !previousActiveConfig ||
+    previousActiveConfig.provider_id !== providerIdValue ||
+    previousActiveConfig.model_id !== modelIdValue;
+
   db.transaction(() => {
     if (existing) {
       if (encrypted && nonce) {
@@ -414,12 +447,43 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
 
+    if (modelChanged) {
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
+         WHERE analysis_status = 'failed'
+           AND (
+             lower(COALESCE(analysis_error, '')) LIKE '%truncat%'
+             OR lower(COALESCE(analysis_error, '')) LIKE '%output limit%'
+             OR lower(COALESCE(analysis_error, '')) LIKE '%token limit%'
+             OR article_id IN (
+               SELECT CASE WHEN json_valid(payload) = 1
+                           THEN json_extract(payload, '$.articleId') END
+               FROM jobs
+               WHERE type = 'ai_process' AND status = 'failed'
+                 AND CASE WHEN json_valid(result) = 1
+                          THEN json_extract(result, '$.truncation') END = 1
+             )
+           )`,
+      ).run();
+      db.prepare(
+        `DELETE FROM jobs
+         WHERE type = 'ai_process' AND status = 'failed'
+           AND CASE WHEN json_valid(result) = 1
+                    THEN json_extract(result, '$.truncation') END = 1`,
+      ).run();
+    }
+
     db.prepare(
       "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
     ).run();
   })();
 
-  enqueueAiBackfill({ limit: 25 });
+  enqueueAiBackfill({
+    limit: 25,
+    includeFailed: true,
+    ignoreCooldown: true,
+  });
   wakePoller();
 
   return Response.json({ success: true });

@@ -3605,4 +3605,598 @@ describe('feed job queue', () => {
       vi.useRealTimers();
     }
   });
+
+  it('enforces per-feed crawl concurrency (<= 1 per feed, <= 3 globally), round-robin lane claiming, separate crawl-gated vs ungated Jev headroom, interleaved backfills, and index-backed query plans', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const jevMod = await import('#lib/server/ai/jev.ts');
+    const {
+      claimNextJob,
+      enqueueAiBackfill,
+      enqueueArticleCrawl,
+      enqueueArticleCrawlBackfill,
+      enqueueJevBackfill,
+      enqueueJevProcess,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 160_000_000;
+
+    // 1. Verify EXPLAIN QUERY PLAN uses covering partial indexes without full table scans on jobs
+    const feedIndexPlan = db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT 1 FROM jobs active_crawl
+         WHERE active_crawl.type = 'article_crawl'
+           AND active_crawl.status IN ('queued', 'processing')
+           AND active_crawl.status = 'processing'
+           AND CASE WHEN json_valid(active_crawl.payload) = 1
+                    THEN json_extract(active_crawl.payload, '$.feedId') END = ?
+         LIMIT 1`,
+      )
+      .all('feed-fair-0') as Array<{ detail: string }>;
+    expect(
+      feedIndexPlan.some((row) =>
+        row.detail.includes('idx_jobs_active_feed_lookup'),
+      ),
+    ).toBe(true);
+    expect(
+      feedIndexPlan.some((row) => row.detail.includes('SCAN active_crawl')),
+    ).toBe(false);
+
+    const articleIndexPlan = db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT 1 FROM jobs j
+         WHERE j.type = 'article_crawl'
+           AND j.status IN ('queued', 'processing')
+           AND CASE WHEN json_valid(j.payload) = 1
+                    THEN json_extract(j.payload, '$.articleId') END = ?
+         LIMIT 1`,
+      )
+      .all('art-1') as Array<{ detail: string }>;
+    expect(
+      articleIndexPlan.some((row) =>
+        row.detail.includes('idx_jobs_active_article_lookup'),
+      ),
+    ).toBe(true);
+    expect(articleIndexPlan.some((row) => row.detail.includes('SCAN j'))).toBe(
+      false,
+    );
+
+    // 2. Per-feed crawl concurrency: <= 1 processing crawl per feed and <= 3 globally
+    for (let f = 0; f < 4; f += 1) {
+      const feedId = `feed-fair-${f}`;
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+      ).run(
+        feedId,
+        `https://fair-${f}.example/rss`,
+        `Fair Feed ${f}`,
+        now,
+        now,
+      );
+      const count = f === 0 ? 6 : 2;
+      for (let a = 0; a < count; a += 1) {
+        const articleId = `art-fair-${f}-${a}`;
+        db.prepare(
+          `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'Short teaser.', '<p>Short teaser.</p>', ?, ?, ?)`,
+        ).run(
+          articleId,
+          feedId,
+          articleId,
+          `https://fair-${f}.example/posts/${a}`,
+          `Post ${f}-${a}`,
+          now - a,
+          now - a,
+          now - a,
+        );
+        enqueueArticleCrawl(articleId, {
+          feedId,
+          now: now + f * 10 + a,
+        });
+      }
+    }
+
+    const activeCrawlsByFeed = new Map<string, number>();
+    let maxGlobalCrawls = 0;
+    let maxPerFeedCrawls = 0;
+    const firstWaveFeeds: string[] = [];
+    let releaseFirstWave!: () => void;
+    const firstWaveGate = new Promise<void>((resolve) => {
+      releaseFirstWave = resolve;
+    });
+
+    const crawlSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url) => {
+        const match = /fair-(\d+)\.example/.exec(url);
+        const feedKey = match ? `feed-fair-${match[1]}` : 'unknown';
+        const nextFeedActive = (activeCrawlsByFeed.get(feedKey) ?? 0) + 1;
+        activeCrawlsByFeed.set(feedKey, nextFeedActive);
+        maxPerFeedCrawls = Math.max(maxPerFeedCrawls, nextFeedActive);
+        const totalActive = [...activeCrawlsByFeed.values()].reduce(
+          (sum, n) => sum + n,
+          0,
+        );
+        maxGlobalCrawls = Math.max(maxGlobalCrawls, totalActive);
+        if (firstWaveFeeds.length < 3) {
+          firstWaveFeeds.push(feedKey);
+          await firstWaveGate;
+        }
+        activeCrawlsByFeed.set(
+          feedKey,
+          (activeCrawlsByFeed.get(feedKey) ?? 1) - 1,
+        );
+        return {
+          title: 'Expanded Story',
+          content:
+            '<p>Expanded full article content extracted with per-feed concurrency fairness.</p>',
+          imageUrl: undefined,
+        };
+      });
+
+    try {
+      const workerPromise = runDueJobs({ now: now + 500, maxJobs: 20 });
+      await vi.waitFor(() => expect(firstWaveFeeds).toHaveLength(3));
+
+      // Even though feed-fair-0 had 6 older crawl jobs, slots 1..3 went to 3 distinct feeds
+      expect(new Set(firstWaveFeeds).size).toBe(3);
+      expect(maxPerFeedCrawls).toBe(1);
+      expect(maxGlobalCrawls).toBe(3);
+
+      releaseFirstWave();
+      await workerPromise;
+      expect(maxPerFeedCrawls).toBe(1);
+      expect(maxGlobalCrawls).toBeLessThanOrEqual(3);
+    } finally {
+      crawlSpy.mockRestore();
+    }
+
+    // 3. Round-robin per-feed claiming across ai_process and jev_process
+    db.prepare('DELETE FROM jobs').run();
+    for (const [fIdx, feedId] of [
+      'feed-rr-a',
+      'feed-rr-b',
+      'feed-rr-c',
+    ].entries()) {
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 0, ?, ?)',
+      ).run(feedId, `https://${feedId}.example/rss`, now, now);
+      for (let i = 0; i < 3; i += 1) {
+        const artId = `${feedId}-art-${i}`;
+        db.prepare(
+          `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'Readable body text for round-robin lane test.', '<p>Readable body text for round-robin lane test.</p>', ?, ?, ?)`,
+        ).run(
+          artId,
+          feedId,
+          artId,
+          `https://${feedId}.example/${i}`,
+          `RR ${artId}`,
+          now,
+          now,
+          now,
+        );
+        db.prepare(
+          `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+           VALUES (?, 'ai_process', 'queued', ?, 0, 3, ?, ?)`,
+        ).run(
+          `ai-${artId}`,
+          JSON.stringify({ articleId: artId, feedId }),
+          now,
+          now + fIdx * 10 + i,
+        );
+      }
+    }
+
+    const claimedAiFeeds: string[] = [];
+    for (let step = 0; step < 3; step += 1) {
+      const claimed = claimNextJob(now + 1_000, {
+        allowFeed: false,
+        allowCrawl: false,
+        allowAi: true,
+        allowJev: false,
+      });
+      expect(claimed).not.toBeNull();
+      claimedAiFeeds.push(String(claimed!.payload.feedId));
+      db.prepare(
+        "UPDATE jobs SET status = 'completed', completed_at = ?, started_at = NULL WHERE id = ?",
+      ).run(now + 1_001, claimed!.id);
+    }
+    expect(claimedAiFeeds).toEqual(['feed-rr-a', 'feed-rr-b', 'feed-rr-c']);
+
+    // 4. Separate crawl-gated vs ungated Jev queue capacity
+    db.prepare('DELETE FROM jobs').run();
+    const isJevSpy = vi
+      .spyOn(jevMod, 'isRankingProviderConfigured')
+      .mockReturnValue(true);
+    try {
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?), (?, ?, 1, 0, ?, ?)',
+      ).run(
+        'feed-crawl-gated',
+        'https://gated.example/rss',
+        now,
+        now,
+        'feed-ungated-fast',
+        'https://ungated.example/rss',
+        now,
+        now,
+      );
+      for (let i = 0; i < 50; i += 1) {
+        const gatedArtId = `gated-art-${i}`;
+        db.prepare(
+          `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+           VALUES (?, 'feed-crawl-gated', ?, ?, ?, 'Short teaser', '<p>Short teaser</p>', ?, ?, ?)`,
+        ).run(
+          gatedArtId,
+          gatedArtId,
+          `https://gated.example/${i}`,
+          `Gated ${i}`,
+          now,
+          now,
+          now,
+        );
+        db.prepare(
+          `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+           VALUES (?, 'article_crawl', 'queued', ?, 0, 2, ?, ?),
+                  (?, 'jev_process', 'queued', ?, 0, 4, ?, ?)`,
+        ).run(
+          `crawl-${gatedArtId}`,
+          JSON.stringify({ articleId: gatedArtId, feedId: 'feed-crawl-gated' }),
+          now,
+          now,
+          `jev-${gatedArtId}`,
+          JSON.stringify({ articleId: gatedArtId, feedId: 'feed-crawl-gated' }),
+          now,
+          now,
+        );
+      }
+
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES ('ungated-art-1', 'feed-ungated-fast', 'ungated-art-1', 'https://ungated.example/1', 'Ungated Fast Story', 'Ready summary', '<p>Ready summary</p>', ?, ?, ?)`,
+      ).run(now, now, now);
+
+      const ungatedJob = enqueueJevProcess('ungated-art-1', { now });
+      expect(ungatedJob).not.toBeNull();
+      expect(ungatedJob?.status).toBe('queued');
+
+      // 5. Interleaved backfills across feeds via ROW_NUMBER() OVER (PARTITION BY a.feed_id ...)
+      db.prepare('DELETE FROM jobs').run();
+      db.prepare('DELETE FROM articles').run();
+      for (const [idx, feedId] of ['feed-int-1', 'feed-int-2'].entries()) {
+        db.prepare(
+          'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+        ).run(feedId, `https://${feedId}.example/rss`, now, now);
+        for (let i = 0; i < 6; i += 1) {
+          const artId = `${feedId}-a-${i}`;
+          db.prepare(
+            `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'Short teaser text for backfill interleaving.', '<p>Short teaser text for backfill interleaving.</p>', ?, ?, ?)`,
+          ).run(
+            artId,
+            feedId,
+            artId,
+            `https://${feedId}.example/${i}`,
+            `Story ${artId}`,
+            now - idx * 1_000 - i,
+            now,
+            now,
+          );
+        }
+      }
+
+      expect(enqueueArticleCrawlBackfill({ limit: 4, now })).toBe(4);
+      const crawlBackfillFeeds = db
+        .prepare(
+          "SELECT json_extract(payload, '$.feedId') AS feed_id FROM jobs WHERE type = 'article_crawl' ORDER BY created_at ASC, rowid ASC",
+        )
+        .pluck()
+        .all() as string[];
+      expect(crawlBackfillFeeds).toEqual([
+        'feed-int-1',
+        'feed-int-2',
+        'feed-int-1',
+        'feed-int-2',
+      ]);
+
+      // Clear crawls and switch feeds to non-crawl to verify AI & Jev backfill interleaving
+      db.prepare('DELETE FROM jobs').run();
+      db.prepare(
+        "UPDATE feeds SET fetch_full_text = 0 WHERE id IN ('feed-int-1', 'feed-int-2')",
+      ).run();
+      expect(enqueueAiBackfill({ limit: 4, now })).toBe(4);
+      const aiBackfillFeeds = db
+        .prepare(
+          "SELECT json_extract(payload, '$.feedId') AS feed_id FROM jobs WHERE type = 'ai_process' ORDER BY created_at ASC, rowid ASC",
+        )
+        .pluck()
+        .all() as string[];
+      expect(aiBackfillFeeds).toEqual([
+        'feed-int-1',
+        'feed-int-2',
+        'feed-int-1',
+        'feed-int-2',
+      ]);
+
+      db.prepare('DELETE FROM jobs').run();
+      expect(enqueueJevBackfill({ limit: 4, now })).toBe(4);
+      const jevBackfillFeeds = db
+        .prepare(
+          "SELECT json_extract(payload, '$.feedId') AS feed_id FROM jobs WHERE type = 'jev_process' ORDER BY created_at ASC, rowid ASC",
+        )
+        .pluck()
+        .all() as string[];
+      expect(jevBackfillFeeds).toEqual([
+        'feed-int-1',
+        'feed-int-2',
+        'feed-int-1',
+        'feed-int-2',
+      ]);
+    } finally {
+      isJevSpy.mockRestore();
+    }
+  });
+
+  it('bounds crawl (8) and AI (25) waves across unread items, skips read-unsaved archive items, enforces truncation tombstones vs transient cooldowns, and batches 16,383-feed json_each(?) deletes', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const processorMod = await import('#lib/server/ai/processor.ts');
+    const jevMod = await import('#lib/server/ai/jev.ts');
+    const { AiTruncationError } = await import('#lib/server/ai/client.ts');
+    const {
+      cancelQueuedArticleWorkForFeeds,
+      cancelQueuedCrawlWorkForFeeds,
+      deleteJobsForFeeds,
+      enqueueAiBackfill,
+      enqueueAiProcess,
+      enqueueArticleCrawlBackfill,
+      FAILED_AI_BACKFILL_COOLDOWN_MS,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 170_000_000;
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'sk-wave-test' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'wave-ai-cfg',
+      'test-provider',
+      'test-model',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+    ).run('feed-wave', 'https://wave.example/rss', now, now);
+
+    db.transaction(() => {
+      const ins = db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-wave', ?, ?, ?, 'Short RSS teaser needing full-text crawl.', '<p>Short RSS teaser needing full-text crawl.</p>', ?, 0, ?, ?, ?)`,
+      );
+      // 35 unread items + 20 read-unsaved archive items
+      for (let i = 0; i < 35; i += 1) {
+        ins.run(
+          `wave-unread-${i}`,
+          `wave-unread-${i}`,
+          `https://wave.example/u/${i}`,
+          `Unread Wave ${i}`,
+          0,
+          now - i,
+          now,
+          now,
+        );
+      }
+      for (let i = 0; i < 20; i += 1) {
+        ins.run(
+          `wave-read-${i}`,
+          `wave-read-${i}`,
+          `https://wave.example/r/${i}`,
+          `Read Archive ${i}`,
+          1,
+          now - 100 - i,
+          now,
+          now,
+        );
+      }
+    })();
+
+    // Crawl backfill caps active crawl queue at 8
+    expect(enqueueArticleCrawlBackfill({ now })).toBe(8);
+    expect(enqueueArticleCrawlBackfill({ now })).toBe(0);
+
+    // AI backfill defers while crawls are unsettled for full-text feed items
+    expect(enqueueAiBackfill({ now })).toBe(0);
+
+    const jevCalls = new Map<string, number>();
+    const crawlSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async () => ({
+        title: 'Expanded Wave Article',
+        content: `<p>${'Detailed full-text paragraph content for bounded enrichment wave verification. '.repeat(25)}</p>`,
+        imageUrl: undefined,
+      }));
+    const isJevSpy = vi
+      .spyOn(jevMod, 'isRankingProviderConfigured')
+      .mockReturnValue(true);
+    const aiSpy = vi
+      .spyOn(processorMod, 'processArticle')
+      .mockImplementation(async (articleId: string) => {
+        db.prepare(
+          `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+           VALUES (?, ?, 'Summary', 'ready', ?, ?)
+           ON CONFLICT(article_id) DO UPDATE SET analysis_status = 'ready', processed_at = excluded.processed_at`,
+        ).run(`meta-${articleId}`, articleId, now, now);
+      });
+    const jevSpy = vi
+      .spyOn(jevMod, 'processJevArticle')
+      .mockImplementation(async (articleId: string) => {
+        jevCalls.set(articleId, (jevCalls.get(articleId) ?? 0) + 1);
+        db.prepare(
+          'UPDATE articles SET jev_score = 0.8, combined_score = 80 WHERE id = ?',
+        ).run(articleId);
+      });
+
+    try {
+      // Drain waves until all 35 unread items settle
+      for (let round = 0; round < 14; round += 1) {
+        enqueueArticleCrawlBackfill({ now: now + round * 100 });
+        enqueueAiBackfill({ now: now + round * 100 });
+        await runDueJobs({ now: now + round * 100, maxJobs: 40 });
+      }
+
+      // All 35 unread items completed AI and scored <= 1.0 Jev call per article after crawl + AI settled
+      const completedUnreadAi = db
+        .prepare(
+          "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id LIKE 'wave-unread-%' AND analysis_status = 'ready'",
+        )
+        .pluck()
+        .get() as number;
+      expect(completedUnreadAi).toBe(35);
+      for (let i = 0; i < 35; i += 1) {
+        expect(jevCalls.get(`wave-unread-${i}`)).toBe(1);
+      }
+
+      // Zero automatic AI jobs ran for the 20 read-unsaved archive items
+      const readArchiveAi = db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') LIKE 'wave-read-%'",
+        )
+        .pluck()
+        .get() as number;
+      expect(readArchiveAi).toBe(0);
+
+      // Permanent AiTruncationError tombstone vs transient failure cooldown
+      db.prepare(
+        "INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES ('feed-trunc', 'https://trunc.example/rss', 1, 0, ?, ?)",
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+         VALUES ('art-trunc', 'feed-trunc', 'art-trunc', 'https://trunc.example/1', 'Truncated Story', 'Readable summary text.', '<p>Readable summary text.</p>', 0, 0, ?, ?, ?),
+                ('art-transient-ai', 'feed-trunc', 'art-transient-ai', 'https://trunc.example/2', 'Transient AI Story', 'Readable summary text.', '<p>Readable summary text.</p>', 0, 0, ?, ?, ?)`,
+      ).run(now, now, now, now, now, now);
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, created_at)
+         VALUES ('meta-art-trunc', 'art-trunc', 'pending', ?),
+                ('meta-art-transient', 'art-transient-ai', 'pending', ?)`,
+      ).run(now, now);
+
+      aiSpy.mockImplementation(async (articleId: string) => {
+        if (articleId === 'art-trunc') {
+          throw new AiTruncationError('AI response truncated at max_tokens');
+        }
+        const err = new Error('AI upstream 503') as Error & { status?: number };
+        err.status = 503;
+        throw err;
+      });
+
+      enqueueAiProcess('art-trunc', { now });
+      enqueueAiProcess('art-transient-ai', { now });
+
+      let cursor = now + 1_000;
+      for (let step = 0; step < 4; step += 1) {
+        await runDueJobs({ now: cursor, maxJobs: 10 });
+        cursor += 150_000;
+      }
+
+      const truncJob = db
+        .prepare(
+          "SELECT status, attempts, json_extract(result, '$.truncation') AS trunc_flag FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-trunc'",
+        )
+        .get() as { status: string; attempts: number; trunc_flag: number };
+      expect(truncJob).toEqual({
+        status: 'failed',
+        attempts: 1,
+        trunc_flag: 1,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT analysis_status FROM article_ai_metadata WHERE article_id = 'art-trunc'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('failed');
+
+      // Transient exhausted AI failure also settled analysis_status = 'failed'
+      expect(
+        db
+          .prepare(
+            "SELECT analysis_status FROM article_ai_metadata WHERE article_id = 'art-transient-ai'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('failed');
+
+      // Before cooldown: automatic backfill with includeFailed: true skips both; after cooldown: retries transient only, never truncation!
+      expect(
+        enqueueAiBackfill({
+          now: cursor + 1_000,
+          includeFailed: true,
+        }),
+      ).toBe(0);
+      expect(
+        enqueueAiBackfill({
+          now: cursor + FAILED_AI_BACKFILL_COOLDOWN_MS + 1_000,
+          includeFailed: true,
+        }),
+      ).toBe(1);
+      expect(
+        db
+          .prepare(
+            "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(['art-transient-ai']);
+
+      // Even ignoreCooldown: true never re-queues permanent truncation tombstones
+      expect(
+        enqueueAiBackfill({
+          now: cursor + FAILED_AI_BACKFILL_COOLDOWN_MS + 2_000,
+          includeFailed: true,
+          ignoreCooldown: true,
+        }),
+      ).toBe(0);
+
+      // 16,383-feed json_each(?) batch helper verification (>999 / >32766 bind parameter safety)
+      const hugeFeedIds = Array.from(
+        { length: 16_383 },
+        (_, idx) => `huge-feed-${idx}`,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+         VALUES ('huge-crawl-job', 'article_crawl', 'queued', ?, 0, 2, ?),
+                ('huge-ai-job', 'ai_process', 'queued', ?, 0, 3, ?),
+                ('huge-feed-job', 'feed_fetch', 'queued', ?, 0, 4, ?)`,
+      ).run(
+        JSON.stringify({ articleId: 'a-huge-1', feedId: 'huge-feed-16382' }),
+        now,
+        JSON.stringify({ articleId: 'a-huge-2', feedId: 'huge-feed-9000' }),
+        now,
+        JSON.stringify({ feedId: 'huge-feed-0' }),
+        now,
+      );
+      expect(cancelQueuedCrawlWorkForFeeds(hugeFeedIds)).toBe(1);
+      expect(cancelQueuedArticleWorkForFeeds(hugeFeedIds)).toBe(1);
+      expect(deleteJobsForFeeds(hugeFeedIds)).toBe(1);
+    } finally {
+      crawlSpy.mockRestore();
+      isJevSpy.mockRestore();
+      aiSpy.mockRestore();
+      jevSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
 });

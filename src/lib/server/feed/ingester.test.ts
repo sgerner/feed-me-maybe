@@ -1208,4 +1208,208 @@ describe('feed ingester identity and duplicate handling', () => {
       { id: 'stale-fetching-null-log', status: 'error' },
     ]);
   });
+
+  it('cancels in-flight fetches on feed pause, URL edit, or deletion across normal and error paths without advancing last_fetch_at, and preserves latest success log on same-ms pruning', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { cancelActiveFetchLogsForFeeds, getFeedHealth } =
+      await import('#lib/server/feed-management.ts');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 200_000_000_000;
+    const prevFetchAt = now - 3_600_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, error_count, last_fetch_status, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-mid-pause', 'https://pause.example/rss', 1, 0, 'success', ?, ?, ?),
+              ('feed-mid-url', 'https://old-url.example/rss', 1, 0, 'success', ?, ?, ?),
+              ('feed-mid-err', 'https://err-pause.example/rss', 1, 0, 'success', ?, ?, ?)`,
+    ).run(prevFetchAt, now, now, prevFetchAt, now, now, prevFetchAt, now, now);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('prev-ok-pause', 'feed-mid-pause', 'success', ?, ?, ?),
+              ('prev-ok-url', 'feed-mid-url', 'success', ?, ?, ?),
+              ('prev-ok-err', 'feed-mid-err', 'success', ?, ?, ?)`,
+    ).run(
+      prevFetchAt,
+      prevFetchAt + 50,
+      prevFetchAt,
+      prevFetchAt,
+      prevFetchAt + 50,
+      prevFetchAt,
+      prevFetchAt,
+      prevFetchAt + 50,
+      prevFetchAt,
+    );
+
+    // 1. Mid-fetch pause on normal 200 response: last_fetch_at is NOT stamped pre-fetch and stays unchanged after cancel
+    let observedInFlightFetchAt: number | null = null;
+    vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+      observedInFlightFetchAt = db
+        .prepare('SELECT last_fetch_at FROM feeds WHERE id = ?')
+        .pluck()
+        .get('feed-mid-pause') as number | null;
+      db.prepare(
+        'UPDATE feeds SET enabled = 0, updated_at = ? WHERE id = ?',
+      ).run(now + 500, 'feed-mid-pause');
+      cancelActiveFetchLogsForFeeds(['feed-mid-pause'], now + 500, db);
+      return {
+        success: true,
+        items: [
+          {
+            guid: 'should-not-commit',
+            url: 'https://pause.example/1',
+            title: 'Should Not Commit',
+            categories: [],
+          },
+        ],
+      };
+    });
+
+    const pausedRes = await ingestFeed({
+      feedId: 'feed-mid-pause',
+      force: true,
+      now: () => now + 1_000,
+    });
+    expect(observedInFlightFetchAt).toBe(prevFetchAt);
+    expect(pausedRes).toMatchObject({
+      success: true,
+      skipped: true,
+      status: 'completed',
+      articlesNew: 0,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_at, last_fetch_status, error_count FROM feeds WHERE id = ?',
+        )
+        .get('feed-mid-pause'),
+    ).toEqual({
+      last_fetch_at: prevFetchAt,
+      last_fetch_status: 'success',
+      error_count: 0,
+    });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('feed-mid-pause'),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM feed_fetch_logs WHERE feed_id = 'feed-mid-pause' AND id != 'prev-ok-pause'",
+        )
+        .pluck()
+        .all(),
+    ).toEqual(['canceled']);
+
+    // 2. Mid-fetch URL edit discards stale old-host items and marks old log canceled
+    vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+      db.prepare('UPDATE feeds SET url = ?, updated_at = ? WHERE id = ?').run(
+        'https://new-url.example/rss',
+        now + 600,
+        'feed-mid-url',
+      );
+      return {
+        success: true,
+        items: [
+          {
+            guid: 'old-host-item',
+            url: 'https://old-url.example/1',
+            title: 'Old Host Item',
+            categories: [],
+          },
+        ],
+      };
+    });
+
+    const urlChangedRes = await ingestFeed({
+      feedId: 'feed-mid-url',
+      force: true,
+      now: () => now + 1_200,
+    });
+    expect(urlChangedRes).toMatchObject({
+      success: true,
+      skipped: true,
+      status: 'completed',
+      articlesNew: 0,
+    });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('feed-mid-url'),
+    ).toBe(0);
+
+    // 3. Mid-fetch pause on thrown network error records 'canceled' instead of 'error' and keeps error_count = 0
+    vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+      db.prepare(
+        'UPDATE feeds SET enabled = 0, updated_at = ? WHERE id = ?',
+      ).run(now + 700, 'feed-mid-err');
+      throw new Error('Socket aborted mid-flight');
+    });
+
+    const errCanceledRes = await ingestFeed({
+      feedId: 'feed-mid-err',
+      force: true,
+      now: () => now + 1_500,
+    });
+    expect(errCanceledRes).toMatchObject({
+      success: true,
+      skipped: true,
+      status: 'completed',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_at, last_fetch_status, error_count FROM feeds WHERE id = ?',
+        )
+        .get('feed-mid-err'),
+    ).toEqual({
+      last_fetch_at: prevFetchAt,
+      last_fetch_status: 'success',
+      error_count: 0,
+    });
+
+    // 4. Same-ms rowid tie-breaker in pruneOperationalHistory + lastSuccessAt health derivation across subsequent errors
+    const oldSuccessTs = now - 40 * 24 * 60 * 60 * 1000;
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, poll_interval_mins, error_count, last_fetch_status, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-tie-prune', 'https://tie.example/rss', 1, 60, 1, 'error', ?, ?, ?)`,
+    ).run(now - 60_000, oldSuccessTs, now);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, error_message, started_at, completed_at, created_at)
+       VALUES ('tie-succ-older', 'feed-tie-prune', 'success', '', ?, ?, ?),
+              ('tie-succ-newer', 'feed-tie-prune', 'success', '', ?, ?, ?),
+              ('tie-recent-err', 'feed-tie-prune', 'error', 'HTTP 502', ?, ?, ?)`,
+    ).run(
+      oldSuccessTs,
+      oldSuccessTs,
+      oldSuccessTs,
+      oldSuccessTs,
+      oldSuccessTs,
+      oldSuccessTs,
+      now - 60_000,
+      now - 60_000,
+      now - 60_000,
+    );
+
+    pruneOperationalHistory(now);
+    const keptLogs = db
+      .prepare(
+        "SELECT id FROM feed_fetch_logs WHERE feed_id = 'feed-tie-prune' ORDER BY rowid ASC",
+      )
+      .pluck()
+      .all();
+    expect(keptLogs).toEqual(['tie-succ-newer', 'tie-recent-err']);
+
+    const tieHealth = getFeedHealth('feed-tie-prune', now);
+    expect(tieHealth).toMatchObject({
+      status: 'error',
+      lastSuccessAt: oldSuccessTs,
+      stale: true,
+    });
+  });
 });

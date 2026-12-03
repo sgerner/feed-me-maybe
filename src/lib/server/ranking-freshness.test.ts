@@ -943,4 +943,158 @@ describe('ranking freshness after explicit feedback', () => {
     expect(deferred.enabledArticleIds).toHaveLength(5);
     expect(wakePoller).not.toHaveBeenCalled();
   });
+
+  it('gates flushRankingRefreshQueue on unsettled crawls and active AI waves while interleaving due refreshes across feeds', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    const { encrypt } = await import('./ai/crypto');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const jevMod = await import('./ai/jev');
+    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    const isJevSpy = vi
+      .spyOn(jevMod, 'isRankingProviderConfigured')
+      .mockReturnValue(true);
+
+    try {
+      const creds = encrypt(JSON.stringify({ apiKey: 'sk-rf-test' }));
+      db.prepare(
+        `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+         VALUES ('rf-ai-cfg', 'test-provider', 'test-model', ?, ?, 1, ?, ?)`,
+      ).run(creds.encrypted, creds.nonce, now, now);
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+         VALUES ('rf-feed-a', 'https://rf-a.example/rss', 'RF A', 1, 1, ?, ?),
+                ('rf-feed-b', 'https://rf-b.example/rss', 'RF B', 1, 0, ?, ?)`,
+      ).run(now, now, now, now);
+
+      const insArt = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'Summary text for refresh queue test.', '<p>Summary text for refresh queue test.</p>', 0, 0, ?, ?, ?)`,
+      );
+      const insQueue = db.prepare(
+        `INSERT INTO ranking_refresh_queue (article_id, requested_revision, not_before, created_at)
+         VALUES (?, 1, ?, ?)`,
+      );
+      const insAiDone = db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
+         VALUES (?, ?, 'ready', ?, ?)`,
+      );
+
+      // Feed A: 1 crawl-blocked item, 1 AI-wave-blocked item, and 4 ready items
+      insArt.run(
+        'rf-a-crawl-blocked',
+        'rf-feed-a',
+        'https://rf-a.example/cb',
+        'Crawl Blocked',
+        now,
+        now,
+        now,
+      );
+      insQueue.run('rf-a-crawl-blocked', now - 100, now - 100);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+         VALUES ('rf-crawl-q', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'rf-a-crawl-blocked',
+          feedId: 'rf-feed-a',
+        }),
+        now,
+      );
+
+      insArt.run(
+        'rf-a-ai-blocked',
+        'rf-feed-a',
+        'https://rf-a.example/ab',
+        'AI Blocked',
+        now,
+        now,
+        now,
+      );
+      // Long enough content so crawl isn't considered needed, but AI job is queued (creating active AI wave)
+      db.prepare('UPDATE articles SET content = ? WHERE id = ?').run(
+        `<p>${'Full publisher paragraph text '.repeat(35)}</p>`,
+        'rf-a-ai-blocked',
+      );
+      insQueue.run('rf-a-ai-blocked', now - 90, now - 90);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+         VALUES ('rf-ai-q', 'ai_process', 'queued', ?, 0, 3, ?)`,
+      ).run(
+        JSON.stringify({ articleId: 'rf-a-ai-blocked', feedId: 'rf-feed-a' }),
+        now,
+      );
+
+      for (let i = 0; i < 4; i += 1) {
+        const id = `rf-a-ready-${i}`;
+        insArt.run(
+          id,
+          'rf-feed-a',
+          `https://rf-a.example/r/${i}`,
+          `Ready A ${i}`,
+          now - i,
+          now,
+          now,
+        );
+        db.prepare('UPDATE articles SET content = ? WHERE id = ?').run(
+          `<p>${'Full publisher paragraph text '.repeat(35)}</p>`,
+          id,
+        );
+        insAiDone.run(`meta-${id}`, id, now, now);
+        insQueue.run(id, now - 80 + i, now - 80 + i);
+      }
+
+      // Feed B: 3 ready items with completed AI metadata
+      for (let i = 0; i < 3; i += 1) {
+        const id = `rf-b-ready-${i}`;
+        insArt.run(
+          id,
+          'rf-feed-b',
+          `https://rf-b.example/r/${i}`,
+          `Ready B ${i}`,
+          now - i,
+          now,
+          now,
+        );
+        insAiDone.run(`meta-${id}`, id, now, now);
+        insQueue.run(id, now - 50 + i, now - 50 + i);
+      }
+
+      const flushed = await flushRankingRefreshQueue(now, 4);
+      expect(flushed).toBe(4);
+
+      // Crawl-blocked and AI-blocked items remained in ranking_refresh_queue
+      const remainingBlocked = db
+        .prepare(
+          "SELECT article_id FROM ranking_refresh_queue WHERE article_id IN ('rf-a-crawl-blocked', 'rf-a-ai-blocked') ORDER BY article_id ASC",
+        )
+        .pluck()
+        .all();
+      expect(remainingBlocked).toEqual([
+        'rf-a-ai-blocked',
+        'rf-a-crawl-blocked',
+      ]);
+
+      // Flushed jev_process jobs interleaved Feed A and Feed B via ROW_NUMBER() OVER (PARTITION BY a.feed_id ...)
+      const flushedFeeds = db
+        .prepare(
+          "SELECT json_extract(payload, '$.feedId') FROM jobs WHERE type = 'jev_process' ORDER BY created_at ASC, rowid ASC",
+        )
+        .pluck()
+        .all();
+      expect(flushedFeeds).toEqual([
+        'rf-feed-a',
+        'rf-feed-b',
+        'rf-feed-a',
+        'rf-feed-b',
+      ]);
+    } finally {
+      isJevSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
 });

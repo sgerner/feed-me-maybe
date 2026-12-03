@@ -16,11 +16,11 @@ function parseRevision(value: string | null | undefined): number {
 }
 
 /** Read provider and revision in one SQLite snapshot for stale-result guards. */
-export function getRankingProviderSnapshot(): {
+export function getRankingProviderSnapshot(db = getDb()): {
   provider: RankingProvider;
   revision: number;
 } {
-  const row = getDb()
+  const row = db
     .prepare(
       `SELECT
          (SELECT value FROM app_settings WHERE key = ?) AS provider,

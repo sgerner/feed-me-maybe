@@ -736,4 +736,84 @@ describe('parseOpml', () => {
       },
     ]);
   });
+
+  it('reconciles resumed feed articles on OPML re-enable and cancels active fetch logs on OPML disable', async () => {
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('opml-pref-seed', 'https://seed.opml.example/rss', 'Seed', now, now);
+    for (let i = 0; i < 4; i += 1) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'opml-pref-seed', ?, ?, 'Sponsored casino promo', '["gambling_promo","casino_spam"]', ?, ?, ?)`,
+      ).run(
+        `opml-seed-${i}`,
+        `https://seed.opml.example/${i}`,
+        `Sponsored Casino Promo ${i}`,
+        now - i,
+        now,
+        now,
+      );
+      recordInteraction(`opml-seed-${i}`, 'thumbs_down');
+    }
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, last_fetch_status, created_at, updated_at)
+       VALUES ('opml-paused-resume', 'https://paused.opml.example/rss', 'Paused OPML', 0, 'success', ?, ?),
+              ('opml-active-disable', 'https://disable.opml.example/rss', 'Active OPML', 1, 'fetching', ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, categories, read, hidden, fetched_at, created_at, updated_at)
+       VALUES ('opml-disliked-art', 'opml-paused-resume', 'https://paused.opml.example/1', 'Sponsored Casino Promo Alert', 'Sponsored casino promo', '["gambling_promo","casino_spam"]', 0, 0, ?, ?, ?),
+              ('opml-decayed-art', 'opml-paused-resume', 'https://paused.opml.example/2', 'Healthy Systems Design', 'Distributed systems essay', '["systems"]', 0, 1, ?, ?, ?)`,
+    ).run(now, now, now, now - 1, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('opml-auto-hide-1', 'opml-decayed-art', 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+    ).run(now - 1_000);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('opml-prev-ok', 'opml-active-disable', 'success', ?, ?, ?),
+              ('opml-inflight', 'opml-active-disable', 'fetching', ?, NULL, ?)`,
+    ).run(now - 5_000, now - 4_900, now - 5_000, now - 100, now - 100);
+
+    const fmmOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Paused OPML" title="Paused OPML" type="rss" xmlUrl="https://paused.opml.example/rss" fmmEnabled="true" fmmCustomTitle="false" />
+    <outline text="Active OPML" title="Active OPML" type="rss" xmlUrl="https://disable.opml.example/rss" fmmEnabled="false" fmmCustomTitle="false" />
+  </body>
+</opml>`;
+
+    const res = importOpml(fmmOpml);
+    expect(res).toEqual({ imported: 2, errors: [] });
+
+    // Re-enabled OPML feed ran synchronous resume reconciliation (disliked hidden, decayed auto-hide restored)
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('opml-disliked-art'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('opml-decayed-art'),
+    ).toEqual({ hidden: 0 });
+
+    // Disabled OPML feed canceled active fetching log and restored last_fetch_status
+    expect(
+      db
+        .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+        .pluck()
+        .get('opml-inflight'),
+    ).toBe('canceled');
+    expect(
+      db
+        .prepare('SELECT enabled, last_fetch_status FROM feeds WHERE id = ?')
+        .get('opml-active-disable'),
+    ).toEqual({ enabled: 0, last_fetch_status: 'success' });
+  });
 });

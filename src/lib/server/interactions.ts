@@ -345,7 +345,11 @@ export function recordInteraction(
         );
       }
 
-      if (type === 'open' || type === 'read') {
+      if (
+        type === 'open' ||
+        type === 'read' ||
+        (type === 'unhide' && reversedFeatures.length === 0)
+      ) {
         refreshRankingAfterProfileMutation(articleId);
       } else if (reversedFeatures.length > 0) {
         refreshRankingAfterReversal({

@@ -1,17 +1,22 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { cancelActiveFetchLogsForFeeds } from '#lib/server/feed-management.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   deleteJobsForFeeds,
+  enqueueFeedFetch,
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
-type BatchAction = 'enable' | 'disable' | 'set_category' | 'delete';
+type BatchAction =
+  'enable' | 'disable' | 'retry' | 'refresh' | 'set_category' | 'delete';
 const VALID_ACTIONS = new Set<BatchAction>([
   'enable',
   'disable',
+  'retry',
+  'refresh',
   'set_category',
   'delete',
 ]);
@@ -76,6 +81,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const placeholders = feedIds.map(() => '?').join(', ');
 
   let shouldWakePoller = false;
+  let queuedCount: number | undefined;
   const updated = db
     .transaction(() => {
       if (action === 'enable') {
@@ -84,22 +90,25 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             `SELECT id FROM feeds WHERE id IN (${placeholders}) AND enabled = 0`,
           )
           .all(...feedIds) as Array<{ id: string }>;
+        if (disabledRows.length === 0) {
+          return 0;
+        }
         const result = db
           .prepare(
             `
             UPDATE feeds
             SET enabled = 1,
-                error_count = CASE WHEN enabled = 0 THEN 0 ELSE error_count END,
-                last_error = CASE WHEN enabled = 0 THEN NULL ELSE last_error END,
-                last_fetch_status = CASE WHEN enabled = 0 AND last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
+                error_count = 0,
+                last_error = NULL,
+                last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
                 updated_at = ?
-            WHERE id IN (${placeholders})
+            WHERE id IN (${placeholders}) AND enabled = 0
           `,
           )
           .run(now, ...feedIds);
         const resumedFeedIds = disabledRows.map((row) => row.id);
         reconcileResumedFeeds(resumedFeedIds, { now, db });
-        shouldWakePoller = resumedFeedIds.length > 0;
+        shouldWakePoller = true;
         return result.changes;
       }
 
@@ -110,7 +119,44 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           )
           .run(now, ...feedIds).changes;
         cancelQueuedArticleWorkForFeeds(feedIds, db);
+        cancelActiveFetchLogsForFeeds(feedIds, now, db);
         return changes;
+      }
+
+      if (action === 'retry' || action === 'refresh') {
+        const enabledRows = db
+          .prepare(
+            `SELECT id FROM feeds WHERE id IN (${placeholders}) AND enabled = 1`,
+          )
+          .all(...feedIds) as Array<{ id: string }>;
+        if (enabledRows.length === 0) {
+          queuedCount = 0;
+          return 0;
+        }
+        const enabledIds = enabledRows.map((row) => row.id);
+        const enabledPlaceholders = enabledIds.map(() => '?').join(', ');
+        db.prepare(
+          `
+            UPDATE feeds
+            SET error_count = 0,
+                last_error = NULL,
+                last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
+                updated_at = ?
+            WHERE id IN (${enabledPlaceholders})
+          `,
+        ).run(now, ...enabledIds);
+        let queued = 0;
+        for (const row of enabledRows) {
+          const job = enqueueFeedFetch(row.id, {
+            force: true,
+            resetAttempts: true,
+            now,
+          });
+          if (job.status === 'queued') queued += 1;
+        }
+        queuedCount = queued;
+        shouldWakePoller = true;
+        return enabledRows.length;
       }
 
       if (action === 'set_category') {
@@ -136,5 +182,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     success: true,
     action,
     updated,
+    ...(queuedCount !== undefined ? { queued: queuedCount } : {}),
   });
 };

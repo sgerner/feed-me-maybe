@@ -920,14 +920,14 @@ describe('synchronous feed resume reconciliation', () => {
       .get() as number;
     expect(hiddenBulkCount).toBe(50);
 
-    // AI job creation is strictly bounded by MAX_RESUME_RECONCILE_ARTICLES (not all 1,950 remaining articles)
+    // Immediate AI job creation is capped at MAX_RESUME_AI_JOBS (25) per activation request
     const aiQueuedCount = db
       .prepare(
         "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
       )
       .pluck()
       .get() as number;
-    expect(aiQueuedCount).toBe(MAX_RESUME_RECONCILE_ARTICLES - 50);
+    expect(aiQueuedCount).toBe(25);
     expect(aiQueuedCount).toBeLessThanOrEqual(MAX_RESUME_RECONCILE_ARTICLES);
 
     // Disabling all 500 feeds in batch also succeeds cleanly and cancels queued article work
@@ -951,5 +951,287 @@ describe('synchronous feed resume reconciliation', () => {
         .pluck()
         .get(),
     ).toBe(0);
+  });
+
+  it('restores decayed preference auto-hides, hides disliked items beyond rank 500, covers saved bookmarks beyond rank 500, schedules content-upgraded pending AI while skipping truncation tombstones, and rescores post-feedback overflow via enqueueJevBackfill', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { enqueueJevBackfill } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { MAX_RESUME_AI_JOBS } = await import('./resume');
+    const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+    await configureAiProvider(now);
+
+    // Seed active disliked preference
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'seed-resume-edge',
+      'https://seed-edge.example/rss',
+      'Seed',
+      now,
+      now,
+    );
+    for (let i = 0; i < 4; i += 1) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'seed-resume-edge', ?, ?, 'Sponsored casino promo', '["tabloid_gossip","casino_spam"]', ?, ?, ?)`,
+      ).run(
+        `seed-edge-${i}`,
+        `https://seed-edge.example/${i}`,
+        `Sponsored Casino Promo ${i}`,
+        now - i,
+        now,
+        now,
+      );
+      recordInteraction(`seed-edge-${i}`, 'thumbs_down');
+    }
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 0, 0, ?, ?)',
+    ).run(
+      'paused-deep-feed',
+      'https://paused-deep.example/rss',
+      'Paused Deep',
+      now,
+      now,
+    );
+
+    const summary =
+      'Detailed technical engineering article summary with plenty of readable content.';
+    db.transaction(() => {
+      const ins = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, categories, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, 'paused-deep-feed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      // 1. Content-upgraded 'pending' item with a 5-day-old failed ai_process job -> MUST be scheduled on resume
+      ins.run(
+        'deep-upgraded-pending',
+        'https://paused-deep.example/upgraded',
+        'Upgraded Pending Story',
+        summary,
+        `<p>${summary}</p>`,
+        '["systems"]',
+        0,
+        0,
+        0,
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
+         VALUES ('meta-upgraded', 'deep-upgraded-pending', 'pending', ?, ?)`,
+      ).run(now - 5 * 86_400_000, now - 5 * 86_400_000);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+         VALUES ('old-failed-upgraded', 'ai_process', 'failed', ?, 3, 3, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'deep-upgraded-pending',
+          feedId: 'paused-deep-feed',
+        }),
+        now - 5 * 86_400_000,
+        now - 5 * 86_400_000,
+      );
+
+      // 2. Permanent truncation tombstone -> MUST be skipped on resume
+      ins.run(
+        'deep-trunc-tombstone',
+        'https://paused-deep.example/trunc',
+        'Truncated Story',
+        summary,
+        `<p>${summary}</p>`,
+        '["systems"]',
+        0,
+        0,
+        0,
+        now - 1,
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+         VALUES ('meta-trunc-deep', 'deep-trunc-tombstone', 'failed', 'Truncated', ?, ?)`,
+      ).run(now - 5 * 86_400_000, now - 5 * 86_400_000);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES ('trunc-job-deep', 'ai_process', 'failed', ?, ?, 1, 3, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'deep-trunc-tombstone',
+          feedId: 'paused-deep-feed',
+        }),
+        JSON.stringify({ truncation: true }),
+        now - 5 * 86_400_000,
+        now - 5 * 86_400_000,
+      );
+
+      // 3. Decayed preference_model auto-hidden item -> MUST be restored to hidden = 0
+      ins.run(
+        'deep-decayed-autohide',
+        'https://paused-deep.example/decayed',
+        'Healthy Kernel Essay',
+        summary,
+        `<p>${summary}</p>`,
+        '["systems"]',
+        0,
+        0,
+        1,
+        now - 2,
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES ('deep-auto-hide-1', 'deep-decayed-autohide', 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+      ).run(now - 10_000);
+
+      // 4. 35 unread items + 550 read-unsaved archive items so rank 580+ exceeds both 100-per-feed and 500-total caps
+      for (let i = 0; i < 35; i += 1) {
+        ins.run(
+          `deep-unread-${i}`,
+          `https://paused-deep.example/u/${i}`,
+          `Unread Deep ${i}`,
+          summary,
+          `<p>${summary}</p>`,
+          '["systems"]',
+          0,
+          0,
+          0,
+          now - 10 - i,
+          now,
+          now,
+        );
+      }
+      for (let i = 0; i < 550; i += 1) {
+        ins.run(
+          `deep-read-${i}`,
+          `https://paused-deep.example/r/${i}`,
+          `Read Archive ${i}`,
+          summary,
+          `<p>${summary}</p>`,
+          '["systems"]',
+          1,
+          0,
+          0,
+          now - 100 - i,
+          now,
+          now,
+        );
+      }
+
+      // 5. Disliked unread item at rank > 580 -> hidden synchronously by uncapped preference reconciliation
+      ins.run(
+        'deep-disliked-tail',
+        'https://paused-deep.example/disliked-tail',
+        'Sponsored Casino Promo Tail',
+        'Sponsored casino promo',
+        '<p>Sponsored casino promo</p>',
+        '["tabloid_gossip","casino_spam"]',
+        0,
+        0,
+        0,
+        now - 10_000,
+        now,
+        now,
+      );
+
+      // 6. Saved read bookmark at rank > 580 -> receives ranking_refresh_queue coverage despite read = 1 and deep rank
+      ins.run(
+        'deep-saved-bookmark',
+        'https://paused-deep.example/saved-tail',
+        'Saved Deep Bookmark',
+        summary,
+        `<p>${summary}</p>`,
+        '["systems"]',
+        1,
+        1,
+        0,
+        now - 20_000,
+        now,
+        now,
+      );
+    })();
+
+    const patchRes = await PATCH(
+      feedPatchEvent('paused-deep-feed', { enabled: true }),
+    );
+    expect(patchRes.status).toBe(200);
+
+    // Decayed preference auto-hide restored
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('deep-decayed-autohide'),
+    ).toEqual({ hidden: 0 });
+
+    // Disliked item beyond rank 580 hidden synchronously
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('deep-disliked-tail'),
+    ).toEqual({ hidden: 1 });
+
+    // Saved bookmark beyond rank 580 queued in ranking_refresh_queue, while read-unsaved unscored archive items were skipped
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id = 'deep-saved-bookmark'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id LIKE 'deep-read-%'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // Immediate AI queue capped at MAX_RESUME_AI_JOBS (25), includes content-upgraded 'pending', excludes truncation tombstone & read archive
+    const queuedAiIds = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+      )
+      .pluck()
+      .all() as string[];
+    expect(queuedAiIds).toHaveLength(MAX_RESUME_AI_JOBS);
+    expect(queuedAiIds).toContain('deep-upgraded-pending');
+    expect(queuedAiIds).not.toContain('deep-trunc-tombstone');
+    expect(queuedAiIds.some((id) => id.startsWith('deep-read-'))).toBe(false);
+
+    // Post-feedback overflow rescoring: invalidated read item whose prior backfill job completed BEFORE feedback
+    // outside ranking_refresh_queue is picked up by enqueueJevBackfill once AI/crawl settle
+    db.prepare('DELETE FROM jobs').run();
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.5 WHERE id != 'deep-read-0'",
+    ).run();
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('old-backfill-deep-0', 'jev_process', 'completed', ?, '{"processed":true,"feedbackRevision":0,"feedbackTimestamp":0}', 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'deep-read-0',
+        feedId: 'paused-deep-feed',
+        backfill: true,
+      }),
+      now - 60_000,
+      now - 60_000,
+    );
+    expect(enqueueJevBackfill({ now: now + 5_000 })).toBeGreaterThan(0);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'jev_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'deep-read-0'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
   });
 });
