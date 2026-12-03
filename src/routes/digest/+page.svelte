@@ -32,6 +32,7 @@
     findElementById,
     focusElement,
     guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
     restorePaginationFocus,
   } from '#lib/utils/focus.ts';
   import {
@@ -2117,6 +2118,7 @@
           ? 'cursor-not-allowed opacity-70'
           : ''}"
         onclick={(event) => void handleRefresh(event)}
+        onkeydown={(event) => guardAriaDisabledKeydown(event, refreshing)}
         aria-disabled={refreshing}
         aria-busy={refreshing}
         aria-label="Refresh briefing"
@@ -2180,6 +2182,9 @@
           type="button"
           class="btn preset-filled-surface-200-800"
           onclick={(event) => void handleRefresh(event)}
+          onkeydown={(event) => guardAriaDisabledKeydown(event, refreshing)}
+          aria-disabled={refreshing}
+          aria-busy={refreshing}
         >
           Retry
         </button>

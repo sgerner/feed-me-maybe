@@ -387,6 +387,20 @@ describe('GET /api/offline/articles', () => {
       fetchedAt: now - 4 * 3_600_000,
       now,
     });
+    insertTestArticle(db, {
+      id: 'art-ai-recovery',
+      feedId,
+      title: 'Recovery Story With AI Summary',
+      summary: '<p>Comments</p>',
+      content: '',
+      heuristicScore: 60,
+      read: 0,
+      saved: 0,
+      hidden: 1,
+      publishedAt: now - 5 * 3_600_000,
+      fetchedAt: now - 5 * 3_600_000,
+      now,
+    });
 
     const insertAiMeta = db.prepare(
       `INSERT INTO article_ai_metadata (
@@ -405,6 +419,14 @@ describe('GET /api/offline/articles', () => {
       'meta-saved',
       'art-ai-saved',
       'Clean synthesized AI summary for saved story.',
+      'ready',
+      now,
+      now,
+    );
+    insertAiMeta.run(
+      'meta-recovery',
+      'art-ai-recovery',
+      'Clean synthesized AI summary for recovery story.',
       'ready',
       now,
       now,
@@ -429,6 +451,11 @@ describe('GET /api/offline/articles', () => {
     const body = (await res.json()) as {
       articles: Array<{ id: string; summary?: string | null }>;
       savedArticles: Array<{ id: string; summary?: string | null }>;
+      recoveryArticles: Array<{
+        id: string;
+        summary?: string | null;
+        hide_reason?: string | null;
+      }>;
     };
 
     expect(
@@ -437,6 +464,13 @@ describe('GET /api/offline/articles', () => {
     expect(
       body.savedArticles.find((a) => a.id === 'art-ai-saved')?.summary,
     ).toBe('Clean synthesized AI summary for saved story.');
+    expect(
+      body.recoveryArticles.find((a) => a.id === 'art-ai-recovery'),
+    ).toMatchObject({
+      id: 'art-ai-recovery',
+      summary: 'Clean synthesized AI summary for recovery story.',
+      hide_reason: 'manual_hide',
+    });
     expect(body.articles.find((a) => a.id === 'art-ai-unread')?.summary).toBe(
       '<p>Comments</p>',
     );

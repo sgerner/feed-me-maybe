@@ -1151,6 +1151,53 @@ describe('weekly digest', () => {
       expect(result.aiGenerated).toBe(false);
       expect(mocks.getProvider).not.toHaveBeenCalled();
 
+      // Stale multi-year cooldowns self-heal to 1 hour and expire using injected now
+      const { AI_PROCESS_JOB_TYPE, MAX_RETRY_DELAY_MS, getProviderCooldown } =
+        await import('#lib/server/feed/job-queue.ts');
+      const { ProviderHttpError } =
+        await import('#lib/server/ai/provider-error.ts');
+      const aiClientModule = await import('#lib/server/ai/runtime.ts');
+      const year2083 = 3_590_751_278_000;
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('provider_cooldown_ai_process', ?, ?)",
+      ).run(String(year2083), now);
+
+      // First call at `now` sees clamped active cooldown (now + 1h) and heals DB
+      const healedAtNow = await getWeeklyDigestArticles({
+        now,
+        forceRefresh: true,
+      });
+      expect(healedAtNow.aiGenerated).toBe(false);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(
+        now + MAX_RETRY_DELAY_MS,
+      );
+
+      // After 1h + 1ms, digest retries AI; if provider throws oversized retryAt, persisted cooldown is capped at 1h from injected laterNow
+      const laterNow = now + MAX_RETRY_DELAY_MS + 1;
+      const clientSpy = vi
+        .spyOn(aiClientModule, 'getConfiguredAiClient')
+        .mockResolvedValueOnce({
+          completeChat: vi
+            .fn()
+            .mockRejectedValueOnce(
+              new ProviderHttpError('Rate limited', 429, year2083),
+            ),
+        } as unknown as Awaited<
+          ReturnType<typeof aiClientModule.getConfiguredAiClient>
+        >);
+      try {
+        const retriedResult = await getWeeklyDigestArticles({
+          now: laterNow,
+          forceRefresh: true,
+        });
+        expect(retriedResult.aiGenerated).toBe(false);
+        expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, laterNow)).toBe(
+          laterNow + MAX_RETRY_DELAY_MS,
+        );
+      } finally {
+        clientSpy.mockRestore();
+      }
+
       const ac = new AbortController();
       ac.abort();
       await expect(
