@@ -125,6 +125,85 @@ const MAX_RAW_ANCHOR_LENGTH = 2048;
 const MAX_RAW_FRAGMENT_HREF_LENGTH = 2048;
 const MAX_RAW_HEADERS_LENGTH = 4096;
 const MAX_HEADER_TOKENS = 64;
+const TRACKING_SEARCH_PARAM_RE = /^(?:utm_|fbclid$|gclid$|mc_cid$|mc_eid$)/i;
+const ARCHIVE_SNAPSHOT_HOST_RE =
+  /^(?:www\.)?(?:archive\.[a-z]{2,5}|web\.archive\.org)$/i;
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function normalizeComparablePathname(pathname: string): string {
+  const normalizedSegments = pathname.split('/').map((segment) => {
+    if (!segment) return '';
+    return segment
+      .split(/(%2f)/i)
+      .map((part) => {
+        if (!part) return '';
+        if (/^%2f$/i.test(part)) return '%2F';
+        try {
+          return encodeURIComponent(decodeURIComponent(part));
+        } catch {
+          return part;
+        }
+      })
+      .join('');
+  });
+  while (
+    normalizedSegments.length > 1 &&
+    normalizedSegments[normalizedSegments.length - 1] === ''
+  ) {
+    normalizedSegments.pop();
+  }
+  return normalizedSegments.join('/') || '/';
+}
+
+function normalizeComparableHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/^www\./, '');
+}
+
+function stripTrackingSearchParams(search: string): string {
+  if (!search) return '';
+  const params = new URLSearchParams(search);
+  const kept: Array<[string, string]> = [];
+  for (const [key, val] of params.entries()) {
+    if (!TRACKING_SEARCH_PARAM_RE.test(key)) {
+      kept.push([key, val]);
+    }
+  }
+  kept.sort(([a], [b]) => a.localeCompare(b));
+  return new URLSearchParams(kept).toString();
+}
+
+function urlsReferToSameDocument(candidate: URL, reference: URL): boolean {
+  if (
+    (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') ||
+    (reference.protocol !== 'http:' && reference.protocol !== 'https:')
+  ) {
+    return false;
+  }
+  if (
+    normalizeComparableHostname(candidate.hostname) !==
+      normalizeComparableHostname(reference.hostname) ||
+    candidate.port !== reference.port
+  ) {
+    return false;
+  }
+  if (
+    normalizeComparablePathname(candidate.pathname) !==
+    normalizeComparablePathname(reference.pathname)
+  ) {
+    return false;
+  }
+  return (
+    stripTrackingSearchParams(candidate.search) ===
+    stripTrackingSearchParams(reference.search)
+  );
+}
 
 export function normalizeUserContentId(
   raw: string | null | undefined,
@@ -151,22 +230,94 @@ export function normalizeUserContentId(
   return `${USER_CONTENT_ID_PREFIX}${token}`;
 }
 
+export function extractSameDocumentFragment(
+  rawHref: string | null | undefined,
+  baseUrl?: string,
+  alternateSameDocUrl?: string,
+): string | null {
+  if (!rawHref) return null;
+  const hashPrefixMatch = /^\s*#/.exec(rawHref);
+  if (hashPrefixMatch) {
+    const fragmentStart = hashPrefixMatch[0].length;
+    if (rawHref.length - fragmentStart > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+      return '';
+    }
+    return rawHref.slice(fragmentStart).trim();
+  }
+
+  const trimmedStart = rawHref.trimStart();
+  if (/^(?:mailto|tel|javascript|data|blob|about):/i.test(trimmedStart)) {
+    return null;
+  }
+
+  const candidateBases = [baseUrl, alternateSameDocUrl].filter(
+    (value): value is string => Boolean(value && value.trim()),
+  );
+  if (candidateBases.length === 0) return null;
+
+  const hashIndex = rawHref.indexOf('#');
+  if (hashIndex === -1 || hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+    return null;
+  }
+
+  const isExplicitHttpUrl = /^(?:https?:)?\/\//i.test(trimmedStart);
+
+  for (let idx = 0; idx < candidateBases.length; idx++) {
+    const baseStr = candidateBases[idx];
+    try {
+      const base = new URL(baseStr);
+      if (base.protocol !== 'http:' && base.protocol !== 'https:') {
+        continue;
+      }
+      if (
+        idx > 0 &&
+        !isExplicitHttpUrl &&
+        baseUrl &&
+        ARCHIVE_SNAPSHOT_HOST_RE.test(base.hostname)
+      ) {
+        continue;
+      }
+      if (rawHref.length - hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+        const resolvedPrefix = new URL(
+          rawHref.slice(0, hashIndex).trim(),
+          base,
+        );
+        if (urlsReferToSameDocument(resolvedPrefix, base)) {
+          return '';
+        }
+        continue;
+      }
+      const trimmed = rawHref.trim();
+      const resolved = new URL(trimmed, base);
+      if (urlsReferToSameDocument(resolved, base)) {
+        const trimmedHashIndex = trimmed.indexOf('#');
+        return (
+          resolved.hash
+            ? resolved.hash.slice(1)
+            : trimmed.slice(trimmedHashIndex + 1)
+        ).trim();
+      }
+    } catch {
+      // Ignore malformed URLs and continue checking remaining candidate bases.
+    }
+  }
+  return null;
+}
+
 export function normalizeFragmentHref(
   rawHref: string | null | undefined,
+  baseUrl?: string,
+  alternateSameDocUrl?: string,
 ): string | undefined {
-  if (!rawHref || rawHref.length > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+  const rawFragment = extractSameDocumentFragment(
+    rawHref,
+    baseUrl,
+    alternateSameDocUrl,
+  );
+  if (!rawFragment || rawFragment.length > MAX_RAW_FRAGMENT_HREF_LENGTH) {
     return undefined;
   }
-  const trimmed = rawHref.trim();
-  if (!trimmed || !trimmed.startsWith('#')) return undefined;
-  const rawFragment = trimmed.slice(1);
-  if (!rawFragment) return undefined;
-  let decoded = rawFragment;
-  try {
-    decoded = decodeURIComponent(rawFragment);
-  } catch {
-    // Keep raw fragment when percent-encoding is malformed.
-  }
+  const decoded = safeDecodeURIComponent(rawFragment);
   const normalizedId = normalizeUserContentId(decoded);
   return normalizedId ? `#${normalizedId}` : undefined;
 }
@@ -398,6 +549,7 @@ export const MAX_OPEN_TAG_DEPTH = 256;
 export function sanitizeHtml(
   html: string | null | undefined,
   baseUrl?: string,
+  alternateSameDocUrl?: string,
 ): string {
   if (!html) return '';
 
@@ -567,9 +719,15 @@ export function sanitizeHtml(
 
     if (tagName === 'a') {
       const rawHref = attrs.href;
-      const isFragment = Boolean(rawHref && /^\s*#/.test(rawHref));
+      const isFragment =
+        extractSameDocumentFragment(rawHref, baseUrl, alternateSameDocUrl) !==
+        null;
       if (isFragment) {
-        const normalizedFragment = normalizeFragmentHref(rawHref);
+        const normalizedFragment = normalizeFragmentHref(
+          rawHref,
+          baseUrl,
+          alternateSameDocUrl,
+        );
         if (normalizedFragment) {
           attrs.href = normalizedFragment;
         } else {
@@ -584,11 +742,13 @@ export function sanitizeHtml(
           hasAllowedScheme(resolvedHref, ['http', 'https', 'mailto', 'tel'])
         ) {
           attrs.href = resolvedHref;
+          attrs.target = '_blank';
+          attrs.rel = 'noopener noreferrer';
         } else {
           delete attrs.href;
+          delete attrs.target;
+          delete attrs.rel;
         }
-        attrs.target = '_blank';
-        attrs.rel = 'noopener noreferrer';
       }
     } else if (tagName === 'img') {
       const rawSrc = !isPlaceholderSrc(attrs.src)
@@ -683,6 +843,7 @@ function looksLikeRawHtml(text: string): boolean {
 export function formatContent(
   text: string | null | undefined,
   baseUrl?: string,
+  alternateSameDocUrl?: string,
 ): string {
   if (!text) return '';
 
@@ -692,9 +853,14 @@ export function formatContent(
     const renderedText = this.parser
       ? this.parser.parseInline(tokens)
       : linkText;
-    const isFragment = Boolean(href && /^\s*#/.test(href));
+    const isFragment =
+      extractSameDocumentFragment(href, baseUrl, alternateSameDocUrl) !== null;
     if (isFragment) {
-      const normalizedFragment = normalizeFragmentHref(href);
+      const normalizedFragment = normalizeFragmentHref(
+        href,
+        baseUrl,
+        alternateSameDocUrl,
+      );
       const hrefAttr = normalizedFragment
         ? ` href="${escapeAttribute(normalizedFragment)}"`
         : '';
@@ -710,7 +876,7 @@ export function formatContent(
     async: false,
   }) as string;
 
-  return sanitizeHtml(html, baseUrl);
+  return sanitizeHtml(html, baseUrl, alternateSameDocUrl);
 }
 
 /**
@@ -722,22 +888,23 @@ export function formatContent(
 export function renderContent(
   text: string | null | undefined,
   baseUrl?: string,
+  alternateSameDocUrl?: string,
 ): string {
   if (!text) return '';
 
   if (looksLikeRawHtml(text)) {
-    return sanitizeHtml(text, baseUrl);
+    return sanitizeHtml(text, baseUrl, alternateSameDocUrl);
   }
 
   // Support feeds whose entire payload was entity-encoded HTML with zero raw tags
   if (/^\s*&lt;[a-zA-Z]/.test(text)) {
     const decoded = decodeHtmlEntities(text);
     if (looksLikeRawHtml(decoded)) {
-      return sanitizeHtml(decoded, baseUrl);
+      return sanitizeHtml(decoded, baseUrl, alternateSameDocUrl);
     }
   }
 
-  return formatContent(text, baseUrl);
+  return formatContent(text, baseUrl, alternateSameDocUrl);
 }
 
 export type ReaderHeading = {
@@ -756,6 +923,72 @@ export function slugifyHeadingText(text: string): string {
     .slice(0, 80)
     .replace(/-+$/g, '');
   return slug || 'section';
+}
+
+function findElementByIdWithin(
+  container: ParentNode,
+  id: string,
+): HTMLElement | null {
+  const ownerDoc =
+    'ownerDocument' in container && container.ownerDocument
+      ? container.ownerDocument
+      : typeof (container as Document).getElementById === 'function'
+        ? (container as Document)
+        : null;
+  if (ownerDoc && typeof ownerDoc.getElementById === 'function') {
+    const fastMatch = ownerDoc.getElementById(id);
+    if (
+      fastMatch &&
+      (container === ownerDoc ||
+        (typeof (container as Node).contains === 'function' &&
+          (container as Node).contains(fastMatch)))
+    ) {
+      return fastMatch;
+    }
+  }
+  for (const el of container.querySelectorAll<HTMLElement>('[id]')) {
+    if (el.getAttribute('id') === id) {
+      return el;
+    }
+  }
+  return null;
+}
+
+export function findReaderFragmentTarget(
+  container: ParentNode | null | undefined,
+  rawFragment: string | null | undefined,
+): HTMLElement | null {
+  if (
+    !container ||
+    !rawFragment ||
+    rawFragment.length > MAX_RAW_FRAGMENT_HREF_LENGTH
+  ) {
+    return null;
+  }
+  const strippedHash = rawFragment.trim().replace(/^#+/, '').trim();
+  const decoded = safeDecodeURIComponent(strippedHash);
+  if (!decoded) return null;
+
+  const candidates: string[] = [];
+  const directId = normalizeUserContentId(decoded);
+  if (directId) candidates.push(directId);
+
+  const lowerId = normalizeUserContentId(decoded.toLowerCase());
+  if (lowerId && !candidates.includes(lowerId)) {
+    candidates.push(lowerId);
+  }
+
+  const slugId = normalizeUserContentId(slugifyHeadingText(decoded));
+  if (slugId && !candidates.includes(slugId)) {
+    candidates.push(slugId);
+  }
+
+  for (const candidateId of candidates) {
+    const target = findElementByIdWithin(container, candidateId);
+    if (target) return target;
+  }
+
+  return null;
 }
 
 export function extractArticleHeadings(
@@ -813,6 +1046,160 @@ export function extractArticleHeadings(
   }
 
   return headings;
+}
+
+function isEmptyLinklessAnchor(el: Element): boolean {
+  if (el.tagName.toLowerCase() !== 'a') return false;
+  if (el.hasAttribute('href') && Boolean(el.getAttribute('href')?.trim())) {
+    return false;
+  }
+  if ((el.textContent ?? '').trim().length > 0) return false;
+  if (el.querySelector('img, picture')) return false;
+  return true;
+}
+
+function hasNativeFocus(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'a') {
+    return Boolean(el.getAttribute('href')?.trim());
+  }
+  if (tag === 'summary') {
+    return true;
+  }
+  if (
+    tag === 'button' ||
+    tag === 'input' ||
+    tag === 'select' ||
+    tag === 'textarea'
+  ) {
+    if (el.hasAttribute('disabled')) return false;
+    if (
+      tag === 'input' &&
+      el.getAttribute('type')?.toLowerCase() === 'hidden'
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isVisibleFocusCandidate(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'br') return false;
+  if (
+    el.hasAttribute('hidden') ||
+    el.getAttribute('aria-hidden') === 'true' ||
+    isEmptyLinklessAnchor(el)
+  ) {
+    return false;
+  }
+
+  const htmlEl = el as HTMLElement;
+  if (htmlEl.isConnected && typeof htmlEl.getClientRects === 'function') {
+    const rects = htmlEl.getClientRects();
+    if (rects.length === 0) return false;
+    if (typeof htmlEl.getBoundingClientRect === 'function') {
+      const rect = htmlEl.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return false;
+    }
+    if (
+      typeof getComputedStyle === 'function' &&
+      getComputedStyle(htmlEl).visibility === 'hidden'
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  if ((el.textContent ?? '').trim().length > 0) return true;
+  if (
+    tag === 'img' ||
+    tag === 'hr' ||
+    tag === 'button' ||
+    tag === 'input' ||
+    tag === 'select' ||
+    tag === 'textarea'
+  ) {
+    return true;
+  }
+  return Boolean(
+    el.querySelector('img, picture, hr, button, input, select, textarea'),
+  );
+}
+
+function findVisibleNextSibling(startEl: Element): HTMLElement | null {
+  let sibling = startEl.nextElementSibling;
+  while (sibling) {
+    if (isVisibleFocusCandidate(sibling)) {
+      return sibling as HTMLElement;
+    }
+    sibling = sibling.nextElementSibling;
+  }
+  return null;
+}
+
+export function resolveReaderAnchorFocusTarget(
+  targetEl: HTMLElement,
+  container?: ParentNode | null,
+): HTMLElement;
+export function resolveReaderAnchorFocusTarget(
+  targetEl: HTMLElement | null | undefined,
+  container?: ParentNode | null,
+): HTMLElement | null;
+export function resolveReaderAnchorFocusTarget(
+  targetEl: HTMLElement | null | undefined,
+  container?: ParentNode | null,
+): HTMLElement | null {
+  if (!targetEl) return null;
+
+  const withinContainer = (
+    candidate: Element | null,
+  ): candidate is HTMLElement => {
+    if (!candidate) return false;
+    if (!container || typeof (container as Node).contains !== 'function') {
+      return true;
+    }
+    return (container as Node).contains(candidate);
+  };
+
+  let focusEl: HTMLElement = targetEl;
+
+  if (isEmptyLinklessAnchor(targetEl)) {
+    const headingOrSummary =
+      typeof targetEl.closest === 'function'
+        ? targetEl.closest<HTMLElement>('h1, h2, h3, h4, h5, h6, summary')
+        : null;
+
+    if (headingOrSummary && withinContainer(headingOrSummary)) {
+      focusEl = headingOrSummary;
+    } else {
+      const visibleSibling = findVisibleNextSibling(targetEl);
+      if (visibleSibling && withinContainer(visibleSibling)) {
+        focusEl = visibleSibling;
+      } else {
+        const parent = targetEl.parentElement;
+        if (withinContainer(parent)) {
+          const parentNext =
+            parent !== container && !isVisibleFocusCandidate(parent)
+              ? findVisibleNextSibling(parent)
+              : null;
+          focusEl =
+            parentNext && withinContainer(parentNext) ? parentNext : parent;
+        }
+      }
+    }
+  }
+
+  if (
+    focusEl.tabIndex < 0 &&
+    !focusEl.hasAttribute('tabindex') &&
+    !hasNativeFocus(focusEl)
+  ) {
+    focusEl.setAttribute('tabindex', '-1');
+  }
+
+  return focusEl;
 }
 
 export type ReaderOutlineShortcutContext = {

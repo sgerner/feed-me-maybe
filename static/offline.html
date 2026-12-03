@@ -39,7 +39,7 @@
         gap: 0.75rem 1rem;
         margin-bottom: 1.5rem;
       }
-      a {
+      a[href] {
         color: #bae6fd;
       }
       nav a,
@@ -84,6 +84,13 @@
       button:hover {
         border-color: #93c5fd;
       }
+      [hidden] {
+        display: none !important;
+      }
+      :where(a, button, input, [tabindex]):focus-visible {
+        outline: 2px solid #7dd3fc;
+        outline-offset: 2px;
+      }
       #status {
         color: #cbd5e1;
       }
@@ -118,6 +125,9 @@
         background: #020617;
         border: 1px solid #334155;
       }
+      .article-body [id] {
+        scroll-margin-top: 1.5rem;
+      }
       .feed {
         margin: 0 0 0.5rem;
         color: #94a3b8;
@@ -146,7 +156,7 @@
         <a href="/saved">Saved</a>
         <a href="/digest">Briefing</a>
       </nav>
-      <h1 id="heading">Offline library</h1>
+      <h1 id="heading" tabindex="-1">Offline library</h1>
       <p id="status" role="status">
         Looking for cached stories on this device…
       </p>

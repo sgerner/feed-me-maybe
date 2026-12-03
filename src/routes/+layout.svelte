@@ -2,7 +2,13 @@
   import '../app.css';
   import { onMount, setContext, tick } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
-  import { renderContent } from '#lib/utils/format.ts';
+  import {
+    extractArticleHeadings,
+    extractSameDocumentFragment,
+    findReaderFragmentTarget,
+    renderContent,
+    resolveReaderAnchorFocusTarget,
+  } from '#lib/utils/format.ts';
   import { page } from '$app/state';
   import { navigating } from '$app/state';
   import {
@@ -16,7 +22,9 @@
   import { afterNavigate, goto, invalidate, refreshAll } from '$app/navigation';
   import PWABanner from '#lib/components/PWABanner.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
-  import FeedSubscriptionForm from '#lib/components/FeedSubscriptionForm.svelte';
+  import FeedSubscriptionForm, {
+    type FeedSubscriptionSuccessMeta,
+  } from '#lib/components/FeedSubscriptionForm.svelte';
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
   import ModalHeader from '#lib/components/ModalHeader.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
@@ -206,6 +214,72 @@
     }
   }
 
+  function openClosedCachedDetailsAncestors(startEl: Element | null): void {
+    let ancestor = startEl?.parentElement ?? null;
+    while (ancestor && ancestor !== cachedReader) {
+      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
+        ancestor.open = true;
+      }
+      ancestor = ancestor.parentElement;
+    }
+  }
+
+  function handleCachedReaderClick(event: MouseEvent): void {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    const target = event.target instanceof Element ? event.target : null;
+    const anchor = target?.closest('a');
+    if (!anchor || !cachedReader) return;
+
+    const rawHref = anchor.getAttribute('href')?.trim();
+    const rawFragment = extractSameDocumentFragment(
+      rawHref,
+      cachedArticle?.url,
+    );
+    if (rawFragment === null) {
+      return;
+    }
+
+    event.preventDefault();
+    if (!rawFragment) return;
+
+    let targetEl = findReaderFragmentTarget(cachedReader, rawFragment);
+    if (!targetEl) {
+      extractArticleHeadings(cachedReader);
+      targetEl = findReaderFragmentTarget(cachedReader, rawFragment);
+    }
+    if (!targetEl) return;
+
+    openClosedCachedDetailsAncestors(targetEl);
+    const focusEl = resolveReaderAnchorFocusTarget(targetEl, cachedReader);
+    if (focusEl !== targetEl) {
+      openClosedCachedDetailsAncestors(focusEl);
+    }
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
+    const dialogRect = cachedReader.getBoundingClientRect();
+    const focusRect = focusEl.getBoundingClientRect();
+    const stickyHeader = cachedReader.querySelector<HTMLElement>('form');
+    const stickyOffset = (stickyHeader?.offsetHeight ?? 48) + 12;
+    const nextTop = Math.max(
+      0,
+      cachedReader.scrollTop + (focusRect.top - dialogRect.top) - stickyOffset,
+    );
+    cachedReader.scrollTo({ top: nextTop, behavior });
+    focusEl.focus({ preventScroll: true });
+  }
+
   function openAddFeedModal() {
     addFeedPreviouslyFocused =
       isMobileViewport && sidebarOpen
@@ -327,10 +401,21 @@
     };
   });
 
-  async function handleFeedSubscribed() {
-    showAddFeedModal = false;
-    addToast('Feed added successfully', 'success');
-    // Refresh the page to show the new feed in the sidebar
+  async function handleFeedSubscribed(
+    _feed: Record<string, unknown>,
+    meta?: FeedSubscriptionSuccessMeta,
+  ) {
+    const addedCount = Math.max(1, meta?.feeds?.length ?? 1);
+    if (!meta?.addAnother) {
+      showAddFeedModal = false;
+    }
+    addToast(
+      addedCount > 1
+        ? `${addedCount} feeds added successfully`
+        : 'Feed added successfully',
+      'success',
+    );
+    // Refresh the page to show the new feed(s) in the sidebar
     await refreshAll();
   }
 
@@ -1551,6 +1636,7 @@
       bind:this={cachedReader}
       aria-labelledby="offline-article-title"
       class="fixed inset-0 m-auto max-h-[90dvh] w-[min(45rem,calc(100%-2rem))] overflow-auto rounded-md bg-surface-900 p-5 text-surface-100 backdrop:bg-black/70 md:p-8"
+      onclick={handleCachedReaderClick}
       onclose={() => (cachedArticle = null)}
     >
       <form
@@ -1695,7 +1781,7 @@
       <!-- Toast container -->
       <div
         class="app-toasts fixed right-5 z-50 flex max-h-[50dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto md:bottom-5 {isArticleView
-          ? 'bottom-[calc(var(--fmm-reader-bar-height)+0.75rem+env(safe-area-inset-bottom))]'
+          ? 'app-toasts-reader bottom-[calc(var(--fmm-reader-bar-height)+0.75rem+env(safe-area-inset-bottom))]'
           : 'bottom-[calc(var(--fmm-mobile-nav-height)+1.25rem+env(safe-area-inset-bottom))]'}"
         aria-live="polite"
         aria-atomic="false"
@@ -1735,6 +1821,7 @@
             categories={modalCategories}
             submitLabel="Add Feed"
             submittingLabel="Adding..."
+            allowAddAnother={true}
             onCancel={() => (showAddFeedModal = false)}
             onSuccess={handleFeedSubscribed}
           />

@@ -16,11 +16,144 @@
 
   const databaseName = 'feed-me-maybe-offline';
   const cacheVersion = 'v1';
+  const heading = document.getElementById('heading');
   const status = document.getElementById('status');
   const reconnect = document.getElementById('reconnect');
+
+  /**
+   * @param {Element | null | undefined} activeElement
+   * @returns {boolean}
+   */
+  function isBodyOrMissingFocus(activeElement) {
+    if (!activeElement || typeof activeElement !== 'object') return true;
+    if (
+      activeElement === document.body ||
+      activeElement === document.documentElement
+    ) {
+      return true;
+    }
+    if (activeElement.isConnected === false) return true;
+    if (
+      typeof document.contains === 'function' &&
+      !document.contains(activeElement)
+    ) {
+      return true;
+    }
+    if (typeof activeElement.tagName === 'string') {
+      const upper = activeElement.tagName.toUpperCase();
+      if (upper === 'BODY' || upper === 'HTML') return true;
+    }
+    return false;
+  }
+
+  /**
+   * @param {Element | null | undefined} container
+   * @param {Element | null | undefined} [candidate]
+   * @returns {boolean}
+   */
+  function isNodeWithin(container, candidate) {
+    if (!container || !candidate) return false;
+    if (candidate === container) return true;
+    return (
+      typeof container.contains === 'function' &&
+      Boolean(container.contains(candidate))
+    );
+  }
+
+  /**
+   * @param {Element | null | undefined} origin
+   * @returns {boolean}
+   */
+  function isFocusWithin(origin) {
+    const active = document.activeElement;
+    if (isBodyOrMissingFocus(active)) return false;
+    return isNodeWithin(origin, active);
+  }
+
+  /**
+   * @param {Element | null | undefined} target
+   * @returns {boolean}
+   */
+  function focusElement(target) {
+    if (!(target instanceof HTMLElement)) return false;
+    if (target.isConnected === false || target.hidden) return false;
+    if ('disabled' in target && Boolean(target.disabled)) return false;
+    target.focus({ preventScroll: true });
+    return true;
+  }
+
+  /**
+   * @param {Element | null | undefined} origin
+   */
+  function createFocusGuard(origin) {
+    const hadFocus = isFocusWithin(origin);
+    return {
+      hadFocus,
+      shouldRestore() {
+        if (!hadFocus) return false;
+        const active = document.activeElement;
+        if (isBodyOrMissingFocus(active)) return true;
+        return isFocusWithin(origin);
+      },
+      /**
+       * @param {ReadonlyArray<Element | null | undefined>} targets
+       * @returns {boolean}
+       */
+      restore(targets) {
+        if (!this.shouldRestore()) return false;
+        for (const target of targets) {
+          if (focusElement(target)) {
+            return true;
+          }
+        }
+        return false;
+      },
+    };
+  }
+
+  /**
+   * @param {Element | null | undefined} active
+   * @param {Element | null | undefined} boundary
+   * @returns {string | null}
+   */
+  function findActionName(active, boundary) {
+    /** @type {Element | null} */
+    let current = active instanceof Element ? active : null;
+    while (current && current !== boundary) {
+      const action = current.getAttribute('data-action');
+      if (action) return action;
+      current = current.parentElement;
+    }
+    return null;
+  }
+
+  /**
+   * @param {ParentNode} root
+   * @param {string} selector
+   * @param {string} attribute
+   * @param {string | null} value
+   * @returns {HTMLElement | null}
+   */
+  function findByAttribute(root, selector, attribute, value) {
+    if (!value) return null;
+    for (const element of root.querySelectorAll(selector)) {
+      if (
+        element instanceof HTMLElement &&
+        element.getAttribute(attribute) === value
+      ) {
+        return element;
+      }
+    }
+    return null;
+  }
+
   const updateConnection = () => {
-    if (reconnect) {
-      reconnect.hidden = !navigator.onLine;
+    if (!reconnect) return;
+    const shouldHide = !navigator.onLine;
+    const reconnectHadFocus = isFocusWithin(reconnect);
+    reconnect.hidden = shouldHide;
+    if (shouldHide && reconnectHadFocus) {
+      focusElement(heading);
     }
   };
   if (reconnect) {
@@ -138,10 +271,21 @@
   const SAFE_TAGS = new Set([
     'P',
     'BR',
+    'HR',
     'STRONG',
     'EM',
     'B',
     'I',
+    'SUP',
+    'SUB',
+    'SPAN',
+    'DIV',
+    'SECTION',
+    'DETAILS',
+    'SUMMARY',
+    'DL',
+    'DT',
+    'DD',
     'CODE',
     'PRE',
     'BLOCKQUOTE',
@@ -152,6 +296,8 @@
     'H2',
     'H3',
     'H4',
+    'H5',
+    'H6',
     'A',
     'IMG',
     'FIGURE',
@@ -163,6 +309,238 @@
     'TH',
     'TD',
   ]);
+
+  const USER_CONTENT_ID_PREFIX = 'user-content-';
+  const SAFE_ANCHOR_TOKEN_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]*$/u;
+  const MAX_ANCHOR_TOKEN_LENGTH = 200;
+  const MAX_RAW_ANCHOR_LENGTH = 2048;
+  const MAX_RAW_FRAGMENT_HREF_LENGTH = 2048;
+  const TRACKING_SEARCH_PARAM_RE = /^(?:utm_|fbclid$|gclid$|mc_cid$|mc_eid$)/i;
+
+  /**
+   * @param {string} value
+   * @returns {string}
+   */
+  function safeDecodeURIComponent(value) {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  }
+
+  /**
+   * @param {string} pathname
+   * @returns {string}
+   */
+  function normalizeComparablePathname(pathname) {
+    const withoutTrailingSlash = pathname.replace(/\/+$/, '');
+    if (!withoutTrailingSlash) return '/';
+    return withoutTrailingSlash
+      .split('/')
+      .map((segment) =>
+        segment
+          .split(/(%2f)/i)
+          .map((part) => {
+            if (/^%2f$/i.test(part)) return '%2F';
+            try {
+              return encodeURIComponent(decodeURIComponent(part));
+            } catch {
+              return part;
+            }
+          })
+          .join(''),
+      )
+      .join('/');
+  }
+
+  /**
+   * @param {string | null | undefined} raw
+   * @returns {string | null}
+   */
+  function normalizeUserContentId(raw) {
+    if (!raw || raw.length > MAX_RAW_ANCHOR_LENGTH) return null;
+    const trimmed = String(raw).trim();
+    const prefixLength = USER_CONTENT_ID_PREFIX.length;
+    let offset = 0;
+    while (
+      offset + prefixLength <= trimmed.length &&
+      trimmed.slice(offset, offset + prefixLength).toLowerCase() ===
+        USER_CONTENT_ID_PREFIX
+    ) {
+      offset += prefixLength;
+    }
+    const token = offset > 0 ? trimmed.slice(offset) : trimmed;
+    if (
+      !token ||
+      token.length > MAX_ANCHOR_TOKEN_LENGTH ||
+      !SAFE_ANCHOR_TOKEN_RE.test(token)
+    ) {
+      return null;
+    }
+    return USER_CONTENT_ID_PREFIX + token;
+  }
+
+  /**
+   * @param {URL} candidate
+   * @param {URL} reference
+   * @returns {boolean}
+   */
+  function urlsReferToSameDocument(candidate, reference) {
+    if (
+      (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') ||
+      (reference.protocol !== 'http:' && reference.protocol !== 'https:')
+    ) {
+      return false;
+    }
+    if (
+      candidate.hostname.toLowerCase().replace(/^www\./, '') !==
+        reference.hostname.toLowerCase().replace(/^www\./, '') ||
+      candidate.port !== reference.port
+    ) {
+      return false;
+    }
+    if (
+      normalizeComparablePathname(candidate.pathname) !==
+      normalizeComparablePathname(reference.pathname)
+    ) {
+      return false;
+    }
+
+    /**
+     * @param {string} search
+     */
+    const stripTracking = (search) => {
+      if (!search) return '';
+      const params = new URLSearchParams(search);
+      /** @type {Array<[string, string]>} */
+      const kept = [];
+      for (const [k, v] of params.entries()) {
+        if (!TRACKING_SEARCH_PARAM_RE.test(k)) kept.push([k, v]);
+      }
+      kept.sort(([a], [b]) => a.localeCompare(b));
+      return new URLSearchParams(kept).toString();
+    };
+    return stripTracking(candidate.search) === stripTracking(reference.search);
+  }
+
+  /**
+   * @param {string | null | undefined} rawHref
+   * @param {string | null | undefined} [baseUrl]
+   * @returns {string | null}
+   */
+  function extractSameDocumentFragment(rawHref, baseUrl) {
+    if (!rawHref) return null;
+    const rawStr = String(rawHref);
+    const hashPrefixMatch = /^\s*#/.exec(rawStr);
+    if (hashPrefixMatch) {
+      const fragmentStart = hashPrefixMatch[0].length;
+      if (rawStr.length - fragmentStart > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+        return '';
+      }
+      return rawStr.slice(fragmentStart).trim();
+    }
+    const trimmedStart = rawStr.trimStart();
+    if (/^(?:mailto|tel|javascript|data|blob|about):/i.test(trimmedStart)) {
+      return null;
+    }
+    if (!baseUrl) return null;
+    const hashIndex = rawStr.indexOf('#');
+    if (hashIndex === -1 || hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+      return null;
+    }
+    try {
+      const base = new URL(baseUrl);
+      if (base.protocol !== 'http:' && base.protocol !== 'https:') {
+        return null;
+      }
+      if (rawStr.length - hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+        const resolvedPrefix = new URL(rawStr.slice(0, hashIndex).trim(), base);
+        if (urlsReferToSameDocument(resolvedPrefix, base)) {
+          return '';
+        }
+        return null;
+      }
+      const trimmed = rawStr.trim();
+      const resolved = new URL(trimmed, base);
+      if (urlsReferToSameDocument(resolved, base)) {
+        const trimmedHashIndex = trimmed.indexOf('#');
+        return (
+          resolved.hash
+            ? resolved.hash.slice(1)
+            : trimmed.slice(trimmedHashIndex + 1)
+        ).trim();
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  /**
+   * @param {string | null | undefined} rawHref
+   * @param {string | null | undefined} [baseUrl]
+   * @returns {string | null}
+   */
+  function normalizeFragmentHref(rawHref, baseUrl) {
+    const rawFragment = extractSameDocumentFragment(rawHref, baseUrl);
+    if (!rawFragment || rawFragment.length > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+      return null;
+    }
+    const decoded = safeDecodeURIComponent(rawFragment);
+    const normalizedId = normalizeUserContentId(decoded);
+    return normalizedId ? '#' + normalizedId : null;
+  }
+
+  /**
+   * @param {string | null | undefined} text
+   * @returns {string}
+   */
+  function slugifyHeadingText(text) {
+    const slug = String(text || '')
+      .toLowerCase()
+      .trim()
+      .replace(/['’]/g, '')
+      .replace(/[^\p{L}\p{N}]+/gu, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 80)
+      .replace(/-+$/g, '');
+    return slug || 'section';
+  }
+
+  /**
+   * @param {HTMLElement} container
+   */
+  function assignOfflineHeadingIds(container) {
+    const headings = Array.from(container.querySelectorAll('h1, h2, h3, h4'));
+    if (!headings.length) return;
+    /** @type {Set<Element>} */
+    const headingSet = new Set(headings);
+    /** @type {Set<string>} */
+    const usedIds = new Set();
+    for (const el of container.querySelectorAll('[id]')) {
+      if (headingSet.has(el)) continue;
+      const existing = normalizeUserContentId(el.getAttribute('id'));
+      if (existing) usedIds.add(existing);
+    }
+    for (const el of headings) {
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      const existing = normalizeUserContentId(el.getAttribute('id'));
+      const baseId =
+        existing ||
+        normalizeUserContentId(slugifyHeadingText(text)) ||
+        USER_CONTENT_ID_PREFIX + 'section';
+      let finalId = baseId;
+      if (usedIds.has(finalId)) {
+        let suffix = 2;
+        while (usedIds.has(baseId + '-' + suffix)) suffix += 1;
+        finalId = baseId + '-' + suffix;
+      }
+      usedIds.add(finalId);
+      el.setAttribute('id', finalId);
+    }
+  }
 
   /**
    * @param {string | null | undefined} raw
@@ -204,11 +582,29 @@
     const container = SAFE_TAGS.has(tag)
       ? document.createElement(tag.toLowerCase())
       : document.createDocumentFragment();
+    if (container instanceof HTMLElement) {
+      const rawId =
+        node.getAttribute('id') ||
+        (tag === 'A' ? node.getAttribute('name') : null);
+      const safeId = normalizeUserContentId(rawId);
+      if (safeId) {
+        container.setAttribute('id', safeId);
+      }
+    }
     if (tag === 'A' && container instanceof HTMLElement) {
-      const safeHref = resolveSafeUrl(node.getAttribute('href'), baseUrl);
-      if (safeHref) {
-        container.setAttribute('href', safeHref);
-        container.setAttribute('rel', 'noopener noreferrer');
+      const rawHref = node.getAttribute('href');
+      if (extractSameDocumentFragment(rawHref, baseUrl) !== null) {
+        const safeFragment = normalizeFragmentHref(rawHref, baseUrl);
+        if (safeFragment) {
+          container.setAttribute('href', safeFragment);
+        }
+      } else {
+        const safeHref = resolveSafeUrl(rawHref, baseUrl);
+        if (safeHref) {
+          container.setAttribute('href', safeHref);
+          container.setAttribute('target', '_blank');
+          container.setAttribute('rel', 'noopener noreferrer');
+        }
       }
     } else if (tag === 'IMG' && container instanceof HTMLElement) {
       const safeSrc = resolveSafeUrl(
@@ -247,11 +643,16 @@
       container.append(p);
       return;
     }
-    const parsed = new DOMParser().parseFromString(source, 'text/html');
-    for (const child of parsed.body.childNodes) {
+    const parsed = new DOMParser().parseFromString(
+      `<!doctype html><html><body>${source}</body></html>`,
+      'text/html',
+    );
+    const root = parsed.body || parsed;
+    for (const child of root.childNodes) {
       const clean = sanitizeDomNode(child, baseUrl);
       if (clean) container.append(clean);
     }
+    assignOfflineHeadingIds(container);
     if (!container.textContent?.trim() && !container.querySelector('img')) {
       container.textContent =
         readableText(source) || 'This article has no cached text.';
@@ -283,6 +684,15 @@
       article.thumbs_down = false;
     }
     article.updatedAt = Date.now();
+  }
+
+  /**
+   * @param {string} prefix
+   * @returns {string}
+   */
+  function createId(prefix) {
+    const uuid = globalThis.crypto?.randomUUID?.();
+    return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
   }
 
   /**
@@ -331,11 +741,10 @@
               ...existing.map((item) => Number(item.sequence) || 0),
             ) + 1;
           const now = Date.now();
-          const rand = Math.random().toString(36).slice(2);
           /** @type {OfflineMutation} */
           const mutation = {
-            id: `offline-mutation-${now}-${rand}`,
-            idempotencyKey: `offline-idempotency-${now}-${rand}`,
+            id: createId('offline-mutation'),
+            idempotencyKey: createId('offline-idempotency'),
             scope,
             articleId: article.id,
             type,
@@ -375,6 +784,7 @@
 
     const readBtn = document.createElement('button');
     readBtn.type = 'button';
+    readBtn.setAttribute('data-action', 'read');
     readBtn.textContent = article.read ? 'Mark unread' : 'Mark read';
     readBtn.addEventListener('click', () => {
       const nextType = article.read ? 'unread' : 'read';
@@ -388,6 +798,7 @@
 
     const saveBtn = document.createElement('button');
     saveBtn.type = 'button';
+    saveBtn.setAttribute('data-action', 'save');
     saveBtn.textContent = article.saved ? 'Unsave' : 'Save';
     saveBtn.addEventListener('click', () => {
       const nextType = article.saved ? 'unsave' : 'save';
@@ -401,6 +812,7 @@
 
     const hideBtn = document.createElement('button');
     hideBtn.type = 'button';
+    hideBtn.setAttribute('data-action', 'hide');
     const isHidden = Boolean(article.hidden || article.thumbs_down);
     hideBtn.textContent = isHidden ? 'Restore' : 'Hide';
     hideBtn.addEventListener('click', () => {
@@ -418,7 +830,6 @@
   }
 
   const path = window.location.pathname;
-  const heading = document.getElementById('heading');
   const results = document.getElementById('results');
   const searchLabel = document.getElementById('search-label');
   const queryElement = document.getElementById('query');
@@ -475,15 +886,35 @@
    */
   function renderArticles(articles, database, scope, rerender) {
     if (!results) return;
+    const guard = createFocusGuard(results);
+    const active = guard.hadFocus ? document.activeElement : null;
+    const previousCards = guard.hadFocus
+      ? Array.from(results.querySelectorAll('article'))
+      : [];
+    const previousIndex = active
+      ? previousCards.findIndex((card) => isNodeWithin(card, active))
+      : -1;
+    const focusedCard =
+      previousIndex >= 0 ? previousCards[previousIndex] : null;
+    const focusedArticleId = focusedCard
+      ? focusedCard.getAttribute('data-article-id')
+      : null;
+    const focusedAction = active ? findActionName(active, results) : null;
+
     results.replaceChildren();
     if (!articles.length) {
       const empty = document.createElement('p');
+      empty.tabIndex = -1;
       empty.textContent = 'No cached stories in this view.';
       results.append(empty);
+      guard.restore([empty, heading]);
       return;
     }
+    /** @type {HTMLElement[]} */
+    const renderedCards = [];
     for (const article of articles) {
       const card = document.createElement('article');
+      card.setAttribute('data-article-id', article.id);
       const title = document.createElement('h2');
       title.append(makeArticleLink(article));
       card.append(title);
@@ -500,16 +931,204 @@
       card.append(excerpt);
       card.append(createActionBar(database, scope, article, rerender));
       results.append(card);
+      renderedCards.push(card);
     }
+
+    if (guard.shouldRestore()) {
+      const keptCard = findByAttribute(
+        results,
+        'article',
+        'data-article-id',
+        focusedArticleId,
+      );
+      if (keptCard) {
+        const matchingButton = findByAttribute(
+          keptCard,
+          'button',
+          'data-action',
+          focusedAction,
+        );
+        guard.restore([matchingButton, keptCard.querySelector('a'), heading]);
+      } else {
+        const neighborIndex =
+          previousIndex >= 0
+            ? Math.min(previousIndex, renderedCards.length - 1)
+            : 0;
+        const neighborCard = renderedCards[neighborIndex] || null;
+        guard.restore([
+          neighborCard ? neighborCard.querySelector('a') : null,
+          heading,
+        ]);
+      }
+    }
+  }
+
+  /**
+   * @param {Element} el
+   * @returns {boolean}
+   */
+  function isEmptyLinklessAnchor(el) {
+    if (el.tagName.toLowerCase() !== 'a') return false;
+    if (el.hasAttribute('href') && Boolean(el.getAttribute('href')?.trim())) {
+      return false;
+    }
+    if ((el.textContent || '').trim().length > 0) return false;
+    if (el.querySelector('img, picture')) return false;
+    return true;
+  }
+
+  /**
+   * @param {Element} el
+   * @returns {boolean}
+   */
+  function hasNativeFocus(el) {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'a') return Boolean(el.getAttribute('href')?.trim());
+    if (tag === 'summary') return true;
+    if (
+      tag === 'button' ||
+      tag === 'input' ||
+      tag === 'select' ||
+      tag === 'textarea'
+    ) {
+      if (el.hasAttribute('disabled')) return false;
+      if (
+        tag === 'input' &&
+        el.getAttribute('type')?.toLowerCase() === 'hidden'
+      ) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * @param {HTMLElement} targetEl
+   * @param {HTMLElement} container
+   * @returns {HTMLElement}
+   */
+  function resolveOfflineFocusTarget(targetEl, container) {
+    /** @type {HTMLElement} */
+    let focusEl = targetEl;
+    if (isEmptyLinklessAnchor(targetEl)) {
+      const headingOrSummary = targetEl.closest(
+        'h1, h2, h3, h4, h5, h6, summary',
+      );
+      if (
+        headingOrSummary instanceof HTMLElement &&
+        container.contains(headingOrSummary)
+      ) {
+        focusEl = headingOrSummary;
+      } else {
+        let sibling = targetEl.nextElementSibling;
+        while (sibling) {
+          if (
+            sibling instanceof HTMLElement &&
+            sibling.tagName.toLowerCase() !== 'br' &&
+            !sibling.hasAttribute('hidden') &&
+            sibling.getAttribute('aria-hidden') !== 'true' &&
+            !isEmptyLinklessAnchor(sibling)
+          ) {
+            focusEl = sibling;
+            break;
+          }
+          sibling = sibling.nextElementSibling;
+        }
+        if (
+          focusEl === targetEl &&
+          targetEl.parentElement instanceof HTMLElement &&
+          container.contains(targetEl.parentElement)
+        ) {
+          focusEl = targetEl.parentElement;
+        }
+      }
+    }
+    if (
+      focusEl.tabIndex < 0 &&
+      !focusEl.hasAttribute('tabindex') &&
+      !hasNativeFocus(focusEl)
+    ) {
+      focusEl.setAttribute('tabindex', '-1');
+    }
+    return focusEl;
+  }
+
+  /**
+   * @param {HTMLElement} container
+   * @param {string | null | undefined} rawHref
+   * @param {string | null | undefined} baseUrl
+   * @param {boolean} smooth
+   * @returns {boolean}
+   */
+  function scrollOfflineAnchor(container, rawHref, baseUrl, smooth) {
+    const rawFragment = extractSameDocumentFragment(rawHref, baseUrl);
+    if (!rawFragment || rawFragment.length > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+      return false;
+    }
+    const decoded = safeDecodeURIComponent(rawFragment);
+    /** @type {string[]} */
+    const candidateIds = [];
+    const directId = normalizeUserContentId(decoded);
+    if (directId) candidateIds.push(directId);
+    const lowerId = normalizeUserContentId(decoded.toLowerCase());
+    if (lowerId && !candidateIds.includes(lowerId)) candidateIds.push(lowerId);
+    const slugId = normalizeUserContentId(slugifyHeadingText(decoded));
+    if (slugId && !candidateIds.includes(slugId)) candidateIds.push(slugId);
+
+    /** @type {HTMLElement | null} */
+    let target = null;
+    for (const targetId of candidateIds) {
+      const found = findByAttribute(container, '[id]', 'id', targetId);
+      if (found) {
+        target = found;
+        break;
+      }
+    }
+    if (!target) return false;
+
+    /**
+     * @param {Element | null} startEl
+     */
+    const openDetails = (startEl) => {
+      let ancestor = startEl ? startEl.parentElement : null;
+      while (ancestor && ancestor !== container) {
+        if (ancestor.tagName === 'DETAILS' && !ancestor.hasAttribute('open')) {
+          ancestor.setAttribute('open', '');
+        }
+        ancestor = ancestor.parentElement;
+      }
+    };
+    openDetails(target);
+    const focusEl = resolveOfflineFocusTarget(target, container);
+    if (focusEl !== target) {
+      openDetails(focusEl);
+    }
+
+    const prefersReduced = Boolean(
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+    );
+    focusEl.scrollIntoView({
+      behavior: smooth && !prefersReduced ? 'smooth' : 'auto',
+      block: 'start',
+    });
+    focusEl.focus({ preventScroll: true });
+    return true;
   }
 
   /**
    * @param {CachedArticle[]} articles
    * @param {IDBDatabase} database
    * @param {string | null} scope
+   * @param {boolean} [autoRead]
    */
-  function renderReader(articles, database, scope) {
+  function renderReader(articles, database, scope, autoRead = true) {
     if (!results) return;
+    const guard = createFocusGuard(results);
+    const active = guard.hadFocus ? document.activeElement : null;
+    const focusedAction = active ? findActionName(active, results) : null;
+
     results.replaceChildren();
     const id = decodeURIComponent(path.slice('/articles/'.length));
     const article = articles.find((item) => item.id === id);
@@ -517,12 +1136,16 @@
       if (status) {
         status.textContent = 'This article is unavailable offline.';
       }
+      guard.restore([heading]);
       return;
     }
     if (heading) {
       heading.textContent = article.title || 'Untitled story';
     }
-    if (!article.read) {
+    if (autoRead && !article.read) {
+      if (scope) {
+        article.read = true;
+      }
       queueOfflineAction(database, scope, article, 'read').catch(
         () => undefined,
       );
@@ -530,11 +1153,39 @@
     const body = document.createElement('div');
     body.className = 'article-body';
     renderRichBody(body, article.content || article.summary, article.url);
-    const rerenderReader = () => renderReader(articles, database, scope);
-    results.append(
-      body,
-      createActionBar(database, scope, article, rerenderReader),
+    body.addEventListener('click', (event) => {
+      if (
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      ) {
+        return;
+      }
+      const target = event.target instanceof Element ? event.target : null;
+      const anchor = target ? target.closest('a') : null;
+      if (!anchor) return;
+      const href = anchor.getAttribute('href') || '';
+      if (extractSameDocumentFragment(href, article.url) !== null) {
+        event.preventDefault();
+        scrollOfflineAnchor(body, href, article.url, true);
+      }
+    });
+    const rerenderReader = () => renderReader(articles, database, scope, false);
+    const actionBar = createActionBar(database, scope, article, rerenderReader);
+    results.append(body, actionBar);
+    const matchingButton = findByAttribute(
+      actionBar,
+      'button',
+      'data-action',
+      focusedAction,
     );
+    const restoredFocus = guard.restore([matchingButton, heading]);
+    if (!restoredFocus && window.location.hash) {
+      scrollOfflineAnchor(body, window.location.hash, article.url, false);
+    }
   }
 
   /**

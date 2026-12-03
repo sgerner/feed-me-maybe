@@ -7,10 +7,13 @@ import {
   MAX_OPEN_TAG_DEPTH,
   countUserContentIds,
   extractArticleHeadings,
+  extractSameDocumentFragment,
+  findReaderFragmentTarget,
   formatContent,
   normalizeFragmentHref,
   normalizeUserContentId,
   renderContent,
+  resolveReaderAnchorFocusTarget,
   restoresUserContentIds,
   sanitizeHtml,
   shouldToggleReaderOutline,
@@ -434,6 +437,30 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     expect(css).toMatch(/\.prose-glass \[id\]\s*\{[^}]*scroll-margin-top:/s);
   });
 
+  it('omits dead classes and shadowed declarations while keeping mobile border-color in app.css', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+
+    expect(css).not.toContain('.glass-header');
+    expect(css).not.toContain('.hero-image');
+    expect(css).not.toContain('.step-dot');
+    expect(css).not.toContain('background-image: none');
+
+    expect(css).toMatch(/^\.glass-card\s*\{\s*background-color:/m);
+    expect(css).toMatch(/^\.glass-sidebar\s*\{\s*background-color:/m);
+    expect(css).toMatch(/^\.stat-card\s*\{\s*background-color:/m);
+
+    expect(css).toMatch(
+      /@media \(pointer: coarse\), \(max-width: 1024px\)\s*\{[\s\S]*?\.glass-card,\s*\.glass-sidebar\s*\{\s*background:\s*color-mix\(in oklch, var\(--color-surface-950\) 94%, transparent\);\s*border-color:\s*color-mix\(\s*in oklch,\s*var\(--color-primary-500\) 16%,\s*var\(--color-surface-100\) 6%\s*\);\s*\}/,
+    );
+
+    const aiSettingsSource = readFileSync(
+      resolve(process.cwd(), 'src/routes/settings/ai/+page.svelte'),
+      'utf8',
+    );
+    expect(aiSettingsSource).not.toContain('<style>');
+    expect(aiSettingsSource).not.toContain('rgba(var(--color-primary-500)');
+  });
+
   it('extracts h1-h4 headings, assigns missing user-content- IDs, and deduplicates repeated slugs', () => {
     const { document } = parseHTML(
       '<div id="article"><h2>Overview</h2><h3>   </h3><h3 id="user-content-architecture">Architecture</h3><h2>Overview</h2><h4>Deep Dive!</h4><h5>Ignored h5</h5><p id="user-content-deep-dive-2">Existing anchor</p><h4>Deep Dive!</h4></div>',
@@ -524,5 +551,239 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
         baseContext,
       ),
     ).toBe(false);
+  });
+
+  it('preserves native Tab order on focusable anchor targets while making headings and list items focusable', () => {
+    const { document } = parseHTML(
+      '<article id="reader"><p><a id="user-content-fnref1" href="#user-content-fn1">[1]</a></p><details><summary id="user-content-summary">Details</summary><pre id="user-content-code" tabindex="0"><code>const x = 1;</code></pre></details><button id="user-content-fig" type="button">Figure</button><h2 id="user-content-intro">Introduction</h2><ol><li id="user-content-fn1">Footnote <a href="#user-content-fnref1">↩</a></li></ol></article>',
+    );
+    const reader = document.getElementById('reader')!;
+    const linkTarget = document.getElementById('user-content-fnref1')!;
+    const summaryTarget = document.getElementById('user-content-summary')!;
+    const preTarget = document.getElementById('user-content-code')!;
+    const buttonTarget = document.getElementById('user-content-fig')!;
+    const headingTarget = document.getElementById('user-content-intro')!;
+    const listItemTarget = document.getElementById('user-content-fn1')!;
+
+    expect(resolveReaderAnchorFocusTarget(linkTarget, reader)).toBe(linkTarget);
+    expect(linkTarget.hasAttribute('tabindex')).toBe(false);
+
+    expect(resolveReaderAnchorFocusTarget(summaryTarget, reader)).toBe(
+      summaryTarget,
+    );
+    expect(summaryTarget.hasAttribute('tabindex')).toBe(false);
+
+    expect(resolveReaderAnchorFocusTarget(preTarget, reader)).toBe(preTarget);
+    expect(preTarget.getAttribute('tabindex')).toBe('0');
+
+    expect(resolveReaderAnchorFocusTarget(buttonTarget, reader)).toBe(
+      buttonTarget,
+    );
+    expect(buttonTarget.hasAttribute('tabindex')).toBe(false);
+
+    expect(resolveReaderAnchorFocusTarget(headingTarget, reader)).toBe(
+      headingTarget,
+    );
+    expect(headingTarget.getAttribute('tabindex')).toBe('-1');
+
+    expect(resolveReaderAnchorFocusTarget(listItemTarget, reader)).toBe(
+      listItemTarget,
+    );
+    expect(listItemTarget.getAttribute('tabindex')).toBe('-1');
+  });
+
+  it('sanitizes legacy <a name> anchors without target="_blank" and resolves empty anchors to visible targets', () => {
+    const sanitized = sanitizeHtml(
+      '<p>Claim<a name="fnref1"></a><a href="#fn1">[1]</a></p><h2><a name="inside-heading"></a>Inside Heading</h2><a name="before-heading"></a><h3>Sibling Heading</h3><details><summary><a name="inside-summary"></a>More info</summary><p><a name="parent-block"></a>Standalone paragraph body.</p></details><ol><li><a name="fn1"></a>Source details <a href="#fnref1">↩</a></li></ol>',
+    );
+
+    expect(sanitized).toContain('<a id="user-content-fnref1"></a>');
+    expect(sanitized).toContain('<a id="user-content-inside-heading"></a>');
+    expect(sanitized).toContain('<a id="user-content-before-heading"></a>');
+    expect(sanitized).toContain('<a id="user-content-inside-summary"></a>');
+    expect(sanitized).toContain('<a id="user-content-parent-block"></a>');
+    expect(sanitized).toContain('<a id="user-content-fn1"></a>');
+    expect(sanitized).not.toContain('target="_blank"');
+    expect(sanitized).not.toContain('rel="noopener noreferrer"');
+
+    const { document } = parseHTML(
+      `<article id="reader">${sanitized}</article>`,
+    );
+    const reader = document.getElementById('reader')!;
+
+    const fnRefResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-fnref1'),
+      reader,
+    );
+    expect(fnRefResolved?.tagName).toBe('A');
+    expect(fnRefResolved?.getAttribute('href')).toBe('#user-content-fn1');
+    expect(fnRefResolved?.hasAttribute('tabindex')).toBe(false);
+
+    const fnBackResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-fn1'),
+      reader,
+    );
+    expect(fnBackResolved?.tagName).toBe('A');
+    expect(fnBackResolved?.getAttribute('href')).toBe('#user-content-fnref1');
+    expect(fnBackResolved?.hasAttribute('tabindex')).toBe(false);
+
+    const insideHeadingResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-inside-heading'),
+      reader,
+    );
+    expect(insideHeadingResolved?.tagName).toBe('H2');
+    expect(insideHeadingResolved?.getAttribute('tabindex')).toBe('-1');
+
+    const beforeHeadingResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-before-heading'),
+      reader,
+    );
+    expect(beforeHeadingResolved?.tagName).toBe('H3');
+    expect(beforeHeadingResolved?.getAttribute('tabindex')).toBe('-1');
+
+    const summaryResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-inside-summary'),
+      reader,
+    );
+    expect(summaryResolved?.tagName).toBe('SUMMARY');
+    expect(summaryResolved?.hasAttribute('tabindex')).toBe(false);
+
+    const parentBlockResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-parent-block'),
+      reader,
+    );
+    expect(parentBlockResolved?.tagName).toBe('P');
+    expect(parentBlockResolved?.getAttribute('tabindex')).toBe('-1');
+  });
+
+  it('normalizes same-article canonical, relative, protocol/UTM-variant, and archive-mirror fragment links once during sanitization', () => {
+    const baseUrl =
+      'https://www.publisher.example.com/essays/deep-dive/?utm_source=rss';
+    const archiveUrl = 'https://archive.is/AbCdEf/';
+
+    expect(extractSameDocumentFragment('#fn:1', baseUrl)).toBe('fn:1');
+    expect(
+      extractSameDocumentFragment(
+        'http://publisher.example.com/essays/deep-dive#fn%3A2',
+        baseUrl,
+      ),
+    ).toBe('fn%3A2');
+    expect(
+      normalizeFragmentHref(
+        'http://publisher.example.com/essays/deep-dive#fn%3A2',
+        baseUrl,
+      ),
+    ).toBe('#user-content-fn:2');
+    expect(
+      extractSameDocumentFragment(
+        'https://archive.is/AbCdEf#fn-4',
+        baseUrl,
+        archiveUrl,
+      ),
+    ).toBe('fn-4');
+    expect(
+      extractSameDocumentFragment('/AbCdEf#fn-4', baseUrl, archiveUrl),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/essays/other#fn:1',
+        baseUrl,
+        archiveUrl,
+      ),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/essays/deep-dive?page=2#fn:1',
+        baseUrl,
+        archiveUrl,
+      ),
+    ).toBeNull();
+
+    // Preserve encoded path delimiters (%2F / %2f) without equating them to '/' or '%252F'.
+    const encodedSlashBase = 'https://publisher.example.com/posts/2026%2F04';
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/posts/2026%2f04/#fn1',
+        encodedSlashBase,
+      ),
+    ).toBe('fn1');
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/posts/2026/04#fn1',
+        encodedSlashBase,
+      ),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/posts/2026%252F04#fn1',
+        encodedSlashBase,
+      ),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/posts/slug%2F#fn1',
+        'https://publisher.example.com/posts/slug/',
+      ),
+    ).toBeNull();
+    expect(
+      extractSameDocumentFragment(
+        'https://publisher.example.com/posts/caf%c3%a9#fn1',
+        'https://publisher.example.com/posts/café',
+      ),
+    ).toBe('fn1');
+
+    expect(
+      normalizeFragmentHref(
+        'https://publisher.example.com/essays/deep-dive#fn2',
+        baseUrl,
+      ),
+    ).toBe('#user-content-fn2');
+    expect(
+      normalizeFragmentHref(
+        'https://archive.is/AbCdEf#fn3',
+        baseUrl,
+        archiveUrl,
+      ),
+    ).toBe('#user-content-fn3');
+
+    const html = renderContent(
+      `<p>See <sup id="fnref:1"><a href="https://publisher.example.com/essays/deep-dive#fn:1">[1]</a></sup>, <a href="/essays/deep-dive#fn2">[2]</a>, <a href="https://archive.is/AbCdEf#fn3">[3]</a>, <a href="/essays/other#fn2">other post</a>, <a href="/essays/deep-dive?page=2#fn2">page 2</a>, and <a href="https://publisher.example.com/essays/deep-dive/">self</a>.</p><ol><li id="fn:1">First <a href="http://publisher.example.com/essays/deep-dive/#fnref%3A1">↩</a></li><li id="fn2">Second</li><li id="fn3">Third</li></ol>`,
+      baseUrl,
+      archiveUrl,
+    );
+
+    expect(html).toContain('<a href="#user-content-fn:1">[1]</a>');
+    expect(html).toContain('<a href="#user-content-fn2">[2]</a>');
+    expect(html).toContain('<a href="#user-content-fn3">[3]</a>');
+    expect(html).toContain('<a href="#user-content-fnref:1">↩</a>');
+    expect(html).toContain(
+      '<a href="https://www.publisher.example.com/essays/other#fn2" target="_blank" rel="noopener noreferrer">other post</a>',
+    );
+    expect(html).toContain(
+      '<a href="https://www.publisher.example.com/essays/deep-dive?page=2#fn2" target="_blank" rel="noopener noreferrer">page 2</a>',
+    );
+    expect(html).toContain(
+      '<a href="https://publisher.example.com/essays/deep-dive/" target="_blank" rel="noopener noreferrer">self</a>',
+    );
+
+    const md = formatContent(
+      'See [fn2](/essays/deep-dive#fn2), [archive fn3](https://archive.is/AbCdEf#fn3), and [other](/essays/other#fn2).',
+      baseUrl,
+      archiveUrl,
+    );
+    expect(md).toContain('<a href="#user-content-fn2">fn2</a>');
+    expect(md).toContain('<a href="#user-content-fn3">archive fn3</a>');
+    expect(md).toContain(
+      '<a href="https://www.publisher.example.com/essays/other#fn2" target="_blank" rel="noopener noreferrer">other</a>',
+    );
+
+    const { document } = parseHTML(`<div id="reader">${html}</div>`);
+    const reader = document.getElementById('reader')!;
+    expect(findReaderFragmentTarget(reader, 'fn:1')?.id).toBe(
+      'user-content-fn:1',
+    );
+    expect(findReaderFragmentTarget(reader, 'fnref%3A1')?.id).toBe(
+      'user-content-fnref:1',
+    );
   });
 });

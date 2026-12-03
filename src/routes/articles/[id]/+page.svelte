@@ -1,286 +1,7 @@
-<script module lang="ts">
-  import {
-    normalizeUserContentId,
-    slugifyHeadingText,
-    type ReaderHeading,
-  } from '#lib/utils/format.ts';
-
-  const TRACKING_SEARCH_PARAM_RE =
-    /^(?:utm_|fbclid$|gclid$|mc_cid$|mc_eid$|ref$|rss$|feed$|source$)/i;
-
-  export function escapeReaderCssIdent(value: string): string {
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-      return CSS.escape(value);
-    }
-    return value.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-  }
-
-  export function normalizeHeadingComparisonText(
-    value: string | null | undefined,
-  ): string {
-    return (value ?? '')
-      .replace(/['’‘]/g, "'")
-      .replace(/[“”]/g, '"')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .toLowerCase();
-  }
-
-  function isInsideBlockquote(
-    element: Element | null,
-    boundary: ParentNode,
-  ): boolean {
-    let node: Element | null = element;
-    while (node && node !== boundary) {
-      if (node.tagName.toLowerCase() === 'blockquote') {
-        return true;
-      }
-      node = node.parentElement;
-    }
-    return false;
-  }
-
-  export function filterReaderOutlineHeadings(
-    container: ParentNode | null | undefined,
-    headings: readonly ReaderHeading[],
-    articleTitle: string | null | undefined,
-  ): ReaderHeading[] {
-    if (!container || headings.length === 0) return [];
-    const normalizedTitle = normalizeHeadingComparisonText(articleTitle);
-    const filtered: ReaderHeading[] = [];
-    let seenLeadingHeading = false;
-
-    for (const heading of headings) {
-      const el = container.querySelector<HTMLElement>(
-        `#${escapeReaderCssIdent(heading.id)}`,
-      );
-      if (isInsideBlockquote(el, container)) {
-        continue;
-      }
-      if (!seenLeadingHeading) {
-        if (
-          heading.level === 1 &&
-          normalizedTitle.length > 0 &&
-          normalizeHeadingComparisonText(heading.text) === normalizedTitle
-        ) {
-          continue;
-        }
-        seenLeadingHeading = true;
-      }
-      filtered.push(heading);
-    }
-
-    return filtered;
-  }
-
-  function safeDecodeURIComponent(value: string): string {
-    try {
-      return decodeURIComponent(value);
-    } catch {
-      return value;
-    }
-  }
-
-  function normalizeComparablePathname(pathname: string): string {
-    const decoded = safeDecodeURIComponent(pathname);
-    return decoded.replace(/\/+$/, '') || '/';
-  }
-
-  function normalizeComparableHostname(hostname: string): string {
-    return hostname.toLowerCase().replace(/^www\./, '');
-  }
-
-  function stripTrackingSearchParams(search: string): string {
-    if (!search) return '';
-    const params = new URLSearchParams(search);
-    const kept: Array<[string, string]> = [];
-    for (const [key, val] of params.entries()) {
-      if (!TRACKING_SEARCH_PARAM_RE.test(key)) {
-        kept.push([key, val]);
-      }
-    }
-    kept.sort(([a], [b]) => a.localeCompare(b));
-    return new URLSearchParams(kept).toString();
-  }
-
-  function urlsReferToSameDocument(candidate: URL, reference: URL): boolean {
-    if (
-      (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') ||
-      (reference.protocol !== 'http:' && reference.protocol !== 'https:')
-    ) {
-      return false;
-    }
-    if (
-      normalizeComparableHostname(candidate.hostname) !==
-        normalizeComparableHostname(reference.hostname) ||
-      candidate.port !== reference.port
-    ) {
-      return false;
-    }
-    if (
-      normalizeComparablePathname(candidate.pathname) !==
-      normalizeComparablePathname(reference.pathname)
-    ) {
-      return false;
-    }
-    return (
-      stripTrackingSearchParams(candidate.search) ===
-      stripTrackingSearchParams(reference.search)
-    );
-  }
-
-  export type SameArticleFragmentMatch = {
-    isSameArticle: true;
-    fragment: string | null;
-  };
-
-  export function resolveSameArticleFragment(
-    rawHref: string | null | undefined,
-    articleUrl: string | null | undefined,
-    archiveUrl?: string | null,
-  ): SameArticleFragmentMatch | null {
-    const trimmed = rawHref?.trim();
-    if (!trimmed) return null;
-
-    if (trimmed.startsWith('#')) {
-      const fragment = trimmed.slice(1).trim();
-      return {
-        isSameArticle: true,
-        fragment: fragment ? safeDecodeURIComponent(fragment) : null,
-      };
-    }
-
-    if (/^(?:mailto|tel|javascript|data|blob|about):/i.test(trimmed)) {
-      return null;
-    }
-
-    const hashIndex = trimmed.indexOf('#');
-    if (hashIndex === -1) return null;
-    const rawFragment = trimmed.slice(hashIndex + 1).trim();
-    if (!rawFragment) return null;
-    const decodedFragment = safeDecodeURIComponent(rawFragment);
-
-    const candidateBases = [articleUrl, archiveUrl].filter(
-      (value): value is string => Boolean(value && value.trim()),
-    );
-    const isExplicitHttpUrl = /^(?:https?:)?\/\//i.test(trimmed);
-
-    for (let idx = 0; idx < candidateBases.length; idx++) {
-      const baseStr = candidateBases[idx];
-      if (idx > 0 && !isExplicitHttpUrl) continue;
-      try {
-        const base = new URL(baseStr);
-        const resolved = new URL(trimmed, base);
-        if (urlsReferToSameDocument(resolved, base)) {
-          return { isSameArticle: true, fragment: decodedFragment };
-        }
-      } catch {
-        // Ignore malformed URLs and continue checking remaining bases.
-      }
-    }
-
-    return null;
-  }
-
-  export function stripSameArticleNewTabAttrs(
-    root: ParentNode | null | undefined,
-    articleUrl: string | null | undefined,
-    archiveUrl?: string | null,
-  ): void {
-    if (!root) return;
-    const anchors = root.querySelectorAll<HTMLAnchorElement>(
-      '.prose-glass a[href]',
-    );
-    for (const anchor of Array.from(anchors)) {
-      const rawHref = anchor.getAttribute('href');
-      if (resolveSameArticleFragment(rawHref, articleUrl, archiveUrl)) {
-        anchor.removeAttribute('target');
-        anchor.removeAttribute('rel');
-      }
-    }
-  }
-
-  export function findReaderFragmentTarget(
-    container: ParentNode | null | undefined,
-    rawFragment: string | null | undefined,
-  ): HTMLElement | null {
-    if (!container || !rawFragment) return null;
-    const decoded = safeDecodeURIComponent(rawFragment.trim());
-    if (!decoded) return null;
-
-    const candidates: string[] = [];
-    const directId = normalizeUserContentId(decoded);
-    if (directId) candidates.push(directId);
-
-    const slugId = normalizeUserContentId(slugifyHeadingText(decoded));
-    if (slugId && !candidates.includes(slugId)) {
-      candidates.push(slugId);
-    }
-
-    for (const candidateId of candidates) {
-      const target = container.querySelector<HTMLElement>(
-        `#${escapeReaderCssIdent(candidateId)}`,
-      );
-      if (target) return target;
-    }
-
-    return null;
-  }
-
-  export type ActiveOutlineHeadingInput = {
-    headings: readonly ReaderHeading[];
-    container: ParentNode | null | undefined;
-    mainTop: number;
-    mainBottom: number;
-    scrollTop: number;
-    maxScrollTop: number;
-    lockedHeadingId?: string;
-  };
-
-  export function computeActiveOutlineHeadingId({
-    headings,
-    container,
-    mainTop,
-    mainBottom,
-    scrollTop,
-    maxScrollTop,
-    lockedHeadingId,
-  }: ActiveOutlineHeadingInput): string {
-    if (!container || headings.length < 2) return '';
-    if (
-      lockedHeadingId &&
-      headings.some((heading) => heading.id === lockedHeadingId)
-    ) {
-      return lockedHeadingId;
-    }
-
-    const threshold = mainTop + 96;
-    const atBottom = maxScrollTop > 0 && scrollTop >= maxScrollTop - 2;
-    let current = headings[0]?.id ?? '';
-
-    for (const heading of headings) {
-      const el = container.querySelector<HTMLElement>(
-        `#${escapeReaderCssIdent(heading.id)}`,
-      );
-      if (!el) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.top <= threshold) {
-        current = heading.id;
-      } else if (atBottom && rect.top < mainBottom && rect.bottom > mainTop) {
-        current = heading.id;
-      } else {
-        break;
-      }
-    }
-
-    return current;
-  }
-</script>
-
 <script lang="ts">
   import { fade, fly } from 'svelte/transition';
   import { getContext, onMount, tick, untrack } from 'svelte';
-  import { goto, refreshAll } from '$app/navigation';
+  import { beforeNavigate, goto, refreshAll } from '$app/navigation';
   import {
     closeDisclosureMenu,
     disclosureMenu,
@@ -314,11 +35,23 @@
   import {
     countUserContentIds,
     extractArticleHeadings,
+    extractSameDocumentFragment,
+    findReaderFragmentTarget,
     formatContent,
     renderContent,
+    resolveReaderAnchorFocusTarget,
     shouldToggleReaderOutline,
     stripHtmlToText,
+    type ReaderHeading,
   } from '#lib/utils/format.ts';
+  import {
+    computeActiveHeadingId,
+    createReadingProgressCache,
+    createScrollFrameCoalescer,
+    filterReaderOutlineHeadings,
+    resolveHeadingElements,
+    type CachedHeadingEntry,
+  } from '#lib/client/reader-scroll.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
@@ -331,12 +64,14 @@
   import { cacheArticles, getCachedArticles } from '#lib/offline/index.ts';
   import { page } from '$app/state';
   import RedditComments from '#lib/components/RedditComments.svelte';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
     applyQueuePageResponse,
     buildQueueNextPageRequest,
     buildReaderArticleHref,
     extractSameOriginReferrer,
     getPaginationAttemptKey,
+    isSavedStreamOrigin,
     parseStoredReaderQueue,
     queueCanLoadMore,
     READER_QUEUE_STORAGE_KEY,
@@ -391,12 +126,16 @@
   );
 
   // Reactive interaction state
-  let liked = $state(false);
-  let disliked = $state(false);
-  let saved = $state(false);
-  let hidden = $state(false);
-  let explicitlyHidden = $state(false);
-  let read = $state(false);
+  let liked = $state(untrack(() => Boolean(article.thumbs_up)));
+  let disliked = $state(
+    untrack(() => Boolean(article.thumbs_down || article.rejected)),
+  );
+  let saved = $state(untrack(() => Boolean(article.saved)));
+  let hidden = $state(untrack(() => Boolean(article.hidden)));
+  let explicitlyHidden = $state(
+    untrack(() => Boolean(article.explicitly_hidden)),
+  );
+  let read = $state(untrack(() => Boolean(article.read)));
   let pendingAction = $state<InteractionType | null>(null);
   let iframeLoading = $state(true);
   let lightboxOpen = $state(false);
@@ -408,6 +147,7 @@
   let lightboxPreviouslyFocused: HTMLElement | null = null;
   let readerMoreOpen = $state(false);
   let readerMoreSummaryEl = $state<HTMLElement | null>(null);
+  let readerMoreActionsEl = $state<HTMLDivElement | null>(null);
   let readingProgress = $state(0);
   let fetchedContent = $state<string | null>(null);
   let fetchingContent = $state(false);
@@ -416,22 +156,29 @@
   let showSummaryInstead = $state(false);
   let heroImageBroken = $state(false);
   let outlineHeadings = $state<ReaderHeading[]>([]);
+  let cachedHeadingElements: CachedHeadingEntry[] = [];
   let outlineOpen = $state(false);
   let outlineNavEl = $state<HTMLElement | null>(null);
+  let readerOutlineButton = $state<HTMLButtonElement | null>(null);
+  let readerOutlineList = $state<HTMLOListElement | null>(null);
   let activeHeadingId = $state('');
   type ReaderReturnSpot = {
     scrollTop: number;
     proseOffsetTop: number | null;
+    triggerEl: HTMLElement | null;
   };
   let returnSpot = $state<ReaderReturnSpot | null>(null);
-  let pauseProgressWrites = false;
-  let pauseProgressReason: 'footnote' | 'outline' | null = null;
+  let mainScrollEl: HTMLElement | null = null;
   let lockedOutlineHeadingId = '';
   let outlineScrollSettleTimer: ReturnType<typeof setTimeout> | null = null;
   let outlineScrollMaxTimer: ReturnType<typeof setTimeout> | null = null;
-  let returnScrollSettleTimer: ReturnType<typeof setTimeout> | null = null;
-  let returnScrollMaxTimer: ReturnType<typeof setTimeout> | null = null;
-  let resumingProgressAfterScroll = false;
+  let programmaticScroll = false;
+  let programmaticScrollMode: ScrollBehavior = 'auto';
+  let programmaticScrollTarget: number | null = null;
+  let programmaticScrollSettleTimer: ReturnType<typeof setTimeout> | null =
+    null;
+  let programmaticScrollMaxTimer: ReturnType<typeof setTimeout> | null = null;
+  let programmaticScrollCleanup: (() => void) | null = null;
   let loadFullTextController: AbortController | null = null;
   let activeArticleId = '';
   let restoringScroll = false;
@@ -507,6 +254,9 @@
     validatedFrom ??
       (readerIndex >= 0 ? validateStreamOrigin(readerQueue?.source) : null),
   );
+  const isSavedQueue = $derived(
+    isSavedStreamOrigin(readerQueue?.source ?? preservedFrom),
+  );
   const articleContent = $derived(fetchedContent ?? article.content);
 
   const canToggleSummaryAndFullText = $derived.by(() => {
@@ -534,90 +284,138 @@
   let activeSpeechElement: HTMLElement | null = null;
   let lastSpeechContentSignature = '';
 
-  const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
-  const MAX_READING_PROGRESS_ENTRIES = 200;
-
-  type SavedReadingProgress = {
-    ratio: number;
-    scrollTop: number;
-    updatedAt: number;
-  };
-
-  function readProgressMap(): Record<string, SavedReadingProgress> {
-    try {
-      const raw = localStorage.getItem(READING_PROGRESS_STORAGE_KEY);
-      if (!raw) return {};
-      const parsed = JSON.parse(raw) as unknown;
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, SavedReadingProgress>)
-        : {};
-    } catch {
-      return {};
-    }
-  }
+  const readingProgressCache = createReadingProgressCache();
 
   function saveArticleScrollProgress(
     targetArticleId: string,
     scrollTop: number,
     maxScroll: number,
   ): void {
-    if (!targetArticleId || restoringScroll || pauseProgressWrites) return;
-    try {
-      const map = readProgressMap();
-      if (scrollTop <= 0 && !map[targetArticleId]) return;
-      map[targetArticleId] = {
-        ratio:
-          maxScroll > 0 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0,
-        scrollTop: Math.max(0, Math.round(scrollTop)),
-        updatedAt: Date.now(),
-      };
-      const entries = Object.entries(map);
-      if (entries.length > MAX_READING_PROGRESS_ENTRIES) {
-        entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
-        const trimmed = Object.fromEntries(
-          entries.slice(0, MAX_READING_PROGRESS_ENTRIES),
-        );
-        localStorage.setItem(
-          READING_PROGRESS_STORAGE_KEY,
-          JSON.stringify(trimmed),
-        );
-      } else {
-        localStorage.setItem(READING_PROGRESS_STORAGE_KEY, JSON.stringify(map));
-      }
-    } catch {
-      // Storage quota or privacy mode must not break scrolling.
-    }
+    readingProgressCache.record(targetArticleId, scrollTop, maxScroll, {
+      restoringScroll,
+      paused: programmaticScroll || returnSpot !== null,
+    });
   }
+
+  function updateProgress(): void {
+    const main =
+      mainScrollEl ??
+      (typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('#main-content, main')
+        : null);
+    if (!main || restoringScroll) return;
+    const currentArticleId = activeArticleId || article.id;
+    const max = Math.max(0, main.scrollHeight - main.clientHeight);
+    readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
+
+    if (programmaticScroll) {
+      const atTarget =
+        programmaticScrollTarget !== null &&
+        Math.abs(main.scrollTop - programmaticScrollTarget) <= 2;
+      if (programmaticScrollMode === 'auto') {
+        clearProgrammaticScroll();
+        if (!atTarget) {
+          saveArticleScrollProgress(currentArticleId, main.scrollTop, max);
+        }
+      } else if (atTarget) {
+        clearProgrammaticScroll();
+      } else {
+        bumpProgrammaticScrollSettleTimer();
+      }
+    } else {
+      saveArticleScrollProgress(currentArticleId, main.scrollTop, max);
+    }
+
+    bumpOutlineLockSettleTimer();
+    syncActiveHeading(main);
+  }
+
+  const scrollCoalescer = createScrollFrameCoalescer(updateProgress, {
+    isRestoringScroll: () => restoringScroll,
+  });
+
+  beforeNavigate(() => {
+    scrollCoalescer.cancel();
+    readingProgressCache.flush();
+  });
 
   async function restoreArticleScrollProgress(
     targetArticleId: string,
   ): Promise<void> {
     if (typeof document === 'undefined') return;
     restoringScroll = true;
+    scrollCoalescer.cancel();
     await tick();
-    const main = document.querySelector<HTMLElement>('#main-content, main');
+    if (isReaderMode && articleContentEl) {
+      syncReaderHeadingsFromDom();
+      await tick();
+    }
+    const main =
+      mainScrollEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
     if (!main) {
       restoringScroll = false;
       return;
     }
     main.scrollLeft = 0;
-    const savedProgress = readProgressMap()[targetArticleId];
-    const max = Math.max(0, main.scrollHeight - main.clientHeight);
-    if (
-      savedProgress &&
-      (savedProgress.scrollTop > 0 || savedProgress.ratio > 0)
-    ) {
-      const targetTop =
-        max > 0 && savedProgress.ratio > 0
-          ? Math.round(savedProgress.ratio * max)
-          : savedProgress.scrollTop;
-      main.scrollTop = Math.max(0, Math.min(max || targetTop, targetTop));
+    const rawHash = typeof window !== 'undefined' ? window.location.hash : '';
+    const hashFragment = rawHash ? extractSameDocumentFragment(rawHash) : null;
+    const scrolledToHash = Boolean(
+      hashFragment &&
+      scrollToReaderAnchor(hashFragment, {
+        behavior: 'auto',
+        recordReturn: false,
+      }),
+    );
+    if (scrolledToHash) {
+      const savedProgress = readingProgressCache.get(targetArticleId);
+      if (savedProgress && savedProgress.scrollTop > 0 && !returnSpot) {
+        const max = Math.max(0, main.scrollHeight - main.clientHeight);
+        const savedTop =
+          max > 0 && savedProgress.ratio > 0
+            ? Math.round(savedProgress.ratio * max)
+            : savedProgress.scrollTop;
+        const clampedSavedTop = Math.max(
+          0,
+          Math.min(max || savedTop, savedTop),
+        );
+        if (Math.abs(main.scrollTop - clampedSavedTop) > 120) {
+          returnSpot = {
+            scrollTop: clampedSavedTop,
+            proseOffsetTop: getProseOffsetInMain(main),
+            triggerEl: null,
+          };
+        }
+      }
     } else {
-      main.scrollTop = 0;
+      const savedProgress = readingProgressCache.get(targetArticleId);
+      const max = Math.max(0, main.scrollHeight - main.clientHeight);
+      let nextTop = 0;
+      if (
+        savedProgress &&
+        (savedProgress.scrollTop > 0 || savedProgress.ratio > 0)
+      ) {
+        const targetTop =
+          max > 0 && savedProgress.ratio > 0
+            ? Math.round(savedProgress.ratio * max)
+            : savedProgress.scrollTop;
+        nextTop = Math.max(0, Math.min(max || targetTop, targetTop));
+      }
+      const previousScrollTop = main.scrollTop;
+      main.scrollTop = nextTop;
+      if (Math.abs(main.scrollTop - previousScrollTop) > 1) {
+        beginProgrammaticScroll(
+          'auto',
+          main.scrollTop,
+          main,
+          previousScrollTop,
+        );
+      }
     }
     const updatedMax = Math.max(0, main.scrollHeight - main.clientHeight);
     readingProgress =
       updatedMax > 0 ? Math.round((main.scrollTop / updatedMax) * 100) : 0;
+    syncActiveHeading(main);
     restoringScroll = false;
   }
 
@@ -712,6 +510,10 @@
 
     if (activeArticleId !== nextArticleId) {
       const hadPreviousArticle = activeArticleId !== '';
+      scrollCoalescer.cancel();
+      if (hadPreviousArticle) {
+        readingProgressCache.flush();
+      }
       activeArticleId = nextArticleId;
       loadFullTextController?.abort();
       loadFullTextController = null;
@@ -721,14 +523,13 @@
       fullTextConfirmed = false;
       showSummaryInstead = false;
       heroImageBroken = false;
+      cachedHeadingElements = [];
       outlineHeadings = [];
       outlineOpen = false;
       activeHeadingId = '';
       returnSpot = null;
-      pauseProgressWrites = false;
-      pauseProgressReason = null;
       clearOutlineHeadingLock();
-      clearReturnScrollSettleTimer();
+      clearProgrammaticScroll();
       readerMoreOpen = false;
       lightboxOpen = false;
       lightboxIndex = 0;
@@ -757,7 +558,13 @@
     ),
   );
   const renderedArticleContent = $derived(
-    activeBodyContent ? renderContent(activeBodyContent, article.url) : '',
+    activeBodyContent
+      ? renderContent(
+          activeBodyContent,
+          article.url,
+          article.archive_url ?? undefined,
+        )
+      : '',
   );
   const articleImages = $derived(
     extractArticleImages({
@@ -869,30 +676,49 @@
       // Reader controls remain useful when storage is unavailable.
     }
 
-    const main = document.querySelector<HTMLElement>('#main-content, main');
+    mainScrollEl = document.querySelector<HTMLElement>('#main-content, main');
     void restoreArticleScrollProgress(article.id);
-
-    const updateProgress = () => {
-      if (!main) return;
-      const max = Math.max(0, main.scrollHeight - main.clientHeight);
-      readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
-      saveArticleScrollProgress(article.id, main.scrollTop, max);
-      bumpOutlineLockSettleTimer();
-      bumpReturnScrollSettleTimer();
-      syncActiveHeading(main);
-    };
 
     const handleUserScrollInput = () => {
       if (lockedOutlineHeadingId) {
         clearOutlineHeadingLock();
       }
+      if (programmaticScroll) {
+        clearProgrammaticScroll();
+      }
     };
 
-    main?.addEventListener('scroll', updateProgress, { passive: true });
-    main?.addEventListener('wheel', handleUserScrollInput, { passive: true });
-    main?.addEventListener('touchmove', handleUserScrollInput, {
+    const handlePageHide = () => {
+      scrollCoalescer.cancel();
+      readingProgressCache.flush();
+    };
+
+    const handleHashChange = () => {
+      const fragment = extractSameDocumentFragment(window.location.hash);
+      if (!fragment) return;
+      scrollToReaderAnchor(fragment, {
+        behavior: 'auto',
+        recordReturn: false,
+      });
+    };
+
+    const handleMainScroll = () => {
+      bumpProgrammaticScrollSettleTimer();
+      bumpOutlineLockSettleTimer();
+      scrollCoalescer.onScroll();
+    };
+
+    mainScrollEl?.addEventListener('scroll', handleMainScroll, {
       passive: true,
     });
+    mainScrollEl?.addEventListener('wheel', handleUserScrollInput, {
+      passive: true,
+    });
+    mainScrollEl?.addEventListener('touchmove', handleUserScrollInput, {
+      passive: true,
+    });
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('hashchange', handleHashChange);
 
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onCloseMenu: (menu) => {
@@ -925,14 +751,49 @@
 
     return () => {
       unregisterShortcuts?.();
-      main?.removeEventListener('scroll', updateProgress);
-      main?.removeEventListener('wheel', handleUserScrollInput);
-      main?.removeEventListener('touchmove', handleUserScrollInput);
+      mainScrollEl?.removeEventListener('scroll', handleMainScroll);
+      mainScrollEl?.removeEventListener('wheel', handleUserScrollInput);
+      mainScrollEl?.removeEventListener('touchmove', handleUserScrollInput);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('hashchange', handleHashChange);
+      scrollCoalescer.cancel();
+      readingProgressCache.dispose();
       clearOutlineHeadingLock();
-      clearReturnScrollSettleTimer();
+      clearProgrammaticScroll();
+      document.documentElement.style.removeProperty('--fmm-reader-more-offset');
+      mainScrollEl = null;
       loadFullTextController?.abort();
       loadFullTextController = null;
       stopSpeech();
+    };
+  });
+
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    const menuOpen = readerMoreOpen;
+    const menuEl = readerMoreActionsEl;
+    if (!menuOpen || !menuEl) {
+      document.documentElement.style.removeProperty('--fmm-reader-more-offset');
+      return;
+    }
+    const syncMenuOffset = () => {
+      const height = menuEl.offsetHeight;
+      if (height > 0) {
+        document.documentElement.style.setProperty(
+          '--fmm-reader-more-offset',
+          `${height + 8}px`,
+        );
+      }
+    };
+    syncMenuOffset();
+    const observer =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(syncMenuOffset)
+        : null;
+    observer?.observe(menuEl);
+    return () => {
+      observer?.disconnect();
+      document.documentElement.style.removeProperty('--fmm-reader-more-offset');
     };
   });
 
@@ -1478,49 +1339,77 @@
     }, 1200);
   }
 
-  function clearReturnScrollSettleTimer(): void {
-    resumingProgressAfterScroll = false;
-    if (returnScrollSettleTimer !== null) {
-      clearTimeout(returnScrollSettleTimer);
-      returnScrollSettleTimer = null;
+  function clearProgrammaticScroll(): void {
+    programmaticScroll = false;
+    programmaticScrollTarget = null;
+    if (programmaticScrollSettleTimer !== null) {
+      clearTimeout(programmaticScrollSettleTimer);
+      programmaticScrollSettleTimer = null;
     }
-    if (returnScrollMaxTimer !== null) {
-      clearTimeout(returnScrollMaxTimer);
-      returnScrollMaxTimer = null;
+    if (programmaticScrollMaxTimer !== null) {
+      clearTimeout(programmaticScrollMaxTimer);
+      programmaticScrollMaxTimer = null;
+    }
+    if (programmaticScrollCleanup) {
+      const cleanup = programmaticScrollCleanup;
+      programmaticScrollCleanup = null;
+      cleanup();
     }
   }
 
-  function finishResumeProgressWrites(): void {
-    clearReturnScrollSettleTimer();
-    pauseProgressWrites = false;
-    pauseProgressReason = null;
-  }
-
-  function bumpReturnScrollSettleTimer(): void {
-    if (!resumingProgressAfterScroll) return;
-    if (returnScrollSettleTimer !== null) {
-      clearTimeout(returnScrollSettleTimer);
+  function bumpProgrammaticScrollSettleTimer(): void {
+    if (!programmaticScroll || programmaticScrollMode === 'auto') return;
+    if (programmaticScrollSettleTimer !== null) {
+      clearTimeout(programmaticScrollSettleTimer);
     }
-    returnScrollSettleTimer = setTimeout(() => {
-      finishResumeProgressWrites();
-    }, 160);
+    programmaticScrollSettleTimer = setTimeout(() => {
+      clearProgrammaticScroll();
+    }, 300);
   }
 
-  function scheduleResumeProgressWrites(behavior: ScrollBehavior): void {
-    clearReturnScrollSettleTimer();
-    if (behavior === 'auto') {
-      returnScrollSettleTimer = setTimeout(() => {
-        finishResumeProgressWrites();
-      }, 60);
+  function beginProgrammaticScroll(
+    behavior: ScrollBehavior,
+    targetTop: number | null,
+    mainEl: HTMLElement | null,
+    previousTop?: number,
+  ): void {
+    clearProgrammaticScroll();
+    const baselineTop = previousTop ?? (mainEl ? mainEl.scrollTop : null);
+    if (
+      behavior === 'auto' &&
+      baselineTop !== null &&
+      targetTop !== null &&
+      Math.abs(baselineTop - targetTop) <= 1
+    ) {
       return;
     }
-    resumingProgressAfterScroll = true;
-    returnScrollSettleTimer = setTimeout(() => {
-      finishResumeProgressWrites();
-    }, 220);
-    returnScrollMaxTimer = setTimeout(() => {
-      finishResumeProgressWrites();
-    }, 1600);
+    programmaticScroll = true;
+    programmaticScrollMode = behavior;
+    programmaticScrollTarget = targetTop;
+
+    if (behavior === 'auto') {
+      programmaticScrollSettleTimer = setTimeout(() => {
+        clearProgrammaticScroll();
+      }, 80);
+      return;
+    }
+
+    if (mainEl && typeof mainEl.addEventListener === 'function') {
+      const onScrollEnd = () => {
+        clearProgrammaticScroll();
+      };
+      mainEl.addEventListener('scrollend', onScrollEnd, { once: true });
+      programmaticScrollCleanup = () => {
+        mainEl.removeEventListener('scrollend', onScrollEnd);
+      };
+    }
+
+    programmaticScrollSettleTimer = setTimeout(() => {
+      clearProgrammaticScroll();
+    }, 300);
+    programmaticScrollMaxTimer = setTimeout(() => {
+      clearProgrammaticScroll();
+    }, 2000);
   }
 
   function getReaderScrollBehavior(): ScrollBehavior {
@@ -1542,10 +1431,14 @@
     return main.scrollTop + (proseRect.top - mainRect.top);
   }
 
-  function captureReaderReturnSpot(main: HTMLElement | null): ReaderReturnSpot {
+  function captureReaderReturnSpot(
+    main: HTMLElement | null,
+    triggerEl: HTMLElement | null = null,
+  ): ReaderReturnSpot {
     return {
       scrollTop: Math.max(0, Math.round(main?.scrollTop ?? 0)),
       proseOffsetTop: getProseOffsetInMain(main),
+      triggerEl,
     };
   }
 
@@ -1574,10 +1467,22 @@
     top: number,
     behavior: ScrollBehavior,
   ): void {
-    if (typeof main.scrollTo === 'function') {
-      main.scrollTo({ top, behavior });
-    } else {
+    if (behavior === 'auto' || typeof main.scrollTo !== 'function') {
+      const previousScrollTop = main.scrollTop;
       main.scrollTop = top;
+      if (Math.abs(main.scrollTop - previousScrollTop) > 1) {
+        beginProgrammaticScroll(
+          'auto',
+          main.scrollTop,
+          main,
+          previousScrollTop,
+        );
+      } else {
+        clearProgrammaticScroll();
+      }
+    } else {
+      beginProgrammaticScroll(behavior, top, main);
+      main.scrollTo({ top, behavior });
     }
   }
 
@@ -1585,29 +1490,34 @@
     const spot = returnSpot;
     if (!spot) return;
     returnSpot = null;
-    const main = document.querySelector<HTMLElement>('#main-content, main');
+    const main =
+      mainScrollEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
     const behavior = getReaderScrollBehavior();
     if (main) {
       const targetTop = computeReturnTargetTop(main, spot);
-      pauseProgressWrites = true;
       scrollMainTo(main, targetTop, behavior);
-      scheduleResumeProgressWrites(behavior);
-    } else {
-      pauseProgressWrites = false;
-      pauseProgressReason = null;
+      if (behavior === 'auto') {
+        const max = Math.max(0, main.scrollHeight - main.clientHeight);
+        readingProgress =
+          max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
+        syncActiveHeading(main);
+      }
+    }
+    if (spot.triggerEl?.isConnected) {
+      spot.triggerEl.focus({ preventScroll: true });
     }
   }
 
   function dismissReturnSpot(): void {
-    clearReturnScrollSettleTimer();
     returnSpot = null;
-    pauseProgressWrites = false;
-    pauseProgressReason = null;
   }
 
   async function toggleOutline(): Promise<void> {
     if (!hasOutline) return;
-    const main = document.querySelector<HTMLElement>('#main-content, main');
+    const main =
+      mainScrollEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
     const navEl = outlineNavEl;
 
     if (!outlineOpen) {
@@ -1619,12 +1529,14 @@
 
       if (isOffScreenAbove && main) {
         if (!returnSpot) {
-          returnSpot = captureReaderReturnSpot(main);
-        }
-        clearReturnScrollSettleTimer();
-        pauseProgressWrites = true;
-        if (!pauseProgressReason) {
-          pauseProgressReason = 'outline';
+          const activeEl =
+            typeof document !== 'undefined' &&
+            document.activeElement instanceof HTMLElement &&
+            document.activeElement !== document.body &&
+            document.activeElement !== main
+              ? document.activeElement
+              : null;
+          returnSpot = captureReaderReturnSpot(main, activeEl);
         }
         outlineOpen = true;
         await tick();
@@ -1642,6 +1554,14 @@
 
       outlineOpen = true;
       return;
+    }
+
+    if (
+      typeof document !== 'undefined' &&
+      document.activeElement &&
+      readerOutlineList?.contains(document.activeElement)
+    ) {
+      readerOutlineButton?.focus({ preventScroll: true });
     }
 
     const beforeScrollTop = main?.scrollTop ?? 0;
@@ -1662,11 +1582,12 @@
       const heightDelta = afterHeight - beforeHeight;
       const afterProseTop =
         articleContentEl?.getBoundingClientRect().top ?? null;
+      let nextScrollTop = main.scrollTop;
 
       if (beforeProseTop !== null && afterProseTop !== null) {
         const remainingProseShift = afterProseTop - beforeProseTop;
         if (Math.abs(remainingProseShift) >= 0.5) {
-          main.scrollTop = Math.max(
+          nextScrollTop = Math.max(
             0,
             Math.round(main.scrollTop + remainingProseShift),
           );
@@ -1676,7 +1597,7 @@
           beforeProseTop === 0 &&
           afterProseTop === 0
         ) {
-          main.scrollTop = Math.max(
+          nextScrollTop = Math.max(
             0,
             Math.round(beforeScrollTop + heightDelta),
           );
@@ -1685,155 +1606,229 @@
         const browserAppliedDelta = main.scrollTop - beforeScrollTop;
         const remainingDelta = heightDelta - browserAppliedDelta;
         if (Math.abs(remainingDelta) >= 0.5) {
-          main.scrollTop = Math.max(
+          nextScrollTop = Math.max(
             0,
             Math.round(main.scrollTop + remainingDelta),
           );
         }
       }
 
+      if (nextScrollTop !== main.scrollTop) {
+        scrollMainTo(main, nextScrollTop, 'auto');
+      }
       const max = Math.max(0, main.scrollHeight - main.clientHeight);
       readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
+      readingProgressCache.record(
+        activeArticleId || article.id,
+        main.scrollTop,
+        max,
+        {
+          restoringScroll,
+          paused: returnSpot !== null,
+        },
+      );
+      syncActiveHeading(main);
     }
+  }
+
+  async function jumpToReaderOutline(): Promise<void> {
+    if (!hasOutline) return;
+    const main =
+      mainScrollEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
+    const preJumpSpot =
+      main && !returnSpot
+        ? captureReaderReturnSpot(main, readerMoreSummaryEl)
+        : null;
+    closeReaderMore({ focusSummary: false });
+
+    if (!outlineOpen) {
+      outlineOpen = true;
+      await tick();
+    }
+
+    const outlineListEl =
+      readerOutlineList ?? document.getElementById('reader-outline-list');
+    if (!outlineListEl) return;
+
+    const behavior = getReaderScrollBehavior();
+    if (main) {
+      const mainRect = main.getBoundingClientRect();
+      const targetEl = outlineListEl.closest('nav') ?? outlineListEl;
+      const targetRect = targetEl.getBoundingClientRect();
+      const nextTop = Math.max(
+        0,
+        main.scrollTop + (targetRect.top - mainRect.top) - 16,
+      );
+      if (preJumpSpot && Math.abs(nextTop - preJumpSpot.scrollTop) > 16) {
+        returnSpot = preJumpSpot;
+      }
+      scrollMainTo(main, nextTop, behavior);
+    } else {
+      beginProgrammaticScroll(behavior, null, null);
+      outlineListEl.scrollIntoView({ behavior, block: 'start' });
+    }
+
+    const firstLink = outlineListEl.querySelector<HTMLElement>('a[href]');
+    firstLink?.focus({ preventScroll: true });
+  }
+
+  function syncReaderHeadingsFromDom(): ReaderHeading[] {
+    if (!isReaderMode || !articleContentEl) {
+      cachedHeadingElements = [];
+      outlineHeadings = [];
+      activeHeadingId = '';
+      return [];
+    }
+    const extracted = extractArticleHeadings(articleContentEl);
+    const headings = filterReaderOutlineHeadings(
+      articleContentEl,
+      extracted,
+      article.title,
+    );
+    cachedHeadingElements = resolveHeadingElements(articleContentEl, headings);
+    outlineHeadings = headings;
+    return headings;
   }
 
   function syncActiveHeading(
     mainEl?: HTMLElement | null,
-    headings: readonly ReaderHeading[] = outlineHeadings,
+    cachedHeadings: readonly CachedHeadingEntry[] = cachedHeadingElements,
   ): void {
-    if (!isReaderMode || headings.length < 2 || !articleContentEl) {
-      activeHeadingId = '';
-      return;
-    }
     const main =
-      mainEl ?? document.querySelector<HTMLElement>('#main-content, main');
-    const mainRect = main?.getBoundingClientRect();
+      mainEl ??
+      mainScrollEl ??
+      (typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('#main-content, main')
+        : null);
     const maxScrollTop = main
       ? Math.max(0, main.scrollHeight - main.clientHeight)
       : 0;
-    activeHeadingId = computeActiveOutlineHeadingId({
-      headings,
-      container: articleContentEl,
-      mainTop: mainRect?.top ?? 0,
-      mainBottom:
-        mainRect?.bottom ??
-        (typeof window !== 'undefined' ? window.innerHeight : 800),
+    activeHeadingId = computeActiveHeadingId({
+      isReaderMode,
+      articleContentEl,
+      mainEl: main,
+      cachedHeadings,
       scrollTop: main?.scrollTop ?? 0,
       maxScrollTop,
       lockedHeadingId: lockedOutlineHeadingId,
     });
   }
 
-  function computeTargetScrollTopInMain(
-    main: HTMLElement,
-    targetEl: HTMLElement,
-  ): number {
-    const mainRect = main.getBoundingClientRect();
-    const targetRect = targetEl.getBoundingClientRect();
-    const scrollMarginTop =
-      Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) || 40;
-    const maxScrollTop = Math.max(0, main.scrollHeight - main.clientHeight);
-    const unclamped = Math.max(
-      0,
-      main.scrollTop + (targetRect.top - mainRect.top) - scrollMarginTop,
-    );
-    return maxScrollTop > 0 ? Math.min(maxScrollTop, unclamped) : unclamped;
-  }
-
-  function scrollToReaderTargetElement(
-    targetEl: HTMLElement,
-    options?: { lockHeadingId?: string },
-  ): { behavior: ScrollBehavior; nextTop: number | null } {
-    let ancestor = targetEl.parentElement;
+  function openClosedDetailsAncestors(startEl: Element | null): void {
+    let ancestor = startEl?.parentElement ?? null;
     while (ancestor && ancestor !== readerArticleEl) {
       if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
         ancestor.open = true;
       }
       ancestor = ancestor.parentElement;
     }
+  }
 
-    const main = document.querySelector<HTMLElement>('#main-content, main');
-    const behavior = getReaderScrollBehavior();
-    let nextTop: number | null = null;
+  function computeTargetScrollTopInMain(
+    main: HTMLElement,
+    focusEl: HTMLElement,
+    targetEl: HTMLElement,
+  ): number {
+    const mainRect = main.getBoundingClientRect();
+    const focusRect = focusEl.getBoundingClientRect();
+    const scrollMarginTop =
+      Number.parseFloat(getComputedStyle(focusEl).scrollMarginTop) ||
+      Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) ||
+      40;
+    const maxScrollTop = Math.max(0, main.scrollHeight - main.clientHeight);
+    const unclamped = Math.max(
+      0,
+      main.scrollTop + (focusRect.top - mainRect.top) - scrollMarginTop,
+    );
+    return maxScrollTop > 0 ? Math.min(maxScrollTop, unclamped) : unclamped;
+  }
+
+  function scrollToReaderAnchor(
+    rawId: string,
+    options: {
+      behavior?: ScrollBehavior;
+      fromOutline?: boolean;
+      recordReturn?: boolean;
+      triggerEl?: HTMLElement | null;
+      lockHeadingId?: string;
+    } = {},
+  ): boolean {
+    if (typeof document === 'undefined' || !readerArticleEl) return false;
+    let targetEl = findReaderFragmentTarget(readerArticleEl, rawId);
+    if (
+      !targetEl &&
+      isReaderMode &&
+      articleContentEl &&
+      outlineHeadings.length === 0
+    ) {
+      syncReaderHeadingsFromDom();
+      targetEl = findReaderFragmentTarget(readerArticleEl, rawId);
+    }
+    if (!targetEl) return false;
+
+    openClosedDetailsAncestors(targetEl);
+    const focusEl = resolveReaderAnchorFocusTarget(targetEl, readerArticleEl);
+    if (focusEl !== targetEl) {
+      openClosedDetailsAncestors(focusEl);
+    }
+
+    const main =
+      mainScrollEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
+    const behavior = options.behavior ?? getReaderScrollBehavior();
+    const shouldRecordReturn = options.recordReturn ?? true;
 
     const targetId = targetEl.getAttribute('id') ?? '';
+    const focusId = focusEl.getAttribute('id') ?? '';
     const matchingOutlineId =
-      options?.lockHeadingId ??
-      (outlineHeadings.some((heading) => heading.id === targetId)
+      options.lockHeadingId ??
+      (targetId && outlineHeadings.some((heading) => heading.id === targetId)
         ? targetId
-        : '');
+        : focusId && outlineHeadings.some((heading) => heading.id === focusId)
+          ? focusId
+          : '');
     if (matchingOutlineId) {
       lockOutlineHeadingDuringScroll(matchingOutlineId, behavior);
     }
 
     if (main) {
-      nextTop = computeTargetScrollTopInMain(main, targetEl);
-      scrollMainTo(main, nextTop, behavior);
-    } else {
-      targetEl.scrollIntoView({ behavior, block: 'start' });
-    }
+      const nextTop = computeTargetScrollTopInMain(main, focusEl, targetEl);
 
-    if (!targetEl.hasAttribute('tabindex')) {
-      targetEl.setAttribute('tabindex', '-1');
-    }
-    targetEl.focus({ preventScroll: true });
-    return { behavior, nextTop };
-  }
-
-  function scrollToReaderAnchor(
-    rawId: string,
-    options?: { fromOutline?: boolean },
-  ): boolean {
-    if (typeof document === 'undefined' || !readerArticleEl) return false;
-    const targetEl = findReaderFragmentTarget(readerArticleEl, rawId);
-    if (!targetEl) return false;
-
-    const main = document.querySelector<HTMLElement>('#main-content, main');
-    if (options?.fromOutline) {
-      if (main && !returnSpot) {
-        const nextTop = computeTargetScrollTopInMain(main, targetEl);
-        if (Math.abs(nextTop - main.scrollTop) > 16) {
-          returnSpot = captureReaderReturnSpot(main);
+      if (options.fromOutline) {
+        if (
+          returnSpot &&
+          Math.abs(nextTop - computeReturnTargetTop(main, returnSpot)) <= 120
+        ) {
+          returnSpot = null;
+        } else if (!returnSpot && Math.abs(nextTop - main.scrollTop) > 16) {
+          returnSpot = captureReaderReturnSpot(main, options.triggerEl ?? null);
+        }
+      } else if (shouldRecordReturn) {
+        if (
+          returnSpot &&
+          Math.abs(nextTop - computeReturnTargetTop(main, returnSpot)) <= 120
+        ) {
+          returnSpot = null;
+        } else if (!returnSpot && Math.abs(nextTop - main.scrollTop) >= 4) {
+          returnSpot = captureReaderReturnSpot(main, options.triggerEl ?? null);
         }
       }
-      const { behavior } = scrollToReaderTargetElement(targetEl, {
-        lockHeadingId: targetEl.getAttribute('id') ?? undefined,
-      });
-      if (pauseProgressReason === 'outline') {
-        scheduleResumeProgressWrites(behavior);
-      }
-      return true;
-    }
 
-    if (main) {
-      const nextTop = computeTargetScrollTopInMain(main, targetEl);
-      if (
-        returnSpot &&
-        Math.abs(nextTop - computeReturnTargetTop(main, returnSpot)) <= 120
-      ) {
-        returnSpot = null;
-        pauseProgressWrites = true;
-        const { behavior } = scrollToReaderTargetElement(targetEl);
-        scheduleResumeProgressWrites(behavior);
-        return true;
-      }
-
-      clearReturnScrollSettleTimer();
-      pauseProgressWrites = true;
-      pauseProgressReason = 'footnote';
-      if (!returnSpot) {
-        returnSpot = captureReaderReturnSpot(main);
-      }
+      scrollMainTo(main, nextTop, behavior);
     } else {
-      clearReturnScrollSettleTimer();
-      pauseProgressWrites = true;
-      pauseProgressReason = 'footnote';
-      if (!returnSpot) {
-        returnSpot = { scrollTop: 0, proseOffsetTop: null };
+      if ((options.fromOutline || shouldRecordReturn) && !returnSpot) {
+        returnSpot = {
+          scrollTop: 0,
+          proseOffsetTop: null,
+          triggerEl: options.triggerEl ?? null,
+        };
       }
+      beginProgrammaticScroll(behavior, null, null);
+      focusEl.scrollIntoView({ behavior, block: 'start' });
     }
 
-    scrollToReaderTargetElement(targetEl);
+    focusEl.focus({ preventScroll: true });
     return true;
   }
 
@@ -1849,7 +1844,13 @@
       return;
     }
     event.preventDefault();
-    scrollToReaderAnchor(headingId, { fromOutline: true });
+    const triggerEl =
+      event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    scrollToReaderAnchor(headingId, {
+      fromOutline: true,
+      triggerEl,
+      lockHeadingId: headingId,
+    });
   }
 
   $effect(() => {
@@ -1860,32 +1861,17 @@
     const readerActive = isReaderMode;
     void rendered;
     void summaryFallback;
+    void title;
 
     if (!readerActive || !content) {
+      cachedHeadingElements = [];
       outlineHeadings = [];
       activeHeadingId = '';
       return;
     }
 
-    const extracted = extractArticleHeadings(content);
-    const headings = filterReaderOutlineHeadings(content, extracted, title);
-    outlineHeadings = headings;
-    syncActiveHeading(null, headings);
-  });
-
-  $effect(() => {
-    const container = readerArticleEl;
-    const rendered = renderedArticleContent;
-    const summaryFallback = !activeBodyContent ? article.summary : null;
-    const aiSummary = article.ai_summary;
-    const currentUrl = article.url;
-    const currentArchiveUrl = article.archive_url;
-    void rendered;
-    void summaryFallback;
-    void aiSummary;
-
-    if (!container) return;
-    stripSameArticleNewTabAttrs(container, currentUrl, currentArchiveUrl);
+    syncReaderHeadingsFromDom();
+    syncActiveHeading(null, cachedHeadingElements);
   });
 
   $effect(() => {
@@ -1907,16 +1893,23 @@
       const anchor = target?.closest('a');
       if (!anchor || anchor.closest('[aria-label="Table of contents"]')) return;
       const rawHref = anchor.getAttribute('href');
-      const match = resolveSameArticleFragment(
+      if (!rawHref) return;
+      if (rawHref.trim() === '#') {
+        event.preventDefault();
+        return;
+      }
+      const fragment = extractSameDocumentFragment(
         rawHref,
         article.url,
-        article.archive_url,
+        article.archive_url ?? undefined,
       );
-      if (!match) return;
+      if (!fragment) return;
 
       event.preventDefault();
-      if (!match.fragment) return;
-      scrollToReaderAnchor(match.fragment);
+      scrollToReaderAnchor(fragment, {
+        recordReturn: true,
+        triggerEl: anchor instanceof HTMLElement ? anchor : null,
+      });
     };
 
     container.addEventListener('click', onReaderClick);
@@ -2116,11 +2109,12 @@
     return false;
   }
 
-  function closeReaderMore(): void {
+  function closeReaderMore(options?: { focusSummary?: boolean }): void {
     const target =
       readerMoreSummaryEl ??
       document.querySelector<HTMLDetailsElement>('[data-reader-more]');
     closeDisclosureMenu(target, {
+      focusSummary: options?.focusSummary,
       onOpenChange: (open) => {
         readerMoreOpen = open;
       },
@@ -2191,7 +2185,11 @@
       if (type === 'hide') explicitlyHidden = true;
     }
 
-    if (shouldHide) {
+    if (isSavedQueue) {
+      if (type === 'save') {
+        markQueueArticleDismissed(targetArticleId, !saved);
+      }
+    } else if (shouldHide) {
       markQueueArticleDismissed(targetArticleId, true);
     } else if (restoring || (type === 'thumbs_up' && !prevLiked)) {
       markQueueArticleDismissed(targetArticleId, false);
@@ -2227,7 +2225,7 @@
           }
           markQueueArticleDismissed(
             targetArticleId,
-            prevHidden || prevDisliked,
+            isSavedQueue ? !prevSaved : prevHidden || prevDisliked,
           );
           void cacheArticles(offlineScope(), [
             {
@@ -2268,6 +2266,9 @@
           hidden = state.hidden;
           liked = state.thumbsUp;
           disliked = state.thumbsDown;
+          if (isSavedQueue) {
+            markQueueArticleDismissed(targetArticleId, !state.saved);
+          }
         }
         if (actualType === 'hide') explicitlyHidden = true;
         else if (
@@ -2321,7 +2322,10 @@
         explicitlyHidden = prevExplicitlyHidden;
         read = prevRead;
       }
-      markQueueArticleDismissed(targetArticleId, prevHidden || prevDisliked);
+      markQueueArticleDismissed(
+        targetArticleId,
+        isSavedQueue ? !prevSaved : prevHidden || prevDisliked,
+      );
       if (!isUnauthorizedError(err)) {
         addToast('Action failed', 'error');
       }
@@ -2805,7 +2809,11 @@
               ).toFixed(3)}rem;"
             >
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html formatContent(article.ai_summary, article.url)}
+              {@html formatContent(
+                article.ai_summary,
+                article.url,
+                article.archive_url ?? undefined,
+              )}
             </div>
           </div>
         {/if}
@@ -2819,6 +2827,7 @@
             style="overflow-anchor: none; background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
           >
             <button
+              bind:this={readerOutlineButton}
               type="button"
               class="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs font-semibold tracking-wide transition-colors hover:bg-white/[0.03]"
               style="color: var(--color-surface-200);"
@@ -2857,6 +2866,7 @@
               </span>
               <span class="flex items-center gap-2">
                 <kbd
+                  aria-hidden="true"
                   class="hidden rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[11px] font-normal text-surface-300 sm:inline-block"
                   title="Press [ to toggle table of contents">[</kbd
                 >
@@ -2882,8 +2892,9 @@
 
             {#if outlineOpen}
               <ol
+                bind:this={readerOutlineList}
                 id="reader-outline-list"
-                class="max-h-60 overflow-y-auto border-t px-2 py-2 text-sm"
+                class="max-h-60 scroll-mt-14 overflow-y-auto border-t px-2 py-2 text-sm"
                 style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
               >
                 {#each outlineHeadings as heading (heading.id)}
@@ -2929,7 +2940,11 @@
           {:else if article.summary}
             <div class="leading-relaxed">
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html formatContent(article.summary, article.url)}
+              {@html formatContent(
+                article.summary,
+                article.url,
+                article.archive_url ?? undefined,
+              )}
             </div>
           {:else}
             <p
@@ -3106,6 +3121,7 @@
       'idle'
         ? 'bottom-[calc((var(--fmm-reader-bar-height)*2)+env(safe-area-inset-bottom)+0.75rem)]'
         : 'bottom-[calc(var(--fmm-reader-bar-height)+env(safe-area-inset-bottom)+0.625rem)]'}"
+      data-reader-return-pill
       data-no-reader-swipe
     >
       <div
@@ -3340,9 +3356,19 @@
           aria-label="Decrease speech speed"
           title="Decrease speech speed (,)"
         >
-          <span class="text-xs font-bold leading-none" aria-hidden="true"
-            >−</span
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.5"
+            stroke-linecap="round"
+            aria-hidden="true"
           >
+            <path d="M5 12h14" />
+          </svg>
         </button>
 
         <span
@@ -3364,9 +3390,20 @@
           aria-label="Increase speech speed"
           title="Increase speech speed (.)"
         >
-          <span class="text-xs font-bold leading-none" aria-hidden="true"
-            >+</span
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.5"
+            stroke-linecap="round"
+            aria-hidden="true"
           >
+            <path d="M12 5v14" />
+            <path d="M5 12h14" />
+          </svg>
         </button>
 
         <div class="reader-bar-divider" aria-hidden="true"></div>
@@ -3444,54 +3481,78 @@
 
       <div class="reader-bar-divider" aria-hidden="true"></div>
 
-      <button
-        type="button"
+      <ToggleButton
         class="reader-bar-btn"
-        class:reader-bar-btn-saved={saved}
+        pressedClass="reader-bar-btn-saved"
         disabled={Boolean(pendingAction)}
         onclick={() => interact('save')}
-        aria-label={saved ? 'Unsave article' : 'Save article'}
-        aria-pressed={saved}
+        pressed={saved}
+        label="Save article"
+        iconOnly
         title={saved ? 'Saved (s)' : 'Save article (s)'}
       >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill={saved ? 'currentColor' : 'none'}
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-          ><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg
-        >
-      </button>
+        {#snippet icon()}
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill={saved ? 'currentColor' : 'none'}
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            ><path
+              d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+            /></svg
+          >
+        {/snippet}
+      </ToggleButton>
 
-      <button
-        type="button"
+      <ToggleButton
         class="reader-bar-btn"
-        class:reader-bar-btn-active={!read}
+        pressedClass="reader-bar-btn-read"
         disabled={Boolean(pendingAction)}
         onclick={() => void toggleRead()}
-        aria-label={read ? 'Mark as unread' : 'Mark as read'}
-        aria-pressed={!read}
+        pressed={read}
+        label="Read article"
+        iconOnly
         title={read ? 'Mark as unread (m)' : 'Mark as read (m)'}
       >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg
-        >
-      </button>
+        {#snippet icon()}
+          {#if read}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="9" />
+              <path d="m8.5 12.5 2.5 2.5 4.5-5" />
+            </svg>
+          {:else}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg
+            >
+          {/if}
+        {/snippet}
+      </ToggleButton>
 
       {#if isReaderMode && speechState === 'idle'}
         <button
@@ -3584,45 +3645,47 @@
 
         <div
           id="reader-more-actions"
+          bind:this={readerMoreActionsEl}
           class="absolute bottom-full left-1/2 z-40 mb-2 flex w-[min(24rem,calc(100vw-1rem))] -translate-x-1/2 flex-col items-stretch justify-start gap-1.5 overflow-y-auto overscroll-contain rounded-sm border p-2 shadow-2xl backdrop-blur-xl"
           role="group"
           aria-label="Additional reader controls"
           style="max-height: max(5rem, min(28rem, calc(100dvh - 6rem - env(safe-area-inset-top) - env(safe-area-inset-bottom)))); background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
         >
           <div class="flex w-full items-center gap-1">
-            <button
-              type="button"
-              class="action-btn min-h-11 flex-1 rounded-full px-3 {liked
-                ? '!text-primary-400 !bg-primary-500/10 !border-primary-500/30'
-                : ''}"
+            <ToggleButton
+              class="action-btn min-h-11 flex-1 rounded-full px-3"
+              pressedClass="!text-primary-300 !bg-primary-500/10 !border-primary-500/30"
               disabled={Boolean(pendingAction) || reactionsLocked}
               onclick={() => {
                 closeReaderMore();
                 void interact('thumbs_up');
               }}
-              aria-label={liked ? 'Remove like' : 'Like article'}
-              aria-pressed={liked}
+              pressed={liked}
+              label="Like"
+              accessibleLabel="Like article"
+              labelClass="ml-1.5"
               title={liked ? 'Remove like' : 'Like'}
             >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill={liked ? 'currentColor' : 'none'}
-                stroke="currentColor"
-                stroke-width="2"
-                aria-hidden="true"
-                ><path d="M7 10v12" /><path
-                  d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
-                /></svg
-              >
-              <span class="ml-1.5">{liked ? 'Liked' : 'Like'}</span>
-            </button>
+              {#snippet icon()}
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill={liked ? 'currentColor' : 'none'}
+                  stroke="currentColor"
+                  stroke-width="2"
+                  aria-hidden="true"
+                  ><path d="M7 10v12" /><path
+                    d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
+                  /></svg
+                >
+              {/snippet}
+            </ToggleButton>
             <button
               type="button"
               class="action-btn min-h-11 flex-1 rounded-full px-3 {disliked
-                ? '!text-error-400 !bg-error-500/10 !border-error-500/30'
+                ? '!text-error-300 !bg-error-500/10 !border-error-500/30'
                 : ''}"
               disabled={Boolean(pendingAction) || reactionsLocked}
               onclick={() => {
@@ -3630,7 +3693,6 @@
                 void interact('thumbs_down');
               }}
               aria-label="Dislike and hide article"
-              aria-pressed={disliked}
               title="Dislike and hide"
             >
               <svg
@@ -3646,7 +3708,7 @@
                   d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
                 /></svg
               >
-              <span class="ml-1.5">{disliked ? 'Disliked' : 'Dislike'}</span>
+              <span class="ml-1.5">Dislike</span>
             </button>
           </div>
 
@@ -3657,16 +3719,82 @@
                 class="action-btn min-h-11 flex-1 rounded-full px-3"
                 onclick={() => adjustFontScale(-0.05)}
                 aria-label="Decrease text size"
-                title="Decrease text size">A−</button
+                title="Decrease text size"
               >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M3.5 18 8 6l4.5 12" />
+                  <path d="M5.2 14h5.6" />
+                  <path d="M15 12h6" />
+                </svg>
+              </button>
               <button
                 type="button"
                 class="action-btn min-h-11 flex-1 rounded-full px-3"
                 onclick={() => adjustFontScale(0.05)}
                 aria-label="Increase text size"
-                title="Increase text size">A+</button
+                title="Increase text size"
               >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M3.5 18 8 6l4.5 12" />
+                  <path d="M5.2 14h5.6" />
+                  <path d="M18 9v6" />
+                  <path d="M15 12h6" />
+                </svg>
+              </button>
             </div>
+
+            {#if hasOutline}
+              <button
+                type="button"
+                class="action-btn min-h-11 w-full rounded-full px-3"
+                onclick={() => void jumpToReaderOutline()}
+                aria-controls="reader-outline-list"
+                title="Jump to table of contents ([)"
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <line x1="8" y1="6" x2="21" y2="6" />
+                  <line x1="8" y1="12" x2="21" y2="12" />
+                  <line x1="8" y1="18" x2="21" y2="18" />
+                  <line x1="3" y1="6" x2="3.01" y2="6" />
+                  <line x1="3" y1="12" x2="3.01" y2="12" />
+                  <line x1="3" y1="18" x2="3.01" y2="18" />
+                </svg>
+                <span class="ml-1.5">Outline ({outlineHeadings.length})</span>
+              </button>
+            {/if}
 
             <div
               class="flex w-full flex-col gap-1 border-y border-white/10 py-1.5"
@@ -3674,20 +3802,32 @@
               aria-label="Read aloud controls"
             >
               <div class="flex w-full items-center gap-1">
-                {#if speechState === 'idle'}
-                  <button
-                    type="button"
-                    class="action-btn min-h-11 flex-1 rounded-full px-3"
-                    onclick={startSpeech}
-                    aria-label="Read article aloud"
-                    title="Listen to article (p)"
-                  >
+                <ToggleButton
+                  class="action-btn min-h-11 flex-1 rounded-full px-3"
+                  pressedClass="!text-primary-300 !bg-primary-500/10 !border-primary-500/30"
+                  onclick={() => {
+                    closeReaderMore();
+                    if (speechState === 'idle') {
+                      startSpeech();
+                    } else {
+                      stopSpeech();
+                    }
+                  }}
+                  pressed={speechState !== 'idle'}
+                  label="Listen"
+                  accessibleLabel="Listen to article"
+                  labelClass="ml-1.5"
+                  title={speechState !== 'idle'
+                    ? 'Stop reading aloud (Shift+P)'
+                    : 'Listen to article (p)'}
+                >
+                  {#snippet icon()}
                     <svg
                       xmlns="http://www.w3.org/2000/svg"
                       width="16"
                       height="16"
                       viewBox="0 0 24 24"
-                      fill="none"
+                      fill={speechState !== 'idle' ? 'currentColor' : 'none'}
                       stroke="currentColor"
                       stroke-width="2"
                       stroke-linecap="round"
@@ -3697,12 +3837,13 @@
                         d="M19.07 4.93a10 10 0 0 1 0 14.14"
                       /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg
                     >
-                    <span class="ml-1.5">Listen</span>
-                  </button>
-                {:else}
+                  {/snippet}
+                </ToggleButton>
+
+                {#if speechState !== 'idle'}
                   <button
                     type="button"
-                    class="action-btn min-h-11 flex-1 rounded-full px-3 !text-primary-300 !bg-primary-500/10 !border-primary-500/30"
+                    class="action-btn min-h-11 flex-1 rounded-full px-3"
                     onclick={toggleSpeech}
                     aria-label={speechState === 'speaking'
                       ? 'Pause reading aloud'
@@ -3741,25 +3882,6 @@
                       <span class="ml-1.5">Resume</span>
                     {/if}
                   </button>
-
-                  <button
-                    type="button"
-                    class="action-btn min-h-11 flex-1 rounded-full px-3"
-                    onclick={stopSpeech}
-                    aria-label="Stop reading aloud"
-                    title="Stop reading aloud (Shift+P)"
-                  >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      width="14"
-                      height="14"
-                      viewBox="0 0 24 24"
-                      fill="currentColor"
-                      aria-hidden="true"
-                      ><rect x="6" y="6" width="12" height="12" rx="2" /></svg
-                    >
-                    <span class="ml-1.5">Stop</span>
-                  </button>
                 {/if}
               </div>
 
@@ -3773,7 +3895,7 @@
                     aria-label="Previous spoken block"
                     title="Previous spoken block (←)"
                   >
-                    <span>Prev</span>
+                    <span>Previous</span>
                   </button>
                   <button
                     type="button"
@@ -3793,7 +3915,7 @@
                       closeReaderMore();
                       jumpToSpokenBlock();
                     }}
-                    aria-label="Jump to spoken block"
+                    aria-label={`Jump (${currentSpeechBlockIndex + 1}/${speechBlocks.length}) to spoken block`}
                     title="Jump to spoken block"
                   >
                     <span
@@ -3810,10 +3932,23 @@
                   class="action-btn min-h-11 flex-1 rounded-full px-3"
                   disabled={speechRate <= MIN_SPEECH_RATE}
                   onclick={() => adjustSpeechRate(-SPEECH_RATE_STEP)}
-                  aria-label="Decrease speech speed"
+                  aria-label="Slower speech speed"
                   title="Decrease speech speed (,)"
                 >
-                  <span>Speed −</span>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M5 12h14" />
+                  </svg>
+                  <span class="ml-1">Slower</span>
                 </button>
                 <span
                   class="inline-flex min-h-11 min-w-14 items-center justify-center rounded-full border border-white/10 bg-white/5 px-2.5 text-xs font-semibold tabular-nums text-primary-300"
@@ -3829,10 +3964,24 @@
                   class="action-btn min-h-11 flex-1 rounded-full px-3"
                   disabled={speechRate >= MAX_SPEECH_RATE}
                   onclick={() => adjustSpeechRate(SPEECH_RATE_STEP)}
-                  aria-label="Increase speech speed"
+                  aria-label="Faster speech speed"
                   title="Increase speech speed (.)"
                 >
-                  <span>Speed +</span>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M12 5v14" />
+                    <path d="M5 12h14" />
+                  </svg>
+                  <span class="ml-1">Faster</span>
                 </button>
               </div>
             </div>
@@ -3843,10 +3992,10 @@
             target="_blank"
             rel="noopener noreferrer"
             class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
-            onclick={closeReaderMore}
+            onclick={() => closeReaderMore()}
             aria-label={mode === 'archive'
-              ? 'Open archived source'
-              : 'Open original source'}
+              ? 'Source (archived)'
+              : 'Source (original)'}
             title={mode === 'archive'
               ? 'Open Archived Source'
               : 'Open Original Source'}
@@ -3883,7 +4032,6 @@
               void interact('hide');
             }}
             aria-label={canRestore ? 'Restore article' : 'Hide article'}
-            aria-pressed={explicitlyHidden}
             title={canRestore ? 'Restore Article' : 'Hide Article'}
           >
             {#if canRestore}
