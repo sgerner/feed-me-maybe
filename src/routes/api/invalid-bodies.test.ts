@@ -97,18 +97,66 @@ describe('API routes with JSON object bodies', () => {
       });
     });
 
-    it('still imports valid OPML text', async () => {
+    it('still imports valid OPML text with structured summary counts', async () => {
       const response = await send(
         opmlImportPost,
         'POST',
         JSON.stringify({
-          opml: '<opml version="2.0"><head/><body></body></opml>',
+          opml: '<opml version="2.0"><head/><body><outline text="Valid Feed" xmlUrl="https://valid-opml-import.example/rss"/></body></opml>',
         }),
       );
 
       expect(response.status).toBe(200);
-      expect(await response.json()).toEqual({ imported: 0, errors: [] });
+      expect(await response.json()).toEqual({
+        imported: 1,
+        added: 1,
+        updated: 0,
+        unchanged: 0,
+        errors: [],
+        updatedFeeds: [],
+      });
     });
+
+    it.each([
+      [
+        'broken XML',
+        '<opml><body><outline text="Broken" xmlUrl="https://a.example/rss"></body></opml>',
+        /not valid XML/i,
+      ],
+      [
+        'an RSS feed',
+        '<?xml version="1.0"?><rss version="2.0"><channel><title>Feed</title></channel></rss>',
+        /single RSS or Atom feed/i,
+      ],
+      [
+        'an Atom feed',
+        '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Feed</title></feed>',
+        /single RSS or Atom feed/i,
+      ],
+      [
+        'an HTML web page',
+        '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>Page</body></html>',
+        /HTML web page/i,
+      ],
+      [
+        'an empty OPML file',
+        '<opml version="2.0"><head/><body></body></opml>',
+        /No feed subscriptions were found/i,
+      ],
+    ])(
+      'returns HTTP 400 with actionable guidance for %s',
+      async (_label, opml, expectedError) => {
+        const response = await send(
+          opmlImportPost,
+          'POST',
+          JSON.stringify({ opml }),
+        );
+
+        expect(response.status).toBe(400);
+        const payload = (await response.json()) as { error?: string };
+        expect(payload.error).toMatch(expectedError);
+      },
+    );
   });
 
   it('still creates and renames a saved search with valid bodies', async () => {
