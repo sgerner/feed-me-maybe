@@ -154,11 +154,11 @@ describe('shared OPML import client helpers', () => {
       expect(busy).toBe(false);
     };
 
-    // Added + updated success -> reconciles updated feed in IndexedDB, refreshes offline bodies, then calls onImported
+    // Added + updated success -> reconciles updated feeds (including category & Unsorted reset) in IndexedDB, refreshes offline bodies, then calls onImported
     await runScenario({
-      imported: 2,
+      imported: 3,
       added: 1,
-      updated: 1,
+      updated: 2,
       unchanged: 4,
       errors: [],
       updatedFeeds: [
@@ -166,7 +166,15 @@ describe('shared OPML import client helpers', () => {
           id: 'feed-updated-1',
           enabled: true,
           title: 'Updated Feed Title',
+          category: 'Security',
           openMode: 'tab',
+        },
+        {
+          id: 'feed-updated-unsorted',
+          enabled: false,
+          title: 'Paused Unsorted Feed',
+          category: '',
+          openMode: null,
         },
       ],
     });
@@ -176,23 +184,38 @@ describe('shared OPML import client helpers', () => {
       body: JSON.stringify({ opml: '<opml version="1.0"/>' }),
     });
     expect(mocks.addToast).toHaveBeenLastCalledWith(
-      'OPML imported: 1 added, 1 updated, 4 unchanged.',
+      'OPML imported: 1 added, 2 updated, 4 unchanged.',
       'success',
       3000,
       undefined,
     );
-    expect(mocks.reconcileCachedFeed).toHaveBeenCalledWith(
+    expect(mocks.reconcileCachedFeed).toHaveBeenNthCalledWith(
+      1,
       'admin',
       'feed-updated-1',
       {
         type: 'update',
         enabled: true,
         title: 'Updated Feed Title',
+        category: 'Security',
         openMode: 'tab',
+      },
+    );
+    expect(mocks.reconcileCachedFeed).toHaveBeenNthCalledWith(
+      2,
+      'admin',
+      'feed-updated-unsorted',
+      {
+        type: 'update',
+        enabled: false,
+        title: 'Paused Unsorted Feed',
+        category: '',
+        openMode: null,
       },
     );
     expect(mocks.refreshOfflineArticleBodies).toHaveBeenCalledWith('admin');
     expect(callOrder).toEqual([
+      'reconcileCachedFeed',
       'reconcileCachedFeed',
       'refreshOfflineArticleBodies',
       'onImported',
