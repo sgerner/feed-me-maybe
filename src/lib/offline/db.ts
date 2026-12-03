@@ -86,7 +86,7 @@ export function openOfflineDatabase(): Promise<IDBDatabase | null> {
   if (!factory) return Promise.resolve(null);
   if (databasePromise) return databasePromise;
 
-  databasePromise = new Promise((resolve, reject) => {
+  databasePromise = new Promise<IDBDatabase | null>((resolve, reject) => {
     const request = factory.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
 
     request.onupgradeneeded = () => {
@@ -94,7 +94,13 @@ export function openOfflineDatabase(): Promise<IDBDatabase | null> {
     };
     request.onsuccess = () => {
       const database = request.result;
-      database.onversionchange = () => database.close();
+      database.onversionchange = () => {
+        database.close();
+        databasePromise = null;
+      };
+      database.onclose = () => {
+        databasePromise = null;
+      };
       resolve(database);
     };
     request.onerror = () => {
@@ -105,6 +111,9 @@ export function openOfflineDatabase(): Promise<IDBDatabase | null> {
       // A stale tab can hold an older connection open. The existing connection
       // will close on versionchange; keep the request alive until then.
     };
+  }).catch((error) => {
+    databasePromise = null;
+    throw error;
   });
 
   return databasePromise;
@@ -152,14 +161,24 @@ export async function putMetaValue(
 export async function clearOfflineStores(): Promise<void> {
   const database = await openOfflineDatabase();
   if (!database) return;
-  const transaction = database.transaction(
-    [...OFFLINE_STORE_NAMES],
-    'readwrite',
-  );
-  for (const storeName of OFFLINE_STORE_NAMES) {
-    transaction.objectStore(storeName).clear();
+  try {
+    const transaction = database.transaction(
+      [...OFFLINE_STORE_NAMES],
+      'readwrite',
+    );
+    for (const storeName of OFFLINE_STORE_NAMES) {
+      transaction.objectStore(storeName).clear();
+    }
+    await transactionComplete(transaction);
+  } catch (error) {
+    databasePromise = null;
+    try {
+      database.close();
+    } catch {
+      // Ignore close errors on broken database handles.
+    }
+    throw error;
   }
-  await transactionComplete(transaction);
 }
 
 export async function getAllRecords<T extends OfflineDbRecord>(
@@ -167,12 +186,19 @@ export async function getAllRecords<T extends OfflineDbRecord>(
 ): Promise<T[]> {
   const database = await openOfflineDatabase();
   if (!database) return [];
-  const transaction = database.transaction(storeName, 'readonly');
-  const result = await requestResult<T[]>(
-    transaction.objectStore(storeName).getAll(),
-  );
-  await transactionComplete(transaction);
-  return result;
+  try {
+    const transaction = database.transaction(storeName, 'readonly');
+    const result = await requestResult<T[]>(
+      transaction.objectStore(storeName).getAll(),
+    );
+    await transactionComplete(transaction);
+    return result;
+  } catch (error) {
+    if (error instanceof Error && error.name === 'InvalidStateError') {
+      databasePromise = null;
+    }
+    throw error;
+  }
 }
 
 export async function putRecords(

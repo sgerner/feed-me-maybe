@@ -31,30 +31,55 @@ export function csrfHeaders(headers?: HeadersInit): Headers {
   return next;
 }
 
-const DEFAULT_CSRF_FETCH_TIMEOUT_MS = 15_000;
+export const DEFAULT_CSRF_FETCH_TIMEOUT_MS = 15_000;
+export const FEED_DISCOVERY_TIMEOUT_MS = 30_000;
+
+export type CsrfRequestInit = RequestInit & {
+  timeoutMs?: number | null;
+};
 
 export async function fetchWithCsrf(
   input: RequestInfo | URL,
-  init: RequestInit = {},
+  init: CsrfRequestInit = {},
 ): Promise<Response> {
+  const { timeoutMs, ...requestInit } = init;
   const initialToken = getCsrfToken();
   const retryInput =
-    typeof Request !== 'undefined' && input instanceof Request && !init.body
+    typeof Request !== 'undefined' &&
+    input instanceof Request &&
+    !requestInit.body
       ? input.clone()
       : input;
   const baseHeaders =
-    init.headers ??
+    requestInit.headers ??
     (typeof Request !== 'undefined' && input instanceof Request
       ? input.headers
       : undefined);
-  const createAttemptInit = (): RequestInit => ({
-    ...init,
-    headers: csrfHeaders(baseHeaders),
-    signal: init.signal ?? AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS),
-  });
+  const effectiveTimeoutMs =
+    timeoutMs === null
+      ? undefined
+      : (timeoutMs ??
+        (requestInit.signal == null
+          ? DEFAULT_CSRF_FETCH_TIMEOUT_MS
+          : undefined));
+  const createAttemptInit = (): RequestInit => {
+    const timeoutSignal =
+      effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0
+        ? AbortSignal.timeout(effectiveTimeoutMs)
+        : undefined;
+    const signal =
+      requestInit.signal && timeoutSignal
+        ? AbortSignal.any([requestInit.signal, timeoutSignal])
+        : (requestInit.signal ?? timeoutSignal);
+    return {
+      ...requestInit,
+      headers: csrfHeaders(baseHeaders),
+      ...(signal ? { signal } : {}),
+    };
+  };
 
   const response = await fetch(input, createAttemptInit());
-  if (response.status !== 403 || init.signal?.aborted) {
+  if (response.status !== 403 || requestInit.signal?.aborted) {
     return response;
   }
 

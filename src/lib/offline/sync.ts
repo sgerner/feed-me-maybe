@@ -1,33 +1,36 @@
+import { normalizeOfflineScope } from './db';
 import {
+  getOfflineSyncStatus,
+  getSnapshotRefreshInFlight,
   isOfflineQueueDrained,
+  onOutboxDismissed,
+  refreshCachedSnapshot,
   replayOfflineMutations,
   requestOfflineBackgroundSync,
 } from './outbox';
-import { refreshOfflineArticleBodies } from './store';
 import type { OfflineReplayResult } from './types';
 
 export function installOfflineSync(
   userScope: string,
-  options: { onReplay?: (result: OfflineReplayResult) => void } = {},
+  options: {
+    onReplay?: (result: OfflineReplayResult) => void;
+    fetchImpl?: typeof fetch;
+  } = {},
 ): () => void {
   if (typeof window === 'undefined') return () => undefined;
 
   let disposed = false;
+  const normalizedScope = normalizeOfflineScope(userScope);
   let replaying = false;
   let queuedReplay: { forceSnapshot: boolean; resumeAuth: boolean } | undefined;
   let pendingSnapshotForce = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  let lastSnapshotRefreshAt = 0;
-  let snapshotRefresh: Promise<boolean> | undefined;
 
   const refreshSnapshot = (force = false) => {
-    if (disposed || navigator.onLine === false || snapshotRefresh) return;
-    const now = Date.now();
-    if (!force && now - lastSnapshotRefreshAt < 5 * 60 * 1_000) return;
-    lastSnapshotRefreshAt = now;
-    snapshotRefresh = refreshOfflineArticleBodies(userScope).catch(() => false);
-    void snapshotRefresh.finally(() => {
-      snapshotRefresh = undefined;
+    if (disposed || navigator.onLine === false) return;
+    void refreshCachedSnapshot(normalizedScope, {
+      force,
+      fetchImpl: options.fetchImpl,
     });
   };
 
@@ -75,16 +78,27 @@ export function installOfflineSync(
     clearRetryTimer();
     void (async () => {
       try {
-        await snapshotRefresh;
-        const result = await replayOfflineMutations(userScope, {
+        await getSnapshotRefreshInFlight(normalizedScope);
+        const result = await replayOfflineMutations(normalizedScope, {
+          fetchImpl: options.fetchImpl,
           resumeUnauthorized: resumeAuth,
         });
         if (disposed) return;
         options.onReplay?.(result);
         scheduleRetry(result);
         if (isOfflineQueueDrained(result)) {
+          const statusAfterReplay =
+            result.blocked > 0 && result.needsSignIn === undefined
+              ? await getOfflineSyncStatus(normalizedScope)
+              : null;
+          const hasNonAuthBlocked =
+            result.blocked > 0 &&
+            !(result.needsSignIn ?? statusAfterReplay?.needsSignIn ?? false);
           const forceRefresh =
-            pendingSnapshotForce || result.synced > 0 || result.conflicts > 0;
+            pendingSnapshotForce ||
+            result.synced > 0 ||
+            result.conflicts > 0 ||
+            hasNonAuthBlocked;
           pendingSnapshotForce = false;
           refreshSnapshot(forceRefresh);
         }
@@ -111,6 +125,11 @@ export function installOfflineSync(
     }
     replay({ resumeAuth: true });
   };
+  const unsubscribeDismissed = onOutboxDismissed((detail) => {
+    if (!detail.refreshed && detail.scope === normalizedScope) {
+      refreshSnapshot(true);
+    }
+  });
   const handleWorkerMessage = (event: MessageEvent<unknown>) => {
     const message = event.data as {
       type?: string;
@@ -119,7 +138,7 @@ export function installOfflineSync(
     } | null;
     if (
       message?.type === 'FEED_ME_MAYBE_OUTBOX_RESULT' &&
-      message.scope === userScope &&
+      (message.scope === normalizedScope || message.scope === userScope) &&
       message.result
     ) {
       options.onReplay?.(message.result);
@@ -134,7 +153,9 @@ export function installOfflineSync(
     }
     if (
       message?.type === 'FEED_ME_MAYBE_REPLAY_OUTBOX' &&
-      (!message.scope || message.scope === userScope)
+      (!message.scope ||
+        message.scope === normalizedScope ||
+        message.scope === userScope)
     ) {
       replay({ resumeAuth: false });
     }
@@ -144,12 +165,13 @@ export function installOfflineSync(
   document.addEventListener('visibilitychange', handleVisibilityChange);
   navigator.serviceWorker?.addEventListener('message', handleWorkerMessage);
   replay({ forceSnapshot: true, resumeAuth: true });
-  void requestOfflineBackgroundSync(userScope);
+  void requestOfflineBackgroundSync(normalizedScope);
 
   return () => {
     disposed = true;
     queuedReplay = undefined;
     window.removeEventListener('online', handleOnline);
+    unsubscribeDismissed();
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     clearRetryTimer();
     navigator.serviceWorker?.removeEventListener(

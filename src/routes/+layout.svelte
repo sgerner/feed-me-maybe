@@ -2,7 +2,13 @@
   import '../app.css';
   import { onMount, setContext, tick } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
-  import { renderContent } from '#lib/utils/format.ts';
+  import {
+    extractArticleHeadings,
+    extractSameDocumentFragment,
+    renderContent,
+    resolveReaderAnchorFocusTarget,
+  } from '#lib/utils/format.ts';
+  import { findReaderFragmentTarget } from '#lib/client/reader-scroll.ts';
   import { page } from '$app/state';
   import { navigating } from '$app/state';
   import {
@@ -42,14 +48,15 @@
   import {
     activateOfflineUser,
     applyMutationToArticle,
+    dismissBlockedOfflineMutations,
     enqueueOfflineMutation,
     getOfflineSyncStatus,
     getCachedArticles,
     type OfflineArticle,
     type OfflineMutationType,
+    type OfflineOutboxChangeDetail,
     installOfflineSync,
-    isOfflineQueueDrained,
-    OFFLINE_OUTBOX_CHANGED_EVENT,
+    OFFLINE_OUTBOX_CHANGE_EVENT,
     retryBlockedOfflineMutations,
   } from '#lib/offline/index.ts';
 
@@ -69,6 +76,7 @@
   let syncNeedsSignIn = $state(false);
   let liveStreamNeedsSignIn = $state(false);
   let showAddFeedModal = $state(false);
+  let addFeedBusy = $state(false);
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
   const toasts = getToasts();
@@ -92,18 +100,33 @@
   });
   let stopOfflineSync: (() => void) | null = null;
   let loggingOut = $state(false);
+  let signedOut = $state(false);
+  let signedOutSessionId = $state<string | null>(null);
   let { children, data } = $props();
   const sessionId = $derived(data.sessionId);
+  const isSignedOutPendingLogin = $derived(
+    signedOut && (!sessionId || sessionId === signedOutSessionId),
+  );
+  const effectiveSessionId = $derived(
+    isSignedOutPendingLogin ? undefined : sessionId,
+  );
   const isLoginRoute = $derived(
     page.url.pathname === '/login' || page.url.pathname.startsWith('/login/'),
   );
   const showAppShell = $derived(
-    isSignedInShellActive(sessionId, page.url.pathname),
+    isSignedInShellActive(effectiveSessionId, page.url.pathname),
   );
   const signInHref = $derived(
     buildSignInHref(page.url.pathname, page.url.search, page.url.hash),
   );
   const userId = $derived(String(data.userId || 'admin'));
+
+  $effect(() => {
+    if (signedOut && sessionId && sessionId !== signedOutSessionId) {
+      signedOut = false;
+      signedOutSessionId = null;
+    }
+  });
 
   let invalidatedLoginSessionId: string | null = null;
   $effect(() => {
@@ -156,6 +179,7 @@
 
   afterNavigate(() => {
     shortcutDispatcher.reset();
+    addFeedBusy = false;
     showAddFeedModal = false;
     showShortcuts = false;
     if (cachedReader?.open) {
@@ -236,12 +260,82 @@
     }
   }
 
+  function handleCachedReaderClick(event: MouseEvent): void {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    const target = event.target instanceof Element ? event.target : null;
+    const anchor = target?.closest('a');
+    if (!anchor || !cachedReader) return;
+
+    const rawHref = anchor.getAttribute('href')?.trim();
+    const fragment = extractSameDocumentFragment(rawHref, cachedArticle?.url);
+    if (fragment === null) {
+      return;
+    }
+
+    event.preventDefault();
+    if (!fragment) return;
+
+    let targetEl = findReaderFragmentTarget(cachedReader, fragment);
+    if (!targetEl) {
+      extractArticleHeadings(cachedReader);
+      targetEl = findReaderFragmentTarget(cachedReader, fragment);
+    }
+    if (!targetEl) return;
+
+    let ancestor = targetEl.parentElement;
+    while (ancestor && ancestor !== cachedReader) {
+      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
+        ancestor.open = true;
+      }
+      ancestor = ancestor.parentElement;
+    }
+
+    const focusEl = resolveReaderAnchorFocusTarget(targetEl, cachedReader);
+    if (focusEl !== targetEl) {
+      let focusAncestor = focusEl.parentElement;
+      while (focusAncestor && focusAncestor !== cachedReader) {
+        if (
+          focusAncestor instanceof HTMLDetailsElement &&
+          !focusAncestor.open
+        ) {
+          focusAncestor.open = true;
+        }
+        focusAncestor = focusAncestor.parentElement;
+      }
+    }
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
+    const dialogRect = cachedReader.getBoundingClientRect();
+    const focusRect = focusEl.getBoundingClientRect();
+    const stickyHeader = cachedReader.querySelector<HTMLElement>('form');
+    const stickyOffset = (stickyHeader?.offsetHeight ?? 48) + 12;
+    const nextTop = Math.max(
+      0,
+      cachedReader.scrollTop + (focusRect.top - dialogRect.top) - stickyOffset,
+    );
+    cachedReader.scrollTo({ top: nextTop, behavior });
+    focusEl.focus({ preventScroll: true });
+  }
+
   function openAddFeedModal() {
     addFeedPreviouslyFocused =
       isMobileViewport && sidebarOpen
         ? mobileMoreButtonEl
         : (document.activeElement as HTMLElement | null);
     if (isMobileViewport && sidebarOpen) closeSidebar(false);
+    addFeedBusy = false;
     showAddFeedModal = true;
   }
 
@@ -279,8 +373,11 @@
         status.state === 'blocked' || liveStreamNeedsSignIn,
       );
     } catch {
-      syncNeedsSignIn = liveStreamNeedsSignIn;
-      applyOfflineStatus(0, liveStreamNeedsSignIn);
+      syncNeedsSignIn = syncNeedsSignIn || liveStreamNeedsSignIn;
+      applyOfflineStatus(
+        queuedActions,
+        syncNeedsAttention || liveStreamNeedsSignIn,
+      );
     }
   }
 
@@ -296,23 +393,41 @@
     }
   }
 
+  async function restoreFocusIfStatusUnmounted(hadStatusFocus: boolean) {
+    if (!hadStatusFocus) return;
+    await tick();
+    const active = document.activeElement;
+    if (
+      !active ||
+      active === document.body ||
+      active === document.documentElement ||
+      !active.isConnected
+    ) {
+      focusMainContent();
+    }
+  }
+
   async function retryOfflineActions() {
     if (syncing || isOffline()) {
       return;
     }
 
+    const hadStatusFocus = Boolean(
+      document.activeElement?.closest('.sync-status, .mobile-status-strip'),
+    );
     const scope = userId;
     syncing = true;
     offlineState = 'syncing';
     try {
       const result = await retryBlockedOfflineMutations(scope);
+      syncing = false;
       applyOfflineStatus(
         result.remaining,
         result.state === 'blocked' ||
           result.blocked > 0 ||
           result.conflicts > 0,
       );
-      if (result.synced > 0 && isOfflineQueueDrained(result)) {
+      if (result.synced > 0 && result.remaining === 0 && !result.needsSignIn) {
         void refreshAll();
         addToast(
           `${result.synced} offline action${result.synced === 1 ? '' : 's'} synced`,
@@ -326,7 +441,37 @@
       addToast('Could not retry offline actions.', 'error');
     } finally {
       syncing = false;
-      void refreshOfflineStatus(scope);
+      await refreshOfflineStatus(scope);
+      await restoreFocusIfStatusUnmounted(hadStatusFocus);
+    }
+  }
+
+  async function dismissOfflineActions() {
+    if (syncing) return;
+
+    const hadStatusFocus = Boolean(
+      document.activeElement?.closest('.sync-status, .mobile-status-strip'),
+    );
+    const scope = userId;
+    syncing = true;
+    try {
+      const result = await dismissBlockedOfflineMutations(scope);
+      syncing = false;
+      if (result.dismissed > 0) {
+        if (!isOffline()) {
+          void refreshAll();
+        }
+        addToast(
+          `${result.dismissed} offline conflict${result.dismissed === 1 ? '' : 's'} dismissed`,
+          'info',
+        );
+      }
+    } catch {
+      addToast('Could not dismiss offline conflicts.', 'error');
+    } finally {
+      syncing = false;
+      await refreshOfflineStatus(scope);
+      await restoreFocusIfStatusUnmounted(hadStatusFocus);
     }
   }
 
@@ -360,10 +505,20 @@
   });
 
   async function handleFeedSubscribed(
-    _feed: Record<string, unknown>,
+    createdFeed: Record<string, unknown>,
     meta?: FeedSubscriptionSuccessMeta,
   ) {
-    const addedCount = Math.max(1, meta?.feeds?.length ?? 1);
+    addFeedBusy = false;
+    const validFeeds = Array.isArray(meta?.feeds)
+      ? meta.feeds.filter(
+          (entry) => Boolean(entry) && Object.keys(entry).length > 0,
+        )
+      : createdFeed && Object.keys(createdFeed).length > 0
+        ? [createdFeed]
+        : [];
+    if (validFeeds.length === 0) return;
+
+    const addedCount = validFeeds.length;
     if (!meta?.addAnother) {
       showAddFeedModal = false;
     }
@@ -391,7 +546,8 @@
         if (result.synced > 0) {
           void refreshOfflineStatus(scope);
         }
-        if (pendingSyncedCount > 0 && isOfflineQueueDrained(result)) {
+        const queueDrained = result.remaining === 0 && !result.needsSignIn;
+        if (pendingSyncedCount > 0 && queueDrained) {
           const syncedCount = pendingSyncedCount;
           pendingSyncedCount = 0;
           void refreshAll();
@@ -399,6 +555,8 @@
             `${syncedCount} offline action${syncedCount === 1 ? '' : 's'} synced`,
             'success',
           );
+        } else if (result.conflicts > 0 && queueDrained) {
+          void refreshAll();
         }
         if (hasAttentionItems) {
           void refreshOfflineStatus(scope);
@@ -421,11 +579,22 @@
     loggingOut = true;
     try {
       const scope = userId;
-      const loggedOut = await performLogout({
+      await performLogout({
         scope,
         onBeforeLogoutRequest: () => {
           stopOfflineSync?.();
           stopOfflineSync = null;
+        },
+        onServerLoggedOut: () => {
+          signedOut = true;
+          signedOutSessionId = sessionId ?? '__signed_out__';
+          cachedArticle = null;
+          sidebarOpen = false;
+          showAddFeedModal = false;
+          showShortcuts = false;
+          if (cachedReader?.open) {
+            cachedReader.close();
+          }
         },
         onAborted: () => {
           if (showAppShell && !stopOfflineSync) {
@@ -434,9 +603,6 @@
           void refreshOfflineStatus(scope);
         },
       });
-      if (loggedOut) {
-        window.location.assign('/login');
-      }
     } finally {
       loggingOut = false;
     }
@@ -470,22 +636,41 @@
     if (typeof window === 'undefined' || !showAppShell) return;
 
     const scope = userId;
+    const normalizedScope = scope.trim();
     const refresh = () => void refreshOfflineStatus(scope);
     const handleOffline = () => {
       offlineState = 'offline';
       refresh();
     };
+    const handleOutboxChange = (event: Event) => {
+      const detail = (
+        event as CustomEvent<Partial<OfflineOutboxChangeDetail> | undefined>
+      ).detail;
+      if (detail?.scope && detail.scope !== normalizedScope) return;
+      if (typeof detail?.pendingCount === 'number') {
+        syncNeedsSignIn = Boolean(detail.needsSignIn) || liveStreamNeedsSignIn;
+        applyOfflineStatus(
+          detail.pendingCount,
+          Boolean(detail.blocked) || liveStreamNeedsSignIn,
+        );
+        return;
+      }
+      refresh();
+    };
 
     window.addEventListener('online', refresh);
     window.addEventListener('offline', handleOffline);
-    window.addEventListener(OFFLINE_OUTBOX_CHANGED_EVENT, refresh);
+    window.addEventListener(OFFLINE_OUTBOX_CHANGE_EVENT, handleOutboxChange);
     const statusInterval = window.setInterval(refresh, 15_000);
     refresh();
 
     return () => {
       window.removeEventListener('online', refresh);
       window.removeEventListener('offline', handleOffline);
-      window.removeEventListener(OFFLINE_OUTBOX_CHANGED_EVENT, refresh);
+      window.removeEventListener(
+        OFFLINE_OUTBOX_CHANGE_EVENT,
+        handleOutboxChange,
+      );
       window.clearInterval(statusInterval);
     };
   });
@@ -495,16 +680,33 @@
 
     const opener = addFeedPreviouslyFocused;
     addFeedPreviouslyFocused = null;
-    return attachFocusTrap({
+    const rafId = requestAnimationFrame(() => {
+      if (!showAddFeedModal) return;
+      const urlInput =
+        addFeedDialogEl?.querySelector<HTMLInputElement>('#modal-feed-url') ??
+        (document.getElementById('modal-feed-url') as HTMLInputElement | null);
+      if (urlInput && !urlInput.disabled) {
+        urlInput.focus();
+      } else {
+        addFeedDialogEl?.focus();
+      }
+    });
+    const detachTrap = attachFocusTrap({
       container: () => addFeedDialogEl,
-      initialFocus: 'container',
-      initialFocusTiming: 'raf',
+      initialFocus: false,
       previouslyFocused: opener,
       fallbackFocus: () => mainContentEl,
       onEscape: () => {
-        showAddFeedModal = false;
+        if (!addFeedBusy) {
+          showAddFeedModal = false;
+        }
       },
     });
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      detachTrap();
+    };
   });
 
   const G_CHORD_ROUTES: Record<string, string> = {
@@ -1468,7 +1670,9 @@
               ></span>
               <span>
                 {#if offlineState === 'offline'}
-                  Offline · cached
+                  Offline · {queuedActions > 0
+                    ? `${queuedActions} queued`
+                    : 'cached'}
                 {:else if offlineState === 'blocked'}
                   Sync needs attention
                 {:else if offlineState === 'queued'}
@@ -1485,14 +1689,24 @@
                   href={signInHref}>Sign in</a
                 >
               {:else if offlineState === 'blocked'}
-                <button
-                  class="ml-2 text-xs underline underline-offset-2"
-                  type="button"
-                  disabled={syncing || isOffline()}
-                  onclick={retryOfflineActions}
-                >
-                  Retry
-                </button>
+                <span class="inline-flex items-center gap-2.5 pl-3.5">
+                  <button
+                    class="text-xs underline underline-offset-2"
+                    type="button"
+                    disabled={syncing || isOffline()}
+                    onclick={retryOfflineActions}
+                  >
+                    Retry
+                  </button>
+                  <button
+                    class="text-xs underline underline-offset-2"
+                    type="button"
+                    disabled={syncing}
+                    onclick={dismissOfflineActions}
+                  >
+                    Dismiss
+                  </button>
+                </span>
               {/if}
             </div>
           </nav>
@@ -1514,8 +1728,8 @@
 
     {#if offlineState !== 'online'}
       <div
-        class="fixed inset-x-0 z-30 border-t border-white/10 bg-surface-900/95 px-3 py-1.5 text-center text-xs text-surface-200 backdrop-blur-sm md:hidden {isArticleView
-          ? 'bottom-[calc(var(--fmm-reader-bar-height)+env(safe-area-inset-bottom))]'
+        class="mobile-status-strip bg-surface-900 px-3 py-1 text-center text-xs text-surface-200 md:hidden {isArticleView
+          ? 'bottom-[calc(var(--fmm-reader-bar-height)+1px+env(safe-area-inset-bottom))]'
           : 'bottom-[calc(var(--fmm-mobile-nav-height)+env(safe-area-inset-bottom))]'}"
         role="status"
         inert={isMobileViewport && sidebarOpen}
@@ -1523,26 +1737,37 @@
         {#if offlineState === 'blocked'}
           <span>Sync needs attention</span>
           {#if syncNeedsSignIn}
-            <a class="ml-2 underline underline-offset-2" href={signInHref}
-              >Sign in</a
+            <a
+              class="px-1.5 py-1 underline underline-offset-2"
+              href={signInHref}>Sign in</a
             >
           {:else}
             <button
-              class="ml-2 underline underline-offset-2"
+              class="px-1.5 py-1 underline underline-offset-2"
               type="button"
               disabled={syncing || isOffline()}
               onclick={retryOfflineActions}
             >
               Retry
             </button>
+            <button
+              class="px-1.5 py-1 underline underline-offset-2"
+              type="button"
+              disabled={syncing}
+              onclick={dismissOfflineActions}
+            >
+              Dismiss
+            </button>
           {/if}
         {:else if offlineState === 'syncing'}
-          Syncing…
+          <span>Syncing…</span>
         {:else}
-          {offlineState === 'offline'
-            ? 'Offline'
-            : 'Online'}{#if queuedActions > 0}
-            · {queuedActions} queued{/if}
+          <span
+            >{offlineState === 'offline' ? 'Offline' : 'Online'}{queuedActions >
+            0
+              ? ` · ${queuedActions} queued`
+              : ''}</span
+          >
         {/if}
       </div>
     {/if}
@@ -1637,6 +1862,7 @@
       bind:this={cachedReader}
       aria-labelledby="offline-article-title"
       class="fixed inset-0 m-auto max-h-[90dvh] w-[min(45rem,calc(100%-2rem))] overflow-auto rounded-md bg-surface-900 p-5 text-surface-100 backdrop:bg-black/70 md:p-8"
+      onclick={handleCachedReaderClick}
       onclose={() => (cachedArticle = null)}
     >
       <form
@@ -1716,77 +1942,16 @@
       {/if}
     </dialog>
 
-    {#snippet toastCard(toast: (typeof toasts)[number])}
-      <div
-        in:fly={{ y: 12, duration: 280, delay: 60 }}
-        out:fade={{ duration: 120 }}
-        class="toast-glass flex items-center gap-2 rounded-[2px] px-3 py-2 text-sm font-medium text-white shadow-xl transition-all duration-300"
-        role={toast.type === 'error' ? 'alert' : 'status'}
-        class:toast-success={toast.type === 'success'}
-        class:toast-error={toast.type === 'error'}
-        class:toast-info={toast.type === 'info'}
-        class:toast-warning={toast.type === 'warning'}
-        onmouseenter={() => pauseToast(toast.id, 'hover')}
-        onmouseleave={() => resumeToast(toast.id, 'hover')}
-        onfocusin={() => pauseToast(toast.id, 'focus')}
-        onfocusout={(event) => {
-          const nextTarget = event.relatedTarget as Node | null;
-          if (!nextTarget || !event.currentTarget.contains(nextTarget)) {
-            resumeToast(toast.id, 'focus');
-          }
-        }}
-      >
-        <span class="min-w-0 flex-1">{toast.message}</span>
-        {#if toast.action}
-          <button
-            type="button"
-            class="shrink-0 underline decoration-primary-300 underline-offset-2 hover:text-primary-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300"
-            onclick={async (event) => {
-              const button = event.currentTarget;
-              await toast.action?.run();
-              if (document.activeElement === button) {
-                focusMainContent();
-              }
-              removeToast(toast.id);
-            }}>{toast.action.label}</button
-          >
-        {/if}
-        <button
-          type="button"
-          class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-white/75 transition hover:bg-white/10 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-white"
-          aria-label="Dismiss notification"
-          onclick={(event) => {
-            if (document.activeElement === event.currentTarget) {
-              focusMainContent();
-            }
-            removeToast(toast.id);
-          }}
-        >
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 16 16"
-            class="h-3.5 w-3.5"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-          >
-            <path d="m4 4 8 8M12 4l-8 8" />
-          </svg>
-        </button>
-      </div>
-    {/snippet}
-
     {#if !cachedArticle}
       <!-- Toast container -->
       <div
-        class="app-toasts fixed right-5 z-50 flex max-h-[50dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto md:bottom-5 {isArticleView
+        class="app-toasts fixed right-5 z-50 flex max-h-[50dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto {isArticleView
           ? offlineState !== 'online'
-            ? 'bottom-[calc(var(--fmm-reader-bar-height)+2.75rem+env(safe-area-inset-bottom))]'
-            : 'bottom-[calc(var(--fmm-reader-bar-height)+0.75rem+env(safe-area-inset-bottom))]'
+            ? 'app-toasts-reader bottom-[calc(var(--fmm-reader-toast-bottom)+var(--fmm-mobile-status-height))] md:bottom-[var(--fmm-reader-toast-bottom)]'
+            : 'app-toasts-reader bottom-[var(--fmm-reader-toast-bottom)]'
           : offlineState !== 'online'
-            ? 'bottom-[calc(var(--fmm-mobile-nav-height)+2.75rem+env(safe-area-inset-bottom))]'
-            : 'bottom-[calc(var(--fmm-mobile-nav-height)+1.25rem+env(safe-area-inset-bottom))]'}"
+            ? 'bottom-[calc(var(--fmm-mobile-nav-height)+var(--fmm-mobile-status-height)+1.25rem+env(safe-area-inset-bottom))] md:bottom-5'
+            : 'bottom-[calc(var(--fmm-mobile-nav-height)+1.25rem+env(safe-area-inset-bottom))] md:bottom-5'}"
         aria-live="polite"
         aria-atomic="false"
       >
@@ -1801,7 +1966,9 @@
         class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-md"
         transition:fade={{ duration: 200 }}
         onclick={(event) => {
-          if (event.target === event.currentTarget) showAddFeedModal = false;
+          if (event.target === event.currentTarget && !addFeedBusy) {
+            showAddFeedModal = false;
+          }
         }}
         role="presentation"
       >
@@ -1812,12 +1979,16 @@
           role="dialog"
           aria-modal="true"
           aria-labelledby="add-feed-title"
+          aria-busy={addFeedBusy}
           tabindex="-1"
         >
           <ModalHeader
             id="add-feed-title"
             title="Add New Feed"
-            onClose={() => (showAddFeedModal = false)}
+            closeDisabled={addFeedBusy}
+            onClose={() => {
+              if (!addFeedBusy) showAddFeedModal = false;
+            }}
           />
 
           <FeedSubscriptionForm
@@ -1826,7 +1997,12 @@
             submitLabel="Add Feed"
             submittingLabel="Adding..."
             allowAddAnother={true}
-            onCancel={() => (showAddFeedModal = false)}
+            onBusyChange={(busy) => {
+              addFeedBusy = busy;
+            }}
+            onCancel={() => {
+              if (!addFeedBusy) showAddFeedModal = false;
+            }}
             onSuccess={handleFeedSubscribed}
           />
         </div>
@@ -1840,9 +2016,83 @@
   </div>
 {:else}
   <main id="main-content" tabindex="-1" class="relative z-10 min-h-dvh">
-    {@render children()}
+    {#if isLoginRoute || !isSignedOutPendingLogin}
+      {@render children()}
+    {/if}
   </main>
+  {#if toasts.length > 0}
+    <div
+      class="app-toasts fixed right-5 bottom-5 z-50 flex max-h-[50dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto"
+      aria-live="polite"
+      aria-atomic="false"
+    >
+      {#each toasts as toast (toast.id)}
+        {@render toastCard(toast)}
+      {/each}
+    </div>
+  {/if}
 {/if}
+
+{#snippet toastCard(toast: (typeof toasts)[number])}
+  <div
+    in:fly={{ y: 12, duration: 280, delay: 60 }}
+    out:fade={{ duration: 120 }}
+    class="toast-glass flex items-center gap-2 rounded-[2px] px-3 py-2 text-sm font-medium text-white shadow-xl transition-all duration-300"
+    role={toast.type === 'error' ? 'alert' : 'status'}
+    class:toast-success={toast.type === 'success'}
+    class:toast-error={toast.type === 'error'}
+    class:toast-info={toast.type === 'info'}
+    class:toast-warning={toast.type === 'warning'}
+    onmouseenter={() => pauseToast(toast.id, 'hover')}
+    onmouseleave={() => resumeToast(toast.id, 'hover')}
+    onfocusin={() => pauseToast(toast.id, 'focus')}
+    onfocusout={(event) => {
+      const nextTarget = event.relatedTarget as Node | null;
+      if (!nextTarget || !event.currentTarget.contains(nextTarget)) {
+        resumeToast(toast.id, 'focus');
+      }
+    }}
+  >
+    <span class="min-w-0 flex-1">{toast.message}</span>
+    {#if toast.action}
+      <button
+        type="button"
+        class="shrink-0 underline decoration-primary-300 underline-offset-2 hover:text-primary-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300"
+        onclick={async (event) => {
+          const button = event.currentTarget;
+          await toast.action?.run();
+          if (document.activeElement === button) {
+            focusMainContent();
+          }
+          removeToast(toast.id);
+        }}>{toast.action.label}</button
+      >
+    {/if}
+    <button
+      type="button"
+      class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-white/75 transition hover:bg-white/10 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-white"
+      aria-label="Dismiss notification"
+      onclick={(event) => {
+        if (document.activeElement === event.currentTarget) {
+          focusMainContent();
+        }
+        removeToast(toast.id);
+      }}
+    >
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 16 16"
+        class="h-3.5 w-3.5"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.8"
+        stroke-linecap="round"
+      >
+        <path d="m4 4 8 8M12 4l-8 8" />
+      </svg>
+    </button>
+  </div>
+{/snippet}
 
 <style>
   /* Svelte keeps exiting elements mounted until their fade finishes. */

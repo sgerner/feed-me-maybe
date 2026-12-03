@@ -30,6 +30,7 @@ import {
 const ACTIVE_SCOPE_KEY = 'active-scope';
 
 let operationQueue: Promise<void> = Promise.resolve();
+let clearGeneration = 0;
 
 function serialize<T>(operation: () => Promise<T>): Promise<T> {
   const result = operationQueue.then(operation, operation);
@@ -68,9 +69,10 @@ async function activateOfflineUserInternal(userScope: string): Promise<string> {
   // Account switches are a hard privacy boundary. A single-origin PWA must
   // not leave the previous account's articles available to the next one.
   if (previousScope !== undefined && previousScope !== scope) {
+    clearGeneration += 1;
     await clearOfflineStores();
     clearReaderWebStorage();
-    await clearPrivateCacheStorage();
+    await clearPrivateCacheStorage().catch(() => undefined);
   }
 
   if (previousScope !== scope) {
@@ -104,8 +106,8 @@ function makeCachedArticle(
   scope: string,
   article: OfflineArticle,
   previous?: CachedArticle,
+  timestamp: number = now(),
 ): CachedArticle {
-  const timestamp = now();
   const normalized = normalizeArticleFlags(article);
   const candidate: CachedArticle = {
     ...normalized,
@@ -128,6 +130,8 @@ function hasCachedArticleChanged(
   return (
     previous.id !== next.id ||
     previous.url !== next.url ||
+    (previous.external_url ?? null) !== (next.external_url ?? null) ||
+    (previous.comments_url ?? null) !== (next.comments_url ?? null) ||
     previous.title !== next.title ||
     (previous.author ?? null) !== (next.author ?? null) ||
     (previous.summary ?? null) !== (next.summary ?? null) ||
@@ -205,6 +209,10 @@ function sortArticles(a: CachedArticle, b: CachedArticle): number {
   return bDate - aDate || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
 }
 
+function isActiveOutboxMutation(mutation: OfflineMutation): boolean {
+  return mutation.state === 'pending' || mutation.state === 'processing';
+}
+
 function applyPendingIntent(
   scope: string,
   article: OfflineArticle,
@@ -213,7 +221,9 @@ function applyPendingIntent(
   return mutations
     .filter(
       (mutation) =>
-        mutation.scope === scope && mutation.articleId === article.id,
+        mutation.scope === scope &&
+        mutation.articleId === article.id &&
+        isActiveOutboxMutation(mutation),
     )
     .sort((a, b) => a.sequence - b.sequence)
     .reduce(
@@ -258,6 +268,7 @@ function getPendingSaveKeys(
     .filter(
       (candidate) =>
         candidate.scope === scope &&
+        isActiveOutboxMutation(candidate) &&
         (candidate.type === 'save' || candidate.type === 'unsave'),
     )
     .sort((a, b) => a.sequence - b.sequence)) {
@@ -305,6 +316,7 @@ export async function cacheArticles(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -323,7 +335,10 @@ export async function cacheArticles(
           },
           pending,
         );
-        merged.set(key, makeCachedArticle(scope, withLocalIntent, previous));
+        merged.set(
+          key,
+          makeCachedArticle(scope, withLocalIntent, previous, timestamp),
+        );
       }
     }
     const kept = trimArticles(
@@ -341,6 +356,7 @@ export async function cacheSavedArticles(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -352,6 +368,7 @@ export async function cacheSavedArticles(
           scope,
           applyPendingIntent(scope, article, pending),
           article,
+          timestamp,
         ),
       )
       .filter(
@@ -374,7 +391,7 @@ export async function cacheSavedArticles(
         },
         pending,
       );
-      return makeCachedArticle(scope, withLocalIntent, previous);
+      return makeCachedArticle(scope, withLocalIntent, previous, timestamp);
     });
     for (const article of incoming) merged.set(article.key, article);
     const kept = trimArticles(
@@ -870,23 +887,36 @@ export async function cacheOfflineSnapshot(
   snapshot: OfflineLibrarySnapshot,
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
+  const generation = clearGeneration;
   await serialize(async () => {
+    if (generation !== clearGeneration) return;
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
     const pendingArticleKeys = new Set(
       pending
-        .filter((mutation) => mutation.scope === scope)
+        .filter(
+          (mutation) =>
+            mutation.scope === scope && isActiveOutboxMutation(mutation),
+        )
         .map((mutation) => scopedKey(scope, mutation.articleId)),
     );
     const existingByKey = new Map(
       existing.map((article) => [article.key, article]),
     );
     const reconciled = new Map<string, CachedArticle>();
+    const savedSnapshotIds = Array.isArray(snapshot.savedArticles)
+      ? new Set(snapshot.savedArticles.map((article) => article.id))
+      : null;
 
     const incomingArticles = [
-      ...(snapshot.articles ?? []),
+      ...(snapshot.articles ?? []).map((article) =>
+        savedSnapshotIds && article.saved === undefined
+          ? { ...article, saved: savedSnapshotIds.has(article.id) }
+          : article,
+      ),
       ...(snapshot.savedArticles ?? []).map((article) => ({
         ...article,
         saved: true,
@@ -908,7 +938,12 @@ export async function cacheOfflineSnapshot(
       );
       reconciled.set(
         key,
-        makeCachedArticle(scope, withLocalIntent, existingByKey.get(key)),
+        makeCachedArticle(
+          scope,
+          withLocalIntent,
+          existingByKey.get(key),
+          timestamp,
+        ),
       );
     }
 
@@ -928,7 +963,7 @@ export async function cacheOfflineSnapshot(
         );
         reconciled.set(
           previous.key,
-          makeCachedArticle(scope, withLocalIntent, previous),
+          makeCachedArticle(scope, withLocalIntent, previous, timestamp),
         );
       }
     }
@@ -941,7 +976,9 @@ export async function cacheOfflineSnapshot(
     await commitArticleChanges(existing, kept);
   });
 
+  if (generation !== clearGeneration) return;
   for (const digest of snapshot.digests ?? []) {
+    if (generation !== clearGeneration) return;
     await cacheDigest(userScope, digest, limits);
   }
 }
@@ -960,6 +997,7 @@ export async function reconcileCachedFeed(
       },
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = normalizeOfflineScope(userScope);
     const existing = await getScopedArticles(scope);
     const updated: CachedArticle[] = [];
@@ -994,6 +1032,7 @@ export async function reconcileCachedFeed(
               : {}),
           },
           article,
+          timestamp,
         ),
       );
     }
@@ -1021,6 +1060,7 @@ export async function refreshOfflineArticleBodies(
     return false;
   }
 
+  const generation = clearGeneration;
   const response = await fetchImpl('/api/offline/articles', {
     credentials: 'include',
     cache: 'no-store',
@@ -1043,11 +1083,13 @@ export async function refreshOfflineArticleBodies(
     return false;
   }
 
+  if (generation !== clearGeneration) return false;
+
   await cacheOfflineSnapshot(userScope, {
     articles: snapshot.articles.filter(isOfflineArticle),
     savedArticles: snapshot.savedArticles.filter(isOfflineArticle),
   });
-  return true;
+  return generation === clearGeneration;
 }
 
 export async function applyMutationToCachedArticle(
@@ -1127,33 +1169,67 @@ export function clearReaderWebStorage(): void {
 
 export async function clearPrivateCacheStorage(): Promise<void> {
   if (typeof caches === 'undefined') return;
-  try {
-    const cacheNames = await caches.keys();
-    await Promise.all(
-      cacheNames
-        .filter((name) =>
-          (PRIVATE_CACHE_NAMES as readonly string[]).includes(name),
-        )
-        .map((name) => caches.delete(name)),
-    );
-  } catch {
-    // Ignore Cache Storage access errors in restricted or insecure contexts.
+  let keysError: unknown;
+  let targets: readonly string[] = PRIVATE_CACHE_NAMES;
+  if (typeof caches.keys === 'function') {
+    try {
+      const cacheNames = await caches.keys();
+      targets = cacheNames.filter((name) =>
+        (PRIVATE_CACHE_NAMES as readonly string[]).includes(name),
+      );
+    } catch (error) {
+      keysError = error;
+    }
+  }
+  const results = await Promise.allSettled(
+    targets.map((name) => caches.delete(name)),
+  );
+  if (keysError !== undefined) {
+    throw keysError;
+  }
+  const rejected = results.find(
+    (result): result is PromiseRejectedResult => result.status === 'rejected',
+  );
+  if (rejected) {
+    throw rejected.reason;
   }
 }
 
 export async function clearOfflinePrivateData(): Promise<void> {
+  clearGeneration += 1;
   return serialize(async () => {
-    await clearOfflineStores();
+    let cleanupError: unknown;
+
     clearReaderWebStorage();
-    await clearPrivateCacheStorage();
+
+    try {
+      await clearOfflineStores();
+    } catch (error) {
+      cleanupError ??= error;
+      await putMetaValue(ACTIVE_SCOPE_KEY, '').catch(() => undefined);
+    }
+
+    try {
+      await clearPrivateCacheStorage();
+    } catch (error) {
+      cleanupError ??= error;
+    }
 
     if (
       typeof navigator !== 'undefined' &&
       navigator.serviceWorker?.controller
     ) {
-      navigator.serviceWorker.controller.postMessage({
-        type: 'FEED_ME_MAYBE_CLEAR_PRIVATE_DATA',
-      });
+      try {
+        navigator.serviceWorker.controller.postMessage({
+          type: 'FEED_ME_MAYBE_CLEAR_PRIVATE_DATA',
+        });
+      } catch (error) {
+        cleanupError ??= error;
+      }
+    }
+
+    if (cleanupError !== undefined) {
+      throw cleanupError;
     }
   });
 }

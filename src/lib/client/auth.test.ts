@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   fetchWithCsrf: vi.fn(),
   addToast: vi.fn(),
   clearOfflinePrivateData: vi.fn(async () => undefined),
+  clearPrivateCacheStorage: vi.fn(async () => undefined),
+  clearReaderWebStorage: vi.fn(() => undefined),
   getOfflineMutations: vi.fn(async () => []),
   replayOfflineMutations: vi.fn<() => Promise<OfflineReplayResult>>(
     async () => ({
@@ -26,6 +28,8 @@ vi.mock('#lib/client/csrf.ts', () => ({ fetchWithCsrf: mocks.fetchWithCsrf }));
 vi.mock('#lib/stores/toast.svelte.ts', () => ({ addToast: mocks.addToast }));
 vi.mock('#lib/offline/index.ts', () => ({
   clearOfflinePrivateData: mocks.clearOfflinePrivateData,
+  clearPrivateCacheStorage: mocks.clearPrivateCacheStorage,
+  clearReaderWebStorage: mocks.clearReaderWebStorage,
   getOfflineMutations: mocks.getOfflineMutations,
   replayOfflineMutations: mocks.replayOfflineMutations,
 }));
@@ -154,6 +158,7 @@ describe('client auth, shell gating, returnTo, and logout helpers', () => {
       method: 'POST',
     });
     expect(mocks.clearOfflinePrivateData).toHaveBeenCalledOnce();
+    expect(mocks.goto).toHaveBeenCalledWith('/login', { replace: true });
   });
 
   it('guards mid-flush 401 auth loss during performLogout so remaining blocked mutations are preserved unless confirmed', async () => {
@@ -219,5 +224,127 @@ describe('client auth, shell gating, returnTo, and logout helpers', () => {
       method: 'POST',
     });
     expect(mocks.clearOfflinePrivateData).toHaveBeenCalledOnce();
+    expect(mocks.goto).toHaveBeenCalledWith('/login', { replace: true });
+  });
+
+  it('keeps the unsynced-action warning active when reading the IndexedDB outbox fails before or after replay', async () => {
+    const windowConfirm = vi.fn<(message?: string) => boolean>(() => false);
+    const assign = vi.fn();
+    vi.stubGlobal('window', {
+      confirm: windowConfirm,
+      location: { assign },
+    });
+    const onAborted = vi.fn();
+
+    try {
+      // 1. Initial IndexedDB outbox read fails -> default window.confirm warns and aborts on cancel
+      mocks.getOfflineMutations.mockRejectedValueOnce(
+        new Error('IDB UnknownError: unable to read outbox'),
+      );
+
+      const abortedInitialRead = await performLogout({
+        scope: 'admin',
+        onAborted,
+      });
+
+      expect(abortedInitialRead).toBe(false);
+      expect(windowConfirm).toHaveBeenCalledOnce();
+      expect(windowConfirm.mock.calls[0]?.[0]).toContain(
+        'Unsynced offline actions may be lost',
+      );
+      expect(onAborted).toHaveBeenCalledOnce();
+      expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+      expect(mocks.clearOfflinePrivateData).not.toHaveBeenCalled();
+      expect(assign).not.toHaveBeenCalled();
+
+      // 2. Post-replay IndexedDB outbox read fails -> confirmUnsynced receives null and aborts on false
+      const pendingItem = { id: 'm-1', state: 'pending' };
+      mocks.getOfflineMutations
+        .mockResolvedValueOnce([pendingItem as never])
+        .mockRejectedValueOnce(
+          new Error('IDB transaction aborted post-replay'),
+        );
+      const confirmCancelPostReplay = vi.fn(() => false);
+
+      const abortedPostReplayRead = await performLogout({
+        scope: 'admin',
+        confirmUnsynced: confirmCancelPostReplay,
+        onAborted,
+      });
+
+      expect(abortedPostReplayRead).toBe(false);
+      expect(mocks.replayOfflineMutations).toHaveBeenCalledWith('admin');
+      expect(confirmCancelPostReplay).toHaveBeenCalledWith(null);
+      expect(onAborted).toHaveBeenCalledTimes(2);
+      expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+      // 3. Explicit user confirmation after failed outbox read proceeds to server logout and exits shell
+      windowConfirm.mockReturnValueOnce(true);
+      mocks.getOfflineMutations.mockRejectedValueOnce(
+        new Error('IDB UnknownError: corrupted store'),
+      );
+      mocks.fetchWithCsrf.mockResolvedValueOnce(
+        Response.json({ success: true }, { status: 200 }),
+      );
+
+      const confirmedLogout = await performLogout({ scope: 'admin' });
+
+      expect(confirmedLogout).toBe(true);
+      expect(windowConfirm).toHaveBeenCalledTimes(2);
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledWith('/api/logout', {
+        method: 'POST',
+      });
+      expect(assign).toHaveBeenCalledWith('/login');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('exits the authenticated shell safely and runs fallback cache/storage cleanup when post-logout cleanup fails', async () => {
+    const postMessage = vi.fn();
+    const assign = vi.fn(() => {
+      throw new Error('navigation blocked');
+    });
+    vi.stubGlobal('navigator', {
+      onLine: true,
+      serviceWorker: { controller: { postMessage } },
+    });
+    vi.stubGlobal('window', {
+      location: { assign },
+    });
+
+    const onServerLoggedOut = vi.fn();
+    const onAborted = vi.fn();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true }, { status: 200 }),
+    );
+    mocks.clearOfflinePrivateData.mockRejectedValueOnce(
+      new Error('IndexedDB clear transaction failed'),
+    );
+
+    try {
+      const result = await performLogout({
+        scope: 'admin',
+        onServerLoggedOut,
+        onAborted,
+      });
+
+      expect(result).toBe(true);
+      expect(onServerLoggedOut).toHaveBeenCalledOnce();
+      expect(onAborted).not.toHaveBeenCalled();
+      expect(mocks.clearReaderWebStorage).toHaveBeenCalledOnce();
+      expect(mocks.clearPrivateCacheStorage).toHaveBeenCalledOnce();
+      expect(postMessage).toHaveBeenCalledWith({
+        type: 'FEED_ME_MAYBE_CLEAR_PRIVATE_DATA',
+      });
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        expect.stringContaining('Signed out'),
+        'warning',
+      );
+      expect(assign).toHaveBeenCalledWith('/login');
+      expect(mocks.goto).toHaveBeenCalledWith('/login', { replace: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

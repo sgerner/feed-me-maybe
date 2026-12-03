@@ -19,7 +19,11 @@ import {
   type OfflineReplayResult,
   type OfflineSyncStatus,
 } from './types';
-import { activateOfflineUser, applyMutationToCachedArticle } from './store';
+import {
+  activateOfflineUser,
+  applyMutationToCachedArticle,
+  refreshOfflineArticleBodies,
+} from './store';
 
 export interface ReplayResponse {
   ok: boolean;
@@ -296,6 +300,46 @@ export async function replayMutationBatch(
   };
 }
 
+export const OFFLINE_OUTBOX_CHANGE_EVENT = 'feed-me-maybe:outbox-change';
+
+export interface OfflineOutboxChangeDetail {
+  scope: string;
+  pendingCount: number;
+  blocked: boolean;
+  needsSignIn: boolean;
+}
+
+function emitOutboxChange(scope: string, mutations: OfflineMutation[]): void {
+  if (
+    'ServiceWorkerGlobalScope' in globalThis ||
+    typeof globalThis.dispatchEvent !== 'function' ||
+    typeof CustomEvent === 'undefined'
+  ) {
+    return;
+  }
+  const pendingCount = mutations.filter(
+    (mutation) =>
+      mutation.state === 'pending' || mutation.state === 'processing',
+  ).length;
+  const blocked = mutations.some(
+    (mutation) => mutation.state === 'blocked' || mutation.state === 'conflict',
+  );
+  const needsSignIn = mutations.some(
+    (mutation) =>
+      mutation.state === 'blocked' && mutation.blockedStatus === 401,
+  );
+  globalThis.dispatchEvent(
+    new CustomEvent<OfflineOutboxChangeDetail>(OFFLINE_OUTBOX_CHANGE_EVENT, {
+      detail: {
+        scope,
+        pendingCount,
+        blocked,
+        needsSignIn,
+      },
+    }),
+  );
+}
+
 function createId(prefix: string): string {
   const uuid = globalThis.crypto?.randomUUID?.();
   return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
@@ -305,12 +349,21 @@ export function requeueBlockedMutations(
   mutations: OfflineMutation[],
   now = Date.now(),
 ): OfflineMutation[] {
+  const conflictQueuedAt = Math.max(
+    now,
+    ...mutations
+      .filter((mutation) => mutation.state === 'conflict')
+      .map((mutation) => mutation.queuedAt + 1),
+  );
   return mutations.map((mutation) =>
     mutation.state === 'blocked' || mutation.state === 'conflict'
       ? {
           ...mutation,
           ...(mutation.state === 'conflict'
-            ? { idempotencyKey: createId('offline-idempotency') }
+            ? {
+                idempotencyKey: createId('offline-idempotency'),
+                queuedAt: conflictQueuedAt,
+              }
             : {}),
           attempts: 0,
           nextAttemptAt: now,
@@ -343,11 +396,16 @@ export function requeueUnauthorizedMutations(
 }
 
 export function isOfflineQueueDrained(result: OfflineReplayResult): boolean {
-  return (
-    result.state !== 'retrying' &&
-    result.state !== 'blocked' &&
-    result.nextAttemptAt === null
-  );
+  if (result.state === 'retrying' || result.nextAttemptAt !== null) {
+    return false;
+  }
+  if (result.needsSignIn !== undefined) {
+    return !result.needsSignIn;
+  }
+  if (result.state === 'blocked' && result.conflicts === 0) {
+    return false;
+  }
+  return true;
 }
 
 export async function retryUnauthorizedMutations(
@@ -361,8 +419,12 @@ export async function retryUnauthorizedMutations(
       mutation.state === 'blocked' && mutation.blockedStatus === 401,
   );
   if (unauthorized.length === 0) return [];
-  const requeued = requeueUnauthorizedMutations(unauthorized, now);
+  const nextMutations = requeueUnauthorizedMutations(mutations, now);
+  const requeued = nextMutations.filter(
+    (mutation, index) => mutation !== mutations[index],
+  );
   await putRecords('outbox', requeued);
+  emitOutboxChange(scope, nextMutations);
   notifyOfflineOutboxChanged(scope);
   return requeued;
 }
@@ -485,42 +547,47 @@ export async function enqueueOfflineMutation(
     const articleId = input.articleId.trim();
     if (!articleId) throw new Error('An article id is required');
 
-    const { mutation, hasAuthBlock } = await withOutboxLock(scope, async () => {
-      const existing = await getScopedMutations(scope);
-      const nextSequence =
-        Math.max(
-          Number((await getMetaValue(`outbox-sequence:${scope}`)) || 0),
-          ...existing.map((item) => item.sequence),
-        ) + 1;
-      const latestArticleQueuedAt = existing
-        .filter((item) => item.articleId === articleId)
-        .reduce((max, item) => Math.max(max, item.queuedAt), 0);
-      const queuedAt =
-        input.queuedAt ?? Math.max(Date.now(), latestArticleQueuedAt);
-      const built = buildMutation(
-        scope,
-        articleId,
-        input.type,
-        nextSequence,
-        queuedAt,
-        normalizeVisibleArticleIds(input.visibleArticleIds),
-        input.blockedStatus,
-        input.lastError,
-      );
-      const next = coalesceMutations([...existing, built]);
-      const nextKeys = new Set(next.map((item) => item.id));
-      const removed = existing
-        .filter((item) => !nextKeys.has(item.id))
-        .map((item) => item.id);
+    const { mutation, next, hasAuthBlock } = await withOutboxLock(
+      scope,
+      async () => {
+        const existing = await getScopedMutations(scope);
+        const nextSequence =
+          Math.max(
+            Number((await getMetaValue(`outbox-sequence:${scope}`)) || 0),
+            ...existing.map((item) => item.sequence),
+          ) + 1;
+        const latestArticleQueuedAt = existing
+          .filter((item) => item.articleId === articleId)
+          .reduce((max, item) => Math.max(max, item.queuedAt), 0);
+        const queuedAt =
+          input.queuedAt ?? Math.max(Date.now(), latestArticleQueuedAt);
+        const built = buildMutation(
+          scope,
+          articleId,
+          input.type,
+          nextSequence,
+          queuedAt,
+          normalizeVisibleArticleIds(input.visibleArticleIds),
+          input.blockedStatus,
+          input.lastError,
+        );
+        const coalesced = coalesceMutations([...existing, built]);
+        const nextKeys = new Set(coalesced.map((item) => item.id));
+        const removed = existing
+          .filter((item) => !nextKeys.has(item.id))
+          .map((item) => item.id);
 
-      await replaceRecords('outbox', next, removed);
-      await putMetaValue(`outbox-sequence:${scope}`, nextSequence);
-      await applyMutationToCachedArticle(scope, articleId, input.type);
-      return {
-        mutation: built,
-        hasAuthBlock: next.some(isAuthBlockedMutation),
-      };
-    });
+        await replaceRecords('outbox', coalesced, removed);
+        await putMetaValue(`outbox-sequence:${scope}`, nextSequence);
+        await applyMutationToCachedArticle(scope, articleId, input.type);
+        return {
+          mutation: built,
+          next: coalesced,
+          hasAuthBlock: coalesced.some(isAuthBlockedMutation),
+        };
+      },
+    );
+    emitOutboxChange(scope, next);
     notifyOfflineOutboxChanged(scope);
     if (!hasAuthBlock) {
       void requestOfflineBackgroundSync(scope);
@@ -607,6 +674,9 @@ async function replayScopedMutations(
     await putMetaValue(`outbox-last-synced:${scope}`, currentTime);
   }
   const hasAuthBlock = remaining.some(isAuthBlockedMutation);
+  const hasBlockedOrConflict = remaining.some(
+    (mutation) => mutation.state === 'blocked' || mutation.state === 'conflict',
+  );
   const hasPending = remaining.some(
     (mutation) =>
       mutation.state === 'pending' || mutation.state === 'processing',
@@ -619,7 +689,12 @@ async function replayScopedMutations(
         .sort((a, b) => a - b)[0] ?? null);
 
   let state: OfflineSyncStatus['state'] = 'idle';
-  if (hasAuthBlock || result.blocked > 0 || result.conflicts > 0) {
+  if (
+    hasAuthBlock ||
+    hasBlockedOrConflict ||
+    result.blocked > 0 ||
+    result.conflicts > 0
+  ) {
     state = 'blocked';
   } else if (result.retried > 0 || hasPending) {
     state = 'retrying';
@@ -627,9 +702,11 @@ async function replayScopedMutations(
     state = 'idle';
   }
 
+  emitOutboxChange(scope, remaining);
   notifyOfflineOutboxChanged(scope);
   return {
     state,
+    needsSignIn: hasAuthBlock,
     synced: result.synced,
     retried: result.retried,
     blocked: result.blocked,
@@ -640,6 +717,81 @@ async function replayScopedMutations(
   };
 }
 
+function isDismissableBlockedMutation(mutation: OfflineMutation): boolean {
+  return (
+    mutation.state === 'conflict' ||
+    (mutation.state === 'blocked' && mutation.blockedStatus !== 401)
+  );
+}
+
+const SNAPSHOT_REFRESH_THROTTLE_MS = 5 * 60 * 1_000;
+const snapshotRefreshState = new Map<
+  string,
+  { lastRefreshedAt: number; inFlight?: Promise<boolean> }
+>();
+
+export interface OutboxDismissedDetail {
+  scope: string;
+  dismissed: number;
+  refreshed: boolean;
+}
+
+const outboxDismissedListeners = new Set<
+  (detail: OutboxDismissedDetail) => void
+>();
+
+export function onOutboxDismissed(
+  listener: (detail: OutboxDismissedDetail) => void,
+): () => void {
+  outboxDismissedListeners.add(listener);
+  return () => {
+    outboxDismissedListeners.delete(listener);
+  };
+}
+
+export function getSnapshotRefreshInFlight(
+  userScope: string,
+): Promise<boolean> | undefined {
+  return snapshotRefreshState.get(normalizeOfflineScope(userScope))?.inFlight;
+}
+
+export function refreshCachedSnapshot(
+  userScope: string,
+  options: { force?: boolean; fetchImpl?: typeof fetch } = {},
+): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return Promise.resolve(false);
+  }
+  const scope = normalizeOfflineScope(userScope);
+  const entry = snapshotRefreshState.get(scope) ?? { lastRefreshedAt: 0 };
+  snapshotRefreshState.set(scope, entry);
+  const now = Date.now();
+
+  if (
+    !options.force &&
+    (entry.inFlight ||
+      now - entry.lastRefreshedAt < SNAPSHOT_REFRESH_THROTTLE_MS)
+  ) {
+    return entry.inFlight ?? Promise.resolve(false);
+  }
+
+  const run = async (): Promise<boolean> => {
+    entry.lastRefreshedAt = Date.now();
+    return refreshOfflineArticleBodies(scope, options.fetchImpl).catch(
+      () => false,
+    );
+  };
+
+  const next = entry.inFlight ? entry.inFlight.then(run, run) : run();
+  const tracked = next.finally(() => {
+    if (entry.inFlight === tracked) {
+      entry.inFlight = undefined;
+    }
+  });
+  entry.inFlight = tracked;
+  return tracked;
+}
+
 export async function retryBlockedOfflineMutations(
   userScope: string,
   options: { fetchImpl?: typeof fetch; now?: number } = {},
@@ -647,12 +799,64 @@ export async function retryBlockedOfflineMutations(
   const scope = normalizeOfflineScope(userScope);
   const now = options.now ?? Date.now();
   const mutations = await getOfflineMutations(scope);
-  const blocked = mutations.filter(
-    (mutation) => mutation.state === 'blocked' || mutation.state === 'conflict',
+  const nextMutations = requeueBlockedMutations(mutations, now);
+  const requeued = nextMutations.filter(
+    (mutation, index) => mutation !== mutations[index],
   );
-  const requeued = requeueBlockedMutations(blocked, now);
   await putRecords('outbox', requeued);
-  return replayOfflineMutations(scope, { ...options, now });
+  for (const mutation of requeued) {
+    await applyMutationToCachedArticle(
+      scope,
+      mutation.articleId,
+      mutation.type,
+    );
+  }
+  if (requeued.length > 0) {
+    emitOutboxChange(scope, nextMutations);
+  }
+  const result = await replayOfflineMutations(scope, { ...options, now });
+  if (result.synced > 0 || result.conflicts > 0) {
+    await refreshCachedSnapshot(scope, {
+      force: true,
+      fetchImpl: options.fetchImpl,
+    });
+  }
+  return result;
+}
+
+export async function dismissBlockedOfflineMutations(
+  userScope: string,
+  options: { fetchImpl?: typeof fetch } = {},
+): Promise<{ dismissed: number; remaining: number; refreshed: boolean }> {
+  const scope = normalizeOfflineScope(userScope);
+  const mutations = await getOfflineMutations(scope);
+  const dismissableIds = mutations
+    .filter(isDismissableBlockedMutation)
+    .map((mutation) => mutation.id);
+  if (dismissableIds.length > 0) {
+    await replaceRecords('outbox', [], dismissableIds);
+  }
+  const remaining = await getOfflineMutations(scope);
+  if (dismissableIds.length > 0) {
+    emitOutboxChange(scope, remaining);
+  }
+  const refreshed =
+    dismissableIds.length > 0
+      ? await refreshCachedSnapshot(scope, {
+          force: true,
+          fetchImpl: options.fetchImpl,
+        })
+      : false;
+  if (dismissableIds.length > 0) {
+    for (const listener of outboxDismissedListeners) {
+      listener({ scope, dismissed: dismissableIds.length, refreshed });
+    }
+  }
+  return {
+    dismissed: dismissableIds.length,
+    remaining: remaining.length,
+    refreshed,
+  };
 }
 
 export async function getOfflineSyncStatus(

@@ -64,6 +64,11 @@ const memory = vi.hoisted(() => {
   };
 });
 
+const navigationMocks = vi.hoisted(() => ({
+  goto: vi.fn(async () => undefined),
+}));
+
+vi.mock('$app/navigation', () => ({ goto: navigationMocks.goto }));
 vi.mock('./db', () => memory);
 
 import {
@@ -654,6 +659,237 @@ describe('outbox mid-session 401 FIFO pause and auth resume', () => {
       });
       expect(snapshotCalls.length).toBeGreaterThanOrEqual(1);
       dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('coordinates #149 FIFO outbox replay, failed IndexedDB outbox reads, and post-logout cleanup failures alongside #249 cache isolation', async () => {
+    const { performLogout, isSignedInShellActive } =
+      await import('#lib/client/auth.ts');
+    const { cacheArticles } = await import('./store');
+    const { handle } = await import('../../hooks.server');
+    const { POST: apiLogout } = await import('../../routes/api/logout/+server');
+    const { createSession, getSessionCookieName } =
+      await import('#lib/server/auth/session.ts');
+
+    const session = createSession();
+    let activeSessionId: string | undefined = session.id;
+    let signedOutSessionId: string | null = null;
+    const effectiveShellActive = (pathname: string) =>
+      isSignedInShellActive(
+        activeSessionId && activeSessionId === signedOutSessionId
+          ? undefined
+          : activeSessionId,
+        pathname,
+      );
+
+    await cacheArticles('admin', [
+      {
+        id: 'article-1',
+        url: 'https://example.com/1',
+        title: 'Cached Article 1',
+        saved: true,
+      },
+    ]);
+    const m1 = await enqueueOfflineMutation('admin', {
+      articleId: 'article-1',
+      type: 'read',
+      queuedAt: 8_000,
+    });
+    const m2 = await enqueueOfflineMutation('admin', {
+      articleId: 'article-2',
+      type: 'save',
+      queuedAt: 8_100,
+    });
+
+    const localMap = new Map<string, string>([
+      ['feed-me-maybe:reading-progress', '{"article-1":{"ratio":0.6}}'],
+      ['theme', 'mint'],
+    ]);
+    const sessionMap = new Map<string, string>([
+      ['feed-me-maybe:reader-queue', '{"ids":["article-1"]}'],
+    ]);
+    const makeStorage = (backing: Map<string, string>): Storage =>
+      ({
+        get length() {
+          return backing.size;
+        },
+        key(index: number) {
+          return [...backing.keys()][index] ?? null;
+        },
+        getItem(key: string) {
+          return backing.get(key) ?? null;
+        },
+        setItem(key: string, value: string) {
+          backing.set(key, value);
+        },
+        removeItem(key: string) {
+          backing.delete(key);
+        },
+        clear() {
+          backing.clear();
+        },
+      }) as Storage;
+
+    const cacheSet = new Set<string>([
+      'feed-me-maybe-article-images-v1',
+      'feed-me-maybe-precache-v2-http://localhost/',
+      'feed-me-maybe-immutable-chunks-v1',
+    ]);
+    const mockCaches = {
+      keys: vi.fn(async () => [...cacheSet]),
+      delete: vi.fn(async (name: string) => cacheSet.delete(name)),
+    };
+    const windowConfirm = vi.fn<(message?: string) => boolean>(() => false);
+    const assign = vi.fn();
+    let csrfCookie = 'logout-integration-csrf';
+
+    vi.stubGlobal('navigator', { onLine: true });
+    vi.stubGlobal('document', {
+      get cookie() {
+        return csrfCookie ? `feed-me-maybe-csrf=${csrfCookie}` : '';
+      },
+    });
+    vi.stubGlobal('window', {
+      confirm: windowConfirm,
+      dispatchEvent: vi.fn(),
+      location: { assign, pathname: '/saved', search: '', hash: '' },
+    });
+    vi.stubGlobal('localStorage', makeStorage(localMap));
+    vi.stubGlobal('sessionStorage', makeStorage(sessionMap));
+    vi.stubGlobal('caches', mockCaches);
+
+    const syncedSequence: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        const url = new URL(urlStr, 'http://localhost');
+        const request = new Request(url, init);
+        if (url.pathname === '/api/interactions') {
+          const clone = request.clone();
+          const body = (await clone.json()) as {
+            articleId: string;
+          };
+          syncedSequence.push(
+            `${body.articleId}:${request.headers.get('X-Offline-Idempotency-Key')}`,
+          );
+          return postInteraction({
+            request,
+            locals: activeSessionId ? { sessionId: activeSessionId } : {},
+          } as unknown as Parameters<typeof postInteraction>[0]);
+        }
+        if (url.pathname === '/api/logout') {
+          const jar = new Map<string, string>([
+            ...(activeSessionId
+              ? ([[getSessionCookieName(), activeSessionId]] as const)
+              : []),
+            ...(csrfCookie
+              ? ([['feed-me-maybe-csrf', csrfCookie]] as const)
+              : []),
+          ]);
+          const cookies = {
+            get: (name: string) => jar.get(name),
+            set: (name: string, val: string) => {
+              jar.set(name, val);
+            },
+            delete: (name: string) => {
+              jar.delete(name);
+            },
+            serialize: (name: string, val: string) => `${name}=${val}; Path=/`,
+          };
+          const res = await handle({
+            event: {
+              cookies,
+              locals: {},
+              request,
+              url,
+            } as unknown as Parameters<typeof handle>[0]['event'],
+            resolve: async (ev) =>
+              apiLogout(ev as unknown as Parameters<typeof apiLogout>[0]),
+          });
+          if (res.ok) {
+            activeSessionId = undefined;
+            csrfCookie = '';
+          }
+          return res;
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    );
+
+    try {
+      // 1. Failed IndexedDB outbox read warns via window.confirm and aborts when cancelled, keeping queued actions and caches intact
+      const readSpy = vi
+        .spyOn(memory, 'getAllRecords')
+        .mockImplementationOnce(async (storeName: string) => {
+          if (storeName === 'outbox') {
+            throw new Error('IDB outbox read failure');
+          }
+          return [...(memory.stores.get(storeName)?.values() ?? [])];
+        });
+
+      const abortedOnReadFailure = await performLogout({
+        scope: 'admin',
+        onServerLoggedOut: () => {
+          signedOutSessionId = session.id;
+        },
+      });
+      readSpy.mockRestore();
+
+      expect(abortedOnReadFailure).toBe(false);
+      expect(windowConfirm).toHaveBeenCalledOnce();
+      expect(windowConfirm.mock.calls[0]?.[0]).toContain(
+        'Unsynced offline actions may be lost',
+      );
+      expect(syncedSequence).toEqual([]);
+      expect((await getOfflineMutations('admin')).map((m) => m.id)).toEqual([
+        m1.id,
+        m2.id,
+      ]);
+      expect(cacheSet.has('feed-me-maybe-article-images-v1')).toBe(true);
+      expect(effectiveShellActive('/saved')).toBe(true);
+
+      // 2. Restore IndexedDB read, replay #149 FIFO queue, then fail IndexedDB clearOfflineStores after 200 /api/logout:
+      //    shell deactivates immediately, #249 private image cache & reader Web Storage clear while public shell caches survive, and /login navigation runs.
+      const clearSpy = vi
+        .spyOn(memory, 'clearOfflineStores')
+        .mockRejectedValueOnce(
+          new Error('IDB clear failure after server logout'),
+        );
+
+      const completedDespiteCleanupFailure = await performLogout({
+        scope: 'admin',
+        onServerLoggedOut: () => {
+          signedOutSessionId = session.id;
+        },
+      });
+      clearSpy.mockRestore();
+
+      expect(completedDespiteCleanupFailure).toBe(true);
+      expect(syncedSequence).toEqual([
+        `article-1:${m1.idempotencyKey}`,
+        `article-2:${m2.idempotencyKey}`,
+      ]);
+      expect(await getOfflineMutations('admin')).toEqual([]);
+      expect(effectiveShellActive('/saved')).toBe(false);
+      expect(assign).toHaveBeenCalledWith('/login');
+      expect(memory.meta.get('active-scope')).toBe('');
+      expect(cacheSet.has('feed-me-maybe-article-images-v1')).toBe(false);
+      expect(cacheSet.has('feed-me-maybe-precache-v2-http://localhost/')).toBe(
+        true,
+      );
+      expect(cacheSet.has('feed-me-maybe-immutable-chunks-v1')).toBe(true);
+      expect(localMap.has('feed-me-maybe:reading-progress')).toBe(false);
+      expect(sessionMap.has('feed-me-maybe:reader-queue')).toBe(false);
+      expect(localMap.get('theme')).toBe('mint');
+
+      // Re-activating even the same account after active-scope='' purges any leftover IndexedDB records
+      const { activateOfflineUser, getCachedArticles } =
+        await import('./store');
+      await activateOfflineUser('admin');
+      expect(await getCachedArticles('admin')).toEqual([]);
     } finally {
       vi.unstubAllGlobals();
     }
