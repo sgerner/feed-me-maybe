@@ -8,6 +8,7 @@ export {
   getCachedArticles,
   getCachedDigests,
   reconcileCachedFeed,
+  refreshOfflineArticleBodies,
 } from './store';
 export {
   enqueueOfflineMutation,

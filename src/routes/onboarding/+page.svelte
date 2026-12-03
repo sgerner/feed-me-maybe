@@ -6,8 +6,13 @@
   import FeedSubscriptionForm, {
     type FeedSubscriptionSuccessMeta,
   } from '#lib/components/FeedSubscriptionForm.svelte';
+  import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
-  import { openOpmlImportPicker } from '#lib/feeds.ts';
+  import {
+    openOpmlImportPicker,
+    reconcileOpmlOfflineCache,
+    type OpmlImportResult,
+  } from '#lib/feeds.ts';
 
   type AddedOnboardingFeed = {
     id: string;
@@ -47,10 +52,8 @@
   let loading = $state(false);
   let importing = $state(false);
   let opmlError = $state('');
-  let feedImportStatus = $state('');
-  let feedImportStatusKind = $state<'success' | 'warning' | 'error' | 'info'>(
-    'info',
-  );
+  let feedImportResult = $state<OpmlImportResult | null>(null);
+  let feedImportErrorsOpen = $state(false);
   let setupError = $state('');
   let addedFeeds = $state<AddedOnboardingFeed[]>(
     seedAddedFeedsFromPageData(page.data.feeds),
@@ -70,7 +73,10 @@
     step = 2;
     opmlError = '';
     setupError = '';
-    if (!preserveImportStatus) feedImportStatus = '';
+    if (!preserveImportStatus) {
+      feedImportResult = null;
+      feedImportErrorsOpen = false;
+    }
   }
 
   function returnToFeedsStep() {
@@ -119,6 +125,44 @@
     opmlError = '';
   }
 
+  function syncAddedFeedsFromServerRows(
+    serverFeeds: Array<Record<string, unknown>>,
+  ) {
+    const parsedServer = seedAddedFeedsFromPageData(serverFeeds);
+    if (parsedServer.length === 0) return;
+
+    const matchedServer = Array.from(
+      { length: parsedServer.length },
+      () => false,
+    );
+    const reconciled: AddedOnboardingFeed[] = [];
+
+    for (const existing of addedFeeds) {
+      const matchIndex = parsedServer.findIndex(
+        (candidate, idx) =>
+          !matchedServer[idx] &&
+          (candidate.id === existing.id ||
+            (Boolean(existing.url) &&
+              Boolean(candidate.url) &&
+              candidate.url === existing.url)),
+      );
+      if (matchIndex >= 0) {
+        matchedServer[matchIndex] = true;
+        reconciled.push(parsedServer[matchIndex]);
+      } else {
+        reconciled.push(existing);
+      }
+    }
+
+    for (let idx = 0; idx < parsedServer.length; idx += 1) {
+      if (!matchedServer[idx]) {
+        reconciled.push(parsedServer[idx]);
+      }
+    }
+
+    addedFeeds = reconciled;
+  }
+
   async function refreshAddedFeedsFromServer() {
     try {
       const response = await fetch('/api/feeds');
@@ -127,10 +171,7 @@
         feeds?: Array<Record<string, unknown>>;
       };
       if (Array.isArray(payload.feeds) && payload.feeds.length > 0) {
-        recordAddedFeeds(payload.feeds[0], {
-          feeds: payload.feeds,
-          addAnother: false,
-        });
+        syncAddedFeedsFromServerRows(payload.feeds);
       }
     } catch {
       // Keep client-side list if background refresh fails
@@ -145,6 +186,8 @@
       },
       onStart: () => {
         opmlError = '';
+        feedImportResult = null;
+        feedImportErrorsOpen = false;
       },
       onHttpError: (message) => {
         opmlError = message || 'Failed to import OPML';
@@ -152,25 +195,20 @@
       onNetworkError: () => {
         opmlError = 'Connection error';
       },
-      onSuccess: async ({ imported: importedCount, errors: importErrors }) => {
-        if (importErrors.length > 0) {
-          const firstError = importErrors[0];
-          feedImportStatus =
-            importedCount > 0
-              ? `Imported ${importedCount} feed${importedCount === 1 ? '' : 's'}. ${importErrors.length} could not be imported: ${firstError}`
-              : `No feeds were imported. ${importErrors.length} could not be imported: ${firstError}`;
-          feedImportStatusKind = importedCount > 0 ? 'warning' : 'error';
-        } else if (importedCount > 0) {
-          feedImportStatus = `Imported ${importedCount} feed${importedCount === 1 ? '' : 's'}.`;
-          feedImportStatusKind = 'success';
-        } else {
-          feedImportStatus = 'No new feeds were imported.';
-          feedImportStatusKind = 'info';
-        }
+      onSuccess: async (result) => {
+        feedImportResult = result;
+        const changedCount = result.added + result.updated;
+        feedImportErrorsOpen = changedCount === 0 && result.errors.length > 0;
 
-        if (importedCount > 0) {
+        if (changedCount > 0 || result.imported > 0) {
+          await reconcileOpmlOfflineCache(
+            String(page.data.userId || 'admin'),
+            result,
+          );
           await refreshAddedFeedsFromServer();
           finishFeeds(true);
+        } else if (result.unchanged > 0) {
+          await refreshAddedFeedsFromServer();
         }
       },
     });
@@ -340,18 +378,12 @@
           </button>
         {/if}
       </div>
-      {#if feedImportStatus}
-        <p
-          class="mt-3 text-sm {feedImportStatusKind === 'error'
-            ? 'text-error-300'
-            : 'text-surface-200'}"
-          role={feedImportStatusKind === 'warning' ||
-          feedImportStatusKind === 'error'
-            ? 'alert'
-            : 'status'}
-        >
-          {feedImportStatus}
-        </p>
+      {#if feedImportResult}
+        <OpmlImportSummary
+          result={feedImportResult}
+          bind:errorsOpen={feedImportErrorsOpen}
+          class="mt-3"
+        />
       {/if}
       {#if opmlError}
         <p id="opml-error" class="mt-3 text-sm text-error-300" role="alert">
@@ -390,18 +422,12 @@
         AI summaries and recommendations are optional. You can configure them in
         Settings.
       </p>
-      {#if feedImportStatus}
-        <p
-          class="mx-auto mt-4 max-w-lg text-sm {feedImportStatusKind === 'error'
-            ? 'text-error-300'
-            : 'text-surface-200'}"
-          role={feedImportStatusKind === 'warning' ||
-          feedImportStatusKind === 'error'
-            ? 'alert'
-            : 'status'}
-        >
-          {feedImportStatus}
-        </p>
+      {#if feedImportResult}
+        <OpmlImportSummary
+          result={feedImportResult}
+          bind:errorsOpen={feedImportErrorsOpen}
+          class="mx-auto mt-4 max-w-lg"
+        />
       {/if}
       <div
         class="mt-8 flex flex-col items-stretch justify-center gap-3 sm:flex-row sm:items-center"
