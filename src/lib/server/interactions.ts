@@ -356,6 +356,8 @@ export function recordInteraction(
             supersededTypes.includes('thumbs_down') ||
             supersededTypes.includes('hide'),
         });
+      } else if (type === 'unhide') {
+        refreshRankingAfterProfileMutation(articleId);
       } else {
         updateHeuristicScore(articleId);
       }

@@ -1,6 +1,10 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  cancelActiveFetchLogsForFeeds,
+  retryFeedsForFetch,
+} from '#lib/server/feed-management.ts';
+import {
   cancelQueuedArticleWorkForFeeds,
   deleteJobsForFeeds,
 } from '#lib/server/feed/job-queue.ts';
@@ -8,10 +12,13 @@ import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
-type BatchAction = 'enable' | 'disable' | 'set_category' | 'delete';
+type BatchAction =
+  'enable' | 'disable' | 'retry' | 'refresh' | 'set_category' | 'delete';
 const VALID_ACTIONS = new Set<BatchAction>([
   'enable',
   'disable',
+  'retry',
+  'refresh',
   'set_category',
   'delete',
 ]);
@@ -76,6 +83,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const placeholders = feedIds.map(() => '?').join(', ');
 
   let shouldWakePoller = false;
+  let queuedCount: number | undefined;
   const updated = db
     .transaction(() => {
       if (action === 'enable') {
@@ -84,16 +92,19 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             `SELECT id FROM feeds WHERE id IN (${placeholders}) AND enabled = 0`,
           )
           .all(...feedIds) as Array<{ id: string }>;
+        if (disabledRows.length === 0) {
+          return 0;
+        }
         const result = db
           .prepare(
             `
             UPDATE feeds
             SET enabled = 1,
-                error_count = CASE WHEN enabled = 0 THEN 0 ELSE error_count END,
-                last_error = CASE WHEN enabled = 0 THEN NULL ELSE last_error END,
-                last_fetch_status = CASE WHEN enabled = 0 AND last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
+                error_count = 0,
+                last_error = NULL,
+                last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
                 updated_at = ?
-            WHERE id IN (${placeholders})
+            WHERE id IN (${placeholders}) AND enabled = 0
           `,
           )
           .run(now, ...feedIds);
@@ -103,12 +114,20 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         return result.changes;
       }
 
+      if (action === 'retry' || action === 'refresh') {
+        const { retried, queued } = retryFeedsForFetch(feedIds, { now, db });
+        queuedCount = queued;
+        shouldWakePoller = queued > 0;
+        return retried;
+      }
+
       if (action === 'disable') {
         const changes = db
           .prepare(
             `UPDATE feeds SET enabled = 0, updated_at = ? WHERE id IN (${placeholders})`,
           )
           .run(now, ...feedIds).changes;
+        cancelActiveFetchLogsForFeeds(feedIds, now, db);
         cancelQueuedArticleWorkForFeeds(feedIds, db);
         return changes;
       }
@@ -136,5 +155,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     success: true,
     action,
     updated,
+    ...(queuedCount !== undefined ? { queued: queuedCount } : {}),
   });
 };

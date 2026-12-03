@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
+import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import {
+  sqlArticleAiWaveHeld,
+  sqlArticleCrawlUnsettled,
+} from '#lib/server/feed/job-queue.ts';
 import {
   getPreferenceFeatureKeysForArticles,
   updateHeuristicScore,
@@ -150,21 +155,27 @@ function getFeedbackTargets(
     .all() as Array<{ article_id: string }>;
   const processingIds = processingRows.map((row) => row.article_id);
 
+  const aiConfigured = isAiProcessingConfigured();
   const recentCutoff = now - RECENT_ARTICLE_WINDOW_MS;
   const unscoredRows = db
     .prepare(
       `SELECT a.id FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        WHERE f.enabled = 1
+         AND a.cleared_at IS NULL
          AND a.jev_score IS NULL
          AND COALESCE(a.hidden, 0) = 0
          AND COALESCE(a.rejected, 0) = 0
          AND COALESCE(a.thumbs_down, 0) = 0
          AND a.fetched_at >= ?
+         AND NOT ${sqlArticleCrawlUnsettled('a', 'f')}
+         AND (? = 0 OR NOT ${sqlArticleAiWaveHeld('a')})
        ORDER BY a.fetched_at DESC, a.id DESC
        LIMIT ?`,
     )
-    .all(recentCutoff, RECENT_UNSCORED_LIMIT) as Array<{ id: string }>;
+    .all(recentCutoff, aiConfigured ? 1 : 0, RECENT_UNSCORED_LIMIT) as Array<{
+    id: string;
+  }>;
 
   const affectedRows = db
     .prepare(
@@ -494,6 +505,11 @@ export function refreshRankingAfterFeedback(input: {
     : db.transaction(runMemoryUpdate).immediate();
 
   if (!learnedFeatures.size) {
+    if (input.type === 'boost') {
+      return refreshRankingAfterProfileMutations(articleIds, {
+        wakePoller: input.wakePoller,
+      });
+    }
     updateHeuristicScores(articleIds);
     return {
       revision,
@@ -582,8 +598,14 @@ export async function flushRankingRefreshQueue(
   limit = 8,
 ): Promise<number> {
   const db = getDb();
+  const hasAny = db
+    .prepare('SELECT 1 FROM ranking_refresh_queue LIMIT 1')
+    .get();
+  if (!hasAny) return 0;
+
   const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
   const rankingProviderConfigured = isRankingProviderConfigured();
+  const aiConfigured = isAiProcessingConfigured();
   // Normally the foreign key removes these with their articles. Clean up
   // leftovers from databases where foreign-key enforcement was disabled so
   // they cannot keep the poller waking on work that can never be processed.
@@ -593,31 +615,54 @@ export async function flushRankingRefreshQueue(
        SELECT 1 FROM articles a WHERE a.id = ranking_refresh_queue.article_id
      )`,
   ).run();
+  const maxQueued = Math.max(1, Math.floor(limit));
+  const scanLimit = Math.max(32, maxQueued * 4);
   const rows = db
     .prepare(
-      `SELECT q.article_id, q.requested_revision, q.heuristic_revision,
-              q.not_before, a.feed_id
-       FROM ranking_refresh_queue q
-       JOIN articles a ON a.id = q.article_id
-       JOIN feeds f ON f.id = a.feed_id
-       WHERE (? = 0 OR f.enabled = 0 OR q.not_before <= ?)
-         AND (
-           f.enabled = 0
-           OR NOT EXISTS (
-             SELECT 1 FROM jobs crawl
-             WHERE crawl.type = 'article_crawl'
-               AND crawl.status IN ('queued', 'processing')
-               AND CASE WHEN json_valid(crawl.payload) = 1
-                        THEN json_extract(crawl.payload, '$.articleId') END = q.article_id
+      `SELECT article_id, requested_revision, heuristic_revision, not_before, feed_id
+       FROM (
+         SELECT q.article_id, q.requested_revision, q.heuristic_revision,
+                q.not_before, q.created_at, a.feed_id,
+                CASE WHEN f.enabled = 0 THEN 0 ELSE 1 END AS disabled_first,
+                ROW_NUMBER() OVER (
+                  PARTITION BY a.feed_id
+                  ORDER BY q.created_at ASC, q.article_id ASC
+                ) AS feed_rank
+         FROM ranking_refresh_queue q
+         JOIN articles a ON a.id = q.article_id
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE (? = 0 OR f.enabled = 0 OR q.not_before <= ?)
+           AND (
+             f.enabled = 0
+             OR (
+               NOT EXISTS (
+                 SELECT 1 FROM jobs crawl
+                 WHERE crawl.type = 'article_crawl'
+                   AND crawl.status IN ('queued', 'processing')
+                   AND CASE WHEN json_valid(crawl.payload) = 1
+                            THEN json_extract(crawl.payload, '$.articleId') END = +q.article_id
+               )
+               AND (
+                 q.heuristic_revision IS NULL
+                 OR (
+                   NOT ${sqlArticleCrawlUnsettled('a', 'f')}
+                   AND (? = 0 OR NOT ${sqlArticleAiWaveHeld('a')})
+                 )
+               )
+             )
            )
-         )
-       ORDER BY q.created_at ASC, q.article_id ASC
+       ) ranked
+       ORDER BY ranked.disabled_first ASC,
+                ranked.feed_rank ASC,
+                ranked.created_at ASC,
+                ranked.article_id ASC
        LIMIT ?`,
     )
     .all(
       rankingProviderConfigured ? 1 : 0,
       now,
-      Math.max(1, Math.floor(limit)),
+      aiConfigured ? 1 : 0,
+      scanLimit,
     ) as Array<{
     article_id: string;
     requested_revision: number;
@@ -627,7 +672,11 @@ export async function flushRankingRefreshQueue(
   }>;
   if (!rows.length) return 0;
 
-  const { enqueueJevProcess } = await import('#lib/server/feed/job-queue.ts');
+  const {
+    canEnqueueRankingRefreshJevJob,
+    enqueueJevProcess,
+    isArticleReadyForRanking,
+  } = await import('#lib/server/feed/job-queue.ts');
 
   let queued = 0;
   for (const row of rows) {
@@ -638,6 +687,7 @@ export async function flushRankingRefreshQueue(
          JOIN feeds f ON f.id = a.feed_id
          WHERE a.id = ?
            AND f.enabled = 1
+           AND a.cleared_at IS NULL
            AND COALESCE(a.hidden, 0) = 0
            AND COALESCE(a.rejected, 0) = 0
            AND COALESCE(a.thumbs_down, 0) = 0`,
@@ -698,6 +748,14 @@ export async function flushRankingRefreshQueue(
       continue;
     }
 
+    if (!canEnqueueRankingRefreshJevJob(row.article_id, row.feed_id, db)) {
+      continue;
+    }
+
+    if (!isArticleReadyForRanking(row.article_id)) {
+      continue;
+    }
+
     const job = enqueueJevProcess(row.article_id, {
       feedId: row.feed_id,
       now,
@@ -710,7 +768,10 @@ export async function flushRankingRefreshQueue(
         'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ? AND heuristic_revision = ?',
       )
       .run(row.article_id, revision, revision);
-    if (deleted.changes === 1) queued += 1;
+    if (deleted.changes === 1) {
+      queued += 1;
+      if (queued >= maxQueued) break;
+    }
   }
   return queued;
 }

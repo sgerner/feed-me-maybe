@@ -622,4 +622,149 @@ describe('AI configuration API', () => {
       decryptProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
     ).toEqual({ apiKey: 'sk-rotated-during-outage' });
   });
+
+  it('preserves truncation tombstones across credential rotation and toggles while allowing retry on model change or explicit retryFailed', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const db = getDb();
+    const now = Date.now();
+    const creds = encrypt(JSON.stringify({ TEST_API_KEY: 'sk-initial' }));
+
+    db.prepare(
+      `INSERT INTO provider_configs
+       (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('trunc-cfg', 'test-provider', 'test-model', ?, ?, NULL, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('trunc-api-feed', 'https://example.com/trunc-api', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, read, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-api-transient', 'trunc-api-feed', 'https://example.com/t1', 'Transient', 'Readable summary text', 0, 0, ?, ?, ?),
+              ('art-api-trunc', 'trunc-api-feed', 'https://example.com/t2', 'Truncated', 'Readable summary text', 0, 0, ?, ?, ?),
+              ('art-api-manual-trunc', 'trunc-api-feed', 'https://example.com/t3', 'Manual Truncated', 'Readable summary text', 0, 0, ?, ?, ?)`,
+    ).run(now, now, now, now - 1, now, now, now - 2, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-transient', 'art-api-transient', 'failed', 'HTTP 503', ?, ?),
+              ('meta-trunc', 'art-api-trunc', 'failed', 'Truncated output', ?, ?),
+              ('meta-manual-trunc', 'art-api-manual-trunc', 'failed', 'Truncated output', ?, ?)`,
+    ).run(now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('failed-job-transient', 'ai_process', 'failed', ?, '{}', 3, 3, ?, ?),
+              ('failed-job-trunc', 'ai_process', 'failed', ?, ?, 1, 3, ?, ?),
+              ('failed-job-manual-trunc', 'ai_process', 'failed', ?, ?, 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-api-transient',
+        feedId: 'trunc-api-feed',
+      }),
+      now,
+      now,
+      JSON.stringify({
+        articleId: 'art-api-trunc',
+        feedId: 'trunc-api-feed',
+      }),
+      JSON.stringify({ truncation: true }),
+      now,
+      now,
+      JSON.stringify({
+        articleId: 'art-api-manual-trunc',
+        feedId: 'trunc-api-feed',
+      }),
+      JSON.stringify({ truncation: true }),
+      now,
+      now,
+    );
+
+    // 1. Rotating credentials on the same (providerId, modelId) retries transient failures while keeping truncation tombstones intact
+    const sameModelSave = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-rotated' },
+    });
+    expect(sameModelSave.status).toBe(200);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-transient'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-trunc'")
+        .pluck()
+        .get(),
+    ).toBe(1);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'art-api-trunc'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // 2. Toggling AI off and back on also preserves truncation tombstones without re-billing
+    expect((await post({ enabled: false })).status).toBe(200);
+    expect((await post({ enabled: true })).status).toBe(200);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-trunc'")
+        .pluck()
+        .get(),
+    ).toBe(1);
+
+    // 3. Changing modelId clears truncation tombstones and schedules them for fresh analysis
+    const switchedModelSave = await post({
+      providerId: 'test-provider',
+      modelId: 'local-qwen:32b',
+      config: { TEST_API_KEY: 'sk-rotated' },
+      customBaseUrl: 'http://127.0.0.1:11434/v1',
+    });
+    expect(switchedModelSave.status).toBe(200);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-trunc'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'art-api-trunc'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+
+    // 4. Explicit manual retryFailed also clears truncation tombstones when requested by the user
+    db.prepare("DELETE FROM jobs WHERE type = 'ai_process'").run();
+    db.prepare(
+      "UPDATE article_ai_metadata SET analysis_status = 'failed', analysis_error = 'Truncated output', processed_at = ? WHERE article_id = 'art-api-manual-trunc'",
+    ).run(now + 10);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('failed-job-manual-trunc-2', 'ai_process', 'failed', ?, '{"truncation":true}', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-api-manual-trunc',
+        feedId: 'trunc-api-feed',
+      }),
+      now + 10,
+      now + 10,
+    );
+    const retryRes = await post({ retryFailed: true });
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toMatchObject({ queued: 1 });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-manual-trunc-2'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+  });
 });
