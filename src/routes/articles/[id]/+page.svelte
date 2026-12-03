@@ -38,6 +38,7 @@
     formatContent,
     normalizeFragmentHref,
     normalizeUserContentId,
+    parseSrcsetCandidates,
     renderContent,
     shouldToggleReaderOutline,
     stripHtmlToText,
@@ -1174,9 +1175,9 @@
           image.getAttribute('src') ?? '',
           ...Array.from(picture.querySelectorAll('source')).flatMap(
             (sourceEl) =>
-              (sourceEl.getAttribute('srcset') ?? '')
-                .split(',')
-                .map((part) => part.trim().split(/\s+/)[0] ?? ''),
+              parseSrcsetCandidates(sourceEl.getAttribute('srcset') ?? '').map(
+                (entry) => entry.url,
+              ),
           ),
         ]
           .map((raw) =>
@@ -1479,8 +1480,7 @@
     if (
       !event.isPrimary ||
       (event.pointerType === 'mouse' && event.button !== 0) ||
-      (event.target instanceof Element &&
-        Boolean(event.target.closest('button, a')))
+      (event.target instanceof Element && Boolean(event.target.closest('a')))
     ) {
       return;
     }
@@ -1520,10 +1520,7 @@
 
   function handleLightboxTouchStart(event: TouchEvent) {
     if (lightboxSwipePointerId !== null || event.touches.length !== 1) return;
-    if (
-      event.target instanceof Element &&
-      Boolean(event.target.closest('button, a'))
-    ) {
+    if (event.target instanceof Element && Boolean(event.target.closest('a'))) {
       return;
     }
     const touch = event.touches[0];

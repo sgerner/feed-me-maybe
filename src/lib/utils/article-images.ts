@@ -30,6 +30,18 @@ const NON_CONTENT_TAGS = new Set([
   'pre',
 ]);
 
+const ESCAPED_SCANNER_TAGS = new Set([
+  'img',
+  'picture',
+  'source',
+  'figure',
+  'figcaption',
+  'a',
+  'br',
+]);
+
+const MAX_FIGURE_STACK_DEPTH = 64;
+
 const IMAGE_EXTENSION_RE =
   /\.(?:apng|avif|bmp|gif|heic|heif|ico|jfif|jpe?g|png|svg|tiff?|webp)$/i;
 
@@ -270,15 +282,10 @@ function extractUrlWidthHint(url: string): {
         }
       }
     }
-    if (
-      parsed.searchParams.get('name')?.toLowerCase() === 'orig' ||
-      parsed.searchParams.get('name')?.toLowerCase() === 'large'
-    ) {
+    const nameParam = parsed.searchParams.get('name')?.toLowerCase();
+    if (nameParam === 'orig' || nameParam === 'large') {
       return {
-        width:
-          parsed.searchParams.get('name')?.toLowerCase() === 'orig'
-            ? 4096
-            : 2048,
+        width: nameParam === 'orig' ? 4096 : 2048,
         hasSizingParams,
       };
     }
@@ -317,32 +324,276 @@ function uniqueUrls(urls: readonly string[]): string[] {
   return out;
 }
 
-function findTagEnd(html: string, startIndex: number): number {
-  let quote: '"' | "'" | null = null;
-  for (let i = startIndex; i < html.length; i++) {
-    const ch = html[i];
-    if (quote) {
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '>') {
+function isWhitespaceCode(code: number): boolean {
+  if (code === 32 || (code >= 9 && code <= 13)) return true;
+  if (code < 128) return false;
+  return /\s/.test(String.fromCharCode(code));
+}
+
+function isLineTerminatorCode(code: number): boolean {
+  return code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
+}
+
+function isAsciiAlphaCode(code: number): boolean {
+  return (code >= 97 && code <= 122) || (code >= 65 && code <= 90);
+}
+
+function isTagNameCharCode(code: number): boolean {
+  return (
+    isAsciiAlphaCode(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 ||
+    code === 58
+  );
+}
+
+function isAttrNameCode(code: number): boolean {
+  return isTagNameCharCode(code) || code === 95 || code === 46;
+}
+
+function isEscapedGtAt(text: string, index: number): boolean {
+  return (
+    index + 3 < text.length &&
+    text.charCodeAt(index) === 38 &&
+    (text.charCodeAt(index + 1) | 32) === 103 &&
+    (text.charCodeAt(index + 2) | 32) === 116 &&
+    text.charCodeAt(index + 3) === 59
+  );
+}
+
+function matchEscapedScannerTagPrefix(text: string, index: number): number {
+  if (index + 5 >= text.length) return -1;
+  if (
+    text.charCodeAt(index) !== 38 ||
+    (text.charCodeAt(index + 1) | 32) !== 108 ||
+    (text.charCodeAt(index + 2) | 32) !== 116 ||
+    text.charCodeAt(index + 3) !== 59
+  ) {
+    return -1;
+  }
+
+  let pos = index + 4;
+  if (pos < text.length && text.charCodeAt(pos) === 47) {
+    pos++;
+  }
+  const nameStart = pos;
+  while (
+    pos < text.length &&
+    pos - nameStart <= 11 &&
+    isTagNameCharCode(text.charCodeAt(pos))
+  ) {
+    pos++;
+  }
+  if (pos === nameStart || pos - nameStart > 10 || pos >= text.length) {
+    return -1;
+  }
+
+  const delim = text.charCodeAt(pos);
+  const validDelim =
+    delim === 47 || isWhitespaceCode(delim) || isEscapedGtAt(text, pos);
+  if (!validDelim) {
+    return -1;
+  }
+
+  const lowerName = text.slice(nameStart, pos).toLowerCase();
+  if (!ESCAPED_SCANNER_TAGS.has(lowerName)) {
+    return -1;
+  }
+
+  return pos;
+}
+
+function findLineEnd(text: string, fromIndex: number): number {
+  for (let i = fromIndex; i < text.length; i++) {
+    if (isLineTerminatorCode(text.charCodeAt(i))) {
       return i;
     }
+  }
+  return text.length;
+}
+
+function findNextEscapedGt(text: string, fromIndex: number): number {
+  let pos = fromIndex;
+  const limit = text.length - 4;
+  while (pos <= limit) {
+    const amp = text.indexOf('&', pos);
+    if (amp === -1 || amp > limit) return -1;
+    if (isEscapedGtAt(text, amp)) {
+      return amp;
+    }
+    pos = amp + 1;
   }
   return -1;
 }
 
-function parseTagAttributes(attrSource: string): Map<string, string> {
-  const attrs = new Map<string, string>();
-  const attrRegex =
-    /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-  let match: RegExpExecArray | null;
-  while ((match = attrRegex.exec(attrSource)) !== null) {
-    const name = match[1].toLowerCase();
-    const rawValue = match[2] ?? match[3] ?? match[4] ?? '';
-    attrs.set(name, decodeHtmlEntities(rawValue));
+function decodeEscapedScannerTags(text: string): string {
+  let firstAmp = text.indexOf('&');
+  if (firstAmp === -1) return text;
+
+  const chunks: string[] = [];
+  let lastEmit = 0;
+  let cursor = firstAmp;
+  let lineEnd = -1;
+  let nextGtPos = -1;
+
+  while (cursor < text.length) {
+    const amp = cursor === firstAmp ? firstAmp : text.indexOf('&', cursor);
+    firstAmp = -1;
+    if (amp === -1 || amp + 5 >= text.length) break;
+
+    const afterPrefix = matchEscapedScannerTagPrefix(text, amp);
+    if (afterPrefix === -1) {
+      cursor = amp + 1;
+      continue;
+    }
+
+    if (amp >= lineEnd) {
+      lineEnd = findLineEnd(text, amp);
+    }
+
+    if (nextGtPos < afterPrefix) {
+      nextGtPos = findNextEscapedGt(text, Math.max(afterPrefix, nextGtPos + 1));
+      if (nextGtPos === -1) {
+        break;
+      }
+    }
+
+    if (nextGtPos >= lineEnd) {
+      cursor = lineEnd < text.length ? lineEnd + 1 : text.length;
+      continue;
+    }
+
+    const tagEnd = nextGtPos + 4;
+    if (amp > lastEmit) {
+      chunks.push(text.slice(lastEmit, amp));
+    }
+    chunks.push(decodeHtmlEntities(text.slice(amp, tagEnd)));
+    lastEmit = tagEnd;
+    cursor = tagEnd;
   }
+
+  if (lastEmit === 0) return text;
+  if (lastEmit < text.length) {
+    chunks.push(text.slice(lastEmit));
+  }
+  return chunks.join('');
+}
+
+function parseTagAttributesRange(
+  html: string,
+  startIndex: number,
+  endIndex: number,
+): Map<string, string> {
+  const attrs = new Map<string, string>();
+  let pos = startIndex;
+
+  while (pos < endIndex) {
+    while (
+      pos < endIndex &&
+      (isWhitespaceCode(html.charCodeAt(pos)) || html.charCodeAt(pos) === 47)
+    ) {
+      pos++;
+    }
+    if (pos >= endIndex) break;
+
+    const nameStart = pos;
+    while (pos < endIndex && isAttrNameCode(html.charCodeAt(pos))) {
+      pos++;
+    }
+    if (pos === nameStart) {
+      const ch = html[pos];
+      if (ch === '"' || ch === "'") {
+        pos++;
+        while (pos < endIndex && html[pos] !== ch) pos++;
+        if (pos < endIndex) pos++;
+      } else {
+        pos++;
+      }
+      continue;
+    }
+
+    const name = html.slice(nameStart, pos).toLowerCase();
+    while (pos < endIndex && isWhitespaceCode(html.charCodeAt(pos))) {
+      pos++;
+    }
+    if (pos >= endIndex || html.charCodeAt(pos) !== 61) {
+      attrs.set(name, '');
+      continue;
+    }
+
+    pos++; // skip '='
+    while (pos < endIndex && isWhitespaceCode(html.charCodeAt(pos))) {
+      pos++;
+    }
+    if (pos >= endIndex) break;
+
+    const quote = html[pos];
+    if (quote === '"' || quote === "'") {
+      pos++;
+      const valueStart = pos;
+      while (pos < endIndex && html[pos] !== quote) {
+        pos++;
+      }
+      attrs.set(name, decodeHtmlEntities(html.slice(valueStart, pos)));
+      if (pos < endIndex) pos++;
+    } else {
+      const valueStart = pos;
+      while (
+        pos < endIndex &&
+        !isWhitespaceCode(html.charCodeAt(pos)) &&
+        html[pos] !== '"' &&
+        html[pos] !== "'"
+      ) {
+        pos++;
+      }
+      let valueEnd = pos;
+      if (valueEnd === endIndex && html.charCodeAt(valueEnd - 1) === 47) {
+        valueEnd--;
+      }
+      if (valueEnd > valueStart) {
+        attrs.set(name, decodeHtmlEntities(html.slice(valueStart, valueEnd)));
+      }
+    }
+  }
+
   return attrs;
+}
+
+function isSelfClosingTagRange(
+  html: string,
+  attrStart: number,
+  tagEnd: number,
+): boolean {
+  let trimEnd = tagEnd;
+  while (
+    trimEnd > attrStart &&
+    isWhitespaceCode(html.charCodeAt(trimEnd - 1))
+  ) {
+    trimEnd--;
+  }
+  if (trimEnd <= attrStart || html.charCodeAt(trimEnd - 1) !== 47) {
+    return false;
+  }
+  if (trimEnd - 1 === attrStart) {
+    return true;
+  }
+  const prevCode = html.charCodeAt(trimEnd - 2);
+  return isWhitespaceCode(prevCode) || prevCode === 34 || prevCode === 39;
+}
+
+function selectAttrCandidateSrc(attrs: Map<string, string>): string | null {
+  const candidates = [
+    attrs.get('src'),
+    attrs.get('data-src'),
+    attrs.get('data-lazy-src'),
+    attrs.get('data-original'),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && !isPlaceholderImageSrc(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 type RankedSourceOption = {
@@ -410,46 +661,34 @@ function pickBestSourceOption(
   return best.url;
 }
 
-function extractImageCandidates(
-  text: string,
+function scanHtmlCandidates(
+  html: string,
   baseUrl: string,
-): ExtractedCandidate[] {
-  const candidates: ExtractedCandidate[] = [];
+  onCandidate: (candidate: ExtractedCandidate) => boolean,
+): boolean {
   const resolveUrl = (value: string | undefined): string | undefined =>
     value ? (normalizeArticleImageUrl(value, baseUrl) ?? undefined) : undefined;
 
-  const decodedSource =
-    !/<[a-zA-Z]/.test(text) && /&lt;[a-zA-Z]/.test(text)
-      ? decodeHtmlEntities(text)
-      : text.replace(/&lt;img\b[^<\n]*?&gt;/gi, (tag) =>
-          decodeHtmlEntities(tag),
-        );
-
-  const html = decodedSource
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
-    .replace(/<!DOCTYPE[^>]*(?:>|$)/gi, '')
-    .replace(/<\?[\s\S]*?(?:\?>|$)/g, '')
-    .replace(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, '$1');
-
   const figureStack: FigureContext[] = [];
+  let excessFigureDepth = 0;
   let pictureContext: PictureContext | null = null;
   let anchorContext: AnchorContext | null = null;
   const nonContentStack: string[] = [];
   const nonContentCounts = new Map<string, number>();
 
-  const emitCandidate = (candidate: ExtractedCandidate) => {
-    candidates.push(candidate);
+  const emitCandidate = (candidate: ExtractedCandidate): boolean => {
     const activeFigure = figureStack[figureStack.length - 1];
     if (activeFigure && activeFigure.figcaptionDepth === 0) {
       activeFigure.candidates.push(candidate);
     }
+    return onCandidate(candidate);
   };
 
-  const flushAnchor = () => {
-    if (!anchorContext) return;
+  const flushAnchor = (): boolean => {
+    if (!anchorContext) return true;
     const ctx = anchorContext;
     anchorContext = null;
-    if (ctx.hasText || !ctx.images.length) return;
+    if (ctx.hasText || !ctx.images.length) return true;
 
     const linkUrl = normalizeLinkUrl(ctx.rawHref, baseUrl);
     const upgradeToHref = Boolean(
@@ -464,8 +703,11 @@ function extractImageCandidates(
       } else if (linkUrl) {
         image.linkHref = linkUrl;
       }
-      emitCandidate(image);
+      if (!emitCandidate(image)) {
+        return false;
+      }
     }
+    return true;
   };
 
   const flushFigure = (fig: FigureContext) => {
@@ -480,6 +722,13 @@ function extractImageCandidates(
 
   const appendVisibleText = (rawChunk: string) => {
     if (!rawChunk || nonContentStack.length > 0) return;
+    if (
+      !anchorContext &&
+      (figureStack.length === 0 ||
+        figureStack[figureStack.length - 1].figcaptionDepth === 0)
+    ) {
+      return;
+    }
     const decoded = decodeHtmlEntities(rawChunk);
     if (anchorContext && decoded.trim()) {
       anchorContext.hasText = true;
@@ -502,25 +751,111 @@ function extractImageCandidates(
       appendVisibleText(html.slice(i, lt));
     }
 
-    const headMatch = html
-      .slice(lt)
-      .match(/^<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>])/);
-    if (!headMatch) {
+    if (lt + 1 >= html.length) {
+      appendVisibleText('<');
+      break;
+    }
+
+    const nextCode = html.charCodeAt(lt + 1);
+
+    // Handle comments, CDATA, and <!...> declarations linearly without regex passes.
+    if (nextCode === 33) {
+      if (
+        lt + 3 < html.length &&
+        html.charCodeAt(lt + 2) === 45 &&
+        html.charCodeAt(lt + 3) === 45
+      ) {
+        const closeComment = html.indexOf('-->', lt + 4);
+        if (closeComment === -1) break;
+        i = closeComment + 3;
+        continue;
+      }
+      if (html.startsWith('<![CDATA[', lt)) {
+        const closeCdata = html.indexOf(']]>', lt + 9);
+        if (closeCdata === -1) {
+          appendVisibleText(html.slice(lt + 9));
+          break;
+        }
+        appendVisibleText(html.slice(lt + 9, closeCdata));
+        i = closeCdata + 3;
+        continue;
+      }
+      const closeDecl = html.indexOf('>', lt + 2);
+      if (closeDecl === -1) break;
+      i = closeDecl + 1;
+      continue;
+    }
+
+    if (nextCode === 63) {
+      const closePi = html.indexOf('?>', lt + 2);
+      if (closePi === -1) break;
+      i = closePi + 2;
+      continue;
+    }
+
+    let pos = lt + 1;
+    const isClosing = nextCode === 47;
+    if (isClosing) {
+      pos++;
+    }
+    if (pos >= html.length || !isAsciiAlphaCode(html.charCodeAt(pos))) {
       appendVisibleText('<');
       i = lt + 1;
       continue;
     }
 
-    const isClosing = headMatch[1] === '/';
-    const tagName = headMatch[2].toLowerCase();
-    const attrStart = lt + headMatch[0].length;
-    const tagEnd = findTagEnd(html, attrStart);
+    const nameStart = pos;
+    pos++;
+    while (pos < html.length && isTagNameCharCode(html.charCodeAt(pos))) {
+      pos++;
+    }
+    if (pos >= html.length) {
+      break;
+    }
+
+    const delimCode = html.charCodeAt(pos);
+    if (delimCode !== 62 && delimCode !== 47 && !isWhitespaceCode(delimCode)) {
+      appendVisibleText('<');
+      i = lt + 1;
+      continue;
+    }
+
+    const tagName = html.slice(nameStart, pos).toLowerCase();
+    const attrStart = pos;
+
+    let scanPos = attrStart;
+    let quote: '"' | "'" | null = null;
+    let tagEnd = -1;
+    let restartAt = -1;
+
+    while (scanPos < html.length) {
+      const ch = html[scanPos];
+      if (quote !== null) {
+        if (ch === quote) quote = null;
+        scanPos++;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        scanPos++;
+      } else if (ch === '<') {
+        restartAt = scanPos;
+        break;
+      } else if (ch === '>') {
+        tagEnd = scanPos;
+        break;
+      } else {
+        scanPos++;
+      }
+    }
+
+    if (restartAt !== -1) {
+      i = restartAt;
+      continue;
+    }
     if (tagEnd === -1) {
       break;
     }
 
-    const rawAttrPart = html.slice(attrStart, tagEnd);
-    const selfClosing = /\/\s*$/.test(rawAttrPart);
+    const selfClosing = isSelfClosingTagRange(html, attrStart, tagEnd);
     i = tagEnd + 1;
 
     if (NON_CONTENT_TAGS.has(tagName)) {
@@ -548,20 +883,28 @@ function extractImageCandidates(
 
     if (tagName === 'figure') {
       if (isClosing) {
-        const closedFigure = figureStack.pop();
-        if (closedFigure) {
-          flushFigure(closedFigure);
-          const parentFigure = figureStack[figureStack.length - 1];
-          if (parentFigure && parentFigure.figcaptionDepth === 0) {
-            parentFigure.candidates.push(...closedFigure.candidates);
+        if (excessFigureDepth > 0) {
+          excessFigureDepth--;
+        } else {
+          const closedFigure = figureStack.pop();
+          if (closedFigure) {
+            flushFigure(closedFigure);
+            const parentFigure = figureStack[figureStack.length - 1];
+            if (parentFigure && parentFigure.figcaptionDepth === 0) {
+              parentFigure.candidates.push(...closedFigure.candidates);
+            }
           }
         }
       } else if (!selfClosing) {
-        figureStack.push({
-          candidates: [],
-          captionParts: [],
-          figcaptionDepth: 0,
-        });
+        if (figureStack.length >= MAX_FIGURE_STACK_DEPTH) {
+          excessFigureDepth++;
+        } else {
+          figureStack.push({
+            candidates: [],
+            captionParts: [],
+            figcaptionDepth: 0,
+          });
+        }
       }
       continue;
     }
@@ -607,11 +950,11 @@ function extractImageCandidates(
 
     if (tagName === 'a') {
       if (isClosing) {
-        flushAnchor();
+        if (!flushAnchor()) return false;
       } else {
-        flushAnchor();
+        if (!flushAnchor()) return false;
         if (!selfClosing) {
-          const attrs = parseTagAttributes(rawAttrPart.replace(/\/\s*$/, ''));
+          const attrs = parseTagAttributesRange(html, attrStart, tagEnd);
           anchorContext = {
             rawHref: attrs.get('href'),
             hasText: false,
@@ -627,7 +970,7 @@ function extractImageCandidates(
     }
 
     if (tagName === 'source' && pictureContext) {
-      const attrs = parseTagAttributes(rawAttrPart.replace(/\/\s*$/, ''));
+      const attrs = parseTagAttributesRange(html, attrStart, tagEnd);
       const mimeType = attrs.get('type')?.trim();
       if (mimeType && !/^image\//i.test(mimeType)) {
         continue;
@@ -650,17 +993,11 @@ function extractImageCandidates(
     }
 
     if (tagName === 'img') {
-      const attrs = parseTagAttributes(rawAttrPart.replace(/\/\s*$/, ''));
-      const rawSrc = attrs.get('src');
-      const chosenRawSrc = !isPlaceholderImageSrc(rawSrc)
-        ? rawSrc
-        : attrs.get('data-src') ||
-          attrs.get('data-lazy-src') ||
-          attrs.get('data-original');
-      const normalizedImgSrc =
-        chosenRawSrc && !isPlaceholderImageSrc(chosenRawSrc)
-          ? normalizeArticleImageUrl(chosenRawSrc, baseUrl)
-          : null;
+      const attrs = parseTagAttributesRange(html, attrStart, tagEnd);
+      const chosenRawSrc = selectAttrCandidateSrc(attrs);
+      const normalizedImgSrc = chosenRawSrc
+        ? normalizeArticleImageUrl(chosenRawSrc, baseUrl)
+        : null;
 
       const rawImgSrcset = attrs.get('srcset') || attrs.get('data-srcset');
       const imgSrcsetEntries = rawImgSrcset
@@ -706,69 +1043,390 @@ function extractImageCandidates(
 
       if (anchorContext) {
         anchorContext.images.push(candidate);
-      } else {
-        emitCandidate(candidate);
+      } else if (!emitCandidate(candidate)) {
+        return false;
       }
     }
   }
 
-  flushAnchor();
+  if (!flushAnchor()) return false;
   while (figureStack.length > 0) {
     flushFigure(figureStack.pop()!);
   }
+  return true;
+}
 
-  const markdownSource = text
-    .replace(/```[\s\S]*?```/g, (block) => ' '.repeat(block.length))
-    .replace(/`[^`\n]+`/g, (span) => ' '.repeat(span.length));
+type BacktickRun = {
+  start: number;
+  len: number;
+  lineId: number;
+};
 
-  const linkedRanges: [number, number][] = [];
-  const linkedMdRegex =
-    /\[\s*!\[([^\]]*)]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
-  for (const match of markdownSource.matchAll(linkedMdRegex)) {
-    const start = match.index ?? 0;
-    linkedRanges.push([start, start + match[0].length]);
-    const [, rawAlt, rawImgSrc, rawHref] = match;
-    if (isPlaceholderImageSrc(rawImgSrc)) continue;
-    const normalizedImg = normalizeArticleImageUrl(rawImgSrc, baseUrl);
-    if (!normalizedImg) continue;
-    const linkUrl = normalizeLinkUrl(rawHref, baseUrl);
-    if (linkUrl && isImageTargetUrl(linkUrl)) {
-      candidates.push({
-        src: linkUrl,
-        alt: decodeHtmlEntities(rawAlt),
-        matchUrls: uniqueUrls([linkUrl, normalizedImg]),
-        upgradedFromLink: true,
-      });
+function stripMarkdownCodeLinear(text: string): string {
+  const firstTick = text.indexOf('`');
+  if (firstTick === -1) return text;
+
+  const runs: BacktickRun[] = [];
+  let scanCursor = firstTick;
+  let currentLineEnd = -1;
+  let lineId = 0;
+
+  while (scanCursor < text.length) {
+    const tick =
+      scanCursor === firstTick ? firstTick : text.indexOf('`', scanCursor);
+    if (tick === -1) break;
+    if (tick > currentLineEnd) {
+      currentLineEnd = findLineEnd(text, tick);
+      lineId++;
+    }
+    let end = tick + 1;
+    while (end < text.length && text.charCodeAt(end) === 96) {
+      end++;
+    }
+    runs.push({ start: tick, len: end - tick, lineId });
+    scanCursor = end;
+  }
+
+  if (runs.length < 2) return text;
+
+  const maxFenceAfter = new Int32Array(runs.length);
+  const nextSameInlineOnLine = new Int32Array(runs.length).fill(-1);
+  const inlineByLen = new Map<number, number>();
+  let seenLineId = -1;
+  let suffixMaxFence = 0;
+
+  for (let idx = runs.length - 1; idx >= 0; idx--) {
+    maxFenceAfter[idx] = suffixMaxFence;
+    const run = runs[idx];
+    if (run.lineId !== seenLineId) {
+      inlineByLen.clear();
+      seenLineId = run.lineId;
+    }
+    if (run.len >= 3) {
+      if (run.len > suffixMaxFence) {
+        suffixMaxFence = run.len;
+      }
     } else {
-      candidates.push({
-        src: normalizedImg,
-        alt: decodeHtmlEntities(rawAlt),
-        ...(linkUrl ? { linkHref: linkUrl } : {}),
-        matchUrls: [normalizedImg],
-      });
+      const nextIdx = inlineByLen.get(run.len);
+      if (nextIdx !== undefined) {
+        nextSameInlineOnLine[idx] = nextIdx;
+      }
+      inlineByLen.set(run.len, idx);
     }
   }
 
-  for (const match of markdownSource.matchAll(
-    /!\[([^\]]*)]\(([^)\s]+)(?:\s+"[^"]*")?\)/g,
-  )) {
-    const idx = match.index ?? 0;
-    if (linkedRanges.some(([start, end]) => idx >= start && idx < end)) {
+  const chunks: string[] = [];
+  let lastEmit = 0;
+  let r = 0;
+
+  while (r < runs.length) {
+    const openRun = runs[r];
+    if (openRun.len >= 3) {
+      if (maxFenceAfter[r] < openRun.len) {
+        r++;
+        continue;
+      }
+      let closeIdx = r + 1;
+      while (closeIdx < runs.length && runs[closeIdx].len < openRun.len) {
+        closeIdx++;
+      }
+      if (closeIdx >= runs.length) {
+        r++;
+        continue;
+      }
+      const closeRun = runs[closeIdx];
+      const blankStart = openRun.start;
+      const blankEnd = closeRun.start + closeRun.len;
+      if (blankStart > lastEmit) {
+        chunks.push(text.slice(lastEmit, blankStart));
+      }
+      chunks.push(' '.repeat(blankEnd - blankStart));
+      lastEmit = blankEnd;
+      r = closeIdx + 1;
       continue;
     }
-    const [, rawAlt, rawSrc] = match;
-    if (isPlaceholderImageSrc(rawSrc)) continue;
-    const normalizedImg = normalizeArticleImageUrl(rawSrc, baseUrl);
-    if (normalizedImg) {
-      candidates.push({
-        src: normalizedImg,
-        alt: decodeHtmlEntities(rawAlt),
-        matchUrls: [normalizedImg],
-      });
+
+    const closeIdx = nextSameInlineOnLine[r];
+    if (closeIdx === -1) {
+      r++;
+      continue;
+    }
+    const closeRun = runs[closeIdx];
+    const blankStart = openRun.start;
+    const blankEnd = closeRun.start + closeRun.len;
+    if (blankStart > lastEmit) {
+      chunks.push(text.slice(lastEmit, blankStart));
+    }
+    chunks.push(' '.repeat(blankEnd - blankStart));
+    lastEmit = blankEnd;
+    r = closeIdx + 1;
+  }
+
+  if (lastEmit === 0) return text;
+  if (lastEmit < text.length) {
+    chunks.push(text.slice(lastEmit));
+  }
+  return chunks.join('');
+}
+
+function findBangBracketInRange(
+  text: string,
+  startIndex: number,
+  endIndex: number,
+): number {
+  const limit = endIndex - 1;
+  for (let i = startIndex; i < limit; i++) {
+    if (text.charCodeAt(i) === 33 && text.charCodeAt(i + 1) === 91) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+type MarkdownParenMatch =
+  | { matched: true; rawUrl: string; nextCursor: number }
+  | { matched: false; nextCursor: number };
+
+function parseMarkdownParenTarget(
+  text: string,
+  parenIndex: number,
+): MarkdownParenMatch {
+  const srcStart = parenIndex + 1;
+  let srcEnd = srcStart;
+  let lastBracketInSrc = -1;
+
+  while (srcEnd < text.length) {
+    const code = text.charCodeAt(srcEnd);
+    if (code === 41 || isWhitespaceCode(code)) {
+      break;
+    }
+    if (code === 93) {
+      lastBracketInSrc = srcEnd;
+    }
+    srcEnd++;
+  }
+
+  if (srcEnd === srcStart) {
+    return { matched: false, nextCursor: srcStart };
+  }
+  if (srcEnd >= text.length) {
+    return { matched: false, nextCursor: text.length };
+  }
+
+  const resumeInSrc = findBangBracketInRange(
+    text,
+    lastBracketInSrc !== -1 ? lastBracketInSrc + 1 : srcStart,
+    srcEnd,
+  );
+
+  if (text.charCodeAt(srcEnd) === 41) {
+    return {
+      matched: true,
+      rawUrl: text.slice(srcStart, srcEnd),
+      nextCursor: srcEnd + 1,
+    };
+  }
+
+  let wsEnd = srcEnd;
+  while (wsEnd < text.length && isWhitespaceCode(text.charCodeAt(wsEnd))) {
+    wsEnd++;
+  }
+  if (wsEnd >= text.length) {
+    return {
+      matched: false,
+      nextCursor: resumeInSrc !== -1 ? resumeInSrc : text.length,
+    };
+  }
+
+  if (text.charCodeAt(wsEnd) !== 34) {
+    return {
+      matched: false,
+      nextCursor: resumeInSrc !== -1 ? resumeInSrc : wsEnd,
+    };
+  }
+
+  const closeQuote = text.indexOf('"', wsEnd + 1);
+  if (closeQuote === -1) {
+    return {
+      matched: false,
+      nextCursor: resumeInSrc !== -1 ? resumeInSrc : wsEnd + 1,
+    };
+  }
+
+  if (closeQuote + 1 < text.length && text.charCodeAt(closeQuote + 1) === 41) {
+    return {
+      matched: true,
+      rawUrl: text.slice(srcStart, srcEnd),
+      nextCursor: closeQuote + 2,
+    };
+  }
+
+  return {
+    matched: false,
+    nextCursor: resumeInSrc !== -1 ? resumeInSrc : wsEnd + 1,
+  };
+}
+
+function scanMarkdownCandidates(
+  rawText: string,
+  baseUrl: string,
+  onCandidate: (candidate: ExtractedCandidate) => boolean,
+): boolean {
+  if (rawText.indexOf('![') === -1) return true;
+  const text = stripMarkdownCodeLinear(rawText);
+
+  let cursor = 0;
+  let lastConsumedEnd = 0;
+
+  while (cursor < text.length) {
+    const open = text.indexOf('![', cursor);
+    if (open === -1) break;
+
+    const closeBracket = text.indexOf(']', open + 2);
+    if (closeBracket === -1) {
+      break;
+    }
+
+    if (
+      closeBracket + 1 >= text.length ||
+      text.charCodeAt(closeBracket + 1) !== 40
+    ) {
+      cursor = closeBracket + 1;
+      continue;
+    }
+
+    const imgTarget = parseMarkdownParenTarget(text, closeBracket + 1);
+    if (!imgTarget.matched) {
+      cursor = imgTarget.nextCursor;
+      continue;
+    }
+
+    const rawAlt = text.slice(open + 2, closeBracket);
+    const rawImgSrc = imgTarget.rawUrl;
+
+    let back = open - 1;
+    while (back >= lastConsumedEnd && isWhitespaceCode(text.charCodeAt(back))) {
+      back--;
+    }
+    const hasLeadingLinkBracket =
+      back >= lastConsumedEnd &&
+      text.charCodeAt(back) === 91 &&
+      (back === 0 || text.charCodeAt(back - 1) !== 33);
+
+    if (hasLeadingLinkBracket) {
+      let fwd = imgTarget.nextCursor;
+      while (fwd < text.length && isWhitespaceCode(text.charCodeAt(fwd))) {
+        fwd++;
+      }
+      if (
+        fwd + 1 < text.length &&
+        text.charCodeAt(fwd) === 93 &&
+        text.charCodeAt(fwd + 1) === 40
+      ) {
+        const linkTarget = parseMarkdownParenTarget(text, fwd + 1);
+        if (linkTarget.matched) {
+          cursor = linkTarget.nextCursor;
+          lastConsumedEnd = cursor;
+          if (!isPlaceholderImageSrc(rawImgSrc)) {
+            const normalizedImg = normalizeArticleImageUrl(rawImgSrc, baseUrl);
+            if (normalizedImg) {
+              const linkUrl = normalizeLinkUrl(linkTarget.rawUrl, baseUrl);
+              const candidate: ExtractedCandidate =
+                linkUrl && isImageTargetUrl(linkUrl)
+                  ? {
+                      src: linkUrl,
+                      alt: decodeHtmlEntities(rawAlt),
+                      matchUrls: uniqueUrls([linkUrl, normalizedImg]),
+                      upgradedFromLink: true,
+                    }
+                  : {
+                      src: normalizedImg,
+                      alt: decodeHtmlEntities(rawAlt),
+                      ...(linkUrl ? { linkHref: linkUrl } : {}),
+                      matchUrls: [normalizedImg],
+                    };
+              if (!onCandidate(candidate)) {
+                return false;
+              }
+            }
+          }
+          continue;
+        }
+        cursor = linkTarget.nextCursor;
+        lastConsumedEnd = cursor;
+        if (!isPlaceholderImageSrc(rawImgSrc)) {
+          const normalizedImg = normalizeArticleImageUrl(rawImgSrc, baseUrl);
+          if (
+            normalizedImg &&
+            !onCandidate({
+              src: normalizedImg,
+              alt: decodeHtmlEntities(rawAlt),
+              matchUrls: [normalizedImg],
+            })
+          ) {
+            return false;
+          }
+        }
+        continue;
+      }
+    }
+
+    cursor = imgTarget.nextCursor;
+    lastConsumedEnd = cursor;
+    if (!isPlaceholderImageSrc(rawImgSrc)) {
+      const normalizedImg = normalizeArticleImageUrl(rawImgSrc, baseUrl);
+      if (
+        normalizedImg &&
+        !onCandidate({
+          src: normalizedImg,
+          alt: decodeHtmlEntities(rawAlt),
+          matchUrls: [normalizedImg],
+        })
+      ) {
+        return false;
+      }
     }
   }
 
+  return true;
+}
+
+function scanContentImageCandidates(
+  text: string,
+  baseUrl: string,
+  onCandidate: (candidate: ExtractedCandidate) => boolean,
+): boolean {
+  const html = decodeEscapedScannerTags(text);
+  if (!scanHtmlCandidates(html, baseUrl, onCandidate)) {
+    return false;
+  }
+  return scanMarkdownCandidates(text, baseUrl, onCandidate);
+}
+
+function extractImageCandidates(
+  text: string,
+  baseUrl: string,
+): ExtractedCandidate[] {
+  const candidates: ExtractedCandidate[] = [];
+  scanContentImageCandidates(text, baseUrl, (candidate) => {
+    candidates.push(candidate);
+    return true;
+  });
   return candidates;
+}
+
+export function extractFirstContentImageSrc(
+  content: string | null | undefined,
+  baseUrl = '',
+): string | null {
+  if (!content) return null;
+
+  let firstSrc: string | null = null;
+  scanContentImageCandidates(content, baseUrl, (candidate) => {
+    firstSrc = candidate.src;
+    return false;
+  });
+  return firstSrc;
 }
 
 export function shouldShowArticleHero(options: {
@@ -784,17 +1442,20 @@ export function shouldShowArticleHero(options: {
   if (!normalizedHero) return false;
   if (!options.content) return true;
 
-  const firstContentCandidate = extractImageCandidates(
+  let firstContentCandidate: ExtractedCandidate | null = null;
+  scanContentImageCandidates(
     options.content,
     options.articleUrl,
-  )[0];
+    (candidate) => {
+      firstContentCandidate = candidate;
+      return false;
+    },
+  );
   if (!firstContentCandidate) return true;
 
+  const first = firstContentCandidate as ExtractedCandidate;
   const heroKey = getCanonicalImageKey(normalizedHero);
-  for (const url of [
-    firstContentCandidate.src,
-    ...firstContentCandidate.matchUrls,
-  ]) {
+  for (const url of [first.src, ...first.matchUrls]) {
     if (getCanonicalImageKey(url) === heroKey) {
       return false;
     }
