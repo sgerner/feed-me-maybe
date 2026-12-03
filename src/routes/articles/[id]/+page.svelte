@@ -1,11 +1,18 @@
 <script lang="ts">
   import { fade, fly } from 'svelte/transition';
   import { getContext, onMount, tick, untrack } from 'svelte';
-  import { goto, refreshAll } from '$app/navigation';
+  import { beforeNavigate, goto, refreshAll } from '$app/navigation';
   import {
     closeDisclosureMenu,
     disclosureMenu,
+    isDisclosureOpen,
   } from '#lib/utils/disclosure-menu.ts';
+  import {
+    createFocusGuard,
+    focusContentElement,
+    focusElement,
+    type FocusGuard,
+  } from '#lib/utils/focus.ts';
   import {
     attachFocusTrap,
     handleFocusTrapKeydown,
@@ -19,14 +26,22 @@
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     clampSpeechRate,
+    clearActiveSpeechBlockState,
     DEFAULT_SPEECH_RATE,
     extractReaderSpeechBlocks,
     findInitialSpeechBlockIndex,
+    formatPausedSpeechStatus,
+    formatSpeechJumpMenuLabels,
+    formatSpeechJumpToolbarLabel,
     formatSpeechRate,
+    formatSpokenBlockDescription,
+    isScrollViewportAtCompletion,
     MAX_SPEECH_RATE,
     MIN_SPEECH_RATE,
     parseStoredSpeechRate,
+    READER_SPEECH_DESCRIPTION_ID,
     resolveReaderSpeechShortcut,
+    setActiveSpeechBlockState,
     SPEECH_RATE_STEP,
     SPEECH_RATE_STORAGE_KEY,
     type ReaderSpeechBlock,
@@ -35,9 +50,8 @@
   import {
     countUserContentIds,
     extractArticleHeadings,
+    extractSameDocumentFragment,
     formatContent,
-    normalizeFragmentHref,
-    normalizeUserContentId,
     parseSrcsetCandidates,
     renderContent,
     resolveReaderAnchorFocusTarget,
@@ -52,9 +66,26 @@
     shouldShowArticleHero,
     type ArticleImage,
   } from '#lib/utils/article-images.ts';
+  import {
+    resolveArticleDiscussionUrl,
+    resolveArticlePrimaryExternalUrl,
+    resolveRedditThreadPermalink,
+  } from '#lib/utils/article-links.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    computeActiveHeadingId,
+    computeCollapsedOutlineScrollTop,
+    computeReturnTargetScrollTop,
+    createReadingProgressCache,
+    createScrollFrameCoalescer,
+    filterReaderOutlineHeadings,
+    findReaderFragmentTarget,
+    resolveHeadingElements,
+    type CachedHeadingEntry,
+    type ReaderReturnSpot,
+  } from '#lib/client/reader-scroll.ts';
   import {
     executeArticleTriage,
     shareArticleLink,
@@ -85,6 +116,8 @@
   type ArticleData = {
     id: string;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     author?: string | null;
     summary?: string | null;
@@ -143,10 +176,20 @@
   let articleTitleEl = $state<HTMLHeadingElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
+  let readerMoreActionsEl = $state<HTMLDivElement | null>(null);
   let lightboxBackdropEl = $state<HTMLDivElement | null>(null);
   let lightboxPreviouslyFocused: HTMLElement | null = null;
   let readerMoreOpen = $state(false);
+  let readerMoreDetailsEl = $state<HTMLDetailsElement | null>(null);
   let readerMoreSummaryEl = $state<HTMLElement | null>(null);
+  let fetchFullTextButtonEl = $state<HTMLButtonElement | null>(null);
+  let ttsControlsEl = $state<HTMLDivElement | null>(null);
+  let ttsToggleButtonEl = $state<HTMLButtonElement | null>(null);
+  let readAloudButtonEl = $state<HTMLButtonElement | null>(null);
+  let moreListenButtonEl = $state<HTMLButtonElement | null>(null);
+  let moreSpeechToggleButtonEl = $state<HTMLButtonElement | null>(null);
+  let moreStopButtonEl = $state<HTMLButtonElement | null>(null);
+  let moreSpeechNavGroupEl = $state<HTMLDivElement | null>(null);
   let readingProgress = $state(0);
   let fetchedContent = $state<string | null>(null);
   let fetchingContent = $state(false);
@@ -155,13 +198,57 @@
   let showSummaryInstead = $state(false);
   let heroImageBroken = $state(false);
   let outlineHeadings = $state<ReaderHeading[]>([]);
-  let outlineOpen = $state(true);
+  let outlineOpen = $state(false);
+  let outlineNavEl = $state<HTMLElement | null>(null);
   let activeHeadingId = $state('');
   let readerOutlineButton = $state<HTMLButtonElement | null>(null);
   let readerOutlineList = $state<HTMLOListElement | null>(null);
+  let returnPillEl = $state<HTMLDivElement | null>(null);
   let loadFullTextController: AbortController | null = null;
   let activeArticleId = '';
   let restoringScroll = false;
+  let mainScrollEl: HTMLElement | null = null;
+  let cachedHeadingElements: CachedHeadingEntry[] = [];
+  let lockedOutlineHeadingId = '';
+  let outlineScrollSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  let outlineScrollMaxTimer: ReturnType<typeof setTimeout> | null = null;
+  let programmaticScroll = false;
+  let programmaticScrollMode: ScrollBehavior = 'auto';
+  let programmaticScrollTarget: number | null = null;
+  let programmaticScrollTimer: ReturnType<typeof setTimeout> | null = null;
+  let anchorReturn = $state<ReaderReturnSpot | null>(null);
+
+  function clearProgrammaticScroll(): void {
+    programmaticScroll = false;
+    programmaticScrollTarget = null;
+    if (programmaticScrollTimer !== null) {
+      clearTimeout(programmaticScrollTimer);
+      programmaticScrollTimer = null;
+    }
+  }
+
+  function beginProgrammaticScroll(
+    behavior: ScrollBehavior = 'smooth',
+    targetTop: number | null = null,
+    scrollEl?: HTMLElement | null,
+  ): void {
+    clearProgrammaticScroll();
+    programmaticScroll = true;
+    programmaticScrollMode = behavior;
+    programmaticScrollTarget =
+      targetTop !== null ? Math.round(targetTop) : null;
+    const timeoutMs = behavior === 'auto' ? 80 : 900;
+    if (behavior === 'smooth' && scrollEl) {
+      scrollEl.addEventListener('scrollend', clearProgrammaticScroll, {
+        once: true,
+      });
+    }
+    programmaticScrollTimer = setTimeout(() => {
+      programmaticScroll = false;
+      programmaticScrollTarget = null;
+      programmaticScrollTimer = null;
+    }, timeoutMs);
+  }
 
   let readerQueue = $state<ReaderQueue | null>(null);
   let dismissedQueueIds = $state<string[]>([]);
@@ -259,95 +346,160 @@
   let speechBlocks = $state<ReaderSpeechBlock[]>([]);
   let currentSpeechBlockIndex = $state(0);
   let speechRate = $state(DEFAULT_SPEECH_RATE);
+  let pausedSpeechStatus = $state('');
   let speechSessionToken = 0;
   let speechResumeCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let activeSpeechElement: HTMLElement | null = null;
   let lastSpeechContentSignature = '';
+  let speechCompletedNaturally = false;
+  let speechCompletedScrollTop: number | null = null;
+  let pendingSpeechStartGuard: FocusGuard | null = null;
+  let isReaderDestroyed = false;
 
-  const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
-  const MAX_READING_PROGRESS_ENTRIES = 200;
+  const activeSpeechDescription = $derived(
+    formatSpokenBlockDescription(
+      speechState,
+      currentSpeechBlockIndex,
+      speechBlocks.length,
+    ),
+  );
+  const toolbarSpeechJumpLabel = $derived(
+    formatSpeechJumpToolbarLabel(currentSpeechBlockIndex, speechBlocks.length),
+  );
+  const menuSpeechJumpLabels = $derived(
+    formatSpeechJumpMenuLabels(currentSpeechBlockIndex, speechBlocks.length),
+  );
+  const atFirstSpeechBlock = $derived(currentSpeechBlockIndex <= 0);
+  const atLastSpeechBlock = $derived(
+    currentSpeechBlockIndex >= speechBlocks.length - 1,
+  );
+  const atMinSpeechRate = $derived(speechRate <= MIN_SPEECH_RATE);
+  const atMaxSpeechRate = $derived(speechRate >= MAX_SPEECH_RATE);
+  const fetchFullTextInactive = $derived(
+    fetchingContent || Boolean(fetchedContent) || fullTextConfirmed,
+  );
 
-  type SavedReadingProgress = {
-    ratio: number;
-    scrollTop: number;
-    updatedAt: number;
-  };
-
-  function readProgressMap(): Record<string, SavedReadingProgress> {
-    try {
-      const raw = localStorage.getItem(READING_PROGRESS_STORAGE_KEY);
-      if (!raw) return {};
-      const parsed = JSON.parse(raw) as unknown;
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, SavedReadingProgress>)
-        : {};
-    } catch {
-      return {};
-    }
-  }
+  const readingProgressCache = createReadingProgressCache();
 
   function saveArticleScrollProgress(
     targetArticleId: string,
     scrollTop: number,
     maxScroll: number,
   ): void {
-    if (!targetArticleId || restoringScroll) return;
-    try {
-      const map = readProgressMap();
-      if (scrollTop <= 0 && !map[targetArticleId]) return;
-      map[targetArticleId] = {
-        ratio:
-          maxScroll > 0 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0,
-        scrollTop: Math.max(0, Math.round(scrollTop)),
-        updatedAt: Date.now(),
-      };
-      const entries = Object.entries(map);
-      if (entries.length > MAX_READING_PROGRESS_ENTRIES) {
-        entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
-        const trimmed = Object.fromEntries(
-          entries.slice(0, MAX_READING_PROGRESS_ENTRIES),
-        );
-        localStorage.setItem(
-          READING_PROGRESS_STORAGE_KEY,
-          JSON.stringify(trimmed),
-        );
-      } else {
-        localStorage.setItem(READING_PROGRESS_STORAGE_KEY, JSON.stringify(map));
-      }
-    } catch {
-      // Storage quota or privacy mode must not break scrolling.
-    }
+    readingProgressCache.record(targetArticleId, scrollTop, maxScroll, {
+      restoringScroll,
+      paused: programmaticScroll || anchorReturn !== null,
+    });
   }
+
+  function updateProgress(): void {
+    const main =
+      mainScrollEl ??
+      (typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('#main-content, main')
+        : null);
+    if (!main || restoringScroll) return;
+    mainScrollEl = main;
+    const currentArticleId = activeArticleId || article.id;
+    const max = Math.max(0, main.scrollHeight - main.clientHeight);
+    readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
+    if (programmaticScroll) {
+      const atTarget =
+        programmaticScrollTarget !== null &&
+        Math.abs(main.scrollTop - programmaticScrollTarget) <= 2;
+      if (programmaticScrollMode === 'auto' && !atTarget) {
+        clearProgrammaticScroll();
+        saveArticleScrollProgress(currentArticleId, main.scrollTop, max);
+      } else if (atTarget) {
+        clearProgrammaticScroll();
+      }
+    } else {
+      saveArticleScrollProgress(currentArticleId, main.scrollTop, max);
+    }
+    bumpOutlineLockSettleTimer();
+    syncActiveHeading(main);
+  }
+
+  const scrollCoalescer = createScrollFrameCoalescer(updateProgress, {
+    isRestoringScroll: () => restoringScroll,
+  });
+
+  beforeNavigate(() => {
+    scrollCoalescer.cancel();
+    readingProgressCache.flush();
+  });
 
   async function restoreArticleScrollProgress(
     targetArticleId: string,
   ): Promise<void> {
     if (typeof document === 'undefined') return;
+    scrollCoalescer.cancel();
     restoringScroll = true;
     await tick();
-    const main = document.querySelector<HTMLElement>('#main-content, main');
+    if (isReaderMode && articleContentEl) {
+      const extracted = extractArticleHeadings(articleContentEl);
+      const filtered = filterReaderOutlineHeadings(
+        articleContentEl,
+        extracted,
+        article.title,
+      );
+      cachedHeadingElements = resolveHeadingElements(
+        articleContentEl,
+        filtered,
+      );
+      if (
+        filtered.length !== outlineHeadings.length ||
+        filtered.some((h, idx) => h.id !== outlineHeadings[idx]?.id)
+      ) {
+        outlineHeadings = filtered;
+      }
+      await tick();
+    }
+    const main =
+      mainScrollEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
     if (!main) {
       restoringScroll = false;
       return;
     }
+    mainScrollEl = main;
     main.scrollLeft = 0;
-    const savedProgress = readProgressMap()[targetArticleId];
-    const max = Math.max(0, main.scrollHeight - main.clientHeight);
-    if (
-      savedProgress &&
-      (savedProgress.scrollTop > 0 || savedProgress.ratio > 0)
-    ) {
-      const targetTop =
-        max > 0 && savedProgress.ratio > 0
-          ? Math.round(savedProgress.ratio * max)
-          : savedProgress.scrollTop;
-      main.scrollTop = Math.max(0, Math.min(max || targetTop, targetTop));
-    } else {
-      main.scrollTop = 0;
+    const rawHash = typeof window !== 'undefined' ? window.location.hash : '';
+    const fragmentFromHash = rawHash
+      ? extractSameDocumentFragment(
+          rawHash,
+          article.url,
+          article.archive_url ?? undefined,
+        )
+      : null;
+    const scrolledToHash = Boolean(
+      fragmentFromHash &&
+      scrollToReaderAnchor(fragmentFromHash, {
+        behavior: 'auto',
+        recordReturn: false,
+      }),
+    );
+    if (!scrolledToHash) {
+      const savedProgress = readingProgressCache.get(targetArticleId);
+      const max = Math.max(0, main.scrollHeight - main.clientHeight);
+      let nextTop = 0;
+      if (
+        savedProgress &&
+        (savedProgress.scrollTop > 0 || savedProgress.ratio > 0)
+      ) {
+        const targetTop =
+          max > 0 && savedProgress.ratio > 0
+            ? Math.round(savedProgress.ratio * max)
+            : savedProgress.scrollTop;
+        nextTop = Math.max(0, Math.min(max || targetTop, targetTop));
+      }
+      beginProgrammaticScroll('auto', nextTop, main);
+      main.scrollTop = nextTop;
     }
     const updatedMax = Math.max(0, main.scrollHeight - main.clientHeight);
     readingProgress =
       updatedMax > 0 ? Math.round((main.scrollTop / updatedMax) * 100) : 0;
+    syncActiveHeading(main);
     restoringScroll = false;
   }
 
@@ -442,6 +594,10 @@
 
     if (activeArticleId !== nextArticleId) {
       const hadPreviousArticle = activeArticleId !== '';
+      scrollCoalescer.cancel();
+      if (hadPreviousArticle) {
+        readingProgressCache.flush();
+      }
       activeArticleId = nextArticleId;
       loadFullTextController?.abort();
       loadFullTextController = null;
@@ -451,8 +607,13 @@
       fullTextConfirmed = false;
       showSummaryInstead = false;
       heroImageBroken = false;
+      cachedHeadingElements = [];
       outlineHeadings = [];
+      outlineOpen = false;
       activeHeadingId = '';
+      anchorReturn = null;
+      clearProgrammaticScroll();
+      clearOutlineHeadingLock();
       readerMoreOpen = false;
       lightboxOpen = false;
       lightboxIndex = 0;
@@ -460,7 +621,9 @@
       resetLightboxSwipeState();
       lightboxSuppressClickUntil = 0;
       iframeLoading = true;
-      stopSpeech();
+      speechCompletedNaturally = false;
+      speechCompletedScrollTop = null;
+      stopSpeech({ restoreFocus: false });
       if (hadPreviousArticle) {
         void restoreArticleScrollProgress(nextArticleId);
       }
@@ -477,25 +640,31 @@
   );
   const reactionsLocked = $derived(explicitlyHidden || disliked);
   const canRestore = $derived(hidden || explicitlyHidden || disliked);
-  const isRedditPost = $derived(
-    Boolean(
-      article.url?.includes('reddit.com') &&
-      article.url?.includes('/comments/'),
-    ),
+  const primaryExternalHref = $derived(
+    resolveArticlePrimaryExternalUrl(article) || article.url,
   );
+  const discussionHref = $derived(resolveArticleDiscussionUrl(article));
+  const redditThreadPermalink = $derived(resolveRedditThreadPermalink(article));
+  const isRedditPost = $derived(Boolean(redditThreadPermalink));
   const renderedArticleContent = $derived(
-    activeBodyContent ? renderContent(activeBodyContent, article.url) : '',
+    activeBodyContent
+      ? renderContent(
+          activeBodyContent,
+          primaryExternalHref,
+          article.archive_url ?? undefined,
+        )
+      : '',
   );
   const showHero = $derived(
     shouldShowArticleHero({
-      articleUrl: article.url,
+      articleUrl: primaryExternalHref,
       heroUrl: heroImageBroken ? null : article.image_url,
       content: activeBodyContent,
     }),
   );
   const articleImages = $derived(
     extractArticleImages({
-      articleUrl: article.url,
+      articleUrl: primaryExternalHref,
       heroUrl: showHero ? article.image_url : null,
       content: activeBodyContent,
     }),
@@ -512,8 +681,8 @@
   const sourceHref = $derived(
     mode === 'archive'
       ? article.archive_url ||
-          `https://archive.is/${encodeURIComponent(article.url)}`
-      : article.url,
+          `https://archive.is/${encodeURIComponent(primaryExternalHref)}`
+      : primaryExternalHref,
   );
 
   function offlineScope(): string {
@@ -560,6 +729,8 @@
           id: article.id,
           feed_id: article.feed_id,
           url: article.url,
+          external_url: article.external_url,
+          comments_url: article.comments_url,
           title: article.title,
           summary: article.summary ?? '',
           content: bestContent,
@@ -583,6 +754,7 @@
   }
 
   onMount(() => {
+    isReaderDestroyed = false;
     try {
       referrerStream = extractSameOriginReferrer(
         document.referrer,
@@ -611,18 +783,30 @@
       // Reader controls remain useful when storage is unavailable.
     }
 
-    const main = document.querySelector<HTMLElement>('#main-content, main');
+    mainScrollEl = document.querySelector<HTMLElement>('#main-content, main');
     void restoreArticleScrollProgress(article.id);
 
-    const updateProgress = () => {
-      if (!main) return;
-      const max = Math.max(0, main.scrollHeight - main.clientHeight);
-      readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
-      saveArticleScrollProgress(article.id, main.scrollTop, max);
-      syncActiveHeading(main);
+    const handleUserScrollInput = () => {
+      if (lockedOutlineHeadingId) {
+        clearOutlineHeadingLock();
+      }
     };
 
-    main?.addEventListener('scroll', updateProgress, { passive: true });
+    const handlePageHide = () => {
+      scrollCoalescer.cancel();
+      readingProgressCache.flush();
+    };
+
+    mainScrollEl?.addEventListener('scroll', scrollCoalescer.onScroll, {
+      passive: true,
+    });
+    mainScrollEl?.addEventListener('wheel', handleUserScrollInput, {
+      passive: true,
+    });
+    mainScrollEl?.addEventListener('touchmove', handleUserScrollInput, {
+      passive: true,
+    });
+    window.addEventListener('pagehide', handlePageHide);
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onCloseMenu: (menu) => {
         readerMoreOpen = false;
@@ -653,11 +837,51 @@
     });
 
     return () => {
+      isReaderDestroyed = true;
       unregisterShortcuts?.();
-      main?.removeEventListener('scroll', updateProgress);
+      mainScrollEl?.removeEventListener('scroll', scrollCoalescer.onScroll);
+      mainScrollEl?.removeEventListener('wheel', handleUserScrollInput);
+      mainScrollEl?.removeEventListener('touchmove', handleUserScrollInput);
+      window.removeEventListener('pagehide', handlePageHide);
+      scrollCoalescer.cancel();
+      readingProgressCache.flush();
+      cachedHeadingElements = [];
+      mainScrollEl = null;
+      clearProgrammaticScroll();
+      clearOutlineHeadingLock();
+      document.documentElement.style.removeProperty('--fmm-reader-more-offset');
       loadFullTextController?.abort();
       loadFullTextController = null;
-      stopSpeech();
+      stopSpeech({ restoreFocus: false });
+    };
+  });
+
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    const menuOpen = readerMoreOpen;
+    const menuEl = readerMoreActionsEl;
+    if (!menuOpen || !menuEl) {
+      document.documentElement.style.removeProperty('--fmm-reader-more-offset');
+      return;
+    }
+    const syncMenuOffset = () => {
+      const height = menuEl.offsetHeight;
+      if (height > 0) {
+        document.documentElement.style.setProperty(
+          '--fmm-reader-more-offset',
+          `${height + 8}px`,
+        );
+      }
+    };
+    syncMenuOffset();
+    const observer =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(syncMenuOffset)
+        : null;
+    observer?.observe(menuEl);
+    return () => {
+      observer?.disconnect();
+      document.documentElement.style.removeProperty('--fmm-reader-more-offset');
     };
   });
 
@@ -741,7 +965,10 @@
   }
 
   async function shareArticle() {
-    await shareArticleLink(article, 'Article link copied');
+    await shareArticleLink(
+      { title: article.title, url: primaryExternalHref },
+      'Article link copied',
+    );
   }
 
   function clearSpeechResumeTimer(): void {
@@ -753,12 +980,17 @@
 
   function clearActiveSpeechHighlight(): void {
     if (activeSpeechElement) {
-      activeSpeechElement.removeAttribute('data-tts-active');
+      clearActiveSpeechBlockState(
+        activeSpeechElement,
+        READER_SPEECH_DESCRIPTION_ID,
+      );
       activeSpeechElement = null;
     }
     if (readerArticleEl) {
-      for (const el of readerArticleEl.querySelectorAll('[data-tts-active]')) {
-        el.removeAttribute('data-tts-active');
+      for (const el of readerArticleEl.querySelectorAll(
+        '[data-tts-active], [aria-current="step"]',
+      )) {
+        clearActiveSpeechBlockState(el, READER_SPEECH_DESCRIPTION_ID);
       }
     }
   }
@@ -786,8 +1018,14 @@
     if (main) {
       const mainRect = main.getBoundingClientRect();
       const targetRect = targetEl.getBoundingClientRect();
+      const actionBar =
+        document.querySelector<HTMLElement>('.reader-action-bar');
+      const barTop = actionBar?.getBoundingClientRect().top;
       const topComfort = mainRect.top + 72;
-      const bottomComfort = mainRect.bottom - 116;
+      const bottomComfort =
+        typeof barTop === 'number' && barTop > mainRect.top
+          ? Math.min(mainRect.bottom - 116, barTop - 16)
+          : mainRect.bottom - 116;
       if (
         !force &&
         targetRect.top >= topComfort &&
@@ -807,7 +1045,11 @@
           main.scrollTop + (targetRect.top - mainRect.top) - targetOffset,
         ),
       );
-      main.scrollTo({ top: nextTop, behavior });
+      if (typeof main.scrollTo === 'function') {
+        main.scrollTo({ top: nextTop, behavior });
+      } else {
+        main.scrollTop = nextTop;
+      }
     } else {
       targetEl.scrollIntoView({ behavior, block: 'center' });
     }
@@ -817,20 +1059,53 @@
     index: number,
     options: { scroll?: boolean; forceScroll?: boolean } = {},
   ): void {
-    const nextEl = speechBlocks[index]?.element ?? null;
+    const candidateEl = speechBlocks[index]?.element ?? null;
+    const nextEl =
+      candidateEl && candidateEl.isConnected !== false ? candidateEl : null;
     if (activeSpeechElement && activeSpeechElement !== nextEl) {
-      activeSpeechElement.removeAttribute('data-tts-active');
+      clearActiveSpeechBlockState(
+        activeSpeechElement,
+        READER_SPEECH_DESCRIPTION_ID,
+      );
     }
     activeSpeechElement = nextEl;
     if (nextEl) {
-      nextEl.setAttribute('data-tts-active', 'true');
+      setActiveSpeechBlockState(nextEl, READER_SPEECH_DESCRIPTION_ID);
       if (options.scroll !== false) {
         scrollSpeechElementIntoView(nextEl, Boolean(options.forceScroll));
       }
     }
   }
 
-  function stopSpeech(): void {
+  function isReaderMoreCurrentlyOpen(): boolean {
+    return (
+      readerMoreOpen ||
+      Boolean(readerMoreDetailsEl && isDisclosureOpen(readerMoreDetailsEl))
+    );
+  }
+
+  function stopSpeech(options: { restoreFocus?: boolean } = {}): void {
+    const inFlightStartGuard = pendingSpeechStartGuard;
+    pendingSpeechStartGuard = null;
+    const shouldRestoreFocus =
+      options.restoreFocus !== false && !isReaderDestroyed;
+    const ttsBarGuard = shouldRestoreFocus
+      ? createFocusGuard(ttsControlsEl)
+      : null;
+    const moreSpeechGuard = shouldRestoreFocus
+      ? createFocusGuard([
+          () => moreSpeechToggleButtonEl,
+          () => moreStopButtonEl,
+          () => moreSpeechNavGroupEl,
+        ])
+      : null;
+    const hadSpeechControlFocus = Boolean(
+      ttsBarGuard?.hadFocus ||
+      moreSpeechGuard?.hadFocus ||
+      inFlightStartGuard?.shouldRestore(),
+    );
+    const stoppedArticleId = article.id;
+
     speechSessionToken += 1;
     clearSpeechResumeTimer();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -843,7 +1118,44 @@
     speechState = 'idle';
     speechBlocks = [];
     currentSpeechBlockIndex = 0;
+    pausedSpeechStatus = '';
     clearActiveSpeechHighlight();
+
+    if (shouldRestoreFocus && hadSpeechControlFocus) {
+      void tick().then(() => {
+        if (
+          isReaderDestroyed ||
+          article.id !== stoppedArticleId ||
+          speechState !== 'idle'
+        ) {
+          return;
+        }
+        if (moreSpeechGuard?.shouldRestore()) {
+          const restoreTargets = isReaderMoreCurrentlyOpen()
+            ? [
+                () => moreListenButtonEl,
+                () => readAloudButtonEl,
+                () => readerMoreSummaryEl,
+              ]
+            : [() => readAloudButtonEl, () => readerMoreSummaryEl];
+          moreSpeechGuard.restore(restoreTargets);
+          return;
+        }
+        const activeGuard =
+          [ttsBarGuard, inFlightStartGuard].find((guard) =>
+            guard?.shouldRestore(),
+          ) ?? null;
+        if (!activeGuard) return;
+        const restoreTargets = isReaderMoreCurrentlyOpen()
+          ? [
+              () => moreListenButtonEl,
+              () => readAloudButtonEl,
+              () => readerMoreSummaryEl,
+            ]
+          : [() => readAloudButtonEl, () => readerMoreSummaryEl];
+        activeGuard.restore(restoreTargets);
+      });
+    }
   }
 
   function speakBlockAt(
@@ -869,6 +1181,7 @@
     const block = speechBlocks[index];
     currentSpeechBlockIndex = index;
     speechState = 'speaking';
+    pausedSpeechStatus = '';
 
     const shouldScroll =
       Boolean(options.forceScroll) || block.element !== previousEl;
@@ -887,17 +1200,25 @@
     utterance.onstart = () => {
       if (token !== speechSessionToken) return;
       speechState = 'speaking';
+      pausedSpeechStatus = '';
     };
     utterance.onpause = () => {
       if (token !== speechSessionToken) return;
       if (speechState === 'speaking') {
         speechState = 'paused';
+        pausedSpeechStatus = formatPausedSpeechStatus(
+          'paused',
+          currentSpeechBlockIndex,
+          speechBlocks.length,
+          speechBlocks[currentSpeechBlockIndex],
+        );
       }
     };
     utterance.onresume = () => {
       if (token !== speechSessionToken) return;
       if (speechState === 'paused') {
         speechState = 'speaking';
+        pausedSpeechStatus = '';
       }
     };
     utterance.onend = () => {
@@ -906,6 +1227,12 @@
       if (nextIndex < speechBlocks.length) {
         speakBlockAt(nextIndex);
       } else {
+        const main =
+          typeof document !== 'undefined'
+            ? document.querySelector<HTMLElement>('#main-content, main')
+            : null;
+        speechCompletedNaturally = true;
+        speechCompletedScrollTop = main ? main.scrollTop : null;
         stopSpeech();
       }
     };
@@ -950,17 +1277,81 @@
       return;
     }
 
+    const startedArticleId = article.id;
+    const startFocusGuard = createFocusGuard([
+      () => readAloudButtonEl,
+      () => moreListenButtonEl,
+    ]);
+    if (startFocusGuard.hadFocus) {
+      pendingSpeechStartGuard = startFocusGuard;
+    }
+
     lastSpeechContentSignature = currentSpeechSignature();
     speechBlocks = blocks;
     const main = document.querySelector<HTMLElement>('#main-content, main');
-    const initialIndex = findInitialSpeechBlockIndex(blocks, main);
-    speakBlockAt(initialIndex);
+    const scrolledAwayAfterCompletion =
+      speechCompletedNaturally &&
+      speechCompletedScrollTop !== null &&
+      main !== null &&
+      main.scrollTop < speechCompletedScrollTop - 48;
+    const restartingFromCompletion =
+      (speechCompletedNaturally && !scrolledAwayAfterCompletion) ||
+      isScrollViewportAtCompletion(main, readingProgress);
+    speechCompletedNaturally = false;
+    speechCompletedScrollTop = null;
+
+    const initialIndex = findInitialSpeechBlockIndex(blocks, main, {
+      completed: restartingFromCompletion,
+      readingProgress,
+    });
+    if (restartingFromCompletion && !blocks[initialIndex]?.element && main) {
+      const prefersReducedMotion = Boolean(
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
+      );
+      const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
+      if (typeof main.scrollTo === 'function') {
+        main.scrollTo({ top: 0, behavior });
+      } else {
+        main.scrollTop = 0;
+      }
+    }
+    speakBlockAt(initialIndex, { forceScroll: restartingFromCompletion });
+
+    if (startFocusGuard.hadFocus && speechState !== 'idle') {
+      void tick().then(() => {
+        if (pendingSpeechStartGuard !== startFocusGuard) {
+          return;
+        }
+        pendingSpeechStartGuard = null;
+        if (
+          isReaderDestroyed ||
+          article.id !== startedArticleId ||
+          speechState === 'idle'
+        ) {
+          return;
+        }
+        const restoreTargets = isReaderMoreCurrentlyOpen()
+          ? [
+              () => moreSpeechToggleButtonEl,
+              () => ttsToggleButtonEl,
+              () => readerMoreSummaryEl,
+            ]
+          : [() => ttsToggleButtonEl, () => readerMoreSummaryEl];
+        startFocusGuard.restore(restoreTargets);
+      });
+    }
   }
 
   function pauseSpeech(): void {
     if (speechState !== 'speaking') return;
     clearSpeechResumeTimer();
     speechState = 'paused';
+    pausedSpeechStatus = formatPausedSpeechStatus(
+      'paused',
+      currentSpeechBlockIndex,
+      speechBlocks.length,
+      speechBlocks[currentSpeechBlockIndex],
+    );
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.pause();
@@ -990,6 +1381,7 @@
     try {
       synth.resume();
       speechState = 'speaking';
+      pausedSpeechStatus = '';
     } catch {
       speakBlockAt(currentSpeechBlockIndex);
       return;
@@ -1034,19 +1426,30 @@
       }
       currentSpeechBlockIndex = targetIndex;
       highlightSpeechBlock(targetIndex, { scroll: true });
+      pausedSpeechStatus = formatPausedSpeechStatus(
+        'paused',
+        targetIndex,
+        speechBlocks.length,
+        speechBlocks[targetIndex],
+      );
     }
   }
 
-  function jumpToSpokenBlock(): void {
-    if (speechState === 'idle' || speechBlocks.length === 0) return;
+  function jumpToSpokenBlock(): boolean {
+    if (speechState === 'idle' || speechBlocks.length === 0) return false;
+    const blockEl = speechBlocks[currentSpeechBlockIndex]?.element ?? null;
     const activeEl =
-      speechBlocks[currentSpeechBlockIndex]?.element ?? activeSpeechElement;
-    if (activeEl) {
-      highlightSpeechBlock(currentSpeechBlockIndex, {
-        scroll: true,
-        forceScroll: true,
-      });
-    }
+      blockEl && blockEl.isConnected !== false
+        ? blockEl
+        : activeSpeechElement && activeSpeechElement.isConnected !== false
+          ? activeSpeechElement
+          : null;
+    if (!activeEl) return false;
+    highlightSpeechBlock(currentSpeechBlockIndex, {
+      scroll: true,
+      forceScroll: true,
+    });
+    return focusContentElement(activeEl, { preventScroll: true });
   }
 
   function adjustSpeechRate(delta: number): void {
@@ -1129,7 +1532,7 @@
     const lookupUrls: string[] = [];
     const pushCandidate = (raw: string | null | undefined) => {
       if (!raw) return;
-      const normalized = normalizeArticleImageUrl(raw, article.url);
+      const normalized = normalizeArticleImageUrl(raw, primaryExternalHref);
       if (normalized && !lookupUrls.includes(normalized)) {
         lookupUrls.push(normalized);
       }
@@ -1173,7 +1576,7 @@
     if (anchor) {
       const href = normalizeArticleImageUrl(
         anchor.getAttribute('href') ?? '',
-        article.url,
+        primaryExternalHref,
       );
       const slide = untrack(() => articleImages[index]);
       if (href && slide && slide.src === href && !slide.linkHref) {
@@ -1188,7 +1591,7 @@
           ),
         ]
           .map((raw) =>
-            raw ? normalizeArticleImageUrl(raw, article.url) : null,
+            raw ? normalizeArticleImageUrl(raw, primaryExternalHref) : null,
           )
           .filter((url): url is string => Boolean(url));
         if (!pictureUrls.includes(href)) {
@@ -1197,7 +1600,10 @@
       }
     }
 
-    const current = normalizeArticleImageUrl(image.currentSrc, article.url);
+    const current = normalizeArticleImageUrl(
+      image.currentSrc,
+      primaryExternalHref,
+    );
     const prev = untrack(() => mediaPictureSources);
     if (current && prev[index] !== current) {
       mediaPictureSources = { ...prev, [index]: current };
@@ -1275,30 +1681,195 @@
     };
   });
 
-  function syncActiveHeading(
-    mainEl?: HTMLElement | null,
-    headings: readonly ReaderHeading[] = outlineHeadings,
+  function clearOutlineHeadingLock(): void {
+    lockedOutlineHeadingId = '';
+    if (outlineScrollSettleTimer !== null) {
+      clearTimeout(outlineScrollSettleTimer);
+      outlineScrollSettleTimer = null;
+    }
+    if (outlineScrollMaxTimer !== null) {
+      clearTimeout(outlineScrollMaxTimer);
+      outlineScrollMaxTimer = null;
+    }
+  }
+
+  function bumpOutlineLockSettleTimer(): void {
+    if (!lockedOutlineHeadingId) return;
+    if (outlineScrollSettleTimer !== null) {
+      clearTimeout(outlineScrollSettleTimer);
+    }
+    outlineScrollSettleTimer = setTimeout(() => {
+      clearOutlineHeadingLock();
+    }, 150);
+  }
+
+  function lockOutlineHeadingDuringScroll(
+    headingId: string,
+    behavior: ScrollBehavior,
   ): void {
-    if (!isReaderMode || headings.length < 2 || !articleContentEl) {
-      activeHeadingId = '';
+    clearOutlineHeadingLock();
+    lockedOutlineHeadingId = headingId;
+    activeHeadingId = headingId;
+    if (behavior === 'auto') {
+      outlineScrollSettleTimer = setTimeout(() => {
+        clearOutlineHeadingLock();
+      }, 60);
       return;
     }
+    outlineScrollSettleTimer = setTimeout(() => {
+      clearOutlineHeadingLock();
+    }, 200);
+    outlineScrollMaxTimer = setTimeout(() => {
+      clearOutlineHeadingLock();
+    }, 1200);
+  }
+
+  function getReaderScrollBehavior(): ScrollBehavior {
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    return prefersReducedMotion ? 'auto' : 'smooth';
+  }
+
+  function getElementMeasuredHeight(el: HTMLElement | null): number {
+    if (!el) return 0;
+    return el.getBoundingClientRect().height || el.offsetHeight || 0;
+  }
+
+  function getProseOffsetInMain(main: HTMLElement | null): number | null {
+    if (!main || !articleContentEl) return null;
+    const mainRect = main.getBoundingClientRect();
+    const proseRect = articleContentEl.getBoundingClientRect();
+    return main.scrollTop + (proseRect.top - mainRect.top);
+  }
+
+  function captureReaderReturnSpot(
+    main: HTMLElement | null,
+    targetId: string,
+    triggerEl: HTMLElement | null = null,
+  ): ReaderReturnSpot {
+    return {
+      scrollTop: Math.max(0, Math.round(main?.scrollTop ?? 0)),
+      proseOffsetTop: getProseOffsetInMain(main),
+      targetId,
+      triggerEl,
+    };
+  }
+
+  async function toggleOutline(
+    triggerEl: HTMLElement | null = null,
+  ): Promise<void> {
+    if (!hasOutline) return;
     const main =
-      mainEl ?? document.querySelector<HTMLElement>('#main-content, main');
-    const threshold = (main?.getBoundingClientRect().top ?? 0) + 96;
-    let current = headings[0]?.id ?? '';
-    for (const heading of headings) {
-      const el = articleContentEl.querySelector<HTMLElement>(
-        `#${CSS.escape(heading.id)}`,
+      mainScrollEl ??
+      (typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('#main-content, main')
+        : null);
+    const navEl = outlineNavEl;
+
+    if (!outlineOpen) {
+      const mainRect = main?.getBoundingClientRect();
+      const navRect = navEl?.getBoundingClientRect();
+      const isOffScreenAbove = Boolean(
+        main && mainRect && navRect && navRect.bottom <= mainRect.top,
       );
-      if (!el) continue;
-      if (el.getBoundingClientRect().top <= threshold) {
-        current = heading.id;
-      } else {
-        break;
+
+      if (isOffScreenAbove && main) {
+        if (!anchorReturn) {
+          anchorReturn = captureReaderReturnSpot(
+            main,
+            'reader-outline-list',
+            triggerEl,
+          );
+        }
+        outlineOpen = true;
+        await tick();
+        if (outlineNavEl) {
+          const updatedMainRect = main.getBoundingClientRect();
+          const updatedNavRect = outlineNavEl.getBoundingClientRect();
+          const nextTop = Math.max(
+            0,
+            main.scrollTop + (updatedNavRect.top - updatedMainRect.top) - 24,
+          );
+          const behavior = getReaderScrollBehavior();
+          beginProgrammaticScroll(behavior, nextTop, main);
+          if (behavior === 'auto') {
+            main.scrollTop = nextTop;
+          } else {
+            main.scrollTo({ top: nextTop, behavior });
+          }
+        }
+        return;
       }
+
+      outlineOpen = true;
+      return;
     }
-    activeHeadingId = current;
+
+    if (
+      typeof document !== 'undefined' &&
+      document.activeElement &&
+      readerOutlineList?.contains(document.activeElement)
+    ) {
+      readerOutlineButton?.focus({ preventScroll: true });
+    }
+
+    const beforeScrollTop = main?.scrollTop ?? 0;
+    const beforeHeight = getElementMeasuredHeight(navEl);
+    const beforeProseTop =
+      articleContentEl?.getBoundingClientRect().top ?? null;
+    const shouldCompensate = Boolean(
+      main &&
+      navEl &&
+      navEl.getBoundingClientRect().top < main.getBoundingClientRect().top,
+    );
+
+    outlineOpen = false;
+    await tick();
+
+    if (shouldCompensate && main && outlineNavEl) {
+      const afterHeight = getElementMeasuredHeight(outlineNavEl);
+      const afterProseTop =
+        articleContentEl?.getBoundingClientRect().top ?? null;
+      const nextScrollTop = computeCollapsedOutlineScrollTop({
+        beforeScrollTop,
+        currentScrollTop: main.scrollTop,
+        beforeHeight,
+        afterHeight,
+        beforeProseTop,
+        afterProseTop,
+      });
+      if (nextScrollTop !== main.scrollTop) {
+        beginProgrammaticScroll('auto', nextScrollTop, main);
+        main.scrollTop = nextScrollTop;
+      }
+      const max = Math.max(0, main.scrollHeight - main.clientHeight);
+      readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
+    }
+  }
+
+  function syncActiveHeading(
+    mainEl?: HTMLElement | null,
+    cachedHeadings: readonly CachedHeadingEntry[] = cachedHeadingElements,
+  ): void {
+    const main =
+      mainEl ??
+      mainScrollEl ??
+      (typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('#main-content, main')
+        : null);
+    const maxScrollTop = main
+      ? Math.max(0, main.scrollHeight - main.clientHeight)
+      : 0;
+    activeHeadingId = computeActiveHeadingId({
+      isReaderMode,
+      articleContentEl,
+      mainEl: main,
+      cachedHeadings,
+      scrollTop: main?.scrollTop ?? 0,
+      maxScrollTop,
+      lockedHeadingId: lockedOutlineHeadingId,
+    });
   }
 
   function openClosedDetailsAncestors(startEl: Element | null): void {
@@ -1311,15 +1882,30 @@
     }
   }
 
-  function scrollToReaderAnchor(rawId: string): boolean {
-    if (typeof document === 'undefined' || !readerArticleEl) return false;
-    const normalizedId = normalizeUserContentId(rawId);
-    if (!normalizedId) return false;
-
-    const targetEl = readerArticleEl.querySelector<HTMLElement>(
-      `#${CSS.escape(normalizedId)}`,
+  function handleReaderHashChange() {
+    const fragment = extractSameDocumentFragment(
+      window.location.hash,
+      article.url,
+      article.archive_url ?? undefined,
     );
+    if (fragment) {
+      scrollToReaderAnchor(fragment, { behavior: 'auto', recordReturn: false });
+    }
+  }
+
+  function scrollToReaderAnchor(
+    rawId: string,
+    options: {
+      behavior?: ScrollBehavior;
+      recordReturn?: boolean;
+      fromOutline?: boolean;
+      triggerEl?: HTMLElement | null;
+    } = {},
+  ): boolean {
+    if (typeof document === 'undefined' || !readerArticleEl) return false;
+    const targetEl = findReaderFragmentTarget(readerArticleEl, rawId);
     if (!targetEl) return false;
+    const resolvedTargetId = targetEl.getAttribute('id') ?? '';
 
     openClosedDetailsAncestors(targetEl);
     const focusEl = resolveReaderAnchorFocusTarget(targetEl, readerArticleEl);
@@ -1327,39 +1913,212 @@
       openClosedDetailsAncestors(focusEl);
     }
 
-    const main = document.querySelector<HTMLElement>('#main-content, main');
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
+    const main =
+      mainScrollEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
+    const behavior: ScrollBehavior =
+      options.behavior ?? getReaderScrollBehavior();
+
+    const matchingOutlineId = outlineHeadings.some(
+      (heading) => heading.id === resolvedTargetId,
+    )
+      ? resolvedTargetId
+      : focusEl.id &&
+          outlineHeadings.some((heading) => heading.id === focusEl.id)
+        ? focusEl.id
+        : '';
+
+    if (matchingOutlineId) {
+      if (options.fromOutline) {
+        lockOutlineHeadingDuringScroll(matchingOutlineId, behavior);
+      } else {
+        activeHeadingId = matchingOutlineId;
+      }
+    }
 
     if (main) {
+      const originScrollTop = main.scrollTop;
       const mainRect = main.getBoundingClientRect();
       const focusRect = focusEl.getBoundingClientRect();
       const scrollMarginTop =
         Number.parseFloat(getComputedStyle(focusEl).scrollMarginTop) ||
         Number.parseFloat(getComputedStyle(targetEl).scrollMarginTop) ||
         40;
+      const max = Math.max(0, main.scrollHeight - main.clientHeight);
       const nextTop = Math.max(
         0,
-        main.scrollTop + (focusRect.top - mainRect.top) - scrollMarginTop,
+        Math.min(
+          max || Infinity,
+          originScrollTop + (focusRect.top - mainRect.top) - scrollMarginTop,
+        ),
       );
-      main.scrollTo({ top: nextTop, behavior });
-    } else {
-      focusEl.scrollIntoView({ behavior, block: 'start' });
-    }
+      const proseOffset = getProseOffsetInMain(main);
+      const wasInProse =
+        proseOffset !== null && originScrollTop >= proseOffset - 24;
+      const shouldRecordReturn =
+        Boolean(options.recordReturn) ||
+        (Boolean(options.fromOutline) && (anchorReturn !== null || wasInProse));
 
-    if (outlineHeadings.some((heading) => heading.id === normalizedId)) {
-      activeHeadingId = normalizedId;
-    } else if (
-      focusEl.id &&
-      outlineHeadings.some((heading) => heading.id === focusEl.id)
-    ) {
-      activeHeadingId = focusEl.id;
+      if (shouldRecordReturn) {
+        if (anchorReturn !== null) {
+          const expectedReturnTop = computeReturnTargetScrollTop({
+            spotScrollTop: anchorReturn.scrollTop,
+            spotProseOffsetTop: anchorReturn.proseOffsetTop,
+            currentProseOffsetTop: proseOffset,
+            maxScrollTop: max,
+          });
+          if (Math.abs(nextTop - expectedReturnTop) <= 80) {
+            beginProgrammaticScroll(behavior, nextTop, main);
+            anchorReturn = null;
+          } else {
+            beginProgrammaticScroll(behavior, nextTop, main);
+            anchorReturn = { ...anchorReturn, targetId: resolvedTargetId };
+          }
+        } else if (Math.abs(nextTop - originScrollTop) >= 4) {
+          beginProgrammaticScroll(behavior, nextTop, main);
+          anchorReturn = captureReaderReturnSpot(
+            main,
+            resolvedTargetId,
+            options.triggerEl ?? null,
+          );
+        } else {
+          beginProgrammaticScroll(behavior, nextTop, main);
+        }
+      } else {
+        beginProgrammaticScroll(behavior, nextTop, main);
+      }
+
+      if (behavior === 'auto') {
+        main.scrollTop = nextTop;
+      } else {
+        main.scrollTo({ top: nextTop, behavior });
+      }
+    } else {
+      if (options.recordReturn && !anchorReturn) {
+        anchorReturn = {
+          scrollTop: 0,
+          proseOffsetTop: null,
+          targetId: resolvedTargetId,
+          triggerEl: options.triggerEl ?? null,
+        };
+      }
+      beginProgrammaticScroll(behavior, null, null);
+      focusEl.scrollIntoView({ behavior, block: 'start' });
     }
 
     focusEl.focus({ preventScroll: true });
     return true;
+  }
+
+  function returnToReadingPosition(): void {
+    if (!anchorReturn) return;
+    const spot = anchorReturn;
+    const focusWasInsidePill =
+      typeof document !== 'undefined' &&
+      Boolean(
+        document.activeElement &&
+        returnPillEl?.contains(document.activeElement),
+      );
+    anchorReturn = null;
+    const main =
+      mainScrollEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
+    if (main) {
+      const max = Math.max(0, main.scrollHeight - main.clientHeight);
+      const nextTop = computeReturnTargetScrollTop({
+        spotScrollTop: spot.scrollTop,
+        spotProseOffsetTop: spot.proseOffsetTop,
+        currentProseOffsetTop: getProseOffsetInMain(main),
+        maxScrollTop: max,
+      });
+      beginProgrammaticScroll('auto', nextTop, main);
+      main.scrollTop = nextTop;
+      readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
+      syncActiveHeading(main);
+    }
+    if (spot.triggerEl?.isConnected) {
+      spot.triggerEl.focus({ preventScroll: true });
+    } else if (focusWasInsidePill) {
+      shortcutShell?.focusMainContent();
+    }
+  }
+
+  function dismissAnchorReturn(): void {
+    if (!anchorReturn) return;
+    const focusWasInsidePill =
+      typeof document !== 'undefined' &&
+      Boolean(
+        document.activeElement &&
+        returnPillEl?.contains(document.activeElement),
+      );
+    anchorReturn = null;
+    const main =
+      mainScrollEl ??
+      (typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('#main-content, main')
+        : null);
+    if (main) {
+      const max = Math.max(0, main.scrollHeight - main.clientHeight);
+      saveArticleScrollProgress(
+        activeArticleId || article.id,
+        main.scrollTop,
+        max,
+      );
+    }
+    if (focusWasInsidePill) {
+      shortcutShell?.focusMainContent();
+    }
+  }
+
+  async function jumpToReaderOutline(): Promise<void> {
+    closeReaderMore({ focusSummary: false });
+    const main =
+      mainScrollEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
+    if (main && !anchorReturn) {
+      const mainRect = main.getBoundingClientRect();
+      const navRect = outlineNavEl?.getBoundingClientRect();
+      const proseOffset = getProseOffsetInMain(main);
+      const isPastOutline = Boolean(
+        (navRect && navRect.bottom <= mainRect.top) ||
+        (proseOffset !== null && main.scrollTop >= proseOffset - 24),
+      );
+      if (isPastOutline) {
+        anchorReturn = captureReaderReturnSpot(
+          main,
+          'reader-outline-list',
+          null,
+        );
+      }
+    }
+    if (!outlineOpen) {
+      outlineOpen = true;
+      await tick();
+    }
+    const outlineListEl = document.getElementById('reader-outline-list');
+    if (!outlineListEl) return;
+    const behavior = getReaderScrollBehavior();
+
+    if (main) {
+      const mainRect = main.getBoundingClientRect();
+      const targetEl = outlineListEl.closest('nav') ?? outlineListEl;
+      const targetRect = targetEl.getBoundingClientRect();
+      const nextTop = Math.max(
+        0,
+        main.scrollTop + (targetRect.top - mainRect.top) - 16,
+      );
+      beginProgrammaticScroll(behavior, nextTop, main);
+      if (behavior === 'auto') {
+        main.scrollTop = nextTop;
+      } else {
+        main.scrollTo({ top: nextTop, behavior });
+      }
+    } else {
+      beginProgrammaticScroll(behavior, null, null);
+      outlineListEl.scrollIntoView({ behavior, block: 'start' });
+    }
+    const firstLink = outlineListEl.querySelector<HTMLElement>('a[href]');
+    firstLink?.focus({ preventScroll: true });
   }
 
   function handleOutlineLinkClick(event: MouseEvent, headingId: string): void {
@@ -1374,26 +2133,41 @@
       return;
     }
     event.preventDefault();
-    scrollToReaderAnchor(headingId);
+    scrollToReaderAnchor(headingId, {
+      fromOutline: true,
+      triggerEl:
+        event.currentTarget instanceof HTMLElement ? event.currentTarget : null,
+    });
   }
 
   $effect(() => {
     const content = articleContentEl;
     const rendered = renderedArticleContent;
     const summaryFallback = !activeBodyContent ? article.summary : null;
+    const title = article.title;
+    const articleUrl = article.url;
     const readerActive = isReaderMode;
     void rendered;
     void summaryFallback;
+    void articleUrl;
 
     if (!readerActive || !content) {
+      cachedHeadingElements = [];
       outlineHeadings = [];
       activeHeadingId = '';
       return;
     }
 
-    const headings = extractArticleHeadings(content);
+    const extracted = extractArticleHeadings(content);
+    const headings = filterReaderOutlineHeadings(content, extracted, title);
+    const resolvedHeadings = resolveHeadingElements(content, headings);
+    cachedHeadingElements = resolvedHeadings;
     outlineHeadings = headings;
-    syncActiveHeading(null, headings);
+    syncActiveHeading(null, resolvedHeadings);
+
+    return () => {
+      cachedHeadingElements = [];
+    };
   });
 
   $effect(() => {
@@ -1413,7 +2187,7 @@
       }
       const target = event.target instanceof Element ? event.target : null;
       const anchor = target?.closest('a');
-      if (!anchor) return;
+      if (!anchor || anchor.closest('[aria-label="Table of contents"]')) return;
 
       if (anchor.getAttribute('data-image-link') === 'true') {
         const image = anchor.querySelector('img');
@@ -1431,12 +2205,19 @@
       }
 
       const rawHref = anchor.getAttribute('href')?.trim();
-      if (!rawHref || !rawHref.startsWith('#')) return;
+      const fragment = extractSameDocumentFragment(
+        rawHref,
+        article.url,
+        article.archive_url ?? undefined,
+      );
+      if (fragment === null) return;
 
       event.preventDefault();
-      const normalizedHref = normalizeFragmentHref(rawHref);
-      if (!normalizedHref) return;
-      scrollToReaderAnchor(normalizedHref.slice(1));
+      if (!fragment) return;
+      scrollToReaderAnchor(fragment, {
+        recordReturn: true,
+        triggerEl: anchor,
+      });
     };
 
     container.addEventListener('click', onReaderClick);
@@ -1690,14 +2471,14 @@
       })
     ) {
       event.preventDefault();
-      if (
-        outlineOpen &&
-        document.activeElement &&
-        readerOutlineList?.contains(document.activeElement)
-      ) {
-        readerOutlineButton?.focus();
-      }
-      outlineOpen = !outlineOpen;
+      const activeEl =
+        typeof document !== 'undefined' &&
+        document.activeElement instanceof HTMLElement &&
+        document.activeElement !== document.body &&
+        document.activeElement !== document.documentElement
+          ? document.activeElement
+          : null;
+      void toggleOutline(activeEl);
       return true;
     }
 
@@ -1742,7 +2523,13 @@
     }
     if (key === 'v') {
       event.preventDefault();
-      window.open(article.url, '_blank', 'noopener,noreferrer');
+      window.open(primaryExternalHref, '_blank', 'noopener,noreferrer');
+      return true;
+    }
+    if (key === 'c') {
+      if (!discussionHref) return false;
+      event.preventDefault();
+      window.open(discussionHref, '_blank', 'noopener,noreferrer');
       return true;
     }
     if (key === 'd') {
@@ -1764,11 +2551,14 @@
     return false;
   }
 
-  function closeReaderMore(): void {
+  function closeReaderMore(options: { focusSummary?: boolean } = {}): void {
     const target =
       readerMoreSummaryEl ??
-      document.querySelector<HTMLDetailsElement>('[data-reader-more]');
+      (typeof document !== 'undefined'
+        ? document.querySelector<HTMLDetailsElement>('[data-reader-more]')
+        : null);
     closeDisclosureMenu(target, {
+      focusSummary: options.focusSummary,
       onOpenChange: (open) => {
         readerMoreOpen = open;
       },
@@ -1783,6 +2573,8 @@
       id: article.id,
       feed_id: article.feed_id,
       url: article.url,
+      external_url: article.external_url,
+      comments_url: article.comments_url,
       title: article.title,
       summary: article.summary ?? '',
       content: String(articleContent || article.content || ''),
@@ -2044,6 +2836,22 @@
     }
   }
 
+  function runGuardedButtonClick(
+    event: MouseEvent & { currentTarget: EventTarget & HTMLButtonElement },
+    inactive: boolean,
+    action: () => void,
+  ): void {
+    if (
+      inactive ||
+      event.currentTarget.getAttribute('aria-disabled') === 'true'
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    action();
+  }
+
   async function loadFullText() {
     if (fetchingContent) return;
     if (fetchedContent || fullTextConfirmed) {
@@ -2052,6 +2860,7 @@
       return;
     }
     const requestedId = article.id;
+    const focusGuard = createFocusGuard(fetchFullTextButtonEl);
     loadFullTextController?.abort();
     const controller = new AbortController();
     loadFullTextController = controller;
@@ -2077,11 +2886,10 @@
           fullTextConfirmed = true;
           fetchContentError = '';
           addToast('Full article text is already loaded', 'info');
-          return;
+        } else {
+          throw new Error(result.error);
         }
-        throw new Error(result.error);
-      }
-      if (result.content) {
+      } else if (result.content) {
         fetchedContent = result.content;
         fullTextConfirmed = true;
         showSummaryInstead = false;
@@ -2110,12 +2918,23 @@
         fetchingContent = false;
       }
     }
+    if (
+      !controller.signal.aborted &&
+      !isReaderDestroyed &&
+      article.id === requestedId &&
+      focusGuard.hadFocus
+    ) {
+      await tick();
+      if (!isReaderDestroyed && article.id === requestedId) {
+        focusGuard.restore(() => fetchFullTextButtonEl);
+      }
+    }
   }
 
   const iframeUrl = $derived(
     mode === 'proxy'
-      ? `/api/proxy?url=${encodeURIComponent(article.url)}`
-      : article.url,
+      ? `/api/proxy?url=${encodeURIComponent(primaryExternalHref)}`
+      : primaryExternalHref,
   );
 
   let touchStartX: number | null = null;
@@ -2204,6 +3023,8 @@
   }
 </script>
 
+<svelte:window onhashchange={handleReaderHashChange} />
+
 <svelte:head>
   <title>{article.title} · Feed Me Maybe</title>
 </svelte:head>
@@ -2267,12 +3088,17 @@
 
       <div class="flex flex-wrap items-center gap-2 px-4 pt-4 md:px-8 md:pt-6">
         <button
+          bind:this={fetchFullTextButtonEl}
           type="button"
-          class="btn preset-tonal"
-          onclick={loadFullText}
-          disabled={fetchingContent ||
-            Boolean(fetchedContent) ||
-            fullTextConfirmed}
+          class="btn preset-tonal {fetchFullTextInactive
+            ? 'cursor-not-allowed opacity-65'
+            : ''}"
+          aria-disabled={fetchFullTextInactive}
+          aria-busy={fetchingContent}
+          onclick={(event) =>
+            runGuardedButtonClick(event, fetchFullTextInactive, () => {
+              void loadFullText();
+            })}
         >
           {fetchingContent
             ? 'Fetching full text…'
@@ -2419,6 +3245,30 @@
                 Visit Source
               </a>
             {/if}
+            {#if discussionHref}
+              <a
+                href={discussionHref}
+                class="flex items-center gap-1 underline transition-colors hover:text-primary-400"
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open discussion (c)"
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  aria-hidden="true"
+                  ><path
+                    d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                  /></svg
+                >
+                Discussion
+              </a>
+            {/if}
           </div>
           <h1
             bind:this={articleTitleEl}
@@ -2463,17 +3313,22 @@
               ).toFixed(3)}rem;"
             >
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html formatContent(article.ai_summary, article.url)}
+              {@html formatContent(
+                article.ai_summary,
+                primaryExternalHref,
+                article.archive_url ?? undefined,
+              )}
             </div>
           </div>
         {/if}
 
         {#if hasOutline}
           <nav
+            bind:this={outlineNavEl}
             aria-label="Table of contents"
             data-no-reader-swipe
             class="mb-6 border"
-            style="background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
+            style="overflow-anchor: none; background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
           >
             <button
               bind:this={readerOutlineButton}
@@ -2482,7 +3337,7 @@
               style="color: var(--color-surface-200);"
               aria-expanded={outlineOpen}
               aria-controls="reader-outline-list"
-              onclick={() => (outlineOpen = !outlineOpen)}
+              onclick={() => void toggleOutline(readerOutlineButton)}
             >
               <span class="flex items-center gap-2">
                 <svg
@@ -2543,7 +3398,7 @@
               <ol
                 bind:this={readerOutlineList}
                 id="reader-outline-list"
-                class="max-h-60 overflow-y-auto border-t px-2 py-2 text-sm"
+                class="max-h-60 scroll-mt-14 overflow-y-auto border-t px-2 py-2 text-sm"
                 style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
               >
                 {#each outlineHeadings as heading (heading.id)}
@@ -2589,7 +3444,11 @@
           {:else if article.summary}
             <div class="leading-relaxed">
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html formatContent(article.summary, article.url)}
+              {@html formatContent(
+                article.summary,
+                primaryExternalHref,
+                article.archive_url ?? undefined,
+              )}
             </div>
           {:else}
             <p
@@ -2605,11 +3464,25 @@
         {#if isRedditPost}
           {#key article.id}
             <RedditComments
-              permalink={article.url}
+              permalink={redditThreadPermalink}
               useProxy={Boolean(article.feed_use_proxy)}
             />
           {/key}
         {/if}
+      </div>
+
+      <span id={READER_SPEECH_DESCRIPTION_ID} class="sr-only" data-tts-ignore
+        >{activeSpeechDescription}</span
+      >
+      <div
+        id="reader-tts-status"
+        class="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-tts-ignore
+      >
+        {speechState === 'paused' ? pausedSpeechStatus : ''}
       </div>
     </article>
   {/if}
@@ -2820,6 +3693,66 @@
     </div>
   {/if}
 
+  {#if isReaderMode && anchorReturn && !readerMoreOpen && !lightboxOpen}
+    <div
+      bind:this={returnPillEl}
+      class="reader-return-pill"
+      data-reader-return-pill
+      data-no-reader-swipe
+      role="group"
+      aria-label="Reading position"
+      in:fly={{ y: 10, duration: 180 }}
+      out:fade={{ duration: 120 }}
+    >
+      <button
+        type="button"
+        class="reader-return-pill-action"
+        onclick={returnToReadingPosition}
+        aria-label="Back to reading position"
+      >
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="15"
+          height="15"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.25"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M9 14 4 9l5-5" />
+          <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" />
+        </svg>
+        <span>Back to reading</span>
+      </button>
+      <button
+        type="button"
+        class="reader-return-pill-dismiss"
+        onclick={dismissAnchorReturn}
+        aria-label="Dismiss back to reading"
+        title="Dismiss"
+      >
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="13"
+          height="13"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.25"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M18 6 6 18" />
+          <path d="m6 6 12 12" />
+        </svg>
+      </button>
+    </div>
+  {/if}
+
   <div
     class="reader-action-bar"
     class:reader-action-bar-tts={isReaderMode && speechState !== 'idle'}
@@ -2830,6 +3763,7 @@
   >
     {#if isReaderMode && speechState !== 'idle'}
       <div
+        bind:this={ttsControlsEl}
         class="reader-tts-controls"
         role="group"
         aria-label="Speech playback controls"
@@ -2837,8 +3771,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          disabled={currentSpeechBlockIndex <= 0}
-          onclick={() => skipSpeechBlock(-1)}
+          aria-disabled={atFirstSpeechBlock}
+          onclick={(event) =>
+            runGuardedButtonClick(event, atFirstSpeechBlock, () =>
+              skipSpeechBlock(-1),
+            )}
           aria-label="Previous spoken block"
           title="Previous spoken block (←)"
         >
@@ -2863,6 +3800,7 @@
         </button>
 
         <button
+          bind:this={ttsToggleButtonEl}
           type="button"
           class="reader-bar-btn reader-bar-btn-active"
           onclick={toggleSpeech}
@@ -2904,8 +3842,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          disabled={currentSpeechBlockIndex >= speechBlocks.length - 1}
-          onclick={() => skipSpeechBlock(1)}
+          aria-disabled={atLastSpeechBlock}
+          onclick={(event) =>
+            runGuardedButtonClick(event, atLastSpeechBlock, () =>
+              skipSpeechBlock(1),
+            )}
           aria-label="Next spoken block"
           title="Next spoken block (→)"
         >
@@ -2932,7 +3873,7 @@
         <button
           type="button"
           class="reader-bar-btn"
-          onclick={stopSpeech}
+          onclick={() => stopSpeech()}
           aria-label="Stop reading aloud"
           title="Stop reading aloud (Shift+P)"
         >
@@ -2950,9 +3891,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          onclick={jumpToSpokenBlock}
-          aria-label="Jump to spoken block"
-          title="Jump to spoken block"
+          onclick={() => {
+            jumpToSpokenBlock();
+          }}
+          aria-label={toolbarSpeechJumpLabel}
+          title={toolbarSpeechJumpLabel}
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -2986,8 +3929,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          disabled={speechRate <= MIN_SPEECH_RATE}
-          onclick={() => adjustSpeechRate(-SPEECH_RATE_STEP)}
+          aria-disabled={atMinSpeechRate}
+          onclick={(event) =>
+            runGuardedButtonClick(event, atMinSpeechRate, () =>
+              adjustSpeechRate(-SPEECH_RATE_STEP),
+            )}
           aria-label="Decrease speech speed"
           title="Decrease speech speed (,)"
         >
@@ -3020,8 +3966,11 @@
         <button
           type="button"
           class="reader-bar-btn"
-          disabled={speechRate >= MAX_SPEECH_RATE}
-          onclick={() => adjustSpeechRate(SPEECH_RATE_STEP)}
+          aria-disabled={atMaxSpeechRate}
+          onclick={(event) =>
+            runGuardedButtonClick(event, atMaxSpeechRate, () =>
+              adjustSpeechRate(SPEECH_RATE_STEP),
+            )}
           aria-label="Increase speech speed"
           title="Increase speech speed (.)"
         >
@@ -3119,8 +4068,9 @@
       <ToggleButton
         class="reader-bar-btn"
         pressedClass="reader-bar-btn-saved"
+        busy={pendingAction === 'save'}
         disabled={Boolean(pendingAction)}
-        onclick={() => interact('save')}
+        onclick={() => void interact('save')}
         pressed={saved}
         label="Save article"
         iconOnly
@@ -3148,6 +4098,7 @@
       <ToggleButton
         class="reader-bar-btn"
         pressedClass="reader-bar-btn-read"
+        busy={pendingAction === 'read' || pendingAction === 'unread'}
         disabled={Boolean(pendingAction)}
         onclick={() => void toggleRead()}
         pressed={read}
@@ -3191,6 +4142,7 @@
 
       {#if isReaderMode && speechState === 'idle'}
         <button
+          bind:this={readAloudButtonEl}
           type="button"
           class="reader-bar-btn"
           onclick={startSpeech}
@@ -3246,6 +4198,7 @@
       {/if}
 
       <details
+        bind:this={readerMoreDetailsEl}
         class="reader-bar-more"
         data-reader-more
         bind:open={readerMoreOpen}
@@ -3280,15 +4233,17 @@
 
         <div
           id="reader-more-actions"
+          bind:this={readerMoreActionsEl}
           class="absolute bottom-full left-1/2 z-40 mb-2 flex w-[min(24rem,calc(100vw-1rem))] -translate-x-1/2 flex-col items-stretch justify-start gap-1.5 overflow-y-auto overscroll-contain rounded-sm border p-2 shadow-2xl backdrop-blur-xl"
           role="group"
           aria-label="Additional reader controls"
-          style="max-height: max(5rem, min(28rem, calc(100dvh - 6rem - env(safe-area-inset-top) - env(safe-area-inset-bottom)))); background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+          style="max-height: max(5rem, min(28rem, calc(100dvh - var(--fmm-reader-toast-bottom, 6rem) - 1rem - env(safe-area-inset-top)))); background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
         >
           <div class="flex w-full items-center gap-1">
             <ToggleButton
               class="action-btn min-h-11 flex-1 rounded-full px-3"
               pressedClass="!text-primary-300 !bg-primary-500/10 !border-primary-500/30"
+              busy={pendingAction === 'thumbs_up'}
               disabled={Boolean(pendingAction) || reactionsLocked}
               onclick={() => {
                 closeReaderMore();
@@ -3321,11 +4276,17 @@
               class="action-btn min-h-11 flex-1 rounded-full px-3 {disliked
                 ? '!text-error-300 !bg-error-500/10 !border-error-500/30'
                 : ''}"
-              disabled={Boolean(pendingAction) || reactionsLocked}
-              onclick={() => {
-                closeReaderMore();
-                void interact('thumbs_down');
-              }}
+              aria-disabled={Boolean(pendingAction) || reactionsLocked}
+              aria-busy={pendingAction === 'thumbs_down'}
+              onclick={(event) =>
+                runGuardedButtonClick(
+                  event,
+                  Boolean(pendingAction) || reactionsLocked,
+                  () => {
+                    closeReaderMore();
+                    void interact('thumbs_down');
+                  },
+                )}
               aria-label="Dislike and hide article"
               title="Dislike and hide"
             >
@@ -3399,38 +4360,62 @@
               </button>
             </div>
 
+            {#if hasOutline}
+              <button
+                type="button"
+                class="action-btn min-h-11 w-full rounded-full px-3"
+                onclick={() => void jumpToReaderOutline()}
+                aria-controls="reader-outline-list"
+                aria-label={`Outline (${outlineHeadings.length}) — jump to table of contents`}
+                title="Jump to table of contents"
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <line x1="8" y1="6" x2="21" y2="6" />
+                  <line x1="8" y1="12" x2="21" y2="12" />
+                  <line x1="8" y1="18" x2="21" y2="18" />
+                  <line x1="3" y1="6" x2="3.01" y2="6" />
+                  <line x1="3" y1="12" x2="3.01" y2="12" />
+                  <line x1="3" y1="18" x2="3.01" y2="18" />
+                </svg>
+                <span class="ml-1.5">Outline ({outlineHeadings.length})</span>
+              </button>
+            {/if}
+
             <div
               class="flex w-full flex-col gap-1 border-y border-white/10 py-1.5"
               role="group"
               aria-label="Read aloud controls"
             >
               <div class="flex w-full items-center gap-1">
-                <ToggleButton
-                  class="action-btn min-h-11 flex-1 rounded-full px-3"
-                  pressedClass="!text-primary-300 !bg-primary-500/10 !border-primary-500/30"
-                  onclick={() => {
-                    closeReaderMore();
-                    if (speechState === 'idle') {
+                {#if speechState === 'idle'}
+                  <button
+                    bind:this={moreListenButtonEl}
+                    type="button"
+                    class="action-btn min-h-11 flex-1 rounded-full px-3"
+                    onclick={() => {
+                      closeReaderMore();
                       startSpeech();
-                    } else {
-                      stopSpeech();
-                    }
-                  }}
-                  pressed={speechState !== 'idle'}
-                  label="Listen"
-                  accessibleLabel="Listen to article"
-                  labelClass="ml-1.5"
-                  title={speechState !== 'idle'
-                    ? 'Stop reading aloud (Shift+P)'
-                    : 'Listen to article (p)'}
-                >
-                  {#snippet icon()}
+                    }}
+                    aria-label="Listen to article"
+                    title="Listen to article (p)"
+                  >
                     <svg
                       xmlns="http://www.w3.org/2000/svg"
                       width="16"
                       height="16"
                       viewBox="0 0 24 24"
-                      fill={speechState !== 'idle' ? 'currentColor' : 'none'}
+                      fill="none"
                       stroke="currentColor"
                       stroke-width="2"
                       stroke-linecap="round"
@@ -3440,11 +4425,11 @@
                         d="M19.07 4.93a10 10 0 0 1 0 14.14"
                       /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg
                     >
-                  {/snippet}
-                </ToggleButton>
-
-                {#if speechState !== 'idle'}
+                    <span class="ml-1.5">Listen</span>
+                  </button>
+                {:else}
                   <button
+                    bind:this={moreSpeechToggleButtonEl}
                     type="button"
                     class="action-btn min-h-11 flex-1 rounded-full px-3"
                     onclick={toggleSpeech}
@@ -3485,16 +4470,45 @@
                       <span class="ml-1.5">Resume</span>
                     {/if}
                   </button>
+
+                  <button
+                    bind:this={moreStopButtonEl}
+                    type="button"
+                    class="action-btn min-h-11 flex-1 rounded-full px-3"
+                    onclick={() => {
+                      closeReaderMore();
+                      stopSpeech();
+                    }}
+                    aria-label="Stop reading aloud"
+                    title="Stop reading aloud (Shift+P)"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="currentColor"
+                      aria-hidden="true"
+                      ><rect x="6" y="6" width="12" height="12" rx="2" /></svg
+                    >
+                    <span class="ml-1.5">Stop</span>
+                  </button>
                 {/if}
               </div>
 
               {#if speechState !== 'idle'}
-                <div class="flex w-full items-center gap-1">
+                <div
+                  bind:this={moreSpeechNavGroupEl}
+                  class="flex w-full items-center gap-1"
+                >
                   <button
                     type="button"
                     class="action-btn min-h-11 flex-1 rounded-full px-2.5"
-                    disabled={currentSpeechBlockIndex <= 0}
-                    onclick={() => skipSpeechBlock(-1)}
+                    aria-disabled={atFirstSpeechBlock}
+                    onclick={(event) =>
+                      runGuardedButtonClick(event, atFirstSpeechBlock, () =>
+                        skipSpeechBlock(-1),
+                      )}
                     aria-label="Previous spoken block"
                     title="Previous spoken block (←)"
                   >
@@ -3503,9 +4517,11 @@
                   <button
                     type="button"
                     class="action-btn min-h-11 flex-1 rounded-full px-2.5"
-                    disabled={currentSpeechBlockIndex >=
-                      speechBlocks.length - 1}
-                    onclick={() => skipSpeechBlock(1)}
+                    aria-disabled={atLastSpeechBlock}
+                    onclick={(event) =>
+                      runGuardedButtonClick(event, atLastSpeechBlock, () =>
+                        skipSpeechBlock(1),
+                      )}
                     aria-label="Next spoken block"
                     title="Next spoken block (→)"
                   >
@@ -3515,16 +4531,15 @@
                     type="button"
                     class="action-btn min-h-11 flex-[1.3] rounded-full px-2.5"
                     onclick={() => {
-                      closeReaderMore();
-                      jumpToSpokenBlock();
+                      closeReaderMore({ focusSummary: false });
+                      if (!jumpToSpokenBlock()) {
+                        focusElement(readerMoreSummaryEl);
+                      }
                     }}
-                    aria-label={`Jump (${currentSpeechBlockIndex + 1}/${speechBlocks.length}) to spoken block`}
-                    title="Jump to spoken block"
+                    aria-label={menuSpeechJumpLabels.ariaLabel}
+                    title={menuSpeechJumpLabels.title}
                   >
-                    <span
-                      >Jump ({currentSpeechBlockIndex +
-                        1}/{speechBlocks.length})</span
-                    >
+                    <span>{menuSpeechJumpLabels.visibleLabel}</span>
                   </button>
                 </div>
               {/if}
@@ -3533,8 +4548,11 @@
                 <button
                   type="button"
                   class="action-btn min-h-11 flex-1 rounded-full px-3"
-                  disabled={speechRate <= MIN_SPEECH_RATE}
-                  onclick={() => adjustSpeechRate(-SPEECH_RATE_STEP)}
+                  aria-disabled={atMinSpeechRate}
+                  onclick={(event) =>
+                    runGuardedButtonClick(event, atMinSpeechRate, () =>
+                      adjustSpeechRate(-SPEECH_RATE_STEP),
+                    )}
                   aria-label="Slower speech speed"
                   title="Decrease speech speed (,)"
                 >
@@ -3565,8 +4583,11 @@
                 <button
                   type="button"
                   class="action-btn min-h-11 flex-1 rounded-full px-3"
-                  disabled={speechRate >= MAX_SPEECH_RATE}
-                  onclick={() => adjustSpeechRate(SPEECH_RATE_STEP)}
+                  aria-disabled={atMaxSpeechRate}
+                  onclick={(event) =>
+                    runGuardedButtonClick(event, atMaxSpeechRate, () =>
+                      adjustSpeechRate(SPEECH_RATE_STEP),
+                    )}
                   aria-label="Faster speech speed"
                   title="Increase speech speed (.)"
                 >
@@ -3595,7 +4616,7 @@
             target="_blank"
             rel="noopener noreferrer"
             class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
-            onclick={closeReaderMore}
+            onclick={() => closeReaderMore()}
             aria-label={mode === 'archive'
               ? 'Source (archived)'
               : 'Source (original)'}
@@ -3624,16 +4645,47 @@
             <span class="ml-1.5">Source</span>
           </a>
 
+          {#if discussionHref}
+            <a
+              href={discussionHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
+              onclick={() => closeReaderMore()}
+              aria-label="Discussion thread"
+              title="Open Discussion Thread"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+                ><path
+                  d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                /></svg
+              >
+              <span class="ml-1.5">Discussion</span>
+            </a>
+          {/if}
+
           <button
             type="button"
             class="action-btn min-h-11 w-full rounded-full px-3 !inline-flex {canRestore
               ? '!text-success-400 hover:!text-success-300'
               : 'hover:!text-error-400'}"
-            disabled={Boolean(pendingAction)}
-            onclick={() => {
-              closeReaderMore();
-              void interact('hide');
-            }}
+            aria-disabled={Boolean(pendingAction)}
+            aria-busy={pendingAction === 'hide'}
+            onclick={(event) =>
+              runGuardedButtonClick(event, Boolean(pendingAction), () => {
+                closeReaderMore();
+                void interact('hide');
+              })}
             aria-label={canRestore ? 'Restore article' : 'Hide article'}
             title={canRestore ? 'Restore Article' : 'Hide Article'}
           >
@@ -3729,18 +4781,16 @@
     list-style-type: decimal;
   }
 
-  @media (max-width: 767px) {
-    :global(#main-content:has(.reader-action-bar-tts)) {
-      padding-bottom: calc(
-        (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) +
-          0.75rem
-      );
-      scroll-padding-bottom: calc(
-        (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) +
-          1.25rem
-      );
-    }
+  :global(#main-content:has(.reader-action-bar-tts)) {
+    padding-bottom: calc(
+      (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) + 0.75rem
+    );
+    scroll-padding-bottom: calc(
+      (var(--fmm-reader-bar-height) * 2) + env(safe-area-inset-bottom) + 1.25rem
+    );
+  }
 
+  @media (max-width: 767px) {
     .reader-article,
     .reader-article:hover {
       border: 0;
@@ -3755,8 +4805,20 @@
     :global(#main-content:has(.reader-action-bar)) {
       padding-top: max(2rem, env(safe-area-inset-top));
       padding-inline: 2rem;
-      padding-bottom: 2rem;
-      scroll-padding-bottom: 6rem;
+      padding-bottom: calc(4.75rem + env(safe-area-inset-bottom));
+      scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+    }
+
+    :global(#main-content:has(.reader-action-bar-tts)) {
+      padding-bottom: calc(8rem + env(safe-area-inset-bottom));
+      scroll-padding-bottom: calc(8.75rem + env(safe-area-inset-bottom));
+    }
+  }
+
+  @media (min-width: 1024px) {
+    :global(#main-content:has(.reader-action-bar-tts)) {
+      padding-bottom: calc(4.75rem + env(safe-area-inset-bottom));
+      scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
     }
   }
 </style>
