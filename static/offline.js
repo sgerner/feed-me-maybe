@@ -343,6 +343,96 @@
     return USER_CONTENT_ID_PREFIX + token;
   }
 
+  const TRACKING_SEARCH_PARAM_RE =
+    /^(?:utm_|fbclid$|gclid$|mc_cid$|mc_eid$|ref$|rss$|feed$|source$)/i;
+
+  /**
+   * @param {string} hostname
+   * @returns {string}
+   */
+  function normalizeComparableHostname(hostname) {
+    return hostname.toLowerCase().replace(/^www\./, '');
+  }
+
+  /**
+   * @param {string} segment
+   * @returns {string}
+   */
+  function decodeNonDelimiterPathSegment(segment) {
+    return segment
+      .split(/%2[fF]/)
+      .map((part) =>
+        part.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => {
+          try {
+            return decodeURIComponent(run).replace(/%/g, '%25');
+          } catch {
+            return run.toUpperCase();
+          }
+        }),
+      )
+      .join('%2F');
+  }
+
+  /**
+   * @param {string} pathname
+   * @returns {string}
+   */
+  function normalizeComparablePathname(pathname) {
+    const trimmed = pathname.replace(/\/+$/, '') || '/';
+    if (trimmed === '/') return '/';
+    return trimmed.split('/').map(decodeNonDelimiterPathSegment).join('/');
+  }
+
+  /**
+   * @param {string} search
+   * @returns {string}
+   */
+  function stripTrackingSearchParams(search) {
+    if (!search) return '';
+    const params = new URLSearchParams(search);
+    /** @type {Array<[string, string]>} */
+    const kept = [];
+    for (const [key, val] of params.entries()) {
+      if (!TRACKING_SEARCH_PARAM_RE.test(key)) {
+        kept.push([key, val]);
+      }
+    }
+    if (kept.length === 0) return '';
+    kept.sort(([a, av], [b, bv]) => a.localeCompare(b) || av.localeCompare(bv));
+    return new URLSearchParams(kept).toString();
+  }
+
+  /**
+   * @param {URL} candidate
+   * @param {URL} reference
+   * @returns {boolean}
+   */
+  function urlsReferToSameDocument(candidate, reference) {
+    if (
+      (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') ||
+      (reference.protocol !== 'http:' && reference.protocol !== 'https:')
+    ) {
+      return false;
+    }
+    if (
+      normalizeComparableHostname(candidate.hostname) !==
+        normalizeComparableHostname(reference.hostname) ||
+      candidate.port !== reference.port
+    ) {
+      return false;
+    }
+    if (
+      normalizeComparablePathname(candidate.pathname) !==
+      normalizeComparablePathname(reference.pathname)
+    ) {
+      return false;
+    }
+    return (
+      stripTrackingSearchParams(candidate.search) ===
+      stripTrackingSearchParams(reference.search)
+    );
+  }
+
   /**
    * @param {string | null | undefined} rawHref
    * @param {string | null | undefined} [baseUrl]
@@ -360,6 +450,9 @@
       return rawStr.slice(fragmentStart).trim();
     }
     if (!baseUrl) return null;
+    if (/^\s*(?:mailto|tel|javascript|data|blob|about):/i.test(rawStr)) {
+      return null;
+    }
     const hashIndex = rawStr.indexOf('#');
     if (hashIndex === -1 || hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
       return null;
@@ -371,28 +464,19 @@
       }
       if (rawStr.length - hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
         const resolvedPrefix = new URL(rawStr.slice(0, hashIndex).trim(), base);
-        if (
-          resolvedPrefix.protocol === base.protocol &&
-          resolvedPrefix.host === base.host &&
-          resolvedPrefix.pathname === base.pathname &&
-          resolvedPrefix.search === base.search
-        ) {
+        if (urlsReferToSameDocument(resolvedPrefix, base)) {
           return '';
         }
         return null;
       }
       const trimmed = rawStr.trim();
       const resolved = new URL(trimmed, base);
-      if (
-        resolved.protocol === base.protocol &&
-        resolved.host === base.host &&
-        resolved.pathname === base.pathname &&
-        resolved.search === base.search
-      ) {
+      if (urlsReferToSameDocument(resolved, base)) {
         const trimmedHashIndex = trimmed.indexOf('#');
-        return resolved.hash
+        const fragment = resolved.hash
           ? resolved.hash.slice(1)
           : trimmed.slice(trimmedHashIndex + 1);
+        return fragment.trim();
       }
     } catch {
       return null;
@@ -970,14 +1054,34 @@
    * @returns {boolean}
    */
   function scrollOfflineAnchor(container, rawHref, baseUrl, smooth) {
-    const normalizedHref = normalizeFragmentHref(rawHref, baseUrl);
-    if (!normalizedHref) return false;
-    const targetId = normalizedHref.slice(1);
-    const escaped =
-      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-        ? CSS.escape(targetId)
-        : targetId.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-    const target = container.querySelector('#' + escaped);
+    const rawFragment = extractSameDocumentFragment(rawHref, baseUrl);
+    if (!rawFragment || rawFragment.length > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+      return false;
+    }
+    let decoded = rawFragment;
+    try {
+      decoded = decodeURIComponent(rawFragment);
+    } catch {
+      // Keep raw fragment when percent-encoding is malformed.
+    }
+    /** @type {string[]} */
+    const candidates = [];
+    const directId = normalizeUserContentId(decoded);
+    if (directId) candidates.push(directId);
+    const slugId = normalizeUserContentId(slugifyHeadingText(decoded));
+    if (slugId && !candidates.includes(slugId)) {
+      candidates.push(slugId);
+    }
+    /** @type {Element | null} */
+    let target = null;
+    for (const candidateId of candidates) {
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(candidateId)
+          : candidateId.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+      target = container.querySelector('#' + escaped);
+      if (target) break;
+    }
     if (!(target instanceof HTMLElement)) return false;
     let ancestor = target.parentElement;
     while (ancestor && ancestor !== container) {

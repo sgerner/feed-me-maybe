@@ -151,9 +151,78 @@ export function normalizeUserContentId(
   return `${USER_CONTENT_ID_PREFIX}${token}`;
 }
 
+const TRACKING_SEARCH_PARAM_RE =
+  /^(?:utm_|fbclid$|gclid$|mc_cid$|mc_eid$|ref$|rss$|feed$|source$)/i;
+
+function normalizeComparableHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/^www\./, '');
+}
+
+function decodeNonDelimiterPathSegment(segment: string): string {
+  return segment
+    .split(/%2[fF]/)
+    .map((part) =>
+      part.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => {
+        try {
+          return decodeURIComponent(run).replace(/%/g, '%25');
+        } catch {
+          return run.toUpperCase();
+        }
+      }),
+    )
+    .join('%2F');
+}
+
+export function normalizeComparablePathname(pathname: string): string {
+  const trimmed = pathname.replace(/\/+$/, '') || '/';
+  if (trimmed === '/') return '/';
+  return trimmed.split('/').map(decodeNonDelimiterPathSegment).join('/');
+}
+
+function stripTrackingSearchParams(search: string): string {
+  if (!search) return '';
+  const params = new URLSearchParams(search);
+  const kept: Array<[string, string]> = [];
+  for (const [key, val] of params.entries()) {
+    if (!TRACKING_SEARCH_PARAM_RE.test(key)) {
+      kept.push([key, val]);
+    }
+  }
+  if (kept.length === 0) return '';
+  kept.sort(([a, av], [b, bv]) => a.localeCompare(b) || av.localeCompare(bv));
+  return new URLSearchParams(kept).toString();
+}
+
+function urlsReferToSameDocument(candidate: URL, reference: URL): boolean {
+  if (
+    (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') ||
+    (reference.protocol !== 'http:' && reference.protocol !== 'https:')
+  ) {
+    return false;
+  }
+  if (
+    normalizeComparableHostname(candidate.hostname) !==
+      normalizeComparableHostname(reference.hostname) ||
+    candidate.port !== reference.port
+  ) {
+    return false;
+  }
+  if (
+    normalizeComparablePathname(candidate.pathname) !==
+    normalizeComparablePathname(reference.pathname)
+  ) {
+    return false;
+  }
+  return (
+    stripTrackingSearchParams(candidate.search) ===
+    stripTrackingSearchParams(reference.search)
+  );
+}
+
 export function extractSameDocumentFragment(
   rawHref: string | null | undefined,
-  baseUrl?: string,
+  baseUrl?: string | null,
+  alternateSameDocUrl?: string | null,
 ): string | null {
   if (!rawHref) return null;
   const hashPrefixMatch = /^\s*#/.exec(rawHref);
@@ -164,52 +233,65 @@ export function extractSameDocumentFragment(
     }
     return rawHref.slice(fragmentStart).trim();
   }
-  if (!baseUrl) return null;
+  if (/^\s*(?:mailto|tel|javascript|data|blob|about):/i.test(rawHref)) {
+    return null;
+  }
   const hashIndex = rawHref.indexOf('#');
   if (hashIndex === -1 || hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
     return null;
   }
-  try {
-    const base = new URL(baseUrl);
-    if (base.protocol !== 'http:' && base.protocol !== 'https:') {
-      return null;
-    }
-    if (rawHref.length - hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
-      const resolvedPrefix = new URL(rawHref.slice(0, hashIndex).trim(), base);
-      if (
-        resolvedPrefix.protocol === base.protocol &&
-        resolvedPrefix.host === base.host &&
-        resolvedPrefix.pathname === base.pathname &&
-        resolvedPrefix.search === base.search
-      ) {
-        return '';
+  const isExplicitHttpUrl = /^\s*(?:https?:)?\/\//i.test(rawHref);
+  const candidateBases: string[] = [];
+  if (baseUrl?.trim()) {
+    candidateBases.push(baseUrl.trim());
+  }
+  if (isExplicitHttpUrl && alternateSameDocUrl?.trim()) {
+    candidateBases.push(alternateSameDocUrl.trim());
+  }
+  if (candidateBases.length === 0) return null;
+
+  for (const candidateBase of candidateBases) {
+    try {
+      const base = new URL(candidateBase);
+      if (base.protocol !== 'http:' && base.protocol !== 'https:') {
+        continue;
       }
-      return null;
+      if (rawHref.length - hashIndex > MAX_RAW_FRAGMENT_HREF_LENGTH) {
+        const resolvedPrefix = new URL(
+          rawHref.slice(0, hashIndex).trim(),
+          base,
+        );
+        if (urlsReferToSameDocument(resolvedPrefix, base)) {
+          return '';
+        }
+        continue;
+      }
+      const trimmed = rawHref.trim();
+      const resolved = new URL(trimmed, base);
+      if (urlsReferToSameDocument(resolved, base)) {
+        const trimmedHashIndex = trimmed.indexOf('#');
+        const fragment = resolved.hash
+          ? resolved.hash.slice(1)
+          : trimmed.slice(trimmedHashIndex + 1);
+        return fragment.trim();
+      }
+    } catch {
+      // Ignore malformed candidate base or href and check remaining bases.
     }
-    const trimmed = rawHref.trim();
-    const resolved = new URL(trimmed, base);
-    if (
-      resolved.protocol === base.protocol &&
-      resolved.host === base.host &&
-      resolved.pathname === base.pathname &&
-      resolved.search === base.search
-    ) {
-      const trimmedHashIndex = trimmed.indexOf('#');
-      return resolved.hash
-        ? resolved.hash.slice(1)
-        : trimmed.slice(trimmedHashIndex + 1);
-    }
-  } catch {
-    return null;
   }
   return null;
 }
 
 export function normalizeFragmentHref(
   rawHref: string | null | undefined,
-  baseUrl?: string,
+  baseUrl?: string | null,
+  alternateSameDocUrl?: string | null,
 ): string | undefined {
-  const rawFragment = extractSameDocumentFragment(rawHref, baseUrl);
+  const rawFragment = extractSameDocumentFragment(
+    rawHref,
+    baseUrl,
+    alternateSameDocUrl,
+  );
   if (!rawFragment || rawFragment.length > MAX_RAW_FRAGMENT_HREF_LENGTH) {
     return undefined;
   }
@@ -620,20 +702,14 @@ export function sanitizeHtml(
 
     if (tagName === 'a') {
       const rawHref = attrs.href;
-      const matchedSameDocBase =
-        extractSameDocumentFragment(rawHref, baseUrl) !== null
-          ? baseUrl
-          : alternateSameDocUrl &&
-              extractSameDocumentFragment(rawHref, alternateSameDocUrl) !== null
-            ? alternateSameDocUrl
-            : undefined;
       const isFragment =
-        matchedSameDocBase !== undefined ||
-        extractSameDocumentFragment(rawHref) !== null;
+        extractSameDocumentFragment(rawHref, baseUrl, alternateSameDocUrl) !==
+        null;
       if (isFragment) {
         const normalizedFragment = normalizeFragmentHref(
           rawHref,
-          matchedSameDocBase,
+          baseUrl,
+          alternateSameDocUrl,
         );
         if (normalizedFragment) {
           attrs.href = normalizedFragment;
@@ -750,6 +826,7 @@ function looksLikeRawHtml(text: string): boolean {
 export function formatContent(
   text: string | null | undefined,
   baseUrl?: string,
+  alternateSameDocUrl?: string,
 ): string {
   if (!text) return '';
 
@@ -759,9 +836,14 @@ export function formatContent(
     const renderedText = this.parser
       ? this.parser.parseInline(tokens)
       : linkText;
-    const isFragment = extractSameDocumentFragment(href, baseUrl) !== null;
+    const isFragment =
+      extractSameDocumentFragment(href, baseUrl, alternateSameDocUrl) !== null;
     if (isFragment) {
-      const normalizedFragment = normalizeFragmentHref(href, baseUrl);
+      const normalizedFragment = normalizeFragmentHref(
+        href,
+        baseUrl,
+        alternateSameDocUrl,
+      );
       const hrefAttr = normalizedFragment
         ? ` href="${escapeAttribute(normalizedFragment)}"`
         : '';
@@ -777,7 +859,7 @@ export function formatContent(
     async: false,
   }) as string;
 
-  return sanitizeHtml(html, baseUrl);
+  return sanitizeHtml(html, baseUrl, alternateSameDocUrl);
 }
 
 /**
@@ -789,22 +871,23 @@ export function formatContent(
 export function renderContent(
   text: string | null | undefined,
   baseUrl?: string,
+  alternateSameDocUrl?: string,
 ): string {
   if (!text) return '';
 
   if (looksLikeRawHtml(text)) {
-    return sanitizeHtml(text, baseUrl);
+    return sanitizeHtml(text, baseUrl, alternateSameDocUrl);
   }
 
   // Support feeds whose entire payload was entity-encoded HTML with zero raw tags
   if (/^\s*&lt;[a-zA-Z]/.test(text)) {
     const decoded = decodeHtmlEntities(text);
     if (looksLikeRawHtml(decoded)) {
-      return sanitizeHtml(decoded, baseUrl);
+      return sanitizeHtml(decoded, baseUrl, alternateSameDocUrl);
     }
   }
 
-  return formatContent(text, baseUrl);
+  return formatContent(text, baseUrl, alternateSameDocUrl);
 }
 
 export type ReaderHeading = {

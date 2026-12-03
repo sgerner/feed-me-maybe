@@ -304,7 +304,7 @@ describe('offline PWA contract', () => {
       content: [
         '<h2 id="heading">Clobber Attempt</h2>',
         '<h2>Benchmarks</h2>',
-        '<p>Claim <sup id="fnref1"><a id="cite-1" href="/essays/deep-dive#fn1">[1]</a></sup> and <a id="cite-2" href="https://publisher.example.com/essays/deep-dive#fn2">[2]</a> and <a id="ext-link" href="https://other.example.org/ref#fn1">ext</a>.</p>',
+        '<p>Claim <sup id="fnref1"><a id="cite-1" href="/essays/deep-dive#fn1">[1]</a></sup> and <a id="cite-2" href="http://www.publisher.example.com/essays/deep-dive/?utm_source=rss#fn2">[2]</a> and <a id="ext-link" href="https://other.example.org/ref#fn1">ext</a> and <a id="encoded-slash-link" href="https://publisher.example.com/essays%2Fdeep-dive#fn1">encoded slash</a>.</p>',
         '<details><summary>Notes</summary><ol><li id="fn1">Note 1 <a id="back-1" href="#fnref1">↩</a></li><li id="fn2">Note 2</li></ol></details>',
       ].join(''),
     };
@@ -427,13 +427,21 @@ describe('offline PWA contract', () => {
     const cite1 = body.querySelector('#user-content-cite-1')!;
     const cite2 = body.querySelector('#user-content-cite-2')!;
     const extLink = body.querySelector('#user-content-ext-link')!;
+    const encodedSlashLink = body.querySelector(
+      '#user-content-encoded-slash-link',
+    )!;
     expect(cite1.getAttribute('href')).toBe('#user-content-fn1');
     expect(cite1.getAttribute('target')).toBeNull();
     expect(cite2.getAttribute('href')).toBe('#user-content-fn2');
+    expect(cite2.getAttribute('target')).toBeNull();
     expect(extLink.getAttribute('href')).toBe(
       'https://other.example.org/ref#fn1',
     );
     expect(extLink.getAttribute('target')).toBe('_blank');
+    expect(encodedSlashLink.getAttribute('href')).toBe(
+      'https://publisher.example.com/essays%2Fdeep-dive#fn1',
+    );
+    expect(encodedSlashLink.getAttribute('target')).toBe('_blank');
 
     // Initial #benchmarks hash scrolled on render
     expect(scrolledTargets).toContain('user-content-benchmarks');

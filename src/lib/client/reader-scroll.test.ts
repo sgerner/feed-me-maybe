@@ -1,0 +1,628 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { parseHTML } from 'linkedom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { extractArticleHeadings } from '#lib/utils/format.ts';
+import {
+  computeActiveHeadingId,
+  computeCollapsedOutlineScrollTop,
+  computeReturnTargetScrollTop,
+  createReadingProgressCache,
+  createScrollFrameCoalescer,
+  filterReaderOutlineHeadings,
+  findReaderFragmentTarget,
+  MAX_READING_PROGRESS_ENTRIES,
+  READING_PROGRESS_DEBOUNCE_MS,
+  READING_PROGRESS_STORAGE_KEY,
+  resolveHeadingElements,
+  type SavedReadingProgress,
+} from './reader-scroll';
+
+describe('reader scroll frame coalescing', () => {
+  it('coalesces multiple scroll events within one animation frame into a single pass', () => {
+    const queuedCallbacks = new Map<number, FrameRequestCallback>();
+    let nextHandle = 0;
+    const requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      const handle = nextHandle++;
+      queuedCallbacks.set(handle, cb);
+      return handle;
+    });
+    const cancelAnimationFrame = vi.fn((handle: number) => {
+      queuedCallbacks.delete(handle);
+    });
+    const onFrame = vi.fn();
+
+    const coalescer = createScrollFrameCoalescer(onFrame, {
+      env: { requestAnimationFrame, cancelAnimationFrame },
+    });
+
+    for (let i = 0; i < 10; i++) {
+      coalescer.onScroll();
+    }
+
+    expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
+    expect(onFrame).not.toHaveBeenCalled();
+    expect(coalescer.hasPendingFrame()).toBe(true);
+
+    const firstCallback = queuedCallbacks.get(0)!;
+    queuedCallbacks.delete(0);
+    firstCallback(16.67);
+
+    expect(onFrame).toHaveBeenCalledTimes(1);
+    expect(coalescer.hasPendingFrame()).toBe(false);
+
+    coalescer.onScroll();
+    coalescer.onScroll();
+    expect(requestAnimationFrame).toHaveBeenCalledTimes(2);
+    const secondCallback = queuedCallbacks.get(1)!;
+    queuedCallbacks.delete(1);
+    secondCallback(33.34);
+    expect(onFrame).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores scroll events while restoringScroll is true and skips queued frames if restoration starts', () => {
+    const queuedCallbacks = new Map<number, FrameRequestCallback>();
+    let nextHandle = 1;
+    let restoringScroll = true;
+    const requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      const handle = nextHandle++;
+      queuedCallbacks.set(handle, cb);
+      return handle;
+    });
+    const cancelAnimationFrame = vi.fn((handle: number) => {
+      queuedCallbacks.delete(handle);
+    });
+    const onFrame = vi.fn();
+
+    const coalescer = createScrollFrameCoalescer(onFrame, {
+      isRestoringScroll: () => restoringScroll,
+      env: { requestAnimationFrame, cancelAnimationFrame },
+    });
+
+    coalescer.onScroll();
+    expect(requestAnimationFrame).not.toHaveBeenCalled();
+    expect(onFrame).not.toHaveBeenCalled();
+
+    restoringScroll = false;
+    coalescer.onScroll();
+    expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
+
+    restoringScroll = true;
+    const callback = queuedCallbacks.get(1)!;
+    callback(16.67);
+    expect(onFrame).not.toHaveBeenCalled();
+    expect(coalescer.hasPendingFrame()).toBe(false);
+  });
+
+  it('cancels any queued animation frame on unmount or before article switches', () => {
+    const queuedCallbacks = new Map<number, FrameRequestCallback>();
+    const requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      queuedCallbacks.set(0, cb);
+      return 0;
+    });
+    const cancelAnimationFrame = vi.fn((handle: number) => {
+      queuedCallbacks.delete(handle);
+    });
+    const onFrame = vi.fn();
+
+    const coalescer = createScrollFrameCoalescer(onFrame, {
+      env: { requestAnimationFrame, cancelAnimationFrame },
+    });
+
+    coalescer.onScroll();
+    expect(coalescer.hasPendingFrame()).toBe(true);
+
+    coalescer.cancel();
+    expect(cancelAnimationFrame).toHaveBeenCalledWith(0);
+    expect(coalescer.hasPendingFrame()).toBe(false);
+    expect(queuedCallbacks.size).toBe(0);
+
+    coalescer.cancel();
+    expect(cancelAnimationFrame).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('in-memory reading progress cache, detour freeze, and two-tab isolation', () => {
+  let storageData: Map<string, string>;
+  let getItemMock: ReturnType<typeof vi.fn>;
+  let setItemMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    storageData = new Map<string, string>();
+    getItemMock = vi.fn((key: string) => storageData.get(key) ?? null);
+    setItemMock = vi.fn((key: string, value: string) => {
+      storageData.set(key, value);
+    });
+    vi.stubGlobal('localStorage', {
+      getItem: getItemMock,
+      setItem: setItemMock,
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('parses localStorage once into memory during scroll bursts and debounces writes by 150 ms', () => {
+    storageData.set(
+      READING_PROGRESS_STORAGE_KEY,
+      JSON.stringify({
+        'existing-1': { ratio: 0.25, scrollTop: 250, updatedAt: 1_000 },
+      }),
+    );
+
+    let clock = 2_000;
+    const progress = createReadingProgressCache({ now: () => clock });
+
+    expect(progress.get('existing-1')).toEqual({
+      ratio: 0.25,
+      scrollTop: 250,
+      updatedAt: 1_000,
+    });
+    expect(getItemMock).toHaveBeenCalledTimes(1);
+
+    // 50 rapid scroll frames 16ms apart (< 150ms debounce): 0 additional reads, 0 writes.
+    for (let i = 1; i <= 50; i++) {
+      clock += 16;
+      progress.record('article-active', i * 20, 2_000);
+      vi.advanceTimersByTime(16);
+    }
+
+    expect(getItemMock).toHaveBeenCalledTimes(1);
+    expect(setItemMock).not.toHaveBeenCalled();
+    expect(progress.isDirty()).toBe(true);
+    expect(progress.get('article-active')).toEqual({
+      ratio: 0.5,
+      scrollTop: 1_000,
+      updatedAt: clock,
+    });
+
+    // Advance remaining debounce window to flush once.
+    vi.advanceTimersByTime(READING_PROGRESS_DEBOUNCE_MS);
+    expect(setItemMock).toHaveBeenCalledTimes(1);
+    expect(progress.isDirty()).toBe(false);
+
+    const persisted = JSON.parse(
+      storageData.get(READING_PROGRESS_STORAGE_KEY)!,
+    ) as Record<string, SavedReadingProgress>;
+    expect(persisted['existing-1']).toEqual({
+      ratio: 0.25,
+      scrollTop: 250,
+      updatedAt: 1_000,
+    });
+    expect(persisted['article-active']).toEqual({
+      ratio: 0.5,
+      scrollTop: 1_000,
+      updatedAt: clock,
+    });
+  });
+
+  it('skips initial scrollTop <= 0 writes, restoringScroll updates, and paused detour scrolls', () => {
+    const progress = createReadingProgressCache({ now: () => 5_000 });
+
+    expect(progress.record('art-1', 0, 1_000)).toBe(false);
+    expect(progress.record('art-1', -4, 1_000)).toBe(false);
+    expect(
+      progress.record('art-1', 300, 1_000, { restoringScroll: true }),
+    ).toBe(false);
+    expect(progress.record('art-1', 900, 1_000, { paused: true })).toBe(false);
+    expect(progress.isDirty()).toBe(false);
+
+    vi.advanceTimersByTime(READING_PROGRESS_DEBOUNCE_MS * 2);
+    expect(setItemMock).not.toHaveBeenCalled();
+
+    // Record normal reading spot at 400, then take an anchor/outline detour to 950 while paused.
+    expect(progress.record('art-1', 400, 1_000)).toBe(true);
+    expect(progress.record('art-1', 950, 1_000, { paused: true })).toBe(false);
+    expect(progress.get('art-1')).toEqual({
+      ratio: 0.4,
+      scrollTop: 400,
+      updatedAt: 5_000,
+    });
+
+    // Once scrolled down, manually scrolling back to top (scrollTop = 0) updates stored entry to 0.
+    expect(progress.record('art-1', 0, 1_000)).toBe(true);
+    vi.advanceTimersByTime(READING_PROGRESS_DEBOUNCE_MS);
+
+    expect(setItemMock).toHaveBeenCalledTimes(1);
+    const persisted = JSON.parse(
+      storageData.get(READING_PROGRESS_STORAGE_KEY)!,
+    ) as Record<string, SavedReadingProgress>;
+    expect(persisted['art-1']).toEqual({
+      ratio: 0,
+      scrollTop: 0,
+      updatedAt: 5_000,
+    });
+  });
+
+  it('preserves unrelated article progress across two tabs so one tab cannot overwrite progress saved by another', () => {
+    storageData.set(
+      READING_PROGRESS_STORAGE_KEY,
+      JSON.stringify({
+        'shared-baseline': { ratio: 0.1, scrollTop: 100, updatedAt: 1_000 },
+        'tab-b-existing': { ratio: 0.2, scrollTop: 200, updatedAt: 1_200 },
+      }),
+    );
+
+    let clock = 2_000;
+    const tabA = createReadingProgressCache({ now: () => clock });
+    const tabB = createReadingProgressCache({ now: () => clock });
+
+    // Tab A loads initial localStorage snapshot and scrolls article A (not yet flushed).
+    expect(tabA.get('shared-baseline')?.scrollTop).toBe(100);
+    clock = 2_100;
+    tabA.record('tab-a-article', 350, 1_000);
+
+    // Tab B scrolls a brand-new article AND updates tab-b-existing, flushing to localStorage first.
+    clock = 2_200;
+    tabB.record('tab-b-new', 720, 1_200);
+    clock = 2_300;
+    tabB.record('tab-b-existing', 840, 1_000);
+    tabB.flush();
+
+    // Now Tab A flushes its debounced write (and later scrolls again after Tab B writes another update).
+    vi.advanceTimersByTime(READING_PROGRESS_DEBOUNCE_MS);
+
+    let persisted = JSON.parse(
+      storageData.get(READING_PROGRESS_STORAGE_KEY)!,
+    ) as Record<string, SavedReadingProgress>;
+    expect(persisted['shared-baseline']).toEqual({
+      ratio: 0.1,
+      scrollTop: 100,
+      updatedAt: 1_000,
+    });
+    expect(persisted['tab-a-article']).toEqual({
+      ratio: 0.35,
+      scrollTop: 350,
+      updatedAt: 2_100,
+    });
+    expect(persisted['tab-b-new']).toEqual({
+      ratio: 0.6,
+      scrollTop: 720,
+      updatedAt: 2_200,
+    });
+    expect(persisted['tab-b-existing']).toEqual({
+      ratio: 0.84,
+      scrollTop: 840,
+      updatedAt: 2_300,
+    });
+
+    // Round 2: Tab B saves another unrelated article after Tab A already flushed once;
+    // Tab A must also see Tab B's saved progress via get() and keep it intact on subsequent writes.
+    clock = 3_000;
+    tabB.record('tab-b-later', 500, 1_000);
+    tabB.flush();
+
+    expect(tabA.get('tab-b-later')).toEqual({
+      ratio: 0.5,
+      scrollTop: 500,
+      updatedAt: 3_000,
+    });
+
+    clock = 3_500;
+    tabA.record('tab-a-article', 600, 1_000);
+    tabA.flush();
+
+    persisted = JSON.parse(
+      storageData.get(READING_PROGRESS_STORAGE_KEY)!,
+    ) as Record<string, SavedReadingProgress>;
+    expect(persisted['tab-b-later']).toEqual({
+      ratio: 0.5,
+      scrollTop: 500,
+      updatedAt: 3_000,
+    });
+    expect(persisted['tab-b-new']).toEqual({
+      ratio: 0.6,
+      scrollTop: 720,
+      updatedAt: 2_200,
+    });
+    expect(persisted['tab-a-article']).toEqual({
+      ratio: 0.6,
+      scrollTop: 600,
+      updatedAt: 3_500,
+    });
+  });
+
+  it('evicts the oldest entries beyond 200 sorted by updatedAt descending', () => {
+    const seed: Record<string, SavedReadingProgress> = {};
+    for (let i = 1; i <= MAX_READING_PROGRESS_ENTRIES; i++) {
+      seed[`art-${i}`] = {
+        ratio: 0.4,
+        scrollTop: 400,
+        updatedAt: i * 100,
+      };
+    }
+    storageData.set(READING_PROGRESS_STORAGE_KEY, JSON.stringify(seed));
+
+    let clock = 50_000;
+    const progress = createReadingProgressCache({ now: () => clock });
+
+    progress.record('art-201', 600, 1_000);
+    clock = 50_100;
+    progress.record('art-202', 800, 1_000);
+
+    expect(progress.get('art-1')).toBeUndefined();
+    expect(progress.get('art-2')).toBeUndefined();
+    expect(progress.get('art-3')).toBeDefined();
+    expect(progress.get('art-201')?.scrollTop).toBe(600);
+    expect(progress.get('art-202')?.scrollTop).toBe(800);
+
+    progress.flush();
+    expect(setItemMock).toHaveBeenCalledTimes(1);
+
+    const persisted = JSON.parse(
+      storageData.get(READING_PROGRESS_STORAGE_KEY)!,
+    ) as Record<string, SavedReadingProgress>;
+    expect(Object.keys(persisted)).toHaveLength(MAX_READING_PROGRESS_ENTRIES);
+    expect(persisted['art-1']).toBeUndefined();
+    expect(persisted['art-2']).toBeUndefined();
+    expect(persisted['art-201']).toEqual({
+      ratio: 0.6,
+      scrollTop: 600,
+      updatedAt: 50_000,
+    });
+    expect(persisted['art-202']).toEqual({
+      ratio: 0.8,
+      scrollTop: 800,
+      updatedAt: 50_100,
+    });
+  });
+
+  it('flushes dirty progress immediately on navigation, pagehide, unmount, and article switches without duplicate writes', () => {
+    storageData.set(
+      READING_PROGRESS_STORAGE_KEY,
+      JSON.stringify({
+        'art-next': { ratio: 0.75, scrollTop: 750, updatedAt: 1_500 },
+      }),
+    );
+
+    const jsonParseSpy = vi.spyOn(JSON, 'parse');
+    const progress = createReadingProgressCache({ now: () => 9_000 });
+
+    progress.flush();
+    expect(setItemMock).not.toHaveBeenCalled();
+
+    progress.record('art-prev', 320, 1_000);
+    expect(setItemMock).not.toHaveBeenCalled();
+
+    progress.flush();
+    expect(setItemMock).toHaveBeenCalledTimes(1);
+    expect(progress.isDirty()).toBe(false);
+
+    expect(progress.get('art-next')).toEqual({
+      ratio: 0.75,
+      scrollTop: 750,
+      updatedAt: 1_500,
+    });
+    expect(jsonParseSpy).toHaveBeenCalledTimes(1);
+
+    progress.flush();
+    vi.advanceTimersByTime(READING_PROGRESS_DEBOUNCE_MS * 2);
+    expect(setItemMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('catches localStorage read/write exceptions and malformed JSON in restricted privacy modes', () => {
+    vi.stubGlobal('localStorage', {
+      getItem: vi.fn(() => {
+        throw new Error('SecurityError: storage disabled');
+      }),
+      setItem: vi.fn(() => {
+        throw new Error('QuotaExceededError');
+      }),
+    });
+
+    const restricted = createReadingProgressCache({ now: () => 3_000 });
+    expect(() => restricted.get('art-1')).not.toThrow();
+    expect(restricted.get('art-1')).toBeUndefined();
+
+    expect(() => restricted.record('art-1', 250, 500)).not.toThrow();
+    expect(restricted.get('art-1')).toEqual({
+      ratio: 0.5,
+      scrollTop: 250,
+      updatedAt: 3_000,
+    });
+
+    expect(() => restricted.flush()).not.toThrow();
+    expect(restricted.isDirty()).toBe(false);
+
+    const corruptedStorage = {
+      getItem: vi.fn(() => '[1, 2, 3]'),
+      setItem: vi.fn(),
+    };
+    const corrupted = createReadingProgressCache({
+      storage: corruptedStorage,
+      now: () => 4_000,
+    });
+    expect(corrupted.get('art-1')).toBeUndefined();
+    corrupted.record('art-1', 100, 400);
+    corrupted.flush();
+    expect(corruptedStorage.setItem).toHaveBeenCalledWith(
+      READING_PROGRESS_STORAGE_KEY,
+      JSON.stringify({
+        'art-1': { ratio: 0.25, scrollTop: 100, updatedAt: 4_000 },
+      }),
+    );
+  });
+});
+
+describe('outline heading filtering, cached heading sync, and collapsed outline scroll compensation', () => {
+  it('excludes leading h1 matching article.title and headings inside blockquotes while keeping DOM IDs', () => {
+    const { document } = parseHTML(
+      `<div id="prose">
+        <blockquote><h3>Quoted Epigraph Heading</h3></blockquote>
+        <h1>  Feed Me’s Deep Dive  </h1>
+        <h2>Overview</h2>
+        <blockquote><h2>Quoted Callout Section</h2><p>Quote body</p></blockquote>
+        <h3>Implementation Details</h3>
+        <h4>Benchmarks</h4>
+      </div>`,
+    );
+    const container = document.getElementById('prose')!;
+    const rawHeadings = extractArticleHeadings(container);
+    const filtered = filterReaderOutlineHeadings(
+      container,
+      rawHeadings,
+      "Feed Me's Deep Dive",
+    );
+
+    expect(filtered).toEqual([
+      { id: 'user-content-overview', text: 'Overview', level: 2 },
+      {
+        id: 'user-content-implementation-details',
+        text: 'Implementation Details',
+        level: 3,
+      },
+      { id: 'user-content-benchmarks', text: 'Benchmarks', level: 4 },
+    ]);
+
+    expect(container.querySelector('h1')?.getAttribute('id')).toBe(
+      'user-content-feed-mes-deep-dive',
+    );
+    expect(container.querySelector('blockquote h3')?.getAttribute('id')).toBe(
+      'user-content-quoted-epigraph-heading',
+    );
+
+    expect(
+      findReaderFragmentTarget(container, 'Implementation Details')?.id,
+    ).toBe('user-content-implementation-details');
+  });
+
+  it('resolves heading elements once, locks smooth-scroll targets, marks bottom sections at maxScrollTop, and scans 0 selectors during scroll', () => {
+    const { document } = parseHTML(
+      `<div id="prose">
+        <h2>Intro</h2>
+        <h2>Middle</h2>
+        <h2>Conclusion</h2>
+        <h2>References</h2>
+      </div>`,
+    );
+    const container = document.getElementById(
+      'prose',
+    ) as unknown as HTMLElement;
+    const headings = extractArticleHeadings(container);
+    const cached = resolveHeadingElements(container, headings);
+
+    const positions: Record<string, { top: number; bottom: number }> = {
+      'user-content-intro': { top: -900, bottom: -860 },
+      'user-content-middle': { top: -120, bottom: -80 },
+      'user-content-conclusion': { top: 420, bottom: 460 },
+      'user-content-references': { top: 640, bottom: 680 },
+    };
+
+    for (const entry of cached) {
+      const box = positions[entry.id]!;
+      entry.element!.getBoundingClientRect = () =>
+        ({
+          top: box.top,
+          bottom: box.bottom,
+          left: 0,
+          right: 600,
+          width: 600,
+          height: box.bottom - box.top,
+          x: 0,
+          y: box.top,
+          toJSON: () => ({}),
+        }) as DOMRect;
+    }
+
+    const mainEl = {
+      getBoundingClientRect: () => ({ top: 0, bottom: 800 }) as DOMRect,
+    };
+
+    const querySelectorSpy = vi.spyOn(container, 'querySelector');
+    const querySelectorAllSpy = vi.spyOn(container, 'querySelectorAll');
+
+    // Mid-scroll: only headings above mainTop + 96 are active.
+    expect(
+      computeActiveHeadingId({
+        isReaderMode: true,
+        articleContentEl: container,
+        mainEl,
+        cachedHeadings: cached,
+        scrollTop: 900,
+        maxScrollTop: 1400,
+      }),
+    ).toBe('user-content-middle');
+
+    // Smooth-scroll lock preserves selected heading even while mid-scroll or clamped at maxScrollTop.
+    expect(
+      computeActiveHeadingId({
+        isReaderMode: true,
+        articleContentEl: container,
+        mainEl,
+        cachedHeadings: cached,
+        scrollTop: 1400,
+        maxScrollTop: 1400,
+        lockedHeadingId: 'user-content-conclusion',
+      }),
+    ).toBe('user-content-conclusion');
+
+    // Manual scroll to maxScrollTop highlights visible bottom section inside viewport.
+    expect(
+      computeActiveHeadingId({
+        isReaderMode: true,
+        articleContentEl: container,
+        mainEl,
+        cachedHeadings: cached,
+        scrollTop: 1399,
+        maxScrollTop: 1400,
+      }),
+    ).toBe('user-content-references');
+
+    expect(querySelectorSpy).not.toHaveBeenCalled();
+    expect(querySelectorAllSpy).not.toHaveBeenCalled();
+  });
+
+  it('compensates scrollTop when collapsing inline outline while scrolled past it and adjusts return target for outline height delta', () => {
+    // Prose shifted upward by -216px when outline collapsed from 258px to 42px with overflow-anchor: none.
+    expect(
+      computeCollapsedOutlineScrollTop({
+        beforeScrollTop: 1200,
+        currentScrollTop: 1200,
+        beforeHeight: 258,
+        afterHeight: 42,
+        beforeProseTop: -400,
+        afterProseTop: -616,
+      }),
+    ).toBe(984);
+
+    // If browser already adjusted scrollTop partially, only applies the remaining shift.
+    expect(
+      computeCollapsedOutlineScrollTop({
+        beforeScrollTop: 1200,
+        currentScrollTop: 1100,
+        beforeHeight: 258,
+        afterHeight: 42,
+        beforeProseTop: -400,
+        afterProseTop: -516,
+      }),
+    ).toBe(984);
+
+    // Return spot captured when outline was collapsed (proseOffsetTop = 420), restored while outline is open (proseOffsetTop = 636).
+    expect(
+      computeReturnTargetScrollTop({
+        spotScrollTop: 1500,
+        spotProseOffsetTop: 420,
+        currentProseOffsetTop: 636,
+        maxScrollTop: 4000,
+      }),
+    ).toBe(1716);
+  });
+
+  it('scopes .prose-glass anchor styling to a[href] and collapses inline outline by default', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+    expect(css).toMatch(/\.prose-glass a\[href\]\s*\{/);
+    expect(css).toMatch(/\.prose-glass a\[href\]:hover\s*\{/);
+    expect(css).not.toMatch(/\.prose-glass a\s*\{/);
+    expect(css).not.toMatch(/\.prose-glass a:hover\s*\{/);
+
+    const readerSource = readFileSync(
+      resolve(process.cwd(), 'src/routes/articles/[id]/+page.svelte'),
+      'utf8',
+    );
+    expect(readerSource).toContain('let outlineOpen = $state(false);');
+    expect(readerSource).toContain('data-reader-return-pill');
+  });
+});

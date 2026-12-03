@@ -5,10 +5,10 @@
   import {
     extractArticleHeadings,
     extractSameDocumentFragment,
-    normalizeFragmentHref,
     renderContent,
     resolveReaderAnchorFocusTarget,
   } from '#lib/utils/format.ts';
+  import { findReaderFragmentTarget } from '#lib/client/reader-scroll.ts';
   import { page } from '$app/state';
   import { navigating } from '$app/state';
   import {
@@ -230,20 +230,18 @@
     if (!anchor || !cachedReader) return;
 
     const rawHref = anchor.getAttribute('href')?.trim();
-    if (extractSameDocumentFragment(rawHref, cachedArticle?.url) === null) {
+    const fragment = extractSameDocumentFragment(rawHref, cachedArticle?.url);
+    if (fragment === null) {
       return;
     }
 
     event.preventDefault();
-    const normalizedHref = normalizeFragmentHref(rawHref, cachedArticle?.url);
-    if (!normalizedHref) return;
+    if (!fragment) return;
 
-    const targetId = normalizedHref.slice(1);
-    const selector = `#${CSS.escape(targetId)}`;
-    let targetEl = cachedReader.querySelector<HTMLElement>(selector);
+    let targetEl = findReaderFragmentTarget(cachedReader, fragment);
     if (!targetEl) {
       extractArticleHeadings(cachedReader);
-      targetEl = cachedReader.querySelector<HTMLElement>(selector);
+      targetEl = findReaderFragmentTarget(cachedReader, fragment);
     }
     if (!targetEl) return;
 
