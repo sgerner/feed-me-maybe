@@ -1329,7 +1329,7 @@ describe('parseOpml', () => {
     ).run(
       'legacy-cred-feed',
       `https://${legacySecret}@legacy-export.example/rss.xml`,
-      '',
+      `https://${legacySecret}@legacy-export.example/rss.xml`,
       `https://${legacySecret}@legacy-export.example/home`,
       now,
       now,
@@ -1338,6 +1338,7 @@ describe('parseOpml', () => {
     expect(exported).toContain(
       'xmlUrl="https://legacy-export.example/rss.xml"',
     );
+    expect(exported).toContain('text="https://legacy-export.example/rss.xml"');
     expect(exported).toContain('htmlUrl="https://legacy-export.example/home"');
     expect(exported).not.toContain('do-not-export');
     expect(exported).not.toContain('legacy-user');
