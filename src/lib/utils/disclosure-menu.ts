@@ -20,11 +20,22 @@ export interface DisclosureMenuOptions {
   doc?: Document | null;
 }
 
+export interface FocusDisclosureSummaryOptions {
+  /**
+   * Pass `{ preventScroll }` when focusing `<summary>`.
+   */
+  preventScroll?: boolean;
+}
+
 export interface CloseDisclosureMenuOptions {
   /**
    * Focus the disclosure's `<summary>` trigger after closing (defaults to `true`).
    */
   focusSummary?: boolean;
+  /**
+   * Pass `{ preventScroll }` when focusing `<summary>` after closing.
+   */
+  preventScroll?: boolean;
   /**
    * Optional callback invoked when closing.
    */
@@ -169,6 +180,7 @@ export function findDisclosureSummary(
 
 export function focusDisclosureSummary(
   details: HTMLDetailsElement | null | undefined,
+  options: FocusDisclosureSummaryOptions = {},
 ): HTMLElement | null {
   if (!details || details.isConnected === false) return null;
   const summary = findDisclosureSummary(details);
@@ -179,7 +191,11 @@ export function focusDisclosureSummary(
   ) {
     return null;
   }
-  summary.focus();
+  if (options.preventScroll !== undefined) {
+    summary.focus({ preventScroll: options.preventScroll });
+  } else {
+    summary.focus();
+  }
   return summary;
 }
 
@@ -209,7 +225,12 @@ export function closeDisclosureMenu(
   options.onOpenChange?.(false);
 
   if (options.focusSummary !== false) {
-    focusDisclosureSummary(details);
+    focusDisclosureSummary(
+      details,
+      options.preventScroll !== undefined
+        ? { preventScroll: options.preventScroll }
+        : undefined,
+    );
   }
 
   return wasOpen;

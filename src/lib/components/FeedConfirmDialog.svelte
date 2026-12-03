@@ -2,10 +2,12 @@
   import { onMount, tick } from 'svelte';
   import {
     hasShortcutModifiers,
+    isEditableTarget,
     isModalTargetOrOpen,
   } from '#lib/utils/keyboard-shortcuts.ts';
 
   let {
+    element = $bindable<HTMLDivElement | null>(null),
     idPrefix,
     heading,
     description,
@@ -19,6 +21,7 @@
     onConfirm,
     onCancel,
   }: {
+    element?: HTMLDivElement | null;
     idPrefix: string;
     heading: string;
     description: string;
@@ -29,7 +32,7 @@
     tone?: 'danger' | 'warning';
     busy?: boolean;
     class?: string;
-    onConfirm: () => void | Promise<void>;
+    onConfirm: (triggerEl?: HTMLButtonElement | null) => void | Promise<void>;
     onCancel: () => void | Promise<void>;
   } = $props();
 
@@ -54,7 +57,15 @@
       ) {
         return;
       }
-      if (busy || isModalTargetOrOpen(event.target)) return;
+      const activeEl = document.activeElement;
+      if (
+        busy ||
+        isModalTargetOrOpen(event.target) ||
+        isEditableTarget(event.target) ||
+        (activeEl && isEditableTarget(activeEl))
+      ) {
+        return;
+      }
       event.preventDefault();
       void onCancel();
     };
@@ -67,6 +78,7 @@
 </script>
 
 <div
+  bind:this={element}
   class="glass-card flex flex-col gap-3 border p-4 md:flex-row md:items-center md:justify-between {tone ===
   'warning'
     ? 'border-warning-500/30 bg-warning-500/10'
@@ -104,7 +116,7 @@
       style={tone === 'warning'
         ? 'border-color: color-mix(in oklch, var(--color-warning-500) 28%, transparent); background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-200);'
         : undefined}
-      onclick={() => void onConfirm()}
+      onclick={(event) => void onConfirm(event.currentTarget)}
       disabled={busy}
     >
       {busy ? busyLabel : confirmLabel}

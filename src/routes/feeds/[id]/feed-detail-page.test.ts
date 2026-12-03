@@ -23,6 +23,7 @@ import {
 } from '#lib/feeds.ts';
 import {
   hasShortcutModifiers,
+  isEditableTarget,
   isModalTargetOrOpen,
 } from '#lib/utils/keyboard-shortcuts.ts';
 import {
@@ -46,6 +47,7 @@ type FeedDetailMocks = {
   formatSavedBookmarkDeleteWarning: typeof formatSavedBookmarkDeleteWarning;
   getFeedSyncAnnouncement: typeof getFeedSyncAnnouncement;
   hasShortcutModifiers: typeof hasShortcutModifiers;
+  isEditableTarget: typeof isEditableTarget;
   isModalTargetOrOpen: typeof isModalTargetOrOpen;
   createToggleLabelInvariant: typeof createToggleLabelInvariant;
   resolveToggleButtonContract: typeof resolveToggleButtonContract;
@@ -316,6 +318,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         'export const formatSavedBookmarkDeleteWarning = (...args) => globalThis.__feedDetailTestMocks.formatSavedBookmarkDeleteWarning(...args);',
         'export const getFeedSyncAnnouncement = (...args) => globalThis.__feedDetailTestMocks.getFeedSyncAnnouncement(...args);',
         'export const hasShortcutModifiers = (...args) => globalThis.__feedDetailTestMocks.hasShortcutModifiers(...args);',
+        'export const isEditableTarget = (...args) => globalThis.__feedDetailTestMocks.isEditableTarget(...args);',
         'export const isModalTargetOrOpen = (...args) => globalThis.__feedDetailTestMocks.isModalTargetOrOpen(...args);',
         'export const createToggleLabelInvariant = (...args) => globalThis.__feedDetailTestMocks.createToggleLabelInvariant(...args);',
         'export const resolveToggleButtonContract = (...args) => globalThis.__feedDetailTestMocks.resolveToggleButtonContract(...args);',
@@ -511,6 +514,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       formatSavedBookmarkDeleteWarning,
       getFeedSyncAnnouncement,
       hasShortcutModifiers,
+      isEditableTarget,
       isModalTargetOrOpen,
       createToggleLabelInvariant,
       resolveToggleButtonContract,
