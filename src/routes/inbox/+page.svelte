@@ -7,7 +7,10 @@
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { syncFeeds } from '#lib/feeds.ts';
-  import { getCachedArticles } from '#lib/offline/index.ts';
+  import {
+    getCachedArticles,
+    matchesOfflineVisibility,
+  } from '#lib/offline/index.ts';
   import {
     buildCategorySearchUnreadHref,
     buildCategoryStreamHref,
@@ -191,20 +194,18 @@
     })
       .then((cached) => {
         if (loadedArticles.length > 0) return;
-        const normalizedTarget = activeCategory.toLowerCase();
         const unread = cached.filter((article) => {
-          if (
-            article.read === true ||
-            article.hidden === true ||
-            article.thumbs_down === true
-          ) {
-            return false;
-          }
-          if (!normalizedTarget) return true;
-          const resolvedCategory =
-            article.feed_category?.trim() ||
-            (article.feed_id ? feedCategoryById[article.feed_id] || '' : '');
-          return resolvedCategory.toLowerCase() === normalizedTarget;
+          const effectiveArticle =
+            article.feed_category === undefined &&
+            article.feed_id &&
+            feedCategoryById[article.feed_id] !== undefined
+              ? { ...article, feed_category: feedCategoryById[article.feed_id] }
+              : article;
+          return (
+            matchesOfflineVisibility(effectiveArticle, {
+              category: activeCategory,
+            }) && article.read !== true
+          );
         });
         articles = unread;
         baseUnreadCount = unread.length;

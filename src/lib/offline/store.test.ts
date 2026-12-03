@@ -703,4 +703,99 @@ describe('offline article cache', () => {
       (storedPayload.themes[0]?.articles[1]?.summary ?? '').length,
     ).toBeLessThanOrEqual(300);
   });
+
+  it('reconciles category renames and triggers background article body refresh when resuming paused feeds online', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'art-tech-1',
+        feed_id: 'feed-tech',
+        feed_category: 'Tech',
+        feed_enabled: true,
+        url: 'https://example.com/tech-1',
+        title: 'Tech Story',
+        saved: false,
+      },
+      {
+        id: 'art-tech-saved',
+        feed_id: 'feed-tech',
+        feed_category: 'Tech',
+        feed_enabled: true,
+        url: 'https://example.com/tech-saved',
+        title: 'Saved Tech Story',
+        saved: true,
+      },
+    ]);
+
+    // Rename category in IndexedDB
+    await syncOfflineFeedAction('reader', ['feed-tech'], {
+      type: 'update',
+      category: 'Engineering',
+    });
+    let cached = await getCachedArticles('reader');
+    expect(cached.map((a) => [a.id, a.feed_category])).toEqual([
+      ['art-tech-1', 'Engineering'],
+      ['art-tech-saved', 'Engineering'],
+    ]);
+
+    // Pausing removes unsaved articles while keeping saved articles marked disabled
+    await syncOfflineFeedAction('reader', 'feed-tech', {
+      type: 'update',
+      enabled: false,
+    });
+    cached = await getCachedArticles('reader');
+    expect(cached).toHaveLength(1);
+    expect(cached[0]).toMatchObject({
+      id: 'art-tech-saved',
+      feed_enabled: false,
+      feed_category: 'Engineering',
+    });
+
+    // Resuming online refreshes offline article bodies in the background
+    let resolveFetch!: () => void;
+    const fetchedPromise = new Promise<void>((resolve) => {
+      resolveFetch = resolve;
+    });
+    const fetchMock = vi.fn(async () => {
+      resolveFetch();
+      return Response.json({
+        articles: [
+          {
+            id: 'art-resumed',
+            feed_id: 'feed-tech',
+            feed_category: 'Engineering',
+            feed_enabled: true,
+            url: 'https://example.com/resumed',
+            title: 'Resumed Engineering Story',
+          },
+        ],
+        savedArticles: [
+          {
+            id: 'art-tech-saved',
+            feed_id: 'feed-tech',
+            feed_category: 'Engineering',
+            feed_enabled: true,
+            url: 'https://example.com/tech-saved',
+            title: 'Saved Tech Story',
+            saved: true,
+          },
+        ],
+      });
+    });
+
+    await syncOfflineFeedAction(
+      'reader',
+      'feed-tech',
+      { type: 'update', enabled: true },
+      { resumed: true, fetchImpl: fetchMock as unknown as typeof fetch },
+    );
+    await fetchedPromise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const refreshed = await getCachedArticles('reader');
+    expect(refreshed.map((a) => a.id).sort()).toEqual([
+      'art-resumed',
+      'art-tech-saved',
+    ]);
+  });
 });

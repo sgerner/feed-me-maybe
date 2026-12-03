@@ -1,8 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseSearchQuery } from '#lib/server/search.ts';
 import {
+  applyFeedStateMutationToCategories,
+  applyFeedStateMutationToFeeds,
+  applyFeedStateMutationToSearches,
   buildCategorySearchUnreadHref,
   buildCategoryStreamHref,
+  completeFeedStateMutation,
+  emitFeedStateMutation,
+  FEED_STATE_SYNC_EVENT,
   filterSidebarFeedGroups,
   getBrowseSourcesOpen,
   getOpenSidebarCategories,
@@ -248,5 +254,80 @@ describe('sidebar-state utilities', () => {
       category: 'R&D "Labs"',
       unread: true,
     });
+  });
+
+  it('synchronizes feed-state mutations across shell feeds, categories, and saved searches', () => {
+    const mutationId = emitFeedStateMutation({
+      type: 'rename_category',
+      category: 'Tech',
+      nextCategory: 'Engineering & Infra',
+      feedIds: ['f1'],
+    });
+    completeFeedStateMutation(mutationId, { refreshSucceeded: false });
+
+    const syncEvents = dispatchEventMock.mock.calls
+      .map(([event]) => event as CustomEvent)
+      .filter((event) => event.type === FEED_STATE_SYNC_EVENT);
+    expect(syncEvents).toHaveLength(2);
+    expect(syncEvents[0]?.detail).toMatchObject({
+      phase: 'apply',
+      id: mutationId,
+      mutation: {
+        type: 'rename_category',
+        category: 'Tech',
+        nextCategory: 'Engineering & Infra',
+      },
+    });
+    expect(syncEvents[1]?.detail).toEqual({
+      phase: 'complete',
+      id: mutationId,
+      refreshSucceeded: false,
+    });
+
+    const feeds = [
+      { id: 'f1', title: 'Rust Blog', category: 'Tech', enabled: true },
+      { id: 'f2', title: 'Design Weekly', category: 'Design', enabled: true },
+    ];
+    const renamedFeeds = applyFeedStateMutationToFeeds(feeds, {
+      type: 'rename_category',
+      category: 'Tech',
+      nextCategory: 'Engineering & Infra',
+    });
+    expect(renamedFeeds).toEqual([
+      {
+        id: 'f1',
+        title: 'Rust Blog',
+        category: 'Engineering & Infra',
+        enabled: true,
+      },
+      { id: 'f2', title: 'Design Weekly', category: 'Design', enabled: true },
+    ]);
+
+    expect(
+      applyFeedStateMutationToCategories(['Design', 'Tech', 'PausedOnly'], {
+        type: 'rename_category',
+        category: 'Tech',
+        nextCategory: 'Engineering & Infra',
+      }),
+    ).toEqual(['Design', 'Engineering & Infra', 'PausedOnly']);
+
+    const searches = [
+      { id: 's1', name: 'Tech Monitor', query: 'category:Tech is:unread' },
+      { id: 's2', name: 'Design', query: 'category:Design' },
+    ];
+    expect(
+      applyFeedStateMutationToSearches(searches, {
+        type: 'rename_category',
+        category: 'Tech',
+        nextCategory: 'Engineering & Infra',
+      }),
+    ).toEqual([
+      {
+        id: 's1',
+        name: 'Tech Monitor',
+        query: 'category:"Engineering & Infra" is:unread',
+      },
+      { id: 's2', name: 'Design', query: 'category:Design' },
+    ]);
   });
 });

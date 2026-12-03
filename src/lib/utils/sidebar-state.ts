@@ -1,3 +1,5 @@
+import { renameCategoryInSearchQuery } from '#lib/search-query.ts';
+
 export type ArticleStreamSort = 'ranked' | 'newest' | 'oldest';
 
 export type SearchParamsLike = {
@@ -30,6 +32,55 @@ const OPEN_CATEGORIES_KEY = 'feed-me-maybe:sidebar-open-categories';
 const SIDEBAR_UNREAD_ONLY_KEY = 'feed-me-maybe:sidebar-unread-only';
 
 export const SIDEBAR_STATE_CHANGE_EVENT = 'feed-me-maybe:sidebar-state-change';
+export const FEED_STATE_SYNC_EVENT = 'feed-me-maybe:feed-state-sync';
+
+export type FeedStateMutation =
+  | {
+      type: 'rename_category';
+      category: string;
+      nextCategory: string;
+      feedIds?: readonly string[];
+    }
+  | {
+      type: 'clear_category';
+      category: string;
+      feedIds?: readonly string[];
+    }
+  | {
+      type: 'set_category';
+      feedIds: readonly string[];
+      category: string;
+    }
+  | {
+      type: 'set_enabled';
+      feedIds: readonly string[];
+      enabled: boolean;
+    }
+  | {
+      type: 'update_feed';
+      feedId: string;
+      title?: string | null;
+      category?: string | null;
+      enabled?: boolean;
+    }
+  | {
+      type: 'delete_feeds';
+      feedIds: readonly string[];
+    };
+
+export type FeedStateSyncEventDetail =
+  | {
+      phase: 'apply';
+      id: number;
+      mutation: FeedStateMutation;
+    }
+  | {
+      phase: 'complete';
+      id: number;
+      refreshSucceeded: boolean;
+    };
+
+let nextFeedStateMutationId = 0;
 
 let sessionBrowseSourcesOpen: boolean | undefined;
 let sessionOpenCategories: string[] | undefined;
@@ -313,4 +364,155 @@ export function buildCategorySearchUnreadHref(category: string): string {
     q: `category:"${escaped}" is:unread`,
   });
   return `/search?${params.toString()}`;
+}
+
+export function emitFeedStateMutation(mutation: FeedStateMutation): number {
+  const id = ++nextFeedStateMutationId;
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.dispatchEvent === 'function'
+  ) {
+    const detail: FeedStateSyncEventDetail = {
+      phase: 'apply',
+      id,
+      mutation,
+    };
+    window.dispatchEvent(new CustomEvent(FEED_STATE_SYNC_EVENT, { detail }));
+  }
+  return id;
+}
+
+export function completeFeedStateMutation(
+  id: number,
+  options: { refreshSucceeded: boolean },
+): void {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.dispatchEvent === 'function'
+  ) {
+    const detail: FeedStateSyncEventDetail = {
+      phase: 'complete',
+      id,
+      refreshSucceeded: options.refreshSucceeded,
+    };
+    window.dispatchEvent(new CustomEvent(FEED_STATE_SYNC_EVENT, { detail }));
+  }
+}
+
+export function applyFeedStateMutationToFeeds<
+  T extends {
+    id: string;
+    title?: string | null;
+    category?: string | null;
+    enabled?: boolean | number;
+  },
+>(
+  feeds: readonly T[],
+  mutation: FeedStateMutation,
+  options: { activeOnly?: boolean } = {},
+): T[] {
+  if (mutation.type === 'delete_feeds') {
+    const idSet = new Set(mutation.feedIds);
+    return feeds.filter((feed) => !idSet.has(feed.id));
+  }
+
+  if (mutation.type === 'rename_category') {
+    const fromTrimmed = mutation.category.trim();
+    const toTrimmed = mutation.nextCategory.trim();
+    const idSet = mutation.feedIds?.length ? new Set(mutation.feedIds) : null;
+    return feeds.map((feed) => {
+      const matches =
+        (idSet !== null && idSet.has(feed.id)) ||
+        (feed.category?.trim() || '') === fromTrimmed;
+      return matches ? { ...feed, category: toTrimmed } : feed;
+    });
+  }
+
+  if (mutation.type === 'clear_category') {
+    const fromTrimmed = mutation.category.trim();
+    const idSet = mutation.feedIds?.length ? new Set(mutation.feedIds) : null;
+    return feeds.map((feed) => {
+      const matches =
+        (idSet !== null && idSet.has(feed.id)) ||
+        (feed.category?.trim() || '') === fromTrimmed;
+      return matches ? { ...feed, category: '' } : feed;
+    });
+  }
+
+  if (mutation.type === 'set_category') {
+    const idSet = new Set(mutation.feedIds);
+    const toTrimmed = mutation.category.trim();
+    return feeds.map((feed) =>
+      idSet.has(feed.id) ? { ...feed, category: toTrimmed } : feed,
+    );
+  }
+
+  if (mutation.type === 'set_enabled') {
+    const idSet = new Set(mutation.feedIds);
+    if (options.activeOnly && !mutation.enabled) {
+      return feeds.filter((feed) => !idSet.has(feed.id));
+    }
+    return feeds.map((feed) =>
+      idSet.has(feed.id) ? { ...feed, enabled: mutation.enabled } : feed,
+    );
+  }
+
+  // update_feed
+  if (options.activeOnly && mutation.enabled === false) {
+    return feeds.filter((feed) => feed.id !== mutation.feedId);
+  }
+  return feeds.map((feed) => {
+    if (feed.id !== mutation.feedId) return feed;
+    return {
+      ...feed,
+      ...(mutation.title !== undefined ? { title: mutation.title } : {}),
+      ...(mutation.category !== undefined
+        ? { category: mutation.category?.trim() ?? '' }
+        : {}),
+      ...(mutation.enabled !== undefined ? { enabled: mutation.enabled } : {}),
+    };
+  });
+}
+
+export function applyFeedStateMutationToCategories(
+  categories: readonly string[] | undefined,
+  mutation: FeedStateMutation,
+): string[] | undefined {
+  if (categories === undefined) return undefined;
+  const set = new Set(
+    categories.map((entry) => entry.trim()).filter((entry) => entry.length > 0),
+  );
+  if (mutation.type === 'rename_category') {
+    set.delete(mutation.category.trim());
+    const nextTrimmed = mutation.nextCategory.trim();
+    if (nextTrimmed) set.add(nextTrimmed);
+  } else if (mutation.type === 'clear_category') {
+    set.delete(mutation.category.trim());
+  } else if (mutation.type === 'set_category') {
+    const nextTrimmed = mutation.category.trim();
+    if (nextTrimmed) set.add(nextTrimmed);
+  } else if (mutation.type === 'update_feed' && mutation.category) {
+    const nextTrimmed = mutation.category.trim();
+    if (nextTrimmed) set.add(nextTrimmed);
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b));
+}
+
+export function applyFeedStateMutationToSearches<T extends { query: string }>(
+  searches: readonly T[],
+  mutation: FeedStateMutation,
+): T[] {
+  if (mutation.type !== 'rename_category') {
+    return [...searches];
+  }
+  return searches.map((search) => {
+    const rewritten = renameCategoryInSearchQuery(
+      search.query,
+      mutation.category,
+      mutation.nextCategory,
+    );
+    return rewritten === search.query
+      ? search
+      : { ...search, query: rewritten };
+  });
 }

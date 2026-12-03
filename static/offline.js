@@ -838,9 +838,69 @@
           if (searchLabel) {
             searchLabel.hidden = false;
           }
-          const needle = query ? query.value.trim().toLowerCase() : '';
-          const filtered = visible.filter((article) =>
-            [
+          const rawSearch = query ? query.value.trim() : '';
+          /** @type {string[]} */
+          const searchTerms = [];
+          /** @type {string | null} */
+          let categoryOperator = null;
+          /** @type {'unread' | 'saved' | 'read' | null} */
+          let stateOperator = null;
+          const tokenRegex = /"(?:""|[^"])*"|\S+:(?:"(?:""|[^"])*"|\S+)|\S+/g;
+          for (const match of rawSearch.matchAll(tokenRegex)) {
+            const token = match[0];
+            if (!token.startsWith('"')) {
+              const catMatch = /^category:([\s\S]+)$/i.exec(token);
+              if (catMatch) {
+                let rawCat = catMatch[1].trim();
+                if (
+                  rawCat.length >= 2 &&
+                  rawCat.startsWith('"') &&
+                  rawCat.endsWith('"')
+                ) {
+                  rawCat = rawCat.slice(1, -1).replace(/""/g, '"');
+                }
+                if (rawCat.trim()) {
+                  categoryOperator = rawCat.trim().toLowerCase();
+                  continue;
+                }
+              }
+              const lowerToken = token.toLowerCase();
+              if (
+                lowerToken === 'is:unread' ||
+                lowerToken === 'status:unread'
+              ) {
+                stateOperator = 'unread';
+                continue;
+              }
+              if (lowerToken === 'is:saved' || lowerToken === 'status:saved') {
+                stateOperator = 'saved';
+                continue;
+              }
+              if (lowerToken === 'is:read' || lowerToken === 'status:read') {
+                stateOperator = 'read';
+                continue;
+              }
+            }
+            searchTerms.push(token);
+          }
+          const needle = searchTerms.join(' ').trim().toLowerCase();
+          const basePool =
+            stateOperator === 'saved'
+              ? ownArticles.filter((article) => article.saved)
+              : visible;
+          const filtered = basePool.filter((article) => {
+            if (
+              categoryOperator &&
+              String(article.feed_category || '')
+                .trim()
+                .toLowerCase() !== categoryOperator
+            ) {
+              return false;
+            }
+            if (stateOperator === 'unread' && article.read) return false;
+            if (stateOperator === 'read' && !article.read) return false;
+            if (!needle) return true;
+            return [
               article.title,
               article.feed_title,
               article.feed_category,
@@ -849,8 +909,8 @@
               String(value || '')
                 .toLowerCase()
                 .includes(needle),
-            ),
-          );
+            );
+          });
           if (status) {
             status.textContent = `${filtered.length} cached ${filtered.length === 1 ? 'match' : 'matches'}`;
           }

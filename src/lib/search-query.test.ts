@@ -6,10 +6,12 @@ import {
   buildSearchQuery,
   buildUnreadSearchQuery,
   canonicalizeSearchQuery,
+  extractCategorySearchFilter,
   findActiveSavedSearchId,
   formatCategorySearchToken,
   isSavedSearchLoaded,
   isUnreadOnlyStream,
+  renameCategoryInSearchQuery,
   shouldRemoveArticleFromStream,
   shouldRemoveOfflineUpdatedArticle,
   splitPrimaryStateFilter,
@@ -299,5 +301,35 @@ describe('category unread search scoping and match count deltas', () => {
     // Clamps at 0
     expect(applyMatchCountDelta(0, -1)).toBe(0);
     expect(applyMatchCountDelta(1, -5)).toBe(0);
+  });
+
+  it('rewrites category tokens in saved searches while preserving terms and extracts offline category filters', () => {
+    expect(
+      renameCategoryInSearchQuery(
+        'rust category:Tech is:unread',
+        'Tech',
+        'Engineering & Infra',
+      ),
+    ).toBe('rust category:"Engineering & Infra" is:unread');
+
+    // Quoted literal phrase is NOT treated as an operator
+    expect(
+      renameCategoryInSearchQuery(
+        '"category:Tech" category:tech',
+        'Tech',
+        'Platform',
+      ),
+    ).toBe('"category:Tech" category:Platform');
+
+    expect(
+      extractCategorySearchFilter('rust category:"Engineering & Infra"'),
+    ).toEqual({
+      category: 'Engineering & Infra',
+      remainingQuery: 'rust',
+    });
+    expect(extractCategorySearchFilter('"category:Tech" wasm')).toEqual({
+      category: null,
+      remainingQuery: '"category:Tech" wasm',
+    });
   });
 });

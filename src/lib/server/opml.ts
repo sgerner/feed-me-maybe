@@ -195,9 +195,13 @@ export function parseOpml(xml: string): OpmlOutline[] {
 
       const xmlUrl = getAttr(child, 'xmlUrl');
       const text = getAttr(child, 'text') || getAttr(child, 'title');
-      const rawCategory = getAttr(child, 'category');
+      const explicitCategory = getAttr(child, 'category');
       const category =
-        rawCategory !== undefined ? rawCategory.trim() : inheritedCategory;
+        explicitCategory !== undefined
+          ? explicitCategory.trim() !== ''
+            ? explicitCategory.trim()
+            : (inheritedCategory ?? '')
+          : inheritedCategory;
       if (xmlUrl) {
         const description = getAttr(child, 'description');
         const fmmIconUrl = getAttr(child, 'fmmIconUrl');

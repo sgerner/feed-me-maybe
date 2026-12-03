@@ -12,6 +12,7 @@ export {
   refreshOfflineArticleBodies,
   syncOfflineFeedAction,
   type ReconcileCachedFeedAction,
+  type SyncOfflineFeedActionOptions,
 } from './store';
 export {
   enqueueOfflineMutation,
@@ -20,7 +21,12 @@ export {
   retryUnauthorizedMutations,
 } from './outbox';
 export { installOfflineSync } from './sync';
-export { applyMutationToArticle, matchesOfflineVisibility } from './state';
+export {
+  applyMutationToArticle,
+  matchesOfflineVisibility,
+  type OfflineVisibilityFilter,
+  type OfflineVisibilityOptions,
+} from './state';
 export type {
   OfflineArticle,
   OfflineJsonValue,

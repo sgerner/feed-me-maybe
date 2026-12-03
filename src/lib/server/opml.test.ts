@@ -806,5 +806,17 @@ describe('parseOpml', () => {
         .prepare('SELECT category FROM feeds WHERE id = ?')
         .get('curated-folder-feed'),
     ).toEqual({ category: '' });
+
+    // 4. Nested outline with empty category="" inside a folder wrapper inherits the parent folder category
+    expect(
+      importOpml(
+        `<opml version="2.0"><body><outline text="Systems"><outline text="Curated Feed" xmlUrl="${feedUrl}" category=""/></outline></body></opml>`,
+      ),
+    ).toEqual({ imported: 1, errors: [] });
+    expect(
+      db
+        .prepare('SELECT category FROM feeds WHERE id = ?')
+        .get('curated-folder-feed'),
+    ).toEqual({ category: 'Systems' });
   });
 });

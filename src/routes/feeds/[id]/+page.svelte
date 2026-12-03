@@ -11,7 +11,11 @@
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { reconcileCachedFeed } from '#lib/offline/index.ts';
+  import { syncOfflineFeedAction } from '#lib/offline/index.ts';
+  import {
+    completeFeedStateMutation,
+    emitFeedStateMutation,
+  } from '#lib/utils/sidebar-state.ts';
 
   type FeedArticle = {
     id: string;
@@ -246,6 +250,7 @@
         body: JSON.stringify(payload),
       });
       if (res.ok) {
+        const wasPaused = !feed.enabled;
         saveSuccess = true;
         const data = await res.json();
         if (data.feed) {
@@ -263,7 +268,14 @@
           fetchFullText = Boolean(data.feed.fetch_full_text);
           cssSelector = String(data.feed.css_selector ?? '');
         }
-        await reconcileCachedFeed(
+        const mutationId = emitFeedStateMutation({
+          type: 'update_feed',
+          feedId: pageData.feedId,
+          title,
+          category: category.trim(),
+          enabled,
+        });
+        await syncOfflineFeedAction(
           String(pageStore.data.userId || 'admin'),
           pageData.feedId,
           {
@@ -273,8 +285,17 @@
             category: category.trim(),
             openMode: openMode || null,
           },
-        ).catch(() => undefined);
-        await refreshAll();
+          { resumed: wasPaused && enabled },
+        );
+        let refreshSucceeded = false;
+        try {
+          await refreshAll();
+          refreshSucceeded = true;
+        } catch {
+          // Keep optimistic feed settings and shell state if background refresh fails.
+        } finally {
+          completeFeedStateMutation(mutationId, { refreshSucceeded });
+        }
         setTimeout(() => {
           saveSuccess = false;
         }, 2000);
@@ -305,14 +326,26 @@
         method: 'DELETE',
       });
       if (res.ok) {
-        await reconcileCachedFeed(
+        const mutationId = emitFeedStateMutation({
+          type: 'delete_feeds',
+          feedIds: [pageData.feedId],
+        });
+        await syncOfflineFeedAction(
           String(pageStore.data.userId || 'admin'),
           pageData.feedId,
           { type: 'delete' },
-        ).catch(() => undefined);
+        );
         addToast('Feed deleted', 'success');
         await goto('/');
-        await refreshAll();
+        let refreshSucceeded = false;
+        try {
+          await refreshAll();
+          refreshSucceeded = true;
+        } catch {
+          // Keep post-delete shell state if background refresh fails.
+        } finally {
+          completeFeedStateMutation(mutationId, { refreshSucceeded });
+        }
       } else {
         throw new Error();
       }
@@ -338,11 +371,11 @@
         method: 'POST',
       });
       if (res.ok) {
-        await reconcileCachedFeed(
+        await syncOfflineFeedAction(
           String(pageStore.data.userId || 'admin'),
           pageData.feedId,
           { type: 'clear' },
-        ).catch(() => undefined);
+        );
         addToast('Feed items cleared', 'success');
         await refreshAll();
       } else {

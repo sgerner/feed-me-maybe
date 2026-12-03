@@ -23,6 +23,10 @@
     isModalTargetOrOpen,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
+    applyFeedStateMutationToFeeds,
+    completeFeedStateMutation,
+    emitFeedStateMutation,
+    type FeedStateMutation,
     removeSidebarCategory,
     renameSidebarCategory,
   } from '#lib/utils/sidebar-state.ts';
@@ -69,6 +73,14 @@
   let renamingGroupCategory = $state<string | null>(null);
   let renamingGroupValue = $state('');
   let groupActionPending = $state<string | null>(null);
+  type PendingLocalFeedMutation = {
+    id: number;
+    mutation: FeedStateMutation;
+    baseFeedsRef: Feed[];
+    pruneOnNextServerData: boolean;
+  };
+  let pendingFeedMutations = $state<PendingLocalFeedMutation[]>([]);
+  let lastObservedServerFeeds: Feed[] | undefined = undefined;
 
   const openAddFeed = getContext<() => void>('openAddFeed');
 
@@ -84,8 +96,69 @@
     return encodeURIComponent(category);
   }
 
-  $effect(() => {
-    const validIds = new Set(data.feeds.map((feed) => feed.id));
+  const effectiveFeeds = $derived.by(() => {
+    let current: Feed[] = data.feeds;
+    for (const entry of pendingFeedMutations) {
+      current = applyFeedStateMutationToFeeds(current, entry.mutation).map(
+        (feed) => {
+          if (entry.mutation.type !== 'set_enabled') return feed;
+          if (!entry.mutation.enabled) {
+            return { ...feed, health_status: 'disabled' };
+          }
+          return feed.health_status === 'disabled'
+            ? { ...feed, health_status: undefined }
+            : feed;
+        },
+      );
+    }
+    return current;
+  });
+
+  function beginLocalFeedMutation(mutation: FeedStateMutation): number {
+    const id = emitFeedStateMutation(mutation);
+    pendingFeedMutations = [
+      ...pendingFeedMutations,
+      {
+        id,
+        mutation,
+        baseFeedsRef: data.feeds,
+        pruneOnNextServerData: false,
+      },
+    ];
+    return id;
+  }
+
+  function finishLocalFeedMutation(id: number, refreshSucceeded: boolean) {
+    completeFeedStateMutation(id, { refreshSucceeded });
+    pendingFeedMutations = pendingFeedMutations.flatMap((entry) => {
+      if (entry.id !== id) return [entry];
+      if (refreshSucceeded && data.feeds !== entry.baseFeedsRef) {
+        return [];
+      }
+      return [{ ...entry, pruneOnNextServerData: true }];
+    });
+  }
+
+  $effect.pre(() => {
+    if (data.feeds !== lastObservedServerFeeds) {
+      lastObservedServerFeeds = data.feeds;
+      if (pendingFeedMutations.length > 0) {
+        const remaining = pendingFeedMutations
+          .filter((entry) => !entry.pruneOnNextServerData)
+          .map((entry) =>
+            entry.baseFeedsRef === data.feeds
+              ? entry
+              : { ...entry, baseFeedsRef: data.feeds },
+          );
+        if (remaining.length !== pendingFeedMutations.length) {
+          pendingFeedMutations = remaining;
+        }
+      }
+    }
+  });
+
+  $effect.pre(() => {
+    const validIds = new Set(effectiveFeeds.map((feed) => feed.id));
     const pruned = selectedIds.filter((id) => validIds.has(id));
     if (pruned.length !== selectedIds.length) {
       selectedIds = pruned;
@@ -94,18 +167,40 @@
       }
     }
     if (editingCategoryFeedId && !validIds.has(editingCategoryFeedId)) {
+      const editInput = findElementById(
+        `feed-category-input-${editingCategoryFeedId}`,
+      );
+      const lostFocus = isFocusWithin(
+        editInput?.closest?.('form') ?? editInput,
+      );
       editingCategoryFeedId = null;
       editingCategoryValue = '';
+      if (lostFocus) {
+        void tick().then(() => {
+          focusFirstAvailable([() => searchInputEl, () => feedsHeadingEl]);
+        });
+      }
     }
     if (
       renamingGroupCategory &&
       groupActionPending !== renamingGroupCategory &&
-      !data.feeds.some(
+      !effectiveFeeds.some(
         (feed) => (feed.category?.trim() || '') === renamingGroupCategory,
       )
     ) {
+      const renameInput = findElementById(
+        `feed-group-rename-input-${groupDomKey(renamingGroupCategory)}`,
+      );
+      const lostFocus = isFocusWithin(
+        renameInput?.closest?.('form') ?? renameInput,
+      );
       renamingGroupCategory = null;
       renamingGroupValue = '';
+      if (lostFocus) {
+        void tick().then(() => {
+          focusFirstAvailable([() => searchInputEl, () => feedsHeadingEl]);
+        });
+      }
     }
   });
 
@@ -209,16 +304,16 @@
   }
 
   const statusCounts = $derived({
-    all: data.feeds.length,
-    active: data.feeds.filter((feed) => Boolean(feed.enabled)).length,
-    paused: data.feeds.filter((feed) => !feed.enabled).length,
-    errored: data.feeds.filter((feed) => isErroredFeed(feed)).length,
+    all: effectiveFeeds.length,
+    active: effectiveFeeds.filter((feed) => Boolean(feed.enabled)).length,
+    paused: effectiveFeeds.filter((feed) => !feed.enabled).length,
+    errored: effectiveFeeds.filter((feed) => isErroredFeed(feed)).length,
   });
 
   const existingCategories = $derived(
     Array.from(
       new Set(
-        data.feeds
+        effectiveFeeds
           .map((feed) => feed.category?.trim() || '')
           .filter((value) => value.length > 0),
       ),
@@ -226,7 +321,7 @@
   );
 
   const filteredFeeds = $derived(
-    data.feeds.filter((feed) => {
+    effectiveFeeds.filter((feed) => {
       if (!matchesStatusFilter(feed, statusFilter)) return false;
       const needle = query.trim().toLowerCase();
       if (!needle) return true;
@@ -248,7 +343,7 @@
 
   const totalCategoryCounts = $derived.by(() => {
     const counts: Record<string, number> = Object.create(null);
-    for (const feed of data.feeds) {
+    for (const feed of effectiveFeeds) {
       const name = feed.category?.trim() || 'Unsorted';
       counts[name] = (counts[name] || 0) + 1;
     }
@@ -256,7 +351,7 @@
   });
 
   const totalUnread = $derived(
-    data.feeds.reduce(
+    effectiveFeeds.reduce(
       (sum, feed) =>
         feed.enabled ? sum + Number(feed.unread_count || 0) : sum,
       0,
@@ -272,7 +367,7 @@
 
   const selectedSet = $derived(new Set(selectedIds));
   const selectedSavedCount = $derived(
-    data.feeds.reduce(
+    effectiveFeeds.reduce(
       (sum, feed) =>
         selectedSet.has(feed.id) ? sum + Number(feed.saved_count || 0) : sum,
       0,
@@ -397,7 +492,7 @@
     let renamed = false;
     groupActionPending = category;
     try {
-      const fallbackFeedIds = data.feeds
+      const fallbackFeedIds = effectiveFeeds
         .filter((feed) => (feed.category?.trim() || '') === category)
         .map((feed) => feed.id);
       const res = await fetchWithCsrf('/api/feeds/batch', {
@@ -419,6 +514,12 @@
           )
         : fallbackFeedIds;
       const count = Number(result?.updated ?? affectedFeedIds.length);
+      const mutationId = beginLocalFeedMutation({
+        type: 'rename_category',
+        category,
+        nextCategory,
+        feedIds: affectedFeedIds,
+      });
       await syncOfflineFeedAction(offlineScope(), affectedFeedIds, {
         type: 'update',
         category: nextCategory,
@@ -431,10 +532,14 @@
       renamingGroupCategory = null;
       renamingGroupValue = '';
       renamed = true;
+      let refreshSucceeded = false;
       try {
         await refreshAll();
+        refreshSucceeded = true;
       } catch {
         // Keep post-rename state and focus restoration if background refresh fails.
+      } finally {
+        finishLocalFeedMutation(mutationId, refreshSucceeded);
       }
     } catch (error) {
       addToast(
@@ -496,7 +601,7 @@
     let ungrouped = false;
     groupActionPending = category;
     try {
-      const fallbackFeedIds = data.feeds
+      const fallbackFeedIds = effectiveFeeds
         .filter((feed) => (feed.category?.trim() || '') === category)
         .map((feed) => feed.id);
       const res = await fetchWithCsrf('/api/feeds/batch', {
@@ -517,6 +622,11 @@
           )
         : fallbackFeedIds;
       const count = Number(result?.updated ?? affectedFeedIds.length);
+      const mutationId = beginLocalFeedMutation({
+        type: 'clear_category',
+        category,
+        feedIds: affectedFeedIds,
+      });
       await syncOfflineFeedAction(offlineScope(), affectedFeedIds, {
         type: 'update',
         category: '',
@@ -531,10 +641,14 @@
         'success',
       );
       ungrouped = true;
+      let refreshSucceeded = false;
       try {
         await refreshAll();
+        refreshSucceeded = true;
       } catch {
         // Keep post-ungroup state and focus restoration if background refresh fails.
+      } finally {
+        finishLocalFeedMutation(mutationId, refreshSucceeded);
       }
     } catch (error) {
       addToast(
@@ -618,6 +732,12 @@
     confirmingBatchDelete = false;
 
     const targetFeedIds = [...selectedIds];
+    const targetFeedIdSet = new Set(targetFeedIds);
+    const hadPausedSelection =
+      action === 'enable' &&
+      effectiveFeeds.some(
+        (feed) => targetFeedIdSet.has(feed.id) && !feed.enabled,
+      );
     const nextBatchCategory = batchCategory.trim();
     let succeeded = false;
     batchPending = true;
@@ -638,21 +758,46 @@
       if (!res.ok) {
         throw new Error(result?.error || 'Batch update failed');
       }
+      let mutationId: number;
       if (action === 'delete') {
+        mutationId = beginLocalFeedMutation({
+          type: 'delete_feeds',
+          feedIds: targetFeedIds,
+        });
         await syncOfflineFeedAction(offlineScope(), targetFeedIds, {
           type: 'delete',
         });
       } else if (action === 'disable') {
+        mutationId = beginLocalFeedMutation({
+          type: 'set_enabled',
+          feedIds: targetFeedIds,
+          enabled: false,
+        });
         await syncOfflineFeedAction(offlineScope(), targetFeedIds, {
           type: 'update',
           enabled: false,
         });
       } else if (action === 'enable') {
-        await syncOfflineFeedAction(offlineScope(), targetFeedIds, {
-          type: 'update',
+        mutationId = beginLocalFeedMutation({
+          type: 'set_enabled',
+          feedIds: targetFeedIds,
           enabled: true,
         });
-      } else if (action === 'set_category') {
+        await syncOfflineFeedAction(
+          offlineScope(),
+          targetFeedIds,
+          {
+            type: 'update',
+            enabled: true,
+          },
+          { resumed: hadPausedSelection },
+        );
+      } else {
+        mutationId = beginLocalFeedMutation({
+          type: 'set_category',
+          feedIds: targetFeedIds,
+          category: nextBatchCategory,
+        });
         await syncOfflineFeedAction(offlineScope(), targetFeedIds, {
           type: 'update',
           category: nextBatchCategory,
@@ -670,10 +815,14 @@
       addToast(label, 'success');
       resetSelectionState();
       succeeded = true;
+      let refreshSucceeded = false;
       try {
         await refreshAll();
+        refreshSucceeded = true;
       } catch {
         // Keep post-mutation state and focus restoration if background refresh fails.
+      } finally {
+        finishLocalFeedMutation(mutationId, refreshSucceeded);
       }
     } catch (error) {
       addToast(
@@ -751,6 +900,11 @@
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to update category');
       }
+      const mutationId = beginLocalFeedMutation({
+        type: 'update_feed',
+        feedId,
+        category: nextCategoryValue,
+      });
       await syncOfflineFeedAction(offlineScope(), feedId, {
         type: 'update',
         category: nextCategoryValue,
@@ -759,10 +913,14 @@
       editingCategoryFeedId = null;
       editingCategoryValue = '';
       saved = true;
+      let refreshSucceeded = false;
       try {
         await refreshAll();
+        refreshSucceeded = true;
       } catch {
         // Keep post-save state and focus restoration if background refresh fails.
+      } finally {
+        finishLocalFeedMutation(mutationId, refreshSucceeded);
       }
     } catch (error) {
       addToast(
@@ -925,10 +1083,10 @@
         aria-atomic="true"
       >
         {#if query.trim() || statusFilter !== 'all'}
-          {filteredFeeds.length} of {data.feeds.length} feeds match · {filteredUnread}
+          {filteredFeeds.length} of {effectiveFeeds.length} feeds match · {filteredUnread}
           unread stories.
         {:else}
-          {data.feeds.length} feeds · {totalUnread} unread stories.
+          {effectiveFeeds.length} feeds · {totalUnread} unread stories.
         {/if}
       </p>
     </div>
@@ -977,7 +1135,7 @@
     </div>
   </div>
 
-  {#if data.feeds.length > 0}
+  {#if effectiveFeeds.length > 0}
     <div class="mb-6 flex flex-wrap items-center justify-between gap-3">
       <div
         class="flex flex-wrap items-center gap-2"
@@ -1152,7 +1310,7 @@
     {/if}
   {/if}
 
-  {#if data.feeds.length === 0}
+  {#if effectiveFeeds.length === 0}
     <div class="glass-card p-10 text-center" in:fade={{ duration: 260 }}>
       <p class="text-lg font-semibold text-surface-100">No feeds yet</p>
       <p class="section-subtitle mt-2">Add a feed to start reading.</p>

@@ -30,7 +30,13 @@
     type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
+    applyFeedStateMutationToCategories,
+    applyFeedStateMutationToFeeds,
+    applyFeedStateMutationToSearches,
     buildCategoryStreamHref,
+    FEED_STATE_SYNC_EVENT,
+    type FeedStateMutation,
+    type FeedStateSyncEventDetail,
     filterSidebarFeedGroups,
     getActiveArticleSort,
     getBrowseSourcesOpen,
@@ -100,6 +106,37 @@
   let lastLiveSavedSearches = $state<NonNullable<typeof data.savedSearches>>(
     [],
   );
+  type PendingShellFeedMutation = {
+    id: number;
+    mutation: FeedStateMutation;
+    baseFeedsRef: unknown;
+    pruneOnNextServerData: boolean;
+  };
+  let pendingShellFeedMutations = $state<PendingShellFeedMutation[]>([]);
+  let lastServerFeedsRef: unknown = undefined;
+
+  const baseShellFeeds = $derived(
+    data.sessionId === 'offline' ? lastLiveFeeds : data.feeds || [],
+  );
+  const baseShellFeedCategories = $derived(
+    data.sessionId === 'offline' ? lastLiveFeedCategories : data.feedCategories,
+  );
+  const shellFeeds = $derived.by(() => {
+    let current = baseShellFeeds;
+    for (const entry of pendingShellFeedMutations) {
+      current = applyFeedStateMutationToFeeds(current, entry.mutation, {
+        activeOnly: true,
+      });
+    }
+    return current;
+  });
+  const shellFeedCategories = $derived.by(() => {
+    let current = baseShellFeedCategories;
+    for (const entry of pendingShellFeedMutations) {
+      current = applyFeedStateMutationToCategories(current, entry.mutation);
+    }
+    return current;
+  });
 
   $effect(() => {
     if (!data.sessionId) {
@@ -107,24 +144,34 @@
       lastLiveFeedCategories = undefined;
       lastLivePinnedSearches = [];
       lastLiveSavedSearches = [];
+      pendingShellFeedMutations = [];
+      lastServerFeedsRef = undefined;
       return;
     }
     if (data.sessionId !== 'offline') {
-      lastLiveFeeds = data.feeds || [];
-      lastLiveFeedCategories = Array.isArray(data.feedCategories)
-        ? data.feedCategories
+      const serverFeedsChanged = data.feeds !== lastServerFeedsRef;
+      lastServerFeedsRef = data.feeds;
+      if (serverFeedsChanged && pendingShellFeedMutations.length > 0) {
+        const remaining = pendingShellFeedMutations
+          .filter((entry) => !entry.pruneOnNextServerData)
+          .map((entry) =>
+            entry.baseFeedsRef === data.feeds
+              ? entry
+              : { ...entry, baseFeedsRef: data.feeds },
+          );
+        if (remaining.length !== pendingShellFeedMutations.length) {
+          pendingShellFeedMutations = remaining;
+          return;
+        }
+      }
+      lastLiveFeeds = shellFeeds;
+      lastLiveFeedCategories = Array.isArray(shellFeedCategories)
+        ? shellFeedCategories
         : undefined;
-      lastLivePinnedSearches = data.pinnedSearches || [];
-      lastLiveSavedSearches = data.savedSearches || data.pinnedSearches || [];
+      lastLivePinnedSearches = pinnedSearches;
+      lastLiveSavedSearches = shellSavedSearches;
     }
   });
-
-  const shellFeeds = $derived(
-    data.sessionId === 'offline' ? lastLiveFeeds : data.feeds || [],
-  );
-  const shellFeedCategories = $derived(
-    data.sessionId === 'offline' ? lastLiveFeedCategories : data.feedCategories,
-  );
   const sidebarFilteredSources = $derived(
     filterSidebarFeedGroups(shellFeeds, sidebarUnreadOnly),
   );
@@ -162,6 +209,53 @@
     syncSidebarPreferences();
     sidebarStateHydrated = true;
     window.addEventListener(SIDEBAR_STATE_CHANGE_EVENT, syncSidebarPreferences);
+    const handleFeedStateSync = (event: Event) => {
+      const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
+      if (!detail) return;
+      if (detail.phase === 'apply') {
+        pendingShellFeedMutations = [
+          ...pendingShellFeedMutations,
+          {
+            id: detail.id,
+            mutation: detail.mutation,
+            baseFeedsRef: data.feeds,
+            pruneOnNextServerData: false,
+          },
+        ];
+        lastLiveFeeds = applyFeedStateMutationToFeeds(
+          lastLiveFeeds,
+          detail.mutation,
+          { activeOnly: true },
+        );
+        lastLiveFeedCategories = applyFeedStateMutationToCategories(
+          lastLiveFeedCategories,
+          detail.mutation,
+        );
+        lastLivePinnedSearches = applyFeedStateMutationToSearches(
+          lastLivePinnedSearches,
+          detail.mutation,
+        );
+        lastLiveSavedSearches = applyFeedStateMutationToSearches(
+          lastLiveSavedSearches,
+          detail.mutation,
+        );
+      } else if (detail.phase === 'complete') {
+        pendingShellFeedMutations = pendingShellFeedMutations.flatMap(
+          (entry) => {
+            if (entry.id !== detail.id) return [entry];
+            if (
+              detail.refreshSucceeded &&
+              data.sessionId !== 'offline' &&
+              data.feeds !== entry.baseFeedsRef
+            ) {
+              return [];
+            }
+            return [{ ...entry, pruneOnNextServerData: true }];
+          },
+        );
+      }
+    };
+    window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
 
     const media = window.matchMedia('(max-width: 767px)');
     const updateViewport = () => {
@@ -175,6 +269,7 @@
         SIDEBAR_STATE_CHANGE_EVENT,
         syncSidebarPreferences,
       );
+      window.removeEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
       media.removeEventListener('change', updateViewport);
     };
   });
@@ -666,16 +761,30 @@
   );
   const isArticleView = $derived(isActiveArticleReaderPage(page));
 
-  const pinnedSearches = $derived(
+  const basePinnedSearches = $derived(
     data.sessionId === 'offline'
       ? lastLivePinnedSearches
       : data.pinnedSearches || [],
   );
-  const shellSavedSearches = $derived(
+  const pinnedSearches = $derived.by(() => {
+    let current = basePinnedSearches;
+    for (const entry of pendingShellFeedMutations) {
+      current = applyFeedStateMutationToSearches(current, entry.mutation);
+    }
+    return current;
+  });
+  const baseShellSavedSearches = $derived(
     data.sessionId === 'offline'
       ? lastLiveSavedSearches
-      : data.savedSearches || pinnedSearches,
+      : data.savedSearches || basePinnedSearches,
   );
+  const shellSavedSearches = $derived.by(() => {
+    let current = baseShellSavedSearches;
+    for (const entry of pendingShellFeedMutations) {
+      current = applyFeedStateMutationToSearches(current, entry.mutation);
+    }
+    return current;
+  });
 
   function savedSearchHref(search: {
     query: string;

@@ -22,6 +22,9 @@ import {
   isModalTargetOrOpen,
 } from '#lib/utils/keyboard-shortcuts.ts';
 import {
+  applyFeedStateMutationToFeeds,
+  completeFeedStateMutation,
+  emitFeedStateMutation,
   removeSidebarCategory,
   renameSidebarCategory,
 } from '#lib/utils/sidebar-state.ts';
@@ -60,6 +63,9 @@ type FeedsPageMocks = {
   isModalTargetOrOpen: typeof isModalTargetOrOpen;
   removeSidebarCategory: typeof removeSidebarCategory;
   renameSidebarCategory: typeof renameSidebarCategory;
+  applyFeedStateMutationToFeeds: typeof applyFeedStateMutationToFeeds;
+  completeFeedStateMutation: typeof completeFeedStateMutation;
+  emitFeedStateMutation: typeof emitFeedStateMutation;
 };
 
 declare global {
@@ -635,6 +641,9 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const isModalTargetOrOpen = (...args) => globalThis.__feedsPageTestMocks.isModalTargetOrOpen(...args);',
         'export const removeSidebarCategory = (...args) => globalThis.__feedsPageTestMocks.removeSidebarCategory(...args);',
         'export const renameSidebarCategory = (...args) => globalThis.__feedsPageTestMocks.renameSidebarCategory(...args);',
+        'export const applyFeedStateMutationToFeeds = (...args) => globalThis.__feedsPageTestMocks.applyFeedStateMutationToFeeds(...args);',
+        'export const completeFeedStateMutation = (...args) => globalThis.__feedsPageTestMocks.completeFeedStateMutation(...args);',
+        'export const emitFeedStateMutation = (...args) => globalThis.__feedsPageTestMocks.emitFeedStateMutation(...args);',
       ].join('\n'),
       'utf8',
     );
@@ -749,6 +758,9 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       isModalTargetOrOpen,
       removeSidebarCategory,
       renameSidebarCategory,
+      applyFeedStateMutationToFeeds,
+      completeFeedStateMutation,
+      emitFeedStateMutation,
     };
     globalThis.__feedsPageTestMocks = mocks;
   });
@@ -1529,11 +1541,18 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       'error',
     );
     expect(document.getElementById('feed-group-rename-input-Tech')).toBeNull();
+    // Renamed category renders immediately and restores focus to the new Rename button even when refreshAll failed
+    const renamedBtn = document.getElementById(
+      'feed-group-rename-btn-Engineering',
+    ) as HTMLButtonElement;
+    expect(renamedBtn).not.toBeNull();
+    expect(document.activeElement).toBe(renamedBtn);
 
     // Ungroup syncs empty category to offline cache, clears sidebar folder, and focuses #feeds-heading
     const ungroupBtn = document.getElementById(
-      'feed-group-ungroup-btn-Tech',
+      'feed-group-ungroup-btn-Engineering',
     ) as HTMLButtonElement;
+    expect(ungroupBtn).not.toBeNull();
     ungroupBtn.focus();
     mocks.fetchWithCsrf.mockResolvedValueOnce({
       ok: true,
@@ -1553,8 +1572,134 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       ['feed-1', 'feed-2'],
       { type: 'update', category: '' },
     );
-    expect(removeSpy).toHaveBeenCalledWith('Tech');
+    expect(removeSpy).toHaveBeenCalledWith('Engineering');
     expect(document.activeElement).toBe(target.querySelector('#feeds-heading'));
+  });
+
+  it('keeps renamed category during a concurrent stale feed-state refresh and restores focus if external refresh removes an active rename group', async () => {
+    const target = document.getElementById('app') as HTMLElement;
+    const svelteReactivityUrl = pathToFileURL(
+      path.join(repoRoot, 'node_modules/svelte/src/reactivity/index-client.js'),
+    ).href;
+    await import(svelteReactivityUrl);
+
+    // Compile a tiny reactive state holder using Svelte's internal signal primitives via component props getter
+    const internalClientUrl = pathToFileURL(
+      path.join(repoRoot, 'node_modules/svelte/src/internal/client/index.js'),
+    ).href;
+    const internalClient = (await import(internalClientUrl)) as {
+      state: <T>(v: T) => { v: T };
+      get: <T>(s: { v: T }) => T;
+      set: <T>(s: { v: T }, v: T) => void;
+    };
+    const feedsSignal = internalClient.state(sampleFeeds());
+
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: {
+        get data() {
+          return {
+            feeds: internalClient.get(feedsSignal),
+            userId: 'reader-scope',
+          };
+        },
+      },
+      context: new Map([['openAddFeed', mocks.openAddFeed]]),
+    });
+    svelteClient.flushSync();
+
+    // 1. Start renaming Tech -> Systems while refreshAll is still pending and a stale refresh arrives mid-flight
+    const renameBtn = document.getElementById(
+      'feed-group-rename-btn-Tech',
+    ) as HTMLButtonElement;
+    renameBtn.focus();
+    renameBtn.click();
+    await flushUi();
+
+    const renameInput = document.getElementById(
+      'feed-group-rename-input-Tech',
+    ) as HTMLInputElement;
+    setInputValue(renameInput, 'Systems');
+    await flushUi();
+
+    let resolveRefresh!: () => void;
+    mocks.refreshAll.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRefresh = resolve;
+        }),
+    );
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        success: true,
+        action: 'rename_category',
+        updated: 2,
+        category: 'Systems',
+        feedIds: ['feed-1', 'feed-2'],
+      }),
+    });
+
+    dispatchEnterSubmit(renameInput);
+    await flushUi();
+
+    // Even before refreshAll settles, Systems is rendered
+    expect(
+      document.getElementById('feed-group-rename-btn-Systems'),
+    ).not.toBeNull();
+
+    // Simulate an older in-flight feed-state refresh arriving with stale 'Tech' feeds!
+    internalClient.set(feedsSignal, sampleFeeds());
+    await flushUi();
+    expect(
+      document.getElementById('feed-group-rename-btn-Systems'),
+    ).not.toBeNull();
+    expect(document.getElementById('feed-group-rename-btn-Tech')).toBeNull();
+
+    // Now the post-rename refreshAll delivers the fresh server feeds ('Systems') and resolves
+    internalClient.set(
+      feedsSignal,
+      sampleFeeds().map((feed) =>
+        feed.category === 'Tech' ? { ...feed, category: 'Systems' } : feed,
+      ),
+    );
+    resolveRefresh();
+    await flushUi();
+    expect(document.activeElement).toBe(
+      document.getElementById('feed-group-rename-btn-Systems'),
+    );
+
+    // 2. Open rename on 'Systems', then simulate an external feed-state refresh removing 'Systems' while input is focused
+    const systemsRenameBtn = document.getElementById(
+      'feed-group-rename-btn-Systems',
+    ) as HTMLButtonElement;
+    systemsRenameBtn.click();
+    await flushUi();
+    const systemsInput = document.getElementById(
+      'feed-group-rename-input-Systems',
+    ) as HTMLInputElement;
+    expect(document.activeElement).toBe(systemsInput);
+
+    internalClient.set(
+      feedsSignal,
+      sampleFeeds().map((feed) =>
+        feed.category === 'Tech' ? { ...feed, category: 'Platform' } : feed,
+      ),
+    );
+    await flushUi();
+
+    expect(
+      document.getElementById('feed-group-rename-input-Systems'),
+    ).toBeNull();
+    expect(
+      document.getElementById('feed-group-rename-btn-Platform'),
+    ).not.toBeNull();
+    // Focus must NOT fall to document.body when the active rename form is pruned externally
+    expect(document.activeElement).not.toBe(document.body);
+    expect([
+      target.querySelector('input[type="search"]'),
+      target.querySelector('#feeds-heading'),
+    ]).toContain(document.activeElement);
   });
 
   it('blocks category rename and ungroup while offline without corrupting input, sidebar state, or offline cache', async () => {

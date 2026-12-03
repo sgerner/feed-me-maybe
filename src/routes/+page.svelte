@@ -82,14 +82,16 @@
     })
       .then((cached) => {
         if (loadedArticles.length > 0) return;
-        const normalizedTarget = activeCategory.toLowerCase();
         articles = cached.filter((article) => {
-          if (!matchesOfflineVisibility(article)) return false;
-          if (!normalizedTarget) return true;
-          const resolvedCategory =
-            article.feed_category?.trim() ||
-            (article.feed_id ? feedCategoryById[article.feed_id] || '' : '');
-          return resolvedCategory.toLowerCase() === normalizedTarget;
+          const effectiveArticle =
+            article.feed_category === undefined &&
+            article.feed_id &&
+            feedCategoryById[article.feed_id] !== undefined
+              ? { ...article, feed_category: feedCategoryById[article.feed_id] }
+              : article;
+          return matchesOfflineVisibility(effectiveArticle, {
+            category: activeCategory,
+          });
         });
       })
       .catch(() => undefined);

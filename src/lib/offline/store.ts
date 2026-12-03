@@ -989,11 +989,11 @@ export async function reconcileCachedFeeds(
         continue;
       }
       if (action.type !== 'update') continue;
-      const nextEnabled =
-        action.enabled !== undefined
-          ? action.enabled
-          : article.feed_enabled !== false;
-      if (!nextEnabled && article.saved !== true) {
+      const isDisabled =
+        action.enabled === false ||
+        (action.enabled === undefined &&
+          (article.feed_enabled === false || article.feed_enabled === 0));
+      if (isDisabled && article.saved !== true) {
         continue;
       }
       updated.push(
@@ -1001,9 +1001,8 @@ export async function reconcileCachedFeeds(
           scope,
           {
             ...article,
-            ...(action.enabled !== undefined ||
-            article.feed_enabled !== undefined
-              ? { feed_enabled: nextEnabled }
+            ...(action.enabled !== undefined
+              ? { feed_enabled: action.enabled }
               : {}),
             ...(action.title !== undefined ? { feed_title: action.title } : {}),
             ...(action.category !== undefined
@@ -1030,15 +1029,32 @@ export async function reconcileCachedFeed(
   return reconcileCachedFeeds(userScope, [feedId], action);
 }
 
+export type SyncOfflineFeedActionOptions = {
+  resumed?: boolean;
+  fetchImpl?: typeof fetch;
+};
+
 export async function syncOfflineFeedAction(
   userScope: string | null | undefined,
   feedIds: string | readonly string[],
   action: ReconcileCachedFeedAction,
+  options?: SyncOfflineFeedActionOptions,
 ): Promise<void> {
   const resolvedScope =
     typeof userScope === 'string' && userScope.trim() ? userScope : 'admin';
   const ids = typeof feedIds === 'string' ? [feedIds] : feedIds;
   await reconcileCachedFeeds(resolvedScope, ids, action).catch(() => undefined);
+
+  if (
+    options?.resumed &&
+    action.type === 'update' &&
+    action.enabled === true &&
+    (typeof navigator === 'undefined' || navigator.onLine !== false)
+  ) {
+    void refreshOfflineArticleBodies(resolvedScope, options.fetchImpl).catch(
+      () => undefined,
+    );
+  }
 }
 
 function isOfflineArticle(value: unknown): value is OfflineArticle {

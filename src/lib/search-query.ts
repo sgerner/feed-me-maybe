@@ -260,6 +260,34 @@ export function renameCategoryInSearchQuery(
   return changed ? rewritten.join(' ').trim() : rawQuery;
 }
 
+export function extractCategorySearchFilter(rawQuery: string): {
+  category: string | null;
+  remainingQuery: string;
+} {
+  const tokens = tokenizeSearchInput(rawQuery);
+  const remaining: string[] = [];
+  let category: string | null = null;
+
+  for (const token of tokens) {
+    if (!isQuotedToken(token)) {
+      const match = token.match(/^category\s*:(.*)$/i);
+      if (match) {
+        const value = unquoteSearchValue(match[1]).trim();
+        if (value) {
+          category = value;
+          continue;
+        }
+      }
+    }
+    remaining.push(token);
+  }
+
+  return {
+    category,
+    remainingQuery: remaining.join(' ').trim(),
+  };
+}
+
 export function buildUnreadSearchQuery(category?: string | null): string {
   const categoryToken = formatCategorySearchToken(category);
   return buildSearchQuery(categoryToken, 'unread');
