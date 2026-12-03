@@ -28,7 +28,7 @@ describe('digest API query and timeout handling', () => {
     testDb.reset();
     testDb.db
       .prepare(
-        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled')",
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled', 'ai_config_revision')",
       )
       .run();
   });
@@ -595,10 +595,16 @@ describe('digest API query and timeout handling', () => {
     expect(invalidRes.status).toBe(400);
   });
 
-  it('starts a separate upstream synthesis flight when API credentials rotate during an active GET /api/digest request', async () => {
+  it('starts a separate upstream synthesis flight when API credentials rotate via POST /api/ai/config during an active GET /api/digest request', async () => {
     const now = Date.now();
     await seedDigestFixtures(now);
-    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { POST: postAiConfig } = await import('../ai/config/+server');
+    const { getAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const network = await import('#lib/server/network.ts');
+    vi.spyOn(network, 'assertPublicNetworkUrl').mockImplementation(
+      async (url) => new URL(url),
+    );
     const modelsDev = await import('#lib/server/ai/models-dev.ts');
     vi.spyOn(modelsDev, 'getProvider').mockResolvedValue({
       id: 'openai',
@@ -617,9 +623,11 @@ describe('digest API query and timeout handling', () => {
       ],
     });
 
+    const seenAuthHeaders: string[] = [];
     const resolversByAuth = new Map<string, (res: Response) => void>();
     const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
       const auth = new Headers(init?.headers).get('Authorization') ?? '';
+      seenAuthHeaders.push(auth);
       return new Promise<Response>((resolve) => {
         resolversByAuth.set(auth, resolve);
       });
@@ -632,24 +640,33 @@ describe('digest API query and timeout handling', () => {
       url,
       request: new Request(url),
     } as unknown as Parameters<typeof GET>[0]);
+    const joinedPreRotationReq = GET({
+      locals: { sessionId: 'user-session' },
+      url,
+      request: new Request(url),
+    } as unknown as Parameters<typeof GET>[0]);
 
     await vi.waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
+    expect(seenAuthHeaders).toEqual(['Bearer sk-test-digest-key']);
+    expect(getAiConfigRevision(testDb.db)).toBe(0);
 
-    const rotatedCreds = encrypt(
-      JSON.stringify({ apiKey: 'sk-rotated-api-key' }),
-    );
-    testDb.db
-      .prepare(
-        'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, updated_at = ? WHERE id = ?',
-      )
-      .run(
-        rotatedCreds.encrypted,
-        rotatedCreds.nonce,
-        now + 1_000,
-        'api-digest-cfg',
-      );
+    const rotateRes = await postAiConfig({
+      locals: { sessionId: 'user-session' },
+      request: new Request('http://localhost/api/ai/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: 'openai',
+          modelId: 'gpt-4o-mini',
+          customBaseUrl: 'https://1.1.1.1/v1',
+          config: { OPENAI_API_KEY: 'sk-rotated-api-key' },
+        }),
+      }),
+    } as unknown as Parameters<typeof postAiConfig>[0]);
+    expect(rotateRes.status).toBe(200);
+    expect(getAiConfigRevision(testDb.db)).toBe(1);
 
     const secondReq = GET({
       locals: { sessionId: 'user-session' },
@@ -660,6 +677,10 @@ describe('digest API query and timeout handling', () => {
     await vi.waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(2);
     });
+    expect(seenAuthHeaders).toEqual([
+      'Bearer sk-test-digest-key',
+      'Bearer sk-rotated-api-key',
+    ]);
 
     resolversByAuth.get('Bearer sk-test-digest-key')!(
       new Response(JSON.stringify({ error: 'revoked' }), { status: 401 }),
@@ -693,13 +714,33 @@ describe('digest API query and timeout handling', () => {
       }),
     );
 
-    const [res1, res2] = await Promise.all([firstReq, secondReq]);
+    const [res1, resJoined, res2] = await Promise.all([
+      firstReq,
+      joinedPreRotationReq,
+      secondReq,
+    ]);
     expect(res1.status).toBe(200);
+    expect(resJoined.status).toBe(200);
     expect(res2.status).toBe(200);
     const body1 = await res1.json();
+    const bodyJoined = await resJoined.json();
     const body2 = await res2.json();
     expect(body1.aiGenerated).toBe(false);
+    expect(bodyJoined.aiGenerated).toBe(false);
     expect(body2.aiGenerated).toBe(true);
     expect(body2.headline).toBe('Rotated API Key Synthesis');
+
+    const cachedUrl = new URL('http://localhost/api/digest?days=30');
+    const cachedRes = await GET({
+      locals: { sessionId: 'user-session' },
+      url: cachedUrl,
+      request: new Request(cachedUrl),
+    } as unknown as Parameters<typeof GET>[0]);
+    expect(cachedRes.status).toBe(200);
+    const cachedBody = await cachedRes.json();
+    expect(cachedBody.cacheHit).toBe(true);
+    expect(cachedBody.aiGenerated).toBe(true);
+    expect(cachedBody.headline).toBe('Rotated API Key Synthesis');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

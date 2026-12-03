@@ -11,6 +11,10 @@ import {
 } from '#lib/server/feed/job-queue.ts';
 import { hasProviderCredentials } from '#lib/server/ai/credentials.ts';
 import {
+  AI_CONFIG_REVISION_SETTING,
+  parseAiConfigRevision,
+} from '#lib/server/ai/config-revision.ts';
+import {
   WEEKLY_DIGEST_SYSTEM_PROMPT,
   buildWeeklyDigestPromptResult,
   WEEKLY_DIGEST_PROMPT_MAX_ARTICLES,
@@ -207,6 +211,7 @@ type DigestCachePayload = {
   raw: WeeklyDigestRaw;
   source?: 'ai' | 'empty' | 'fallback';
   aiAttempted?: boolean;
+  aiConfigRevision?: string;
 };
 
 const DIGEST_CONTENT_EXCERPT_SQL_CHARS = 8000;
@@ -617,9 +622,15 @@ function getAiCacheState(
   signature: string;
   configRevision: string;
 } {
-  const setting = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'ai_enabled'")
-    .get() as { value: string } | undefined;
+  const settingsRow = db
+    .prepare(
+      `SELECT
+         (SELECT value FROM app_settings WHERE key = 'ai_enabled') AS ai_enabled,
+         (SELECT value FROM app_settings WHERE key = ?) AS ai_config_revision`,
+    )
+    .get(AI_CONFIG_REVISION_SETTING) as
+    | { ai_enabled: string | null; ai_config_revision: string | null }
+    | undefined;
   const config = db
     .prepare(
       'SELECT id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, updated_at FROM provider_configs WHERE enabled = 1 ORDER BY updated_at DESC, id DESC LIMIT 1',
@@ -636,11 +647,10 @@ function getAiCacheState(
       }
     | undefined;
 
-  const aiEnabledSetting = setting?.value !== 'false';
-  const encryptedCiphertext = config?.api_key_encrypted?.trim() ?? '';
+  const aiEnabledSetting = settingsRow?.ai_enabled !== 'false';
   const credentialNonce = config?.api_key_nonce?.trim() ?? '';
   const hasStoredEncryptedCredentials = Boolean(
-    encryptedCiphertext && credentialNonce,
+    config?.api_key_encrypted?.trim() && credentialNonce,
   );
   const enabled =
     aiEnabledSetting &&
@@ -653,13 +663,14 @@ function getAiCacheState(
   const normalizedBaseUrl = (config?.custom_base_url ?? '')
     .trim()
     .replace(/\/+$/, '');
-  const credentialCiphertextDigest = encryptedCiphertext
-    ? crypto.createHash('sha256').update(encryptedCiphertext).digest('hex')
-    : '';
-  const configRevision = crypto
+  const revisionCounter = parseAiConfigRevision(
+    settingsRow?.ai_config_revision,
+  );
+  const configRevision = `r${revisionCounter}-${crypto
     .createHash('sha256')
     .update(
       JSON.stringify({
+        revision: revisionCounter,
         ai_enabled: aiEnabledSetting,
         id: config?.id ?? '',
         provider_id: config?.provider_id ?? '',
@@ -667,12 +678,10 @@ function getAiCacheState(
         custom_base_url: normalizedBaseUrl,
         updated_at: config?.updated_at ?? null,
         has_credentials: hasStoredEncryptedCredentials,
-        credential_nonce: credentialNonce,
-        credential_ciphertext_sha256: credentialCiphertextDigest,
       }),
     )
     .digest('hex')
-    .slice(0, 16);
+    .slice(0, 16)}`;
 
   return {
     enabled,
@@ -2828,6 +2837,8 @@ export async function getWeeklyDigestArticles(
   const cachedFallbackIsFresh = Boolean(
     matchingCache?.source === 'fallback' &&
     matchingCache.aiAttempted !== false &&
+    (!matchingCache.aiConfigRevision ||
+      matchingCache.aiConfigRevision === aiState.configRevision) &&
     now - matchingCache.generatedAt < FALLBACK_CACHE_RETRY_MS,
   );
   const matchingIsPreservedAi = isPreservedAiCachePayload(matchingCache);
@@ -2869,7 +2880,7 @@ export async function getWeeklyDigestArticles(
     );
   }
 
-  const flightKey = `${activeCacheKey}:${aiState.enabled ? `ai:${aiState.configRevision}` : 'heuristic'}:${signature}`;
+  const flightKey = `${activeCacheKey}:${aiState.enabled ? `ai:rev-${aiState.configRevision}` : 'heuristic'}:${signature}`;
   const runGeneration = async (
     flightController: AbortController,
   ): Promise<WeeklyDigestResult> => {
@@ -2941,6 +2952,9 @@ export async function getWeeklyDigestArticles(
           raw,
           source,
           aiAttempted: aiState.enabled,
+          ...(aiState.enabled && source === 'fallback'
+            ? { aiConfigRevision: aiState.configRevision }
+            : {}),
         },
         { preserveExistingAi: forceRefresh },
       );

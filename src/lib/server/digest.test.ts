@@ -51,7 +51,7 @@ describe('weekly digest', () => {
     testDb.reset();
     testDb.db
       .prepare(
-        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled')",
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled', 'ai_config_revision')",
       )
       .run();
   });
@@ -2919,6 +2919,8 @@ describe('weekly digest', () => {
   it('scopes in-flight coalescing to a non-secret configRevision so rotating credentials during an active request starts a fresh flight without cooldown or cache poisoning', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { advanceAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
     const { AI_PROCESS_JOB_TYPE, getProviderCooldown } =
       await import('#lib/server/feed/job-queue.ts');
     const { getWeeklyDigestArticles } = await import('./digest');
@@ -3014,6 +3016,7 @@ describe('weekly digest', () => {
       db.prepare(
         'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, updated_at = ? WHERE id = ?',
       ).run(newCreds.encrypted, newCreds.nonce, now, 'rotate-cfg');
+      advanceAiConfigRevision(now, db);
 
       // 3. Issue a new request after key rotation -> MUST NOT join sk-old flight; starts a fresh sk-new flight!
       const newFlightPrimary = getWeeklyDigestArticles({
@@ -3102,7 +3105,15 @@ describe('weekly digest', () => {
       expect(newRes2.headline).toBe('Rotated Key AI Briefing');
       expect(fetchMock).toHaveBeenCalledTimes(2);
 
-      // 6. Subsequent request hits persistent cache without calling AI again.
+      // 6. Subsequent request hits persistent cache without calling AI again, even after another credential rotation.
+      const thirdCreds = encrypt(
+        JSON.stringify({ OPENAI_API_KEY: 'sk-third-valid' }),
+      );
+      db.prepare(
+        'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, updated_at = ? WHERE id = ?',
+      ).run(thirdCreds.encrypted, thirdCreds.nonce, now + 200, 'rotate-cfg');
+      advanceAiConfigRevision(now + 200, db);
+
       const warmAfterRotation = await getWeeklyDigestArticles({
         now: now + 500,
         windowDays: 7,
@@ -3111,6 +3122,104 @@ describe('weekly digest', () => {
       expect(warmAfterRotation.aiGenerated).toBe(true);
       expect(warmAfterRotation.headline).toBe('Rotated Key AI Briefing');
       expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // 7. If a cold cache stores a 'fallback' entry from an upstream failure, rotating credentials
+      //    immediately bypasses the 5-minute FALLBACK_CACHE_RETRY_MS window without forceRefresh,
+      //    and the stored cache payload never contains raw or encrypted secret strings.
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'weekly_digest_cache'",
+      ).run();
+      fetchMock.mockImplementationOnce(
+        async () => new Response('upstream error', { status: 502 }),
+      );
+      const fallbackBeforeRotate = await getWeeklyDigestArticles({
+        now: now + 1_000,
+        windowDays: 7,
+      });
+      expect(fallbackBeforeRotate.synthesisStatus).toBe('fallback');
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      const rawCacheJson =
+        (
+          db
+            .prepare(
+              "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache'",
+            )
+            .get() as { value: string } | undefined
+        )?.value ?? '';
+      expect(rawCacheJson).not.toContain('sk-third-valid');
+      expect(rawCacheJson).not.toContain(thirdCreds.encrypted);
+
+      // Within 5 minutes WITHOUT key rotation -> still suppressed by FALLBACK_CACHE_RETRY_MS
+      const suppressedWithinWindow = await getWeeklyDigestArticles({
+        now: now + 2_000,
+        windowDays: 7,
+      });
+      expect(suppressedWithinWindow.cacheHit).toBe(true);
+      expect(suppressedWithinWindow.synthesisStatus).toBe('fallback');
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      // Rotate key within the 5-minute window -> normal load immediately retries with sk-fourth-valid!
+      const fourthCreds = encrypt(
+        JSON.stringify({ OPENAI_API_KEY: 'sk-fourth-valid' }),
+      );
+      db.prepare(
+        'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, updated_at = ? WHERE id = ?',
+      ).run(
+        fourthCreds.encrypted,
+        fourthCreds.nonce,
+        now + 2_500,
+        'rotate-cfg',
+      );
+      advanceAiConfigRevision(now + 2_500, db);
+
+      fetchMock.mockImplementationOnce(
+        async (_url: string, init?: RequestInit) => {
+          seenAuthHeaders.push(
+            new Headers(init?.headers).get('Authorization') ?? '',
+          );
+          return Response.json({
+            model: 'gpt-4o-mini',
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    headline: 'Recovered After Key Rotation',
+                    summary: 'Bypassed stale fallback suppression immediately.',
+                    takeaways: [
+                      'Immediate recovery after rotating credentials.',
+                    ],
+                    topSignal: [
+                      {
+                        articleId: 'rot-1',
+                        reason: 'Synthesized with fourth key.',
+                        status: 'new',
+                      },
+                    ],
+                    worthYourTime: [],
+                    whatChanged: [],
+                    uncertainty: [],
+                    themes: [],
+                  }),
+                },
+              },
+            ],
+          });
+        },
+      );
+
+      const recoveredAfterRotate = await getWeeklyDigestArticles({
+        now: now + 3_000,
+        windowDays: 7,
+      });
+      expect(recoveredAfterRotate.cacheHit).toBe(false);
+      expect(recoveredAfterRotate.aiGenerated).toBe(true);
+      expect(recoveredAfterRotate.headline).toBe(
+        'Recovered After Key Rotation',
+      );
+      expect(seenAuthHeaders.at(-1)).toBe('Bearer sk-fourth-valid');
+      expect(fetchMock).toHaveBeenCalledTimes(4);
     } finally {
       vi.unstubAllGlobals();
       if (originalSecret === undefined) delete process.env.APP_SECRET;
