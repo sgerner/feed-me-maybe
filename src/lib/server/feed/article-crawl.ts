@@ -200,8 +200,8 @@ export function updateArticleExtractedContent(
         DELETE FROM jobs
         WHERE type = 'jev_process'
           AND status IN ('completed', 'failed')
-          AND json_valid(payload) = 1
-          AND json_extract(payload, '$.articleId') = ?
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
       `,
     ).run(articleId);
   }
