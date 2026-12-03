@@ -22,6 +22,7 @@
   import { afterNavigate, goto, invalidate, refreshAll } from '$app/navigation';
   import PWABanner from '#lib/components/PWABanner.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
+  import FeedIcon from '#lib/components/FeedIcon.svelte';
   import FeedSubscriptionForm, {
     type FeedSubscriptionSuccessMeta,
   } from '#lib/components/FeedSubscriptionForm.svelte';
@@ -1446,31 +1447,7 @@
                         ? ' nav-item-active'
                         : '')}
                   >
-                    <span
-                      class="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden rounded-sm bg-white/5"
-                    >
-                      {#if feed.icon_url}
-                        <img
-                          src={feed.icon_url}
-                          alt=""
-                          class="h-full w-full object-contain"
-                        />
-                      {:else}
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          width="12"
-                          height="12"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          style="color: var(--color-surface-300);"
-                          ><path d="M4 11a9 9 0 0 1 9 9" /><path
-                            d="M4 4a16 16 0 0 1 16 16"
-                          /><circle cx="5" cy="19" r="1" /></svg
-                        >
-                      {/if}
-                    </span>
+                    <FeedIcon src={feed.icon_url} variant="sidebar" />
                     <span class="min-w-0 flex-1 truncate"
                       >{feed.title || 'Untitled'}</span
                     >
