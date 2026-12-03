@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   canTriggerSingleKeyShortcut,
   createGChordTracker,
+  createShortcutDispatcher,
   G_CHORD_TIMEOUT_MS,
   getSingleKeyShortcutsEnabled,
   hasShortcutModifiers,
@@ -308,6 +309,221 @@ describe('keyboard-shortcuts utilities', () => {
         ),
       ).toBeNull();
       expect(tracker.isPending()).toBe(false);
+    });
+  });
+
+  describe('shell shortcut dispatcher', () => {
+    const routes = {
+      a: '/',
+      u: '/inbox',
+      b: '/saved',
+      d: '/digest',
+      f: '/feeds',
+      s: '/settings',
+    };
+
+    it('consumes unbound g chords (g h, g x, g v, g /) within G_CHORD_TIMEOUT_MS without triggering view or global actions', () => {
+      const onChordNavigate = vi.fn();
+      const onGlobalShortcut = vi.fn();
+      const onViewShortcut = vi.fn(() => true);
+      const dispatcher = createShortcutDispatcher({
+        chordRoutes: routes,
+        onChordNavigate,
+        onGlobalShortcut,
+      });
+      dispatcher.registerViewHandler({ onShortcut: onViewShortcut });
+
+      for (const followUp of ['h', 'x', 'v', '/']) {
+        expect(dispatcher.handleKeydown(createKeyEvent('g'))).toBe(true);
+        expect(dispatcher.isChordPending()).toBe(true);
+
+        vi.advanceTimersByTime(G_CHORD_TIMEOUT_MS - 10);
+        const unbound = createKeyEvent(followUp);
+        expect(dispatcher.handleKeydown(unbound)).toBe(true);
+        expect(unbound.preventDefault).not.toHaveBeenCalled();
+        expect(dispatcher.isChordPending()).toBe(false);
+      }
+
+      // Modifier-only key during pending chord preserves pending window, then consumes shifted follow-up
+      expect(dispatcher.handleKeydown(createKeyEvent('g'))).toBe(true);
+      expect(
+        dispatcher.handleKeydown(createKeyEvent('Shift', { shiftKey: true })),
+      ).toBe(false);
+      expect(dispatcher.isChordPending()).toBe(true);
+      expect(
+        dispatcher.handleKeydown(createKeyEvent('H', { shiftKey: true })),
+      ).toBe(true);
+      expect(dispatcher.isChordPending()).toBe(false);
+
+      expect(onChordNavigate).not.toHaveBeenCalled();
+      expect(onGlobalShortcut).not.toHaveBeenCalled();
+      expect(onViewShortcut).not.toHaveBeenCalled();
+    });
+
+    it('triggers single-key view actions like s after G_CHORD_TIMEOUT_MS elapses', () => {
+      const onChordNavigate = vi.fn();
+      const savedKeys: string[] = [];
+      const dispatcher = createShortcutDispatcher({
+        chordRoutes: routes,
+        onChordNavigate,
+      });
+      dispatcher.registerViewHandler({
+        onShortcut: (event) => {
+          if (!canTriggerSingleKeyShortcut(event)) return false;
+          if (event.key === 's' && !event.shiftKey) {
+            event.preventDefault();
+            savedKeys.push(event.key);
+            return true;
+          }
+          return false;
+        },
+      });
+
+      dispatcher.handleKeydown(createKeyEvent('g'));
+      vi.advanceTimersByTime(G_CHORD_TIMEOUT_MS);
+
+      const saveEvent = createKeyEvent('s');
+      expect(dispatcher.handleKeydown(saveEvent)).toBe(true);
+      expect(saveEvent.preventDefault).toHaveBeenCalledOnce();
+      expect(savedKeys).toEqual(['s']);
+      expect(onChordNavigate).not.toHaveBeenCalled();
+    });
+
+    it('honors Escape for closing open menus and exiting reader when single-key shortcuts are disabled while enforcing guards', () => {
+      setSingleKeyShortcutsEnabled(false);
+
+      let modalOpen = false;
+      let openMenuEl: {
+        tagName: string;
+        open: boolean;
+        removeAttribute: ReturnType<typeof vi.fn>;
+      } | null = null;
+      let activeElement: unknown = { tagName: 'MAIN' };
+
+      const doc: DocumentLike = {
+        get activeElement() {
+          return activeElement;
+        },
+        querySelector: (selector: string) => {
+          if (
+            selector.includes('[data-reader-more][open]') &&
+            openMenuEl?.open
+          ) {
+            return openMenuEl;
+          }
+          return null;
+        },
+      };
+
+      const onCloseMenu = vi.fn();
+      const onEscape = vi.fn((event: ShortcutKeyEvent) => {
+        event.preventDefault();
+        return true;
+      });
+
+      const dispatcher = createShortcutDispatcher({
+        chordRoutes: routes,
+        onChordNavigate: vi.fn(),
+        isModalOpen: () => modalOpen,
+        doc,
+      });
+      dispatcher.registerViewHandler({ onCloseMenu, onEscape });
+
+      // 1. Modal guard runs before Escape
+      modalOpen = true;
+      const modalEsc = createKeyEvent('Escape');
+      expect(dispatcher.handleKeydown(modalEsc)).toBe(false);
+      expect(onEscape).not.toHaveBeenCalled();
+      modalOpen = false;
+
+      // 2. Editable target guard blocks Escape
+      activeElement = { tagName: 'INPUT' };
+      const inputEsc = createKeyEvent('Escape', {
+        target: { tagName: 'INPUT' },
+      });
+      expect(dispatcher.handleKeydown(inputEsc)).toBe(false);
+      expect(onEscape).not.toHaveBeenCalled();
+      activeElement = { tagName: 'MAIN' };
+
+      // 3. Open overflow menu closes first without exiting reader
+      openMenuEl = {
+        tagName: 'DETAILS',
+        open: true,
+        removeAttribute: vi.fn(),
+      };
+      const menuEsc = createKeyEvent('Escape');
+      expect(dispatcher.handleKeydown(menuEsc)).toBe(true);
+      expect(menuEsc.preventDefault).toHaveBeenCalledOnce();
+      expect(openMenuEl.open).toBe(false);
+      expect(onCloseMenu).toHaveBeenCalledWith(openMenuEl);
+      expect(onEscape).not.toHaveBeenCalled();
+
+      // 4. Target inside an open menu container still enforces menu guard on Escape
+      const openMenuTarget = {
+        tagName: 'BUTTON',
+        closest: (selector: string) =>
+          selector.includes('[data-reader-more]')
+            ? { tagName: 'DETAILS', open: true }
+            : null,
+      };
+      expect(
+        dispatcher.handleKeydown(
+          createKeyEvent('Escape', { target: openMenuTarget }),
+        ),
+      ).toBe(false);
+      expect(onEscape).not.toHaveBeenCalled();
+
+      // 5. Summary inside a closed disclosure menu (open: false) allows second Escape to exit reader
+      const closedSummaryTarget = {
+        tagName: 'SUMMARY',
+        closest: (selector: string) =>
+          selector.includes('[data-reader-more]')
+            ? { tagName: 'DETAILS', open: false, getAttribute: () => null }
+            : null,
+      };
+      activeElement = closedSummaryTarget;
+      const exitFromSummaryEsc = createKeyEvent('Escape', {
+        target: closedSummaryTarget,
+      });
+      expect(dispatcher.handleKeydown(exitFromSummaryEsc)).toBe(true);
+      expect(exitFromSummaryEsc.preventDefault).toHaveBeenCalledOnce();
+      expect(onEscape).toHaveBeenCalledOnce();
+
+      // 6. With focus on main and no modal or menu open, Escape also exits reader with shortcuts disabled
+      activeElement = { tagName: 'MAIN' };
+      const exitEsc = createKeyEvent('Escape');
+      expect(dispatcher.handleKeydown(exitEsc)).toBe(true);
+      expect(exitEsc.preventDefault).toHaveBeenCalledOnce();
+      expect(onEscape).toHaveBeenCalledTimes(2);
+    });
+
+    it('maintains active view handler across overlapping mount and unmount lifecycles', () => {
+      const calls: string[] = [];
+      const dispatcher = createShortcutDispatcher({
+        chordRoutes: routes,
+        onChordNavigate: vi.fn(),
+      });
+
+      const unregisterList = dispatcher.registerViewHandler({
+        onShortcut: () => {
+          calls.push('list');
+          return true;
+        },
+      });
+      const unregisterReader = dispatcher.registerViewHandler({
+        onShortcut: () => {
+          calls.push('reader');
+          return true;
+        },
+      });
+
+      // Old route unmounting after new route mounted keeps new route active
+      unregisterList();
+      dispatcher.handleKeydown(createKeyEvent('j'));
+      expect(calls).toEqual(['reader']);
+
+      unregisterReader();
+      expect(dispatcher.handleKeydown(createKeyEvent('j'))).toBe(false);
     });
   });
 });
