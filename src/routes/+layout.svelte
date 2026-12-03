@@ -231,7 +231,7 @@
       return;
     }
     const target = event.target instanceof Element ? event.target : null;
-    const anchor = target?.closest('a');
+    const anchor = target?.closest<HTMLAnchorElement>('a[href]');
     if (!anchor || !cachedReader) return;
 
     const rawHref = anchor.getAttribute('href')?.trim();
