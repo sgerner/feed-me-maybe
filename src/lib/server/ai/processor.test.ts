@@ -16,6 +16,11 @@ import {
 
 vi.mock('./runtime', () => ({
   isAiProcessingConfigured: vi.fn(() => true),
+  getConfiguredAiModelScope: vi.fn(() => ({
+    providerId: '',
+    modelId: '',
+    customBaseUrl: '',
+  })),
   getConfiguredAiClient: vi.fn(async () => ({
     analyzeArticle: async () => ({
       summary: 'Enriched summary',
@@ -32,13 +37,24 @@ describe('article enrichment', () => {
     testDb = createTestDb('feed-me-maybe-ai-processor-');
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
     testDb.reset();
-    testDb.db
-      .prepare(
-        "DELETE FROM app_settings WHERE key IN ('ai_config_revision', 'ai_enabled')",
-      )
-      .run();
+    const runtime = await import('./runtime');
+    vi.mocked(runtime.isAiProcessingConfigured).mockReturnValue(true);
+    vi.mocked(runtime.getConfiguredAiModelScope).mockReturnValue({
+      providerId: '',
+      modelId: '',
+      customBaseUrl: '',
+    });
+    vi.mocked(runtime.getConfiguredAiClient).mockImplementation(
+      async () =>
+        ({
+          analyzeArticle: async () => ({
+            summary: 'Enriched summary',
+            relevanceScore: 0.8,
+          }),
+        }) as never,
+    );
   });
 
   afterAll(() => {
@@ -994,8 +1010,9 @@ describe('article enrichment', () => {
     ).toBe('Freshly analyzed short blurb');
   });
 
-  it('isolates reusable analysis cache across provider, model, and custom base URL changes while preserving hits across credential revisions and guarding mid-flight config changes', async () => {
-    const { getConfiguredAiClient } = await import('./runtime');
+  it('isolates reusable analysis cache across provider, model, custom base URL, and unattributed legacy rows while preserving hits across credential rotations', async () => {
+    const { getConfiguredAiClient, getConfiguredAiModelScope } =
+      await import('./runtime');
     const { processArticle } = await import('./processor');
     const db = testDb.db;
     const now = Date.now();
@@ -1004,6 +1021,11 @@ describe('article enrichment', () => {
         4,
       );
 
+    insertTestFeed(db, {
+      id: 'feed-iso-legacy',
+      url: 'https://example.com/iso-legacy.xml',
+      now,
+    });
     insertTestFeed(db, {
       id: 'feed-iso-a',
       url: 'https://example.com/iso-a.xml',
@@ -1015,38 +1037,50 @@ describe('article enrichment', () => {
       now,
     });
 
-    const setActiveConfig = (opts: {
+    let currentConfig = {
+      providerId: 'openrouter',
+      modelId: 'deepseek/deepseek-chat',
+      rawCustomBaseUrl: 'https://gateway-a.example/v1/',
+    };
+
+    const setActiveScope = (opts: {
       providerId: string;
       modelId: string;
       customBaseUrl?: string | null;
-      revision: number;
     }) => {
-      db.prepare('DELETE FROM provider_configs').run();
-      db.prepare(
-        `INSERT INTO provider_configs
-         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
-         VALUES (?, ?, ?, 'enc', 'nonce', ?, 1, ?, ?)`,
-      ).run(
-        `cfg-${opts.revision}`,
-        opts.providerId,
-        opts.modelId,
-        opts.customBaseUrl ?? null,
-        now + opts.revision,
-        now + opts.revision,
-      );
-      db.prepare(
-        `INSERT INTO app_settings (key, value, updated_at)
-         VALUES ('ai_config_revision', ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-      ).run(String(opts.revision), now + opts.revision);
+      currentConfig = {
+        providerId: opts.providerId,
+        modelId: opts.modelId,
+        rawCustomBaseUrl: opts.customBaseUrl ?? '',
+      };
+      vi.mocked(getConfiguredAiModelScope).mockReturnValue({
+        providerId: opts.providerId.trim(),
+        modelId: opts.modelId.trim(),
+        customBaseUrl: (opts.customBaseUrl ?? '').trim().replace(/\/+$/, ''),
+      });
     };
 
+    // 0. Pre-upgrade legacy ready row with unattributed ('', '', '') scope must not be reused once a concrete model is active
+    insertTestArticle(db, {
+      id: 'iso-legacy-unattributed',
+      feedId: 'feed-iso-legacy',
+      guid: 'g-iso-0',
+      url: 'https://shared.example/compiler-post',
+      title: 'Compiler Vectorization Deep Dive',
+      content: longBody,
+      now: now - 100,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-legacy-0', 'iso-legacy-unattributed', 'Unattributed legacy summary', '', '', '', 'ready', '', ?, ?)`,
+    ).run(now - 100, now - 100);
+
     // 1. Analyze original article under openrouter / deepseek-chat / gateway-a
-    setActiveConfig({
+    setActiveScope({
       providerId: 'openrouter',
       modelId: 'deepseek/deepseek-chat',
       customBaseUrl: 'https://gateway-a.example/v1/',
-      revision: 1,
     });
 
     insertTestArticle(db, {
@@ -1065,18 +1099,9 @@ describe('article enrichment', () => {
         ({
           analyzeArticleWithMeta: async () => {
             llmCallCount += 1;
-            const active = db
-              .prepare(
-                'SELECT provider_id, model_id, custom_base_url FROM provider_configs WHERE enabled = 1 LIMIT 1',
-              )
-              .get() as {
-              provider_id: string;
-              model_id: string;
-              custom_base_url: string | null;
-            };
             return {
               analysis: {
-                summary: `Summary from ${active.provider_id}:${active.model_id}@${active.custom_base_url ?? 'default'}`,
+                summary: `Summary from ${currentConfig.providerId}:${currentConfig.modelId}@${currentConfig.rawCustomBaseUrl || 'default'}`,
                 topics: ['compilers'],
                 relevanceScore: 0.88,
                 noveltyScore: 0.77,
@@ -1084,7 +1109,7 @@ describe('article enrichment', () => {
                 signals: ['technical_depth'],
               },
               // Upstream snapshot model ID differs from configured alias
-              model: `${active.model_id}-20261101`,
+              model: `${currentConfig.modelId}-20261101`,
               usage: { total_tokens: 150 },
             };
           },
@@ -1108,12 +1133,11 @@ describe('article enrichment', () => {
         'Summary from openrouter:deepseek/deepseek-chat@https://gateway-a.example/v1/',
     });
 
-    // 2. Credential rotation on the SAME provider/model/base URL (advancing ai_config_revision) still reuses cache
-    setActiveConfig({
+    // 2. Credential rotation on the SAME provider/model/base URL still reuses cache
+    setActiveScope({
       providerId: 'openrouter',
       modelId: 'deepseek/deepseek-chat',
       customBaseUrl: 'https://gateway-a.example/v1',
-      revision: 2,
     });
     insertTestArticle(db, {
       id: 'iso-same-scope-hit',
@@ -1129,11 +1153,10 @@ describe('article enrichment', () => {
     expect(llmCallCount).toBe(1);
 
     // 3. Switching model_id within same provider isolates cache -> calls new model
-    setActiveConfig({
+    setActiveScope({
       providerId: 'openrouter',
       modelId: 'anthropic/claude-3.5-sonnet',
       customBaseUrl: 'https://gateway-a.example/v1',
-      revision: 3,
     });
     insertTestArticle(db, {
       id: 'iso-diff-model',
@@ -1149,11 +1172,10 @@ describe('article enrichment', () => {
     expect(llmCallCount).toBe(2);
 
     // 4. Switching provider_id isolates cache -> calls new provider
-    setActiveConfig({
+    setActiveScope({
       providerId: 'openai',
       modelId: 'gpt-4o-mini',
       customBaseUrl: null,
-      revision: 4,
     });
     insertTestArticle(db, {
       id: 'iso-diff-provider',
@@ -1169,11 +1191,10 @@ describe('article enrichment', () => {
     expect(llmCallCount).toBe(3);
 
     // 5. Switching custom_base_url on same provider+model isolates cache
-    setActiveConfig({
+    setActiveScope({
       providerId: 'openai',
       modelId: 'gpt-4o-mini',
       customBaseUrl: 'https://custom-proxy.example/v1',
-      revision: 5,
     });
     insertTestArticle(db, {
       id: 'iso-diff-baseurl',
@@ -1189,11 +1210,10 @@ describe('article enrichment', () => {
     expect(llmCallCount).toBe(4);
 
     // 6. Switching back to original openrouter/deepseek-chat/gateway-a skips newer entries from other models and reuses matching entry
-    setActiveConfig({
+    setActiveScope({
       providerId: 'openrouter',
       modelId: 'deepseek/deepseek-chat',
       customBaseUrl: 'https://gateway-a.example/v1',
-      revision: 6,
     });
     insertTestArticle(db, {
       id: 'iso-return-original',
@@ -1219,64 +1239,6 @@ describe('article enrichment', () => {
       provider_id: 'openrouter',
       model_id: 'deepseek/deepseek-chat',
     });
-
-    // 7. Mid-flight ai_config_revision / provider switch discards stale responses and stale errors
-    insertTestArticle(db, {
-      id: 'iso-midflight-ok',
-      feedId: 'feed-iso-a',
-      url: 'https://unique.example/midflight-ok',
-      title: 'Midflight Success Story',
-      content: 'Unique body text for midflight revision test.',
-      now: now + 60,
-    });
-    insertTestArticle(db, {
-      id: 'iso-midflight-err',
-      feedId: 'feed-iso-a',
-      url: 'https://unique.example/midflight-err',
-      title: 'Midflight Error Story',
-      content: 'Unique body text for midflight error test.',
-      now: now + 70,
-    });
-
-    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
-      analyzeArticle: async () => {
-        setActiveConfig({
-          providerId: 'openai',
-          modelId: 'gpt-4o-mini',
-          revision: 7,
-        });
-        return { summary: 'Stale response', relevanceScore: 0.9 };
-      },
-    } as never);
-    await processArticle('iso-midflight-ok');
-    expect(
-      db
-        .prepare(
-          "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id = 'iso-midflight-ok'",
-        )
-        .pluck()
-        .get(),
-    ).toBe(0);
-
-    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
-      analyzeArticle: async () => {
-        setActiveConfig({
-          providerId: 'deepseek',
-          modelId: 'deepseek-chat',
-          revision: 8,
-        });
-        throw new Error('Stale HTTP 401');
-      },
-    } as never);
-    await expect(processArticle('iso-midflight-err')).resolves.toBeUndefined();
-    expect(
-      db
-        .prepare(
-          "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id = 'iso-midflight-err'",
-        )
-        .pluck()
-        .get(),
-    ).toBe(0);
   });
 
   it('maintains indexed B-tree SEARCH plans with zero table SCANs on a populated ANALYZEd database', async () => {

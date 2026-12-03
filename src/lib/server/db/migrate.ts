@@ -753,7 +753,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 14,
+    version: 22,
     name: 'ai_cache_lookup_and_status_indexes',
     apply: (db) => {
       ensureColumn(
@@ -781,50 +781,15 @@ const migrations: Migration[] = [
         "TEXT NOT NULL DEFAULT ''",
       );
 
-      const aiEnabledRow = db
-        .prepare("SELECT value FROM app_settings WHERE key = 'ai_enabled'")
-        .get() as { value: string } | undefined;
-      if (aiEnabledRow?.value !== 'false') {
-        const activeProvider = db
-          .prepare(
-            `SELECT provider_id, model_id, custom_base_url
-             FROM provider_configs
-             WHERE enabled = 1
-             ORDER BY updated_at DESC, id DESC
-             LIMIT 1`,
-          )
-          .get() as
-          | {
-              provider_id: string;
-              model_id: string;
-              custom_base_url: string | null;
-            }
-          | undefined;
-        if (activeProvider) {
-          const normalizedBaseUrl = (activeProvider.custom_base_url ?? '')
-            .trim()
-            .replace(/\/+$/, '');
-          db.prepare(
-            `UPDATE article_ai_metadata
-             SET provider_id = ?, model_id = ?, custom_base_url = ?
-             WHERE analysis_status = 'ready'
-               AND provider_id = ''
-               AND model_id = ''`,
-          ).run(
-            activeProvider.provider_id.trim(),
-            activeProvider.model_id.trim(),
-            normalizedBaseUrl,
-          );
-        }
-      }
-
       db.exec(`
         UPDATE articles
-        SET normalized_title = LOWER(SUBSTR(strip_html(COALESCE(title, '')), 1, 239));
+        SET normalized_title = LOWER(SUBSTR(strip_html(COALESCE(title, '')), 1, 239))
+        WHERE normalized_title IS NOT LOWER(SUBSTR(strip_html(COALESCE(title, '')), 1, 239));
 
         DROP TRIGGER IF EXISTS articles_normalized_title_after_insert;
         CREATE TRIGGER articles_normalized_title_after_insert
         AFTER INSERT ON articles
+        WHEN NEW.normalized_title IS NOT LOWER(SUBSTR(strip_html(COALESCE(NEW.title, '')), 1, 239))
         BEGIN
           UPDATE articles
           SET normalized_title = LOWER(SUBSTR(strip_html(COALESCE(NEW.title, '')), 1, 239))
@@ -835,6 +800,7 @@ const migrations: Migration[] = [
         CREATE TRIGGER articles_normalized_title_after_update
         AFTER UPDATE OF title ON articles
         WHEN OLD.title IS NOT NEW.title
+          AND NEW.normalized_title IS NOT LOWER(SUBSTR(strip_html(COALESCE(NEW.title, '')), 1, 239))
         BEGIN
           UPDATE articles
           SET normalized_title = LOWER(SUBSTR(strip_html(COALESCE(NEW.title, '')), 1, 239))

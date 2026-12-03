@@ -260,4 +260,57 @@ describe('AI runtime configuration', () => {
     ]);
     expect(authHeaders).toEqual(['Bearer sk-custom-endpoint-key']);
   });
+
+  it('resolves active AI model scope with normalized custom_base_url and ignores credential-only rotations', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('./crypto');
+    const { getConfiguredAiModelScope } = await import('./runtime');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare('DELETE FROM provider_configs').run();
+    expect(getConfiguredAiModelScope()).toEqual({
+      providerId: '',
+      modelId: '',
+      customBaseUrl: '',
+    });
+
+    const firstCreds = encrypt(JSON.stringify({ OPENAI_API_KEY: 'sk-first' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'cfg-scope',
+      '  openrouter ',
+      ' deepseek/deepseek-chat  ',
+      firstCreds.encrypted,
+      firstCreds.nonce,
+      ' https://gateway.example/v1/// ',
+      now,
+      now,
+    );
+
+    const initialScope = getConfiguredAiModelScope();
+    expect(initialScope).toEqual({
+      providerId: 'openrouter',
+      modelId: 'deepseek/deepseek-chat',
+      customBaseUrl: 'https://gateway.example/v1',
+    });
+
+    const rotatedCreds = encrypt(
+      JSON.stringify({ OPENAI_API_KEY: 'sk-rotated' }),
+    );
+    db.prepare(
+      'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, updated_at = ? WHERE id = ?',
+    ).run(rotatedCreds.encrypted, rotatedCreds.nonce, now + 1000, 'cfg-scope');
+    expect(getConfiguredAiModelScope()).toEqual(initialScope);
+
+    db.prepare(
+      "INSERT INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+    ).run(now + 2000);
+    expect(getConfiguredAiModelScope()).toEqual({
+      providerId: '',
+      modelId: '',
+      customBaseUrl: '',
+    });
+  });
 });

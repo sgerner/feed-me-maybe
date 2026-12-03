@@ -76,3 +76,21 @@ export async function getConfiguredAiClient() {
     supportsTemperature: modelInfo?.temperature !== false,
   });
 }
+
+export type AiModelScope = {
+  providerId: string;
+  modelId: string;
+  customBaseUrl: string;
+};
+
+export function getConfiguredAiModelScope(): AiModelScope {
+  const config = getProviderConfig();
+  if (!config) {
+    return { providerId: '', modelId: '', customBaseUrl: '' };
+  }
+  return {
+    providerId: config.provider_id.trim(),
+    modelId: config.model_id.trim(),
+    customBaseUrl: (config.custom_base_url ?? '').trim().replace(/\/+$/, ''),
+  };
+}

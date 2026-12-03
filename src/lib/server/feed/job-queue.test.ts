@@ -3099,10 +3099,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema stays at the latest migration version (14) with zero job-table DDL changes
+    // Schema stays at the latest migration version (22) with zero job-table DDL changes
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(14);
+    ).toBe(22);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(

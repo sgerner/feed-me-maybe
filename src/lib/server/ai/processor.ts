@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
-import { getConfiguredAiClient, isAiProcessingConfigured } from './runtime';
+import {
+  getConfiguredAiClient,
+  getConfiguredAiModelScope,
+  isAiProcessingConfigured,
+} from './runtime';
 import type { ArticleScore } from './types';
 import {
   hasArticleAnalysisText,
@@ -118,13 +122,6 @@ export type AiCacheModelScope = {
   customBaseUrl?: string | null;
 };
 
-export type ActiveAiAnalysisScope = {
-  providerId: string;
-  modelId: string;
-  customBaseUrl: string;
-  revision: number;
-};
-
 function normalizeScopeBaseUrl(value: string | null | undefined): string {
   return (value ?? '').trim().replace(/\/+$/, '');
 }
@@ -141,56 +138,15 @@ function normalizeCacheModelScope(scope?: AiCacheModelScope): {
   };
 }
 
-export function getActiveAiAnalysisScope(db = getDb()): ActiveAiAnalysisScope {
-  const revisionRow = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'ai_config_revision'")
-    .get() as { value: string | null } | undefined;
-  const parsedRevision = Number(revisionRow?.value || 0);
-  const revision =
-    Number.isSafeInteger(parsedRevision) && parsedRevision >= 0
-      ? parsedRevision
-      : 0;
-
-  const setting = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'ai_enabled'")
-    .get() as { value: string } | undefined;
-  if (setting?.value === 'false') {
-    return { providerId: '', modelId: '', customBaseUrl: '', revision };
-  }
-
-  const config = db
-    .prepare(
-      `SELECT provider_id, model_id, custom_base_url
-       FROM provider_configs
-       WHERE enabled = 1
-       ORDER BY updated_at DESC, id DESC
-       LIMIT 1`,
-    )
-    .get() as
-    | {
-        provider_id: string;
-        model_id: string;
-        custom_base_url: string | null;
-      }
-    | undefined;
-
-  return {
-    providerId: config?.provider_id.trim() ?? '',
-    modelId: config?.model_id.trim() ?? '',
-    customBaseUrl: normalizeScopeBaseUrl(config?.custom_base_url),
-    revision,
-  };
-}
-
-function isSameAiAnalysisScope(
-  left: ActiveAiAnalysisScope,
-  right: ActiveAiAnalysisScope,
-): boolean {
-  return (
-    left.revision === right.revision &&
-    left.providerId === right.providerId &&
-    left.modelId === right.modelId &&
-    left.customBaseUrl === right.customBaseUrl
+function readConfiguredModelScope(): {
+  providerId: string;
+  modelId: string;
+  customBaseUrl: string;
+} {
+  return normalizeCacheModelScope(
+    typeof getConfiguredAiModelScope === 'function'
+      ? getConfiguredAiModelScope()
+      : undefined,
   );
 }
 
@@ -437,7 +393,7 @@ export async function processArticle(
   const db = getDb();
 
   if (!isAiProcessingConfigured()) return;
-  const startedScope = getActiveAiAnalysisScope(db);
+  const modelScope = readConfiguredModelScope();
 
   const selectArticle = db.prepare(
     `
@@ -459,7 +415,7 @@ export async function processArticle(
       articleId,
       'skipped',
       'Article does not contain readable text',
-      startedScope,
+      modelScope,
     );
     return;
   }
@@ -469,7 +425,7 @@ export async function processArticle(
   let usage: Record<string, number> | undefined;
   let cached = false;
 
-  const reusable = findReusableAnalysis(articleId, article, startedScope);
+  const reusable = findReusableAnalysis(articleId, article, modelScope);
   if (reusable && hasMeaningfulAnalysis(reusable)) {
     analysis = reusable;
     cached = true;
@@ -477,21 +433,12 @@ export async function processArticle(
     try {
       const client = await getConfiguredAiClient();
       if (!client) {
-        if (
-          !isAiProcessingConfigured() ||
-          !isSameAiAnalysisScope(startedScope, getActiveAiAnalysisScope(db))
-        ) {
-          return;
-        }
         markAnalysisFailed(
           articleId,
           'skipped',
           'AI provider configuration is incomplete',
-          startedScope,
+          modelScope,
         );
-        return;
-      }
-      if (!isSameAiAnalysisScope(startedScope, getActiveAiAnalysisScope(db))) {
         return;
       }
       const input = {
@@ -514,14 +461,8 @@ export async function processArticle(
         analysis = await client.analyzeArticle(input);
       }
     } catch (error) {
-      if (
-        !isAiProcessingConfigured() ||
-        !isSameAiAnalysisScope(startedScope, getActiveAiAnalysisScope(db))
-      ) {
-        return;
-      }
       const message = truncateError(error);
-      markAnalysisFailed(articleId, 'failed', message, startedScope);
+      markAnalysisFailed(articleId, 'failed', message, modelScope);
       throw new Error(`AI analysis failed for ${articleId}: ${message}`, {
         cause: error,
       });
@@ -529,14 +470,8 @@ export async function processArticle(
   }
 
   if (!hasMeaningfulAnalysis(analysis)) {
-    if (
-      !isAiProcessingConfigured() ||
-      !isSameAiAnalysisScope(startedScope, getActiveAiAnalysisScope(db))
-    ) {
-      return;
-    }
     const message = 'AI provider returned no usable article analysis';
-    markAnalysisFailed(articleId, 'failed', message, startedScope);
+    markAnalysisFailed(articleId, 'failed', message, modelScope);
     throw new Error(`AI analysis failed for ${articleId}: ${message}`);
   }
 
@@ -554,12 +489,7 @@ export async function processArticle(
 
   const committed = db
     .transaction(() => {
-      if (
-        !isAiProcessingConfigured() ||
-        !isSameAiAnalysisScope(startedScope, getActiveAiAnalysisScope(db))
-      ) {
-        return false;
-      }
+      if (!isAiProcessingConfigured()) return false;
       const current = selectArticle.get(articleId) as
         ArticleAnalysisRow | undefined;
       if (!current || shouldSkipArticleAnalysis(current)) return false;
@@ -596,9 +526,9 @@ export async function processArticle(
           likelyInterest,
           signalsJson,
           explanation,
-          startedScope.providerId,
-          startedScope.modelId,
-          startedScope.customBaseUrl,
+          modelScope.providerId,
+          modelScope.modelId,
+          modelScope.customBaseUrl,
           now,
           articleId,
         );
@@ -625,9 +555,9 @@ export async function processArticle(
           likelyInterest,
           signalsJson,
           explanation,
-          startedScope.providerId,
-          startedScope.modelId,
-          startedScope.customBaseUrl,
+          modelScope.providerId,
+          modelScope.modelId,
+          modelScope.customBaseUrl,
           now,
           now,
         );
