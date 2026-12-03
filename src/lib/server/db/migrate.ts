@@ -753,7 +753,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 14,
+    version: 162,
     name: 'feed_remove_selector_rules',
     apply: (db) => {
       ensureColumn(db, 'feeds', 'remove_selector', "TEXT DEFAULT ''");

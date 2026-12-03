@@ -72,6 +72,8 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
 
     expect(body).toContain('Feed URL');
     expect(body).toContain('Preview feed');
+    expect(body).toContain('Full-text &amp; extraction options');
+    expect(body).not.toContain('modal-feed-extraction-options');
     expect(body).toContain('Add another feed after subscribing');
   });
 
@@ -192,9 +194,13 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
     const results = await eslint.lintFiles([
       'src/lib/feed-preview.ts',
       'src/lib/server/feed-preview.ts',
+      'src/lib/server/opml.ts',
       'src/routes/api/feeds/preview/+server.ts',
       'src/routes/api/feeds/+server.ts',
+      'src/routes/api/feeds/[id]/+server.ts',
+      'src/routes/api/feeds/[id]/preview-selector/+server.ts',
       'src/lib/components/FeedSubscriptionForm.svelte',
+      'src/routes/feeds/[id]/+page.svelte',
       'src/routes/onboarding/+page.svelte',
       'src/routes/+layout.svelte',
     ]);

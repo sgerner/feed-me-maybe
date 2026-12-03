@@ -278,38 +278,35 @@ export function parseMinifluxRemoveSelector(
   while (i < n) {
     const ch = rewriteRules[i];
     if (ch === '"' || ch === "'") {
-      // Skip unrelated quoted string outside remove(...)
       const quote = ch;
-      i++;
+      i += 1;
       while (i < n && rewriteRules[i] !== quote) {
-        if (rewriteRules[i] === '\\') i++;
-        i++;
+        if (rewriteRules[i] === '\\') i += 1;
+        i += 1;
       }
-      i++;
+      i += 1;
       continue;
     }
 
-    const match = rewriteRules
-      .slice(i)
-      .match(/^(?<![A-Za-z0-9_-])remove\s*\(/i);
+    const match = /^remove\s*\(/i.exec(rewriteRules.slice(i));
     const prevChar = i > 0 ? rewriteRules[i - 1] : '';
     if (match && !/[A-Za-z0-9_-]/.test(prevChar)) {
       let j = i + match[0].length;
-      while (j < n && /\s/.test(rewriteRules[j])) j++;
+      while (j < n && /\s/.test(rewriteRules[j])) j += 1;
       if (j < n && (rewriteRules[j] === '"' || rewriteRules[j] === "'")) {
         const quote = rewriteRules[j];
-        j++;
+        j += 1;
         let arg = '';
         while (j < n && rewriteRules[j] !== quote) {
           if (rewriteRules[j] === '\\' && j + 1 < n) {
-            j++;
+            j += 1;
           }
           arg += rewriteRules[j];
-          j++;
+          j += 1;
         }
         if (j < n && rewriteRules[j] === quote) {
-          j++;
-          while (j < n && /\s/.test(rewriteRules[j])) j++;
+          j += 1;
+          while (j < n && /\s/.test(rewriteRules[j])) j += 1;
           if (j < n && rewriteRules[j] === ')') {
             const validated = validateCssSelector(arg);
             if (validated.valid && validated.normalized) {
@@ -323,13 +320,13 @@ export function parseMinifluxRemoveSelector(
         let depth = 1;
         let arg = '';
         while (j < n && depth > 0) {
-          if (rewriteRules[j] === '(') depth++;
+          if (rewriteRules[j] === '(') depth += 1;
           else if (rewriteRules[j] === ')') {
-            depth--;
+            depth -= 1;
             if (depth === 0) break;
           }
           arg += rewriteRules[j];
-          j++;
+          j += 1;
         }
         if (depth === 0) {
           const validated = validateCssSelector(arg);
@@ -342,7 +339,7 @@ export function parseMinifluxRemoveSelector(
       }
     }
 
-    i++;
+    i += 1;
   }
 
   if (selectors.length === 0) return '';

@@ -3276,10 +3276,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema includes migration version 14 (feed_remove_selector_rules)
+    // Schema includes migration version 162 (feed_remove_selector_rules)
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(14);
+    ).toBe(162);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(

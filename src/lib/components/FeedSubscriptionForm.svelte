@@ -3,6 +3,7 @@
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
+  import { createFocusGuard } from '#lib/utils/focus.ts';
   import {
     formatDisplaySiteUrl,
     formatPreviewPostDate,
@@ -90,6 +91,8 @@
   let addAnother = $state(false);
   let sessionAddedCount = $state(0);
   let urlInputEl = $state<HTMLInputElement | null>(null);
+  let cssSelectorInputEl = $state<HTMLInputElement | null>(null);
+  let removeSelectorInputEl = $state<HTMLInputElement | null>(null);
   let previewContainerEl = $state<HTMLElement | null>(null);
 
   const isPreviewing = $derived(candidates.length > 0);
@@ -206,6 +209,12 @@
     }
     feedUrl = '';
     feedTitle = '';
+    fetchFullText = false;
+    cssSelector = '';
+    removeSelector = '';
+    advancedOpen = false;
+    cssSelectorInvalid = false;
+    removeSelectorInvalid = false;
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
@@ -216,6 +225,7 @@
   }
 
   async function requestFeedPreview(targetUrl: string) {
+    const focusGuard = createFocusGuard();
     setBusy(true);
     feedError = '';
     feedUrlInvalid = false;
@@ -244,6 +254,9 @@
       if (!response.ok) {
         feedError = payload?.error || 'Failed to preview feed';
         feedUrlInvalid = payload?.field === 'url';
+        setBusy(false);
+        await tick();
+        focusGuard.retain(() => urlInputEl);
         return;
       }
 
@@ -253,6 +266,9 @@
       if (previewCandidates.length === 0) {
         feedError = 'No readable feeds were found at this URL';
         feedUrlInvalid = true;
+        setBusy(false);
+        await tick();
+        focusGuard.retain(() => urlInputEl);
         return;
       }
 
@@ -273,6 +289,9 @@
     } catch {
       feedError =
         'Failed to preview feed. Check your connection and try again.';
+      setBusy(false);
+      await tick();
+      focusGuard.retain(() => urlInputEl);
     } finally {
       if (loading) setBusy(false);
     }
@@ -288,6 +307,7 @@
         : [];
     if (targetUrls.length === 0) return;
 
+    const focusGuard = createFocusGuard();
     setBusy(true);
     feedError = '';
     feedUrlInvalid = false;
@@ -339,6 +359,15 @@
         if (cssSelectorInvalid || removeSelectorInvalid) {
           advancedOpen = true;
         }
+        setBusy(false);
+        await tick();
+        if (cssSelectorInvalid) {
+          cssSelectorInputEl?.focus();
+        } else if (removeSelectorInvalid) {
+          removeSelectorInputEl?.focus();
+        } else {
+          focusGuard.retain(() => urlInputEl);
+        }
         return;
       }
 
@@ -375,6 +404,9 @@
       }
     } catch {
       feedError = 'Failed to add feed. Check your connection and try again.';
+      setBusy(false);
+      await tick();
+      focusGuard.retain(() => urlInputEl);
     } finally {
       if (loading) setBusy(false);
     }
@@ -741,7 +773,9 @@
       type="button"
       class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-sm font-medium text-surface-200 transition hover:text-surface-100"
       aria-expanded={advancedOpen}
-      aria-controls="{idPrefix}-extraction-options"
+      aria-controls={advancedOpen
+        ? `${idPrefix}-extraction-options`
+        : undefined}
       onclick={() => {
         advancedOpen = !advancedOpen;
       }}
@@ -805,6 +839,7 @@
             <span class="font-normal text-surface-300">(optional)</span>
           </span>
           <input
+            bind:this={cssSelectorInputEl}
             id="{idPrefix}-css-selector"
             name="cssSelector"
             type="text"
@@ -830,6 +865,7 @@
             <span class="font-normal text-surface-300">(optional)</span>
           </span>
           <input
+            bind:this={removeSelectorInputEl}
             id="{idPrefix}-remove-selector"
             name="removeSelector"
             type="text"

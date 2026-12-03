@@ -307,7 +307,9 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+      expect(versions).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 162,
+      ]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -324,6 +326,40 @@ describe('Database initialization', () => {
           .pluck()
           .all(),
       ).toEqual(versions);
+
+      // Verify migration 162 applies cleanly when upgrading from released v13 or alongside sibling migrations
+      db.prepare('DELETE FROM schema_migrations WHERE version = 162').run();
+      db.prepare(
+        'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (14, ?, ?), (15, ?, ?), (16, ?, ?), (172, ?, ?), (222, ?, ?)',
+      ).run(
+        'sibling_v14',
+        now,
+        'sibling_v15',
+        now,
+        'sibling_v16',
+        now,
+        'sibling_v172',
+        now,
+        'sibling_v222',
+        now,
+      );
+      initializeDatabase();
+      expect(
+        db
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 162, 172, 222,
+      ]);
+      expect(db.pragma('table_info(feeds)')).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: 'remove_selector' }),
+        ]),
+      );
+      db.exec(
+        'DELETE FROM schema_migrations WHERE version IN (14, 15, 16, 172, 222)',
+      );
 
       // Live DB stays in WAL mode with header bytes 2, 2.
       expect(db.pragma('journal_mode', { simple: true })).toBe('wal');

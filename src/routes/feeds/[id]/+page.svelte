@@ -7,11 +7,14 @@
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { syncFeed } from '#lib/feeds.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
+  import { tick } from 'svelte';
   import { fly, fade } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { reconcileCachedFeed } from '#lib/offline/index.ts';
+  import { createFocusGuard } from '#lib/utils/focus.ts';
+  import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
 
   type FeedArticle = {
     id: string;
@@ -123,6 +126,11 @@
   let previewError = $state('');
   let previewResult = $state<SelectorPreviewResponse | null>(null);
   let showPreviewHtmlSource = $state(false);
+  let previewTriggerEl = $state<HTMLButtonElement | null>(null);
+  let previewDrawerEl = $state<HTMLElement | null>(null);
+  let previewPreviouslyFocused: HTMLElement | null = null;
+  let reloadButtonEl = $state<HTMLButtonElement | null>(null);
+  let saveButtonEl = $state<HTMLButtonElement | null>(null);
 
   let syncing = $state(false);
 
@@ -249,6 +257,7 @@
   }
 
   async function saveSettings() {
+    const focusGuard = createFocusGuard();
     saving = true;
     saveSuccess = false;
     saveError = '';
@@ -323,7 +332,11 @@
             openMode: openMode || null,
           },
         ).catch(() => undefined);
-        await refreshAll();
+        try {
+          await refreshAll();
+        } catch {
+          // Preserve successful save state if post-save UI refresh fails
+        }
         setTimeout(() => {
           saveSuccess = false;
         }, 2000);
@@ -336,11 +349,16 @@
         error instanceof Error ? error.message : 'Failed to save settings';
     } finally {
       saving = false;
+      await tick();
+      if (!showPreviewDrawer) {
+        focusGuard.retain(() => saveButtonEl);
+      }
     }
   }
 
   async function reloadUnreadArticles() {
     if (reloadingArticles || saving) return;
+    const focusGuard = createFocusGuard(() => reloadButtonEl);
     reloadingArticles = true;
     saveError = '';
     try {
@@ -375,7 +393,11 @@
           : 'No unread unsaved articles to reload',
         queued > 0 ? 'success' : 'info',
       );
-      await refreshAll();
+      try {
+        await refreshAll();
+      } catch {
+        // Preserve successful reload state if UI refresh fails
+      }
     } catch (error) {
       saveError =
         error instanceof Error
@@ -383,6 +405,8 @@
           : 'Failed to reload unread articles';
     } finally {
       reloadingArticles = false;
+      await tick();
+      focusGuard.restore(() => reloadButtonEl);
     }
   }
 
@@ -426,6 +450,10 @@
   }
 
   function openPreviewDrawer() {
+    previewPreviouslyFocused =
+      (typeof document !== 'undefined'
+        ? (document.activeElement as HTMLElement | null)
+        : null) ?? previewTriggerEl;
     showPreviewDrawer = true;
     void runSelectorPreview();
   }
@@ -434,12 +462,19 @@
     showPreviewDrawer = false;
   }
 
-  function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.key === 'Escape' && showPreviewDrawer) {
-      event.preventDefault();
-      closePreviewDrawer();
-    }
-  }
+  $effect(() => {
+    if (!showPreviewDrawer) return;
+    const opener = previewPreviouslyFocused;
+    previewPreviouslyFocused = null;
+    return attachFocusTrap({
+      container: () => previewDrawerEl,
+      initialFocus: 'first',
+      initialFocusTiming: 'tick',
+      previouslyFocused: opener,
+      fallbackFocus: () => previewTriggerEl,
+      onEscape: closePreviewDrawer,
+    });
+  });
 
   async function deleteFeed() {
     if (
@@ -506,8 +541,6 @@
     }
   }
 </script>
-
-<svelte:window onkeydown={handleWindowKeydown} />
 
 <svelte:head>
   <title>{feed.title || 'Feed'} · Feed Me Maybe</title>
@@ -884,6 +917,7 @@
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <button
+              bind:this={previewTriggerEl}
               type="button"
               class="btn preset-filled-surface-200-800"
               onclick={openPreviewDrawer}
@@ -896,6 +930,7 @@
                 : 'Preview Selectors'}
             </button>
             <button
+              bind:this={reloadButtonEl}
               type="button"
               class="btn preset-tonal"
               onclick={reloadUnreadArticles}
@@ -910,6 +945,7 @@
       <div class="mt-6 flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-4">
           <button
+            bind:this={saveButtonEl}
             class="btn preset-filled-primary-500"
             onclick={saveSettings}
             disabled={saving}
@@ -1024,11 +1060,13 @@
     }}
   >
     <div
+      bind:this={previewDrawerEl}
       class="flex h-full w-full max-w-2xl flex-col overflow-hidden border-l shadow-2xl"
       style="background: var(--color-surface-950, #0d1117); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent);"
       role="dialog"
       aria-modal="true"
       aria-labelledby="selector-preview-drawer-title"
+      tabindex="-1"
       in:fly={{ x: 28, duration: 180 }}
     >
       <div
