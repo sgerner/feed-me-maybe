@@ -303,7 +303,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
         useProxy: Boolean(article.feed_use_proxy),
       };
       const archived = await archiveModule.fetchArchivedArticle(
-        String(article.external_url || article.url || ''),
+        String(article.external_url || '').trim() || String(article.url || ''),
         String(article.title || 'Archived Article'),
         article.feed_use_proxy ? getConfiguredProxyBaseUrl() : undefined,
         ...(cssSelector ? [cssSelector] : []),
