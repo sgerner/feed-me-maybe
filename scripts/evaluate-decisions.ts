@@ -10,8 +10,8 @@
  */
 
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   buildDecisionInputVariants,
@@ -20,22 +20,42 @@ import {
   type DecisionState,
 } from '../src/lib/server/ai/decision-input.ts';
 import { buildRankingPreferenceInput } from '../src/lib/server/ai/preference-input.ts';
-import { retryAtFromHeader } from '../src/lib/server/ai/provider-error.ts';
-import { redactSecrets } from '../src/lib/server/ai/redact.ts';
+import {
+  appendJsonl,
+  type BackoffCliFlags,
+  type BackoffOptions,
+  completedCallKeys,
+  computeRateLimitDelayMs,
+  consumeBackoffFlag,
+  createFailureTracker,
+  type EvaluationErrorRecord,
+  FORMAT_VERSION,
+  formatCliError,
+  formatEvaluationError,
+  isObject,
+  JEV_ENDPOINT,
+  JEV_MODEL,
+  jsonBytes,
+  type JsonRecord,
+  type Label,
+  type ParsedCohortRow,
+  parseRetryAfterMs,
+  postSystemOne,
+  type Provider,
+  readCohortFile,
+  readJsonl,
+  readProviderKeys,
+  resolveBackoffSettings,
+  responseUsageTokens,
+  type RetryMeta,
+  sha256,
+  SUBQ_ENDPOINT,
+  SUBQ_MODEL,
+  toBackoffOptions,
+} from './evaluation-common.ts';
 
-const JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
-const JEV_MODEL = 'jev-latest';
-const SUBQ_ENDPOINT = 'https://api.subq.ai/v1/systemone';
-const SUBQ_MODEL = 'subq-snap-preview';
-const FORMAT_VERSION = 1;
-const REQUEST_TIMEOUT_MS = 30_000;
-const DEFAULT_BACKOFF_BASE_MS = 1_000;
-const DEFAULT_BACKOFF_MAX_MS = 60_000;
-const DEFAULT_MAX_429_RETRIES = 3;
-const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3;
+export { type BackoffOptions, computeRateLimitDelayMs, parseRetryAfterMs };
 
-type Label = 0 | 1 | null;
-type Provider = 'jev' | 'subq';
 type VariantName = 'full' | 'compact' | 'minimal';
 type QuestionSet = 'would_open' | 'narrow_multiquestion';
 type Baseline = {
@@ -44,12 +64,7 @@ type Baseline = {
   aiComposite: number | null;
   storedCombinedScore: number | null;
 };
-type CohortRow = {
-  id: string;
-  label: Label;
-  state: DecisionState;
-  baseline: Baseline;
-};
+type CohortRow = ParsedCohortRow<Baseline, DecisionState>;
 type Cohort = { provenance: unknown; rows: CohortRow[] };
 type Config = {
   provider: Provider;
@@ -81,21 +96,7 @@ type CallRecord = {
   variantJsonBytes: Record<VariantName, number>;
   usageTokens: Record<string, number> | null;
   scores: Record<string, number | null>;
-  error?: { name: string; message: string };
-};
-type JsonRecord = Record<string, unknown>;
-export type BackoffOptions = {
-  baseMs?: number;
-  maxMs?: number;
-  maxRetries?: number;
-  maxConsecutiveFailures?: number;
-  fetchImpl?: typeof fetch;
-  sleepImpl?: (ms: number) => Promise<void>;
-  nowImpl?: () => number;
-};
-type RetryMeta = {
-  retryAtMs?: number;
-  httpStatus?: number;
+  error?: EvaluationErrorRecord;
 };
 
 const QUESTION_SETS = {
@@ -161,10 +162,6 @@ const CONFIGS: Config[] = [
   },
 ];
 
-function isObject(value: unknown): value is JsonRecord {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
-
 function numericOrNull(value: unknown, field: string): number | null {
   if (value == null) return null;
   const number = Number(value);
@@ -175,97 +172,38 @@ function numericOrNull(value: unknown, field: string): number | null {
 }
 
 function readCohort(path: string): { cohort: Cohort; hash: string } {
-  const source = readFileSync(path, 'utf8');
-  let value: unknown;
-  try {
-    value = JSON.parse(source);
-  } catch (error) {
-    throw new Error(`Input is not valid JSON: ${errorMessage(error)}`, {
-      cause: error,
-    });
-  }
-  if (!isObject(value) || !Array.isArray(value.rows)) {
-    throw new Error('Input must be an object with provenance and a rows array');
-  }
-
-  const ids = new Set<string>();
-  const rows = value.rows.map((raw, index): CohortRow => {
-    if (!isObject(raw)) throw new Error(`rows[${index}] must be an object`);
-    const id = String(raw.id ?? '').trim();
-    if (!id) throw new Error(`rows[${index}].id must be non-empty`);
-    if (ids.has(id)) throw new Error(`Duplicate row id: ${id}`);
-    ids.add(id);
-    if (raw.label !== null && raw.label !== 0 && raw.label !== 1) {
-      throw new Error(`rows[${index}].label must be 0, 1, or null`);
-    }
-    if (
-      !isObject(raw.state) ||
-      !isObject(raw.state.reader_profile) ||
-      !isObject(raw.state.candidate)
-    ) {
-      throw new Error(
-        `rows[${index}].state must contain reader_profile and candidate objects`,
-      );
-    }
-    if (!isObject(raw.baseline)) {
-      throw new Error(`rows[${index}].baseline must be an object`);
-    }
-    return {
-      id,
-      label: raw.label,
-      state: raw.state as DecisionState,
-      baseline: {
-        jevScore: numericOrNull(
-          raw.baseline.jevScore,
-          `rows[${index}].baseline.jevScore`,
-        ),
-        heuristic: numericOrNull(
-          raw.baseline.heuristic,
-          `rows[${index}].baseline.heuristic`,
-        ),
-        aiComposite: numericOrNull(
-          raw.baseline.aiComposite,
-          `rows[${index}].baseline.aiComposite`,
-        ),
-        storedCombinedScore: numericOrNull(
-          raw.baseline.storedCombinedScore,
-          `rows[${index}].baseline.storedCombinedScore`,
-        ),
+  const { provenance, rows, hash } = readCohortFile<Baseline, DecisionState>(
+    path,
+    {
+      missingRowsMessage:
+        'Input must be an object with provenance and a rows array',
+      parseState: (rawState) => rawState as DecisionState,
+      parseBaseline: (rawBaseline, index) => {
+        if (!isObject(rawBaseline)) {
+          throw new Error(`rows[${index}].baseline must be an object`);
+        }
+        return {
+          jevScore: numericOrNull(
+            rawBaseline.jevScore,
+            `rows[${index}].baseline.jevScore`,
+          ),
+          heuristic: numericOrNull(
+            rawBaseline.heuristic,
+            `rows[${index}].baseline.heuristic`,
+          ),
+          aiComposite: numericOrNull(
+            rawBaseline.aiComposite,
+            `rows[${index}].baseline.aiComposite`,
+          ),
+          storedCombinedScore: numericOrNull(
+            rawBaseline.storedCombinedScore,
+            `rows[${index}].baseline.storedCombinedScore`,
+          ),
+        };
       },
-    };
-  });
-
-  return {
-    cohort: { provenance: value.provenance ?? null, rows },
-    hash: createHash('sha256').update(source).digest('hex'),
-  };
-}
-
-function errorMessage(
-  error: unknown,
-  secrets: Array<string | undefined> = [],
-): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  return redactSecrets(raw, secrets);
-}
-
-function readKeyFromFile(
-  envName: 'JEV_API_KEY_FILE' | 'SUBQ_API_KEY_FILE',
-): string {
-  const path = process.env[envName]?.trim();
-  if (!path)
-    throw new Error(`${envName} must point to a file containing the API key`);
-  const key = readFileSync(path, 'utf8').trim();
-  if (!key) throw new Error(`${envName} points to an empty API key file`);
-  return key;
-}
-
-function sha256(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
-function jsonBytes(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(value), 'utf8');
+    },
+  );
+  return { cohort: { provenance, rows }, hash };
 }
 
 export function makeCallKey(
@@ -317,117 +255,6 @@ const EXPERIMENT_METADATA = {
 } as const;
 export const EXPERIMENT_HASH = sha256(JSON.stringify(EXPERIMENT_METADATA));
 
-function envNonNegativeInt(
-  name: string,
-  fallback: number,
-  minimum = 0,
-): number {
-  const raw = process.env[name]?.trim();
-  if (!raw) return fallback;
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed < minimum) {
-    throw new Error(`${name} must be an integer >= ${minimum}`);
-  }
-  return parsed;
-}
-
-function defaultSleep(ms: number): Promise<void> {
-  return ms <= 0
-    ? Promise.resolve()
-    : new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
-}
-
-export function parseRetryAfterMs(
-  headerValue: string | null,
-  nowMs = Date.now(),
-): number | undefined {
-  const trimmed = headerValue?.trim() ?? null;
-  if (!trimmed) return undefined;
-  if (/^\d+$/.test(trimmed)) {
-    const validated = retryAtFromHeader(trimmed);
-    if (validated === undefined) return undefined;
-    const target = nowMs + Number(trimmed) * 1000;
-    return Number.isSafeInteger(target) && target > 0 ? target : undefined;
-  }
-  return retryAtFromHeader(trimmed);
-}
-
-export function computeRateLimitDelayMs(
-  attempt: number,
-  retryAtMs: number | undefined,
-  nowMs = Date.now(),
-  options: { baseMs?: number; maxMs?: number } = {},
-): number {
-  const maxMs = Math.max(0, options.maxMs ?? DEFAULT_BACKOFF_MAX_MS);
-  const baseMs = Math.max(0, options.baseMs ?? DEFAULT_BACKOFF_BASE_MS);
-  const exponent = Math.max(0, Math.floor(attempt) - 1);
-  const expDelayMs = baseMs * 2 ** exponent;
-  const headerDelayMs =
-    retryAtMs !== undefined ? Math.max(0, retryAtMs - nowMs) : 0;
-  return Math.min(maxMs, Math.max(expDelayMs, headerDelayMs));
-}
-
-function resolveBackoffSettings(
-  cli: { backoffBaseMs?: number | null; maxBackoffMs?: number | null },
-  options: BackoffOptions,
-) {
-  return {
-    baseMs: Math.max(
-      0,
-      options.baseMs ??
-        cli.backoffBaseMs ??
-        envNonNegativeInt('EVAL_BACKOFF_BASE_MS', DEFAULT_BACKOFF_BASE_MS),
-    ),
-    maxMs: Math.max(
-      0,
-      options.maxMs ??
-        cli.maxBackoffMs ??
-        envNonNegativeInt('EVAL_BACKOFF_MAX_MS', DEFAULT_BACKOFF_MAX_MS),
-    ),
-    maxRetries: Math.max(
-      0,
-      options.maxRetries ??
-        envNonNegativeInt('EVAL_MAX_429_RETRIES', DEFAULT_MAX_429_RETRIES),
-    ),
-    maxConsecutiveFailures: Math.max(
-      1,
-      options.maxConsecutiveFailures ??
-        envNonNegativeInt(
-          'EVAL_MAX_CONSECUTIVE_FAILURES',
-          DEFAULT_MAX_CONSECUTIVE_FAILURES,
-          1,
-        ),
-    ),
-    fetchImpl: options.fetchImpl ?? fetch,
-    sleepImpl: options.sleepImpl ?? defaultSleep,
-    nowImpl: options.nowImpl ?? Date.now,
-  };
-}
-
-function readJsonl(path: string): JsonRecord[] {
-  if (!existsSync(path)) return [];
-  const lines = readFileSync(path, 'utf8').split(/\r?\n/);
-  const records: JsonRecord[] = [];
-  lines.forEach((line, index) => {
-    if (!line.trim()) return;
-    try {
-      const parsed: unknown = JSON.parse(line);
-      if (isObject(parsed)) records.push(parsed);
-    } catch (error) {
-      throw new Error(
-        `Invalid JSONL at ${path}:${index + 1}: ${errorMessage(error)}`,
-        { cause: error },
-      );
-    }
-  });
-  return records;
-}
-
-function appendJsonl(path: string, record: JsonRecord): void {
-  mkdirSync(dirname(resolve(path)), { recursive: true });
-  appendFileSync(path, `${JSON.stringify(record)}\n`, 'utf8');
-}
-
 function questionNames(questionSet: QuestionSet): string[] {
   return Object.keys(QUESTION_SETS[questionSet]);
 }
@@ -456,22 +283,6 @@ function responseScores(
     scores[name] = number;
   }
   return scores;
-}
-
-function responseUsageTokens(data: unknown): Record<string, number> | null {
-  if (!isObject(data) || !isObject(data.usage)) return null;
-  const tokens: Record<string, number> = {};
-  for (const [key, value] of Object.entries(data.usage)) {
-    if (!/token/i.test(key)) continue;
-    if (
-      typeof value !== 'number' &&
-      (typeof value !== 'string' || !value.trim())
-    )
-      continue;
-    const number = Number(value);
-    if (Number.isFinite(number)) tokens[key] = number;
-  }
-  return Object.keys(tokens).length ? tokens : null;
 }
 
 export async function callApi(
@@ -520,57 +331,13 @@ export async function callApi(
   let resolvedModel: string | null = null;
 
   try {
-    let response: Response | null = null;
-    let responseText = '';
-    for (let attempt = 1; attempt <= settings.maxRetries + 1; attempt += 1) {
-      response = await settings.fetchImpl(config.endpoint, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
-      responseText = await response.text();
-      if (response.status === 429) {
-        const nowMs = settings.nowImpl();
-        const retryAtMs = parseRetryAfterMs(
-          response.headers.get('retry-after'),
-          nowMs,
-        );
-        if (retryMeta) {
-          retryMeta.httpStatus = 429;
-          retryMeta.retryAtMs = retryAtMs;
-        }
-        if (attempt <= settings.maxRetries) {
-          const delayMs = computeRateLimitDelayMs(attempt, retryAtMs, nowMs, {
-            baseMs: settings.baseMs,
-            maxMs: settings.maxMs,
-          });
-          await settings.sleepImpl(delayMs);
-          continue;
-        }
-      }
-      break;
-    }
-    if (!response || !response.ok) {
-      const status = response?.status ?? 0;
-      if (retryMeta) retryMeta.httpStatus = status;
-      const detail = redactSecrets(
-        responseText.replace(/\s+/g, ' ').trim().slice(0, 400),
-        [apiKey],
-      );
-      throw new Error(`HTTP ${status}${detail ? `: ${detail}` : ''}`);
-    }
-    let data: unknown;
-    try {
-      data = JSON.parse(responseText);
-    } catch {
-      throw new Error(
-        'API returned a successful response that was not valid JSON',
-      );
-    }
+    const { data } = await postSystemOne({
+      endpoint: config.endpoint,
+      apiKey,
+      body,
+      settings,
+      retryMeta,
+    });
     usageTokens = responseUsageTokens(data);
     resolvedModel =
       isObject(data) && typeof data.model === 'string' ? data.model : null;
@@ -590,32 +357,9 @@ export async function callApi(
       latencyMs: Date.now() - startedAt,
       usageTokens,
       scores: Object.fromEntries(names.map((name) => [name, null])),
-      error: {
-        name: error instanceof Error ? error.name : 'Error',
-        message: errorMessage(error, [apiKey])
-          .replace(/\s+/g, ' ')
-          .slice(0, 500),
-      },
+      error: formatEvaluationError(error, [apiKey]),
     };
   }
-}
-
-function countExistingSuccesses(
-  records: JsonRecord[],
-  cohortHash: string,
-): Set<string> {
-  return new Set(
-    records
-      .filter(
-        (record) =>
-          record.recordType === 'call' &&
-          record.cohortHash === cohortHash &&
-          record.experimentHash === EXPERIMENT_HASH &&
-          record.status === 'ok' &&
-          typeof record.callKey === 'string',
-      )
-      .map((record) => String(record.callKey)),
-  );
 }
 
 function finiteScore(value: unknown): number | null {
@@ -1004,11 +748,16 @@ function parseArgs(args: string[]) {
   const positionals: string[] = [];
   let limit: number | null = null;
   let selectedVariants: VariantName[] | null = null;
-  let backoffBaseMs: number | null = null;
-  let maxBackoffMs: number | null = null;
+  const backoffFlags: BackoffCliFlags = {
+    backoffBaseMs: null,
+    maxBackoffMs: null,
+  };
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
-    if (arg === '--limit') {
+    const nextIndex = consumeBackoffFlag(args, index, backoffFlags);
+    if (nextIndex !== null) {
+      index = nextIndex;
+    } else if (arg === '--limit') {
       const value = Number(args[++index]);
       if (!Number.isInteger(value) || value < 1)
         throw new Error('--limit must be a positive integer');
@@ -1023,16 +772,6 @@ function parseArgs(args: string[]) {
           '--variants must be a comma-separated list of full,compact,minimal',
         );
       selectedVariants = values as VariantName[];
-    } else if (arg === '--backoff-base-ms') {
-      const value = Number(args[++index]);
-      if (!Number.isInteger(value) || value < 0)
-        throw new Error('--backoff-base-ms must be a non-negative integer');
-      backoffBaseMs = value;
-    } else if (arg === '--max-backoff-ms') {
-      const value = Number(args[++index]);
-      if (!Number.isInteger(value) || value < 0)
-        throw new Error('--max-backoff-ms must be a non-negative integer');
-      maxBackoffMs = value;
     } else if (arg.startsWith('--')) {
       throw new Error(`Unknown option: ${arg}`);
     } else {
@@ -1047,8 +786,8 @@ function parseArgs(args: string[]) {
     outputPath: positionals[1],
     limit,
     selectedVariants,
-    backoffBaseMs,
-    maxBackoffMs,
+    backoffBaseMs: backoffFlags.backoffBaseMs,
+    maxBackoffMs: backoffFlags.maxBackoffMs,
   };
 }
 
@@ -1105,25 +844,19 @@ export async function run(
   }
 
   const settings = resolveBackoffSettings(parsed, options);
-  const effectiveOptions: BackoffOptions = {
-    baseMs: settings.baseMs,
-    maxMs: settings.maxMs,
-    maxRetries: settings.maxRetries,
-    maxConsecutiveFailures: settings.maxConsecutiveFailures,
-    fetchImpl: settings.fetchImpl,
-    sleepImpl: settings.sleepImpl,
-    nowImpl: settings.nowImpl,
-  };
+  const effectiveOptions = toBackoffOptions(settings);
   const inputPath = resolve(parsed.inputPath);
   const outputPath = resolve(parsed.outputPath);
   const { cohort, hash: cohortHash } = readCohort(inputPath);
   const rows = parsed.limit ? cohort.rows.slice(0, parsed.limit) : cohort.rows;
-  const keys = {
-    jev: readKeyFromFile('JEV_API_KEY_FILE'),
-    subq: readKeyFromFile('SUBQ_API_KEY_FILE'),
-  };
+  const keys = readProviderKeys();
   const existing = readJsonl(outputPath);
-  const completed = countExistingSuccesses(existing, cohortHash);
+  const completed = completedCallKeys(
+    existing,
+    'call',
+    cohortHash,
+    EXPERIMENT_HASH,
+  );
   const variants = new Map(
     rows.map((row) => [row.id, buildProductionVariants(row.state)]),
   );
@@ -1142,12 +875,7 @@ export async function run(
     provenance: cohort.provenance,
   });
 
-  let failedThisRun = 0;
-  const consecutiveFailures: Record<Provider, number> = {
-    jev: 0,
-    subq: 0,
-  };
-  const providerCooldownUntil: Partial<Record<Provider, number>> = {};
+  const failureTracker = createFailureTracker(settings, 'API');
   let fatalApiError: string | null = null;
   rowsLoop: for (const row of rows) {
     const built = variants.get(row.id)!;
@@ -1159,14 +887,7 @@ export async function run(
         continue;
       const callKey = makeCallKey(cohortHash, row.id, config);
       if (completed.has(callKey)) continue;
-      const cooldownUntil = providerCooldownUntil[config.provider];
-      if (cooldownUntil !== undefined) {
-        delete providerCooldownUntil[config.provider];
-        const remainingMs = cooldownUntil - settings.nowImpl();
-        if (remainingMs > 0) {
-          await settings.sleepImpl(Math.min(settings.maxMs, remainingMs));
-        }
-      }
+      await failureTracker.waitForCooldown(config.provider);
       const retryMeta: RetryMeta = {};
       const record = await callApi(
         row,
@@ -1179,44 +900,20 @@ export async function run(
         retryMeta,
       );
       appendJsonl(outputPath, record as unknown as JsonRecord);
-      if (record.status === 'ok') {
-        completed.add(callKey);
-        consecutiveFailures[config.provider] = 0;
-        delete providerCooldownUntil[config.provider];
-      } else {
-        failedThisRun += 1;
-        consecutiveFailures[config.provider] += 1;
-        if (retryMeta.httpStatus === 429 && retryMeta.retryAtMs !== undefined) {
-          providerCooldownUntil[config.provider] = retryMeta.retryAtMs;
-        }
-      }
       process.stdout.write(
         `${record.status.toUpperCase()} ${record.provider}/${record.variant}/${record.questionSet} row=${record.rowId} ${record.latencyMs}ms ${record.serializedBytes} bytes${record.error ? `: ${record.error.message}` : ''}\n`,
       );
-      const statusMatch = record.error?.message.match(/^HTTP (\d{3})\b/);
-      const httpStatus =
-        retryMeta.httpStatus ?? (statusMatch ? Number(statusMatch[1]) : null);
-      if (
-        httpStatus !== null &&
-        httpStatus >= 400 &&
-        httpStatus < 500 &&
-        httpStatus !== 408 &&
-        httpStatus !== 425 &&
-        httpStatus !== 429
-      ) {
-        fatalApiError = `${record.provider} returned HTTP ${httpStatus}; stopped before making further calls`;
-        break rowsLoop;
+      if (record.status === 'ok') {
+        completed.add(callKey);
+        failureTracker.recordSuccess(config.provider);
+        continue;
       }
-      if (
-        consecutiveFailures[config.provider] >= settings.maxConsecutiveFailures
-      ) {
-        const countLabel =
-          settings.maxConsecutiveFailures === 3
-            ? 'Three'
-            : String(settings.maxConsecutiveFailures);
-        fatalApiError = `${countLabel} consecutive ${record.provider} API calls failed; stopped before making further calls`;
-        break rowsLoop;
-      }
+      fatalApiError = failureTracker.recordFailure(
+        config.provider,
+        record.error?.status,
+        retryMeta,
+      );
+      if (fatalApiError) break rowsLoop;
     }
   }
 
@@ -1225,9 +922,9 @@ export async function run(
     `${JSON.stringify(summarize(allRecords, cohortHash, cohort.provenance), null, 2)}\n`,
   );
   if (fatalApiError) throw new Error(fatalApiError);
-  if (failedThisRun > 0) {
+  if (failureTracker.failures > 0) {
     throw new Error(
-      `${failedThisRun} API call(s) failed and were recorded; fix the cause and rerun to resume`,
+      `${failureTracker.failures} API call(s) failed and were recorded; fix the cause and rerun to resume`,
     );
   }
 }
@@ -1238,7 +935,7 @@ const isMainModule =
 
 if (isMainModule) {
   run(process.argv.slice(2)).catch((error) => {
-    process.stderr.write(`evaluate-decisions: ${errorMessage(error)}\n`);
+    process.stderr.write(`evaluate-decisions: ${formatCliError(error)}\n`);
     process.exitCode = 1;
   });
 }
