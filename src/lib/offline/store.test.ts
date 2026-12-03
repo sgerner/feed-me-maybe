@@ -342,6 +342,95 @@ describe('offline article cache', () => {
     replaceSpy.mockRestore();
   });
 
+  it('preserves hide_reason across recovery snapshots, partial updates, and cached mutations without bumping DB version', async () => {
+    const { OFFLINE_DB_VERSION } = await import('./types');
+    const { applyMutationToCachedArticle } = await import('./store');
+    expect(OFFLINE_DB_VERSION).toBe(1);
+
+    await refreshOfflineArticleBodies('reader', async () =>
+      Response.json({
+        articles: [
+          {
+            id: 'unread-1',
+            url: 'https://example.com/u1',
+            title: 'Unread 1',
+            read: false,
+            hidden: false,
+            offline_rank_score: 90,
+          },
+        ],
+        savedArticles: [],
+        recoveryArticles: [
+          {
+            id: 'open-1',
+            url: 'https://example.com/open-1',
+            title: 'Opened 1',
+            feed_id: 'feed-open',
+            feed_title: 'Open Feed',
+            read: true,
+            hidden: 1,
+            hide_reason: 'hide_on_open',
+            fetched_at: 200,
+          },
+          {
+            id: 'pref-1',
+            url: 'https://example.com/pref-1',
+            title: 'Auto Hidden 1',
+            feed_id: 'feed-alpha',
+            feed_title: 'Alpha',
+            read: false,
+            hidden: 1,
+            hide_reason: 'preference_model',
+            fetched_at: 100,
+          },
+        ],
+      }),
+    );
+
+    // Partial reader cache update without hide_reason preserves preference_model
+    await cacheArticles('reader', [
+      {
+        id: 'pref-1',
+        url: 'https://example.com/pref-1',
+        title: 'Auto Hidden 1',
+        content: '<p>Upgraded reader body</p>',
+        read: true,
+        saved: false,
+        hidden: true,
+        thumbs_up: false,
+        thumbs_down: false,
+      },
+    ]);
+
+    await applyMutationToCachedArticle('reader', 'pref-1', 'save');
+
+    const cached = await getCachedArticles('reader');
+    const pref = cached.find((item) => item.id === 'pref-1');
+    const opened = cached.find((item) => item.id === 'open-1');
+    expect(pref).toMatchObject({
+      id: 'pref-1',
+      read: true,
+      saved: true,
+      hidden: true,
+      hide_reason: 'preference_model',
+      content: '<p>Upgraded reader body</p>',
+    });
+    expect(opened).toMatchObject({
+      id: 'open-1',
+      hidden: true,
+      hide_reason: 'hide_on_open',
+    });
+
+    await applyMutationToCachedArticle('reader', 'pref-1', 'restore');
+    const afterRestore = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'pref-1',
+    );
+    expect(afterRestore).toMatchObject({
+      hidden: false,
+      hide_reason: null,
+    });
+  });
+
   it('writes only the incoming digest record and deletes evicted keys beyond 8 briefings', async () => {
     vi.useFakeTimers();
     const replaceSpy = vi.spyOn(memory, 'replaceRecords');
@@ -641,7 +730,7 @@ describe('offline article cache', () => {
     ).toBeLessThanOrEqual(300);
   });
 
-  it('deletes private image caches directly on logout and cross-account switches even without a SW controller', async () => {
+  it('deletes private image caches directly on logout and cross-account switches even without an active worker or when caches.keys() fails', async () => {
     const cacheNames = new Set([
       'feed-me-maybe-precache-v2',
       IMMUTABLE_CHUNKS_CACHE_NAME,
@@ -657,9 +746,6 @@ describe('offline article cache', () => {
     });
     vi.stubGlobal('navigator', {
       onLine: true,
-      serviceWorker: {
-        controller: null,
-      },
     });
 
     await cacheArticles('alice', [
@@ -697,13 +783,33 @@ describe('offline article cache', () => {
     expect(cacheNames.has('feed-me-maybe-precache-v2')).toBe(true);
     expect(cacheNames.has(IMMUTABLE_CHUNKS_CACHE_NAME)).toBe(true);
 
-    await clearOfflinePrivateData();
+    // Direct deletion still clears private cache when caches.keys() rejects and clearOfflineStores() fails
+    cacheNames.add('feed-me-maybe-article-images-v1');
+    vi.stubGlobal('caches', {
+      async keys() {
+        throw new Error('keys unavailable');
+      },
+      async delete(name: string) {
+        return cacheNames.delete(name);
+      },
+    });
+    const clearStoresSpy = vi
+      .spyOn(memory, 'clearOfflineStores')
+      .mockRejectedValueOnce(new Error('idb locked'));
+
+    await expect(clearOfflinePrivateData()).rejects.toThrow('idb locked');
+    clearStoresSpy.mockRestore();
+
+    expect(cacheNames.has('feed-me-maybe-article-images-v1')).toBe(false);
+    expect(cacheNames.has('feed-me-maybe-precache-v2')).toBe(true);
+    expect(cacheNames.has(IMMUTABLE_CHUNKS_CACHE_NAME)).toBe(true);
     expect(postMessage).toHaveBeenCalledWith({
       type: 'FEED_ME_MAYBE_CLEAR_PRIVATE_DATA',
     });
   });
 
-  it('prevents in-flight article body refresh or snapshot writes from repopulating stores after logout', async () => {
+  it('prevents sign-out racing an in-flight snapshot write or body refresh from repopulating private stores', async () => {
+    // 1. Sign-out racing an in-flight refreshOfflineArticleBodies fetch (including recoveryArticles)
     let resolveFetch!: (response: Response) => void;
     const delayedFetch = vi.fn(
       () =>
@@ -718,7 +824,6 @@ describe('offline article cache', () => {
       delayedFetch as unknown as typeof fetch,
     );
 
-    // Logout clears private data while /api/offline/articles is still in flight
     await clearOfflinePrivateData();
     expect(memory.meta.size).toBe(0);
 
@@ -740,56 +845,230 @@ describe('offline article cache', () => {
             saved: true,
           },
         ],
+        recoveryArticles: [
+          {
+            id: 'leaked-recovery-1',
+            url: 'https://example.com/leaked-rec-1',
+            title: 'Hidden Recovery Story',
+            hidden: true,
+            hide_reason: 'preference_model',
+          },
+        ],
       }),
     );
 
-    const refreshed = await refreshPromise;
-    expect(refreshed).toBe(false);
+    await expect(refreshPromise).resolves.toBe(false);
     expect(await getCachedArticles('alice')).toEqual([]);
     expect(await getCachedSavedArticles('alice')).toEqual([]);
     expect(memory.meta.size).toBe(0);
 
-    // Also verify a stale-generation cacheOfflineSnapshot with digests is ignored
-    const snapshotPromise = cacheOfflineSnapshot(
-      'alice',
-      {
-        articles: [
-          {
-            id: 'snap-1',
-            url: 'https://example.com/snap-1',
-            title: 'Stale Snapshot Article',
-          },
-        ],
-        digests: [
-          {
-            id: 'digest-1',
-            generatedAt: 5_000,
-            payload: {
-              days: 7,
-              synthesisStatus: 'ai',
-              executiveSummary: 'Private briefing',
-              topStories: [
-                {
-                  headline: 'Secret Story',
-                  takeaway: 'Takeaway',
-                  article: {
-                    id: 'snap-1',
-                    url: 'https://example.com/snap-1',
-                    title: 'Stale Snapshot Article',
-                  },
+    // 2. Sign-out racing an active cacheOfflineSnapshot mid-read before commitArticleChanges
+    await activateOfflineUser('alice');
+    const originalGetAll = memory.getAllRecords.bind(memory);
+    let releaseOutboxRead!: () => void;
+    const outboxReadStarted = new Promise<void>((resolveStarted) => {
+      vi.spyOn(memory, 'getAllRecords').mockImplementation(
+        async (name: string) => {
+          if (name === 'outbox') {
+            resolveStarted();
+            await new Promise<void>((resolve) => {
+              releaseOutboxRead = resolve;
+            });
+          }
+          return originalGetAll(name);
+        },
+      );
+    });
+
+    const midReadSnapshotPromise = cacheOfflineSnapshot('alice', {
+      articles: [
+        {
+          id: 'race-art-1',
+          url: 'https://example.com/race-art-1',
+          title: 'Mid-Read Racing Article',
+        },
+      ],
+      savedArticles: [
+        {
+          id: 'race-saved-1',
+          url: 'https://example.com/race-saved-1',
+          title: 'Mid-Read Racing Saved',
+          saved: true,
+        },
+      ],
+      digests: [
+        {
+          id: 'race-digest-1',
+          generatedAt: 5_000,
+          payload: {
+            windowDays: 7,
+            totalArticles: 1,
+            aiGenerated: true,
+            synthesisStatus: 'ai',
+            headline: 'Private Briefing',
+            topStories: [
+              {
+                article: {
+                  id: 'race-art-1',
+                  url: 'https://example.com/race-art-1',
+                  title: 'Mid-Read Racing Article',
                 },
-              ],
-            } as unknown as OfflineJsonValue,
-          },
-        ],
+              },
+            ],
+            allArticles: [
+              {
+                id: 'race-art-1',
+                url: 'https://example.com/race-art-1',
+                title: 'Mid-Read Racing Article',
+              },
+            ],
+          } as unknown as OfflineJsonValue,
+        },
+      ],
+    });
+
+    await outboxReadStarted;
+    vi.mocked(memory.getAllRecords).mockRestore();
+
+    // Trigger sign-out while cacheOfflineSnapshot is paused inside serialize()
+    const clearMidReadPromise = clearOfflinePrivateData();
+    releaseOutboxRead();
+    await Promise.all([midReadSnapshotPromise, clearMidReadPromise]);
+
+    expect(await getCachedArticles('alice')).toEqual([]);
+    expect(await getCachedSavedArticles('alice')).toEqual([]);
+    expect(await getCachedDigests('alice')).toEqual([]);
+    expect(memory.meta.size).toBe(0);
+
+    // 3. Sign-out racing cacheOfflineSnapshot between its article phase and digest phase
+    await activateOfflineUser('alice');
+    const originalReplace = memory.replaceRecords.bind(memory);
+    let clearBetweenPhasesPromise: Promise<void> | null = null;
+    vi.spyOn(memory, 'replaceRecords').mockImplementation(
+      async (name: string, records: unknown[], removed: string[]) => {
+        await originalReplace(name, records, removed);
+        if (name === 'articles' && !clearBetweenPhasesPromise) {
+          clearBetweenPhasesPromise = clearOfflinePrivateData();
+        }
       },
-      {},
-      0,
     );
-    await snapshotPromise;
+
+    await cacheOfflineSnapshot('alice', {
+      articles: [
+        {
+          id: 'phase-art-1',
+          url: 'https://example.com/phase-art-1',
+          title: 'Phase Article',
+        },
+      ],
+      digests: [
+        {
+          id: 'phase-digest-1',
+          generatedAt: 6_000,
+          payload: {
+            windowDays: 7,
+            totalArticles: 1,
+            aiGenerated: true,
+            synthesisStatus: 'ai',
+            headline: 'Phase Briefing',
+            topStories: [
+              {
+                article: {
+                  id: 'phase-art-1',
+                  url: 'https://example.com/phase-art-1',
+                  title: 'Phase Article',
+                },
+              },
+            ],
+            allArticles: [
+              {
+                id: 'phase-art-1',
+                url: 'https://example.com/phase-art-1',
+                title: 'Phase Article',
+              },
+            ],
+          } as unknown as OfflineJsonValue,
+        },
+      ],
+    });
+    vi.mocked(memory.replaceRecords).mockRestore();
+    await clearBetweenPhasesPromise;
+
     expect(await getCachedArticles('alice')).toEqual([]);
     expect(await getCachedDigests('alice')).toEqual([]);
     expect(memory.meta.size).toBe(0);
+
+    // Subsequent sign-in under Bob writes cleanly under the new generation
+    await cacheOfflineSnapshot('bob', {
+      articles: [
+        {
+          id: 'bob-art-1',
+          url: 'https://example.com/bob-1',
+          title: 'Bob Fresh Story',
+        },
+      ],
+    });
+    expect((await getCachedArticles('bob')).map((item) => item.id)).toEqual([
+      'bob-art-1',
+    ]);
+    expect(memory.meta.get('active-scope')).toBe('bob');
+  });
+
+  it('retains a bounded 100-item recovery slice ordered by actionable reason and state_changed_at and applies batched mutations in one write', async () => {
+    const { DEFAULT_OFFLINE_LIMITS } = await import('./types');
+    const { applyMutationsToCachedArticles } = await import('./store');
+    expect(DEFAULT_OFFLINE_LIMITS.recoveryArticles).toBe(100);
+
+    const recoveryInput = Array.from({ length: 120 }, (_, index) => ({
+      id: `rec-${String(index + 1).padStart(3, '0')}`,
+      url: `https://example.com/rec-${index + 1}`,
+      title: `Recovery ${index + 1}`,
+      hidden: true,
+      hide_reason: (index < 15 ? 'hide_on_open' : 'preference_model') as
+        'hide_on_open' | 'preference_model',
+      state_changed_at: 10_000 + index,
+      published_at: 1_000,
+    }));
+
+    await refreshOfflineArticleBodies('reader', async () =>
+      Response.json({
+        articles: [],
+        savedArticles: [],
+        recoveryArticles: recoveryInput,
+      }),
+    );
+
+    const cached = await getCachedArticles('reader');
+    expect(cached).toHaveLength(100);
+    // All 105 actionable preference_model items take priority over hide_on_open, keeping the newest 100 (rec-021..rec-120)
+    expect(cached.some((item) => item.hide_reason === 'hide_on_open')).toBe(
+      false,
+    );
+    expect(cached.some((item) => item.id === 'rec-120')).toBe(true);
+    expect(cached.some((item) => item.id === 'rec-021')).toBe(true);
+    expect(cached.some((item) => item.id === 'rec-020')).toBe(false);
+
+    const putSpy = vi.spyOn(memory, 'putRecords');
+    try {
+      await applyMutationsToCachedArticles('reader', [
+        { articleId: 'rec-120', type: 'restore' },
+        { articleId: 'rec-119', type: 'restore' },
+      ]);
+      expect(putSpy).toHaveBeenCalledTimes(1);
+      expect(putSpy.mock.calls[0][1]).toHaveLength(2);
+    } finally {
+      putSpy.mockRestore();
+    }
+
+    const afterBatch = await getCachedArticles('reader');
+    expect(afterBatch.find((item) => item.id === 'rec-120')).toMatchObject({
+      hidden: false,
+      hide_reason: null,
+    });
+    expect(afterBatch.find((item) => item.id === 'rec-119')).toMatchObject({
+      hidden: false,
+      hide_reason: null,
+    });
   });
 
   it('preserves authoritative server flags across cacheArticles, cacheSavedArticles, and cacheOfflineSnapshot when outbox entries are conflict or blocked', async () => {
