@@ -6,6 +6,7 @@
     busy = false,
     disabled = false,
     error = '',
+    summary = '',
     buttonEl = $bindable<HTMLButtonElement | null>(null),
     onActivate,
   }: {
@@ -15,6 +16,7 @@
     busy?: boolean;
     disabled?: boolean;
     error?: string;
+    summary?: string;
     buttonEl?: HTMLButtonElement | null;
     onActivate: (button: HTMLButtonElement) => void | Promise<void>;
   } = $props();
@@ -37,6 +39,11 @@
 </script>
 
 <div class="flex flex-col items-center gap-3 py-8">
+  {#if summary}
+    <p class="text-center text-xs text-surface-300">
+      {summary}
+    </p>
+  {/if}
   {#if error}
     <p class="text-center text-sm text-error-300" role="alert">
       {error}

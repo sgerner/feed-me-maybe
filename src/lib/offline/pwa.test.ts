@@ -263,6 +263,29 @@ describe('offline PWA contract', () => {
     expect(results.textContent).not.toContain('Fallback Story');
   });
 
+  it('caches briefings per window/scope slot and passes projected 300-character summaries to the offline reader modal', () => {
+    const digestPage = readFileSync(
+      resolve(root, 'src/routes/digest/+page.svelte'),
+      'utf8',
+    );
+    const layoutPage = readFileSync(
+      resolve(root, 'src/routes/+layout.svelte'),
+      'utf8',
+    );
+
+    expect(digestPage).toContain('id: `briefing-${nextDays}`');
+    expect(digestPage).not.toContain(
+      'id: `briefing-${nextDays}-${data.generatedAt}`',
+    );
+    expect(digestPage).toContain(
+      "inferDigestSynthesisStatus(payload) !== 'fallback'",
+    );
+    expect(digestPage).toContain('summary: article.summary ?? null');
+    expect(layoutPage).toContain(
+      'summary: matched.summary || article.summary || null',
+    );
+  });
+
   it('retains user-content-* IDs, rewrites same-article #fragment links, and scrolls .article-body locally in offline.html + offline.js', async () => {
     const offlineHtml = readFileSync(
       resolve(root, 'static/offline.html'),

@@ -205,4 +205,147 @@ describe('GET /api/offline/articles', () => {
       aiSpy.mockRestore();
     }
   });
+
+  it('preserves cached issue story IDs and order during offline hydration after visibility changes and later arrivals', async () => {
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const { getCachedDigests, refreshOfflineArticleBodies } =
+      await import('#lib/offline/store.ts');
+    const { GET } = await import('./+server');
+    const db = testDb.db;
+    const now = Date.now();
+
+    try {
+      const primaryFeed = insertTestFeed(db, {
+        id: 'snap-primary',
+        title: 'Primary Feed',
+        now,
+      });
+      const pausedLaterFeed = insertTestFeed(db, {
+        id: 'snap-paused-later',
+        title: 'Paused Later Feed',
+        now,
+      });
+
+      insertTestArticle(db, {
+        id: 'orig-lead',
+        feedId: primaryFeed,
+        title: 'Original Lead Story',
+        summary: 'Lead story at generation time.',
+        heuristicScore: 96,
+        publishedAt: now - 2 * 86_400_000,
+        fetchedAt: now - 2 * 86_400_000,
+        now,
+      });
+      insertTestArticle(db, {
+        id: 'orig-second-paused-feed',
+        feedId: pausedLaterFeed,
+        title: 'Original Second Story',
+        summary: 'Second story whose feed is later paused.',
+        heuristicScore: 84,
+        publishedAt: now - 3 * 86_400_000,
+        fetchedAt: now - 3 * 86_400_000,
+        now,
+      });
+      insertTestArticle(db, {
+        id: 'orig-third-aged',
+        feedId: primaryFeed,
+        title: 'Original Third Story',
+        summary: 'Third story that later ages out of a 7-day window.',
+        heuristicScore: 72,
+        publishedAt: now - 6 * 86_400_000,
+        fetchedAt: now - 6 * 86_400_000,
+        now,
+      });
+
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      ).run(now);
+      const generatedIssue = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+      });
+      expect(generatedIssue.allArticles.map((a) => a.id)).toEqual([
+        'orig-lead',
+        'orig-second-paused-feed',
+        'orig-third-aged',
+      ]);
+
+      // Mutate visibility on original stories AND insert a newer higher-ranked arrival without regenerating the cached issue:
+      // - orig-lead becomes explicitly hidden + read + saved
+      // - pausedLaterFeed is disabled (enabled = 0)
+      // - orig-third-aged has published_at pushed to 20 days ago + thumbs_down
+      // - late-arrival is inserted with score 99 inside the live 7-day window
+      db.prepare(
+        'UPDATE articles SET read = 1, saved = 1, hidden = 1 WHERE id = ?',
+      ).run('orig-lead');
+      db.prepare(
+        "INSERT INTO user_interactions (id, article_id, interaction_type, timestamp) VALUES ('ui-hide', 'orig-lead', 'hide', ?), ('ui-down', 'orig-third-aged', 'thumbs_down', ?)",
+      ).run(now + 1_000, now + 1_000);
+      db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+        pausedLaterFeed,
+      );
+      db.prepare(
+        'UPDATE articles SET published_at = ?, fetched_at = ?, thumbs_down = 1 WHERE id = ?',
+      ).run(now - 20 * 86_400_000, now - 20 * 86_400_000, 'orig-third-aged');
+      insertTestArticle(db, {
+        id: 'late-arrival-unprompted',
+        feedId: primaryFeed,
+        title: 'Unprompted Later Arrival',
+        summary: 'Arrived after the cached issue was generated.',
+        heuristicScore: 99,
+        publishedAt: now - 60_000,
+        fetchedAt: now - 60_000,
+        now: now + 2_000,
+      });
+
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 2_000);
+      aiSpy.mockClear();
+
+      const res = await GET({ locals: { sessionId: 'sess' } } as never);
+      expect(res.status).toBe(200);
+      expect(aiSpy).not.toHaveBeenCalled();
+
+      const ok = await refreshOfflineArticleBodies('reader', async () =>
+        res.clone(),
+      );
+      expect(ok).toBe(true);
+
+      const [hydratedDigest] = await getCachedDigests('reader');
+      const payload = hydratedDigest.payload as {
+        signature: string;
+        totalArticles: number;
+        allArticles: Array<{
+          id: string;
+          read: number;
+          saved: number;
+          hidden: number;
+          thumbs_down?: number;
+        }>;
+      };
+
+      expect(payload.signature).toBe(generatedIssue.signature);
+      expect(payload.totalArticles).toBe(3);
+      expect(payload.allArticles.map((a) => a.id)).toEqual([
+        'orig-lead',
+        'orig-second-paused-feed',
+        'orig-third-aged',
+      ]);
+      expect(payload.allArticles[0]).toMatchObject({
+        id: 'orig-lead',
+        read: 1,
+        saved: 1,
+        hidden: 1,
+      });
+      expect(payload.allArticles[2]).toMatchObject({
+        id: 'orig-third-aged',
+        thumbs_down: 1,
+      });
+    } finally {
+      aiSpy.mockRestore();
+    }
+  });
 });

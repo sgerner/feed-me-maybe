@@ -1203,21 +1203,51 @@
         Number(isAiDigestEntry(right)) - Number(isAiDigestEntry(left)) ||
         right.updatedAt - left.updatedAt,
     );
-    const rawDays = new URLSearchParams(location.search).get('days');
+    const searchParams = new URLSearchParams(location.search);
+    const rawDays = searchParams.get('days');
     const requestedDays =
       rawDays && /^\d+$/.test(rawDays) ? Number(rawDays) : 7;
+    const requestedCategory = (searchParams.get('category') || '').trim();
+    const requestedFeedId = !requestedCategory
+      ? (searchParams.get('feedId') || '').trim()
+      : '';
+    const requestedSignature = (searchParams.get('signature') || '').trim();
+    const signatureMatch = requestedSignature
+      ? sorted.find((entry) => {
+          const payload = entry.payload;
+          return (
+            payload !== null &&
+            typeof payload === 'object' &&
+            !Array.isArray(payload) &&
+            payload.signature === requestedSignature
+          );
+        })
+      : null;
     const windowMatches = sorted.filter((entry) => {
-      if (entry.id === 'briefing-' + requestedDays) return true;
       const payload = entry.payload;
-      return (
+      if (
         payload !== null &&
         typeof payload === 'object' &&
-        !Array.isArray(payload) &&
-        payload.windowDays === requestedDays
+        !Array.isArray(payload)
+      ) {
+        const entryCat =
+          typeof payload.category === 'string' ? payload.category : '';
+        const entryFeed =
+          typeof payload.feedId === 'string' ? payload.feedId : '';
+        if (entryCat !== requestedCategory || entryFeed !== requestedFeedId) {
+          return false;
+        }
+        return payload.windowDays === requestedDays;
+      }
+      return (
+        !requestedCategory &&
+        !requestedFeedId &&
+        entry.id === 'briefing-' + requestedDays
       );
     });
-    const matched =
-      windowMatches.find(isAiDigestEntry) || windowMatches[0] || sorted[0];
+    const matched = requestedSignature
+      ? signatureMatch
+      : windowMatches.find(isAiDigestEntry) || windowMatches[0] || sorted[0];
     const rawPayload = matched?.payload;
     const digest =
       rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)

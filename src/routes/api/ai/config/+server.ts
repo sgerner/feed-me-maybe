@@ -14,6 +14,7 @@ import {
   hasProviderCredentials,
   mergeProviderCredentials,
 } from '#lib/server/ai/credentials.ts';
+import { advanceAiConfigRevision } from '#lib/server/ai/config-revision.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
 function isValidCustomModelId(value: string): boolean {
@@ -171,13 +172,15 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     modelId === undefined
   ) {
     const now = Date.now();
-    getDb()
-      .prepare(
+    const db = getDb();
+    db.transaction(() => {
+      db.prepare(
         `INSERT INTO app_settings (key, value, updated_at)
          VALUES ('ai_enabled', ?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-      )
-      .run(String(enabled), now);
+      ).run(String(enabled), now);
+      advanceAiConfigRevision(now, db);
+    })();
     if (enabled) {
       enqueueAiBackfill({ now, limit: 25 });
       wakePoller();
@@ -193,11 +196,13 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     customBaseUrl === undefined
   ) {
     const db = getDb();
+    const now = Date.now();
     db.transaction(() => {
       db.prepare('DELETE FROM provider_configs').run();
       db.prepare(
         "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
       ).run();
+      advanceAiConfigRevision(now, db);
     })();
     return Response.json({ success: true, cleared: true });
   }
@@ -364,6 +369,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     nonce = result.nonce;
   }
 
+  const savedAt = Date.now();
   db.transaction(() => {
     if (existing) {
       if (encrypted && nonce) {
@@ -374,13 +380,13 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           encrypted,
           nonce,
           validatedBaseUrl,
-          Date.now(),
+          savedAt,
           existing.id,
         );
       } else {
         db.prepare(
           'UPDATE provider_configs SET model_id = ?, custom_base_url = ?, updated_at = ? WHERE id = ?',
-        ).run(modelIdValue, validatedBaseUrl, Date.now(), existing.id);
+        ).run(modelIdValue, validatedBaseUrl, savedAt, existing.id);
       }
     } else {
       const id = crypto.randomUUID();
@@ -393,8 +399,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         encrypted || '',
         nonce || '',
         validatedBaseUrl,
-        Date.now(),
-        Date.now(),
+        savedAt,
+        savedAt,
       );
     }
 
@@ -417,6 +423,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     db.prepare(
       "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
     ).run();
+    advanceAiConfigRevision(savedAt, db);
   })();
 
   enqueueAiBackfill({ limit: 25 });

@@ -401,6 +401,12 @@ export function resolveStreamNeighbors(
   }
 
   if (pathname === '/digest') {
+    const category = fromUrl.searchParams.get('category')?.trim() || null;
+    const feedId =
+      (
+        fromUrl.searchParams.get('feedId') ?? fromUrl.searchParams.get('feed')
+      )?.trim() || null;
+    const signature = fromUrl.searchParams.get('signature')?.trim() || null;
     const rawDays =
       fromUrl.searchParams.get('days') ??
       fromUrl.searchParams.get('windowDays');
@@ -412,22 +418,41 @@ export function resolveStreamNeighbors(
         parsedDays < CALM_BRIEFING_MIN_DAYS ||
         parsedDays > CALM_BRIEFING_MAX_DAYS
       ) {
+        if (!signature) {
+          return {
+            returnPath: validFrom,
+            neighbors: { previous: null, next: null },
+          };
+        }
         return {
           returnPath: validFrom,
-          neighbors: { previous: null, next: null },
+          neighbors: getCachedDigestNeighbors(article.id, {
+            windowDays: null,
+            category,
+            feedId,
+            signature,
+          }),
         };
       }
       return {
         returnPath: validFrom,
-        neighbors: getCachedDigestNeighbors(article.id, parsedDays),
+        neighbors: getCachedDigestNeighbors(article.id, {
+          windowDays: parsedDays,
+          category,
+          feedId,
+          signature,
+        }),
       };
     }
     return {
       returnPath: validFrom,
-      neighbors: getCachedDigestNeighbors(
-        article.id,
-        WEEKLY_DIGEST_WINDOW_DAYS,
-      ),
+      neighbors: getCachedDigestNeighbors(article.id, {
+        windowDays:
+          signature || category || feedId ? null : WEEKLY_DIGEST_WINDOW_DAYS,
+        category,
+        feedId,
+        signature,
+      }),
     };
   }
 
