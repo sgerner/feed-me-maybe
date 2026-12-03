@@ -463,4 +463,189 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     expect(llmCalls).toHaveLength(3);
     expect(systemOneCalls).toHaveLength(3);
   });
+
+  it('skips ordinary read archives, refreshes saved bookmarks, and enriches interactive hide_on_open opens while preserving last-good metadata until replacement succeeds', async () => {
+    const { ingestFeed } = await import('./ingester');
+    const { crawlAndSaveArticleFullText } = await import('./article-crawl');
+    const { enqueueAiBackfill, runDueJobs } = await import('./job-queue');
+    const { reconcileResumedFeeds } = await import('./resume');
+    const { load: readerLoad } =
+      await import('../../../routes/articles/[id]/+page.server');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('hide_on_open', 'true', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(now);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, enabled, fetch_full_text, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 0, ?, ?, ?)',
+    ).run(
+      'mixed-feed',
+      'https://mixed.example/feed.xml',
+      'rss',
+      'app',
+      now,
+      now,
+    );
+
+    let archiveBody = '<p>Initial ordinary archive summary text.</p>';
+    let savedBody = '<p>Initial saved bookmark summary text.</p>';
+    const hideOpenStub = '<p>Short teaser before opening in reader.</p>';
+
+    feedResponses.set('https://mixed.example/feed.xml', () => ({
+      contentType: 'application/rss+xml',
+      body: `<?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0">
+          <channel>
+            <title>Mixed Feed</title>
+            <item>
+              <guid>item-read-archive</guid>
+              <title>Ordinary Read Archive Item</title>
+              <link>https://mixed.example/read-archive</link>
+              <description><![CDATA[${archiveBody}]]></description>
+            </item>
+            <item>
+              <guid>item-saved-bookmark</guid>
+              <title>Saved Bookmark Item</title>
+              <link>https://mixed.example/saved-bookmark</link>
+              <description><![CDATA[${savedBody}]]></description>
+            </item>
+            <item>
+              <guid>item-hide-on-open</guid>
+              <title>Interactive Hide On Open Item</title>
+              <link>https://mixed.example/hide-on-open</link>
+              <description><![CDATA[${hideOpenStub}]]></description>
+            </item>
+          </channel>
+        </rss>`,
+    }));
+
+    feedResponses.set('https://mixed.example/read-archive', () => ({
+      contentType: 'text/html; charset=utf-8',
+      body: `<!doctype html><html><body><article><h1>Ordinary Read Archive Item</h1>
+        <p>${'Expanded publisher body for ordinary read archive item that should not re-trigger background AI. '.repeat(12)}</p>
+        </article></body></html>`,
+    }));
+    feedResponses.set('https://mixed.example/hide-on-open', () => ({
+      contentType: 'text/html; charset=utf-8',
+      body: `<!doctype html><html><body><article><h1>Interactive Hide On Open Item</h1>
+        <p>${'Complete full-text publisher investigation loaded interactively on reader open with hide_on_open enabled. '.repeat(12)}</p>
+        </article></body></html>`,
+    }));
+
+    let cursorNow = now;
+    await ingestFeed({ feedId: 'mixed-feed' });
+    await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
+    expect(llmCalls).toHaveLength(3);
+    expect(systemOneCalls).toHaveLength(3);
+
+    const archiveId = db
+      .prepare("SELECT id FROM articles WHERE guid = 'item-read-archive'")
+      .pluck()
+      .get() as string;
+    const savedId = db
+      .prepare("SELECT id FROM articles WHERE guid = 'item-saved-bookmark'")
+      .pluck()
+      .get() as string;
+    const hideOpenId = db
+      .prepare("SELECT id FROM articles WHERE guid = 'item-hide-on-open'")
+      .pluck()
+      .get() as string;
+
+    // Mark archiveId as ordinary read archive (read = 1, saved = 0), and savedId as read + saved bookmark (read = 1, saved = 1)
+    db.prepare('UPDATE articles SET read = 1, saved = 0 WHERE id = ?').run(
+      archiveId,
+    );
+    db.prepare('UPDATE articles SET read = 1, saved = 1 WHERE id = ?').run(
+      savedId,
+    );
+
+    // Substantive feed update on BOTH items: ordinary read archive is skipped, saved bookmark preserves last-good summary until worker replaces it
+    archiveBody =
+      '<p>Substantively rewritten ordinary archive body that must not re-run AI in background polls.</p>';
+    savedBody =
+      '<p>Substantively expanded saved bookmark edition with new benchmark results and production analysis.</p>';
+    await ingestFeed({ feedId: 'mixed-feed' });
+
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(savedId),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'AI summary: Saved Bookmark Item',
+      processed_at: null,
+    });
+
+    // Non-interactive crawl, backfill, and resume reconciliation also skip ordinary read archives
+    await crawlAndSaveArticleFullText(archiveId, {
+      now: (cursorNow += 5_000),
+    });
+    enqueueAiBackfill({ now: (cursorNow += 5_000) });
+    reconcileResumedFeeds(['mixed-feed'], { now: (cursorNow += 5_000) });
+
+    await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
+    // Only savedId ran 1 fresh LLM call; 0 SystemOne calls since savedId is read = 1
+    expect(llmCalls).toHaveLength(4);
+    expect(systemOneCalls).toHaveLength(3);
+
+    // Enable fetch_full_text and open hideOpenId in the reader with hide_on_open = 'true'
+    db.prepare('UPDATE feeds SET fetch_full_text = 1 WHERE id = ?').run(
+      'mixed-feed',
+    );
+
+    await expect(
+      readerLoad({
+        params: { id: hideOpenId },
+        locals: {},
+        url: new URL(`http://localhost/articles/${hideOpenId}`),
+      } as Parameters<typeof readerLoad>[0]),
+    ).rejects.toMatchObject({ status: 401 });
+
+    const pageData = (await readerLoad({
+      params: { id: hideOpenId },
+      locals: { sessionId: 'sess-reader' },
+      url: new URL(`http://localhost/articles/${hideOpenId}`),
+    } as Parameters<typeof readerLoad>[0])) as {
+      article: { read: number; hidden: number; ai_summary: string | null };
+    };
+
+    // Reader open hid the article via hide_on_open, preserved last-good AI summary while replacement is queued, and queued interactive ai_process
+    expect(pageData.article.read).toBe(1);
+    expect(pageData.article.hidden).toBe(1);
+    expect(pageData.article.ai_summary).toBe(
+      'AI summary: Interactive Hide On Open Item',
+    );
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(hideOpenId),
+    ).toEqual({
+      analysis_status: 'ready',
+      processed_at: null,
+    });
+
+    await runDueJobs({ now: cursorNow + 20_000, maxJobs: 20 });
+    expect(llmCalls).toHaveLength(5);
+    expect(llmCalls[4]?.prompt).toContain(
+      'Complete full-text publisher investigation loaded interactively on reader open',
+    );
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, processed_at IS NOT NULL as hasProcessedAt FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(hideOpenId),
+    ).toEqual({
+      analysis_status: 'ready',
+      hasProcessedAt: 1,
+    });
+  });
 });

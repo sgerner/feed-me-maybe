@@ -812,7 +812,7 @@ describe('AI configuration API', () => {
     ).toEqual({ TEST_API_KEY: 'local-gateway-token' });
   });
 
-  it('strips unconfirmed customBaseUrl on provider switches unless confirmCustomBaseUrl is true, prunes inactive rows, and rotates canonical multi-field credentials', async () => {
+  it('strips unconfirmed customBaseUrl on provider switches unless confirmCustomBaseUrl is true, preserves saved inactive provider rows, and rotates canonical multi-field credentials', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { decryptProviderCredentials } =
       await import('#lib/server/ai/credentials.ts');
@@ -834,7 +834,7 @@ describe('AI configuration API', () => {
     const rev1 = getAiConfigRevision(db);
     expect(rev1).toBeGreaterThanOrEqual(1);
 
-    // 2. Switch to DeepSeek sending stale customBaseUrl WITHOUT confirmCustomBaseUrl -> stripped to null & OpenRouter row pruned
+    // 2. Switch to DeepSeek sending stale customBaseUrl WITHOUT confirmCustomBaseUrl -> stripped to null & OpenRouter row preserved as enabled = 0
     expect(
       (
         await post({
@@ -849,7 +849,7 @@ describe('AI configuration API', () => {
     expect(
       db
         .prepare(
-          'SELECT provider_id, model_id, custom_base_url FROM provider_configs',
+          'SELECT provider_id, model_id, custom_base_url, enabled FROM provider_configs ORDER BY provider_id',
         )
         .all(),
     ).toEqual([
@@ -857,6 +857,38 @@ describe('AI configuration API', () => {
         provider_id: 'deepseek',
         model_id: 'deepseek-chat',
         custom_base_url: null,
+        enabled: 1,
+      },
+      {
+        provider_id: 'openrouter',
+        model_id: 'openrouter/auto',
+        custom_base_url: 'https://or-gateway.example/v1',
+        enabled: 0,
+      },
+    ]);
+
+    // Switching back to OpenRouter without re-entering credentials reactivates its preserved key and custom_base_url
+    expect(
+      (
+        await post({
+          providerId: 'openrouter',
+          modelId: 'openrouter/auto',
+          config: {},
+        })
+      ).status,
+    ).toBe(200);
+    expect(getAiConfigRevision(db)).toBe(rev1 + 2);
+    expect(
+      db
+        .prepare(
+          'SELECT provider_id, custom_base_url, enabled FROM provider_configs WHERE enabled = 1',
+        )
+        .all(),
+    ).toEqual([
+      {
+        provider_id: 'openrouter',
+        custom_base_url: 'https://or-gateway.example/v1',
+        enabled: 1,
       },
     ]);
 
@@ -1159,10 +1191,10 @@ describe('AI configuration API', () => {
     releasePhase2();
     await phase2WorkerPromise;
 
-    // Verify Provider B config & credentials remain completely intact
+    // Verify Provider B active config & credentials remain completely intact while preserving prior saved provider rows as disabled
     const activeRows = db
       .prepare(
-        'SELECT provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce FROM provider_configs',
+        'SELECT provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce FROM provider_configs WHERE enabled = 1',
       )
       .all() as Array<{
       provider_id: string;
@@ -1172,6 +1204,17 @@ describe('AI configuration API', () => {
       api_key_nonce: string;
     }>;
     expect(activeRows).toHaveLength(1);
+    expect(
+      db
+        .prepare(
+          'SELECT provider_id, enabled FROM provider_configs ORDER BY provider_id',
+        )
+        .all(),
+    ).toEqual([
+      { provider_id: 'deepseek', enabled: 1 },
+      { provider_id: 'openrouter', enabled: 0 },
+      { provider_id: 'test-provider', enabled: 0 },
+    ]);
     expect(activeRows[0]).toMatchObject({
       provider_id: 'deepseek',
       model_id: 'deepseek-chat',

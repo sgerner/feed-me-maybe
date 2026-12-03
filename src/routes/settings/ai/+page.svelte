@@ -6,6 +6,7 @@
   import {
     buildSaveAiConfigPayload,
     resolveProviderSelectionTransition,
+    type SavedProviderSummary,
   } from '#lib/client/ai-settings-state.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
 
@@ -23,6 +24,7 @@
   let hasSavedConfig = $state(false);
   let savedProviderId = $state('');
   let savedProviderHasCredential = $state(false);
+  let savedProviders = $state<SavedProviderSummary[]>([]);
   let hasSavedCredential = $state(false);
   let logoLoadFailed = $state(false);
   let loading = $state(true);
@@ -159,6 +161,20 @@
       : [];
 
     const configs = Array.isArray(data.configs) ? data.configs : [];
+    const rawSavedProviders = Array.isArray(data.savedProviders)
+      ? data.savedProviders
+      : configs;
+    savedProviders = rawSavedProviders.map(
+      (item: {
+        provider_id?: string;
+        custom_base_url?: string | null;
+        has_api_key?: boolean;
+      }) => ({
+        provider_id: String(item.provider_id ?? ''),
+        custom_base_url: item.custom_base_url ?? null,
+        has_api_key: Boolean(item.has_api_key),
+      }),
+    );
     const cfg =
       configs.find((item: { enabled?: number }) => item.enabled) ?? configs[0];
     hasSavedConfig = Boolean(cfg);
@@ -384,6 +400,7 @@
       savedProviderId,
       savedCustomBaseUrl,
       savedHasCredential: savedProviderHasCredential,
+      savedProviders,
     });
     selectedProviderId = transition.selectedProviderId;
     envConfig = transition.envConfig;
@@ -414,6 +431,7 @@
       customBaseUrl,
       customBaseUrlEdited,
       savedProviderId,
+      savedProviders,
     });
     try {
       const res = await fetchWithCsrf('/api/ai/config', {

@@ -1,5 +1,11 @@
 import type { AiProvider } from '#lib/server/ai/types.ts';
 
+export type SavedProviderSummary = {
+  provider_id: string;
+  custom_base_url: string | null;
+  has_api_key: boolean;
+};
+
 export type ProviderSelectionTransitionInput = {
   currentProviderId: string;
   nextProvider: AiProvider;
@@ -10,6 +16,7 @@ export type ProviderSelectionTransitionInput = {
   savedProviderId: string;
   savedCustomBaseUrl: string;
   savedHasCredential: boolean;
+  savedProviders?: SavedProviderSummary[];
 };
 
 export type ProviderSelectionTransitionResult = {
@@ -43,6 +50,19 @@ export function resolveProviderSelectionTransition(
     };
   }
 
+  const matchedSaved = input.savedProviders?.find(
+    (item) => item.provider_id === input.nextProvider.id,
+  );
+  if (matchedSaved) {
+    return {
+      selectedProviderId: input.nextProvider.id,
+      envConfig: nextEnvConfig,
+      customBaseUrl: matchedSaved.custom_base_url ?? '',
+      customBaseUrlEdited: false,
+      hasSavedCredential: Boolean(matchedSaved.has_api_key),
+    };
+  }
+
   const isSavedProvider = input.nextProvider.id === input.savedProviderId;
   return {
     selectedProviderId: input.nextProvider.id,
@@ -60,6 +80,7 @@ export function buildSaveAiConfigPayload(input: {
   customBaseUrl: string;
   customBaseUrlEdited: boolean;
   savedProviderId: string;
+  savedProviders?: SavedProviderSummary[];
 }): {
   providerId: string;
   modelId: string;
@@ -71,9 +92,12 @@ export function buildSaveAiConfigPayload(input: {
     input.selectedProviderId !== input.savedProviderId;
   const isCrossProviderFromSaved =
     Boolean(input.savedProviderId) && isDifferingFromSaved;
+  const matchedSaved = input.savedProviders?.find(
+    (item) => item.provider_id === input.selectedProviderId,
+  );
   const effectiveCustomBaseUrl =
     isDifferingFromSaved && !input.customBaseUrlEdited
-      ? ''
+      ? (matchedSaved?.custom_base_url ?? '')
       : input.customBaseUrl;
 
   return {

@@ -4,6 +4,7 @@ import {
   isRankingProviderConfigured,
   wasArticleScoredAtFeedbackState,
 } from '#lib/server/ai/jev.ts';
+import { markTrackedReadyRowsWithChangedPromptsStale } from '#lib/server/ai/prompt-snapshots.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
@@ -69,6 +70,7 @@ type ResumeArticleCandidateRow = {
   feed_id: string;
   read: number;
   saved: number;
+  hidden: number;
   summary: string | null;
   content: string | null;
   jev_score: number | null;
@@ -77,6 +79,7 @@ type ResumeArticleCandidateRow = {
   fetch_full_text: number;
   ai_article_id: string | null;
   ai_analysis_status: string | null;
+  ai_processed_at: number | null;
   has_any_crawl_job: number;
   has_active_or_failed_ai_job: number;
   has_completed_jev_job: number;
@@ -207,6 +210,9 @@ export function reconcileResumedFeeds(
   const latestFeedbackAt = getLatestRankingFeedbackTimestamp(db);
   const aiConfigured = isAiProcessingConfigured();
   const rankingConfigured = isRankingProviderConfigured();
+  if (aiConfigured) {
+    markTrackedReadyRowsWithChangedPromptsStale(db, now);
+  }
 
   const staleScoredIds = new Set<string>();
   if (latestFeedbackAt !== null && latestFeedbackAt > 0) {
@@ -271,7 +277,7 @@ export function reconcileResumedFeeds(
           WHERE a.feed_id IN (SELECT value FROM json_each(?))
             AND f.enabled = 1
             AND a.cleared_at IS NULL
-            AND COALESCE(a.hidden, 0) = 0
+            AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
             AND COALESCE(a.rejected, 0) = 0
             AND COALESCE(a.thumbs_down, 0) = 0
         ),
@@ -291,6 +297,7 @@ export function reconcileResumedFeeds(
                a.feed_id,
                COALESCE(a.read, 0) AS read,
                COALESCE(a.saved, 0) AS saved,
+               COALESCE(a.hidden, 0) AS hidden,
                a.summary,
                a.content,
                a.jev_score,
@@ -299,6 +306,7 @@ export function reconcileResumedFeeds(
                COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
                am.article_id AS ai_article_id,
                am.analysis_status AS ai_analysis_status,
+               am.processed_at AS ai_processed_at,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs crawl
                  WHERE crawl.type = 'article_crawl'
@@ -402,7 +410,8 @@ export function reconcileResumedFeeds(
   let aiJobsQueued = 0;
 
   for (const row of candidates) {
-    if (row.read === 0) {
+    const isHidden = row.hidden === 1;
+    if (row.read === 0 && !isHidden && row.saved === 0) {
       applyPreferenceModelToArticle(row.id);
       const visibility = readVisibility.get(row.id) as
         | {
@@ -424,9 +433,17 @@ export function reconcileResumedFeeds(
       }
     } else {
       updateHeuristicScore(row.id);
+      if (isHidden && row.saved === 0) {
+        continue;
+      }
     }
 
-    if (row.fetch_full_text === 1 && row.has_any_crawl_job === 0) {
+    if (
+      row.read === 0 &&
+      !isHidden &&
+      row.fetch_full_text === 1 &&
+      row.has_any_crawl_job === 0
+    ) {
       const olderThanJobRetention =
         row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
       const shouldCrawl = !olderThanJobRetention
@@ -457,10 +474,13 @@ export function reconcileResumedFeeds(
 
     if (
       aiConfigured &&
+      (row.read === 0 || row.saved === 1) &&
+      (!isHidden || row.saved === 1) &&
       row.has_active_or_failed_ai_job === 0 &&
       (row.ai_article_id === null ||
         row.ai_analysis_status === 'pending' ||
-        row.ai_analysis_status === 'skipped') &&
+        row.ai_analysis_status === 'skipped' ||
+        (row.ai_analysis_status === 'ready' && row.ai_processed_at === null)) &&
       hasArticleAnalysisText(row.summary, row.content)
     ) {
       if (row.ai_analysis_status === 'skipped') {
@@ -481,13 +501,15 @@ export function reconcileResumedFeeds(
     }
 
     const shouldQueueRefresh =
-      staleScoredIds.has(row.id) ||
-      (row.jev_score == null &&
-        row.has_active_or_blocked_jev_job === 0 &&
-        (row.has_completed_jev_job === 1 ||
-          rankingConfigured ||
-          latestFeedbackAt !== null ||
-          providerRevision > 0));
+      !isHidden &&
+      (staleScoredIds.has(row.id) ||
+        ((row.read === 0 || row.saved === 1) &&
+          row.jev_score == null &&
+          row.has_active_or_blocked_jev_job === 0 &&
+          (row.has_completed_jev_job === 1 ||
+            rankingConfigured ||
+            latestFeedbackAt !== null ||
+            providerRevision > 0)));
 
     if (shouldQueueRefresh) {
       const lastRefreshedAt = Number(row.ranking_refreshed_at || 0);

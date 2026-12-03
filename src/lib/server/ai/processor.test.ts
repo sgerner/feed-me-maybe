@@ -896,7 +896,7 @@ describe('article enrichment', () => {
         .get(),
     ).toBe(0);
 
-    // 3. Already-read article skips AI analysis before calling LLM
+    // 3. Visible read and interactive hide_on_open articles enrich without resetting jev_score, while passive hidden or explicit manual_hide articles skip LLM calls
     insertTestArticle(db, {
       id: 'already-read-art',
       feedId: 'feed-self',
@@ -908,13 +908,107 @@ describe('article enrichment', () => {
       now,
     });
     await processArticle('already-read-art');
-    expect(analyzeWithMetaMock).toHaveBeenCalledTimes(1);
+    expect(analyzeWithMetaMock).toHaveBeenCalledTimes(2);
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = 'already-read-art'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'LLM summary for Already Read',
+    });
     expect(
       db
         .prepare("SELECT jev_score FROM articles WHERE id = 'already-read-art'")
         .pluck()
         .get(),
     ).toBe(0.75);
+
+    insertTestArticle(db, {
+      id: 'hide-on-open-art',
+      feedId: 'feed-self',
+      url: 'https://example.com/hide-on-open',
+      title: 'Hide On Open Story',
+      content: 'Readable body text for hide_on_open item.',
+      read: true,
+      hidden: true,
+      jevScore: 0.79,
+      now,
+    });
+    await processArticle('hide-on-open-art', { interactive: true });
+    expect(analyzeWithMetaMock).toHaveBeenCalledTimes(3);
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = 'hide-on-open-art'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'LLM summary for Hide On Open Story',
+    });
+    expect(
+      db
+        .prepare("SELECT jev_score FROM articles WHERE id = 'hide-on-open-art'")
+        .pluck()
+        .get(),
+    ).toBe(0.79);
+
+    insertTestArticle(db, {
+      id: 'passive-hidden-art',
+      feedId: 'feed-self',
+      url: 'https://example.com/passive-hidden',
+      title: 'Passive Hidden Story',
+      content: 'Readable body text for passive hidden item.',
+      read: false,
+      hidden: true,
+      now,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, created_at)
+       VALUES ('meta-passive-hidden', 'passive-hidden-art', 'pending', ?)`,
+    ).run(now);
+    await processArticle('passive-hidden-art');
+    expect(analyzeWithMetaMock).toHaveBeenCalledTimes(3);
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status FROM article_ai_metadata WHERE article_id = 'passive-hidden-art'",
+        )
+        .pluck()
+        .get(),
+    ).toBe('skipped');
+
+    insertTestArticle(db, {
+      id: 'explicit-hide-art',
+      feedId: 'feed-self',
+      url: 'https://example.com/explicit-hide',
+      title: 'Explicit Hide Story',
+      content: 'Readable body text for explicit hide item.',
+      read: true,
+      hidden: true,
+      now,
+    });
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp)
+       VALUES ('ui-explicit-hide', 'explicit-hide-art', 'hide', ?)`,
+    ).run(now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, created_at)
+       VALUES ('meta-explicit-hide', 'explicit-hide-art', 'pending', ?)`,
+    ).run(now);
+    await processArticle('explicit-hide-art', { interactive: true });
+    expect(analyzeWithMetaMock).toHaveBeenCalledTimes(3);
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status FROM article_ai_metadata WHERE article_id = 'explicit-hide-art'",
+        )
+        .pluck()
+        .get(),
+    ).toBe('skipped');
 
     // 4. Mid-flight read article commits AI metadata without resetting jev_score or queueing ranking refresh
     insertTestArticle(db, {
@@ -947,7 +1041,7 @@ describe('article enrichment', () => {
     });
 
     await processArticle('midflight-read-art');
-    expect(analyzeWithMetaMock).toHaveBeenCalledTimes(2);
+    expect(analyzeWithMetaMock).toHaveBeenCalledTimes(4);
     expect(
       db
         .prepare(
@@ -1102,6 +1196,249 @@ describe('article enrichment', () => {
     ).toEqual({
       analysis_status: 'ready',
       summary: 'Summary from provider 2',
+    });
+  });
+
+  it('preserves last-good ready metadata when replacement fails or skips', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { ProviderHttpError } = await import('./provider-error');
+    const { processArticle } = await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-preserve',
+      url: 'https://example.com/preserve.xml',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'preserve-ready-art',
+      feedId: 'feed-preserve',
+      url: 'https://example.com/preserve-ready',
+      title: 'Updated Headline Needing Replacement',
+      content: 'Updated full article text awaiting AI replacement.',
+      now,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-preserve', 'preserve-ready-art', 'Last good summary', 0.86, 'ready', NULL, ?)`,
+    ).run(now);
+
+    // 1. Upstream 503 failure throws for retry without overwriting ready metadata
+    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticleWithMeta: async () => {
+        throw new ProviderHttpError('Service unavailable', 503);
+      },
+    } as never);
+
+    await expect(processArticle('preserve-ready-art')).rejects.toThrow(
+      'Service unavailable',
+    );
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary, ai_relevance_score FROM article_ai_metadata WHERE article_id = 'preserve-ready-art'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Last good summary',
+      ai_relevance_score: 0.86,
+    });
+
+    // 2. Empty/whitespace LLM summary rejects without overwriting last-good ready metadata
+    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticleWithMeta: async () => ({
+        analysis: { summary: '   ' },
+        model: 'mock-gpt',
+      }),
+    } as never);
+
+    await expect(processArticle('preserve-ready-art')).rejects.toThrow(
+      'AI provider returned no usable article analysis',
+    );
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary, ai_relevance_score FROM article_ai_metadata WHERE article_id = 'preserve-ready-art'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Last good summary',
+      ai_relevance_score: 0.86,
+    });
+
+    // 3. Skipped replacement (incomplete provider config) also leaves last-good ready metadata intact
+    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce(null);
+    await expect(processArticle('preserve-ready-art')).resolves.toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary, ai_relevance_score FROM article_ai_metadata WHERE article_id = 'preserve-ready-art'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Last good summary',
+      ai_relevance_score: 0.86,
+    });
+  });
+
+  it('requires durable prompt-match evidence for self-reuse across process restarts and after content edits while AI is disabled', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const { resetInMemoryPromptSnapshots } = await import('./prompt-snapshots');
+    const { enqueueAiBackfill } = await import('#lib/server/feed/job-queue.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const llmInputs: Array<{ title?: string; content?: string }> = [];
+    vi.mocked(getConfiguredAiClient).mockImplementation(
+      async () =>
+        ({
+          analyzeArticleWithMeta: async (input: {
+            title?: string;
+            content?: string;
+          }) => {
+            llmInputs.push(input);
+            return {
+              analysis: {
+                summary: `Fresh summary #${llmInputs.length}: ${input.title}`,
+                topics: ['storage'],
+                entities: ['SQLite'],
+                contentType: 'analysis',
+                relevanceScore: 0.85,
+                noveltyScore: 0.75,
+                qualityScore: 0.9,
+                signals: ['technical_depth'],
+              },
+              model: 'mock-gpt',
+              usage: { total_tokens: 110 },
+            };
+          },
+        }) as never,
+    );
+
+    insertTestFeed(db, {
+      id: 'feed-restart',
+      url: 'https://example.com/restart.xml',
+      now,
+    });
+
+    // 1. Analyzed article with matching persisted prompt snapshot self-reuses across process restart with 0 LLM calls
+    insertTestArticle(db, {
+      id: 'restart-match-art',
+      feedId: 'feed-restart',
+      url: 'https://example.com/restart-match',
+      title: 'Snapshot Verified Story',
+      content: 'Unchanged body text verified by persisted prompt snapshot.',
+      now,
+    });
+    await processArticle('restart-match-art');
+    expect(llmInputs).toHaveLength(1);
+
+    resetInMemoryPromptSnapshots();
+    await processArticle('restart-match-art');
+    expect(llmInputs).toHaveLength(1);
+
+    // 2. A ready row without prompt-match evidence (e.g. pre-existing row before restart) does NOT blindly self-reuse
+    insertTestArticle(db, {
+      id: 'restart-unverified-art',
+      feedId: 'feed-restart',
+      url: 'https://example.com/restart-unverified',
+      title: 'Unverified Legacy Ready Row',
+      content:
+        'Body text whose ready row has no persisted prompt hash evidence.',
+      now,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-unverified', 'restart-unverified-art', 'Unverified cached summary', 0.5, 'ready', ?, ?)`,
+    ).run(now, now);
+
+    resetInMemoryPromptSnapshots();
+    await processArticle('restart-unverified-art');
+    expect(llmInputs).toHaveLength(2);
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = 'restart-unverified-art'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Fresh summary #2: Unverified Legacy Ready Row',
+    });
+
+    // 3. Content edited while AI is disabled + process restart: ready row alone is insufficient for self-reuse or cross-article reuse
+    insertTestArticle(db, {
+      id: 'disabled-edit-art',
+      feedId: 'feed-restart',
+      url: 'https://example.com/disabled-edit',
+      title: 'Story Edited While AI Disabled',
+      content: 'Initial short teaser analyzed before AI was turned off.',
+      now,
+    });
+    await processArticle('disabled-edit-art');
+    expect(llmInputs).toHaveLength(3);
+
+    // Turn AI off, edit article content while leaving ready row & processed_at untouched, then restart process
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ai_enabled', 'false', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(now + 10);
+    db.prepare(
+      `UPDATE articles
+       SET title = 'Story Edited While AI Disabled (Full Postmortem)',
+           content = 'Completely rewritten postmortem body edited while AI was disabled.'
+       WHERE id = 'disabled-edit-art'`,
+    ).run();
+
+    resetInMemoryPromptSnapshots();
+
+    // Re-enable AI and run backfill: stale prompt snapshot marks processed_at = NULL while keeping last-good summary readable, and queues ai_process
+    db.prepare(
+      "UPDATE app_settings SET value = 'true', updated_at = ? WHERE key = 'ai_enabled'",
+    ).run(now + 20);
+    enqueueAiBackfill({ now: now + 30 });
+
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = 'disabled-edit-art'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Fresh summary #3: Story Edited While AI Disabled',
+      processed_at: null,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'disabled-edit-art'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued' });
+
+    // Running processArticle rejects stale self-reuse and replaces metadata with fresh LLM analysis of edited content
+    await processArticle('disabled-edit-art');
+    expect(llmInputs).toHaveLength(4);
+    expect(llmInputs[3]?.content).toContain(
+      'Completely rewritten postmortem body',
+    );
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = 'disabled-edit-art'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary:
+        'Fresh summary #4: Story Edited While AI Disabled (Full Postmortem)',
     });
   });
 });

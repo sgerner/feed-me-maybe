@@ -20,6 +20,11 @@ import {
   mergeProviderCredentials,
 } from '#lib/server/ai/credentials.ts';
 import { advanceAiConfigRevision } from '#lib/server/ai/config-revision.ts';
+import {
+  canAnalyzeExistingArticle,
+  hasInteractiveCrawlUpgrade,
+} from '#lib/server/ai/eligibility.ts';
+import { clearPersistedPromptSnapshots } from '#lib/server/ai/prompt-snapshots.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
 function isValidCustomModelId(value: string): boolean {
@@ -112,10 +117,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
            FROM article_ai_metadata am
            JOIN articles a ON a.id = am.article_id
            JOIN feeds f ON f.id = a.feed_id
-           WHERE am.analysis_status IN ('failed', 'skipped')
+           WHERE am.analysis_status IN ('pending', 'failed', 'skipped')
              AND f.enabled = 1
              AND a.cleared_at IS NULL
-             AND COALESCE(a.hidden, 0) = 0
              AND COALESCE(a.rejected, 0) = 0
              AND COALESCE(a.thumbs_down, 0) = 0
            UNION
@@ -130,19 +134,41 @@ export const POST: RequestHandler = async ({ request, locals }) => {
            WHERE j.type = 'ai_process' AND j.status = 'failed'
              AND f.enabled = 1
              AND a.cleared_at IS NULL
-             AND COALESCE(a.hidden, 0) = 0
              AND COALESCE(a.rejected, 0) = 0
              AND COALESCE(a.thumbs_down, 0) = 0
          )
+         WHERE NOT EXISTS (
+           SELECT 1 FROM jobs ai
+           WHERE ai.type = 'ai_process'
+             AND ai.status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(ai.payload) = 1
+                      THEN json_extract(ai.payload, '$.articleId') END = article_id
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM jobs crawl
+           WHERE crawl.type = 'article_crawl'
+             AND crawl.status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(crawl.payload) = 1
+                      THEN json_extract(crawl.payload, '$.articleId') END = article_id
+         )
          GROUP BY article_id, feed_id
          ORDER BY MAX(failed_at) DESC
-         LIMIT 25`,
+         LIMIT 50`,
       )
       .all() as Array<{ article_id: string; feed_id: string }>;
 
     let queued = 0;
     for (const article of candidates) {
-      if (!enqueueAiProcess(article.article_id, { feedId: article.feed_id })) {
+      const interactive = hasInteractiveCrawlUpgrade(article.article_id, db);
+      if (!canAnalyzeExistingArticle(article.article_id, { interactive, db })) {
+        continue;
+      }
+      if (
+        !enqueueAiProcess(article.article_id, {
+          feedId: article.feed_id,
+          ...(interactive ? { interactive: true } : {}),
+        })
+      ) {
         continue;
       }
       db.prepare(
@@ -151,6 +177,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
          WHERE article_id = ? AND analysis_status IN ('failed', 'skipped')`,
       ).run(article.article_id);
       queued += 1;
+      if (queued >= 25) break;
     }
     if (queued > 0) wakePoller();
     return Response.json({ success: true, queued, limit: 25 });
@@ -205,6 +232,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     const now = Date.now();
     db.transaction(() => {
       const deleted = db.prepare('DELETE FROM provider_configs').run();
+      clearPersistedPromptSnapshots(db);
       if (deleted.changes > 0) {
         advanceAiConfigRevision(now, db);
       } else {
@@ -294,12 +322,18 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         normalizeComparableUrl(row.custom_base_url) ===
           normalizeComparableUrl(rawCustomBaseUrl),
     );
+  const matchesExistingTargetProviderUrl =
+    rawCustomBaseUrl.length > 0 &&
+    Boolean(existing?.custom_base_url) &&
+    normalizeComparableUrl(existing?.custom_base_url) ===
+      normalizeComparableUrl(rawCustomBaseUrl);
   const isCatalogModel = Boolean(
     provider?.models.some((model) => model.id === modelIdValue),
   );
   const stripUnconfirmedCrossProviderUrl =
     rawCustomBaseUrl.length > 0 &&
     confirmCustomBaseUrl !== true &&
+    !matchesExistingTargetProviderUrl &&
     (confirmCustomBaseUrl === false ||
       matchesOtherProviderUrl ||
       (isCrossProviderSwitch && isCatalogModel));
@@ -308,9 +342,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     : rawCustomBaseUrl;
 
   let validatedBaseUrl: string | null =
-    customBaseUrl === undefined && !isCrossProviderSwitch
-      ? (existing?.custom_base_url ?? null)
-      : null;
+    customBaseUrl === undefined ? (existing?.custom_base_url ?? null) : null;
   if (effectiveCustomBaseUrl) {
     let parsedCustomUrl: URL;
     try {
@@ -469,7 +501,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
 
-    db.prepare('DELETE FROM provider_configs WHERE id != ?').run(activeId);
+    db.prepare('UPDATE provider_configs SET enabled = 0 WHERE id != ?').run(
+      activeId,
+    );
+    db.prepare(
+      'DELETE FROM provider_configs WHERE provider_id = ? AND id != ?',
+    ).run(providerIdValue, activeId);
 
     if (configChanged) {
       advanceAiConfigRevision(now, db);
@@ -491,9 +528,9 @@ export const GET: RequestHandler = async ({ locals }) => {
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
 
   const db = getDb();
-  const configRows = db
+  const allSavedRows = db
     .prepare(
-      'SELECT id, provider_id, model_id, custom_base_url, enabled, api_key_encrypted, api_key_nonce FROM provider_configs WHERE enabled = 1 ORDER BY updated_at DESC, id DESC LIMIT 1',
+      'SELECT id, provider_id, model_id, custom_base_url, enabled, api_key_encrypted, api_key_nonce FROM provider_configs ORDER BY enabled DESC, updated_at DESC, id DESC',
     )
     .all() as Array<{
     id: string;
@@ -504,6 +541,35 @@ export const GET: RequestHandler = async ({ locals }) => {
     api_key_encrypted: string | null;
     api_key_nonce: string | null;
   }>;
+  const savedByProvider = new Map<
+    string,
+    {
+      id: string;
+      provider_id: string;
+      model_id: string;
+      custom_base_url: string | null;
+      enabled: number;
+      has_api_key: boolean;
+    }
+  >();
+  for (const row of allSavedRows) {
+    if (!savedByProvider.has(row.provider_id)) {
+      savedByProvider.set(row.provider_id, {
+        id: row.id,
+        provider_id: row.provider_id,
+        model_id: row.model_id,
+        custom_base_url: row.custom_base_url,
+        enabled: row.enabled,
+        has_api_key: hasProviderCredentials(
+          row.api_key_encrypted,
+          row.api_key_nonce,
+        ),
+      });
+    }
+  }
+  const configRows = allSavedRows
+    .filter((row) => row.enabled === 1)
+    .slice(0, 1);
   const configs = configRows.map((config) => ({
     id: config.id,
     provider_id: config.provider_id,
@@ -629,6 +695,7 @@ export const GET: RequestHandler = async ({ locals }) => {
 
   return Response.json({
     configs,
+    savedProviders: Array.from(savedByProvider.values()),
     aiEnabled: setting?.value !== 'false',
     aiConfigured: configRows.some(
       (row, index) =>

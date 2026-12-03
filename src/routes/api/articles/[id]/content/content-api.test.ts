@@ -38,7 +38,7 @@ describe('POST /api/articles/[id]/content', () => {
     testDb.cleanup();
   });
 
-  it('upgrades content, resets ready AI metadata to pending, refreshes ranking, and queues AI', async () => {
+  it('upgrades content, preserves last-good ready AI metadata as stale, refreshes ranking, and queues interactive AI', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
     const db = getDb();
@@ -95,17 +95,22 @@ describe('POST /api/articles/[id]/content', () => {
     expect(art.image_url).toBe('https://example.com/hero.jpg');
     expect(art.heuristic_score).toBe(50);
     expect(art.jev_score).toBeNull();
-    expect(art.combined_score).toBeNull();
+    expect(art.combined_score).toBe(55);
 
     const meta = db
       .prepare(
-        'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
       )
       .get('art-upgrade') as {
       analysis_status: string;
+      summary: string;
       processed_at: number | null;
     };
-    expect(meta).toEqual({ analysis_status: 'pending', processed_at: null });
+    expect(meta).toEqual({
+      analysis_status: 'ready',
+      summary: 'Old AI summary',
+      processed_at: null,
+    });
 
     expect(
       db
@@ -118,10 +123,10 @@ describe('POST /api/articles/[id]/content', () => {
     expect(
       db
         .prepare(
-          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+          "SELECT status, json_extract(payload, '$.interactive') as interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
         )
         .get('art-upgrade'),
-    ).toEqual({ status: 'queued' });
+    ).toEqual({ status: 'queued', interactive: 1 });
   });
 
   it('refuses to overwrite an article when extracted content is shorter than the existing summary', async () => {
@@ -477,7 +482,7 @@ describe('POST /api/articles/[id]/content', () => {
         .get('art-prefix-both-same'),
     ).toBe(0.87);
 
-    // 3. Read article -> saves full text & FTS5, skips AI and ranking refreshes
+    // 3. Interactive manual fetch on a read article preserves ready summary as stale, keeps jev_score, indexes FTS5, and queues interactive AI without ranking refresh
     vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
       title: 'Read Manual Fetch',
       content:
@@ -492,11 +497,14 @@ describe('POST /api/articles/[id]/content', () => {
     expect(
       db
         .prepare(
-          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
         )
-        .pluck()
         .get('art-read-manual'),
-    ).toBe('ready');
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Ready AI summary',
+      processed_at: null,
+    });
     expect(
       db
         .prepare('SELECT jev_score FROM articles WHERE id = ?')
@@ -511,15 +519,158 @@ describe('POST /api/articles/[id]/content', () => {
         .all(),
     ).toEqual([{ article_id: 'art-read-manual' }]);
 
-    // Zero AI jobs queued across all 3 cases, and only art-prefix-rank-change in ranking_refresh_queue
+    // Prefix-equivalent cases queued 0 AI jobs; interactive read upgrade queued 1 interactive AI job; only art-prefix-rank-change is in ranking_refresh_queue
     expect(
       db
-        .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'ai_process'")
-        .pluck()
-        .get(),
-    ).toBe(0);
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') as articleId, json_extract(payload, '$.interactive') as interactive FROM jobs WHERE type = 'ai_process'",
+        )
+        .all(),
+    ).toEqual([{ articleId: 'art-read-manual', interactive: 1 }]);
     expect(
       db.prepare('SELECT article_id FROM ranking_refresh_queue').pluck().all(),
     ).toEqual(['art-prefix-rank-change']);
+  });
+
+  it('enforces session auth, supports interactive hide_on_open upgrades, blocks explicit manual_hide, and marks ready metadata stale when AI is disabled', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { isAiProcessingConfigured } =
+      await import('#lib/server/ai/runtime.ts');
+    const { enqueueAiBackfill } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const unauthRes = await POST({
+      locals: {},
+      params: { id: 'missing-auth' },
+    } as Parameters<typeof POST>[0]);
+    expect(unauthRes.status).toBe(401);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-int', 'https://example.com/int.xml', 'Interactive', now, now);
+
+    // 1. hide_on_open article (read = 1, hidden = 1, no manual_hide) -> preserves ready summary and queues interactive AI
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-hide-open', 'feed-int', 'https://example.com/ho', 'Hide On Open', 'Short stub', '<p>Short stub</p>', 1, 1, 0, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-ho', 'art-hide-open', 'Preserved hide_on_open summary', 'ready', ?, ?)`,
+    ).run(now, now);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Hide On Open',
+      content:
+        '<article><p>Substantive full publisher article extracted while reading with hide_on_open active.</p></article>',
+      imageUrl: undefined,
+    });
+    const hoRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-hide-open' },
+    } as Parameters<typeof POST>[0]);
+    expect(hoRes.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hide-open'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Preserved hide_on_open summary',
+      processed_at: null,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT status, json_extract(payload, '$.interactive') as interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-hide-open'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued', interactive: 1 });
+
+    // 2. Explicitly hidden unsaved article (manual_hide) -> saves text & FTS5, queues 0 AI jobs
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-explicit-hide', 'feed-int', 'https://example.com/eh', 'Explicit Hide', 'Short stub', '<p>Short stub</p>', 1, 1, 0, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp)
+       VALUES ('ui-eh', 'art-explicit-hide', 'hide', ?)`,
+    ).run(now);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Explicit Hide',
+      content:
+        '<article><p>Full body for explicitly hidden article Explicithideftstoken.</p></article>',
+      imageUrl: undefined,
+    });
+    const ehRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-explicit-hide' },
+    } as Parameters<typeof POST>[0]);
+    expect(ehRes.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-explicit-hide'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // 3. Content upgrade while AI is disabled marks ready metadata stale (processed_at = NULL) so backfill re-enqueues it when AI is re-enabled
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-ai-off', 'feed-int', 'https://example.com/off', 'Edited While Disabled', 'Short stub', '<p>Short stub</p>', 1, 1, 0, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-off', 'art-ai-off', 'Summary before offline edit', 'ready', ?, ?)`,
+    ).run(now, now);
+
+    vi.mocked(isAiProcessingConfigured).mockReturnValueOnce(false);
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Edited While Disabled',
+      content:
+        '<article><p>Updated full text loaded while AI processing was temporarily disabled.</p></article>',
+      imageUrl: undefined,
+    });
+    const offRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-ai-off' },
+    } as Parameters<typeof POST>[0]);
+    expect(offRes.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-ai-off'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Summary before offline edit',
+      processed_at: null,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-ai-off'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // Re-enabling AI and running backfill picks up the interactive crawl upgrade with stale ready metadata
+    enqueueAiBackfill({ now: now + 100 });
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-ai-off'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued' });
   });
 });

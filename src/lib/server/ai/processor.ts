@@ -1,17 +1,27 @@
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import { getAiConfigRevision } from './config-revision';
+import {
+  canAnalyzeExistingArticle,
+  settlePendingAiMetadataAsSkipped,
+} from './eligibility';
+import {
+  hashNormalizedPromptInput,
+  hashNormalizedRankingInput,
+  hashPromptEquivalenceInput,
+  readPersistedPromptSnapshotForRow,
+  readVerifiedPromptSnapshot,
+  recordPromptSnapshot,
+} from './prompt-snapshots';
 import { getConfiguredAiClient, isAiProcessingConfigured } from './runtime';
 import type { ArticleScore } from './types';
 import {
-  areNormalizedPromptInputsEqual,
   hasArticleAnalysisText,
   normalizeArticleAnalysisText,
   normalizeArticlePromptInput,
   normalizeArticleRankingInput,
   type NormalizedArticleAnalysisText,
   type NormalizedArticlePromptInput,
-  type NormalizedArticleRankingInput,
 } from './prompts';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import {
@@ -23,16 +33,6 @@ import { isRankingProviderConfigured } from './jev';
 import { redactSecrets } from './redact';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const MAX_PROMPT_SNAPSHOTS = 2000;
-
-type PromptSnapshotEntry = {
-  db: ReturnType<typeof getDb>;
-  revision: number;
-  promptInput: NormalizedArticlePromptInput;
-  rankingInput: NormalizedArticleRankingInput;
-};
-
-const analyzedPromptSnapshots = new Map<string, PromptSnapshotEntry>();
 
 type ArticleAnalysisRow = {
   feed_id: string;
@@ -52,25 +52,17 @@ type ArticleAnalysisRow = {
   feed_enabled: number | null;
 };
 
-function shouldSkipArticleAnalysis(
-  article: ArticleAnalysisRow | undefined,
-): boolean {
-  return (
-    !article ||
-    !article.feed_enabled ||
-    article.cleared_at != null ||
-    Boolean(article.hidden) ||
-    Boolean(article.rejected) ||
-    Boolean(article.thumbs_down)
-  );
-}
-
 type CachedAiMetadataRow = {
+  candidate_article_id: string;
   feed_id: string;
   guid: string | null;
   article_title: string | null;
+  article_author: string | null;
+  article_categories: string | null;
   article_summary: string | null;
   article_content: string | null;
+  meta_id: string;
+  meta_created_at: number;
   summary: string | null;
   topics: string | null;
   entities: string | null;
@@ -134,10 +126,14 @@ function markAnalysisFailed(
   const db = getDb();
   const now = Date.now();
   const existing = db
-    .prepare('SELECT id FROM article_ai_metadata WHERE article_id = ?')
-    .get(articleId) as { id: string } | undefined;
+    .prepare(
+      'SELECT id, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+    )
+    .get(articleId) as
+    { id: string; analysis_status: string | null } | undefined;
 
   if (existing) {
+    if (existing.analysis_status === 'ready') return;
     db.prepare(
       'UPDATE article_ai_metadata SET analysis_status = ?, analysis_error = ?, processed_at = ? WHERE article_id = ?',
     ).run(status, message, now, articleId);
@@ -150,12 +146,15 @@ function markAnalysisFailed(
   }
 }
 
-function hasMeaningfulAnalysis(analysis: Record<string, any>): boolean {
+function hasMeaningfulAnalysis(
+  analysis: Record<string, any> | null | undefined,
+): boolean {
+  if (!analysis) return false;
   return (
-    Boolean(analysis.summary) ||
+    Boolean(String(analysis.summary || '').trim()) ||
     (analysis.topics?.length || 0) > 0 ||
     (analysis.entities?.length || 0) > 0 ||
-    Boolean(analysis.contentType) ||
+    Boolean(String(analysis.contentType || '').trim()) ||
     (analysis.signals?.length || 0) > 0 ||
     Number(analysis.relevanceScore || 0) > 0 ||
     Number(analysis.noveltyScore || 0) > 0 ||
@@ -217,23 +216,11 @@ function toReusableScore(
   };
 }
 
-function areNormalizedRankingSnapshotsEqual(
-  left: NormalizedArticleRankingInput,
-  right: NormalizedArticleRankingInput,
-): boolean {
-  return (
-    left.title === right.title &&
-    left.author === right.author &&
-    left.categories === right.categories &&
-    left.summary === right.summary &&
-    left.contentExcerpt === right.contentExcerpt
-  );
-}
-
 type ReusableAnalysisMatch = {
   analysis: Partial<ArticleScore>;
   selfReused: boolean;
   prevSelfStatus?: string | null;
+  prevRankingHash?: string;
 };
 
 function findReusableAnalysis(
@@ -247,9 +234,9 @@ function findReusableAnalysis(
   const selfCached = db
     .prepare(
       `
-        SELECT am.analysis_status, am.summary, am.topics, am.entities, am.content_type,
-               am.ai_relevance_score, am.novelty_score, am.quality_score,
-               am.likely_user_interest, am.signals, am.explanation
+        SELECT am.id, am.created_at, am.analysis_status, am.summary, am.topics,
+               am.entities, am.content_type, am.ai_relevance_score, am.novelty_score,
+               am.quality_score, am.likely_user_interest, am.signals, am.explanation
         FROM article_ai_metadata am
         WHERE am.article_id = ?
       `,
@@ -267,26 +254,31 @@ function findReusableAnalysis(
         | 'likely_user_interest'
         | 'signals'
         | 'explanation'
-      > & { analysis_status: string | null })
+      > & {
+        id: string;
+        created_at: number;
+        analysis_status: string | null;
+      })
     | undefined;
 
   if (selfCached) {
-    const priorSnapshot = analyzedPromptSnapshots.get(articleId);
-    const hasValidSnapshot =
-      priorSnapshot?.db === db && priorSnapshot.revision === startedRevision;
-    const canSelfReuse = hasValidSnapshot
-      ? areNormalizedPromptInputsEqual(
-          priorSnapshot.promptInput,
-          currentPromptInput,
-        )
-      : selfCached.analysis_status === 'ready';
-    if (canSelfReuse) {
+    const verifiedSnapshot = readVerifiedPromptSnapshot(db, articleId, {
+      metadataId: selfCached.id,
+      createdAt: selfCached.created_at,
+      revision: startedRevision,
+    });
+    if (
+      verifiedSnapshot &&
+      verifiedSnapshot.promptHash ===
+        hashNormalizedPromptInput(currentPromptInput)
+    ) {
       const selfReusable = toReusableScore(selfCached);
       if (hasMeaningfulAnalysis(selfReusable)) {
         return {
           analysis: selfReusable,
           selfReused: true,
           prevSelfStatus: selfCached.analysis_status,
+          prevRankingHash: verifiedSnapshot.rankingHash,
         };
       }
     }
@@ -301,10 +293,15 @@ function findReusableAnalysis(
   const candidates = db
     .prepare(
       `
-        SELECT a.feed_id, a.guid,
+        SELECT a.id AS candidate_article_id,
+               a.feed_id, a.guid,
                a.title AS article_title,
+               a.author AS article_author,
+               a.categories AS article_categories,
                a.summary AS article_summary,
                a.content AS article_content,
+               am.id AS meta_id,
+               am.created_at AS meta_created_at,
                am.summary, am.topics, am.entities, am.content_type,
                am.ai_relevance_score, am.novelty_score, am.quality_score,
                am.likely_user_interest, am.signals, am.explanation
@@ -312,6 +309,7 @@ function findReusableAnalysis(
         JOIN articles a ON a.id = am.article_id
         WHERE a.id != ?
           AND am.analysis_status = 'ready'
+          AND am.processed_at IS NOT NULL
           AND (
             (? != '' AND a.url = ?)
             OR (
@@ -332,6 +330,27 @@ function findReusableAnalysis(
 
   for (const cached of candidates) {
     if (hasConflictingSameFeedGuid(article, cached)) continue;
+    const candidateSnapshot = readPersistedPromptSnapshotForRow(
+      db,
+      cached.candidate_article_id,
+      {
+        metadataId: cached.meta_id,
+        createdAt: cached.meta_created_at,
+      },
+    );
+    if (
+      candidateSnapshot &&
+      candidateSnapshot.p !==
+        hashPromptEquivalenceInput({
+          title: cached.article_title,
+          author: cached.article_author,
+          categories: cached.article_categories,
+          summary: cached.article_summary,
+          content: cached.article_content,
+        })
+    ) {
+      continue;
+    }
     const candidateText = normalizeArticleAnalysisText({
       title: cached.article_title,
       summary: cached.article_summary,
@@ -350,6 +369,7 @@ function findReusableAnalysis(
 
 export async function processArticle(
   articleId: string,
+  options: { interactive?: boolean } = {},
 ): Promise<ProcessArticleTelemetry | void> {
   const db = getDb();
 
@@ -368,7 +388,16 @@ export async function processArticle(
   );
   const article = selectArticle.get(articleId) as
     ArticleAnalysisRow | undefined;
-  if (!article || shouldSkipArticleAnalysis(article) || Boolean(article.read)) {
+  if (!article) {
+    return;
+  }
+  if (
+    !canAnalyzeExistingArticle(articleId, {
+      interactive: options.interactive,
+      db,
+    })
+  ) {
+    settlePendingAiMetadataAsSkipped(articleId, Date.now(), db);
     return;
   }
   if (!hasArticleAnalysisText(article.summary, article.content)) {
@@ -397,6 +426,7 @@ export async function processArticle(
   let cached = false;
   let selfReused = false;
   let prevSelfStatus: string | null | undefined;
+  let prevRankingHash: string | undefined;
 
   const reusableMatch = findReusableAnalysis(
     articleId,
@@ -409,6 +439,7 @@ export async function processArticle(
     cached = true;
     selfReused = reusableMatch.selfReused;
     prevSelfStatus = reusableMatch.prevSelfStatus;
+    prevRankingHash = reusableMatch.prevRankingHash;
   } else {
     try {
       const client = await getConfiguredAiClient();
@@ -505,7 +536,16 @@ export async function processArticle(
       }
       const current = selectArticle.get(articleId) as
         ArticleAnalysisRow | undefined;
-      if (!current || shouldSkipArticleAnalysis(current)) return false;
+      if (!current) return false;
+      if (
+        !canAnalyzeExistingArticle(articleId, {
+          interactive: options.interactive,
+          db,
+        })
+      ) {
+        settlePendingAiMetadataAsSkipped(articleId, now, db);
+        return false;
+      }
       if (
         current.content !== article.content ||
         current.summary !== article.summary
@@ -515,9 +555,15 @@ export async function processArticle(
         );
       }
       const existing = db
-        .prepare('SELECT id FROM article_ai_metadata WHERE article_id = ?')
-        .get(articleId);
+        .prepare(
+          'SELECT id, created_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(articleId) as { id: string; created_at: number } | undefined;
+      let metadataId: string;
+      let metadataCreatedAt: number;
       if (existing) {
+        metadataId = existing.id;
+        metadataCreatedAt = existing.created_at;
         if (selfReused && prevSelfStatus === 'ready') {
           db.prepare(
             `
@@ -567,6 +613,8 @@ export async function processArticle(
           );
         }
       } else {
+        metadataId = crypto.randomUUID();
+        metadataCreatedAt = now;
         db.prepare(
           `
           INSERT INTO article_ai_metadata (
@@ -577,7 +625,7 @@ export async function processArticle(
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', '')
         `,
         ).run(
-          crypto.randomUUID(),
+          metadataId,
           articleId,
           aiSummary,
           topicsJson,
@@ -590,33 +638,27 @@ export async function processArticle(
           signalsJson,
           explanation,
           now,
-          now,
+          metadataCreatedAt,
         );
       }
 
-      const priorSnapshot = analyzedPromptSnapshots.get(articleId);
       const rankingUnchangedOnSelfReuse = Boolean(
         selfReused &&
-        (!priorSnapshot ||
-          priorSnapshot.db !== db ||
-          areNormalizedRankingSnapshotsEqual(
-            priorSnapshot.rankingInput,
-            nextRankingInput,
-          )),
+        prevRankingHash !== undefined &&
+        prevRankingHash === hashNormalizedRankingInput(nextRankingInput),
       );
-      if (analyzedPromptSnapshots.size >= MAX_PROMPT_SNAPSHOTS) {
-        const oldestKey = analyzedPromptSnapshots.keys().next().value;
-        if (oldestKey !== undefined) {
-          analyzedPromptSnapshots.delete(oldestKey);
-        }
-      }
-      analyzedPromptSnapshots.delete(articleId);
-      analyzedPromptSnapshots.set(articleId, {
+      recordPromptSnapshot(
         db,
-        revision: startedRevision,
-        promptInput: currentPromptInput,
-        rankingInput: nextRankingInput,
-      });
+        articleId,
+        {
+          metadataId,
+          createdAt: metadataCreatedAt,
+          revision: startedRevision,
+          promptInput: currentPromptInput,
+          rankingInput: nextRankingInput,
+        },
+        now,
+      );
 
       const readerState = db
         .prepare(

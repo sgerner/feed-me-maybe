@@ -925,8 +925,6 @@ export function commitFetchedFeedResult(options: {
       updateHeuristicScore(existing.id);
       refreshCombinedScore(existing.id);
 
-      if (existing.read) return;
-
       const prevSummaryPlain = stripHtml(prevSummary || '');
       const nextSummaryPlain = stripHtml(existing.summary || '');
       const prevContentPlain = stripHtml(prevContent || '');
@@ -963,60 +961,68 @@ export function commitFetchedFeedResult(options: {
         },
       );
 
+      if (aiPromptChanged) {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = '', processed_at = NULL
+           WHERE article_id = ? AND analysis_status = 'ready'`,
+        ).run(existing.id);
+      }
+
+      if (existing.read && !existing.saved) return;
+
       const existingAiMeta = readExistingAiMeta.get(existing.id) as
         { analysis_status: string | null; summary: string | null } | undefined;
-      const willResetAi = queueAi && aiPromptChanged;
+      const willQueueAi = queueAi && aiPromptChanged;
       const readyAiSummary =
-        !willResetAi && existingAiMeta?.analysis_status === 'ready'
+        !aiPromptChanged && existingAiMeta?.analysis_status === 'ready'
           ? existingAiMeta.summary
           : null;
 
-      const rankingChanged = !areArticleRankingInputsEquivalent(
-        {
-          title: prevTitle,
-          author: prevAuthor,
-          categories: prevCategories,
-          summary: prevSummary,
-          aiSummary: readyAiSummary,
-          content: prevContent,
-        },
-        {
-          title: existing.title,
-          author: existing.author,
-          categories: existing.categories,
-          summary: effectiveAfterSummary,
-          aiSummary: readyAiSummary,
-          content: nextContent,
-        },
-      );
+      if (!existing.read) {
+        const rankingChanged = !areArticleRankingInputsEquivalent(
+          {
+            title: prevTitle,
+            author: prevAuthor,
+            categories: prevCategories,
+            summary: prevSummary,
+            aiSummary: readyAiSummary,
+            content: prevContent,
+          },
+          {
+            title: existing.title,
+            author: existing.author,
+            categories: existing.categories,
+            summary: effectiveAfterSummary,
+            aiSummary: readyAiSummary,
+            content: nextContent,
+          },
+        );
 
-      if (willResetAi) {
-        db.prepare(
-          `UPDATE article_ai_metadata
-           SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-           WHERE article_id = ?`,
-        ).run(existing.id);
+        if (rankingChanged || (willQueueAi && existingVisible)) {
+          db.prepare(
+            `UPDATE articles
+             SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
+             WHERE id = ?`,
+          ).run(existing.id);
+          db.prepare(
+            `DELETE FROM jobs
+             WHERE type = 'jev_process' AND status != 'processing'
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.articleId') = ?`,
+          ).run(existing.id);
+          refreshCombinedScore(existing.id);
+          if (existingVisible) rankingArticleIds.add(existing.id);
+        }
       }
 
-      if (rankingChanged || willResetAi) {
-        db.prepare(
-          `UPDATE articles
-           SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
-           WHERE id = ?`,
-        ).run(existing.id);
-        db.prepare(
-          `DELETE FROM jobs
-           WHERE type = 'jev_process' AND status != 'processing'
-             AND json_valid(payload) = 1
-             AND json_extract(payload, '$.articleId') = ?`,
-        ).run(existing.id);
-        refreshCombinedScore(existing.id);
-        if (existingVisible) rankingArticleIds.add(existing.id);
-      }
-
+      const canQueueExistingAi =
+        (existingVisible || Boolean(existing.saved)) &&
+        !existing.rejected &&
+        !existing.thumbs_down;
       const shouldQueueAi =
-        willResetAi &&
-        existingVisible &&
+        willQueueAi &&
+        canQueueExistingAi &&
         (Boolean(existing.has_content) ||
           Boolean(existing.has_summary) ||
           hasArticleAnalysisText(
@@ -1024,8 +1030,14 @@ export function commitFetchedFeedResult(options: {
             rawBodies ? rawBodies.rawContent : item.content,
           ));
       if (shouldQueueAi) {
-        enqueueAiProcess(existing.id, { feedId });
-        aiQueuedArticleIds.add(existing.id);
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
+           WHERE article_id = ? AND analysis_status IN ('failed', 'skipped')`,
+        ).run(existing.id);
+        if (enqueueAiProcess(existing.id, { feedId })) {
+          aiQueuedArticleIds.add(existing.id);
+        }
       }
     };
 

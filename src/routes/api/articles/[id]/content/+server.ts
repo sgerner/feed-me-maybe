@@ -1,5 +1,6 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { isArticleEligibleForInteractiveAi } from '#lib/server/ai/eligibility.ts';
 import {
   areArticlePromptInputsEquivalent,
   areRankingExcerptsEquivalent,
@@ -76,6 +77,7 @@ export const POST: RequestHandler = async ({ locals, params }) => {
       !fresh.hidden &&
       !fresh.rejected &&
       !fresh.thumbs_down;
+    const aiEligible = isArticleEligibleForInteractiveAi(params.id, db);
     const promptChanged = !areArticlePromptInputsEquivalent(
       {
         title: fresh.title,
@@ -101,9 +103,8 @@ export const POST: RequestHandler = async ({ locals, params }) => {
       fresh.summary,
       result.content,
     );
-    const shouldResetAi = !isRead && queueAi && !keepReadyAi;
     const shouldQueueAi =
-      !isRead && isVisible && queueAi && hasAnalysisText && !keepReadyAi;
+      aiEligible && queueAi && hasAnalysisText && !keepReadyAi;
     const shouldRefreshRanking =
       !isRead && isVisible && (rankingExcerptChanged || shouldQueueAi);
 
@@ -115,7 +116,8 @@ export const POST: RequestHandler = async ({ locals, params }) => {
         now,
         expectedContent: article.content,
         clearJev: shouldRefreshRanking,
-        resetAiMetadata: shouldResetAi,
+        deleteQueuedJevJobs: Boolean(fresh.hidden),
+        markReadyAiStale: promptChanged,
       },
       db,
     );
@@ -124,7 +126,8 @@ export const POST: RequestHandler = async ({ locals, params }) => {
     settleArticleCrawlJob(params.id, 'completed', {
       feedId: fresh.feed_id,
       now,
-      result: { upgraded: true, source: 'manual' },
+      recordIfMissing: true,
+      result: { upgraded: true, status: 'upgraded', source: 'manual' },
     });
     updateHeuristicScore(params.id);
     refreshCombinedScore(params.id);
@@ -133,7 +136,19 @@ export const POST: RequestHandler = async ({ locals, params }) => {
       markArticleForRankingRefresh(params.id, undefined, now);
     }
     if (shouldQueueAi) {
-      enqueueAiProcess(params.id, { feedId: fresh.feed_id, now });
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_status = 'pending',
+             analysis_error = '',
+             processed_at = NULL
+         WHERE article_id = ?
+           AND analysis_status IN ('failed', 'skipped')`,
+      ).run(params.id);
+      enqueueAiProcess(params.id, {
+        feedId: fresh.feed_id,
+        now,
+        interactive: true,
+      });
     }
     return {
       applied: true,
