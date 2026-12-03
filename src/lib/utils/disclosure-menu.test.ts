@@ -400,4 +400,49 @@ describe('disclosureMenu Svelte action and helpers', () => {
 
     action.destroy();
   });
+
+  it('forwards preventScroll options in focusDisclosureSummary and closeDisclosureMenu', () => {
+    const onOpenChange = vi.fn();
+    const { document, openMenu } = setupDom(`
+      <details id="menu-1" data-article-overflow>
+        <summary id="summary-1">More actions</summary>
+        <div role="group">
+          <button id="share-btn" type="button">Share</button>
+        </div>
+      </details>
+    `);
+
+    const menu1 = document.getElementById('menu-1') as HTMLDetailsElement;
+    const summary1 = document.getElementById('summary-1') as HTMLElement;
+    const shareBtn = document.getElementById('share-btn') as HTMLElement;
+
+    const action = disclosureMenu(menu1, {
+      onOpenChange,
+      doc: document,
+    });
+
+    openMenu(menu1);
+    shareBtn.focus();
+
+    const closed = closeDisclosureMenu(shareBtn, { preventScroll: true });
+    expect(closed).toBe(true);
+    expect(isDisclosureOpen(menu1)).toBe(false);
+    expect(onOpenChange).toHaveBeenLastCalledWith(false);
+    expect(summary1.focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(document.activeElement).toBe(summary1);
+
+    vi.mocked(summary1.focus).mockClear();
+    expect(focusDisclosureSummary(menu1, { preventScroll: false })).toBe(
+      summary1,
+    );
+    expect(summary1.focus).toHaveBeenCalledWith({ preventScroll: false });
+
+    vi.mocked(summary1.focus).mockClear();
+    openMenu(menu1);
+    closeDisclosureMenu(shareBtn, { focusSummary: false, preventScroll: true });
+    expect(isDisclosureOpen(menu1)).toBe(false);
+    expect(summary1.focus).not.toHaveBeenCalled();
+
+    action.destroy();
+  });
 });
