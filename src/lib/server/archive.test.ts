@@ -1107,6 +1107,24 @@ describe('archive fetching safety and challenge detection', () => {
         '#EEEEEE',
       ),
     ).toBe(false);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<html style="background-color:#EEEEEE" style="color:red"></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(true);
+    expect(
+      hasRootHtmlBackgroundColor(
+        '<html style="color:red" style="background-color:#EEEEEE"></html>',
+        '#EEEEEE',
+      ),
+    ).toBe(false);
+    const unclosedDoctypeChallenge =
+      '<!DOCTYPE html [ <!ENTITY cmp "a > b"> <html style="background-color:#EEEEEE"></html>Just a moment... Verify you are a human';
+    expect(
+      hasRootHtmlBackgroundColor(unclosedDoctypeChallenge, '#EEEEEE'),
+    ).toBe(false);
+    expect(isCloudflareChallenge(unclosedDoctypeChallenge)).toBe(true);
   });
 
   it('completes root style checks and POST /api/articles/[id]/content in linear time on repeated unclosed <html tokens without stalling GET /login', async () => {
@@ -1945,6 +1963,45 @@ describe('archive fetching safety and challenge detection', () => {
       '.story',
     );
     expect(fallbackTitleExtracted?.title).toBe("Fallback — 'Clean' & ✓");
+
+    // Duplicate attributes (first-wins), unquoted '<' malformed-tag recovery, and closed/incomplete DOCTYPE subsets
+    const doctypeAndDuplicateMetaHtml =
+      "<!DOCTYPE html [ <!ENTITY fake \"<meta property='og:title' content='Spoofed Doctype Title'>\"> ]>" +
+      '<html><head>' +
+      '<meta property="og:title" content="Unclosed Meta" <meta property="og:title" property="twitter:card" content="First Duplicate Wins" content="Second Duplicate Ignored">' +
+      '<meta property="og:image" content="https://93.184.216.34/covers/first.jpg" content="https://93.184.216.34/covers/second.jpg">' +
+      `</head><body><article class="story"><p>${body}</p></article></body></html>`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(doctypeAndDuplicateMetaHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const duplicateMetaPublisher = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/duplicate-meta',
+      undefined,
+      '.story',
+    );
+    expect(duplicateMetaPublisher?.title).toBe('First Duplicate Wins');
+    expect(duplicateMetaPublisher?.imageUrl).toBe(
+      'https://93.184.216.34/covers/first.jpg',
+    );
+
+    const incompleteDoctypeHtml =
+      '<!DOCTYPE html [ <!ENTITY cmp "a > b"> <meta property="og:title" content="Leaked"><article class="story"><p>' +
+      body +
+      '</p></article>';
+    expect(
+      extractWithCssSelector(
+        incompleteDoctypeHtml,
+        'https://93.184.216.34/posts/incomplete-doctype',
+        '.story',
+      ),
+    ).toBeNull();
   });
 
   it('parses malformed unclosed <meta>, quote, and <title> HTML in linear time (< 200ms)', async () => {

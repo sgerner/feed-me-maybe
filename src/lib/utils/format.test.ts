@@ -12,16 +12,25 @@ import {
   findDoctypeEnd,
   findTagEnd,
   formatContent,
+  isHtmlOpenTagDelimiter,
+  isHtmlWhitespace,
+  isUsableImageSrc,
   normalizeFragmentHref,
   normalizeUserContentId,
   parseOpeningTagAttributes,
+  parseSrcsetCandidates,
   renderContent,
   resolveReaderAnchorFocusTarget,
   restoresUserContentIds,
   sanitizeHtml,
+  scanNamedOpeningTags,
+  scanOpeningTagEnd,
   shouldToggleReaderOutline,
   skipHtmlProlog,
+  stripDoctypeDeclarations,
+  stripHtmlComments,
   stripHtmlToText,
+  toAsciiLowerCase,
 } from './format';
 
 describe('formatContent', () => {
@@ -714,5 +723,125 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     );
     expect(parentBlockResolved?.tagName).toBe('P');
     expect(parentBlockResolved?.getAttribute('tabindex')).toBe('-1');
+  });
+});
+
+describe('shared HTML scanner and entity helpers', () => {
+  it('decodes typographic named entities and preserves plain strings', () => {
+    expect(decodeHtmlEntities('Plain ASCII text')).toBe('Plain ASCII text');
+    expect(
+      decodeHtmlEntities(
+        '&ldquo;Smart&rdquo; &mdash; &lsquo;quotes&rsquo; &ndash; wait&hellip;',
+      ),
+    ).toBe('“Smart” — ‘quotes’ – wait…');
+  });
+
+  it('exports srcset, ASCII lowercasing, delimiter, comment, and DOCTYPE helpers', () => {
+    expect(toAsciiLowerCase('İSTANBUL <IMG SRC="X">')).toHaveLength(
+      'İSTANBUL <IMG SRC="X">'.length,
+    );
+    expect(isHtmlWhitespace(' ')).toBe(true);
+    expect(isHtmlWhitespace('A')).toBe(false);
+    expect(isHtmlOpenTagDelimiter('/')).toBe(true);
+    expect(isHtmlOpenTagDelimiter('>')).toBe(true);
+    expect(isHtmlOpenTagDelimiter('x')).toBe(false);
+    expect(isUsableImageSrc('https://example.com/a.jpg')).toBe(true);
+    expect(isUsableImageSrc('data:image/gif;base64,R0lGODlhAQABAAAAACw=')).toBe(
+      false,
+    );
+
+    expect(
+      parseSrcsetCandidates(
+        'https://example.com/1x.jpg 1x, https://example.com/2x.jpg?a=1,2 2x, javascript:alert(1) 3x',
+      ),
+    ).toEqual([
+      { url: 'https://example.com/1x.jpg', descriptor: '1x', density: 1 },
+      {
+        url: 'https://example.com/2x.jpg?a=1,2',
+        descriptor: '2x',
+        density: 2,
+      },
+    ]);
+
+    expect(
+      stripDoctypeDeclarations(
+        stripHtmlComments(
+          '<!-- <p>hidden</p> --><!DOCTYPE html [ <!ENTITY x "a > b"> ]><p>visible</p>',
+        ),
+      ),
+    ).toBe('<p>visible</p>');
+    expect(
+      stripDoctypeDeclarations(
+        '<!DOCTYPE html [ <!ENTITY x "a > b"> <p>inside unclosed subset</p>',
+      ),
+    ).toBe('');
+    expect(
+      stripDoctypeDeclarations('<!-- <!DOCTYPE html [ --><p>preserved</p>'),
+    ).toBe('<!-- <!DOCTYPE html [ --><p>preserved</p>');
+    expect(findDoctypeEnd('<!DOCTYPE html [ <!ENTITY x "a > b"> ', 0)).toBe(-1);
+    expect(
+      skipHtmlProlog('<!-- comment --><!DOCTYPE html [ <!ENTITY x "a > b"> '),
+    ).toBe(-1);
+  });
+
+  it('scans opening tags with quoted >, malformed < recovery, unclosed quotes, and acceptValue filtering', () => {
+    expect(scanOpeningTagEnd('<img alt="a > b" src="ok.jpg">', 4)).toEqual({
+      tagEnd: 29,
+      nextIndex: 30,
+    });
+    expect(
+      scanOpeningTagEnd('<img src="unclosed.jpg" <img src="ok.jpg">', 4),
+    ).toEqual({
+      tagEnd: -1,
+      nextIndex: 24,
+    });
+    expect(scanOpeningTagEnd('<img src="unclosed', 4)).toEqual({
+      tagEnd: -1,
+      nextIndex: 18,
+    });
+    expect(
+      scanOpeningTagEnd(
+        '<meta content="unclosed><meta content="recovered">',
+        5,
+        {
+          recoverUnclosedQuotes: true,
+        },
+      ),
+    ).toEqual({
+      tagEnd: 23,
+      nextIndex: 24,
+    });
+    expect(findTagEnd('<div data-cmp="2 > 1">ok</div>', 4)).toBe(21);
+
+    const seen: string[] = [];
+    scanNamedOpeningTags(
+      '<imgx src="bad"><p>İstanbul</p><img src="drop" <IMG/alt="2 > 1" src="" src="good.jpg" src="later.jpg">',
+      'img',
+      (rawAttrs) => {
+        const parsed = parseOpeningTagAttributes(rawAttrs, {
+          acceptValue: (_name, value) => isUsableImageSrc(value),
+        });
+        if (parsed.src) seen.push(parsed.src);
+      },
+    );
+    expect(seen).toEqual(['good.jpg']);
+  });
+
+  it('preserves quoted >, first-wins duplicate attributes, and strips incomplete DOCTYPE subsets through sanitizeHtml and renderContent', () => {
+    const html = renderContent(
+      '<!DOCTYPE html [ <!ENTITY x "a > b"> ]>' +
+        '<p><a title="2 > 1" href="https://example.com/first" href="https://example.com/second">Link</a>' +
+        '<img alt="3 > 2" src="https://example.com/one.jpg" src="https://example.com/two.jpg"></p>',
+    );
+    expect(html).toContain('href="https://example.com/first"');
+    expect(html).not.toContain('https://example.com/second');
+    expect(html).toContain('src="https://example.com/one.jpg"');
+    expect(html).not.toContain('https://example.com/two.jpg');
+
+    expect(
+      sanitizeHtml(
+        '<!DOCTYPE html [ <!ENTITY broken "a > b"> <p>Should be stripped</p><script>alert(1)</script>',
+      ),
+    ).toBe('');
   });
 });

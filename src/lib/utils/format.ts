@@ -222,11 +222,19 @@ const NAMED_ENTITIES: Record<string, string> = {
   '&colon;': ':',
   '&tab;': '\t',
   '&newline;': '\n',
+  '&hellip;': '…',
+  '&ldquo;': '“',
+  '&lsquo;': '‘',
+  '&mdash;': '—',
+  '&ndash;': '–',
+  '&rdquo;': '”',
+  '&rsquo;': '’',
 };
 
 export function decodeHtmlEntities(text: string): string {
+  if (!text.includes('&')) return text;
   return text.replace(
-    /&(?:amp|lt|gt|quot|apos|nbsp|colon|tab|newline|#39|#x27|#x2F|#47|#(\d+)|#x([0-9a-fA-F]+));/gi,
+    /&(?:amp|lt|gt|quot|apos|nbsp|colon|tab|newline|hellip|ldquo|lsquo|mdash|ndash|rdquo|rsquo|#39|#x27|#x2F|#47|#(\d+)|#x([0-9a-fA-F]+));/gi,
     (match, dec, hex) => {
       if (dec !== undefined) {
         const code = Number.parseInt(dec, 10);
@@ -287,12 +295,29 @@ function hasAllowedScheme(
   return allowedSchemes.includes(schemeMatch[1].toLowerCase());
 }
 
-function parseSrcsetCandidates(
+export function isUsableImageSrc(value: string | undefined): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith('#')) return false;
+  return (
+    !isPlaceholderSrc(trimmed) && hasAllowedScheme(trimmed, ['http', 'https'])
+  );
+}
+
+export type SrcsetCandidate = {
+  url: string;
+  descriptor: string;
+  width?: number;
+  density?: number;
+};
+
+export function parseSrcsetCandidates(
   raw: string,
-  resolveUrl: (value: string | undefined) => string | undefined,
-): string | undefined {
+  resolveUrl: (value: string | undefined) => string | undefined = (value) =>
+    value?.trim() || undefined,
+): SrcsetCandidate[] {
   const tokens = raw.trim().split(/\s+/).filter(Boolean);
-  const entries: string[] = [];
+  const entries: SrcsetCandidate[] = [];
   let i = 0;
   while (i < tokens.length) {
     let urlToken = tokens[i++];
@@ -322,12 +347,23 @@ function parseSrcsetCandidates(
     }
 
     let descriptor = '';
+    let width: number | undefined;
+    let density: number | undefined;
     if (!hadTrailingComma && i < tokens.length) {
       const next = tokens[i];
       const commaIdx = next.indexOf(',');
       const candidateDesc = commaIdx === -1 ? next : next.slice(0, commaIdx);
-      if (/^\d+(?:\.\d+)?[wx]$/i.test(candidateDesc)) {
+      const descMatch = candidateDesc.match(/^(\d+(?:\.\d+)?)([wx])$/i);
+      if (descMatch) {
         descriptor = candidateDesc;
+        const numeric = Number.parseFloat(descMatch[1]);
+        if (Number.isFinite(numeric) && numeric > 0) {
+          if (descMatch[2].toLowerCase() === 'w') {
+            width = numeric;
+          } else {
+            density = numeric;
+          }
+        }
         if (commaIdx !== -1 && commaIdx < next.length - 1) {
           tokens[i] = next.slice(commaIdx + 1);
         } else {
@@ -336,17 +372,37 @@ function parseSrcsetCandidates(
       }
     }
     if (validUrl) {
-      entries.push(descriptor ? `${validUrl} ${descriptor}` : validUrl);
+      entries.push({
+        url: validUrl,
+        descriptor,
+        ...(width !== undefined ? { width } : {}),
+        ...(density !== undefined ? { density } : {}),
+      });
     }
   }
-  return entries.length ? entries.join(', ') : undefined;
+  return entries;
 }
 
-function isHtmlWhitespace(ch: string | undefined): boolean {
+function serializeSrcsetCandidates(
+  raw: string,
+  resolveUrl: (value: string | undefined) => string | undefined,
+): string | undefined {
+  const entries = parseSrcsetCandidates(raw, resolveUrl);
+  if (!entries.length) return undefined;
+  return entries
+    .map(({ url, descriptor }) => (descriptor ? `${url} ${descriptor}` : url))
+    .join(', ');
+}
+
+export function isHtmlWhitespace(ch: string | undefined): boolean {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
 }
 
-function toAsciiLowerName(value: string): string {
+export function isHtmlOpenTagDelimiter(ch: string | undefined): boolean {
+  return ch === '>' || ch === '/' || isHtmlWhitespace(ch);
+}
+
+export function toAsciiLowerCase(value: string): string {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
     if (code >= 0x41 && code <= 0x5a) {
@@ -395,40 +451,113 @@ function findUnclosedQuoteRecoveryGt(
   return html[prev] === '=' ? firstGt : -1;
 }
 
-export function findTagEnd(
+export type OpeningTagScanOptions = {
+  recoverUnclosedQuotes?: boolean;
+  restartOnUnquotedLt?: boolean;
+};
+
+export type OpeningTagScanResult = {
+  tagEnd: number;
+  nextIndex: number;
+};
+
+export function scanOpeningTagEnd(
   html: string,
   startIndex: number,
-  options?: { recoverUnclosedQuotes?: boolean },
-): number {
+  options?: OpeningTagScanOptions,
+): OpeningTagScanResult {
   const recover = options?.recoverUnclosedQuotes === true;
+  const restartOnLt = options?.restartOnUnquotedLt !== false;
+
   for (let i = startIndex; i < html.length; i++) {
     const ch = html[i];
     if (ch === '"' || ch === "'") {
       const closeQuote = html.indexOf(ch, i + 1);
       if (closeQuote === -1) {
-        return recover ? html.indexOf('>', i + 1) : -1;
+        if (recover) {
+          const fallbackGt = html.indexOf('>', i + 1);
+          return fallbackGt === -1
+            ? { tagEnd: -1, nextIndex: html.length }
+            : { tagEnd: fallbackGt, nextIndex: fallbackGt + 1 };
+        }
+        return { tagEnd: -1, nextIndex: html.length };
       }
       const recoveryGt = findUnclosedQuoteRecoveryGt(html, i, closeQuote);
       if (recoveryGt !== -1) {
-        return recover ? recoveryGt : -1;
+        return recover
+          ? { tagEnd: recoveryGt, nextIndex: recoveryGt + 1 }
+          : { tagEnd: -1, nextIndex: recoveryGt + 1 };
       }
       i = closeQuote;
+    } else if (ch === '<' && restartOnLt) {
+      return { tagEnd: -1, nextIndex: i };
     } else if (ch === '>') {
-      return i;
+      return { tagEnd: i, nextIndex: i + 1 };
     }
   }
-  return -1;
+
+  return { tagEnd: -1, nextIndex: html.length };
+}
+
+export function findTagEnd(
+  html: string,
+  startIndex: number,
+  options?: OpeningTagScanOptions,
+): number {
+  return scanOpeningTagEnd(html, startIndex, {
+    recoverUnclosedQuotes: options?.recoverUnclosedQuotes,
+    restartOnUnquotedLt: options?.restartOnUnquotedLt ?? false,
+  }).tagEnd;
+}
+
+export function scanNamedOpeningTags(
+  html: string,
+  tagName: string,
+  onTag: (
+    attrSource: string,
+    tagStart: number,
+    tagEnd: number,
+  ) => boolean | void,
+  options?: OpeningTagScanOptions & { lowerHtml?: string },
+): void {
+  const needle = `<${toAsciiLowerCase(tagName)}`;
+  if (html.length <= needle.length || html.indexOf('<') === -1) return;
+
+  const lower = options?.lowerHtml ?? toAsciiLowerCase(html);
+  let cursor = 0;
+
+  while (cursor < lower.length) {
+    const openIndex = lower.indexOf(needle, cursor);
+    if (openIndex === -1) break;
+
+    const afterName = openIndex + needle.length;
+    if (afterName >= html.length) break;
+
+    if (!isHtmlOpenTagDelimiter(html[afterName])) {
+      cursor = afterName;
+      continue;
+    }
+
+    const { tagEnd, nextIndex } = scanOpeningTagEnd(html, afterName, options);
+    cursor = nextIndex;
+    if (tagEnd === -1) {
+      continue;
+    }
+
+    if (onTag(html.slice(afterName, tagEnd), openIndex, tagEnd) === false) {
+      return;
+    }
+  }
 }
 
 export function findDoctypeEnd(html: string, startIndex: number): number {
-  let quote: '"' | "'" | null = null;
   let bracketDepth = 0;
   for (let i = startIndex; i < html.length; i++) {
     const ch = html[i];
-    if (quote) {
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
+    if (ch === '"' || ch === "'") {
+      const closeQuote = html.indexOf(ch, i + 1);
+      if (closeQuote === -1) return -1;
+      i = closeQuote;
     } else if (
       ch === '<' &&
       html[i + 1] === '!' &&
@@ -463,6 +592,12 @@ function matchesAsciiDoctypePrefix(html: string, index: number): boolean {
   return true;
 }
 
+function isDoctypeBoundary(ch: string | undefined): boolean {
+  return (
+    ch === '>' || ch === '[' || ch === '"' || ch === "'" || isHtmlWhitespace(ch)
+  );
+}
+
 export function skipHtmlProlog(html: string): number {
   let i = html.charCodeAt(0) === 0xfeff ? 1 : 0;
 
@@ -489,8 +624,7 @@ export function skipHtmlProlog(html: string): number {
     }
 
     if (matchesAsciiDoctypePrefix(html, i)) {
-      const next = html[i + 9];
-      if (next === '>' || isHtmlWhitespace(next)) {
+      if (isDoctypeBoundary(html[i + 9])) {
         const doctypeEnd = findDoctypeEnd(html, i + 9);
         if (doctypeEnd === -1) return -1;
         i = doctypeEnd + 1;
@@ -505,7 +639,34 @@ export function skipHtmlProlog(html: string): number {
   return -1;
 }
 
-function stripDoctypeDeclarations(html: string): string {
+export function stripHtmlComments(html: string): string {
+  let openIndex = html.indexOf('<!--');
+  if (openIndex === -1) {
+    return html;
+  }
+
+  let cursor = 0;
+  const parts: string[] = [];
+  while (openIndex !== -1) {
+    if (openIndex > cursor) {
+      parts.push(html.slice(cursor, openIndex));
+    }
+    const closeIndex = html.indexOf('-->', openIndex + 4);
+    if (closeIndex === -1) {
+      cursor = html.length;
+      break;
+    }
+    cursor = closeIndex + 3;
+    openIndex = html.indexOf('<!--', cursor);
+  }
+
+  if (cursor < html.length) {
+    parts.push(html.slice(cursor));
+  }
+  return parts.join('');
+}
+
+export function stripDoctypeDeclarations(html: string): string {
   let searchFrom = 0;
   let cursor = 0;
   let parts: string[] | null = null;
@@ -514,15 +675,17 @@ function stripDoctypeDeclarations(html: string): string {
     const bangIndex = html.indexOf('<!', searchFrom);
     if (bangIndex === -1) break;
 
+    if (html.startsWith('<!--', bangIndex)) {
+      const closeComment = html.indexOf('-->', bangIndex + 4);
+      if (closeComment === -1) break;
+      searchFrom = closeComment + 3;
+      continue;
+    }
+
     const boundary = html[bangIndex + 9];
     const isDoctype =
       matchesAsciiDoctypePrefix(html, bangIndex) &&
-      (boundary === undefined ||
-        boundary === '>' ||
-        boundary === '[' ||
-        boundary === '"' ||
-        boundary === "'" ||
-        isHtmlWhitespace(boundary));
+      (boundary === undefined || isDoctypeBoundary(boundary));
     if (!isDoctype) {
       searchFrom = bangIndex + 2;
       continue;
@@ -550,8 +713,13 @@ function stripDoctypeDeclarations(html: string): string {
   return parts.join('');
 }
 
+export type ParseOpeningTagAttributesOptions = {
+  acceptValue?: (name: string, value: string) => boolean;
+};
+
 export function parseOpeningTagAttributes(
   attrSource: string,
+  options?: ParseOpeningTagAttributesOptions,
 ): Record<string, string> {
   let end = attrSource.length;
   while (end > 0 && isHtmlWhitespace(attrSource[end - 1])) {
@@ -561,6 +729,7 @@ export function parseOpeningTagAttributes(
     end--;
   }
 
+  const acceptValue = options?.acceptValue;
   const attrs: Record<string, string> = {};
   let i = 0;
 
@@ -597,7 +766,7 @@ export function parseOpeningTagAttributes(
     ) {
       i++;
     }
-    const name = toAsciiLowerName(attrSource.slice(nameStart, i));
+    const name = toAsciiLowerCase(attrSource.slice(nameStart, i));
 
     while (i < end && isHtmlWhitespace(attrSource[i])) {
       i++;
@@ -630,7 +799,10 @@ export function parseOpeningTagAttributes(
     }
 
     if (name && !(name in attrs)) {
-      attrs[name] = decodeHtmlEntities(rawValue);
+      const decoded = decodeHtmlEntities(rawValue);
+      if (!acceptValue || acceptValue(name, decoded)) {
+        attrs[name] = decoded;
+      }
     }
   }
 
@@ -660,6 +832,35 @@ function addImageLinkAriaLabels(sanitizedHtml: string): string {
 
 export const MAX_OPEN_TAG_DEPTH = 256;
 
+export function resolveHtmlUrl(
+  value: string | undefined,
+  baseUrl?: string,
+): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('#')) return trimmed;
+  if (trimmed.startsWith('//')) {
+    if (baseUrl) {
+      try {
+        return new URL(trimmed, baseUrl).href;
+      } catch {
+        // Fall back to HTTPS upgrade when baseUrl is invalid.
+      }
+    }
+    try {
+      return new URL(`https:${trimmed}`).href;
+    } catch {
+      return undefined;
+    }
+  }
+  if (!baseUrl) return trimmed;
+  try {
+    return new URL(trimmed, baseUrl).href;
+  } catch {
+    return trimmed;
+  }
+}
+
 /**
  * Sanitize content from feeds, AI providers, archives, and Reddit before it
  * reaches a Svelte {@html} sink. Implemented without heavy Node/PostCSS CJS
@@ -671,36 +872,11 @@ export function sanitizeHtml(
 ): string {
   if (!html) return '';
 
-  const resolveUrl = (value: string | undefined): string | undefined => {
-    const trimmed = value?.trim();
-    if (!trimmed) return undefined;
-    if (trimmed.startsWith('#')) return trimmed;
-    if (trimmed.startsWith('//')) {
-      if (baseUrl) {
-        try {
-          return new URL(trimmed, baseUrl).href;
-        } catch {
-          // Fall back to HTTPS upgrade when baseUrl is invalid.
-        }
-      }
-      try {
-        return new URL(`https:${trimmed}`).href;
-      } catch {
-        return undefined;
-      }
-    }
-    if (!baseUrl) return trimmed;
-    try {
-      return new URL(trimmed, baseUrl).href;
-    } catch {
-      return trimmed;
-    }
-  };
+  const resolveUrl = (value: string | undefined): string | undefined =>
+    resolveHtmlUrl(value, baseUrl);
 
   // Strip comments, declarations, and processing instructions first.
-  const stripped = stripDoctypeDeclarations(
-    html.replace(/<!--[\s\S]*?(?:-->|$)/g, ''),
-  )
+  const stripped = stripDoctypeDeclarations(stripHtmlComments(html))
     .replace(/<\?[\s\S]*?(?:\?>|$)/g, '')
     .replace(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, '$1');
 
@@ -882,7 +1058,7 @@ export function sanitizeHtml(
 
       const rawSrcset = attrs.srcset || attrs['data-srcset'];
       const srcset = rawSrcset
-        ? parseSrcsetCandidates(rawSrcset, resolveUrl)
+        ? serializeSrcsetCandidates(rawSrcset, resolveUrl)
         : undefined;
       if (srcset) {
         attrs.srcset = srcset;
@@ -892,7 +1068,7 @@ export function sanitizeHtml(
     } else if (tagName === 'source') {
       const rawSrcset = attrs.srcset || attrs['data-srcset'];
       const srcset = rawSrcset
-        ? parseSrcsetCandidates(rawSrcset, resolveUrl)
+        ? serializeSrcsetCandidates(rawSrcset, resolveUrl)
         : undefined;
       if (srcset) {
         attrs.srcset = srcset;

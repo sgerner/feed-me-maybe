@@ -4,9 +4,15 @@ import {
   decodeHtmlEntities,
   findTagEnd,
   formatContent,
+  isHtmlOpenTagDelimiter,
+  isHtmlWhitespace,
   parseOpeningTagAttributes,
   sanitizeHtml as sanitizeContent,
+  scanNamedOpeningTags,
   skipHtmlProlog,
+  stripDoctypeDeclarations,
+  stripHtmlComments,
+  toAsciiLowerCase,
 } from '#lib/utils/format.ts';
 import {
   MAX_HTML_RESPONSE_BYTES,
@@ -100,10 +106,6 @@ async function fetchPage(
 }
 
 const MAX_ROOT_HTML_TAG_LENGTH = 4096;
-
-function isHtmlWhitespaceChar(ch: string | undefined): boolean {
-  return ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\f';
-}
 
 function matchesBackgroundColorValue(
   rawValue: string,
@@ -331,18 +333,8 @@ function extractSnapshotIdsFromSearchPage(
   return [...ids];
 }
 
-function toAsciiLowerCase(value: string): string {
-  const lower = value.toLowerCase();
-  if (lower.length === value.length) {
-    return lower;
-  }
-  return value.replace(/[A-Z]/g, (ch) =>
-    String.fromCharCode(ch.charCodeAt(0) + 32),
-  );
-}
-
-function isHtmlOpenTagDelimiter(ch: string | undefined): boolean {
-  return ch === '>' || ch === '/' || isHtmlWhitespaceChar(ch);
+function cleanArchiveHtml(html: string): string {
+  return stripDoctypeDeclarations(stripHtmlComments(html));
 }
 
 function extractMetaContentFromLower(
@@ -353,28 +345,13 @@ function extractMetaContentFromLower(
   const targetProperty = toAsciiLowerCase(property.trim());
   if (!targetProperty) return undefined;
 
-  let cursor = 0;
-  while (cursor < lowerHtml.length) {
-    const openIndex = lowerHtml.indexOf('<meta', cursor);
-    if (openIndex === -1) break;
-
-    const afterTagName = openIndex + 5;
-    if (afterTagName >= lowerHtml.length) break;
-
-    if (!isHtmlOpenTagDelimiter(lowerHtml[afterTagName])) {
-      cursor = afterTagName;
-      continue;
-    }
-
-    const closeIndex = findTagEnd(html, afterTagName, {
-      recoverUnclosedQuotes: true,
-    });
-    if (closeIndex === -1) break;
-
-    if (closeIndex > afterTagName) {
-      const attrs = parseOpeningTagAttributes(
-        html.slice(afterTagName, closeIndex),
-      );
+  let foundContent: string | undefined;
+  scanNamedOpeningTags(
+    html,
+    'meta',
+    (attrSource) => {
+      if (!attrSource) return;
+      const attrs = parseOpeningTagAttributes(attrSource);
       const propName = attrs.property
         ? toAsciiLowerCase(attrs.property.trim())
         : '';
@@ -382,15 +359,15 @@ function extractMetaContentFromLower(
       if (propName === targetProperty || metaName === targetProperty) {
         const content = attrs.content?.trim();
         if (content) {
-          return content;
+          foundContent = content;
+          return false;
         }
       }
-    }
+    },
+    { lowerHtml, recoverUnclosedQuotes: true },
+  );
 
-    cursor = closeIndex + 1;
-  }
-
-  return undefined;
+  return foundContent;
 }
 
 function extractImageFromLower(
@@ -414,7 +391,7 @@ function extractImageFromHtml(
   html: string,
   pageUrl: string,
 ): string | undefined {
-  const cleaned = stripHtmlComments(html);
+  const cleaned = cleanArchiveHtml(html);
   return extractImageFromLower(cleaned, toAsciiLowerCase(cleaned), pageUrl);
 }
 
@@ -446,33 +423,6 @@ function stripTags(value: string): string {
   }
   if (cursor < value.length) {
     parts.push(value.slice(cursor));
-  }
-  return parts.join('');
-}
-
-function stripHtmlComments(html: string): string {
-  let openIndex = html.indexOf('<!--');
-  if (openIndex === -1) {
-    return html;
-  }
-
-  let cursor = 0;
-  const parts: string[] = [];
-  while (openIndex !== -1) {
-    if (openIndex > cursor) {
-      parts.push(html.slice(cursor, openIndex));
-    }
-    const closeIndex = html.indexOf('-->', openIndex + 4);
-    if (closeIndex === -1) {
-      cursor = html.length;
-      break;
-    }
-    cursor = closeIndex + 3;
-    openIndex = html.indexOf('<!--', cursor);
-  }
-
-  if (cursor < html.length) {
-    parts.push(html.slice(cursor));
   }
   return parts.join('');
 }
@@ -519,10 +469,7 @@ function findNextCloseTag(
     if (start === -1) return null;
 
     let cursor = start + prefix.length;
-    while (
-      cursor < lowerHtml.length &&
-      isHtmlWhitespaceChar(lowerHtml[cursor])
-    ) {
+    while (cursor < lowerHtml.length && isHtmlWhitespace(lowerHtml[cursor])) {
       cursor++;
     }
 
@@ -597,12 +544,12 @@ function extractTitleFromLower(
 }
 
 function extractTitleFromHtml(html: string, fallback: string): string {
-  const cleaned = stripHtmlComments(html);
+  const cleaned = cleanArchiveHtml(html);
   return extractTitleFromLower(cleaned, toAsciiLowerCase(cleaned), fallback);
 }
 
 function extractCandidateHtml(html: string): string {
-  const cleaned = stripHtmlComments(html);
+  const cleaned = cleanArchiveHtml(html);
   const lowerCleaned = toAsciiLowerCase(cleaned);
   const bodyRange = findFirstClosedTagInnerRange(lowerCleaned, 'body');
   const body = bodyRange
@@ -1114,12 +1061,16 @@ export function extractWithCssSelector(
   }
 
   try {
-    const { document } = parseHTML(html);
+    const domHtml = stripDoctypeDeclarations(html);
+    if (!domHtml.trim()) {
+      return null;
+    }
+    const { document } = parseHTML(domHtml);
     return extractFromDocumentWithCssSelector(
       document,
       pageUrl,
       validation.normalized,
-      () => extractTitleFromHtml(html, ''),
+      () => extractTitleFromHtml(domHtml, ''),
     );
   } catch {
     return null;
@@ -1148,7 +1099,9 @@ function extractWithReadability(
   pageUrl: string,
 ): { title: string; content: string } | null {
   try {
-    const { document } = parseHTML(html);
+    const domHtml = stripDoctypeDeclarations(html);
+    if (!domHtml.trim()) return null;
+    const { document } = parseHTML(domHtml);
     return extractFromDocumentWithReadability(document, pageUrl);
   } catch {
     return null;
@@ -1163,14 +1116,17 @@ export async function fetchPublisherArticle(
   const page = await fetchPage(url, 12000, proxyBaseUrl);
   if (!page || isCloudflareChallenge(page.html)) return null;
 
+  const domHtml = stripDoctypeDeclarations(page.html);
+  if (!domHtml.trim()) return null;
+
   let document: ParsedDocument;
   try {
-    ({ document } = parseHTML(page.html));
+    ({ document } = parseHTML(domHtml));
   } catch {
     return null;
   }
 
-  const cleanedHtml = stripHtmlComments(page.html);
+  const cleanedHtml = stripHtmlComments(domHtml);
   const lowerHtml = toAsciiLowerCase(cleanedHtml);
   const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, page.url);
   const trimmedSelector = cssSelector?.trim() || '';
