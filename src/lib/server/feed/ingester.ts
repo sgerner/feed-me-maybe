@@ -1317,34 +1317,26 @@ export function commitFetchedFeedResult(options: {
         ? item.author.slice(0, MAX_AUTHOR_LENGTH)
         : '';
 
-      const articleColumnEntries: Array<[string, string | number | null]> = [
-        ['id', articleId],
-        ['feed_id', feedId],
-        ['guid', guid],
-        ['url', normalizedUrl],
-        ['title', item.title],
-        ['author', boundedAuthor],
-        ['summary', sanitizedSummary],
-        ['content', sanitizedContent],
-        ['image_url', item.imageUrl || ''],
-        ...(supportsExternalUrl
-          ? ([['external_url', item.externalUrl || '']] as Array<
-              [string, string | number | null]
-            >)
-          : []),
-        ...(supportsCommentsUrl
-          ? ([['comments_url', item.commentsUrl || '']] as Array<
-              [string, string | number | null]
-            >)
-          : []),
-        ['categories', JSON.stringify(item.categories)],
-        ['published_at', storedPublishedAt],
-        ['fetched_at', fetchedAt],
-        ['created_at', batchFetchedAt],
-        ['updated_at', batchFetchedAt],
-      ];
-      pendingInsertRows.push(articleColumnEntries.map(([, value]) => value));
+      pendingInsertRows.push([
+        articleId,
+        feedId,
+        guid,
+        normalizedUrl,
+        item.title,
+        boundedAuthor,
+        sanitizedSummary,
+        sanitizedContent,
+        item.imageUrl || '',
+        ...(supportsExternalUrl ? [item.externalUrl || ''] : []),
+        ...(supportsCommentsUrl ? [item.commentsUrl || ''] : []),
+        JSON.stringify(item.categories),
+        storedPublishedAt,
+        fetchedAt,
+        batchFetchedAt,
+        batchFetchedAt,
+      ]);
       if (pendingInsertRows.length >= ARTICLE_INSERT_CHUNK_SIZE) {
+        flushPendingInserts();
       }
 
       newArticleIds.push(articleId);
