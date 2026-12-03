@@ -318,7 +318,10 @@
       });
       if (selectedFeedId) params.set('feedId', selectedFeedId);
       if (appliedQuery.trim()) params.set('q', appliedQuery.trim());
-      if (append && nextCursor) params.set('cursor', nextCursor);
+      if (append) {
+        if (nextCursor) params.set('cursor', nextCursor);
+        params.set('includeCounts', '0');
+      }
 
       const response = await fetch(`/api/article-state/recovery?${params}`, {
         signal: AbortSignal.any([
@@ -371,7 +374,7 @@
       if (append) {
         writeRecoveryReaderQueue();
       }
-      if (payload.reasonCounts) {
+      if (!append && payload.reasonCounts) {
         reasonCounts = {
           actionable: Number(payload.reasonCounts.actionable || 0),
           all: Number(payload.reasonCounts.all || 0),
@@ -381,7 +384,7 @@
           hide_on_open: Number(payload.reasonCounts.hide_on_open || 0),
         };
       }
-      if (Array.isArray(payload.feeds)) {
+      if (!append && Array.isArray(payload.feeds)) {
         feeds = payload.feeds;
       }
       if (!silent) {

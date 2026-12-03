@@ -247,7 +247,7 @@ function matchesOfflineSearchFilters(
     return { matched: false };
   }
 
-  const blob = [
+  const fields = [
     article.title,
     article.feedTitle || feedMeta?.title || '',
     cached?.author || '',
@@ -255,9 +255,9 @@ function matchesOfflineSearchFilters(
     cached?.content || '',
     cached?.feed_category || feedMeta?.category || '',
     cached?.categories || '',
-  ].join(' ');
+  ];
 
-  return { matched: matchesOfflineTextQuery(tokens, blob) };
+  return { matched: matchesOfflineTextQuery(tokens, fields) };
 }
 
 export type OfflineRecoveryProjection = {

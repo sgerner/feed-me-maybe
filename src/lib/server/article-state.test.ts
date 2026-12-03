@@ -954,19 +954,23 @@ describe('article state foundation', () => {
 
     const searchPage2Res = await getStateRecovery({
       url: new URL(
-        `http://localhost/api/article-state/recovery?reason=all&q=neutrino&limit=5&cursor=${encodeURIComponent(searchPage1.nextCursor!)}`,
+        `http://localhost/api/article-state/recovery?reason=all&q=neutrino&limit=5&includeCounts=0&cursor=${encodeURIComponent(searchPage1.nextCursor!)}`,
       ),
       locals: { sessionId: 'sess' },
     } as never);
     const searchPage2 = (await searchPage2Res.json()) as {
       articles: Array<{ id: string }>;
       nextCursor: string | null;
+      reasonCounts?: unknown;
+      feeds?: unknown;
     };
     expect(searchPage2.articles.map((a) => a.id)).toEqual([
       'rec-author-content',
       'rec-open',
     ]);
     expect(searchPage2.nextCursor).toBeNull();
+    expect('reasonCounts' in searchPage2).toBe(false);
+    expect('feeds' in searchPage2).toBe(false);
 
     // Search matches author, summary, feed_title, and category
     for (const [query, expectedIds] of [
@@ -990,12 +994,18 @@ describe('article state foundation', () => {
       expect(data.articles.map((a) => a.id)).toEqual(expectedIds);
     }
 
-    // Invalid reason returns 400
+    // Invalid reason or empty state list returns 400
     const badReason = await getStateRecovery({
       url: new URL('http://localhost/api/article-state/recovery?reason=bogus'),
       locals: { sessionId: 'sess' },
     } as never);
     expect(badReason.status).toBe(400);
+
+    const emptyStateList = await getStateRecovery({
+      url: new URL('http://localhost/api/article-state/recovery?q=is%3A,,,'),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(emptyStateList.status).toBe(400);
   });
 
   it('atomically restores 500 articles in one batch and reverts the entire batch on undo', async () => {

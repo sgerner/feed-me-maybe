@@ -10,9 +10,14 @@ import {
   formatCategorySearchToken,
   isSavedSearchLoaded,
   isUnreadOnlyStream,
+  parseSearchQuery,
+  resolveSearchSort,
+  searchCachedArticles,
+  SearchQueryError,
   shouldRemoveArticleFromStream,
   shouldRemoveOfflineUpdatedArticle,
   splitPrimaryStateFilter,
+  type CachedSearchableArticle,
   type SavedSearchQueryTarget,
 } from './search-query';
 
@@ -299,5 +304,76 @@ describe('category unread search scoping and match count deltas', () => {
     // Clamps at 0
     expect(applyMatchCountDelta(0, -1)).toBe(0);
     expect(applyMatchCountDelta(1, -5)).toBe(0);
+  });
+});
+
+describe('offline search evaluator and parser edge cases', () => {
+  it('rejects empty comma state lists and resolves sort consistently', () => {
+    expect(() => parseSearchQuery('is:,,,')).toThrow(SearchQueryError);
+
+    const filterOnly = parseSearchQuery('is:unread');
+    expect(resolveSearchSort(filterOnly)).toBe('recent');
+    expect(resolveSearchSort(filterOnly, 'relevance')).toBe('recent');
+
+    const withTerms = parseSearchQuery('quantum is:unread');
+    expect(resolveSearchSort(withTerms)).toBe('relevance');
+    expect(resolveSearchSort(withTerms, 'recent')).toBe('recent');
+  });
+
+  it('evaluates searchCachedArticles with field weights, visibility rules, and feed metadata fallback', () => {
+    const articles: CachedSearchableArticle[] = [
+      {
+        id: 'title-hit',
+        url: 'https://example.com/1',
+        title: 'Quantum compiler design',
+        summary: '<p>Overview</p>',
+        feed_id: 'f1',
+        published_at: 1_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'content-hit',
+        url: 'https://example.com/2',
+        title: 'Weekly digest',
+        content: '<p>Includes quantum notes &mdash; brief mention.</p>',
+        feed_id: 'f1',
+        published_at: 5_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'hidden-hit',
+        url: 'https://example.com/3',
+        title: 'Quantum hidden item',
+        feed_id: 'f1',
+        published_at: 9_000,
+        read: false,
+        saved: false,
+        hidden: true,
+      },
+    ];
+    const feeds = [
+      { id: 'f1', title: 'Systems Lab', category: 'Research', enabled: true },
+    ];
+
+    const relevanceResult = searchCachedArticles(articles, {
+      query: 'quantum category:Research',
+      sort: 'relevance',
+      feeds,
+    });
+    expect(relevanceResult.sort).toBe('relevance');
+    expect(relevanceResult.articles.map((a) => a.id)).toEqual([
+      'title-hit',
+      'content-hit',
+    ]);
+
+    const hiddenResult = searchCachedArticles(articles, {
+      query: 'quantum is:hidden',
+      feeds,
+    });
+    expect(hiddenResult.articles.map((a) => a.id)).toEqual(['hidden-hit']);
   });
 });

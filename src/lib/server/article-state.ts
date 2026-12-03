@@ -2236,7 +2236,8 @@ export function listRecoveryArticles(
 
   if (cursor) {
     rowWhereParts.push(
-      `(${stateChangedExpr} < ? OR (${stateChangedExpr} = ? AND a.id < ?))`,
+      `${stateChangedExpr} <= ?`,
+      `(${stateChangedExpr} < ? OR a.id < ?)`,
     );
     rowParams.push(cursor.timestamp, cursor.timestamp, cursor.id);
   }
@@ -2256,54 +2257,32 @@ export function listRecoveryArticles(
       ? `WHERE ${outerReasonPredicate.sql}`
       : '';
 
-  const innerLimitClause = needsPostClassificationFilter ? '' : 'LIMIT ?';
-  const innerLimitParams = needsPostClassificationFilter ? [] : [limit + 1];
-  const outerLimitClause = needsPostClassificationFilter ? 'LIMIT ?' : '';
-  const outerLimitParams = needsPostClassificationFilter ? [limit + 1] : [];
-
   const rows = db
     .prepare(
       `
-      WITH ordered_candidates AS MATERIALIZED (
+      SELECT id, title, url, feed_id, feed_title,
+             read, read_at, saved, saved_at, hidden, hidden_at,
+             thumbs_up, thumbs_down, rejected, rejected_at, state_version,
+             state_changed_at, hide_reason
+      FROM (
         SELECT a.id, a.title, a.url, a.feed_id,
                COALESCE(f.title, '') AS feed_title,
                a.read, a.read_at, a.saved, a.saved_at, a.hidden, a.hidden_at,
                a.thumbs_up, a.thumbs_down, a.rejected, a.rejected_at, a.state_version,
-               ${stateChangedExpr} AS state_changed_at
+               ${stateChangedExpr} AS state_changed_at,
+               (${buildRecoveryHideReasonExpression('a')}) AS hide_reason
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         ${searchClauses.searchJoin}
         WHERE ${rowWhereParts.join(' AND ')}
-        ORDER BY state_changed_at DESC, a.id DESC
-        ${innerLimitClause}
-      ),
-      classified_candidates AS (
-        SELECT c.id, c.title, c.url, c.feed_id, c.feed_title,
-               c.read, c.read_at, c.saved, c.saved_at, c.hidden, c.hidden_at,
-               c.thumbs_up, c.thumbs_down, c.rejected, c.rejected_at, c.state_version,
-               c.state_changed_at,
-               (${buildRecoveryHideReasonExpression('c')}) AS hide_reason
-        FROM ordered_candidates c
+        ORDER BY ${stateChangedExpr} DESC, a.id DESC
+        LIMIT -1 OFFSET 0
       )
-      SELECT *
-      FROM (
-        SELECT id, title, url, feed_id, feed_title,
-               read, read_at, saved, saved_at, hidden, hidden_at,
-               thumbs_up, thumbs_down, rejected, rejected_at, state_version,
-               state_changed_at, hide_reason
-        FROM classified_candidates
-        ${outerReasonWhere}
-        ${outerLimitClause}
-      )
-      ORDER BY state_changed_at DESC, id DESC
+      ${outerReasonWhere}
+      LIMIT ?
     `,
     )
-    .all(
-      ...rowParams,
-      ...innerLimitParams,
-      ...outerReasonPredicate.params,
-      ...outerLimitParams,
-    ) as Array<
+    .all(...rowParams, ...outerReasonPredicate.params, limit + 1) as Array<
     RawArticleState & {
       title: string;
       url: string;

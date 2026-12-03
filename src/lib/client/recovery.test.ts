@@ -290,5 +290,58 @@ describe('recovery client helpers', () => {
     expect(matchedAccentedQuery.articles.map((a) => a.id)).toEqual([
       'newer-state-older-cache',
     ]);
+
+    // Whole-word matching prevents substring false positives/negatives, ignores <script>, and prevents cross-field phrases
+    const edgeCases: Array<OfflineArticle & { updatedAt: number }> = [
+      {
+        id: 'edge-1',
+        url: 'https://gamma.example/edge-1',
+        title: 'Category theory overview',
+        author: 'Ada Lovelace',
+        feed_id: 'feed-gamma',
+        summary:
+          '<script>window.secretToken = "hiddenword";</script><p> latency&mdash;budget notes </p>',
+        hidden: true,
+        hide_reason: 'manual_hide',
+        state_changed_at: 5_000,
+        updatedAt: 5_000,
+      },
+    ];
+
+    expect(
+      projectOfflineRecovery(edgeCases, {
+        reason: 'actionable',
+        feedId: '',
+        appliedQuery: 'cat',
+      }).articles,
+    ).toHaveLength(0);
+    expect(
+      projectOfflineRecovery(edgeCases, {
+        reason: 'actionable',
+        feedId: '',
+        appliedQuery: '-cat category',
+      }).articles.map((a) => a.id),
+    ).toEqual(['edge-1']);
+    expect(
+      projectOfflineRecovery(edgeCases, {
+        reason: 'actionable',
+        feedId: '',
+        appliedQuery: 'hiddenword',
+      }).articles,
+    ).toHaveLength(0);
+    expect(
+      projectOfflineRecovery(edgeCases, {
+        reason: 'actionable',
+        feedId: '',
+        appliedQuery: '"latency budget"',
+      }).articles.map((a) => a.id),
+    ).toEqual(['edge-1']);
+    expect(
+      projectOfflineRecovery(edgeCases, {
+        reason: 'actionable',
+        feedId: '',
+        appliedQuery: '"overview Ada"',
+      }).articles,
+    ).toHaveLength(0);
   });
 });
