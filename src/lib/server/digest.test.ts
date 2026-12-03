@@ -154,7 +154,7 @@ describe('weekly digest', () => {
     expect(first.totalFeeds).toBe(2);
     expect(first.topStories.length).toBeGreaterThan(0);
     expect(first.missedStories.length).toBeGreaterThan(0);
-    expect(first.themes.length).toBeGreaterThan(0);
+    expect(first.themes).toEqual([]);
     expect(first.summary).toBeTruthy();
 
     const second = await getWeeklyDigestArticles(now + 1_000);
@@ -817,9 +817,29 @@ describe('weekly digest', () => {
       now,
       now,
     );
+    db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, read, saved, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'recent-second',
+      'feed-1',
+      'https://example.com/second',
+      'Major update rollout notes',
+      'Second story sharing object-shaped categories.',
+      0,
+      0,
+      0,
+      now - 1000,
+      now - 1000,
+      85,
+      85,
+      '[{"label":"ai"},{"name":"release"}]',
+      now,
+      now,
+    );
 
     const result = await getWeeklyDigestArticles(now);
     const themeNames = result.themes.map((theme) => theme.name);
+    expect(themeNames.length).toBeGreaterThan(0);
     expect(themeNames).not.toContain('Object Object');
     expect(
       themeNames.every((name) => {
@@ -3948,5 +3968,122 @@ describe('weekly digest', () => {
     expect(aiSpy).not.toHaveBeenCalled();
 
     aiSpy.mockRestore();
+  });
+
+  it('requires at least 2 stories for heuristic themes, reconciles projected theme summary counts to 3 links, and excludes 0-story runs from history', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const { GET } = await import('../../routes/api/digest/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('calm_daily_briefing_history', ?, ?)",
+    ).run(
+      JSON.stringify([
+        {
+          generatedAt: now - 10_000,
+          windowDays: 7,
+          totalArticles: 0,
+          headline: 'Quiet empty run',
+          aiGenerated: false,
+          signature: 'empty-sig',
+        },
+        {
+          generatedAt: now - 20_000,
+          windowDays: 14,
+          totalArticles: 4,
+          headline: 'Non-empty 14-day run',
+          aiGenerated: true,
+          signature: 'valid-sig-14',
+        },
+      ]),
+      now,
+    );
+
+    // 0-story run does not append to history and filters out legacy 0-story history entries
+    const emptyDigest = await getWeeklyDigestArticles({
+      now,
+      windowDays: 1,
+      forceRefresh: true,
+    });
+    expect(emptyDigest.totalArticles).toBe(0);
+    expect(emptyDigest.history.map((item) => item.signature)).toEqual([
+      'valid-sig-14',
+    ]);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-theme-test',
+      'https://themes.example.com/rss',
+      'Theme Feed',
+      now,
+      now,
+    );
+
+    // Single isolated story must NOT produce a single-story fallback n-gram theme
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, published_at, fetched_at,
+          heuristic_score, combined_score, categories, created_at, updated_at)
+       VALUES ('solo-1', 'feed-theme-test', 'https://themes.example.com/solo-1',
+         'Isolated archipelago expedition', 'Unique standalone travel dispatch.', ?, ?, 82, 82, '["singleton-tag"]', ?, ?)`,
+    ).run(now - 5_000, now - 5_000, now, now);
+
+    const soloDigest = await getWeeklyDigestArticles({
+      now: now + 1_000,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    expect(soloDigest.themes).toEqual([]);
+
+    // Add 4 stories sharing a category -> heuristic theme has 4 unprojected articles, projected GET /api/digest caps to 3 and updates summary count to "3 stories"
+    const subtopics = ['alpha', 'bravo', 'charlie', 'delta'];
+    for (let idx = 0; idx < 4; idx += 1) {
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, published_at, fetched_at,
+            heuristic_score, combined_score, categories, created_at, updated_at)
+         VALUES (?, 'feed-theme-test', ?, ?, ?, ?, ?, ?, ?, '["grid-reliability"]', ?, ?)`,
+      ).run(
+        `grid-${idx + 1}`,
+        `https://themes.example.com/grid-${idx + 1}`,
+        `Regional substation ${subtopics[idx]} assessment ${idx + 1}`,
+        `Substation ${subtopics[idx]} engineering analysis.`,
+        now - (idx + 1) * 60_000,
+        now - (idx + 1) * 60_000,
+        90 - idx,
+        90 - idx,
+        now,
+        now,
+      );
+    }
+
+    await getWeeklyDigestArticles({
+      now: now + 2_000,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    const url = new URL('http://localhost/api/digest?days=7');
+    const response = await GET({
+      locals: { sessionId: 'sess', userId: 'admin' },
+      url,
+      request: new Request(url),
+    } as never);
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    const gridTheme = body.themes.find(
+      (t: { name: string }) => t.name.toLowerCase() === 'grid reliability',
+    );
+    expect(gridTheme).toBeTruthy();
+    expect(gridTheme.articles).toHaveLength(3);
+    expect(gridTheme.summary).toContain('3 articles');
+    expect(gridTheme.summary).not.toContain('4 articles');
+    expect(
+      body.history.every(
+        (entry: { totalArticles: number }) => entry.totalArticles > 0,
+      ),
+    ).toBe(true);
   });
 });

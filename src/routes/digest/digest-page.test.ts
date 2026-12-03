@@ -52,6 +52,10 @@ const GLOBAL_DOM_KEYS = [
   'document',
   'Element',
   'HTMLElement',
+  'HTMLSelectElement',
+  'HTMLOptionElement',
+  'HTMLInputElement',
+  'HTMLAnchorElement',
   'HTMLMediaElement',
   'SVGElement',
   'Node',
@@ -77,22 +81,35 @@ function installLinkedomDom() {
   );
   const { window, document, Event, CustomEvent } = parsed;
 
-  Object.defineProperty(window.Node.prototype, 'firstChild', {
-    configurable: true,
-    get(this: { childNodes?: unknown[] } | null) {
-      return this?.childNodes?.[0] ?? null;
-    },
-  });
-  Object.defineProperty(window.Node.prototype, 'nextSibling', {
-    configurable: true,
-    get(this: { parentNode?: { childNodes: unknown[] } | null } | null) {
-      const parent = this?.parentNode;
-      if (!parent) return null;
-      const siblings = parent.childNodes;
-      const index = siblings.indexOf(this);
-      return index >= 0 ? (siblings[index + 1] ?? null) : null;
-    },
-  });
+  const nodeProto = window.Node.prototype;
+  for (const prop of ['firstChild', 'nextSibling'] as const) {
+    const getterCache = new Map<object, (() => Node | null) | null>();
+    const resolveSubclassGetter = (
+      proto: object | null,
+    ): (() => Node | null) | null => {
+      let current = proto;
+      while (current && current !== nodeProto) {
+        const desc = Object.getOwnPropertyDescriptor(current, prop);
+        if (desc?.get) return desc.get;
+        current = Object.getPrototypeOf(current);
+      }
+      return null;
+    };
+
+    Object.defineProperty(nodeProto, prop, {
+      configurable: true,
+      get(this: Node) {
+        const proto = Object.getPrototypeOf(this) as object | null;
+        if (!proto) return null;
+        let getter = getterCache.get(proto);
+        if (getter === undefined) {
+          getter = resolveSubclassGetter(proto);
+          getterCache.set(proto, getter);
+        }
+        return getter ? getter.call(this) : null;
+      },
+    });
+  }
 
   const eventTargetProto = Object.getPrototypeOf(window.Node.prototype) as {
     addEventListener: (
@@ -307,6 +324,14 @@ function installLinkedomDom() {
     document,
     Element: window.Element,
     HTMLElement: window.HTMLElement,
+    HTMLSelectElement: (window as unknown as { HTMLSelectElement?: unknown })
+      .HTMLSelectElement,
+    HTMLOptionElement: (window as unknown as { HTMLOptionElement?: unknown })
+      .HTMLOptionElement,
+    HTMLInputElement: (window as unknown as { HTMLInputElement?: unknown })
+      .HTMLInputElement,
+    HTMLAnchorElement: (window as unknown as { HTMLAnchorElement?: unknown })
+      .HTMLAnchorElement,
     HTMLMediaElement:
       (window as unknown as { HTMLMediaElement?: unknown }).HTMLMediaElement ??
       class HTMLMediaElement {},
@@ -580,7 +605,7 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
                 css: 'injected',
               });
               return {
-                contents: compiled.js.code.replaceAll('<!>', '<!---->'),
+                contents: compiled.js.code,
                 loader: 'js',
               };
             });
@@ -1017,5 +1042,231 @@ describe('/digest page pagination, window tracking, refresh coalescing, and offl
     });
     expect(ctx.fetchMock).toHaveBeenCalledTimes(1);
     expect(String(ctx.fetchMock.mock.calls[0]?.[0])).toBe('/api/digest?days=7');
+  });
+
+  it('preselects Past 7 days on initial mount, shows cross-window offline provenance banner, reconciles bounded source counts and single cluster pills, preserves filters on Hide list, and revalidates filters across windows', async () => {
+    let resolveInitialFetch!: (res: Response) => void;
+    const sevenDayBounded = {
+      ...buildDigestFixture({
+        windowDays: 7,
+        headline: 'Bounded 7-day offline briefing',
+        articleCount: 4,
+        generatedAt: 1_700_000_100_000,
+      }),
+      totalArticles: 90,
+      totalFeeds: 3,
+      activeFeeds: [
+        { feedId: 'feed-1', title: 'Systems Weekly', count: 60 },
+        { feedId: 'feed-2', title: 'Kernel Dispatch', count: 29 },
+        { feedId: 'feed-empty', title: 'Dropped Tail Feed', count: 1 },
+      ],
+      allArticles: [
+        {
+          id: 'lead-1',
+          feed_id: 'feed-1',
+          feed_title: 'Systems Weekly',
+          url: 'https://example.com/lead-1',
+          title: 'Clustered Lead Story',
+          published_at: 1_700_000_100_000,
+          fetched_at: 1_700_000_100_000,
+          read: 0,
+          saved: 0,
+          hidden: 0,
+        },
+        {
+          id: 'tail-sibling-88',
+          feed_id: 'feed-2',
+          feed_title: 'Kernel Dispatch',
+          url: 'https://example.com/tail-88',
+          title: 'Retained Tail Cluster Sibling',
+          published_at: 1_700_000_090_000,
+          fetched_at: 1_700_000_090_000,
+          read: 0,
+          saved: 0,
+          hidden: 0,
+        },
+      ],
+      briefing: {
+        headline: 'Bounded 7-day offline briefing',
+        summary: 'Bounded offline summary.',
+        topSignal: [
+          {
+            article: {
+              id: 'lead-1',
+              feed_id: 'feed-1',
+              feed_title: 'Systems Weekly',
+              url: 'https://example.com/lead-1',
+              title: 'Clustered Lead Story',
+              published_at: 1_700_000_100_000,
+              fetched_at: 1_700_000_100_000,
+              read: 0,
+              saved: 0,
+              hidden: 0,
+            },
+            reason: 'Covered across two feeds.',
+            status: 'ongoing' as const,
+            sourceCount: 2,
+            relatedArticleIds: ['lead-1', 'tail-sibling-88'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      history: [
+        {
+          generatedAt: 1_700_000_050_000,
+          windowDays: 1,
+          totalArticles: 0,
+          headline: 'Empty 1-day run that must stay hidden',
+          aiGenerated: false,
+          signature: 'sig-empty',
+        },
+        {
+          generatedAt: 1_700_000_060_000,
+          windowDays: 14,
+          totalArticles: 12,
+          headline: 'Saved 14-day snapshot',
+          aiGenerated: true,
+          signature: 'sig-14',
+        },
+      ],
+    };
+
+    const fourteenDayLive = buildDigestFixture({
+      windowDays: 14,
+      headline: 'Live 14-day briefing',
+      articleCount: 3,
+      generatedAt: 1_700_000_200_000,
+    });
+
+    const getCachedDigests = vi.fn(async () => [
+      {
+        id: 'briefing-7',
+        generatedAt: 1_700_000_100_000,
+        payload: sevenDayBounded,
+      },
+    ]);
+
+    const ctx = await mountDigestPage(
+      (input) => {
+        const url = String(input);
+        if (url.includes('days=30')) {
+          return Promise.reject(new Error('Offline on 30d'));
+        }
+        if (url.includes('days=14')) {
+          return Promise.resolve(Response.json(fourteenDayLive));
+        }
+        return new Promise<Response>((resolve) => {
+          resolveInitialFetch = resolve;
+        });
+      },
+      { getCachedDigests },
+    );
+
+    // #briefing-window is mounted immediately during initial loading with selectedIndex === 2 ("Past 7 days")
+    const initialSelect = ctx.document.querySelector(
+      '#briefing-window',
+    ) as HTMLSelectElement;
+    expect(initialSelect).not.toBeNull();
+    expect(initialSelect.selectedIndex).toBe(2);
+    expect(getSelectedWindowLabel(ctx.document)).toBe('Past 7 days');
+
+    resolveInitialFetch(Response.json(sevenDayBounded));
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Bounded 7-day offline briefing',
+      );
+    });
+    ctx.mod.flushSync();
+
+    // 0-story history entry is hidden while valid 14-day snapshot is rendered
+    expect(normalizedBodyText(ctx.document)).not.toContain(
+      'Empty 1-day run that must stay hidden',
+    );
+    expect(normalizedBodyText(ctx.document)).toContain('Saved 14-day snapshot');
+
+    // Requesting 30-day window while offline falls back to cached 7-day window with explicit provenance banner
+    selectWindowOption(ctx.document, ctx.Event, 'Past 30 days');
+    await vi.waitFor(() => {
+      expect(
+        ctx.document.querySelector('[data-offline-banner]'),
+      ).not.toBeNull();
+    });
+    ctx.mod.flushSync();
+
+    const bannerText =
+      ctx.document
+        .querySelector('[data-offline-banner]')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim() ?? '';
+    expect(bannerText).toContain('Past 30 days');
+    expect(bannerText).toContain('Past 7 days');
+    expect(getSelectedWindowLabel(ctx.document)).toBe('Past 7 days');
+
+    // Bounded Sources panel omits 0-story feed-empty and reconciles counts to retained allArticles (2 feeds, 1 each)
+    expect(normalizedBodyText(ctx.document)).not.toContain('Dropped Tail Feed');
+    expect(normalizedBodyText(ctx.document)).toContain('Browse 2');
+
+    // Story card renders exactly 1 [data-cluster-filter] pill and clicking it reveals retained tail cluster sibling
+    const clusterPills = ctx.document.querySelectorAll('[data-cluster-filter]');
+    expect(clusterPills).toHaveLength(1);
+    clusterPills[0]?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    expect(normalizedBodyText(ctx.document)).toContain(
+      'Retained Tail Cluster Sibling',
+    );
+
+    // Filter by Kernel Dispatch source and type a search query, then click Hide list -> filters remain active
+    const kernelSourceBtn = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) =>
+      btn.getAttribute('aria-label')?.startsWith('Kernel Dispatch (1 stories'),
+    );
+    expect(kernelSourceBtn).toBeDefined();
+    kernelSourceBtn?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    const searchInput = ctx.document.querySelector(
+      '#all-included-search',
+    ) as HTMLInputElement;
+    searchInput.value = 'Sibling';
+    searchInput.dispatchEvent(new ctx.Event('input', { bubbles: true }));
+    ctx.mod.flushSync();
+
+    expect(
+      ctx.document.querySelector('[data-filter-chip="source"]'),
+    ).not.toBeNull();
+    expect(
+      ctx.document.querySelector('[data-filter-chip="query"]'),
+    ).not.toBeNull();
+
+    const hideListBtn = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Hide list');
+    expect(hideListBtn).toBeDefined();
+    hideListBtn?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+
+    // Chips remain mounted after Hide list so user can dismiss query chip individually or reopen list
+    const queryChip = ctx.document.querySelector('[data-filter-chip="query"]');
+    expect(queryChip).not.toBeNull();
+    queryChip?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    expect(ctx.document.querySelector('[data-filter-chip="query"]')).toBeNull();
+    expect(
+      ctx.document.querySelector('[data-filter-chip="source"]'),
+    ).not.toBeNull();
+
+    // Switching to live 14-day window (which only has feed-1, not feed-2) revalidates and clears stale feed-2 filter
+    selectWindowOption(ctx.document, ctx.Event, 'Past 14 days');
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Live 14-day briefing',
+      );
+    });
+    ctx.mod.flushSync();
+    expect(
+      ctx.document.querySelector('[data-filter-chip="source"]'),
+    ).toBeNull();
+    expect(ctx.document.querySelector('[data-offline-banner]')).toBeNull();
   });
 });

@@ -811,6 +811,68 @@ function boundOfflineDigestPayload(
       }
     }
     record.allArticles = boundedAll;
+
+    if (Array.isArray(rawRecord.activeFeeds)) {
+      const retainedFeedCounts = new Map<string, number>();
+      const retainedFeedTitles = new Map<string, string>();
+      for (const entry of boundedAll) {
+        const art = asObjectRecord(entry);
+        const feedId =
+          typeof art?.feed_id === 'string' && art.feed_id.trim()
+            ? art.feed_id
+            : null;
+        if (!feedId) continue;
+        retainedFeedCounts.set(
+          feedId,
+          (retainedFeedCounts.get(feedId) ?? 0) + 1,
+        );
+        if (
+          !retainedFeedTitles.has(feedId) &&
+          typeof art?.feed_title === 'string' &&
+          art.feed_title.trim()
+        ) {
+          retainedFeedTitles.set(feedId, art.feed_title.trim());
+        }
+      }
+
+      const nextActiveFeeds: DigestPayloadRecord[] = [];
+      const seenFeedIds = new Set<string>();
+      for (const rawFeed of rawRecord.activeFeeds) {
+        const feed = asObjectRecord(rawFeed);
+        if (!feed) continue;
+        const feedId =
+          typeof feed.feedId === 'string' && feed.feedId.trim()
+            ? feed.feedId
+            : null;
+        if (!feedId || seenFeedIds.has(feedId)) continue;
+        const count = retainedFeedCounts.get(feedId) ?? 0;
+        if (count <= 0) continue;
+        seenFeedIds.add(feedId);
+        const clonedFeed = cloneOfflineJsonValue(feed) as DigestPayloadRecord;
+        clonedFeed.count = count;
+        nextActiveFeeds.push(clonedFeed);
+      }
+      for (const [feedId, count] of retainedFeedCounts) {
+        if (count <= 0 || seenFeedIds.has(feedId)) continue;
+        seenFeedIds.add(feedId);
+        nextActiveFeeds.push({
+          feedId,
+          title: retainedFeedTitles.get(feedId) ?? 'Unknown Feed',
+          count,
+        });
+      }
+      nextActiveFeeds.sort((a, b) => {
+        const countDiff = Number(b.count ?? 0) - Number(a.count ?? 0);
+        if (countDiff !== 0) return countDiff;
+        const titleDiff = String(a.title ?? '').localeCompare(
+          String(b.title ?? ''),
+        );
+        return titleDiff !== 0
+          ? titleDiff
+          : String(a.feedId ?? '').localeCompare(String(b.feedId ?? ''));
+      });
+      record.activeFeeds = nextActiveFeeds;
+    }
   } else if ('allArticles' in rawRecord) {
     record.allArticles = cloneOfflineJsonValue(rawRecord.allArticles);
   }

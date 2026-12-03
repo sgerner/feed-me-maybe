@@ -19,6 +19,7 @@
     cacheDigest,
     getCachedArticles,
     getCachedDigests,
+    type CachedDigest,
     type OfflineArticle,
     type OfflineJsonValue,
   } from '#lib/offline/index.ts';
@@ -189,6 +190,10 @@
   let includedPagination = $state({ key: '', pages: 1 });
   const requestTracker = createBriefingRequestTracker();
   let usingCachedFallback = $state(false);
+  let fallbackWindowNotice = $state<{
+    requestedDays: number;
+    loadedDays: number;
+  } | null>(null);
 
   const openCachedArticle = getContext<
     ((article: OfflineArticle) => Promise<void>) | undefined
@@ -531,20 +536,98 @@
     rankedStories.map((story) => story.article.id),
   );
 
+  function formatWindowOptionLabel(days: number): string {
+    return days === 1 ? 'Past day' : `Past ${days} days`;
+  }
+
+  const windowOptions = $derived.by(() => {
+    const values = PRESET_WINDOW_DAYS.includes(selectedDays)
+      ? [...PRESET_WINDOW_DAYS]
+      : [...PRESET_WINDOW_DAYS, selectedDays].sort((a, b) => a - b);
+    return values.map((days) => ({
+      days,
+      label: formatWindowOptionLabel(days),
+    }));
+  });
+
+  const retainedArticleCount = $derived(digest.allArticles.length);
+  const hasBoundedArticleSet = $derived(
+    retainedArticleCount > 0 && digest.totalArticles > retainedArticleCount,
+  );
+
+  const displayedActiveFeeds = $derived.by(() => {
+    if (!usingCachedFallback && !hasBoundedArticleSet) {
+      return digest.activeFeeds;
+    }
+    const counts: Record<
+      string,
+      { feedId: string; title: string; count: number }
+    > = Object.create(null);
+    for (const article of digest.allArticles) {
+      const title = formatFeedTitle(article.feed_title);
+      const feedId =
+        typeof article.feed_id === 'string' && article.feed_id.trim().length > 0
+          ? article.feed_id
+          : `legacy-feed:${title.toLowerCase()}`;
+      if (!counts[feedId]) {
+        counts[feedId] = { feedId, title, count: 0 };
+      }
+      counts[feedId].count += 1;
+    }
+    return Object.values(counts).sort(
+      (left, right) =>
+        right.count - left.count || left.title.localeCompare(right.title),
+    );
+  });
+
+  const visibleHistory = $derived(
+    digest.history.filter((item) => item.totalArticles > 0),
+  );
+
   const activeFeedLabel = $derived.by(() => {
     if (!activeFeedId) return '';
-    const matched = digest.activeFeeds.find(
-      (feed) => feed.feedId === activeFeedId,
-    );
+    const matched =
+      displayedActiveFeeds.find((feed) => feed.feedId === activeFeedId) ??
+      digest.activeFeeds.find((feed) => feed.feedId === activeFeedId);
     return formatFeedTitle(matched?.title || activeFeedTitle);
   });
 
-  const isAllListVisible = $derived(
-    showAll ||
-      allQuery.trim().length > 0 ||
-      activeClusterFilter !== null ||
-      activeFeedId !== null,
-  );
+  const isAllListVisible = $derived(showAll);
+
+  function doesSourceFilterMatchArticle(
+    article: DigestArticle,
+    feedId: string,
+    feedTitle: string,
+  ): boolean {
+    if (feedId.startsWith('legacy-feed:')) {
+      return (
+        formatFeedTitle(article.feed_title, 'Unknown Feed').toLowerCase() ===
+        feedTitle.trim().toLowerCase()
+      );
+    }
+    return article.feed_id === feedId;
+  }
+
+  function revalidateIncludedFilters(nextDigest: WeeklyDigest): void {
+    if (
+      activeFeedId !== null &&
+      !nextDigest.allArticles.some((article) =>
+        doesSourceFilterMatchArticle(article, activeFeedId!, activeFeedTitle),
+      )
+    ) {
+      activeFeedId = null;
+      activeFeedTitle = '';
+    }
+    if (activeClusterFilter !== null) {
+      const clusterSet: Record<string, true> = Object.create(null);
+      for (const id of activeClusterFilter.articleIds) {
+        clusterSet[id] = true;
+      }
+      if (!nextDigest.allArticles.some((article) => clusterSet[article.id])) {
+        activeClusterFilter = null;
+      }
+    }
+  }
 
   const filteredAllArticles = $derived.by(() => {
     const query = allQuery.trim().toLowerCase();
@@ -560,19 +643,11 @@
 
     return digest.allArticles.filter((article) => {
       if (clusterSet && !clusterSet[article.id]) return false;
-      if (activeFeedId !== null) {
-        if (activeFeedId.startsWith('legacy-feed:')) {
-          if (
-            formatFeedTitle(
-              article.feed_title,
-              'Unknown Feed',
-            ).toLowerCase() !== activeFeedTitle.trim().toLowerCase()
-          ) {
-            return false;
-          }
-        } else if (article.feed_id !== activeFeedId) {
-          return false;
-        }
+      if (
+        activeFeedId !== null &&
+        !doesSourceFilterMatchArticle(article, activeFeedId, activeFeedTitle)
+      ) {
+        return false;
       }
       if (!query) return true;
       return `${article.title} ${article.feed_title || 'Unknown feed'}`
@@ -1068,6 +1143,17 @@
     return false;
   }
 
+  function hasStoryCluster(story: DigestStory): boolean {
+    return story.sourceCount > 1 || story.relatedArticleIds.length > 1;
+  }
+
+  function storyClusterLabel(story: DigestStory): string {
+    if (story.sourceCount > 1) {
+      return `${story.sourceCount} sources`;
+    }
+    return `${story.relatedArticleIds.length} related`;
+  }
+
   function filterByCluster(story: DigestStory) {
     resetIncludedPagination();
     activeFeedId = null;
@@ -1105,10 +1191,20 @@
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
+  function clearClusterFilter() {
+    resetIncludedPagination();
+    activeClusterFilter = null;
+  }
+
   function clearSourceFilter() {
     resetIncludedPagination();
     activeFeedId = null;
     activeFeedTitle = '';
+  }
+
+  function clearQueryFilter() {
+    resetIncludedPagination();
+    allQuery = '';
   }
 
   function clearIncludedFilters() {
@@ -1248,7 +1344,9 @@
       }
 
       usingCachedFallback = false;
+      fallbackWindowNotice = null;
       resetIncludedPagination();
+      revalidateIncludedFilters(normalizedData);
       digest = normalizedData;
       selectedDays = nextDays;
       selectedCategory = normalizedData.category ?? query.category;
@@ -1303,22 +1401,28 @@
       ) {
         return;
       }
-      const cachedBriefing =
+      const cachedBriefing: CachedDigest | undefined =
         mismatchedWindowResponse || explicitUnavailableResponse
           ? undefined
           : findMatchingCachedBriefing(cached, query, {
-              allowCrossWindowFallback: false,
+              allowCrossWindowFallback: !query.signature,
             });
       if (cachedBriefing) {
-        resetIncludedPagination();
-        digest = briefingFromLegacy(
+        const nextDigest = briefingFromLegacy(
           cachedBriefing.payload as unknown as WeeklyDigest,
         );
-        const loadedDays = digest.windowDays || query.days;
+        const loadedDays = nextDigest.windowDays || query.days;
+        resetIncludedPagination();
+        revalidateIncludedFilters(nextDigest);
+        digest = nextDigest;
         selectedDays = loadedDays;
-        selectedCategory = digest.category ?? query.category;
-        selectedFeedId = digest.feedId ?? query.feedId;
+        selectedCategory = nextDigest.category ?? query.category;
+        selectedFeedId = nextDigest.feedId ?? query.feedId;
         selectedSignature = query.signature ?? null;
+        fallbackWindowNotice =
+          !query.signature && loadedDays !== query.days
+            ? { requestedDays: query.days, loadedDays }
+            : null;
         const resolvedFallbackQuery: DigestQueryParams = {
           days: selectedDays,
           category: selectedCategory,
@@ -1330,7 +1434,9 @@
         usingCachedFallback = true;
         hasLoaded = true;
         errorMessage = '';
-        statusAnnouncement = `Loaded cached briefing. ${digest.totalArticles} eligible stories.`;
+        statusAnnouncement = fallbackWindowNotice
+          ? `Offline: no cached ${formatWindowOptionLabel(fallbackWindowNotice.requestedDays).toLowerCase()} briefing; showing cached ${formatWindowOptionLabel(fallbackWindowNotice.loadedDays).toLowerCase()} briefing instead.`
+          : `Loaded cached briefing. ${digest.totalArticles} eligible stories.`;
         if (options.force) {
           addToast(
             'Unable to refresh briefing — showing cached briefing.',
@@ -1339,6 +1445,7 @@
         }
         return;
       }
+      fallbackWindowNotice = null;
       selectedDays = query.days;
       errorMessage = formatError(err);
       statusAnnouncement = '';
@@ -1397,16 +1504,20 @@
           { allowCrossWindowFallback: false },
         );
         if (cachedBriefing) {
-          digest = briefingFromLegacy(
+          const nextDigest = briefingFromLegacy(
             cachedBriefing.payload as unknown as WeeklyDigest,
           );
+          revalidateIncludedFilters(nextDigest);
+          digest = nextDigest;
           selectedDays = digest.windowDays || currentQuery.days;
           selectedCategory = digest.category ?? currentQuery.category;
           selectedFeedId = digest.feedId ?? currentQuery.feedId;
+          fallbackWindowNotice = null;
           usingCachedFallback = true;
           errorMessage = '';
           statusAnnouncement = `Loaded cached briefing. ${digest.totalArticles} eligible stories.`;
         } else {
+          fallbackWindowNotice = null;
           errorMessage = initialSnapshot.unavailableError;
         }
         loading = false;
@@ -1718,7 +1829,7 @@
 {/snippet}
 
 {#snippet historyPanel()}
-  {#if digest.history.length > 0}
+  {#if visibleHistory.length > 0}
     <details
       open
       class="rounded-2xl border border-surface-200/10 bg-surface-900/20 p-5"
@@ -1728,14 +1839,15 @@
       >
         Briefing history
         <span class="ml-1 text-xs font-normal text-surface-300"
-          >({Math.min(digest.history.length, 12)})</span
+          >({Math.min(visibleHistory.length, 12)})</span
         >
       </summary>
       <div class="mt-4 space-y-2">
-        {#each digest.history.slice(0, 12) as item, historyIndex (`${historyIndex}:${item.signature || item.generatedAt}`)}
+        {#each visibleHistory.slice(0, 12) as item, historyIndex (`${historyIndex}:${item.signature || item.generatedAt}`)}
           {@const active = isActiveHistoryItem(item)}
           <button
             type="button"
+            data-history-window={item.windowDays}
             aria-current={active ? 'true' : undefined}
             class="flex w-full items-start justify-between gap-3 rounded-xl border px-3 py-2.5 text-left text-xs transition {active
               ? 'border-primary-400/45 bg-primary-500/15 text-surface-50'
@@ -1785,6 +1897,123 @@
 </p>
 
 <div class="mx-auto max-w-6xl pb-12" aria-busy={refreshing || loading}>
+  <header
+    class="mb-8 flex flex-col gap-6 border-b border-surface-200/10 pb-7 md:flex-row md:items-end md:justify-between"
+  >
+    <div class="min-w-0">
+      <div
+        class="mb-3 flex flex-wrap items-center gap-2 text-xs font-bold uppercase tracking-[0.2em] text-primary-300"
+      >
+        <span
+          class="inline-block h-2 w-2 rounded-full bg-primary-300 shadow-[0_0_18px_var(--color-primary-300)]"
+        ></span>Calm Daily Briefing
+        {#if activeScopeLabel}
+          <span
+            class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-[11px] tracking-normal normal-case text-primary-200"
+          >
+            {activeScopeLabel}
+          </span>
+        {/if}
+      </div>
+      {#if hasLoaded && !errorMessage}
+        <h1
+          class="max-w-3xl text-3xl font-semibold tracking-tight text-surface-50 md:text-5xl"
+        >
+          {digest.briefing?.headline || digest.headline}
+        </h1>
+        <p
+          class="mt-3 max-w-2xl text-sm leading-relaxed text-surface-300 md:text-base"
+        >
+          {windowLabel(digest.windowStart)} – {windowLabel(digest.windowEnd)} · {digest.totalFeeds}
+          {digest.totalFeeds === 1 ? 'feed' : 'feeds'} · {digest.totalArticles}
+          eligible {digest.totalArticles === 1
+            ? 'story'
+            : 'stories'}{#if hasBoundedArticleSet}
+            · {retainedArticleCount} cached offline{/if}
+        </p>
+      {:else}
+        <h1
+          class="max-w-3xl text-3xl font-semibold tracking-tight text-surface-50 md:text-5xl"
+        >
+          Calm Daily Briefing
+        </h1>
+        <p
+          class="mt-3 max-w-2xl text-sm leading-relaxed text-surface-300 md:text-base"
+        >
+          {formatWindowOptionLabel(selectedDays)}
+        </p>
+      {/if}
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      <label class="sr-only" for="briefing-scope">Briefing scope</label>
+      <select
+        id="briefing-scope"
+        class="input w-auto min-w-44 max-w-64"
+        value={selectedScopeValue}
+        onchange={handleScopeChange}
+      >
+        <option value="">All feeds</option>
+        {#if availableCategories.length > 0 || selectedCategory}
+          <optgroup label="Categories">
+            {#if selectedCategory && !availableCategories.includes(selectedCategory)}
+              <option value="category:{selectedCategory}"
+                >{selectedCategory}</option
+              >
+            {/if}
+            {#each availableCategories as category (category)}
+              <option value="category:{category}">{category}</option>
+            {/each}
+          </optgroup>
+        {/if}
+        {#if availableFeeds.length > 0 || selectedFeedId}
+          <optgroup label="Feeds">
+            {#if selectedFeedId && !availableFeeds.some((feed) => feed.id === selectedFeedId)}
+              <option value="feed:{selectedFeedId}">{selectedFeedTitle}</option>
+            {/if}
+            {#each availableFeeds as feed (feed.id)}
+              <option value="feed:{feed.id}">{feed.title}</option>
+            {/each}
+          </optgroup>
+        {/if}
+      </select>
+
+      {#if activeScopeLabel}
+        <button
+          type="button"
+          class="btn preset-outlined-surface-300-700"
+          onclick={clearScope}
+          aria-label="All feeds — reset briefing scope"
+        >
+          All feeds
+        </button>
+      {/if}
+
+      <label class="sr-only" for="briefing-window">Briefing window</label
+      ><select
+        id="briefing-window"
+        class="input w-auto min-w-36"
+        value={selectedDays}
+        onchange={handleWindowChange}
+        >{#each windowOptions as option (option.days)}<option
+            value={option.days}
+            selected={option.days === selectedDays}>{option.label}</option
+          >{/each}</select
+      ><button
+        type="button"
+        class="btn preset-filled-surface-200-800"
+        onclick={handleRefresh}
+        disabled={refreshing || loading}
+        aria-busy={refreshing}
+        aria-label="Refresh briefing"
+        >{#if refreshing}<span
+            class="inline-block h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent"
+            aria-hidden="true"
+          ></span><span class="sr-only">Refresh</span
+          >{:else}Refresh{/if}</button
+      >
+    </div>
+  </header>
+
   {#if loading && !hasLoaded}
     <LoadingState
       label="Loading briefing"
@@ -1808,27 +2037,13 @@
       </div>
     </LoadingState>
   {:else if errorMessage}
-    <div class="glass-card mt-12 p-8 text-center">
+    <div class="glass-card mt-6 p-8 text-center">
       <p class="mb-2 text-lg font-medium text-surface-100">
         Briefing unavailable
       </p>
       <p class="section-subtitle" role="alert">{errorMessage}</p>
       <div class="mt-6 flex flex-wrap items-center justify-center gap-2">
-        <label class="sr-only" for="briefing-window">Briefing window</label
-        ><select
-          id="briefing-window"
-          class="input w-auto min-w-36"
-          bind:value={selectedDays}
-          onchange={handleWindowChange}
-          >{#if !PRESET_WINDOW_DAYS.includes(selectedDays)}<option
-              value={selectedDays}
-              >Past {selectedDays} {selectedDays === 1 ? 'day' : 'days'}</option
-            >{/if}<option value={1}>Past day</option><option value={3}
-            >Past 3 days</option
-          ><option value={7}>Past 7 days</option><option value={14}
-            >Past 14 days</option
-          ><option value={30}>Past 30 days</option></select
-        >{#if selectedSignature}<button
+        {#if selectedSignature}<button
             type="button"
             class="btn preset-filled-primary-500"
             onclick={returnToLiveBriefing}>Return to live briefing</button
@@ -1840,111 +2055,37 @@
       </div>
     </div>
   {:else}
-    <header
-      class="mb-8 flex flex-col gap-6 border-b border-surface-200/10 pb-7 md:flex-row md:items-end md:justify-between"
-    >
-      <div class="min-w-0">
-        <div
-          class="mb-3 flex flex-wrap items-center gap-2 text-xs font-bold uppercase tracking-[0.2em] text-primary-300"
-        >
+    {#if usingCachedFallback}
+      <div
+        data-offline-banner
+        class="mb-6 flex flex-col gap-2 rounded-2xl border border-primary-400/25 bg-primary-500/10 p-4 text-sm text-surface-100 sm:flex-row sm:items-center sm:justify-between"
+        role="status"
+      >
+        <div class="flex items-start gap-3">
           <span
-            class="inline-block h-2 w-2 rounded-full bg-primary-300 shadow-[0_0_18px_var(--color-primary-300)]"
-          ></span>Calm Daily Briefing
-          {#if activeScopeLabel}
-            <span
-              class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-[11px] tracking-normal normal-case text-primary-200"
-            >
-              {activeScopeLabel}
-            </span>
-          {/if}
-        </div>
-        <h1
-          class="max-w-3xl text-3xl font-semibold tracking-tight text-surface-50 md:text-5xl"
-        >
-          {digest.briefing?.headline || digest.headline}
-        </h1>
-        <p
-          class="mt-3 max-w-2xl text-sm leading-relaxed text-surface-300 md:text-base"
-        >
-          {windowLabel(digest.windowStart)} – {windowLabel(digest.windowEnd)} · {digest.totalFeeds}
-          feeds · {digest.totalArticles} eligible stories
-        </p>
-      </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <label class="sr-only" for="briefing-scope">Briefing scope</label>
-        <select
-          id="briefing-scope"
-          class="input w-auto min-w-44 max-w-64"
-          value={selectedScopeValue}
-          onchange={handleScopeChange}
-        >
-          <option value="">All feeds</option>
-          {#if availableCategories.length > 0 || selectedCategory}
-            <optgroup label="Categories">
-              {#if selectedCategory && !availableCategories.includes(selectedCategory)}
-                <option value="category:{selectedCategory}"
-                  >{selectedCategory}</option
-                >
-              {/if}
-              {#each availableCategories as category (category)}
-                <option value="category:{category}">{category}</option>
-              {/each}
-            </optgroup>
-          {/if}
-          {#if availableFeeds.length > 0 || selectedFeedId}
-            <optgroup label="Feeds">
-              {#if selectedFeedId && !availableFeeds.some((feed) => feed.id === selectedFeedId)}
-                <option value="feed:{selectedFeedId}"
-                  >{selectedFeedTitle}</option
-                >
-              {/if}
-              {#each availableFeeds as feed (feed.id)}
-                <option value="feed:{feed.id}">{feed.title}</option>
-              {/each}
-            </optgroup>
-          {/if}
-        </select>
-
-        {#if activeScopeLabel}
-          <button
-            type="button"
-            class="btn preset-outlined-surface-300-700"
-            onclick={clearScope}
-            aria-label="All feeds — reset briefing scope"
+            class="mt-0.5 inline-flex flex-none items-center rounded-full bg-primary-500/20 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-primary-200"
           >
-            All feeds
-          </button>
-        {/if}
-
-        <label class="sr-only" for="briefing-window">Briefing window</label
-        ><select
-          id="briefing-window"
-          class="input w-auto min-w-36"
-          bind:value={selectedDays}
-          onchange={handleWindowChange}
-          >{#if !PRESET_WINDOW_DAYS.includes(selectedDays)}<option
-              value={selectedDays}
-              >Past {selectedDays} {selectedDays === 1 ? 'day' : 'days'}</option
-            >{/if}<option value={1}>Past day</option><option value={3}
-            >Past 3 days</option
-          ><option value={7}>Past 7 days</option><option value={14}
-            >Past 14 days</option
-          ><option value={30}>Past 30 days</option></select
-        ><button
-          type="button"
-          class="btn preset-filled-surface-200-800"
-          onclick={handleRefresh}
-          disabled={refreshing}
-          aria-busy={refreshing}
-          aria-label="Refresh briefing"
-          >{#if refreshing}<span
-              class="inline-block h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent"
-              aria-hidden="true"
-            ></span><span class="sr-only">Refresh</span
-            >{:else}Refresh{/if}</button
-        >
+            Offline cache
+          </span>
+          <p class="leading-relaxed text-surface-200">
+            {#if fallbackWindowNotice}
+              No cached {formatWindowOptionLabel(
+                fallbackWindowNotice.requestedDays,
+              )} briefing is stored offline — showing your cached {formatWindowOptionLabel(
+                fallbackWindowNotice.loadedDays,
+              )} briefing instead.{#if hasBoundedArticleSet}
+                ({retainedArticleCount} of {digest.totalArticles} full-window stories
+                retained offline.){/if}
+            {:else}
+              Showing your cached {formatWindowOptionLabel(selectedDays)}
+              briefing while offline.{#if hasBoundedArticleSet}
+                ({retainedArticleCount} of {digest.totalArticles} full-window stories
+                retained offline.){/if}
+            {/if}
+          </p>
+        </div>
       </div>
-    </header>
+    {/if}
 
     {#if digest.isHistorical}
       <div
@@ -2144,7 +2285,7 @@
 
     {#if digest.totalArticles === 0}
       <div
-        class="grid gap-8 {digest.history.length > 0
+        class="grid gap-8 {visibleHistory.length > 0
           ? 'lg:grid-cols-[minmax(0,1.55fr)_minmax(18rem,0.75fr)]'
           : ''}"
       >
@@ -2157,7 +2298,7 @@
             thumbs-down, and hidden-unread items stay out of the briefing.
           </p>
         </div>
-        {#if digest.history.length > 0}
+        {#if visibleHistory.length > 0}
           <aside aria-label="Briefing history">
             {@render historyPanel()}
           </aside>
@@ -2231,13 +2372,18 @@
                         ><span
                           class="rounded-full bg-surface-200/10 px-2 py-0.5"
                           >{story.status}</span
-                        >{#if story.sourceCount > 1}<button
+                        >{#if hasStoryCluster(story)}<button
                             type="button"
+                            data-cluster-filter
                             class="inline-flex min-h-6 items-center rounded-full bg-primary-500/10 px-2.5 py-0.5 text-primary-300 transition hover:bg-primary-500/20"
-                            aria-label="{story.sourceCount} sources — show clustered coverage for {story
-                              .article.title}"
+                            aria-label="{storyClusterLabel(
+                              story,
+                            )}, show {Math.max(
+                              story.relatedArticleIds.length,
+                              1,
+                            )} clustered stories for {story.article.title}"
                             onclick={() => filterByCluster(story)}
-                            >{story.sourceCount} sources</button
+                            >{storyClusterLabel(story)}</button
                           >{/if}
                       </div>
                       <a
@@ -2284,14 +2430,7 @@
                             ><span>Open source</span><span aria-hidden="true"
                               >↗</span
                             ></a
-                          >{#if story.relatedArticleIds.length > 1}<button
-                              type="button"
-                              class="inline-flex min-h-6 items-center rounded px-1.5 py-0.5 text-surface-300 underline decoration-surface-400/40 underline-offset-2 transition hover:text-primary-300"
-                              aria-label="+{story.relatedArticleIds.length -
-                                1} related stories for {story.article.title}"
-                              onclick={() => filterByCluster(story)}
-                              >+{story.relatedArticleIds.length - 1} related</button
-                            >{/if}
+                          >
                         </div>
                         {@render triageButtons(story.article, false)}
                       </div>
@@ -2397,11 +2536,17 @@
               class="flex min-h-7 cursor-pointer items-center text-lg font-semibold text-surface-50"
             >
               Sources <span class="ml-1 text-xs font-normal text-surface-300"
-                >({digest.activeFeeds.length})</span
+                >({displayedActiveFeeds.length})</span
               >
             </summary>
+            {#if hasBoundedArticleSet}
+              <p class="mt-2 text-xs text-surface-400">
+                Showing {retainedArticleCount} cached stories across {displayedActiveFeeds.length}
+                of {digest.totalFeeds} full-window feeds.
+              </p>
+            {/if}
             <div class="mt-4 max-h-72 space-y-1.5 overflow-y-auto pr-1">
-              {#each digest.activeFeeds as feed (feed.feedId)}
+              {#each displayedActiveFeeds as feed (feed.feedId)}
                 <button
                   type="button"
                   class="flex min-h-7 w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-sm transition hover:bg-surface-200/10 {activeFeedId ===
@@ -2449,8 +2594,13 @@
               All included
             </h2>
             <p class="mt-1 text-sm text-surface-300">
-              Browse every eligible article used to build this briefing,
-              including read items and grouped coverage.
+              {#if hasBoundedArticleSet}
+                Browse {retainedArticleCount} cached stories retained from {digest.totalArticles}
+                full-window eligible articles.
+              {:else}
+                Browse every eligible article used to build this briefing,
+                including read items and grouped coverage.
+              {/if}
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
@@ -2471,16 +2621,11 @@
               class="btn preset-outlined-surface-300-700"
               onclick={() => {
                 resetIncludedPagination();
-                if (isAllListVisible) {
-                  showAll = false;
-                  clearIncludedFilters();
-                } else {
-                  showAll = true;
-                }
+                showAll = !isAllListVisible;
               }}
               >{isAllListVisible
                 ? 'Hide list'
-                : `Browse ${digest.totalArticles}`}</button
+                : `Browse ${retainedArticleCount}`}</button
             >
           </div>
         </div>
@@ -2489,16 +2634,25 @@
             class="mt-4 flex flex-wrap items-center gap-2 text-xs text-surface-300"
           >
             {#if activeClusterFilter}
-              <span
-                class="rounded-full bg-primary-500/15 px-3 py-1 text-primary-300"
+              <button
+                type="button"
+                data-filter-chip="cluster"
+                class="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-primary-500/15 px-3 py-1 text-primary-300 transition hover:bg-primary-500/25"
+                aria-label="Cluster: {activeClusterFilter.title} ({activeClusterFilter
+                  .articleIds.length}), remove filter"
+                onclick={clearClusterFilter}
               >
-                Cluster: {activeClusterFilter.title} ({activeClusterFilter
-                  .articleIds.length})
-              </span>
+                <span
+                  >Cluster: {activeClusterFilter.title} ({activeClusterFilter
+                    .articleIds.length})</span
+                >
+                <span aria-hidden="true">×</span>
+              </button>
             {/if}
             {#if activeFeedId}
               <button
                 type="button"
+                data-filter-chip="source"
                 class="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-secondary-500/15 px-3 py-1 text-secondary-300 transition hover:bg-secondary-500/25"
                 aria-label="Source: {activeFeedLabel} (remove filter)"
                 onclick={clearSourceFilter}
@@ -2508,18 +2662,24 @@
               </button>
             {/if}
             {#if allQuery.trim()}
-              <span
-                class="rounded-full bg-surface-200/10 px-3 py-1 text-surface-200"
+              <button
+                type="button"
+                data-filter-chip="query"
+                class="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-surface-200/10 px-3 py-1 text-surface-200 transition hover:bg-surface-200/20"
+                aria-label="Filter: “{allQuery.trim()}”, remove filter"
+                onclick={clearQueryFilter}
               >
-                Filter: “{allQuery.trim()}”
-              </span>
+                <span>Filter: “{allQuery.trim()}”</span>
+                <span aria-hidden="true">×</span>
+              </button>
             {/if}
             <button
               type="button"
+              data-clear-all-filters
               class="inline-flex min-h-6 items-center rounded px-2 py-0.5 text-primary-300 underline hover:text-primary-200"
               onclick={clearIncludedFilters}
             >
-              Clear filter
+              Clear all
             </button>
           </div>
         {/if}

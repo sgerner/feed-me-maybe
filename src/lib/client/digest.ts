@@ -224,38 +224,41 @@ export function findMatchingCachedBriefing<
       ? `briefing-feed-${query.feedId}-${query.days}`
       : `briefing-${query.days}`;
 
-  const matchesScopeAndWindow = (item: T): boolean => {
+  const matchesScope = (item: T): boolean => {
     if (!item?.payload || typeof item.payload !== 'object') return false;
     const payload = item.payload as Partial<WeeklyDigest>;
+    if (payload.isHistorical) return false;
     const payloadCategory = payload.category ?? null;
     const payloadFeedId = payload.feedId ?? null;
-    if (payloadCategory !== query.category || payloadFeedId !== query.feedId) {
-      return false;
-    }
+    return payloadCategory === query.category && payloadFeedId === query.feedId;
+  };
+
+  const matchesScopeAndWindow = (item: T): boolean => {
+    if (!matchesScope(item)) return false;
+    const payload = item.payload as Partial<WeeklyDigest>;
     return item.id === expectedId || payload.windowDays === query.days;
   };
   const getItemTimestamp = (item: T): number => {
     const record = item as { updatedAt?: unknown; generatedAt?: unknown };
+    const payload = item.payload as Partial<WeeklyDigest> | undefined;
+    if (
+      typeof payload?.generatedAt === 'number' &&
+      Number.isFinite(payload.generatedAt)
+    ) {
+      return payload.generatedAt;
+    }
     if (
       typeof record.updatedAt === 'number' &&
       Number.isFinite(record.updatedAt)
     ) {
       return record.updatedAt;
     }
-    if (
-      typeof record.generatedAt === 'number' &&
+    return typeof record.generatedAt === 'number' &&
       Number.isFinite(record.generatedAt)
-    ) {
-      return record.generatedAt;
-    }
-    const payload = item.payload as Partial<WeeklyDigest> | undefined;
-    return typeof payload?.generatedAt === 'number' &&
-      Number.isFinite(payload.generatedAt)
-      ? payload.generatedAt
+      ? record.generatedAt
       : 0;
   };
-
-  const matchingWindow = cached.filter(matchesScopeAndWindow).sort((a, b) => {
+  const compareCandidates = (a: T, b: T): number => {
     const aPayload = a.payload as Partial<WeeklyDigest>;
     const bPayload = b.payload as Partial<WeeklyDigest>;
     const aFallback = inferDigestSynthesisStatus(aPayload) === 'fallback';
@@ -263,19 +266,34 @@ export function findMatchingCachedBriefing<
     if (aFallback !== bFallback) return Number(aFallback) - Number(bFallback);
     const timeDiff = getItemTimestamp(b) - getItemTimestamp(a);
     if (timeDiff !== 0) return timeDiff;
+    const aUpdated = (a as { updatedAt?: unknown }).updatedAt;
+    const bUpdated = (b as { updatedAt?: unknown }).updatedAt;
+    if (
+      typeof aUpdated === 'number' &&
+      typeof bUpdated === 'number' &&
+      bUpdated !== aUpdated
+    ) {
+      return bUpdated - aUpdated;
+    }
     const aAi =
       aPayload.aiGenerated === true || aPayload.synthesisStatus === 'ai';
     const bAi =
       bPayload.aiGenerated === true || bPayload.synthesisStatus === 'ai';
     return Number(bAi) - Number(aAi);
-  });
+  };
+
+  const matchingWindow = cached
+    .filter(matchesScopeAndWindow)
+    .sort(compareCandidates);
   return (
     matchingWindow.find((item) => {
       const payload = item.payload as Partial<WeeklyDigest>;
       return inferDigestSynthesisStatus(payload) !== 'fallback';
     }) ??
     matchingWindow[0] ??
-    (options?.allowCrossWindowFallback ? cached[0] : undefined)
+    (options?.allowCrossWindowFallback
+      ? cached.filter(matchesScope).sort(compareCandidates)[0]
+      : undefined)
   );
 }
 

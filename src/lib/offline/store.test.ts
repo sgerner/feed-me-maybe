@@ -836,6 +836,8 @@ describe('offline article cache', () => {
     const longSummary = 'Detailed paragraph content. '.repeat(40);
     const onlineArticles = Array.from({ length: 95 }, (_, index) => ({
       id: `art-${index + 1}`,
+      feed_id: index < 60 ? 'feed-top' : 'feed-tail',
+      feed_title: index < 60 ? 'Top Feed' : 'Tail Feed',
       url: `https://example.com/art-${index + 1}`,
       title: `Article ${index + 1}`,
       summary: longSummary,
@@ -850,6 +852,12 @@ describe('offline article cache', () => {
       summary: 'Concise summary.',
       windowDays: 7,
       totalArticles: 95,
+      totalFeeds: 3,
+      activeFeeds: [
+        { feedId: 'feed-top', title: 'Top Feed', count: 60 },
+        { feedId: 'feed-tail', title: 'Tail Feed', count: 34 },
+        { feedId: 'feed-dropped', title: 'Dropped Feed', count: 1 },
+      ],
       aiEnabled: true,
       aiGenerated: true,
       synthesisStatus: 'ai',
@@ -909,6 +917,9 @@ describe('offline article cache', () => {
 
     const [cached] = await getCachedDigests('reader');
     const storedPayload = cached.payload as {
+      totalArticles: number;
+      totalFeeds: number;
+      activeFeeds: Array<{ feedId: string; title: string; count: number }>;
       allArticles: Array<{
         id: string;
         summary: string | null;
@@ -924,6 +935,12 @@ describe('offline article cache', () => {
 
     // 60 top ranked (art-1..art-60) + 4 referenced outside top 60 (art-81, art-86, related sibling art-90, theme art-93) = 64
     expect(storedPayload.allArticles).toHaveLength(64);
+    expect(storedPayload.totalArticles).toBe(95);
+    expect(storedPayload.totalFeeds).toBe(3);
+    expect(storedPayload.activeFeeds).toEqual([
+      { feedId: 'feed-top', title: 'Top Feed', count: 60 },
+      { feedId: 'feed-tail', title: 'Tail Feed', count: 4 },
+    ]);
     const storedIds = new Set(storedPayload.allArticles.map((item) => item.id));
     expect(storedIds.has('art-1')).toBe(true);
     expect(storedIds.has('art-60')).toBe(true);
