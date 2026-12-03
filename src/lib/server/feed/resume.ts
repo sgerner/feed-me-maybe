@@ -4,19 +4,18 @@ import {
   isRankingProviderConfigured,
   wasArticleScoredAtFeedbackState,
 } from '#lib/server/ai/jev.ts';
+import { markTrackedReadyRowsWithChangedPromptsStale } from '#lib/server/ai/prompt-snapshots.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   AI_PROCESS_JOB_TYPE,
   ARTICLE_CRAWL_JOB_TYPE,
-  DEFAULT_AI_BACKFILL_BATCH_SIZE,
   DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
   DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
   DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
   FEED_FETCH_JOB_TYPE,
   MAX_RETRY_DELAY_MS,
-  trackAiWaveOverflowJobs,
   type AiProcessJobPayload,
   type ArticleCrawlJobPayload,
   type FeedFetchJobPayload,
@@ -42,7 +41,6 @@ const SQLITE_IN_CHUNK_SIZE = 400;
 const JOB_INSERT_CHUNK_SIZE = 100;
 const REFRESH_UPSERT_CHUNK_SIZE = 150;
 export const MAX_RESUME_RECONCILE_ARTICLES = 500;
-export const MAX_RESUME_AI_JOBS = DEFAULT_AI_BACKFILL_BATCH_SIZE;
 
 export type ResumeFeedsOptions = {
   now?: number;
@@ -75,6 +73,7 @@ type ResumeArticleCandidateRow = {
   feed_id: string;
   read: number;
   saved: number;
+  hidden: number;
   allow_enrichment: number;
   summary: string | null;
   content: string | null;
@@ -84,10 +83,9 @@ type ResumeArticleCandidateRow = {
   fetch_full_text: number;
   ai_article_id: string | null;
   ai_analysis_status: string | null;
+  ai_processed_at: number | null;
   has_any_crawl_job: number;
-  has_active_ai_job: number;
-  has_recent_failed_ai_job: number;
-  has_permanent_truncation: number;
+  has_active_or_failed_ai_job: number;
   has_completed_jev_job: number;
   has_active_or_blocked_jev_job: number;
 };
@@ -225,6 +223,9 @@ export function reconcileResumedFeeds(
   const rankingConfigured = isRankingProviderConfigured(
     rankingProviderSnapshot.provider,
   );
+  if (aiConfigured) {
+    markTrackedReadyRowsWithChangedPromptsStale(db, now);
+  }
 
   // Restore decayed preference_model auto-hides before selection and scoring.
   // Skip immediate score writes here because reconcileFeedArticlesPreferences
@@ -237,7 +238,6 @@ export function reconcileResumedFeeds(
   });
 
   const recentCutoff = now - RECENT_RESUME_WINDOW_MS;
-  const jobRetentionCutoff = now - JOB_HISTORY_RETENTION_MS;
   const failedJevCooldownCutoff = now - MAX_RETRY_DELAY_MS;
   const candidates = db
     .prepare(
@@ -262,7 +262,7 @@ export function reconcileResumedFeeds(
           WHERE a.feed_id IN (SELECT value FROM json_each(?))
             AND f.enabled = 1
             AND a.cleared_at IS NULL
-            AND COALESCE(a.hidden, 0) = 0
+            AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
             AND COALESCE(a.rejected, 0) = 0
             AND COALESCE(a.thumbs_down, 0) = 0
         ),
@@ -296,6 +296,7 @@ export function reconcileResumedFeeds(
                a.feed_id,
                COALESCE(a.read, 0) AS read,
                COALESCE(a.saved, 0) AS saved,
+               COALESCE(a.hidden, 0) AS hidden,
                s.allow_enrichment,
                a.summary,
                a.content,
@@ -305,6 +306,7 @@ export function reconcileResumedFeeds(
                COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
                am.article_id AS ai_article_id,
                am.analysis_status AS ai_analysis_status,
+               am.processed_at AS ai_processed_at,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs crawl
                  WHERE crawl.type = 'article_crawl'
@@ -314,55 +316,10 @@ export function reconcileResumedFeeds(
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs ai
                  WHERE ai.type = 'ai_process'
-                   AND ai.status IN ('queued', 'processing')
+                   AND ai.status IN ('queued', 'processing', 'failed')
                    AND CASE WHEN json_valid(ai.payload) = 1
                             THEN json_extract(ai.payload, '$.articleId') END = +a.id
-               ) THEN 1 ELSE 0 END AS has_active_ai_job,
-               CASE WHEN EXISTS (
-                 SELECT 1 FROM jobs ai_fail
-                 WHERE ai_fail.type = 'ai_process'
-                   AND ai_fail.status = 'failed'
-                   AND CASE WHEN json_valid(ai_fail.payload) = 1
-                            THEN json_extract(ai_fail.payload, '$.articleId') END = +a.id
-                   AND COALESCE(ai_fail.completed_at, ai_fail.created_at, 0) >= ?
-               ) THEN 1 ELSE 0 END AS has_recent_failed_ai_job,
-               CASE WHEN (
-                 (
-                   am.analysis_status = 'failed'
-                   AND (
-                     lower(COALESCE(am.analysis_error, '')) LIKE '%truncat%'
-                     OR lower(COALESCE(am.analysis_error, '')) LIKE '%output limit%'
-                     OR lower(COALESCE(am.analysis_error, '')) LIKE '%token limit%'
-                   )
-                 )
-                 OR EXISTS (
-                   SELECT 1 FROM jobs trunc
-                   WHERE trunc.type IN ('article_crawl', 'ai_process')
-                     AND CASE WHEN json_valid(trunc.payload) = 1
-                              THEN json_extract(trunc.payload, '$.articleId') END = +a.id
-                     AND (
-                       COALESCE(
-                         CASE WHEN json_valid(trunc.result) = 1
-                              THEN json_extract(trunc.result, '$.truncation') END,
-                         0
-                       ) = 1
-                       OR COALESCE(
-                         CASE WHEN json_valid(trunc.result) = 1
-                              THEN json_extract(trunc.result, '$.permanentTruncation') END,
-                         0
-                       ) = 1
-                       OR (
-                         trunc.type = 'ai_process'
-                         AND trunc.status = 'failed'
-                         AND (
-                           lower(COALESCE(trunc.error_message, '')) LIKE '%truncat%'
-                           OR lower(COALESCE(trunc.error_message, '')) LIKE '%output limit%'
-                           OR lower(COALESCE(trunc.error_message, '')) LIKE '%token limit%'
-                         )
-                       )
-                     )
-                 )
-               ) THEN 1 ELSE 0 END AS has_permanent_truncation,
+               ) THEN 1 ELSE 0 END AS has_active_or_failed_ai_job,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs jev_done
                  WHERE jev_done.type = 'jev_process'
@@ -401,7 +358,6 @@ export function reconcileResumedFeeds(
       MIN_PER_FEED_RECENT_ARTICLES,
       MAX_PER_FEED_RECENT_ARTICLES,
       MAX_RESUME_RECONCILE_ARTICLES,
-      jobRetentionCutoff,
       failedJevCooldownCutoff,
     ) as ResumeArticleCandidateRow[];
 
@@ -469,19 +425,20 @@ export function reconcileResumedFeeds(
   let refreshesQueued = 0;
   let crawlJobsQueued = 0;
   let aiJobsQueued = 0;
-  let hasMoreAiEligible = false;
-  const insertedAiJobIds: string[] = [];
 
   for (const row of candidates) {
     if (hiddenIds.has(row.id)) {
       continue;
     }
-
-    const isUnreadOrSaved = row.read === 0 || row.saved === 1;
+    const isHidden = row.hidden === 1;
+    if (isHidden && row.saved === 0) {
+      continue;
+    }
 
     if (row.allow_enrichment === 1) {
       if (
-        isUnreadOrSaved &&
+        row.read === 0 &&
+        !isHidden &&
         row.fetch_full_text === 1 &&
         row.has_any_crawl_job === 0
       ) {
@@ -513,52 +470,47 @@ export function reconcileResumedFeeds(
         }
       }
 
-      const isAiEligible =
+      if (
         aiConfigured &&
-        isUnreadOrSaved &&
-        row.has_active_ai_job === 0 &&
-        row.has_permanent_truncation === 0 &&
-        (row.ai_article_id === null
-          ? row.has_recent_failed_ai_job === 0
-          : row.ai_analysis_status === 'pending' ||
-            row.ai_analysis_status === 'skipped') &&
-        hasArticleAnalysisText(row.summary, row.content);
-
-      if (isAiEligible) {
+        (row.read === 0 || row.saved === 1) &&
+        (!isHidden || row.saved === 1) &&
+        row.has_active_or_failed_ai_job === 0 &&
+        (row.ai_article_id === null ||
+          row.ai_analysis_status === 'pending' ||
+          row.ai_analysis_status === 'skipped' ||
+          (row.ai_analysis_status === 'ready' &&
+            row.ai_processed_at === null)) &&
+        hasArticleAnalysisText(row.summary, row.content)
+      ) {
         if (row.ai_analysis_status === 'skipped') {
           skippedAiArticleIds.push(row.id);
         }
-        if (aiJobsQueued < MAX_RESUME_AI_JOBS) {
-          const aiJobId = crypto.randomUUID();
-          queuedJobsToInsert.push({
-            id: aiJobId,
-            type: AI_PROCESS_JOB_TYPE,
-            payload: JSON.stringify({
-              articleId: row.id,
-              feedId: row.feed_id,
-            } satisfies AiProcessJobPayload),
-            maxAttempts: DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
-            scheduledAt: now,
-            createdAt: now,
-          });
-          insertedAiJobIds.push(aiJobId);
-          aiJobsQueued += 1;
-        } else {
-          hasMoreAiEligible = true;
-        }
+        queuedJobsToInsert.push({
+          id: crypto.randomUUID(),
+          type: AI_PROCESS_JOB_TYPE,
+          payload: JSON.stringify({
+            articleId: row.id,
+            feedId: row.feed_id,
+          } satisfies AiProcessJobPayload),
+          maxAttempts: DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
+          scheduledAt: now,
+          createdAt: now,
+        });
+        aiJobsQueued += 1;
       }
     }
 
     const effectiveJevScore = staleScoredIds.has(row.id) ? null : row.jev_score;
     const shouldQueueRefresh =
-      staleScoredIds.has(row.id) ||
-      (isUnreadOrSaved &&
-        effectiveJevScore == null &&
-        row.has_active_or_blocked_jev_job === 0 &&
-        (row.has_completed_jev_job === 1 ||
-          rankingConfigured ||
-          latestFeedbackAt !== null ||
-          providerRevision > 0));
+      !isHidden &&
+      (staleScoredIds.has(row.id) ||
+        ((row.read === 0 || row.saved === 1) &&
+          effectiveJevScore == null &&
+          row.has_active_or_blocked_jev_job === 0 &&
+          (row.has_completed_jev_job === 1 ||
+            rankingConfigured ||
+            latestFeedbackAt !== null ||
+            providerRevision > 0)));
 
     if (shouldQueueRefresh) {
       const lastRefreshedAt = Number(row.ranking_refreshed_at || 0);
@@ -630,10 +582,6 @@ export function reconcileResumedFeeds(
           not_before = MAX(ranking_refresh_queue.not_before, excluded.not_before)
       `,
     ).run(...params);
-  }
-
-  if (insertedAiJobIds.length > 0 && hasMoreAiEligible) {
-    trackAiWaveOverflowJobs(insertedAiJobIds, true);
   }
 
   let fetchJobsQueued = 0;
@@ -709,8 +657,7 @@ export function reconcileResumedFeeds(
       db.prepare(
         `
           UPDATE jobs
-          SET attempts = 0,
-              scheduled_at = MAX(
+          SET scheduled_at = MAX(
                 MIN(COALESCE(scheduled_at, ?), ?),
                 CASE
                   WHEN json_valid(result) = 1

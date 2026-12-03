@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
@@ -9,7 +11,6 @@ import {
 } from '#lib/server/ranking-freshness.ts';
 import {
   getExplicitlyHiddenArticleIds,
-  hasExplicitHide,
   reversePreferenceMemoryDeltasBatch,
   updateHeuristicScores,
   updatePreferenceMemoryFromInteractions,
@@ -504,19 +505,6 @@ function sameState(a: ArticleState, b: ArticleState): boolean {
     a.savedAt === b.savedAt &&
     a.hidden === b.hidden &&
     a.hiddenAt === b.hiddenAt &&
-    a.thumbsUp === b.thumbsUp &&
-    a.thumbsDown === b.thumbsDown &&
-    a.rejected === b.rejected &&
-    a.rejectedAt === b.rejectedAt
-  );
-}
-
-function sameNonHiddenState(a: ArticleState, b: ArticleState): boolean {
-  return (
-    a.read === b.read &&
-    a.readAt === b.readAt &&
-    a.saved === b.saved &&
-    a.savedAt === b.savedAt &&
     a.thumbsUp === b.thumbsUp &&
     a.thumbsDown === b.thumbsDown &&
     a.rejected === b.rejected &&
@@ -1514,6 +1502,25 @@ export function applyArticleState(
         }
       }
     }
+    const changedForAi = output
+      .filter((change) => change.changed)
+      .map((change) => change.articleId);
+    if (changedForAi.length > 0) {
+      settlePendingAiMetadataIfIneligibleForArticles(changedForAi, now, db);
+      if (
+        input.action === 'save' ||
+        input.action === 'unhide' ||
+        input.action === 'unreject' ||
+        input.action === 'restore' ||
+        input.action === 'boost' ||
+        input.action === 'thumbs_up' ||
+        input.action === 'state_change'
+      ) {
+        if (enqueueAiForEligibleArticles(changedForAi, { now }) > 0) {
+          shouldWakePoller = true;
+        }
+      }
+    }
     return output;
   })();
 
@@ -1788,153 +1795,8 @@ export function undoArticleState(
     const historyIdsToMarkUndone: string[] = [];
     const pendingArticleRestores: ArticleStateUpdateRow[] = [];
     const operationsByArticle = new Map<string, string>();
-    const autoHideArticlesToClear: string[] = [];
     const reversedFeatures = new Set<string>();
     let includeFeedSiblings = false;
-
-    const createAutoHideDivergenceStmts = () => ({
-      getOperationMaxInteractionRowidStmt: db.prepare(
-        `SELECT MAX(rowid) AS max_rowid
-         FROM user_interactions
-         WHERE article_id = ?
-           AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.operation_id'), '') = ?`,
-      ),
-      hasLaterHistoryStmt: db.prepare(
-        `SELECT 1 FROM article_state_history
-         WHERE article_id = ?
-           AND undone_at IS NULL
-           AND id != ?
-           AND (
-             created_at > ?
-             OR (created_at = ? AND rowid > (SELECT rowid FROM article_state_history WHERE id = ?))
-           )
-         LIMIT 1`,
-      ),
-      hasLaterManualInteractionAfterRowidStmt: db.prepare(
-        `SELECT 1 FROM user_interactions
-         WHERE article_id = ?
-           AND interaction_type != 'open'
-           AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
-           AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) = 0
-           AND rowid > ?
-         LIMIT 1`,
-      ),
-      hasLaterManualInteractionAfterTimestampStmt: db.prepare(
-        `SELECT 1 FROM user_interactions
-         WHERE article_id = ?
-           AND interaction_type != 'open'
-           AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
-           AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) = 0
-           AND timestamp > ?
-         LIMIT 1`,
-      ),
-      findInterveningAutoHideAfterRowidStmt: db.prepare(
-        `SELECT COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) AS undone_at
-         FROM user_interactions
-         WHERE article_id = ?
-           AND interaction_type = 'hide'
-           AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 1
-           AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.reason') = 'preference_model'
-           AND (
-             rowid > ?
-             OR COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) >= ?
-           )
-         ORDER BY timestamp DESC, rowid DESC`,
-      ),
-      findInterveningAutoHideAfterTimestampStmt: db.prepare(
-        `SELECT COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) AS undone_at
-         FROM user_interactions
-         WHERE article_id = ?
-           AND interaction_type = 'hide'
-           AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 1
-           AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.reason') = 'preference_model'
-           AND (
-             timestamp >= ?
-             OR COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) >= ?
-           )
-         ORDER BY timestamp DESC, rowid DESC`,
-      ),
-    });
-
-    let autoHideDivergenceStmts: ReturnType<
-      typeof createAutoHideDivergenceStmts
-    > | null = null;
-
-    const getAutoHideDivergenceStmts = () => {
-      autoHideDivergenceStmts ??= createAutoHideDivergenceStmts();
-      return autoHideDivergenceStmts;
-    };
-
-    const isAutoPreferenceHideOnlyDivergence = (
-      row: HistoryRow,
-      after: ArticleState,
-      current: ArticleState,
-    ): boolean => {
-      if (current.stateVersion < after.stateVersion) return false;
-      if (!sameNonHiddenState(current, after)) return false;
-      const stmts = getAutoHideDivergenceStmts();
-      if (
-        stmts.hasLaterHistoryStmt.get(
-          row.article_id,
-          row.id,
-          row.created_at,
-          row.created_at,
-          row.id,
-        )
-      ) {
-        return false;
-      }
-      const opRowidResult = stmts.getOperationMaxInteractionRowidStmt.get(
-        row.article_id,
-        row.operation_id,
-      ) as { max_rowid: number | null } | undefined;
-      const opMaxRowid = opRowidResult?.max_rowid ?? null;
-      if (opMaxRowid !== null) {
-        if (
-          stmts.hasLaterManualInteractionAfterRowidStmt.get(
-            row.article_id,
-            opMaxRowid,
-          )
-        ) {
-          return false;
-        }
-      } else if (
-        stmts.hasLaterManualInteractionAfterTimestampStmt.get(
-          row.article_id,
-          row.created_at,
-        )
-      ) {
-        return false;
-      }
-      if (current.hidden && hasExplicitHide(row.article_id)) {
-        return false;
-      }
-      const autoEvents = (
-        opMaxRowid !== null
-          ? stmts.findInterveningAutoHideAfterRowidStmt.all(
-              row.article_id,
-              opMaxRowid,
-              row.created_at,
-            )
-          : stmts.findInterveningAutoHideAfterTimestampStmt.all(
-              row.article_id,
-              row.created_at,
-              row.created_at,
-            )
-      ) as Array<{ undone_at: number }>;
-      if (autoEvents.length === 0) return false;
-      if (!after.hidden && current.hidden) {
-        return autoEvents.some((ev) => Number(ev.undone_at || 0) === 0);
-      }
-      if (after.hidden && !current.hidden) {
-        return autoEvents.some(
-          (ev) => Number(ev.undone_at || 0) >= row.created_at,
-        );
-      }
-      return autoEvents.some(
-        (ev) => Number(ev.undone_at || 0) >= row.created_at,
-      );
-    };
 
     for (const row of activeRows) {
       const before = parseState(row.before_state);
@@ -1943,12 +1805,9 @@ export function undoArticleState(
       if (!current) {
         throw new ArticleStateError('Article not found', 404);
       }
-      const exactMatch =
-        current.stateVersion === after.stateVersion &&
-        sameState(current, after);
       if (
-        !exactMatch &&
-        !isAutoPreferenceHideOnlyDivergence(row, after, current)
+        current.stateVersion !== after.stateVersion ||
+        !sameState(current, after)
       ) {
         continue;
       }
@@ -1958,24 +1817,13 @@ export function undoArticleState(
         continue;
       }
 
-      const restoredState: ArticleState =
-        after.hidden &&
-        !current.hidden &&
-        before.hidden &&
-        !hasExplicitHide(row.article_id)
-          ? { ...before, hidden: false, hiddenAt: null }
-          : before;
-
       pendingArticleRestores.push({
         id: row.article_id,
-        state: restoredState,
-        clearClearedAt: restoredState.hidden ? 0 : 1,
+        state: before,
+        clearClearedAt: before.hidden ? 0 : 1,
       });
-      if (!restoredState.hidden && current.hidden) {
-        autoHideArticlesToClear.push(row.article_id);
-      }
       currentStates.set(row.article_id, {
-        ...restoredState,
+        ...before,
         stateVersion: current.stateVersion + 1,
       });
       historyIdsToMarkUndone.push(row.id);
@@ -1988,30 +1836,6 @@ export function undoArticleState(
     }
 
     batchUpdateArticles(pendingArticleRestores, now);
-
-    for (
-      let offset = 0;
-      offset < autoHideArticlesToClear.length;
-      offset += UPDATE_IN_CHUNK_SIZE
-    ) {
-      const chunk = autoHideArticlesToClear.slice(
-        offset,
-        offset + UPDATE_IN_CHUNK_SIZE,
-      );
-      db.prepare(
-        `UPDATE user_interactions
-         SET metadata = json_set(
-           CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-           '$.undone_at', ?,
-           '$.undo_operation_id', ?
-         )
-         WHERE article_id IN (${chunk.map(() => '?').join(', ')})
-           AND interaction_type = 'hide'
-           AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 1
-           AND json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.reason') = 'preference_model'
-           AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) = 0`,
-      ).run(now, undoOperationId, ...chunk);
-    }
 
     for (
       let offset = 0;
@@ -2041,6 +1865,10 @@ export function undoArticleState(
     }
 
     if (changedRestored.length) {
+      settlePendingAiMetadataIfIneligibleForArticles(changedRestored, now, db);
+      if (enqueueAiForEligibleArticles(changedRestored, { now }) > 0) {
+        shouldWakePoller = true;
+      }
       if (reversedFeatures.size > 0 || includeFeedSiblings) {
         const refresh = refreshRankingAfterReversal({
           articleIds: changedRestored,
@@ -2590,13 +2418,12 @@ export function listRecoveryArticles(
     effectiveReason,
     options.kind,
   );
+  const recoveryIndexPredicate =
+    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)';
   const rowWhereParts = [
     'a.cleared_at IS NULL',
-    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)',
-    ...(baseRowCondition !==
-    '(a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)'
-      ? [baseRowCondition]
-      : []),
+    recoveryIndexPredicate,
+    ...(baseRowCondition !== recoveryIndexPredicate ? [baseRowCondition] : []),
     ...searchClauses.whereParts,
   ];
   const rowParams: Array<string | number> = [...searchClauses.params];

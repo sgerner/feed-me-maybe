@@ -40,6 +40,8 @@ export type OfflineJsonValue =
 export type OfflineHideReason =
   'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open';
 
+export type OfflineArticleSort = 'ranked' | 'newest' | 'oldest';
+
 export interface OfflineArticle {
   id: string;
   url: string;
@@ -63,6 +65,7 @@ export interface OfflineArticle {
   cleared_at?: number | null;
   read?: boolean | null;
   saved?: boolean | null;
+  saved_at?: number | null;
   hidden?: boolean | null;
   rejected?: boolean | null;
   thumbs_up?: boolean | null;
@@ -72,6 +75,18 @@ export interface OfflineArticle {
   heuristic_score?: number | null;
   combined_score?: number | null;
   offline_rank_score?: number | null;
+  local_only?: boolean;
+}
+
+export interface GetCachedArticlesOptions {
+  savedOnly?: boolean;
+  limit?: number;
+  category?: string | null;
+  feedCategoryById?: Readonly<Record<string, string | null | undefined>>;
+  feedId?: string | null;
+  unreadOnly?: boolean;
+  visibleOnly?: boolean;
+  sort?: OfflineArticleSort;
 }
 
 export interface CachedArticle extends OfflineArticle {

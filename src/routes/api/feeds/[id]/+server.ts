@@ -24,7 +24,6 @@ import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
   deleteJobsForFeeds,
-  enqueueArticleCrawlBackfill,
   enqueueFeedFetch,
   FEED_FETCH_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
@@ -98,7 +97,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let nextEnabled = Boolean(existing.enabled);
   let useProxyChanged = false;
   let fullTextDisabledNow = false;
-  let fullTextEnabledNow = false;
   let reEnabled = false;
   let pollIntervalChanged = false;
   const discover = body.discover !== false;
@@ -173,8 +171,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     fullTextDisabledNow =
       Boolean(existing.fetch_full_text) && !body.fetch_full_text;
-    fullTextEnabledNow =
-      !existing.fetch_full_text && Boolean(body.fetch_full_text);
     updates.push('fetch_full_text = ?');
     values.push(body.fetch_full_text ? 1 : 0);
   }
@@ -469,19 +465,15 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           .run(...values, existing.url);
         if (!result.changes) return 0;
 
-        if (disabledNow || urlChanged) {
-          cancelActiveFetchLogsForFeeds([params.id], now, db);
-        }
-
         if (disabledNow) {
+          cancelActiveFetchLogsForFeeds([params.id], now, db);
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else if (fullTextDisabledNow) {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
-        } else if (fullTextEnabledNow && nextEnabled && !reEnabled) {
-          enqueueArticleCrawlBackfill({ feedIds: [params.id], now, db });
         }
 
         if (urlChanged) {
+          cancelActiveFetchLogsForFeeds([params.id], now, db);
           // Retry delays belong to the previous subscription URL.
           db.prepare(
             `UPDATE jobs SET status = 'completed', completed_at = ?
@@ -545,10 +537,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     deleteCachedFeedPreview(previewUrl, resolvedProxyBaseUrl);
   }
 
-  if (
-    (urlChanged || useProxyChanged || reEnabled || fullTextEnabledNow) &&
-    nextEnabled
-  ) {
+  if ((urlChanged || useProxyChanged || reEnabled) && nextEnabled) {
     wakePoller();
   } else if (pollIntervalChanged && nextEnabled) {
     scheduleNextPoll();
@@ -565,7 +554,6 @@ export const DELETE: RequestHandler = async ({ params, locals }) => {
   const db = getDb();
   const deleted = db
     .transaction(() => {
-      cancelActiveFetchLogsForFeeds([params.id], Date.now(), db);
       deleteJobsForFeeds([params.id], db);
       return db.prepare('DELETE FROM feeds WHERE id = ?').run(params.id)
         .changes;

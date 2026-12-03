@@ -1232,8 +1232,8 @@ export function importOpml(xml: string): OpmlImportSummary {
         enqueueFeedFetch(addedId, { now: reconcileNow });
         shouldWakePoller = true;
       } else if (sawDisableTransition.has(addedId)) {
-        cancelActiveFetchLogsForFeeds([addedId], reconcileNow, db);
         cancelQueuedArticleWorkForFeeds([addedId], db);
+        cancelActiveFetchLogsForFeeds([addedId], reconcileNow, db);
       }
     }
 
@@ -1288,8 +1288,8 @@ export function importOpml(xml: string): OpmlImportSummary {
       }
 
       if (!isEnabled && (netDisabledNow || sawDisableTransition.has(feedId))) {
-        cancelActiveFetchLogsForFeeds([feedId], reconcileNow, db);
         cancelQueuedArticleWorkForFeeds([feedId], db);
+        cancelActiveFetchLogsForFeeds([feedId], reconcileNow, db);
       } else if (netFullTextDisabledNow) {
         cancelQueuedCrawlWorkForFeeds([feedId], db);
       }

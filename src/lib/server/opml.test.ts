@@ -695,7 +695,16 @@ describe('parseOpml', () => {
       .get('reimport-feed-1') as { updated_at: number };
     expect(afterNoop.updated_at).toBe(beforeNoop.updated_at);
 
-    // 3. Disabling via OPML cancels queued article jobs (ai_process + article_crawl).
+    // 3. Disabling via OPML cancels queued article jobs (ai_process + article_crawl) and active fetch logs.
+    db.prepare(
+      "UPDATE feeds SET last_fetch_status = 'fetching', last_fetch_at = ? WHERE id = ?",
+    ).run(fixedPast, 'reimport-feed-1');
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('opml-prior-ok', 'reimport-feed-1', 'success', ?, ?, ?),
+              ('opml-inflight', 'reimport-feed-1', 'fetching', ?, NULL, ?)`,
+    ).run(fixedPast, fixedPast, fixedPast, fixedPast + 10, fixedPast + 10);
+
     expect(
       importOpml(
         `<outline text="NewCat"><outline text="Paused Custom" xmlUrl="${feedUrl}" fmmCustomTitle="true" fmmEnabled="false"/></outline>`,
@@ -724,6 +733,18 @@ describe('parseOpml', () => {
         .pluck()
         .get(),
     ).toBe(0);
+    expect(
+      db
+        .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+        .pluck()
+        .get('opml-inflight'),
+    ).toBe('canceled');
+    expect(
+      db
+        .prepare('SELECT last_fetch_status FROM feeds WHERE id = ?')
+        .pluck()
+        .get('reimport-feed-1'),
+    ).toBe('success');
 
     // 4. Re-enabling and toggling use_proxy resets error fields, queues feed_fetch, and wakes poller.
     db.prepare(
@@ -1793,82 +1814,301 @@ describe('parseOpml', () => {
     }
   });
 
-  it('runs reconcileResumedFeeds on OPML re-enable, cancels active fetch logs on OPML disable, and preserves category/title on fallback URL outlines', async () => {
-    const { wakePoller } = await import('./poller');
+  it('atomically rolls back all feed inserts, metadata updates, active fetch-log cancellations, job mutations, and poller wakes when importTx fails mid-reconciliation, while isolating per-outline savepoints', async () => {
     const db = getDb();
-    const now = Date.now();
-
-    db.prepare(
-      `INSERT INTO feeds (
-        id, url, title, category, enabled, fetch_full_text, last_fetch_status, created_at, updated_at
-      ) VALUES
-        ('opml-paused', 'https://opml-paused.example/rss', 'Curated Paused Title', 'Systems', 0, 1, 'error', ?, ?),
-        ('opml-active', 'https://opml-active.example/rss', 'Active Feed', 'Security', 1, 1, 'fetching', ?, ?)`,
-    ).run(now, now, now, now);
-
-    db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
-       VALUES ('opml-paused-art', 'opml-paused', 'https://opml-paused.example/1', 'Paused Story', 'Teaser', '<p>Teaser</p>', ?, ?, ?),
-              ('opml-active-art', 'opml-active', 'https://opml-active.example/1', 'Active Story', 'Teaser', '<p>Teaser</p>', ?, ?, ?)`,
-    ).run(now - 100, now, now, now - 100, now, now);
-
-    db.prepare(
-      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
-       VALUES ('opml-active-log', 'opml-active', 'fetching', ?, ?)`,
-    ).run(now - 50, now - 50);
-    db.prepare(
-      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
-       VALUES ('opml-active-crawl', 'article_crawl', 'queued', '{"articleId":"opml-active-art","feedId":"opml-active"}', 0, 2, ?)`,
-    ).run(now - 50);
-
+    const { POST: importOpmlPost } =
+      await import('../../routes/api/opml/import/+server');
     vi.mocked(wakePoller).mockClear();
 
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<opml version="2.0">
+    const initialTime = Date.now() - 120_000;
+    const activeUrl = 'https://rb-active.example/rss.xml';
+    const pausedUrl = 'https://rb-paused.example/rss.xml';
+    const brandNewUrl = 'https://rb-new.example/atom.xml';
+
+    // 1. Seed an active feed with an article, FTS row, active 'fetching' log, and queued 'ai_process' job
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, fetch_full_text, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 1, 1, ?, ?)`,
+    ).run(
+      'rb-active-feed',
+      activeUrl,
+      'Original Active',
+      'Ops',
+      initialTime,
+      initialTime,
+    );
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, categories, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'rb-active-art',
+      'rb-active-feed',
+      'https://rb-active.example/post-1',
+      'Active Post',
+      'Infra',
+      initialTime,
+      initialTime,
+      initialTime,
+    );
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES (?, ?, 'fetching', ?, ?)`,
+    ).run('rb-fetch-log-1', 'rb-active-feed', initialTime, initialTime);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, scheduled_at, created_at)
+       VALUES (?, 'ai_process', 'queued', ?, ?, ?)`,
+    ).run(
+      'rb-ai-job-1',
+      JSON.stringify({ articleId: 'rb-active-art' }),
+      initialTime,
+      initialTime,
+    );
+
+    // 2. Seed a paused errored feed with an article so resume reconciliation has work to queue
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, error_count, last_error, last_fetch_status, fetch_full_text, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 0, 4, 'HTTP 502 Bad Gateway', 'error', 1, ?, ?)`,
+    ).run(
+      'rb-paused-feed',
+      pausedUrl,
+      'Original Paused',
+      'OldCat',
+      initialTime,
+      initialTime,
+    );
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'Short', '<p>Short</p>', 0, 0, ?, ?, ?)`,
+    ).run(
+      'rb-paused-art',
+      'rb-paused-feed',
+      'https://rb-paused.example/post-1',
+      'Paused Post',
+      initialTime,
+      initialTime,
+      initialTime,
+    );
+
+    const atomicRollbackOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0">
   <body>
-    <outline text="https://opml-paused.example/rss" xmlUrl="https://opml-paused.example/rss" fmmEnabled="true" />
-    <outline text="Active Feed" xmlUrl="https://opml-active.example/rss" fmmEnabled="false" />
+    <outline text="Brand New Feed" type="rss" xmlUrl="${brandNewUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false"/>
+    <outline text="Archive">
+      <outline text="Renamed Active" type="rss" xmlUrl="${activeUrl}" fmmEnabled="false" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/>
+    </outline>
+    <outline text="Recovered">
+      <outline text="Resumed Feed" type="rss" xmlUrl="${pausedUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/>
+    </outline>
   </body>
 </opml>`;
 
-    expect(importOpml(xml)).toMatchObject({ imported: 2, errors: [] });
-    expect(wakePoller).toHaveBeenCalledTimes(1);
+    // Install a temp trigger that aborts during end-of-transaction reconciliation AFTER outline inserts/updates ran
+    db.exec(`
+      CREATE TEMP TRIGGER fail_opml_fetch_log_cancel
+      BEFORE UPDATE ON feed_fetch_logs
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated mid-transaction fetch log failure');
+      END;
+    `);
+    try {
+      expect(() => importOpml(atomicRollbackOpml)).toThrow(
+        /simulated mid-transaction fetch log failure/,
+      );
 
-    expect(
-      db
-        .prepare('SELECT title, category, enabled FROM feeds WHERE id = ?')
-        .get('opml-paused'),
-    ).toEqual({
-      title: 'Curated Paused Title',
-      category: 'Systems',
-      enabled: 1,
+      await expect(
+        importOpmlPost({
+          request: new Request('http://localhost/api/opml/import', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ opml: atomicRollbackOpml }),
+          }),
+          locals: { sessionId: 'sess-opml-rollback' },
+        } as Parameters<typeof importOpmlPost>[0]),
+      ).rejects.toThrow(/simulated mid-transaction fetch log failure/);
+
+      // Verify complete atomic rollback across feeds, article_search, feed_fetch_logs, jobs, ranking_refresh_queue, and poller
+      expect(wakePoller).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare('SELECT COUNT(*) FROM feeds WHERE url = ?')
+          .pluck()
+          .get(brandNewUrl),
+      ).toBe(0);
+      expect(
+        db
+          .prepare(
+            'SELECT title, category, enabled, updated_at FROM feeds WHERE id = ?',
+          )
+          .get('rb-active-feed'),
+      ).toEqual({
+        title: 'Original Active',
+        category: 'Ops',
+        enabled: 1,
+        updated_at: initialTime,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT feed_title, category FROM article_search WHERE article_id = ?',
+          )
+          .get('rb-active-art'),
+      ).toEqual({
+        feed_title: 'Original Active',
+        category: 'Ops Infra',
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT status, error_message FROM feed_fetch_logs WHERE id = ?',
+          )
+          .get('rb-fetch-log-1'),
+      ).toEqual({
+        status: 'fetching',
+        error_message: '',
+      });
+      expect(
+        db.prepare('SELECT status FROM jobs WHERE id = ?').get('rb-ai-job-1'),
+      ).toEqual({
+        status: 'queued',
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT title, category, enabled, error_count, last_error, last_fetch_status, updated_at FROM feeds WHERE id = ?',
+          )
+          .get('rb-paused-feed'),
+      ).toEqual({
+        title: 'Original Paused',
+        category: 'OldCat',
+        enabled: 0,
+        error_count: 4,
+        last_error: 'HTTP 502 Bad Gateway',
+        last_fetch_status: 'error',
+        updated_at: initialTime,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') IN ('rb-active-feed', 'rb-paused-feed')",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id IN ('rb-active-art', 'rb-paused-art')",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS fail_opml_fetch_log_cancel;');
+    }
+
+    // Once the trigger is removed, retrying the same OPML succeeds atomically
+    const recoveredSummary = importOpml(atomicRollbackOpml);
+    expect(recoveredSummary).toEqual({
+      imported: 3,
+      added: 1,
+      updated: 2,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'rb-active-feed',
+          enabled: false,
+          title: 'Renamed Active',
+          category: 'Archive',
+          openMode: null,
+        },
+        {
+          id: 'rb-paused-feed',
+          enabled: true,
+          title: 'Resumed Feed',
+          category: 'Recovered',
+          openMode: null,
+        },
+      ],
     });
-
-    expect(
-      db
-        .prepare(
-          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'opml-paused-art'",
-        )
-        .pluck()
-        .get(),
-    ).toBe(1);
-    expect(
-      db
-        .prepare(
-          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'opml-paused'",
-        )
-        .pluck()
-        .get(),
-    ).toBe(1);
-
+    expect(wakePoller).toHaveBeenCalledTimes(1);
     expect(
       db
         .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
-        .pluck()
-        .get('opml-active-log'),
-    ).toBe('canceled');
+        .get('rb-fetch-log-1'),
+    ).toEqual({ status: 'canceled' });
     expect(
-      db.prepare('SELECT id FROM jobs WHERE id = ?').get('opml-active-crawl'),
+      db.prepare('SELECT status FROM jobs WHERE id = ?').get('rb-ai-job-1'),
     ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          'SELECT enabled, error_count, last_error, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get('rb-paused-feed'),
+    ).toEqual({
+      enabled: 1,
+      error_count: 0,
+      last_error: null,
+      last_fetch_status: 'never',
+    });
+
+    // 3. Per-outline SAVEPOINT rollback: if one outline fails mid-SQL inside its savepoint, its changes roll back while sibling outlines still commit
+    const siblingUrl = 'https://rb-sibling-ok.example/rss.xml';
+    db.exec(`
+      CREATE TEMP TRIGGER fail_single_outline_savepoint
+      AFTER UPDATE ON feeds
+      WHEN NEW.title = 'Trigger Savepoint Abort'
+      BEGIN
+        SELECT RAISE(ABORT, 'savepoint feed update failure');
+      END;
+    `);
+    try {
+      const partialSavepointSummary =
+        importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="BrokenCat">
+      <outline text="Trigger Savepoint Abort" type="rss" xmlUrl="${pausedUrl}"/>
+    </outline>
+    <outline text="HealthyCat">
+      <outline text="Sibling Healthy Feed" type="rss" xmlUrl="${siblingUrl}"/>
+    </outline>
+  </body>
+</opml>`);
+
+      expect(partialSavepointSummary).toEqual({
+        imported: 1,
+        added: 1,
+        updated: 0,
+        unchanged: 0,
+        errors: [`Error importing ${pausedUrl}: savepoint feed update failure`],
+        updatedFeeds: [],
+      });
+
+      // rb-paused-feed was NOT left updated with title 'Trigger Savepoint Abort' or category 'BrokenCat'
+      expect(
+        db
+          .prepare('SELECT title, category FROM feeds WHERE id = ?')
+          .get('rb-paused-feed'),
+      ).toEqual({
+        title: 'Resumed Feed',
+        category: 'Recovered',
+      });
+      expect(
+        db
+          .prepare('SELECT title, category FROM feeds WHERE url = ?')
+          .get(siblingUrl),
+      ).toEqual({
+        title: 'Sibling Healthy Feed',
+        category: 'HealthyCat',
+      });
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS fail_single_outline_savepoint;');
+    }
   });
 });

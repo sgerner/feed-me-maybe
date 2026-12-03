@@ -832,7 +832,7 @@ describe('synchronous feed resume reconciliation', () => {
   it('bounds article work per request and stays responsive when toggling 500 feeds in batch', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { recordInteraction } = await import('#lib/server/interactions.ts');
-    const { MAX_RESUME_AI_JOBS, MAX_RESUME_RECONCILE_ARTICLES } =
+    const { MAX_RESUME_RECONCILE_ARTICLES } =
       await import('#lib/server/feed/resume.ts');
     const { POST: batchPost } =
       await import('../../../routes/api/feeds/batch/+server');
@@ -1006,14 +1006,14 @@ describe('synchronous feed resume reconciliation', () => {
       .get() as number;
     expect(hiddenBulkCount).toBe(50);
 
-    // Immediate AI job creation is capped by MAX_RESUME_AI_JOBS (remaining items drain in waves)
+    // AI job creation is strictly bounded by MAX_RESUME_RECONCILE_ARTICLES (not all 1,950 remaining articles)
     const aiQueuedCount = db
       .prepare(
         "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
       )
       .pluck()
       .get() as number;
-    expect(aiQueuedCount).toBe(MAX_RESUME_AI_JOBS);
+    expect(aiQueuedCount).toBe(MAX_RESUME_RECONCILE_ARTICLES - 50);
     expect(aiQueuedCount).toBeLessThanOrEqual(MAX_RESUME_RECONCILE_ARTICLES);
 
     // Disabling all 500 feeds in batch also succeeds cleanly and cancels queued article work
@@ -1039,10 +1039,9 @@ describe('synchronous feed resume reconciliation', () => {
     ).toBe(0);
   });
 
-  it('updates heuristics across all items and queues refreshes for all saved bookmarks on a 105-article feed while bounding crawl to 100 and immediate AI jobs to MAX_RESUME_AI_JOBS', async () => {
+  it('updates heuristics across all items and queues refreshes for all saved bookmarks on a 105-article feed while bounding crawl and AI jobs to 100 non-saved items', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { recordInteraction } = await import('#lib/server/interactions.ts');
-    const { MAX_RESUME_AI_JOBS } = await import('#lib/server/feed/resume.ts');
     const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
     const db = getDb();
     const now = Date.now();
@@ -1136,7 +1135,7 @@ describe('synchronous feed resume reconciliation', () => {
       expect(row.in_refresh_queue).toBe(1);
     }
 
-    // Immediate crawl jobs remain bounded to 100 recent non-saved items and immediate AI jobs are bounded by MAX_RESUME_AI_JOBS
+    // Immediate crawl and AI jobs remain bounded to 100 recent non-saved items
     const crawlCount = db
       .prepare(
         "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
@@ -1150,7 +1149,7 @@ describe('synchronous feed resume reconciliation', () => {
       .pluck()
       .get() as number;
     expect(crawlCount).toBe(100);
-    expect(aiCount).toBe(MAX_RESUME_AI_JOBS);
+    expect(aiCount).toBe(100);
   });
 
   it('hides all 750 disliked unread articles across 25 resumed feeds and lets enqueueJevBackfill rescore visible overflow items', async () => {
@@ -1594,309 +1593,6 @@ describe('synchronous feed resume reconciliation', () => {
       .all() as Array<{ article_id: string }>;
     expect(remainingRefreshes).toEqual([{ article_id: 'fair-art-b' }]);
   });
-
-  it('drains 25-item AI waves interleaved across feeds with <=1 SystemOne call per story, skips read unsaved archive AI/refreshes, and schedules content-upgraded AI despite failed history', async () => {
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { recordInteraction } = await import('#lib/server/interactions.ts');
-    const { MAX_RESUME_AI_JOBS, reconcileResumedFeeds } =
-      await import('#lib/server/feed/resume.ts');
-    const { refillAiBackfillWave, runDueJobs } =
-      await import('#lib/server/feed/job-queue.ts');
-    const db = getDb();
-    const now = Date.now();
-
-    await configureAiProvider(now);
-    process.env.JEV_API_KEY = 'test-jev-resume-waves';
-
-    const resumedHttpCallsByTitle = new Map<string, number>();
-    const fetchSpy = vi
-      .spyOn(globalThis, 'fetch')
-      .mockImplementation(async (_input, init) => {
-        if (typeof init?.body === 'string') {
-          const parsed = JSON.parse(init.body) as {
-            state?: { candidate?: { title?: string } };
-          };
-          const title = parsed.state?.candidate?.title ?? '';
-          if (title && title !== 'Systems Kernel Design') {
-            resumedHttpCallsByTitle.set(
-              title,
-              (resumedHttpCallsByTitle.get(title) ?? 0) + 1,
-            );
-          }
-        }
-        return new Response(
-          JSON.stringify({ answers: { would_open: { noul: 0.82 } } }),
-          { status: 200 },
-        );
-      });
-
-    archiveMocks.fetchPublisherArticle.mockResolvedValue({
-      title: 'Extracted Full Text',
-      content:
-        '<p>Comprehensive extracted publisher body with plenty of prose so AI analysis and personalized ranking run once after enrichment.</p>',
-      imageUrl: undefined,
-    });
-    aiClientMocks.analyzeArticleWithMeta.mockResolvedValue({
-      analysis: {
-        summary: 'Concise technical summary.',
-        key_points: ['Point A'],
-        topics: ['systems'],
-        entities: ['Rust'],
-        reading_difficulty: 'medium',
-        sentiment: 'neutral',
-        quality_score: 0.85,
-        novelty_score: 0.75,
-        ai_relevance_score: 0.9,
-      },
-      meta: {
-        provider: 'openai',
-        model: 'gpt-4o-mini',
-        inputTokens: 120,
-        outputTokens: 60,
-        durationMs: 12,
-      },
-    });
-
-    try {
-      db.prepare(
-        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
-         VALUES ('pref-pos-feed', 'https://pref-pos.example/rss', 'Pref Pos', 1, ?, ?)`,
-      ).run(now, now);
-      db.prepare(
-        `INSERT INTO articles (id, feed_id, url, title, summary, categories, fetched_at, created_at, updated_at)
-         VALUES ('pref-pos-art', 'pref-pos-feed', 'https://pref-pos.example/1', 'Systems Kernel Design', 'Systems kernel note', '["systems"]', ?, ?, ?)`,
-      ).run(now, now, now);
-      recordInteraction('pref-pos-art', 'thumbs_up');
-
-      db.prepare(
-        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
-         VALUES ('resume-wave-a', 'https://wave-a.example/rss', 'Wave A', 1, 1, ?, ?),
-                ('resume-wave-b', 'https://wave-b.example/rss', 'Wave B', 1, 0, ?, ?)`,
-      ).run(now, now, now, now);
-
-      const insArt = db.prepare(
-        `INSERT INTO articles (
-           id, feed_id, url, title, summary, content, categories,
-           read, saved, heuristic_score, jev_score, jev_processed_at,
-           fetched_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, '["systems"]', ?, ?, 50, ?, ?, ?, ?, ?)`,
-      );
-      const bodyText =
-        'Detailed systems engineering analysis covering schedulers and bounded enrichment waves.';
-      db.transaction(() => {
-        for (let i = 0; i < 105; i += 1) {
-          const isOldBookmark = i >= 100;
-          insArt.run(
-            `wave-a-${i}`,
-            'resume-wave-a',
-            `https://wave-a.example/${i}`,
-            `Systems Design ${i}`,
-            bodyText,
-            isOldBookmark
-              ? `<p>${bodyText}</p>`
-              : `<p>${bodyText.repeat(30)}</p>`,
-            isOldBookmark ? 1 : 0,
-            isOldBookmark ? 1 : 0,
-            isOldBookmark ? 0.4 : null,
-            isOldBookmark ? now - 10_000 : null,
-            isOldBookmark
-              ? now - 120 * 24 * 60 * 60 * 1000 - i
-              : now - (i + 1) * 1_000,
-            now - 20_000,
-            now - 20_000,
-          );
-          if (!isOldBookmark && i >= 4) {
-            db.prepare(
-              `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
-               VALUES (?, 'article_crawl', 'completed', ?, '{"status":"extracted"}', 1, 2, ?, ?)`,
-            ).run(
-              `done-crawl-a-${i}`,
-              JSON.stringify({
-                articleId: `wave-a-${i}`,
-                feedId: 'resume-wave-a',
-              }),
-              now - 5_000,
-              now - 5_000,
-            );
-          }
-        }
-        for (let j = 0; j < 10; j += 1) {
-          insArt.run(
-            `wave-b-${j}`,
-            'resume-wave-b',
-            `https://wave-b.example/${j}`,
-            `Systems Dispatch ${j}`,
-            bodyText,
-            `<p>${bodyText}</p>`,
-            0,
-            0,
-            null,
-            null,
-            now - (j + 1) * 1_000,
-            now - 20_000,
-            now - 20_000,
-          );
-        }
-
-        // Also seed a read unsaved archive item and a content-upgraded 'pending' item with prior failed AI job
-        insArt.run(
-          'read-unsaved-archive',
-          'resume-wave-b',
-          'https://wave-b.example/read-archive',
-          'Read Archive Story',
-          bodyText,
-          `<p>${bodyText}</p>`,
-          1,
-          0,
-          null,
-          null,
-          now - 500,
-          now - 20_000,
-          now - 20_000,
-        );
-        insArt.run(
-          'upgraded-pending-ai',
-          'resume-wave-b',
-          'https://wave-b.example/upgraded',
-          'Upgraded Pending Story',
-          bodyText,
-          `<p>${bodyText}</p>`,
-          0,
-          1,
-          null,
-          null,
-          now + 100,
-          now - 20_000,
-          now - 20_000,
-        );
-        db.prepare(
-          `INSERT INTO article_ai_metadata (id, article_id, analysis_status, created_at)
-           VALUES ('meta-upgraded-pending', 'upgraded-pending-ai', 'pending', ?)`,
-        ).run(now);
-        db.prepare(
-          `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
-           VALUES ('old-failed-ai-upgraded', 'ai_process', 'failed', '{"articleId":"upgraded-pending-ai","feedId":"resume-wave-b"}', 3, 3, ?, ?)`,
-        ).run(now - 3_600_000, now - 3_600_000);
-      })();
-
-      const summary = reconcileResumedFeeds(
-        ['resume-wave-a', 'resume-wave-b'],
-        { now: now + 5_000, enqueueFetch: false },
-      );
-
-      expect(summary.articlesReconciled).toBe(117);
-      expect(summary.staleScoresCleared).toBe(5);
-      expect(summary.crawlJobsQueued).toBe(4);
-      expect(summary.aiJobsQueued).toBe(MAX_RESUME_AI_JOBS);
-      expect(summary.refreshesQueued).toBe(116); // 115 wave-* + 1 upgraded-pending-ai; read-unsaved-archive skipped!
-
-      // Read unsaved archive item skipped both AI enrichment and unscored refresh queue
-      expect(
-        db
-          .prepare(
-            "SELECT 1 FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'read-unsaved-archive'",
-          )
-          .get(),
-      ).toBeUndefined();
-      expect(
-        db
-          .prepare(
-            "SELECT 1 FROM ranking_refresh_queue WHERE article_id = 'read-unsaved-archive'",
-          )
-          .get(),
-      ).toBeUndefined();
-
-      // Content-upgraded 'pending' saved item scheduled AI despite prior failed ai_process job
-      expect(
-        db
-          .prepare(
-            "SELECT status FROM jobs WHERE type = 'ai_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'upgraded-pending-ai'",
-          )
-          .get(),
-      ).toEqual({ status: 'queued' });
-
-      // First 25 AI jobs interleave both feeds rather than starving Wave B behind 100 Wave A items
-      const initialAiFeeds = db
-        .prepare(
-          `SELECT DISTINCT json_extract(payload, '$.feedId') AS feed_id
-           FROM jobs WHERE type = 'ai_process' AND status = 'queued'`,
-        )
-        .pluck()
-        .all() as string[];
-      expect(initialAiFeeds.sort()).toEqual(['resume-wave-a', 'resume-wave-b']);
-
-      // Drain waves via refillAiBackfillWave + runDueJobs (matching poller.ts) and verify <=1 SystemOne call per story
-      for (let cycle = 0; cycle < 40; cycle += 1) {
-        const tick = now + 20_000 + cycle * 1_000;
-        refillAiBackfillWave({ now: tick });
-        const run = await runDueJobs({ now: tick, maxJobs: 30 });
-        refillAiBackfillWave({ now: tick });
-        const remainingQueue = db
-          .prepare('SELECT COUNT(*) FROM ranking_refresh_queue')
-          .pluck()
-          .get() as number;
-        const remainingJobs = db
-          .prepare(
-            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'processing')",
-          )
-          .pluck()
-          .get() as number;
-        if (
-          run.processed === 0 &&
-          remainingQueue === 0 &&
-          remainingJobs === 0
-        ) {
-          break;
-        }
-      }
-
-      const readyAiCount = db
-        .prepare(
-          `SELECT COUNT(*) FROM article_ai_metadata
-           WHERE (article_id LIKE 'wave-%' OR article_id = 'upgraded-pending-ai')
-             AND analysis_status = 'ready'`,
-        )
-        .pluck()
-        .get() as number;
-      expect(readyAiCount).toBe(116);
-      expect(
-        db
-          .prepare(
-            "SELECT 1 FROM article_ai_metadata WHERE article_id = 'read-unsaved-archive'",
-          )
-          .get(),
-      ).toBeUndefined();
-
-      const scoredCount = db
-        .prepare(
-          `SELECT COUNT(*) FROM articles
-           WHERE (id LIKE 'wave-%' OR id = 'upgraded-pending-ai')
-             AND jev_score = 0.82`,
-        )
-        .pluck()
-        .get() as number;
-      expect(scoredCount).toBe(116);
-
-      const maxJevJobsPerStory = db
-        .prepare(
-          `SELECT COALESCE(MAX(cnt), 0) FROM (
-             SELECT json_extract(payload, '$.articleId') AS aid, COUNT(*) AS cnt
-             FROM jobs
-             WHERE type = 'jev_process'
-               AND (json_extract(payload, '$.articleId') LIKE 'wave-%'
-                    OR json_extract(payload, '$.articleId') = 'upgraded-pending-ai')
-             GROUP BY aid
-           )`,
-        )
-        .pluck()
-        .get() as number;
-      expect(maxJevJobsPerStory).toBe(1);
-      expect(resumedHttpCallsByTitle.size).toBe(117);
-      expect(Math.max(0, ...resumedHttpCallsByTitle.values())).toBe(1);
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  }, 30_000);
 
   it('recomputes AI fallback combined_score on stale-score clear, guards tie lookups, and forwards explicit db handles', async () => {
     const { mkdtempSync, rmSync } = await import('node:fs');

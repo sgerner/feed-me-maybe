@@ -40,7 +40,7 @@ describe('ranking freshness after explicit feedback', () => {
     testDb.reset();
     const db = testDb.db;
     db.prepare(
-      "DELETE FROM app_settings WHERE key IN ('ranking_feedback_revision', 'ai_enabled')",
+      "DELETE FROM app_settings WHERE key = 'ranking_feedback_revision'",
     ).run();
     const now = Date.now();
     db.prepare(
@@ -944,91 +944,77 @@ describe('ranking freshness after explicit feedback', () => {
     expect(wakePoller).not.toHaveBeenCalled();
   });
 
-  it('holds unscored feedback targets and refresh queue items while crawl or AI waves are active and interleaves refresh flushes across feeds', async () => {
+  it('interleaves flushRankingRefreshQueue across enabled feeds while cleaning up disabled feeds first', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { encrypt } = await import('#lib/server/ai/crypto.ts');
-    const { recordInteraction } = await import('./interactions');
     const { flushRankingRefreshQueue, markArticleForRankingRefresh } =
       await import('./ranking-freshness');
     const db = getDb();
     const now = Date.now();
-    const prevSecret = process.env.APP_SECRET;
-    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
 
-    try {
-      const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('rf-feed-a', 'https://rf-a.example/rss', 'RF A', 1, ?, ?),
+              ('rf-feed-b', 'https://rf-b.example/rss', 'RF B', 1, ?, ?),
+              ('rf-feed-c', 'https://rf-c.example/rss', 'RF C', 1, ?, ?),
+              ('rf-feed-disabled', 'https://rf-dis.example/rss', 'RF Disabled', 1, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now);
+
+    // Feed A enqueues 5 refresh items first; Feeds B and C enqueue 1 each later; Disabled feed is queued then paused
+    for (let i = 0; i < 5; i += 1) {
       db.prepare(
-        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+        `INSERT INTO articles (id, feed_id, url, title, jev_score, fetched_at, created_at, updated_at)
+         VALUES (?, 'rf-feed-a', ?, 'Feed A Story', NULL, ?, ?, ?)`,
       ).run(
-        'rf-ai-cfg',
-        'test-provider',
-        'test-model',
-        creds.encrypted,
-        creds.nonce,
+        `rf-interleave-a-${i}`,
+        `https://rf-a.example/${i}`,
+        now - i,
         now,
         now,
       );
-
-      db.prepare(
-        `INSERT INTO feeds (id, url, title, created_at, updated_at)
-         VALUES ('rf-feed-a', 'https://rf-a.example/rss', 'RF A', ?, ?),
-                ('rf-feed-b', 'https://rf-b.example/rss', 'RF B', ?, ?)`,
-      ).run(now, now, now, now);
-
-      await article('feedback-seed');
-      await article('unscored-ready', { score: null });
-      await article('unscored-crawl-active', { score: null });
-      await article('unscored-ai-queued', { score: null });
-
-      db.prepare(
-        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
-         VALUES ('job-crawl-hold', 'article_crawl', 'queued', '{"articleId":"unscored-crawl-active"}', 0, 2, ?),
-                ('job-ai-hold', 'ai_process', 'queued', '{"articleId":"unscored-ai-queued"}', 0, 3, ?)`,
-      ).run(now, now);
-
-      recordInteraction('feedback-seed', 'thumbs_up');
-
-      const feedbackQueuedIds = db
-        .prepare('SELECT article_id FROM ranking_refresh_queue')
-        .pluck()
-        .all() as string[];
-      expect(feedbackQueuedIds).toContain('unscored-ready');
-      expect(feedbackQueuedIds).not.toContain('unscored-crawl-active');
-      expect(feedbackQueuedIds).not.toContain('unscored-ai-queued');
-
-      db.prepare('DELETE FROM ranking_refresh_queue').run();
-      db.prepare('DELETE FROM jobs').run();
-
-      for (let i = 0; i < 3; i += 1) {
-        db.prepare(
-          `INSERT INTO articles (id, feed_id, url, title, jev_score, fetched_at, created_at, updated_at)
-           VALUES (?, 'rf-feed-a', ?, 'Feed A Story', NULL, ?, ?, ?)`,
-        ).run(
-          `rf-interleave-a-${i}`,
-          `https://rf-a.example/${i}`,
-          now - i,
-          now,
-          now,
-        );
-        markArticleForRankingRefresh(`rf-interleave-a-${i}`);
-      }
+      markArticleForRankingRefresh(`rf-interleave-a-${i}`, 1, now + i);
+    }
+    for (const [idx, feedId] of (
+      ['rf-feed-b', 'rf-feed-c'] as const
+    ).entries()) {
+      const id = `${feedId}-0`;
       db.prepare(
         `INSERT INTO articles (id, feed_id, url, title, jev_score, fetched_at, created_at, updated_at)
-         VALUES ('rf-interleave-b-0', 'rf-feed-b', 'https://rf-b.example/0', 'Feed B Story', NULL, ?, ?, ?)`,
-      ).run(now - 10, now, now);
-      markArticleForRankingRefresh('rf-interleave-b-0');
+         VALUES (?, ?, ?, 'Other Feed Story', NULL, ?, ?, ?)`,
+      ).run(
+        id,
+        feedId,
+        `https://${feedId}.example/0`,
+        now - 20 - idx,
+        now,
+        now,
+      );
+      markArticleForRankingRefresh(id, 1, now + 50 + idx);
+    }
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, jev_score, fetched_at, created_at, updated_at)
+       VALUES ('rf-disabled-0', 'rf-feed-disabled', 'https://rf-dis.example/0', 'Disabled Story', NULL, ?, ?, ?)`,
+    ).run(now - 30, now, now);
+    markArticleForRankingRefresh('rf-disabled-0', 1, now + 100);
+    db.prepare(
+      "UPDATE feeds SET enabled = 0 WHERE id = 'rf-feed-disabled'",
+    ).run();
 
-      expect(await flushRankingRefreshQueue(now + 20_000, 2)).toBe(2);
-      const flushedFeeds = db
+    // Flushing limit=4 cleans up rf-disabled-0 first AND queues 1 item from each of rf-feed-a, rf-feed-b, rf-feed-c!
+    expect(await flushRankingRefreshQueue(now + 20_000, 4)).toBe(3);
+    expect(
+      db
         .prepare(
-          "SELECT DISTINCT json_extract(payload, '$.feedId') FROM jobs WHERE type = 'jev_process'",
+          "SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id = 'rf-disabled-0'",
         )
         .pluck()
-        .all() as string[];
-      expect(flushedFeeds.sort()).toEqual(['rf-feed-a', 'rf-feed-b']);
-    } finally {
-      if (prevSecret === undefined) delete process.env.APP_SECRET;
-      else process.env.APP_SECRET = prevSecret;
-    }
+        .get(),
+    ).toBe(0);
+    const flushedFeeds = db
+      .prepare(
+        "SELECT json_extract(payload, '$.feedId') FROM jobs WHERE type = 'jev_process' ORDER BY rowid ASC",
+      )
+      .pluck()
+      .all() as string[];
+    expect(flushedFeeds).toEqual(['rf-feed-a', 'rf-feed-b', 'rf-feed-c']);
   });
 });
