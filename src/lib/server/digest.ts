@@ -1,6 +1,11 @@
 import { stripHtml } from '#lib/server/normalization.ts';
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
+import {
+  AI_CONFIG_REVISION_SETTING,
+  getAiConfigRevision,
+  parseAiConfigRevision,
+} from '#lib/server/ai/config-revision.ts';
 import { getConfiguredAiClient } from '#lib/server/ai/runtime.ts';
 import { parseLlmJsonObject } from '#lib/server/ai/client.ts';
 import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
@@ -10,11 +15,8 @@ import {
   MAX_RETRY_DELAY_MS,
   setProviderCooldown,
 } from '#lib/server/feed/job-queue.ts';
-import { hasProviderCredentials } from '#lib/server/ai/credentials.ts';
-import {
-  AI_CONFIG_REVISION_SETTING,
-  parseAiConfigRevision,
-} from '#lib/server/ai/config-revision.ts';
+import { hasUsableProviderAuth } from '#lib/server/ai/credentials.ts';
+import { isLoopbackUrl } from '#lib/server/network.ts';
 import {
   WEEKLY_DIGEST_SYSTEM_PROMPT,
   buildWeeklyDigestPromptResult,
@@ -218,6 +220,7 @@ type DigestCachePayload = {
   articleIds?: string[];
   raw: WeeklyDigestRaw;
   source?: 'ai' | 'empty' | 'fallback';
+  revision?: number;
   aiAttempted?: boolean;
   aiConfigRevision?: string;
 };
@@ -630,6 +633,7 @@ function getAiCacheState(
   options: { skipCredentialDecryption?: boolean } = {},
 ): {
   enabled: boolean;
+  revision: number;
   signature: string;
   configRevision: string;
 } {
@@ -665,22 +669,23 @@ function getAiCacheState(
   const enabled =
     aiEnabledSetting &&
     (options.skipCredentialDecryption
-      ? hasStoredEncryptedCredentials
-      : hasProviderCredentials(
+      ? Boolean(config) &&
+        (hasStoredEncryptedCredentials ||
+          isLoopbackUrl(config?.custom_base_url))
+      : hasUsableProviderAuth(
           config?.api_key_encrypted,
           config?.api_key_nonce,
+          config?.custom_base_url,
         ));
   const normalizedBaseUrl = (config?.custom_base_url ?? '')
     .trim()
     .replace(/\/+$/, '');
-  const revisionCounter = parseAiConfigRevision(
-    settingsRow?.ai_config_revision,
-  );
-  const configRevision = `r${revisionCounter}-${crypto
+  const revision = parseAiConfigRevision(settingsRow?.ai_config_revision);
+  const configRevision = `r${revision}-${crypto
     .createHash('sha256')
     .update(
       JSON.stringify({
-        revision: revisionCounter,
+        revision,
         ai_enabled: aiEnabledSetting,
         id: config?.id ?? '',
         provider_id: config?.provider_id ?? '',
@@ -695,6 +700,7 @@ function getAiCacheState(
 
   return {
     enabled,
+    revision,
     signature: JSON.stringify({
       provider_id: config?.provider_id ?? '',
       model_id: config?.model_id ?? '',
@@ -1809,6 +1815,7 @@ async function buildWeeklyDigestRaw(
   clusters: DigestCluster[],
   promptCandidate: DigestPromptCandidate,
   digestClient: Awaited<ReturnType<typeof getConfiguredAiClient>>,
+  startedRevision: number,
   signal?: AbortSignal,
   expectedConfigRevision?: string,
 ): Promise<{ raw: WeeklyDigestRaw; source: 'ai' | 'empty' | 'fallback' }> {
@@ -1819,11 +1826,13 @@ async function buildWeeklyDigestRaw(
     };
   }
 
+  const db = getDb();
   const { prompt, includedArticleIds, corpus } = promptCandidate;
 
   if (
     digestClient &&
     corpus.length > 0 &&
+    getAiConfigRevision(db) === startedRevision &&
     getProviderCooldown(AI_PROCESS_JOB_TYPE, undefined, now) <= now
   ) {
     try {
@@ -1850,7 +1859,7 @@ async function buildWeeklyDigestRaw(
         { jsonMode: true, signal },
       );
 
-      if (response) {
+      if (response && getAiConfigRevision(db) === startedRevision) {
         const parsed = normalizeCalmBriefingResponse(
           extractDigestJson(response),
           promptedArticleIds,
@@ -1872,6 +1881,7 @@ async function buildWeeklyDigestRaw(
             ? error.cause
             : null;
       if (
+        getAiConfigRevision(db) === startedRevision &&
         providerError &&
         [400, 401, 402, 403, 404, 429].includes(providerError.status) &&
         (!expectedConfigRevision ||
@@ -2829,6 +2839,7 @@ export async function getWeeklyDigestArticles(
   const cachedFallbackIsFresh = Boolean(
     matchingCache?.source === 'fallback' &&
     matchingCache.aiAttempted !== false &&
+    (matchingCache.revision ?? 0) === aiState.revision &&
     (!matchingCache.aiConfigRevision ||
       matchingCache.aiConfigRevision === aiState.configRevision) &&
     now - matchingCache.generatedAt < FALLBACK_CACHE_RETRY_MS,
@@ -2871,7 +2882,9 @@ export async function getWeeklyDigestArticles(
     );
   }
 
-  const flightKey = `${activeCacheKey}:${aiState.enabled ? `ai:rev-${aiState.configRevision}` : 'heuristic'}:${signature}`;
+  const startedRevision = aiState.revision;
+  const startedConfigRevision = aiState.configRevision;
+  const flightKey = `${activeCacheKey}:${aiState.enabled ? `ai:rev-${startedConfigRevision}` : `heuristic:rev-${startedRevision}`}:${signature}`;
   const runGeneration = async (
     flightController: AbortController,
   ): Promise<WeeklyDigestResult> => {
@@ -2879,6 +2892,7 @@ export async function getWeeklyDigestArticles(
     if (
       !isEmptyWindow &&
       aiState.enabled &&
+      getAiConfigRevision(db) === startedRevision &&
       getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) <= now
     ) {
       try {
@@ -2910,8 +2924,9 @@ export async function getWeeklyDigestArticles(
       clusters,
       promptCandidate,
       digestClient,
+      startedRevision,
       flightController.signal,
-      aiState.enabled ? aiState.configRevision : undefined,
+      aiState.enabled ? startedConfigRevision : undefined,
     );
     if (flightController.signal.aborted) {
       throw flightController.signal.reason instanceof Error
@@ -2919,39 +2934,8 @@ export async function getWeeklyDigestArticles(
         : new DOMException('Aborted', 'AbortError');
     }
 
-    const configStillCurrent =
-      !aiState.enabled || isAiConfigRevisionCurrent(db, aiState.configRevision);
-    const existingCache = loadCache(db, activeCacheKey);
-    const preservesExistingAiBriefing = Boolean(
-      source === 'fallback' &&
-      existingCache &&
-      isPreservedAiCachePayload(existingCache) &&
-      (existingCache.signature === signature || forceRefresh),
-    );
     const articleIds = allArticles.map((article) => article.id);
     const feedTitle = resolveFeedTitle(db, feedId, allArticles);
-    const latestHistory = loadHistory(db);
-    const generatedResult = buildDigestResult(
-      raw,
-      allArticles,
-      windowStart,
-      windowEnd,
-      now,
-      windowDays,
-      false,
-      now,
-      aiState.enabled,
-      source === 'ai',
-      inclusionCounts,
-      clusters,
-      latestHistory,
-      {
-        category,
-        feedId,
-        signature,
-        isHistorical: false,
-      },
-    );
     const toRawStories = (
       stories: WeeklyDigestStory[],
     ): WeeklyDigestRawStory[] =>
@@ -2961,73 +2945,138 @@ export async function getWeeklyDigestArticles(
         ...(story.status ? { status: story.status } : {}),
         ...(story.uncertainty ? { uncertainty: story.uncertainty } : {}),
       }));
-    const persistedRaw: WeeklyDigestRaw = {
-      ...raw,
-      themes: generatedResult.themes.map((theme) => ({
-        name: theme.name,
-        summary: theme.summary,
-        articleIds: theme.articles.map((article) => article.id),
-      })),
-      topStories: toRawStories(generatedResult.topStories),
-      missedStories: toRawStories(generatedResult.missedStories),
-      topSignal: toRawStories(generatedResult.briefing.topSignal),
-      worthYourTime: toRawStories(generatedResult.briefing.worthYourTime),
-      whatChanged: toRawStories(generatedResult.briefing.whatChanged),
-    };
-
-    if (configStillCurrent) {
-      saveCache(
-        db,
-        activeCacheKey,
+    const buildCandidateResult = (
+      candidateRaw: WeeklyDigestRaw,
+      candidateAiGenerated: boolean,
+      candidateHistory: DigestHistoryEntry[],
+    ) =>
+      buildDigestResult(
+        candidateRaw,
+        allArticles,
+        windowStart,
+        windowEnd,
+        now,
+        windowDays,
+        false,
+        now,
+        aiState.enabled,
+        candidateAiGenerated,
+        inclusionCounts,
+        clusters,
+        candidateHistory,
         {
+          category,
+          feedId,
           signature,
-          generatedAt: now,
-          windowDays,
-          ...(category ? { category } : {}),
-          ...(feedId ? { feedId } : {}),
-          articleIds,
-          raw: persistedRaw,
-          source,
-          aiAttempted: aiState.enabled,
-          ...(aiState.enabled && source === 'fallback'
-            ? { aiConfigRevision: aiState.configRevision }
-            : {}),
+          isHistorical: false,
         },
-        { preserveExistingAi: forceRefresh },
       );
-    }
 
-    const shouldSkipFallbackHistory =
-      !configStillCurrent ||
-      preservesExistingAiBriefing ||
-      (source === 'fallback' &&
-        aiState.enabled &&
-        latestHistory.some(isPreservedAiHistoryEntry));
-    const nextHistory = shouldSkipFallbackHistory
-      ? latestHistory
-      : saveHistory(
-          db,
-          {
-            generatedAt: now,
-            windowDays,
-            headline: persistedRaw.headline || 'A calm look at your reading',
-            totalArticles: allArticles.length,
-            deduplicatedArticles: representatives.length,
-            signature,
-            ...(category ? { category } : {}),
-            ...(feedId ? { feedId } : {}),
-            ...(feedTitle ? { feedTitle } : {}),
-            source,
-            articleIds,
-            raw: persistedRaw,
-          },
-          { forceRefresh },
+    const persisted = db
+      .transaction(() => {
+        const configStillCurrent =
+          getAiConfigRevision(db) === startedRevision &&
+          (!aiState.enabled ||
+            isAiConfigRevisionCurrent(db, startedConfigRevision));
+        const latestHistory = loadHistory(db);
+        if (!configStillCurrent) {
+          return { committed: false as const, history: latestHistory };
+        }
+
+        const candidateResult = buildCandidateResult(
+          raw,
+          source === 'ai',
+          latestHistory,
+        );
+        const persistedRaw: WeeklyDigestRaw = {
+          ...raw,
+          themes: candidateResult.themes.map((theme) => ({
+            name: theme.name,
+            summary: theme.summary,
+            articleIds: theme.articles.map((article) => article.id),
+          })),
+          topStories: toRawStories(candidateResult.topStories),
+          missedStories: toRawStories(candidateResult.missedStories),
+          topSignal: toRawStories(candidateResult.briefing.topSignal),
+          worthYourTime: toRawStories(candidateResult.briefing.worthYourTime),
+          whatChanged: toRawStories(candidateResult.briefing.whatChanged),
+        };
+
+        const existingCache = loadCache(db, activeCacheKey);
+        const preservesExistingAiBriefing = Boolean(
+          source === 'fallback' &&
+          existingCache &&
+          isPreservedAiCachePayload(existingCache) &&
+          (existingCache.signature === signature || forceRefresh),
         );
 
-    return {
-      ...generatedResult,
-      history: nextHistory,
-    };
+        saveCache(
+          db,
+          activeCacheKey,
+          {
+            signature,
+            generatedAt: now,
+            windowDays,
+            ...(category ? { category } : {}),
+            ...(feedId ? { feedId } : {}),
+            articleIds,
+            raw: persistedRaw,
+            source,
+            revision: startedRevision,
+            aiAttempted: aiState.enabled,
+            ...(aiState.enabled && source === 'fallback'
+              ? { aiConfigRevision: startedConfigRevision }
+              : {}),
+          },
+          { preserveExistingAi: forceRefresh },
+        );
+
+        const shouldSkipFallbackHistory =
+          preservesExistingAiBriefing ||
+          (source === 'fallback' &&
+            aiState.enabled &&
+            latestHistory.some(isPreservedAiHistoryEntry));
+        const nextHistory = shouldSkipFallbackHistory
+          ? latestHistory
+          : saveHistory(
+              db,
+              {
+                generatedAt: now,
+                windowDays,
+                headline:
+                  persistedRaw.headline || 'A calm look at your reading',
+                totalArticles: allArticles.length,
+                deduplicatedArticles: representatives.length,
+                signature,
+                ...(category ? { category } : {}),
+                ...(feedId ? { feedId } : {}),
+                ...(feedTitle ? { feedTitle } : {}),
+                source,
+                articleIds,
+                raw: persistedRaw,
+              },
+              { forceRefresh },
+            );
+
+        return {
+          committed: true as const,
+          result: {
+            ...candidateResult,
+            history: nextHistory,
+          },
+        };
+      })
+      .immediate();
+
+    if (persisted.committed) {
+      return persisted.result;
+    }
+
+    const fallbackRaw =
+      source === 'ai'
+        ? buildDeterministicBriefing(allArticles, now, clusters, windowDays)
+        : raw;
+    return buildCandidateResult(fallbackRaw, false, persisted.history);
   };
 
   let flight = inFlightDigests.get(flightKey);

@@ -9,8 +9,16 @@ export {
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
+  OFFLINE_ARTICLES_CHANGED_EVENT,
   reconcileCachedFeed,
+  reconcileCachedFeeds,
+  reconcileCachedFeedUpdates,
   refreshOfflineArticleBodies,
+  syncOfflineFeedAction,
+  syncOfflineFeedUpdates,
+  type ReconcileCachedFeedAction,
+  type ReconcileCachedFeedUpdateEntry,
+  type SyncOfflineFeedActionOptions,
 } from './store';
 export {
   dismissBlockedOfflineMutations,
@@ -28,10 +36,14 @@ export {
   isValidOfflineHideReason,
   matchesOfflineVisibility,
   resolveOfflineHideReason,
+  type OfflineVisibilityFilter,
+  type OfflineVisibilityOptions,
 } from './state';
 export type {
   CachedDigest,
+  GetCachedArticlesOptions,
   OfflineArticle,
+  OfflineArticleSort,
   OfflineHideReason,
   OfflineJsonValue,
   OfflineMutationType,

@@ -8,6 +8,7 @@ import {
 import { coerceText, stripHtml } from '#lib/server/normalization.ts';
 import {
   fetchSafe,
+  isLoopbackUrl,
   MAX_JSON_RESPONSE_BYTES,
   readResponseText,
 } from '#lib/server/network.ts';
@@ -445,13 +446,14 @@ function buildInlineProviderHttpError(
   return new ProviderHttpError(message, status, retryAt);
 }
 
-interface AiClientConfig {
+export interface AiClientConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
   providerId?: string;
   defaultHeaders?: Record<string, string>;
   supportsTemperature?: boolean;
+  allowLoopback?: boolean;
 }
 
 function normalizeText(value: string, limit: number): string {
@@ -576,6 +578,7 @@ export function createAiClient(config: AiClientConfig) {
     providerId = '',
     defaultHeaders = {},
     supportsTemperature = true,
+    allowLoopback = false,
   } = config;
   const isDeepSeek =
     providerId.toLowerCase() === 'deepseek' ||
@@ -620,6 +623,13 @@ export function createAiClient(config: AiClientConfig) {
       ? AbortSignal.any([timeoutController.signal, options.signal])
       : timeoutController.signal;
 
+    const trimmedApiKey = apiKey.trim();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(trimmedApiKey ? { Authorization: `Bearer ${trimmedApiKey}` } : {}),
+      ...defaultHeaders,
+    };
+
     let res: Response;
     let rawBody: string;
     try {
@@ -627,15 +637,15 @@ export function createAiClient(config: AiClientConfig) {
         endpoint,
         {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${apiKey}`,
-            ...defaultHeaders,
-          },
+          headers,
           body: JSON.stringify(requestBody),
           signal,
         },
-        { maxRedirects: 0, maxBytes: MAX_JSON_RESPONSE_BYTES },
+        {
+          maxRedirects: 0,
+          maxBytes: MAX_JSON_RESPONSE_BYTES,
+          allowLoopback: Boolean(allowLoopback) && isLoopbackUrl(endpoint),
+        },
       ));
 
       if (!res.ok) {
