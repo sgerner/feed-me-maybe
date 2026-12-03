@@ -456,6 +456,7 @@ describe('offline PWA contract', () => {
       pathname?: string;
       search?: string;
       hash?: string;
+      origin?: string;
       onLine?: boolean;
       scope?: string | null;
       articles?: Array<Record<string, unknown>>;
@@ -679,16 +680,17 @@ describe('offline PWA contract', () => {
 
       const listeners = new Map<string, Array<() => void>>();
       const fakeNavigator = { onLine: options.onLine ?? false };
+      const baseOrigin = options.origin ?? 'http://localhost:4173';
       const fakeLocation = {
         pathname: options.pathname ?? '/',
         search: options.search ?? '',
         hash: options.hash ?? '',
-        origin: 'http://localhost:4173',
+        origin: baseOrigin,
         reload: () => undefined,
       };
       const SafeURL = class extends URL {
         constructor(input: string | URL, base?: string | URL) {
-          super(input, base ?? 'http://localhost:4173');
+          super(input, base ?? baseOrigin);
         }
       };
       const fakeWindow = {
@@ -1180,6 +1182,129 @@ describe('offline PWA contract', () => {
       expect(unsaveBtn.textContent).toBe('Unsave');
       expect(env.document.activeElement).toBe(unsaveBtn);
       expect(env.scrolledIds).toEqual([]);
+    });
+
+    it('queues offline actions with distinct UUIDs when crypto.randomUUID is available', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/',
+        articles: [{ id: 'art-1', title: 'Offline Action Story' }],
+      });
+
+      const saveButton = env.results.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      expect(saveButton).toBeDefined();
+      saveButton.click();
+      await env.flush();
+
+      const queuedOutbox = Array.from(env.outboxStore.values());
+      expect(queuedOutbox).toHaveLength(1);
+      const queued = queuedOutbox[0]!;
+      expect(queued).toMatchObject({
+        scope: 'admin',
+        articleId: 'art-1',
+        type: 'save',
+        sequence: 1,
+        attempts: 0,
+        state: 'pending',
+      });
+      expect(queued.id).toMatch(
+        /^offline-mutation-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+      expect(queued.idempotencyKey).toMatch(
+        /^offline-idempotency-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+      expect(String(queued.id).slice('offline-mutation-'.length)).not.toBe(
+        String(queued.idempotencyKey).slice('offline-idempotency-'.length),
+      );
+      expect(typeof queued.queuedAt).toBe('number');
+      expect(queued.nextAttemptAt).toBe(queued.queuedAt);
+    });
+
+    it('falls back to timestamp-random IDs in static/offline.js when crypto.randomUUID is unavailable over plain HTTP LAN', async () => {
+      const insecureCrypto = {
+        getRandomValues: globalThis.crypto.getRandomValues.bind(
+          globalThis.crypto,
+        ),
+      };
+      vi.stubGlobal('crypto', insecureCrypto);
+
+      const listEnv = await bootOfflinePage({
+        pathname: '/',
+        origin: 'http://192.168.1.50:3000',
+        articles: [{ id: 'art-lan-1', title: 'LAN Offline Story' }],
+      });
+
+      const listSaveBtn = listEnv.results.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      listSaveBtn.focus();
+      listSaveBtn.click();
+      await listEnv.flush();
+
+      const listQueued = Array.from(listEnv.outboxStore.values());
+      expect(listQueued).toHaveLength(1);
+      expect(listQueued[0]).toMatchObject({
+        scope: 'admin',
+        articleId: 'art-lan-1',
+        type: 'save',
+        sequence: 1,
+        state: 'pending',
+      });
+      expect(listQueued[0]!.id).toMatch(/^offline-mutation-\d+-[a-z0-9]+$/);
+      expect(listQueued[0]!.idempotencyKey).toMatch(
+        /^offline-idempotency-\d+-[a-z0-9]+$/,
+      );
+      expect(
+        String(listQueued[0]!.id).slice('offline-mutation-'.length),
+      ).not.toBe(
+        String(listQueued[0]!.idempotencyKey).slice(
+          'offline-idempotency-'.length,
+        ),
+      );
+
+      // Also verify reader auto-read + explicit triage when globalThis.crypto is undefined
+      vi.stubGlobal('crypto', undefined);
+      const readerEnv = await bootOfflinePage({
+        pathname: '/articles/reader-lan-1',
+        origin: 'http://192.168.1.50:3000',
+        articles: [
+          {
+            id: 'reader-lan-1',
+            title: 'LAN Reader Story',
+            read: false,
+            saved: false,
+          },
+        ],
+      });
+
+      const readBtn = readerEnv.results.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(readBtn.textContent).toBe('Mark unread');
+      readBtn.focus();
+      readBtn.click();
+      await readerEnv.flush();
+
+      const saveBtn = readerEnv.results.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      saveBtn.focus();
+      saveBtn.click();
+      await readerEnv.flush();
+
+      expect(readerEnv.document.activeElement?.textContent).toBe('Unsave');
+      const readerQueued = Array.from(readerEnv.outboxStore.values());
+      expect(readerQueued.map((item) => item.type).sort()).toEqual([
+        'save',
+        'unread',
+      ]);
+      for (const item of readerQueued) {
+        expect(item.id).toMatch(/^offline-mutation-\d+-[a-z0-9]+$/);
+        expect(item.idempotencyKey).toMatch(
+          /^offline-idempotency-\d+-[a-z0-9]+$/,
+        );
+      }
     });
   });
 });

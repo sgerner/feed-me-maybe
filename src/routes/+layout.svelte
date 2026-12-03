@@ -214,13 +214,6 @@
     }
   }
 
-  function escapeCachedCssIdent(value: string): string {
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-      return CSS.escape(value);
-    }
-    return value.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-  }
-
   function handleCachedReaderClick(event: MouseEvent): void {
     if (
       event.defaultPrevented ||
@@ -246,7 +239,7 @@
     if (!normalizedHref) return;
 
     const targetId = normalizedHref.slice(1);
-    const selector = `#${escapeCachedCssIdent(targetId)}`;
+    const selector = `#${CSS.escape(targetId)}`;
     let targetEl = cachedReader.querySelector<HTMLElement>(selector);
     if (!targetEl) {
       extractArticleHeadings(cachedReader);
