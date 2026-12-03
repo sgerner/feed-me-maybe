@@ -212,6 +212,7 @@ describe('Database initialization', () => {
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'comments_url' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(
@@ -306,7 +307,9 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 22]);
+      expect(versions).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 22,
+      ]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -327,6 +330,13 @@ describe('Database initialization', () => {
       expect(aiMetadataIndexes).toContain(
         'idx_article_ai_metadata_status_recency',
       );
+      const jobIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+        )
+        .pluck()
+        .all();
+      expect(jobIndexes).toContain('idx_jobs_article_lookup');
       initializeDatabase();
       expect(
         db
@@ -495,9 +505,11 @@ describe('Database initialization', () => {
         rawV13.exec(`
           DROP TRIGGER IF EXISTS articles_normalized_title_after_insert;
           DROP TRIGGER IF EXISTS articles_normalized_title_after_update;
+          DROP INDEX IF EXISTS idx_jobs_article_lookup;
           DROP INDEX IF EXISTS idx_articles_url;
           DROP INDEX IF EXISTS idx_articles_normalized_title;
           DROP INDEX IF EXISTS idx_article_ai_metadata_status_recency;
+          ALTER TABLE articles DROP COLUMN comments_url;
           ALTER TABLE articles DROP COLUMN normalized_title;
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
@@ -538,7 +550,7 @@ describe('Database initialization', () => {
         insertV13Article.run(
           'v13-html-title',
           'g-1',
-          'https://example.com/v13-1',
+          'https://www.reddit.com/r/systems/comments/v13post/breaking_systems/',
           '  <strong>Breaking &amp; Systems</strong>  ',
           'Summary 1',
           'Body 1',
@@ -583,7 +595,7 @@ describe('Database initialization', () => {
         rawV13.close();
       }
 
-      // Run startup upgrade from Migration 13 -> Migration 22
+      // Run startup upgrade from Migration 13 -> Migrations 14, 15, and 22
       initializeDatabase();
       const upgraded = getDb();
 
@@ -592,18 +604,33 @@ describe('Database initialization', () => {
           .prepare('SELECT version FROM schema_migrations ORDER BY version')
           .pluck()
           .all(),
-      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 22]);
+      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 22]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
-      // Existing v13 titles backfilled accurately
+      // Existing v13 titles and Reddit comments_url backfilled accurately
       expect(
         upgraded
-          .prepare('SELECT id, normalized_title FROM articles ORDER BY id')
+          .prepare(
+            'SELECT id, normalized_title, comments_url FROM articles ORDER BY id',
+          )
           .all(),
       ).toEqual([
-        { id: 'v13-failed-art', normalized_title: 'failed story' },
-        { id: 'v13-html-title', normalized_title: 'breaking & systems' },
-        { id: 'v13-long-title', normalized_title: 'a'.repeat(239) },
+        {
+          id: 'v13-failed-art',
+          normalized_title: 'failed story',
+          comments_url: '',
+        },
+        {
+          id: 'v13-html-title',
+          normalized_title: 'breaking & systems',
+          comments_url:
+            'https://www.reddit.com/r/systems/comments/v13post/breaking_systems/',
+        },
+        {
+          id: 'v13-long-title',
+          normalized_title: 'a'.repeat(239),
+          comments_url: '',
+        },
       ]);
 
       // Schema migration stays decoupled from credential/config policy: legacy rows keep neutral empty scope defaults
@@ -678,7 +705,7 @@ describe('Database initialization', () => {
           .prepare('SELECT version FROM schema_migrations ORDER BY version')
           .pluck()
           .all(),
-      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 22]);
+      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 22]);
       expect(
         secondStartup
           .prepare(
@@ -699,23 +726,24 @@ describe('Database initialization', () => {
     }
   });
 
-  it('upgrades an existing v13 database through the coordinated v14..v22 combined schema and survives a second startup', async () => {
+  it('upgrades an existing v15 production database through the coordinated v16..v22 combined schema and survives a second startup', async () => {
     const combinedDir = mkdtempSync(join(tmpdir(), 'feed-db-combined-v22-'));
-    const combinedDbPath = join(combinedDir, 'combined-v13-to-v22.db');
+    const combinedDbPath = join(combinedDir, 'combined-v15-to-v22.db');
     const previousDbUrl = process.env.DATABASE_URL;
     const { closeDb, getDb, registerDbFunctions } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
 
     try {
-      // 1. Seed an authentic production v1..v13 database with crawl evidence,
-      //    entity-escaped HTML, preferences, boost interactions, and AI metadata.
+      // 1. Seed an authentic production v1..v15 database (including v14 idx_jobs_article_lookup
+      //    and v15 comments_url) with crawl evidence, entity-escaped HTML, preferences,
+      //    boost interactions, and AI metadata.
       closeDb();
       process.env.DATABASE_URL = combinedDbPath;
       initializeDatabase();
       closeDb();
 
       const rawDb = new Database(combinedDbPath);
-      let ftsMapAfterV15: Array<{ article_id: string; fts_rowid: number }> = [];
+      let ftsMapAfterV18: Array<{ article_id: string; fts_rowid: number }> = [];
       try {
         registerDbFunctions(rawDb);
         rawDb.pragma('foreign_keys = OFF');
@@ -729,9 +757,16 @@ describe('Database initialization', () => {
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
-          DELETE FROM schema_migrations WHERE version >= 14;
+          DELETE FROM schema_migrations WHERE version = 22;
         `);
         rawDb.pragma('foreign_keys = ON');
+
+        expect(
+          rawDb
+            .prepare('SELECT version FROM schema_migrations ORDER BY version')
+            .pluck()
+            .all(),
+        ).toEqual(Array.from({ length: 15 }, (_, i) => i + 1));
 
         const now = Date.now();
         rawDb
@@ -749,13 +784,14 @@ describe('Database initialization', () => {
 
         const insertArticle = rawDb.prepare(
           `INSERT INTO articles
-           (id, feed_id, guid, url, title, summary, content, read, thumbs_up, fetched_at, created_at, updated_at)
-           VALUES (?, 'comb-feed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, feed_id, guid, url, comments_url, title, summary, content, read, thumbs_up, fetched_at, created_at, updated_at)
+           VALUES (?, 'comb-feed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         insertArticle.run(
           'art-crawled',
           'g-crawled',
-          'https://example.com/crawled',
+          'https://www.reddit.com/r/systems/comments/comb1/crawled/',
+          'https://www.reddit.com/r/systems/comments/comb1/crawled/',
           '  <b>Crawled &amp; Upgraded</b>  ',
           'Short RSS teaser',
           '<article><p>Full upgraded body text from readability crawl.</p></article>',
@@ -769,6 +805,7 @@ describe('Database initialization', () => {
           'art-escaped',
           'g-escaped',
           'https://example.com/escaped',
+          '',
           '&lt;em&gt;Escaped &amp;amp; Headline&lt;/em&gt;',
           '&lt;p&gt;Escaped summary&lt;/p&gt;',
           '&lt;article&gt;&lt;p&gt;Body with &lt;strong&gt;quorumcombinedfts&lt;/strong&gt; token.&lt;/p&gt;&lt;/article&gt;',
@@ -782,6 +819,7 @@ describe('Database initialization', () => {
           'art-rss',
           'g-rss',
           'https://example.com/rss-only',
+          '',
           'Plain RSS Headline',
           'RSS summary',
           '<p>Standard RSS content</p>',
@@ -826,10 +864,11 @@ describe('Database initialization', () => {
           )
           .run(now, now, now, now);
 
-        // 2. Apply coordinated v14..v21 migrations with recursive_triggers = ON:
-        //    - One body_origin backfill (v14) BEFORE pruning article_crawl evidence
-        //    - One final FTS5 rebuild (v15) AFTER HTML normalization and article_search_map row-key setup
-        //    - Remaining schema slots v16..v21
+        // 2. Apply coordinated v16..v21 (+ v222) migrations with recursive_triggers = ON:
+        //    - Recovery visibility & uncleared indexes (v16)
+        //    - One body_origin backfill (v17) BEFORE pruning article_crawl evidence
+        //    - One final FTS5 rebuild (v18) AFTER HTML normalization and article_search_map row-key setup
+        //    - Remaining schema slots v19..v21 and v222
         rawDb.pragma('recursive_triggers = ON');
         const applyCoordinatedSlot = (
           version: number,
@@ -847,7 +886,25 @@ describe('Database initialization', () => {
         };
 
         applyCoordinatedSlot(
-          14,
+          16,
+          'recovery_visibility_and_uncleared_indexes',
+          `
+            DROP INDEX IF EXISTS idx_articles_visible_rank;
+            DROP INDEX IF EXISTS idx_articles_feed_visible_rank;
+            CREATE INDEX idx_articles_visible_rank
+              ON articles(COALESCE(NULLIF(combined_score, 0), heuristic_score, 0) DESC, published_at DESC)
+              WHERE hidden = 0 AND cleared_at IS NULL;
+            CREATE INDEX idx_articles_feed_visible_rank
+              ON articles(feed_id, COALESCE(NULLIF(combined_score, 0), heuristic_score, 0) DESC, published_at DESC)
+              WHERE hidden = 0 AND cleared_at IS NULL;
+            CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order
+              ON articles(COALESCE(published_at, fetched_at) DESC, id DESC)
+              WHERE cleared_at IS NULL;
+          `,
+        );
+
+        applyCoordinatedSlot(
+          17,
           'body_origin_backfill_and_crawl_evidence_prune',
           `
             ALTER TABLE articles ADD COLUMN body_origin TEXT NOT NULL DEFAULT 'rss';
@@ -866,7 +923,7 @@ describe('Database initialization', () => {
         );
 
         applyCoordinatedSlot(
-          15,
+          18,
           'normalize_escaped_html_and_decouple_fts_row_keys',
           `
             UPDATE articles
@@ -965,32 +1022,14 @@ describe('Database initialization', () => {
           `,
         );
 
-        ftsMapAfterV15 = rawDb
+        ftsMapAfterV18 = rawDb
           .prepare(
             'SELECT article_id, fts_rowid FROM article_search_map ORDER BY article_id',
           )
           .all() as Array<{ article_id: string; fts_rowid: number }>;
 
         applyCoordinatedSlot(
-          16,
-          'recovery_visibility_and_uncleared_indexes',
-          `
-            DROP INDEX IF EXISTS idx_articles_visible_rank;
-            DROP INDEX IF EXISTS idx_articles_feed_visible_rank;
-            CREATE INDEX idx_articles_visible_rank
-              ON articles(COALESCE(NULLIF(combined_score, 0), heuristic_score, 0) DESC, published_at DESC)
-              WHERE hidden = 0 AND cleared_at IS NULL;
-            CREATE INDEX idx_articles_feed_visible_rank
-              ON articles(feed_id, COALESCE(NULLIF(combined_score, 0), heuristic_score, 0) DESC, published_at DESC)
-              WHERE hidden = 0 AND cleared_at IS NULL;
-            CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order
-              ON articles(COALESCE(published_at, fetched_at) DESC, id DESC)
-              WHERE cleared_at IS NULL;
-          `,
-        );
-
-        applyCoordinatedSlot(
-          17,
+          19,
           'articles_read_order_index',
           `
             CREATE INDEX IF NOT EXISTS idx_articles_read_order
@@ -1000,7 +1039,7 @@ describe('Database initialization', () => {
         );
 
         applyCoordinatedSlot(
-          18,
+          20,
           'separate_bounded_strength_and_raw_mass',
           `
             ALTER TABLE user_preference_memory ADD COLUMN raw_mass REAL;
@@ -1011,7 +1050,7 @@ describe('Database initialization', () => {
         );
 
         applyCoordinatedSlot(
-          19,
+          21,
           'articles_boosted_state',
           `
             ALTER TABLE articles ADD COLUMN boosted INTEGER NOT NULL DEFAULT 0;
@@ -1026,36 +1065,26 @@ describe('Database initialization', () => {
         );
 
         applyCoordinatedSlot(
-          20,
+          222,
           'feed_redirect_and_poll_suspension_lifecycle',
           `
-            ALTER TABLE feeds ADD COLUMN poll_suspended_reason TEXT DEFAULT '';
+            ALTER TABLE feeds ADD COLUMN poll_suspended_reason TEXT;
             ALTER TABLE feeds ADD COLUMN last_http_status INTEGER;
-            ALTER TABLE feeds ADD COLUMN redirected_from_url TEXT DEFAULT '';
-          `,
-        );
-
-        applyCoordinatedSlot(
-          21,
-          'article_job_lookup_index',
-          `
-            CREATE INDEX IF NOT EXISTS idx_jobs_article_lookup
-              ON jobs(json_extract(payload, '$.articleId'), type, status)
-              WHERE type IN ('article_crawl', 'ai_process', 'jev_process');
+            ALTER TABLE feeds ADD COLUMN redirected_from_url TEXT;
           `,
         );
       } finally {
         rawDb.close();
       }
 
-      // 3. First app startup upgrades v21 -> v22 on top of the coordinated schema
+      // 3. First app startup upgrades v22 on top of the coordinated schema
       initializeDatabase();
       const firstCombined = getDb();
       firstCombined.pragma('recursive_triggers = ON');
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22,
+        21, 22, 222,
       ];
       expect(
         firstCombined
@@ -1064,14 +1093,14 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual(expectedVersions);
 
-      // v22 normalized_title backfill does not churn v15's single final FTS5 rebuild
+      // v22 normalized_title backfill does not churn v18's single final FTS5 rebuild
       expect(
         firstCombined
           .prepare(
             'SELECT article_id, fts_rowid FROM article_search_map ORDER BY article_id',
           )
           .all(),
-      ).toEqual(ftsMapAfterV15);
+      ).toEqual(ftsMapAfterV18);
 
       // Durable body_origin survives crawl-job pruning, and normalized_title reflects normalized HTML
       expect(
@@ -1135,7 +1164,7 @@ describe('Database initialization', () => {
             'SELECT article_id, fts_rowid FROM article_search_map ORDER BY article_id',
           )
           .all(),
-      ).toEqual(ftsMapAfterV15);
+      ).toEqual(ftsMapAfterV18);
 
       const allIndexes = secondCombined
         .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
@@ -1345,5 +1374,46 @@ describe('Database initialization', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it('backfills comments_url for existing Reddit /comments/ rows during migration 15', () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'v15-backfill-feed',
+      'https://www.reddit.com/r/rust/.rss',
+      'r/rust',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, comments_url, title, fetched_at, created_at, updated_at)
+       VALUES
+         ('v15-reddit-post', 'v15-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
+         ('v15-regular-post', 'v15-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // Simulate re-running migration 15 after upgrade from v14
+    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, comments_url FROM articles WHERE id IN ('v15-reddit-post', 'v15-regular-post') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: 'v15-reddit-post',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc123/story/',
+      },
+      {
+        id: 'v15-regular-post',
+        comments_url: '',
+      },
+    ]);
   });
 });
