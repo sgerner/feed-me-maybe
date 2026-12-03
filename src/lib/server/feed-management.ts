@@ -118,12 +118,17 @@ export function getEffectivePollIntervalMins(
   fetchCountSinceChange: number | null | undefined,
   globalInterval = getGlobalPollIntervalMins(),
   errorCount = 0,
+  lastFetchStatus?: string | null,
 ): number {
   let interval = parsePollInterval(feedInterval, globalInterval);
   const quietFetches = Math.max(0, Number(fetchCountSinceChange || 0));
   if (quietFetches > 10) interval *= 2;
   if (quietFetches > 50) interval *= 2;
-  const failureMultiplier = 2 ** Math.min(6, Math.max(0, errorCount));
+  const effectiveErrors =
+    lastFetchStatus === 'error'
+      ? Math.max(1, errorCount)
+      : Math.max(0, errorCount);
+  const failureMultiplier = 2 ** Math.min(6, effectiveErrors);
   return Math.min(MAX_POLL_INTERVAL_MINS, interval * failureMultiplier);
 }
 
@@ -194,6 +199,20 @@ const GROUPED_FEED_HEALTH_SELECT = `
       WHERE type = 'feed_fetch'
         AND status IN ('queued', 'processing')
         AND json_valid(payload) = 1
+        AND NOT (
+          status = 'processing'
+          AND EXISTS (
+            SELECT 1 FROM feed_fetch_logs l_cancel
+            WHERE l_cancel.feed_id = json_extract(payload, '$.feedId')
+              AND l_cancel.status = 'canceled'
+              AND COALESCE(l_cancel.completed_at, l_cancel.created_at) >= COALESCE(jobs.started_at, 0)
+              AND NOT EXISTS (
+                SELECT 1 FROM feed_fetch_logs l_active
+                WHERE l_active.feed_id = l_cancel.feed_id
+                  AND l_active.status IN ('pending', 'fetching')
+              )
+          )
+        )
     )
     WHERE rn = 1
   ) j ON j.feed_id = f.id
@@ -209,6 +228,7 @@ function buildFeedHealthFromRow(
     feed.fetch_count_since_change,
     globalInterval,
     feed.error_count ?? 0,
+    feed.last_fetch_status,
   );
   const staleAfterMins = Math.min(
     MAX_POLL_INTERVAL_MINS * 2,
@@ -279,13 +299,62 @@ function buildFeedHealthFromRow(
   };
 }
 
+export function reconcileFeedFetchStatus(
+  feedIds: string[],
+  now = Date.now(),
+  db = getDb(),
+): number {
+  const uniqueIds = Array.from(
+    new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (uniqueIds.length === 0) return 0;
+  const serializedFeedIds = JSON.stringify(uniqueIds);
+  return db
+    .prepare(
+      `
+        UPDATE feeds
+        SET last_fetch_status = CASE
+              WHEN COALESCE(error_count, 0) > 0 THEN 'error'
+              ELSE COALESCE(
+                (
+                  SELECT l.status FROM feed_fetch_logs l
+                  WHERE l.feed_id = feeds.id
+                    AND l.status IN ('success', 'error')
+                  ORDER BY COALESCE(l.completed_at, l.created_at) DESC, l.created_at DESC, l.rowid DESC
+                  LIMIT 1
+                ),
+                CASE
+                  WHEN last_fetch_at IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM feed_fetch_logs l_any
+                    WHERE l_any.feed_id = feeds.id
+                  ) THEN 'success'
+                  ELSE 'never'
+                END
+              )
+            END,
+            updated_at = ?
+        WHERE id IN (SELECT value FROM json_each(?))
+          AND last_fetch_status IN ('pending', 'fetching')
+          AND NOT EXISTS (
+            SELECT 1 FROM feed_fetch_logs l
+            WHERE l.feed_id = feeds.id
+              AND l.status IN ('pending', 'fetching')
+          )
+      `,
+    )
+    .run(now, serializedFeedIds).changes;
+}
+
 export function cancelActiveFetchLogsForFeeds(
   feedIds: string[],
   now = Date.now(),
   db = getDb(),
 ): number {
-  if (feedIds.length === 0) return 0;
-  const serializedFeedIds = JSON.stringify(feedIds);
+  const uniqueIds = Array.from(
+    new Set(feedIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (uniqueIds.length === 0) return 0;
+  const serializedFeedIds = JSON.stringify(uniqueIds);
   const canceled = db
     .prepare(
       `
@@ -297,33 +366,7 @@ export function cancelActiveFetchLogsForFeeds(
       `,
     )
     .run(now, serializedFeedIds).changes;
-  db.prepare(
-    `
-      UPDATE feeds
-      SET last_fetch_status = CASE
-            WHEN COALESCE(error_count, 0) > 0 THEN 'error'
-            ELSE COALESCE(
-              (
-                SELECT l.status FROM feed_fetch_logs l
-                WHERE l.feed_id = feeds.id
-                  AND l.status IN ('success', 'error')
-                ORDER BY COALESCE(l.completed_at, l.created_at) DESC, l.created_at DESC, l.rowid DESC
-                LIMIT 1
-              ),
-              CASE
-                WHEN last_fetch_at IS NOT NULL AND NOT EXISTS (
-                  SELECT 1 FROM feed_fetch_logs l_any
-                  WHERE l_any.feed_id = feeds.id
-                ) THEN 'success'
-                ELSE 'never'
-              END
-            )
-          END,
-          updated_at = ?
-      WHERE id IN (SELECT value FROM json_each(?))
-        AND last_fetch_status IN ('pending', 'fetching')
-    `,
-  ).run(now, serializedFeedIds);
+  reconcileFeedFetchStatus(uniqueIds, now, db);
   return canceled;
 }
 
@@ -524,7 +567,11 @@ export function dispatchFeedRefresh(
   }
 
   const now = Date.now();
-  const job = enqueueFeedFetch(feedId, { force: true, now });
+  const job = enqueueFeedFetch(feedId, {
+    force: true,
+    resetAttempts: true,
+    now,
+  });
   if (isClaimableFeedFetchJob(job.id, now)) {
     void runDueJobs({ maxJobs: 1, jobId: job.id })
       .catch((error) => {
@@ -570,7 +617,9 @@ export function dispatchAllFeedsRefresh(options: { force: boolean }): {
   const feeds = db.prepare('SELECT id FROM feeds WHERE enabled = 1').all() as {
     id: string;
   }[];
-  const jobs = feeds.map((feed) => enqueueFeedFetch(feed.id, { force: true }));
+  const jobs = feeds.map((feed) =>
+    enqueueFeedFetch(feed.id, { force: true, resetAttempts: true }),
+  );
   void runDueJobs({ maxJobs: Math.max(1, feeds.length) })
     .catch((error) => {
       recordAppError({

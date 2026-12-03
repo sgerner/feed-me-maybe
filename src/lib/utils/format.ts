@@ -356,11 +356,19 @@ const NAMED_ENTITIES: Record<string, string> = {
   '&colon;': ':',
   '&tab;': '\t',
   '&newline;': '\n',
+  '&hellip;': '…',
+  '&ldquo;': '“',
+  '&lsquo;': '‘',
+  '&mdash;': '—',
+  '&ndash;': '–',
+  '&rdquo;': '”',
+  '&rsquo;': '’',
 };
 
 export function decodeHtmlEntities(text: string): string {
+  if (!text.includes('&')) return text;
   return text.replace(
-    /&(?:amp|lt|gt|quot|apos|nbsp|colon|tab|newline|#39|#x27|#x2F|#47|#(\d+)|#x([0-9a-fA-F]+));/gi,
+    /&(?:amp|lt|gt|quot|apos|nbsp|colon|tab|newline|hellip|ldquo|lsquo|mdash|ndash|rdquo|rsquo|#39|#x27|#x2F|#47|#(\d+)|#x([0-9a-fA-F]+));/gi,
     (match, dec, hex) => {
       if (dec !== undefined) {
         const code = Number.parseInt(dec, 10);
@@ -379,12 +387,15 @@ export function decodeHtmlEntities(text: string): string {
   );
 }
 
-function escapeAttribute(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+const HTML_ATTRIBUTE_ESCAPES: Record<string, string> = {
+  '&': '&amp;',
+  '"': '&quot;',
+  '<': '&lt;',
+  '>': '&gt;',
+};
+
+export function escapeHtmlAttribute(value: string): string {
+  return value.replace(/[&"<>]/g, (ch) => HTML_ATTRIBUTE_ESCAPES[ch]);
 }
 
 function stripControlAndSpace(value: string): string {
@@ -418,6 +429,14 @@ function hasAllowedScheme(
   return allowedSchemes.includes(schemeMatch[1].toLowerCase());
 }
 
+export function isUsableImageSrc(value: string | undefined): boolean {
+  if (!value) return false;
+  const compact = stripControlAndSpace(value);
+  if (!compact || compact.startsWith('#')) return false;
+  return (
+    !isPlaceholderSrc(compact) && hasAllowedScheme(compact, ['http', 'https'])
+  );
+}
 export type SrcsetCandidate = {
   url: string;
   descriptor: string;
@@ -497,9 +516,9 @@ export function parseSrcsetCandidates(
   return entries;
 }
 
-function serializeSrcsetCandidates(
+export function serializeSrcsetCandidates(
   raw: string,
-  resolveUrl: (value: string | undefined) => string | undefined,
+  resolveUrl?: (value: string | undefined) => string | undefined,
 ): string | undefined {
   const entries = parseSrcsetCandidates(raw, resolveUrl);
   if (!entries.length) return undefined;
@@ -508,35 +527,435 @@ function serializeSrcsetCandidates(
     .join(', ');
 }
 
-function parseTagAttributes(attrSource: string): Record<string, string> {
-  const attrs: Record<string, string> = {};
-  const attrRegex =
-    /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-  let match: RegExpExecArray | null;
-  while ((match = attrRegex.exec(attrSource)) !== null) {
-    const name = match[1].toLowerCase();
-    const rawValue = match[2] ?? match[3] ?? match[4] ?? '';
-    attrs[name] = decodeHtmlEntities(rawValue);
-  }
-  return attrs;
+export function isHtmlWhitespace(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
 }
 
-function findTagEnd(html: string, startIndex: number): number {
-  let quote: '"' | "'" | null = null;
+export function isHtmlOpenTagDelimiter(ch: string | undefined): boolean {
+  return ch === '>' || ch === '/' || isHtmlWhitespace(ch);
+}
+
+export function toAsciiLowerCase(value: string): string {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0x41 && code <= 0x5a) {
+      return value.replace(/[A-Z]/g, (ch) =>
+        String.fromCharCode(ch.charCodeAt(0) + 32),
+      );
+    }
+  }
+  return value;
+}
+
+function findUnclosedQuoteRecoveryGt(
+  html: string,
+  openQuoteIndex: number,
+  closeQuoteIndex: number,
+): number {
+  let firstGt = -1;
+  let ltAfterGt = -1;
+  let sawNewline = false;
+
+  for (let k = openQuoteIndex + 1; k < closeQuoteIndex; k++) {
+    const c = html[k];
+    if (c === '\n' || c === '\r') {
+      sawNewline = true;
+      if (ltAfterGt !== -1) {
+        return firstGt;
+      }
+    } else if (c === '>' && firstGt === -1) {
+      firstGt = k;
+    } else if (c === '<' && firstGt !== -1 && ltAfterGt === -1) {
+      ltAfterGt = k;
+      if (sawNewline) {
+        return firstGt;
+      }
+    }
+  }
+
+  if (ltAfterGt === -1) {
+    return -1;
+  }
+
+  let prev = closeQuoteIndex - 1;
+  while (prev > ltAfterGt && isHtmlWhitespace(html[prev])) {
+    prev--;
+  }
+  return html[prev] === '=' ? firstGt : -1;
+}
+
+export type OpeningTagScanOptions = {
+  recoverUnclosedQuotes?: boolean;
+  restartOnUnquotedLt?: boolean;
+};
+
+export type OpeningTagScanResult = {
+  tagEnd: number;
+  nextIndex: number;
+};
+
+export function scanOpeningTagEnd(
+  html: string,
+  startIndex: number,
+  options?: OpeningTagScanOptions,
+): OpeningTagScanResult {
+  const recover = options?.recoverUnclosedQuotes === true;
+  const restartOnLt = options?.restartOnUnquotedLt !== false;
+
+  for (let i = startIndex; i < html.length; i++) {
+    const code = html.charCodeAt(i);
+    if (code === 0x22 || code === 0x27) {
+      const quoteChar = code === 0x22 ? '"' : "'";
+      const closeQuote = html.indexOf(quoteChar, i + 1);
+      if (closeQuote === -1) {
+        if (recover) {
+          const fallbackGt = html.indexOf('>', i + 1);
+          return fallbackGt === -1
+            ? { tagEnd: -1, nextIndex: html.length }
+            : { tagEnd: fallbackGt, nextIndex: fallbackGt + 1 };
+        }
+        return { tagEnd: -1, nextIndex: html.length };
+      }
+      if (recover) {
+        const recoveryGt = findUnclosedQuoteRecoveryGt(html, i, closeQuote);
+        if (recoveryGt !== -1) {
+          return { tagEnd: recoveryGt, nextIndex: recoveryGt + 1 };
+        }
+      }
+      i = closeQuote;
+    } else if (code === 0x3c && restartOnLt) {
+      return { tagEnd: -1, nextIndex: i };
+    } else if (code === 0x3e) {
+      return { tagEnd: i, nextIndex: i + 1 };
+    }
+  }
+
+  return { tagEnd: -1, nextIndex: html.length };
+}
+
+export function findTagEnd(
+  html: string,
+  startIndex: number,
+  options?: OpeningTagScanOptions,
+): number {
+  return scanOpeningTagEnd(html, startIndex, {
+    recoverUnclosedQuotes: options?.recoverUnclosedQuotes,
+    restartOnUnquotedLt: options?.restartOnUnquotedLt ?? false,
+  }).tagEnd;
+}
+
+export function scanNamedOpeningTags(
+  html: string,
+  tagName: string,
+  onTag: (
+    attrSource: string,
+    tagStart: number,
+    tagEnd: number,
+  ) => boolean | void,
+  options?: OpeningTagScanOptions & { lowerHtml?: string },
+): void {
+  const needle = `<${toAsciiLowerCase(tagName)}`;
+  if (html.length <= needle.length || html.indexOf('<') === -1) return;
+
+  const lower = options?.lowerHtml ?? toAsciiLowerCase(html);
+  let cursor = 0;
+
+  while (cursor < lower.length) {
+    const openIndex = lower.indexOf(needle, cursor);
+    if (openIndex === -1) break;
+
+    const afterName = openIndex + needle.length;
+    if (afterName >= html.length) break;
+
+    if (!isHtmlOpenTagDelimiter(html[afterName])) {
+      cursor = afterName;
+      continue;
+    }
+
+    const { tagEnd, nextIndex } = scanOpeningTagEnd(html, afterName, options);
+    cursor = nextIndex;
+    if (tagEnd === -1) {
+      continue;
+    }
+
+    if (onTag(html.slice(afterName, tagEnd), openIndex, tagEnd) === false) {
+      return;
+    }
+  }
+}
+
+export function findDoctypeEnd(html: string, startIndex: number): number {
+  let bracketDepth = 0;
   for (let i = startIndex; i < html.length; i++) {
     const ch = html[i];
-    if (quote) {
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '>') {
+    if (ch === '"' || ch === "'") {
+      const closeQuote = html.indexOf(ch, i + 1);
+      if (closeQuote === -1) return -1;
+      i = closeQuote;
+    } else if (
+      ch === '<' &&
+      html[i + 1] === '!' &&
+      html[i + 2] === '-' &&
+      html[i + 3] === '-'
+    ) {
+      const commentEnd = html.indexOf('-->', i + 4);
+      if (commentEnd === -1) return -1;
+      i = commentEnd + 2;
+    } else if (ch === '<' && bracketDepth > 0 && html[i + 1] === '?') {
+      const piEnd = html.indexOf('?>', i + 2);
+      if (piEnd === -1) return -1;
+      i = piEnd + 1;
+    } else if (ch === '[') {
+      bracketDepth++;
+    } else if (ch === ']' && bracketDepth > 0) {
+      bracketDepth--;
+    } else if (ch === '>' && bracketDepth === 0) {
       return i;
     }
   }
   return -1;
 }
 
+function matchesAsciiDoctypePrefix(html: string, index: number): boolean {
+  if (index + 9 > html.length) return false;
+  for (let offset = 0; offset < 9; offset++) {
+    let code = html.charCodeAt(index + offset);
+    if (code >= 0x41 && code <= 0x5a) code += 0x20;
+    if (code !== '<!doctype'.charCodeAt(offset)) return false;
+  }
+  return true;
+}
+
+function isDoctypeBoundary(ch: string | undefined): boolean {
+  return (
+    ch === '>' || ch === '[' || ch === '"' || ch === "'" || isHtmlWhitespace(ch)
+  );
+}
+
+export function isDoctypeDeclarationAt(html: string, index: number): boolean {
+  if (!matchesAsciiDoctypePrefix(html, index)) return false;
+  const boundary = html[index + 9];
+  return boundary === undefined || isDoctypeBoundary(boundary);
+}
+
+export function skipHtmlProlog(html: string): number {
+  let i = html.charCodeAt(0) === 0xfeff ? 1 : 0;
+
+  while (i < html.length) {
+    while (i < html.length && isHtmlWhitespace(html[i])) {
+      i++;
+    }
+    if (i >= html.length) {
+      return -1;
+    }
+
+    if (html.startsWith('<!--', i)) {
+      const commentEnd = html.indexOf('-->', i + 4);
+      if (commentEnd === -1) return -1;
+      i = commentEnd + 3;
+      continue;
+    }
+
+    if (html.startsWith('<?', i)) {
+      const piEnd = html.indexOf('?>', i + 2);
+      if (piEnd === -1) return -1;
+      i = piEnd + 2;
+      continue;
+    }
+
+    if (matchesAsciiDoctypePrefix(html, i)) {
+      if (isDoctypeBoundary(html[i + 9])) {
+        const doctypeEnd = findDoctypeEnd(html, i + 9);
+        if (doctypeEnd === -1) return -1;
+        i = doctypeEnd + 1;
+        continue;
+      }
+      return -1;
+    }
+
+    return i;
+  }
+
+  return -1;
+}
+
+export function stripHtmlComments(html: string): string {
+  let openIndex = html.indexOf('<!--');
+  if (openIndex === -1) {
+    return html;
+  }
+
+  let cursor = 0;
+  const parts: string[] = [];
+  while (openIndex !== -1) {
+    if (openIndex > cursor) {
+      parts.push(html.slice(cursor, openIndex));
+    }
+    const closeIndex = html.indexOf('-->', openIndex + 4);
+    if (closeIndex === -1) {
+      cursor = html.length;
+      break;
+    }
+    cursor = closeIndex + 3;
+    openIndex = html.indexOf('<!--', cursor);
+  }
+
+  if (cursor < html.length) {
+    parts.push(html.slice(cursor));
+  }
+  return parts.join('');
+}
+
+export function stripDoctypeDeclarations(html: string): string {
+  let searchFrom = 0;
+  let cursor = 0;
+  let parts: string[] | null = null;
+
+  while (searchFrom < html.length) {
+    const bangIndex = html.indexOf('<!', searchFrom);
+    if (bangIndex === -1) break;
+
+    if (html.startsWith('<!--', bangIndex)) {
+      const closeComment = html.indexOf('-->', bangIndex + 4);
+      if (closeComment === -1) break;
+      searchFrom = closeComment + 3;
+      continue;
+    }
+
+    if (!isDoctypeDeclarationAt(html, bangIndex)) {
+      searchFrom = bangIndex + 2;
+      continue;
+    }
+
+    parts ??= [];
+    if (bangIndex > cursor) {
+      parts.push(html.slice(cursor, bangIndex));
+    }
+
+    const doctypeEnd = findDoctypeEnd(html, bangIndex + 9);
+    if (doctypeEnd === -1) {
+      cursor = html.length;
+      break;
+    }
+
+    cursor = doctypeEnd + 1;
+    searchFrom = cursor;
+  }
+
+  if (!parts) return html;
+  if (cursor < html.length) {
+    parts.push(html.slice(cursor));
+  }
+  return parts.join('');
+}
+
+export type ParseOpeningTagAttributesOptions = {
+  acceptValue?: (name: string, value: string) => boolean;
+};
+
+export function parseOpeningTagAttributes(
+  attrSource: string,
+  options?: ParseOpeningTagAttributesOptions,
+): Record<string, string> {
+  let end = attrSource.length;
+  while (end > 0 && isHtmlWhitespace(attrSource[end - 1])) {
+    end--;
+  }
+  if (end > 0 && attrSource[end - 1] === '/') {
+    end--;
+  }
+
+  const acceptValue = options?.acceptValue;
+  const attrs: Record<string, string> = Object.create(null);
+  let i = 0;
+
+  while (i < end) {
+    while (
+      i < end &&
+      (isHtmlWhitespace(attrSource[i]) || attrSource[i] === '/')
+    ) {
+      i++;
+    }
+    if (i >= end) break;
+
+    const firstChar = attrSource[i];
+    if (firstChar === '"' || firstChar === "'") {
+      const closeQuote = attrSource.indexOf(firstChar, i + 1);
+      if (closeQuote === -1 || closeQuote >= end) break;
+      i = closeQuote + 1;
+      continue;
+    }
+    if (firstChar === '>') {
+      i++;
+      continue;
+    }
+
+    const nameStart = i;
+    if (firstChar === '=') {
+      // HTML5: leading '=' starts the attribute name (e.g. `=src="bad"`).
+      i++;
+    }
+    while (
+      i < end &&
+      !isHtmlWhitespace(attrSource[i]) &&
+      attrSource[i] !== '=' &&
+      attrSource[i] !== '/' &&
+      attrSource[i] !== '>' &&
+      attrSource[i] !== '"' &&
+      attrSource[i] !== "'"
+    ) {
+      i++;
+    }
+    const name = toAsciiLowerCase(attrSource.slice(nameStart, i));
+
+    while (i < end && isHtmlWhitespace(attrSource[i])) {
+      i++;
+    }
+
+    let rawValue = '';
+    if (i < end && attrSource[i] === '=') {
+      i++;
+      while (i < end && isHtmlWhitespace(attrSource[i])) {
+        i++;
+      }
+      if (i >= end) break;
+
+      const quote = attrSource[i];
+      if (quote === '"' || quote === "'") {
+        i++;
+        const closeQuote = attrSource.indexOf(quote, i);
+        if (closeQuote === -1 || closeQuote >= end) {
+          break;
+        }
+        rawValue = attrSource.slice(i, closeQuote);
+        i = closeQuote + 1;
+      } else {
+        const valueStart = i;
+        while (
+          i < end &&
+          !isHtmlWhitespace(attrSource[i]) &&
+          attrSource[i] !== '"' &&
+          attrSource[i] !== "'"
+        ) {
+          i++;
+        }
+        rawValue = attrSource.slice(valueStart, i);
+      }
+    }
+
+    if (name && !(name in attrs)) {
+      const decoded = decodeHtmlEntities(rawValue);
+      if (!acceptValue || acceptValue(name, decoded)) {
+        attrs[name] = decoded;
+      }
+    }
+  }
+
+  return attrs;
+}
+
 function addImageLinkAriaLabels(sanitizedHtml: string): string {
+  if (!/<a\b/i.test(sanitizedHtml)) return sanitizedHtml;
   return sanitizedHtml.replace(
     /<a\b([^>]*)>([\s\S]*?)<\/a>/gi,
     (fullMatch, rawAttrs: string, innerHtml: string) => {
@@ -557,6 +976,11 @@ function addImageLinkAriaLabels(sanitizedHtml: string): string {
 
       const hrefMatch = cleanedAttrs.match(/\bhref="([^"]*)"/i);
       const hrefText = hrefMatch ? decodeHtmlEntities(hrefMatch[1]).trim() : '';
+      if (!hrefText) {
+        return cleanedAttrs === rawAttrs
+          ? fullMatch
+          : `<a${cleanedAttrs}>${innerHtml}</a>`;
+      }
       const hasRenderableImage = /<img\b[^>]*?\b(?:src|srcset)=/i.test(
         innerHtml,
       );
@@ -572,7 +996,7 @@ function addImageLinkAriaLabels(sanitizedHtml: string): string {
         const altMatch = innerHtml.match(/<img\b[^>]*?\balt="([^"]*)"/i);
         const altText = altMatch ? decodeHtmlEntities(altMatch[1]).trim() : '';
         const label = altText || hrefText || 'Linked image';
-        nextAttrs += ` aria-label="${escapeAttribute(label)}"`;
+        nextAttrs += ` aria-label="${escapeHtmlAttribute(label)}"`;
       }
       if (isStandaloneImageLink) {
         nextAttrs += ' data-image-link="true"';
@@ -584,7 +1008,51 @@ function addImageLinkAriaLabels(sanitizedHtml: string): string {
   );
 }
 
+function applySanitizedSrcset(
+  attrs: Record<string, string>,
+  resolveUrl: (value: string | undefined) => string | undefined,
+): void {
+  const rawSrcset = attrs.srcset || attrs['data-srcset'];
+  const srcset = rawSrcset
+    ? serializeSrcsetCandidates(rawSrcset, resolveUrl)
+    : undefined;
+  if (srcset) {
+    attrs.srcset = srcset;
+  } else {
+    delete attrs.srcset;
+  }
+}
+
 export const MAX_OPEN_TAG_DEPTH = 256;
+
+export function resolveHtmlUrl(
+  value: string | undefined,
+  baseUrl?: string,
+): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('#')) return trimmed;
+  if (trimmed.startsWith('//')) {
+    if (baseUrl) {
+      try {
+        return new URL(trimmed, baseUrl).href;
+      } catch {
+        // Fall back to HTTPS upgrade when baseUrl is invalid.
+      }
+    }
+    try {
+      return new URL(`https:${trimmed}`).href;
+    } catch {
+      return undefined;
+    }
+  }
+  if (!baseUrl) return trimmed;
+  try {
+    return new URL(trimmed, baseUrl).href;
+  } catch {
+    return trimmed;
+  }
+}
 
 /**
  * Sanitize content from feeds, AI providers, archives, and Reddit before it
@@ -598,36 +1066,11 @@ export function sanitizeHtml(
 ): string {
   if (!html) return '';
 
-  const resolveUrl = (value: string | undefined): string | undefined => {
-    const trimmed = value?.trim();
-    if (!trimmed) return undefined;
-    if (trimmed.startsWith('#')) return trimmed;
-    if (trimmed.startsWith('//')) {
-      if (baseUrl) {
-        try {
-          return new URL(trimmed, baseUrl).href;
-        } catch {
-          // Fall back to HTTPS upgrade when baseUrl is invalid.
-        }
-      }
-      try {
-        return new URL(`https:${trimmed}`).href;
-      } catch {
-        return undefined;
-      }
-    }
-    if (!baseUrl) return trimmed;
-    try {
-      return new URL(trimmed, baseUrl).href;
-    } catch {
-      return trimmed;
-    }
-  };
+  const resolveUrl = (value: string | undefined): string | undefined =>
+    resolveHtmlUrl(value, baseUrl);
 
-  // Strip comments, declarations, and processing instructions first.
-  const stripped = html
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
-    .replace(/<!DOCTYPE[^>]*(?:>|$)/gi, '')
+  // Strip declarations, comments, and processing instructions first.
+  const stripped = stripHtmlComments(stripDoctypeDeclarations(html))
     .replace(/<\?[\s\S]*?(?:\?>|$)/g, '')
     .replace(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, '$1');
 
@@ -728,7 +1171,7 @@ export function sanitizeHtml(
       continue;
     }
 
-    const attrs = parseTagAttributes(rawAttrPart.replace(/\/\s*$/, ''));
+    const attrs = parseOpeningTagAttributes(rawAttrPart);
 
     if (tagName === 'a' && !attrs.id && attrs.name) {
       attrs.id = attrs.name;
@@ -813,25 +1256,9 @@ export function sanitizeHtml(
         delete attrs.src;
       }
 
-      const rawSrcset = attrs.srcset || attrs['data-srcset'];
-      const srcset = rawSrcset
-        ? serializeSrcsetCandidates(rawSrcset, resolveUrl)
-        : undefined;
-      if (srcset) {
-        attrs.srcset = srcset;
-      } else {
-        delete attrs.srcset;
-      }
+      applySanitizedSrcset(attrs, resolveUrl);
     } else if (tagName === 'source') {
-      const rawSrcset = attrs.srcset || attrs['data-srcset'];
-      const srcset = rawSrcset
-        ? serializeSrcsetCandidates(rawSrcset, resolveUrl)
-        : undefined;
-      if (srcset) {
-        attrs.srcset = srcset;
-      } else {
-        delete attrs.srcset;
-      }
+      applySanitizedSrcset(attrs, resolveUrl);
     } else if (tagName === 'pre') {
       attrs.tabindex = attrs.tabindex?.trim() || '0';
     }
@@ -845,7 +1272,7 @@ export function sanitizeHtml(
       ) {
         continue;
       }
-      serializedAttrs.push(`${attrName}="${escapeAttribute(attrValue)}"`);
+      serializedAttrs.push(`${attrName}="${escapeHtmlAttribute(attrValue)}"`);
     }
 
     const attrSuffix = serializedAttrs.length
@@ -887,11 +1314,11 @@ markdownRenderer.link = function ({ href, title, tokens, text: linkText }) {
   if (isFragment) {
     const normalizedFragment = normalizeFragmentHref(href);
     const hrefAttr = normalizedFragment
-      ? ` href="${escapeAttribute(normalizedFragment)}"`
+      ? ` href="${escapeHtmlAttribute(normalizedFragment)}"`
       : '';
-    return `<a${hrefAttr}${title ? ` title="${escapeAttribute(title)}"` : ''}>${renderedText}</a>`;
+    return `<a${hrefAttr}${title ? ` title="${escapeHtmlAttribute(title)}"` : ''}>${renderedText}</a>`;
   }
-  return `<a href="${escapeAttribute(href ?? '')}"${title ? ` title="${escapeAttribute(title)}"` : ''} target="_blank" rel="noopener noreferrer">${renderedText}</a>`;
+  return `<a href="${escapeHtmlAttribute(href ?? '')}"${title ? ` title="${escapeHtmlAttribute(title)}"` : ''} target="_blank" rel="noopener noreferrer">${renderedText}</a>`;
 };
 
 const MARKDOWN_PARSE_OPTIONS = {
@@ -1166,7 +1593,7 @@ export function resolveReaderAnchorFocusTarget(
   }
 
   if (
-    focusEl.tabIndex < 0 &&
+    (focusEl.tabIndex < 0 || focusEl.tagName.toLowerCase() === 'a') &&
     !focusEl.hasAttribute('tabindex') &&
     !hasNativeFocus(focusEl)
   ) {

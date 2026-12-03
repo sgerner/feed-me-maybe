@@ -497,6 +497,7 @@ export function buildQueueNextPageRequest(
     const params = new URLSearchParams();
     params.set('limit', String(pagination.limit ?? 50));
     params.set('cursor', pagination.nextCursor);
+    params.set('includeCounts', '0');
     if (pagination.feedId) {
       params.set('feedId', pagination.feedId);
     }

@@ -228,6 +228,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   let urlChanged = false;
+  let committedUrl: string | undefined;
   let validatedUrlResult: FetchResult | null = null;
   let consumedPreviewUrls: string[] = [];
   let resolvedProxyBaseUrl: string | undefined;
@@ -405,6 +406,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         }
       }
       if (urlChanged) {
+        committedUrl = url;
         updates.push(
           'url = ?',
           'etag = ?',
@@ -417,8 +419,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         );
         values.push(
           url,
-          validatedUrlResult.etag || null,
-          validatedUrlResult.lastModified || null,
+          nextEnabled ? validatedUrlResult.etag || null : null,
+          nextEnabled ? validatedUrlResult.lastModified || null : null,
         );
       }
     }
@@ -502,7 +504,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         } else if (reEnabled && nextEnabled) {
           reconcileResumedFeeds([params.id], { now, db });
         } else if (useProxyChanged && nextEnabled) {
-          enqueueFeedFetch(params.id, { force: true, now });
+          enqueueFeedFetch(params.id, {
+            force: true,
+            resetAttempts: true,
+            now,
+          });
         }
         return result.changes;
       })
@@ -515,6 +521,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
     if (
       urlChanged &&
+      nextEnabled &&
       validatedUrlResult &&
       validatedUrlResult.items.length > 0
     ) {
@@ -524,6 +531,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         startedAt: now,
         customTitle: nextCustomTitle,
         fetchCountSinceChange: 0,
+        expectedUrl: committedUrl,
       });
     }
   } catch (error) {

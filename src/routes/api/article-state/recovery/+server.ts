@@ -55,6 +55,13 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       );
     }
 
+    const rawIncludeCounts = url.searchParams
+      .get('includeCounts')
+      ?.trim()
+      .toLowerCase();
+    const includeCounts =
+      rawIncludeCounts !== '0' && rawIncludeCounts !== 'false';
+
     return Response.json(
       listRecoveryArticles({
         limit,
@@ -63,6 +70,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         q: url.searchParams.get('q') ?? undefined,
         reason,
         kind,
+        includeCounts,
       }),
     );
   } catch (error: unknown) {

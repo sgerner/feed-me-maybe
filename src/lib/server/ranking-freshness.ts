@@ -640,6 +640,8 @@ export async function flushRankingRefreshQueue(
   if (!hasAny) return 0;
 
   const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
+  const { isAiProcessingConfigured } =
+    await import('#lib/server/ai/runtime.ts');
   const rankingProviderConfigured = isRankingProviderConfigured();
   const aiConfigured = isAiProcessingConfigured();
   // Normally the foreign key removes these with their articles. Clean up
@@ -695,7 +697,10 @@ export async function flushRankingRefreshQueue(
                    OR NOT EXISTS (
                      SELECT 1 FROM article_ai_metadata am
                      WHERE am.article_id = a.id
-                       AND am.analysis_status = 'pending'
+                       AND (
+                         am.analysis_status = 'pending'
+                         OR (am.analysis_status = 'ready' AND am.processed_at IS NULL)
+                       )
                        AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
                        AND (COALESCE(TRIM(a.summary), '') != '' OR COALESCE(TRIM(a.content), '') != '')
                    )

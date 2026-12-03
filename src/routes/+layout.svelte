@@ -8,7 +8,11 @@
     renderContent,
     resolveReaderAnchorFocusTarget,
   } from '#lib/utils/format.ts';
-  import { findReaderFragmentTarget } from '#lib/client/reader-scroll.ts';
+  import {
+    findReaderFragmentTarget,
+    openClosedDetailsAncestors,
+    scrollElementIntoContainer,
+  } from '#lib/client/reader-scroll.ts';
   import { page } from '$app/state';
   import { navigating } from '$app/state';
   import {
@@ -22,12 +26,18 @@
   import { afterNavigate, goto, invalidate, refreshAll } from '$app/navigation';
   import PWABanner from '#lib/components/PWABanner.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
+  import FeedIcon from '#lib/components/FeedIcon.svelte';
   import FeedSubscriptionForm, {
     type FeedSubscriptionSuccessMeta,
   } from '#lib/components/FeedSubscriptionForm.svelte';
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
   import ModalHeader from '#lib/components/ModalHeader.svelte';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
+  import {
+    focusFirstAvailable,
+    runWithFocusHandoff,
+  } from '#lib/utils/focus.ts';
   import {
     createShortcutDispatcher,
     SHORTCUT_SHELL_CONTEXT_KEY,
@@ -76,6 +86,7 @@
   let addFeedBusy = $state(false);
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
+  let suppressAddFeedCleanupFocus = false;
   const toasts = getToasts();
   const sidebarFeedGroups = $derived.by(() => {
     type SidebarFeed = NonNullable<typeof data.feeds>[number];
@@ -142,6 +153,9 @@
 
   afterNavigate(() => {
     shortcutDispatcher.reset();
+    if (showAddFeedModal) {
+      suppressAddFeedCleanupFocus = true;
+    }
     addFeedBusy = false;
     showAddFeedModal = false;
     showShortcuts = false;
@@ -231,7 +245,7 @@
       return;
     }
     const target = event.target instanceof Element ? event.target : null;
-    const anchor = target?.closest('a');
+    const anchor = target?.closest<HTMLAnchorElement>('a[href]');
     if (!anchor || !cachedReader) return;
 
     const rawHref = anchor.getAttribute('href')?.trim();
@@ -250,51 +264,30 @@
     }
     if (!targetEl) return;
 
-    let ancestor = targetEl.parentElement;
-    while (ancestor && ancestor !== cachedReader) {
-      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
-        ancestor.open = true;
-      }
-      ancestor = ancestor.parentElement;
-    }
+    openClosedDetailsAncestors(targetEl, cachedReader);
 
     const focusEl = resolveReaderAnchorFocusTarget(targetEl, cachedReader);
     if (focusEl !== targetEl) {
-      let focusAncestor = focusEl.parentElement;
-      while (focusAncestor && focusAncestor !== cachedReader) {
-        if (
-          focusAncestor instanceof HTMLDetailsElement &&
-          !focusAncestor.open
-        ) {
-          focusAncestor.open = true;
-        }
-        focusAncestor = focusAncestor.parentElement;
-      }
+      openClosedDetailsAncestors(focusEl, cachedReader);
     }
 
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
-    const dialogRect = cachedReader.getBoundingClientRect();
-    const focusRect = focusEl.getBoundingClientRect();
-    const stickyHeader = cachedReader.querySelector<HTMLElement>('form');
-    const stickyOffset = (stickyHeader?.offsetHeight ?? 48) + 12;
-    const nextTop = Math.max(
-      0,
-      cachedReader.scrollTop + (focusRect.top - dialogRect.top) - stickyOffset,
-    );
-    cachedReader.scrollTo({ top: nextTop, behavior });
+    const readerDialog = cachedReader;
+    scrollElementIntoContainer(readerDialog, focusEl, {
+      getTopOffset: () =>
+        (readerDialog.querySelector<HTMLElement>('form')?.offsetHeight ?? 48) +
+        12,
+    });
     focusEl.focus({ preventScroll: true });
   }
 
   function openAddFeedModal() {
+    suppressAddFeedCleanupFocus = false;
+    addFeedBusy = false;
     addFeedPreviouslyFocused =
       isMobileViewport && sidebarOpen
         ? mobileMoreButtonEl
         : (document.activeElement as HTMLElement | null);
     if (isMobileViewport && sidebarOpen) closeSidebar(false);
-    addFeedBusy = false;
     showAddFeedModal = true;
   }
 
@@ -473,17 +466,45 @@
     if (validFeeds.length === 0) return;
 
     const addedCount = validFeeds.length;
-    if (!meta?.addAnother) {
-      showAddFeedModal = false;
-    }
+    const keepOpen = Boolean(meta?.addAnother);
+
     addToast(
       addedCount > 1
         ? `${addedCount} feeds added successfully`
         : 'Feed added successfully',
       'success',
     );
-    // Refresh the page to show the new feed(s) in the sidebar
-    await refreshAll();
+
+    if (keepOpen) {
+      await refreshAll();
+      return;
+    }
+
+    const opener = addFeedPreviouslyFocused;
+    let refreshError: unknown = null;
+    await runWithFocusHandoff(
+      async () => {
+        try {
+          await refreshAll();
+          await tick();
+        } catch (error) {
+          refreshError = error;
+        }
+        if (!showAddFeedModal) {
+          return;
+        }
+        suppressAddFeedCleanupFocus = true;
+        addFeedPreviouslyFocused = null;
+        addFeedBusy = false;
+        showAddFeedModal = false;
+      },
+      [opener, () => mainContentEl],
+      { flush: tick },
+    );
+
+    if (refreshError) {
+      throw refreshError;
+    }
   }
 
   async function logout() {
@@ -585,8 +606,10 @@
   $effect(() => {
     if (!showAddFeedModal) return;
 
-    const opener = addFeedPreviouslyFocused;
-    addFeedPreviouslyFocused = null;
+    if (!addFeedPreviouslyFocused) {
+      addFeedPreviouslyFocused = document.activeElement as HTMLElement | null;
+    }
+
     const rafId = requestAnimationFrame(() => {
       if (!showAddFeedModal) return;
       const urlInput =
@@ -598,11 +621,11 @@
         addFeedDialogEl?.focus();
       }
     });
+
     const detachTrap = attachFocusTrap({
       container: () => addFeedDialogEl,
       initialFocus: false,
-      previouslyFocused: opener,
-      fallbackFocus: () => mainContentEl,
+      restoreFocus: false,
       onEscape: () => {
         if (!addFeedBusy) {
           showAddFeedModal = false;
@@ -613,6 +636,16 @@
     return () => {
       cancelAnimationFrame(rafId);
       detachTrap();
+      const opener = addFeedPreviouslyFocused;
+      const suppressRestore = suppressAddFeedCleanupFocus;
+      suppressAddFeedCleanupFocus = false;
+      addFeedPreviouslyFocused = null;
+      addFeedBusy = false;
+      if (!suppressRestore) {
+        focusFirstAvailable([opener, () => mainContentEl], {
+          preventScroll: true,
+        });
+      }
     };
   });
 
@@ -1317,31 +1350,7 @@
                         ? ' nav-item-active'
                         : '')}
                   >
-                    <span
-                      class="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden rounded-sm bg-white/5"
-                    >
-                      {#if feed.icon_url}
-                        <img
-                          src={feed.icon_url}
-                          alt=""
-                          class="h-full w-full object-contain"
-                        />
-                      {:else}
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          width="12"
-                          height="12"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          style="color: var(--color-surface-300);"
-                          ><path d="M4 11a9 9 0 0 1 9 9" /><path
-                            d="M4 4a16 16 0 0 1 16 16"
-                          /><circle cx="5" cy="19" r="1" /></svg
-                        >
-                      {/if}
-                    </span>
+                    <FeedIcon src={feed.icon_url} variant="sidebar" />
                     <span class="min-w-0 flex-1 truncate"
                       >{feed.title || 'Untitled'}</span
                     >
@@ -1368,39 +1377,35 @@
               </a>
             {/if}
 
-            <button
-              class="nav-item mt-4 hidden w-full items-center gap-3 bg-transparent text-left md:flex"
+            <SpinnerButton
+              baseClass="nav-item mt-4 hidden w-full items-center gap-3 bg-transparent text-left md:flex"
+              iconClass="flex h-5 w-5 items-center justify-center"
+              spinnerClass="animate-spin text-primary-500"
+              busy={syncing}
+              label="Sync now"
+              busyLabel="Syncing..."
               onclick={handleManualSync}
-              disabled={syncing}
-              aria-busy={syncing}
-              type="button"
             >
-              <span class="flex h-5 w-5 items-center justify-center">
-                {#if syncing}
-                  <div
-                    class="h-4 w-4 animate-spin rounded-full border-2 border-primary-500 border-t-transparent"
-                  ></div>
-                {:else}
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="18"
-                    height="18"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    ><path
-                      d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
-                    /><path d="M3 3v5h5" /><path
-                      d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"
-                    /><path d="M16 16h5v5" /></svg
-                  >
-                {/if}
-              </span>
-              <span>{syncing ? 'Syncing...' : 'Sync now'}</span>
-            </button>
+              {#snippet icon()}
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                  ><path
+                    d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
+                  /><path d="M3 3v5h5" /><path
+                    d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"
+                  /><path d="M16 16h5v5" /></svg
+                >
+              {/snippet}
+            </SpinnerButton>
           </nav>
 
           <nav
@@ -1931,6 +1936,7 @@
     {#if showAddFeedModal}
       <div
         class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-md"
+        inert={!showAddFeedModal}
         transition:fade={{ duration: 200 }}
         onclick={(event) => {
           if (event.target === event.currentTarget && !addFeedBusy) {
@@ -1944,7 +1950,7 @@
           class="glass-card max-h-[90dvh] w-full max-w-md overflow-y-auto p-6 shadow-2xl"
           transition:fly={{ y: 20, duration: 300 }}
           role="dialog"
-          aria-modal="true"
+          aria-modal={showAddFeedModal ? 'true' : undefined}
           aria-labelledby="add-feed-title"
           aria-busy={addFeedBusy}
           tabindex="-1"

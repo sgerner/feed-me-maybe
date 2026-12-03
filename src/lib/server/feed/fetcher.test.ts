@@ -820,6 +820,27 @@ describe('Feed Fetcher', () => {
       ),
     ).toBe('https://cdn.example.com/after-unclosed.jpg');
 
+    // Falls through unusable/placeholder/non-http duplicate src attributes to the first valid src
+    expect(
+      extractFirstImgSrc(
+        '<img src="" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" src="javascript:alert(1)" src="../media/recovered.jpg" src="../media/later.jpg">',
+        'https://publisher.example/posts/story-1',
+      ),
+    ).toBe('../media/recovered.jpg');
+
+    // Strips closed and incomplete DOCTYPE subsets (including quoted > and <!--) and preserves quote sync
+    expect(
+      extractFirstImgSrc(
+        '<!DOCTYPE html [ <!ENTITY hero \'<img src="https://cdn.example.com/doctype-spoof.jpg">\'> <!ENTITY cmt "<!--"> ]>' +
+          '<img data-cmp="2 > 1\n3 < 4=" data-x=1"2 3" src="https://cdn.example.com/post-doctype.jpg">',
+      ),
+    ).toBe('https://cdn.example.com/post-doctype.jpg');
+    expect(
+      extractFirstImgSrc(
+        '<!DOCTYPE html [ <!ENTITY broken "a > b"> <img src="https://cdn.example.com/unclosed-doctype.jpg">',
+      ),
+    ).toBe('');
+
     // End-to-end RSS, Atom, and JSON Feed fallback resolution and explicit media precedence
     const rss = `<?xml version="1.0"?>
       <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:media="http://search.yahoo.com/mrss/">
@@ -835,6 +856,16 @@ describe('Feed Fetcher', () => {
             <link>https://publisher.example/posts/story-2</link>
             <media:thumbnail url="https://publisher.example/explicit.jpg"/>
             <description><![CDATA[<img src="https://publisher.example/fallback.jpg">]]></description>
+          </item>
+          <item>
+            <title>Doctype Subset And Duplicate Src Fallthrough</title>
+            <link>https://publisher.example/posts/story-3</link>
+            <content:encoded><![CDATA[<!DOCTYPE html [ <!ENTITY hero "<img src='https://publisher.example/doctype.jpg'>"> ]><img src="" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" src="../media/recovered-rss.jpg" src="../media/ignored-rss.jpg">]]></content:encoded>
+          </item>
+          <item>
+            <title>Incomplete Doctype Subset</title>
+            <link>https://publisher.example/posts/story-4</link>
+            <content:encoded><![CDATA[<!DOCTYPE html [ <!ENTITY broken "a > b"> <img src="https://publisher.example/unclosed-doctype.jpg">]]></content:encoded>
           </item>
         </channel>
       </rss>`;
@@ -898,6 +929,10 @@ describe('Feed Fetcher', () => {
     expect(rssResult.items[1]?.imageUrl).toBe(
       'https://publisher.example/explicit.jpg',
     );
+    expect(rssResult.items[2]?.imageUrl).toBe(
+      'https://publisher.example/media/recovered-rss.jpg',
+    );
+    expect(rssResult.items[3]?.imageUrl).toBeUndefined();
 
     const atomResult = await fetchFeed('https://publisher.example/feed.atom');
     expect(atomResult.success).toBe(true);
@@ -1932,6 +1967,31 @@ describe('Feed Fetcher', () => {
     expect(emptyResult.title).toBeUndefined();
     expect(emptyResult.description).toBeUndefined();
     expect(emptyResult.link).toBeUndefined();
+  });
+
+  it('normalizes decimal, HTTP-date, and multi-hour publisher Retry-After headers without capping to 1 hour', async () => {
+    const { readRetryAt } = await import('./fetcher');
+    const { DEFAULT_MAX_RETRY_DELAY_MS } =
+      await import('#lib/server/ai/provider-error.ts');
+    const now = Date.parse('2026-11-22T19:27:49.000Z');
+
+    expect(readRetryAt('45.5', now)).toBe(now + 45_500);
+    expect(readRetryAt('Sun, 22 Nov 2026 19:28:49 GMT', now)).toBe(
+      now + 60_000,
+    );
+    expect(readRetryAt('21600', now)).toBe(now + 21_600_000);
+    expect(readRetryAt('86400', now)).toBe(now + 86_400_000);
+    expect(readRetryAt('Mon, 23 Nov 2026 19:27:49 GMT', now)).toBe(
+      now + 86_400_000,
+    );
+    expect(readRetryAt('1795375759', now)).toBe(now + 1_795_375_759_000);
+    expect(readRetryAt('86400', now, DEFAULT_MAX_RETRY_DELAY_MS)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(readRetryAt('0', now)).toBeUndefined();
+    expect(readRetryAt('-10', now)).toBeUndefined();
+    expect(readRetryAt('Sun, 22 Nov 2026 19:26:49 GMT', now)).toBeUndefined();
+    expect(readRetryAt('9007199254741', now)).toBeUndefined();
   });
 
   it('extracts Reddit Atom [link] and [comments] anchors after <!-- SC_ON --> while suppressing spoofed body links and self-post externalUrl', async () => {
