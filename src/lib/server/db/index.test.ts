@@ -781,7 +781,14 @@ describe('Database initialization', () => {
     const previousDbUrl = process.env.DATABASE_URL;
     const { closeDb, getDb, registerDbFunctions } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
-    const { buildReusableAnalysisQuery } =
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const {
+      hashPromptEquivalenceInput,
+      readPersistedPromptSnapshotForRow,
+      resetInMemoryPromptSnapshots,
+      serializePromptSnapshotModelScope,
+    } = await import('#lib/server/ai/prompt-snapshots.ts');
+    const { buildReusableAnalysisQuery, processArticle } =
       await import('#lib/server/ai/processor.ts');
 
     try {
@@ -795,6 +802,21 @@ describe('Database initialization', () => {
         'Detailed distributed database consensus analysis with benchmarks across multi-region deployments. '.repeat(
           3,
         );
+      const now = Date.now();
+      const promptHash0 = hashPromptEquivalenceInput({
+        title: '  <h2>Live Headline 0 &amp; Report</h2> ',
+        author: '',
+        categories: '',
+        summary: 'Summary',
+        content: longContent,
+      });
+      const promptHash1 = hashPromptEquivalenceInput({
+        title: '  <h2>Live Headline 1 &amp; Report</h2> ',
+        author: '',
+        categories: '',
+        summary: 'Summary',
+        content: longContent,
+      });
       try {
         registerDbFunctions(rawV16);
         rawV16.pragma('foreign_keys = OFF');
@@ -819,7 +841,6 @@ describe('Database initialization', () => {
             .all(),
         ).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
 
-        const now = Date.now();
         const insFeed = rawV16.prepare(
           'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
         );
@@ -833,27 +854,53 @@ describe('Database initialization', () => {
           );
         }
 
+        const encryptedCreds = encrypt(
+          JSON.stringify({ apiKey: 'sk-live-upgrade-test' }),
+        );
+        rawV16
+          .prepare(
+            `INSERT INTO provider_configs
+             (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+             VALUES ('cfg-live-openai', 'openai', 'gpt-4o-mini', ?, ?, NULL, 1, ?, ?)`,
+          )
+          .run(encryptedCreds.encrypted, encryptedCreds.nonce, now, now);
+
         rawV16
           .prepare(
             `INSERT INTO app_settings (key, value, updated_at)
-             VALUES ('ai_config_revision', '3', ?),
+             VALUES ('ai_enabled', 'true', ?),
+                    ('ai_config_revision', '3', ?),
                     ('ai_prompt_snapshots', ?, ?)`,
           )
           .run(
             now,
-            JSON.stringify([
-              [
-                'live-art-0',
-                {
-                  m: 'live-meta-0',
-                  c: now,
-                  r: 3,
-                  p: 'prompt-hash-0',
-                  k: 'rank-hash-0',
-                  s: 'openai\u0000gpt-4o-mini\u0000',
-                },
-              ],
-            ]),
+            now,
+            JSON.stringify({
+              'live-art-0': {
+                m: 'live-meta-0',
+                c: now,
+                r: 3,
+                p: promptHash0,
+                k: 'rank-hash-0',
+                s: serializePromptSnapshotModelScope({
+                  providerId: 'openai',
+                  modelId: 'gpt-4o-mini',
+                  customBaseUrl: '',
+                }),
+              },
+              'live-art-1': {
+                m: 'live-meta-1',
+                c: now - 1000,
+                r: 2,
+                p: promptHash1,
+                k: 'rank-hash-1',
+                s: serializePromptSnapshotModelScope({
+                  providerId: 'anthropic',
+                  modelId: 'claude-3-5-sonnet',
+                  customBaseUrl: '',
+                }),
+              },
+            }),
             now,
           );
 
@@ -902,6 +949,7 @@ describe('Database initialization', () => {
       initializeDatabase();
       // Second startup verifies idempotency on upgraded database
       closeDb();
+      resetInMemoryPromptSnapshots();
       initializeDatabase();
       const db = getDb();
 
@@ -938,8 +986,68 @@ describe('Database initialization', () => {
         model_id: '',
         custom_base_url: '',
       });
+      expect(
+        readPersistedPromptSnapshotForRow(db, 'live-art-0', {
+          metadataId: 'live-meta-0',
+          createdAt: now,
+        }),
+      ).toMatchObject({
+        m: 'live-meta-0',
+        c: now,
+        r: 3,
+        p: promptHash0,
+        s: 'openai\ngpt-4o-mini\n',
+      });
 
       db.exec('ANALYZE');
+
+      const activeScope = {
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        customBaseUrl: '',
+      };
+
+      const urlOnlyQuery = buildReusableAnalysisQuery(
+        'probe-art',
+        {
+          url: 'https://live.example/post-5',
+          title: 'Short',
+          content: 'Short body',
+        },
+        activeScope,
+      );
+      const urlOnlyPlan = (
+        db
+          .prepare(`EXPLAIN QUERY PLAN ${urlOnlyQuery.sql}`)
+          .all(...urlOnlyQuery.params) as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        urlOnlyPlan.some((d) =>
+          d.includes('SEARCH a USING INDEX idx_articles_url'),
+        ),
+      ).toBe(true);
+      expect(urlOnlyPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+      const titleOnlyQuery = buildReusableAnalysisQuery(
+        'probe-art',
+        {
+          url: '',
+          title: 'Live Headline 5 & Report',
+          content: longContent,
+        },
+        activeScope,
+      );
+      const titleOnlyPlan = (
+        db
+          .prepare(`EXPLAIN QUERY PLAN ${titleOnlyQuery.sql}`)
+          .all(...titleOnlyQuery.params) as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        titleOnlyPlan.some((d) =>
+          d.includes('SEARCH a USING INDEX idx_articles_normalized_title'),
+        ),
+      ).toBe(true);
+      expect(titleOnlyPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
 
       const unionQuery = buildReusableAnalysisQuery(
         'probe-art',
@@ -948,11 +1056,7 @@ describe('Database initialization', () => {
           title: 'Live Headline 5 & Report',
           content: longContent,
         },
-        {
-          providerId: 'openai',
-          modelId: 'gpt-4o-mini',
-          customBaseUrl: '',
-        },
+        activeScope,
       );
       const unionPlan = (
         db
@@ -970,6 +1074,24 @@ describe('Database initialization', () => {
         ),
       ).toBe(true);
       expect(unionPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+      const statusCountsPlan = (
+        db
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT analysis_status, COUNT(*) AS count
+             FROM article_ai_metadata
+             GROUP BY analysis_status`,
+          )
+          .all() as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        statusCountsPlan.some((d) =>
+          d.includes(
+            'USING COVERING INDEX idx_article_ai_metadata_status_recency',
+          ),
+        ),
+      ).toBe(true);
 
       const failuresPlan = (
         db
@@ -993,6 +1115,46 @@ describe('Database initialization', () => {
         ),
       ).toBe(true);
       expect(failuresPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+      // End-to-end #266 + v22 integration on upgraded live DB:
+      // 1. Syndicated mirror of pre-v22 #266-evidenced live-art-0 reuses cache with zero LLM calls and stamps v22 scope columns
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES ('live-art-0-mirror', 'live-feed-2', 'g-mirror-0', 'https://mirror.example/post-0', '<h1>Live Headline 0 &amp; Report</h1>', 'Summary', ?, ?, ?, ?)`,
+      ).run(longContent, now + 500, now + 500, now + 500);
+
+      const mirrorHit = await processArticle('live-art-0-mirror');
+      expect(mirrorHit).toEqual({ cached: true });
+      expect(
+        db
+          .prepare(
+            "SELECT summary, provider_id, model_id, custom_base_url, analysis_status FROM article_ai_metadata WHERE article_id = 'live-art-0-mirror'",
+          )
+          .get(),
+      ).toEqual({
+        summary: 'Summary 0',
+        provider_id: 'openai',
+        model_id: 'gpt-4o-mini',
+        custom_base_url: '',
+        analysis_status: 'ready',
+      });
+
+      // 2. Self-reusing pre-v22 live-art-0 preserves summary and backfills v22 scope columns on live-meta-0
+      const selfHit = await processArticle('live-art-0');
+      expect(selfHit).toEqual({ cached: true });
+      expect(
+        db
+          .prepare(
+            "SELECT summary, provider_id, model_id, custom_base_url FROM article_ai_metadata WHERE id = 'live-meta-0'",
+          )
+          .get(),
+      ).toEqual({
+        summary: 'Summary 0',
+        provider_id: 'openai',
+        model_id: 'gpt-4o-mini',
+        custom_base_url: '',
+      });
     } finally {
       closeDb();
       if (previousDbUrl === undefined) {
@@ -1048,18 +1210,27 @@ describe('Database initialization', () => {
         ).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
 
         const now = Date.now();
-        rawDb
-          .prepare(
-            'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
-          )
-          .run(
-            'comb-feed',
-            'https://example.com/combined.xml',
-            'Combined Dispatch',
+        const insertFeed = rawDb.prepare(
+          'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+        );
+        insertFeed.run(
+          'comb-feed',
+          'https://example.com/combined.xml',
+          'Combined Dispatch',
+          'Systems',
+          now,
+          now,
+        );
+        for (let f = 2; f <= 5; f += 1) {
+          insertFeed.run(
+            `comb-feed-${f}`,
+            `https://example.com/combined-${f}.xml`,
+            `Combined Dispatch ${f}`,
             'Systems',
             now,
             now,
           );
+        }
 
         const insertArticle = rawDb.prepare(
           `INSERT INTO articles
@@ -1142,6 +1313,41 @@ describe('Database initialization', () => {
                ('meta-failed', 'art-rss', '', 'failed', 'HTTP 502', ?, ?)`,
           )
           .run(now, now, now, now);
+
+        const insertPopMeta = rawDb.prepare(
+          `INSERT INTO article_ai_metadata
+           (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        );
+        rawDb.transaction(() => {
+          for (let i = 0; i < 150; i += 1) {
+            const ts = now - (i + 1) * 1000;
+            const failed = i % 25 === 0 && i > 0;
+            insertArticle.run(
+              `comb-pop-${i}`,
+              `g-comb-pop-${i}`,
+              `https://example.com/combined-pop-${i}`,
+              '',
+              `<h3>Combined Series Story ${i} &amp; Notes</h3>`,
+              'Populated summary',
+              '<article><p>Populated combined upgrade body text exceeding one hundred characters for indexed cache lookup verification.</p></article>',
+              i % 3 === 0 ? 1 : 0,
+              0,
+              ts,
+              ts,
+              ts,
+            );
+            insertPopMeta.run(
+              `comb-meta-${i}`,
+              `comb-pop-${i}`,
+              failed ? '' : `Combined summary ${i}`,
+              failed ? 'failed' : 'ready',
+              failed ? 'HTTP 503' : '',
+              ts,
+              ts,
+            );
+          }
+        })();
 
         // 2. Apply coordinated v17..v21 (+ v222) migrations on top of live v16 with recursive_triggers = ON:
         //    - One body_origin backfill (v17) BEFORE pruning article_crawl evidence
@@ -1372,9 +1578,12 @@ describe('Database initialization', () => {
           .get(),
       ).toBe(0);
       expect(
+        firstCombined.prepare('SELECT COUNT(*) FROM articles').pluck().get(),
+      ).toBe(153);
+      expect(
         firstCombined
           .prepare(
-            'SELECT id, body_origin, boosted, normalized_title FROM articles ORDER BY id',
+            "SELECT id, body_origin, boosted, normalized_title FROM articles WHERE id IN ('art-crawled', 'art-escaped', 'art-rss') ORDER BY id",
           )
           .all(),
       ).toEqual([
@@ -1523,6 +1732,83 @@ describe('Database initialization', () => {
           .pluck()
           .get(),
       ).toBe(0);
+
+      // Verify query plans on the ANALYZEd combined v1..v22 (+ v222) schema after second startup
+      const { buildReusableAnalysisQuery: buildCombinedQuery } =
+        await import('#lib/server/ai/processor.ts');
+      secondCombined.exec('ANALYZE');
+      const combinedUnion = buildCombinedQuery(
+        'probe-combined',
+        {
+          url: 'https://example.com/escaped',
+          title: 'Escaped & Headline',
+          content: 'x'.repeat(140),
+        },
+        {
+          providerId: 'openai',
+          modelId: 'gpt-4o-mini',
+          customBaseUrl: '',
+        },
+      );
+      const combinedUnionPlan = (
+        secondCombined
+          .prepare(`EXPLAIN QUERY PLAN ${combinedUnion.sql}`)
+          .all(...combinedUnion.params) as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        combinedUnionPlan.some((d) =>
+          d.includes('SEARCH a USING INDEX idx_articles_url'),
+        ),
+      ).toBe(true);
+      expect(
+        combinedUnionPlan.some((d) =>
+          d.includes('SEARCH a USING INDEX idx_articles_normalized_title'),
+        ),
+      ).toBe(true);
+      expect(combinedUnionPlan.some((d) => d.startsWith('SCAN '))).toBe(false);
+
+      const combinedStatusPlan = (
+        secondCombined
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT analysis_status, COUNT(*) AS count
+             FROM article_ai_metadata
+             GROUP BY analysis_status`,
+          )
+          .all() as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        combinedStatusPlan.some((d) =>
+          d.includes(
+            'USING COVERING INDEX idx_article_ai_metadata_status_recency',
+          ),
+        ),
+      ).toBe(true);
+
+      const combinedFailuresPlan = (
+        secondCombined
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT am.article_id, a.title, f.title AS feed_title,
+                    am.analysis_status, am.analysis_error, am.processed_at
+             FROM article_ai_metadata am
+             JOIN articles a ON a.id = am.article_id
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE am.analysis_status IN ('failed', 'skipped')
+               AND COALESCE(am.analysis_error, '') != ''
+             ORDER BY COALESCE(am.processed_at, am.created_at) DESC
+             LIMIT 12`,
+          )
+          .all() as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        combinedFailuresPlan.some((d) =>
+          d.includes('idx_article_ai_metadata_status_recency'),
+        ),
+      ).toBe(true);
+      expect(combinedFailuresPlan.some((d) => d.startsWith('SCAN '))).toBe(
+        false,
+      );
 
       // Verify standalone read-only snapshot integrity without custom functions registered
       const readonlyCombined = new Database(combinedDbPath, { readonly: true });

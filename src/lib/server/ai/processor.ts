@@ -387,6 +387,11 @@ export function buildReusableAnalysisQuery(
 
   const caps = getReusableCacheSchemaCapabilities();
   const normalizedScope = normalizeCacheModelScope(scope);
+  const hasConcreteScope = Boolean(
+    normalizedScope.providerId ||
+    normalizedScope.modelId ||
+    normalizedScope.customBaseUrl,
+  );
   const includeScopeColumns = caps.hasMetadataScopeColumns && scope != null;
   const scopeParams = includeScopeColumns
     ? [
@@ -396,7 +401,21 @@ export function buildReusableAnalysisQuery(
       ]
     : [];
   const scopeClause = includeScopeColumns
-    ? `
+    ? hasConcreteScope
+      ? `
+          AND (
+            (
+              am.provider_id = ?
+              AND am.model_id = ?
+              AND am.custom_base_url = ?
+            )
+            OR (
+              am.provider_id = ''
+              AND am.model_id = ''
+              AND am.custom_base_url = ''
+            )
+          )`
+      : `
           AND am.provider_id = ?
           AND am.model_id = ?
           AND am.custom_base_url = ?`
@@ -482,14 +501,19 @@ function findReusableAnalysis(
   modelScope: AiCacheModelScope,
 ): ReusableAnalysisMatch | null {
   const db = getDb();
+  const caps = getReusableCacheSchemaCapabilities();
+  const normalizedScope = normalizeCacheModelScope(modelScope);
   const currentScopeKey = serializePromptSnapshotModelScope(modelScope);
+  const selfScopeColumns = caps.hasMetadataScopeColumns
+    ? ', am.provider_id, am.model_id, am.custom_base_url'
+    : '';
 
   const selfCached = db
     .prepare(
       `
         SELECT am.id, am.created_at, am.analysis_status, am.summary, am.topics,
                am.entities, am.content_type, am.ai_relevance_score, am.novelty_score,
-               am.quality_score, am.likely_user_interest, am.signals, am.explanation
+               am.quality_score, am.likely_user_interest, am.signals, am.explanation${selfScopeColumns}
         FROM article_ai_metadata am
         WHERE am.article_id = ?
       `,
@@ -511,11 +535,32 @@ function findReusableAnalysis(
         id: string;
         created_at: number;
         analysis_status: string | null;
+        provider_id?: string | null;
+        model_id?: string | null;
+        custom_base_url?: string | null;
       })
     | undefined;
 
+  const selfRowScope = selfCached
+    ? normalizeCacheModelScope({
+        providerId: selfCached.provider_id,
+        modelId: selfCached.model_id,
+        customBaseUrl: selfCached.custom_base_url,
+      })
+    : null;
+  const selfRowHasScopeMismatch = Boolean(
+    selfRowScope &&
+    (selfRowScope.providerId ||
+      selfRowScope.modelId ||
+      selfRowScope.customBaseUrl) &&
+    (selfRowScope.providerId !== normalizedScope.providerId ||
+      selfRowScope.modelId !== normalizedScope.modelId ||
+      selfRowScope.customBaseUrl !== normalizedScope.customBaseUrl),
+  );
+
   if (
     selfCached &&
+    !selfRowHasScopeMismatch &&
     (selfCached.analysis_status === 'ready' ||
       selfCached.analysis_status === 'pending')
   ) {

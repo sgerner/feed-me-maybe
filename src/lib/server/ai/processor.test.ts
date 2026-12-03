@@ -2064,6 +2064,58 @@ describe('article enrichment', () => {
        VALUES ('meta-legacy-0', 'iso-legacy-unattributed', 'Unattributed legacy summary', '', '', '', 'ready', '', ?, ?)`,
     ).run(now - 100, now - 100);
 
+    // 0b. Pre-v22 #266-evidenced ready row (provider_id/model_id/custom_base_url = '', but valid persisted prompt snapshot)
+    //     is reused when active modelScope matches its snapshot, and isolated when modelScope differs
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('./prompts');
+    const { recordPromptSnapshot, resetInMemoryPromptSnapshots } =
+      await import('./prompt-snapshots');
+    insertTestArticle(db, {
+      id: 'iso-pre-v22-snapshot',
+      feedId: 'feed-iso-legacy',
+      guid: 'g-iso-0b',
+      url: 'https://shared.example/pre-v22-post',
+      title: 'Pre-v22 Snapshot Story',
+      content: longBody,
+      now: now - 50,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-pre-v22', 'iso-pre-v22-snapshot', 'Summary from pre-v22 #266 snapshot', '', '', '', 'ready', '', ?, ?)`,
+    ).run(now - 50, now - 50);
+    recordPromptSnapshot(
+      db,
+      'iso-pre-v22-snapshot',
+      {
+        metadataId: 'meta-pre-v22',
+        createdAt: now - 50,
+        revision: 0,
+        promptInput: normalizeArticlePromptInput({
+          title: 'Pre-v22 Snapshot Story',
+          author: '',
+          categories: [],
+          summary: '',
+          content: longBody,
+        }),
+        rankingInput: normalizeArticleRankingInput({
+          title: 'Pre-v22 Snapshot Story',
+          author: '',
+          categories: [],
+          summary: '',
+          aiSummary: 'Summary from pre-v22 #266 snapshot',
+          content: longBody,
+        }),
+        modelScope: {
+          providerId: 'openrouter',
+          modelId: 'deepseek/deepseek-chat',
+          customBaseUrl: 'https://gateway-a.example/v1/',
+        },
+      },
+      now - 50,
+    );
+    resetInMemoryPromptSnapshots();
+
     // 1. Analyze original article under openrouter / deepseek-chat / gateway-a
     setActiveScope({
       providerId: 'openrouter',
@@ -2231,6 +2283,99 @@ describe('article enrichment', () => {
       provider_id: 'openrouter',
       model_id: 'deepseek/deepseek-chat',
     });
+
+    // 7. Pre-v22 #266 snapshot-evidenced row (provider_id/model_id/custom_base_url = '') reuses on matching scope
+    //    even after revision bumps, and does NOT reuse when switched to a different model scope
+    insertTestArticle(db, {
+      id: 'iso-pre-v22-hit',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-7',
+      url: 'https://shared.example/pre-v22-post',
+      title: 'Pre-v22 Snapshot Story',
+      content: longBody,
+      now: now + 60,
+    });
+    const preV22Hit = await processArticle('iso-pre-v22-hit');
+    expect(preV22Hit).toEqual({ cached: true });
+    expect(llmCallCount).toBe(4);
+    expect(
+      db
+        .prepare(
+          "SELECT summary, provider_id, model_id, custom_base_url FROM article_ai_metadata WHERE article_id = 'iso-pre-v22-hit'",
+        )
+        .get(),
+    ).toEqual({
+      summary: 'Summary from pre-v22 #266 snapshot',
+      provider_id: 'openrouter',
+      model_id: 'deepseek/deepseek-chat',
+      custom_base_url: 'https://gateway-a.example/v1',
+    });
+
+    // Switching to openai/gpt-4o-mini must NOT reuse a pre-v22 row whose #266 snapshot belonged to another model
+    insertTestArticle(db, {
+      id: 'iso-pre-v22-other-model-source',
+      feedId: 'feed-iso-legacy',
+      guid: 'g-iso-8-src',
+      url: 'https://shared.example/pre-v22-mismatch',
+      title: 'Pre-v22 Mismatched Scope Story',
+      content: longBody,
+      now: now - 40,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-pre-v22-mismatch', 'iso-pre-v22-other-model-source', 'Anthropic pre-v22 summary', '', '', '', 'ready', '', ?, ?)`,
+    ).run(now - 40, now - 40);
+    recordPromptSnapshot(
+      db,
+      'iso-pre-v22-other-model-source',
+      {
+        metadataId: 'meta-pre-v22-mismatch',
+        createdAt: now - 40,
+        revision: 0,
+        promptInput: normalizeArticlePromptInput({
+          title: 'Pre-v22 Mismatched Scope Story',
+          author: '',
+          categories: [],
+          summary: '',
+          content: longBody,
+        }),
+        rankingInput: normalizeArticleRankingInput({
+          title: 'Pre-v22 Mismatched Scope Story',
+          author: '',
+          categories: [],
+          summary: '',
+          aiSummary: 'Anthropic pre-v22 summary',
+          content: longBody,
+        }),
+        modelScope: {
+          providerId: 'anthropic',
+          modelId: 'claude-3-5-sonnet',
+          customBaseUrl: '',
+        },
+      },
+      now - 40,
+    );
+    resetInMemoryPromptSnapshots();
+    setActiveScope({
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: null,
+    });
+    insertTestArticle(db, {
+      id: 'iso-pre-v22-other-model-target',
+      feedId: 'feed-iso-b',
+      guid: 'g-iso-8-dst',
+      url: 'https://shared.example/pre-v22-mismatch',
+      title: 'Pre-v22 Mismatched Scope Story',
+      content: longBody,
+      now: now + 70,
+    });
+    const preV22Mismatch = await processArticle(
+      'iso-pre-v22-other-model-target',
+    );
+    expect(preV22Mismatch?.cached).toBeUndefined();
+    expect(llmCallCount).toBe(5);
   });
 
   it('maintains indexed B-tree SEARCH plans with zero table SCANs on a populated ANALYZEd database', async () => {
