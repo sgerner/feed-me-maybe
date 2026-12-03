@@ -172,7 +172,7 @@ function pushFeedPredicateParams(
 }
 
 function categoryPredicateSql(): string {
-  return "(LOWER(TRIM(COALESCE(f.category, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(a.categories, '')) LIKE ? ESCAPE '\\')";
+  return "(lower_category(COALESCE(f.category, '')) = lower_category(?) OR LOWER(COALESCE(a.categories, '')) LIKE ? ESCAPE '\\')";
 }
 
 function pushCategoryPredicateParams(

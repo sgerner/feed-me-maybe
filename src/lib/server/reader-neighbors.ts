@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { normalizeCategory } from '#lib/category.ts';
 import { validateStreamOrigin } from '#lib/reader-queue.ts';
 import { getCachedDigestNeighbors } from '#lib/server/digest.ts';
 import {
@@ -76,9 +77,10 @@ function queryGlobalStreamNeighbors(
     whereParts.push('(a.read = 0 OR a.id = ?)');
     whereParams.push(articleId);
   }
-  if (options.category) {
-    whereParts.push('TRIM(f.category) = ?');
-    whereParams.push(options.category);
+  const normalizedCategory = normalizeCategory(options.category);
+  if (normalizedCategory) {
+    whereParts.push('normalize_category(f.category) = ?');
+    whereParams.push(normalizedCategory);
   }
 
   const whereClause = whereParts.join(' AND ');

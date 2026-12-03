@@ -1135,6 +1135,40 @@ describe('offline PWA contract', () => {
       expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
     });
 
+    it('matches category: and is:unread saved-search operators on /search in static/offline.js', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=category%3A%22Engineering+%26+Infra%22+is%3Aunread',
+        articles: [
+          {
+            id: 'eng-unread',
+            title: 'Distributed Consensus Notes',
+            feed_category: 'Engineering & Infra',
+            read: false,
+            offline_rank_score: 20,
+          },
+          {
+            id: 'eng-read',
+            title: 'Already Read Infra Post',
+            feed_category: 'Engineering & Infra',
+            read: true,
+            offline_rank_score: 15,
+          },
+          {
+            id: 'design-unread',
+            title: 'Typography Systems',
+            feed_category: 'Design',
+            read: false,
+            offline_rank_score: 10,
+          },
+        ],
+      });
+
+      const cards = env.results.querySelectorAll('article');
+      expect(cards.length).toBe(1);
+      expect(cards[0].getAttribute('data-article-id')).toBe('eng-unread');
+    });
+
     it('handles standalone rejected articles and preserves/clears hide_reason in static/offline.js', async () => {
       // Standalone rejected=true, thumbs_down=false, hidden=false must be excluded from / and shown on /recovery with Restore
       const feedEnv = await bootOfflinePage({

@@ -2,6 +2,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   listPinnedSavedSearches,
   listSavedSearches,
+  type SavedSearch,
 } from '#lib/server/saved-searches.ts';
 import type { LayoutServerLoad } from './$types';
 
@@ -10,6 +11,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     return {
       feeds: [],
       pinnedSearches: [],
+      savedSearches: [],
       totalFeeds: 0,
       pausedFeeds: 0,
       feedCategories: [],
@@ -41,16 +43,64 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
   const isSearchRoute =
     url?.pathname === '/search' ||
     Boolean(url?.pathname?.startsWith('/search/'));
-  const pinnedSearches = locals.savedSearches
-    ? (locals.pinnedSearches ??= locals.savedSearches.filter(
-        (search) => search.pinned,
-      ))
-    : isSearchRoute
-      ? ((locals.savedSearches = listSavedSearches()),
-        (locals.pinnedSearches = locals.savedSearches.filter(
-          (search) => search.pinned,
-        )))
-      : (locals.pinnedSearches ??= listPinnedSavedSearches());
+  let pinnedSearches: SavedSearch[];
+  let savedSearches: Array<{
+    id: string;
+    name: string;
+    query: string;
+    description?: string | null;
+    sort: 'relevance' | 'recent';
+    pinned: boolean;
+    unreadCount?: number;
+    totalCount?: number;
+    createdAt?: number;
+    updatedAt?: number;
+  }>;
+
+  if (locals.savedSearches || isSearchRoute) {
+    const fullSaved = (locals.savedSearches ??= listSavedSearches());
+    pinnedSearches = locals.pinnedSearches ??= fullSaved.filter(
+      (search) => search.pinned,
+    );
+    savedSearches = fullSaved;
+  } else {
+    pinnedSearches = locals.pinnedSearches ??= listPinnedSavedSearches();
+    const pinnedById = new Map(pinnedSearches.map((item) => [item.id, item]));
+    const savedSearchRows = db
+      .prepare(
+        `
+        SELECT id, name, query, description, sort, pinned, created_at, updated_at
+        FROM saved_searches
+        ORDER BY pinned DESC, lower(name) ASC, updated_at DESC
+      `,
+      )
+      .all() as Array<{
+      id: string;
+      name: string;
+      query: string;
+      description: string | null;
+      sort: string | null;
+      pinned: number;
+      created_at: number;
+      updated_at: number;
+    }>;
+    savedSearches = savedSearchRows.map((row) => {
+      const pinnedItem = pinnedById.get(row.id);
+      return {
+        id: row.id,
+        name: row.name,
+        query: row.query,
+        description: row.description,
+        sort: (row.sort === 'recent' ? 'recent' : 'relevance') as
+          'relevance' | 'recent',
+        pinned: Boolean(row.pinned),
+        unreadCount: pinnedItem?.unreadCount,
+        totalCount: pinnedItem?.totalCount,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      };
+    });
+  }
 
   const feedSummary = db
     .prepare(
@@ -67,9 +117,9 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
   const categoryRows = db
     .prepare(
       `
-      SELECT DISTINCT TRIM(category) AS category
+      SELECT DISTINCT normalize_category(category) AS category
       FROM feeds
-      WHERE category IS NOT NULL AND TRIM(category) != ''
+      WHERE category IS NOT NULL AND normalize_category(category) != ''
       ORDER BY category COLLATE NOCASE ASC
     `,
     )
@@ -88,6 +138,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     pausedFeeds: Number(feedSummary?.paused_feeds || 0),
     feedCategories: categoryRows.map((row) => row.category),
     pinnedSearches,
+    savedSearches,
     sessionId: locals.sessionId,
     // This app currently has one local account. Keep the offline scope stable
     // across session expiry so cached private data remains correctly owned.

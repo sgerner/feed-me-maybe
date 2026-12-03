@@ -40,6 +40,61 @@ describe('offline article visibility', () => {
     ).toBe(true);
   });
 
+  it('filters cached articles by category option case-insensitively while excluding paused and cleared unsaved items', () => {
+    const engineeringArticle = {
+      hidden: false,
+      thumbs_down: false,
+      feed_enabled: true,
+      feed_category: 'Engineering',
+      saved: false,
+    };
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'Engineering' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'engineering' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'Tech' }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { hidden: false, thumbs_down: false, feed_category: null },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { hidden: false, thumbs_down: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, feed_enabled: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, cleared_at: 1000, saved: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, cleared_at: 1000, saved: true },
+        { category: 'Engineering' },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, hidden: true },
+        { filter: 'hidden', category: 'Engineering' },
+      ),
+    ).toBe(true);
+  });
+
   it('restores hidden and rejected cached articles and coalesces rejection intent', () => {
     const restored = applyMutationToArticle(
       {

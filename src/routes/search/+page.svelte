@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { goto, replaceState } from '$app/navigation';
   import { page as pageStore } from '$app/state';
@@ -61,6 +61,11 @@
     type SearchSort,
     type SearchStateFilter,
   } from '#lib/search-query.ts';
+  import {
+    applyFeedStateMutationToSearches,
+    FEED_STATE_SYNC_EVENT,
+    type FeedStateSyncEventDetail,
+  } from '#lib/utils/sidebar-state.ts';
 
   let { data: pageData }: Partial<PageProps> = $props();
 
@@ -148,20 +153,22 @@
   }
 
   const initialSavedSearches = sortSavedSearches(
-    (
-      untrack(
-        () =>
-          pageData?.savedSearches ??
-          (pageStore.data?.savedSearches as
-            Partial<SavedSearchItem>[] | undefined),
-      ) ||
-      untrack(
-        () =>
-          (pageData?.pinnedSearches ?? pageStore.data?.pinnedSearches) as
-            Partial<SavedSearchItem>[] | undefined,
-      ) ||
-      []
-    ).map(normalizeSavedSearchItem),
+    untrack(() => {
+      const isOfflineShell = pageStore.data?.sessionId === 'offline';
+      const pageItems = pageData?.savedSearches;
+      if (
+        Array.isArray(pageItems) &&
+        (!isOfflineShell || pageItems.length > 0)
+      ) {
+        return pageItems;
+      }
+      return (
+        ((pageStore.data?.savedSearches ||
+          pageData?.pinnedSearches ||
+          pageStore.data?.pinnedSearches) as
+          Partial<SavedSearchItem>[] | undefined) || []
+      );
+    }).map(normalizeSavedSearchItem),
   );
 
   let query = $state('');
@@ -285,6 +292,21 @@
   const showOperatorSuggestions = $derived(
     inputFocused && operatorSuggestions.length > 0,
   );
+
+  onMount(() => {
+    const handleFeedStateSync = (event: Event) => {
+      const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
+      if (!detail || detail.phase !== 'apply') return;
+      if (detail.mutation.type !== 'rename_category') return;
+      savedSearches = sortSavedSearches(
+        applyFeedStateMutationToSearches(savedSearches, detail.mutation),
+      );
+    };
+    window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+    return () => {
+      window.removeEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+    };
+  });
 
   function toListArticle(article: Record<string, unknown>): Article {
     return {
@@ -1257,10 +1279,21 @@
   });
 
   $effect(() => {
+    const isOfflineShell = pageStore.data?.sessionId === 'offline';
     const serverSearches =
-      pageData?.savedSearches ??
-      (pageStore.data?.savedSearches as Partial<SavedSearchItem>[] | undefined);
+      Array.isArray(pageData?.savedSearches) &&
+      (!isOfflineShell || pageData.savedSearches.length > 0)
+        ? pageData.savedSearches
+        : (pageStore.data?.savedSearches as
+            Partial<SavedSearchItem>[] | undefined);
     if (Array.isArray(serverSearches)) {
+      if (
+        isOfflineShell &&
+        serverSearches.length === 0 &&
+        savedSearches.length > 0
+      ) {
+        return;
+      }
       if (serverSearches === lastServerSavedSearchesRef) return;
       lastServerSavedSearchesRef = serverSearches;
       savedSearchesLoader.cancel();

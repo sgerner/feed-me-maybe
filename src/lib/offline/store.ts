@@ -1454,7 +1454,6 @@ function triggerOfflineBodyRefreshIfOnline(
     void refreshOfflineArticleBodies(userScope, fetchImpl).catch(() => false);
   }
 }
-
 export type SyncOfflineFeedActionOptions = {
   resumed?: boolean;
   fetchImpl?: typeof fetch;
