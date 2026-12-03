@@ -15,6 +15,7 @@ import {
 } from './archive';
 import { createTestDb } from './db/test-db';
 import { POST as postArticleContent } from '../../routes/api/articles/[id]/content/+server';
+import { load as loadArticlePage } from '../../routes/articles/[id]/+page.server';
 import { load as loadLoginPage } from '../../routes/login/+page.server';
 
 const linkedomTracker = vi.hoisted(() => ({ parseHtmlCalls: 0 }));
@@ -118,6 +119,669 @@ describe('archive fetching safety and challenge detection', () => {
     );
   });
 
+  it('bounds mirror concurrency to 4 and snapshot concurrency to 3 across at most 5 snapshots', async () => {
+    vi.useFakeTimers();
+    try {
+      let inFlightMirrors = 0;
+      let maxInFlightMirrors = 0;
+      let inFlightSnapshots = 0;
+      let maxInFlightSnapshots = 0;
+      const requestedUrls: string[] = [];
+
+      const searchHtmlWithSevenSnapshots = `<html style="background-color:#FFFAE1"><body>
+        <a href="https://archive.is/snap1">1</a>
+        <a href="https://archive.is/snap2">2</a>
+        <a href="https://archive.is/snap3">3</a>
+        <a href="https://archive.is/snap4">4</a>
+        <a href="https://archive.is/snap5">5</a>
+        <a href="https://archive.is/snap6">6</a>
+        <a href="https://archive.is/snap7">7</a>
+      </body></html>`;
+
+      const fetchMock = vi.fn(
+        (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          requestedUrls.push(url);
+
+          const isMirrorRequest = url.startsWith('https://archive.');
+          const isSnapshotRequest = /^https:\/\/archive\.is\/snap\d+$/.test(
+            url,
+          );
+          const isMirrorSearchRequest = isMirrorRequest && !isSnapshotRequest;
+
+          if (isMirrorSearchRequest) {
+            inFlightMirrors += 1;
+            maxInFlightMirrors = Math.max(maxInFlightMirrors, inFlightMirrors);
+          }
+          if (isSnapshotRequest) {
+            inFlightSnapshots += 1;
+            maxInFlightSnapshots = Math.max(
+              maxInFlightSnapshots,
+              inFlightSnapshots,
+            );
+          }
+
+          return new Promise<Response>((resolve, reject) => {
+            const finish = () => {
+              if (isMirrorSearchRequest) inFlightMirrors -= 1;
+              if (isSnapshotRequest) inFlightSnapshots -= 1;
+            };
+            const timer = setTimeout(() => {
+              finish();
+              if (url === 'https://archive.is/https://93.184.216.34/story') {
+                resolve(
+                  new Response(searchHtmlWithSevenSnapshots, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+                return;
+              }
+              resolve(
+                new Response('Not found', {
+                  status: 404,
+                  headers: { 'content-type': 'text/html; charset=utf-8' },
+                }),
+              );
+            }, 50);
+
+            init?.signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                finish();
+                reject(
+                  init.signal?.reason ??
+                    new DOMException('Aborted', 'AbortError'),
+                );
+              },
+              { once: true },
+            );
+          });
+        },
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const pending = fetchArchivedArticle(
+        'https://93.184.216.34/story',
+        'Bounded Story',
+      );
+      await vi.runAllTimersAsync();
+      const result = await pending;
+
+      expect(result).toBeNull();
+      expect(maxInFlightMirrors).toBe(4);
+      expect(maxInFlightSnapshots).toBe(3);
+      expect(
+        requestedUrls.filter((u) => u.startsWith('https://archive.is/snap')),
+      ).toEqual([
+        'https://archive.is/snap1',
+        'https://archive.is/snap2',
+        'https://archive.is/snap3',
+        'https://archive.is/snap4',
+        'https://archive.is/snap5',
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels stalled peer mirrors and sibling snapshots on the first valid snapshot', async () => {
+    vi.useFakeTimers();
+    try {
+      const requestedUrls: string[] = [];
+      const abortedUrls: string[] = [];
+
+      const validSnapshotHtml = `<!doctype html>
+        <html style="background-color:#EEEEEE">
+          <head><title>Recovered Archive Post</title></head>
+          <body>
+            <article>
+              <h1>Recovered Archive Post</h1>
+              <p>First substantial archived paragraph providing complete journalistic context so Readability extracts clean prose.</p>
+              <p>Second substantial archived paragraph continuing the article body with detailed technical observations.</p>
+              <p>Third substantial archived paragraph concluding the story without triggering any garbage heuristics.</p>
+            </article>
+          </body>
+        </html>`;
+
+      const archiveVnSearchHtml = `<html style="background-color:#FFFAE1"><body>
+        <a href="https://archive.vn/snap1">1</a>
+        <a href="https://archive.vn/snap2">2</a>
+        <a href="https://archive.vn/snap3">3</a>
+        <a href="https://archive.vn/snap4">4</a>
+        <a href="https://archive.vn/snap5">5</a>
+      </body></html>`;
+
+      const fetchMock = vi.fn(
+        (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          requestedUrls.push(url);
+
+          return new Promise<Response>((resolve, reject) => {
+            const onAbort = () => {
+              clearTimeout(timer);
+              abortedUrls.push(url);
+              reject(
+                init?.signal?.reason ??
+                  new DOMException('Aborted', 'AbortError'),
+              );
+            };
+
+            const delay =
+              url === 'https://archive.vn/https://93.184.216.34/story'
+                ? 20
+                : url === 'https://archive.vn/snap2'
+                  ? 30
+                  : 60_000;
+
+            const timer = setTimeout(() => {
+              init?.signal?.removeEventListener('abort', onAbort);
+              if (url === 'https://archive.vn/https://93.184.216.34/story') {
+                resolve(
+                  new Response(archiveVnSearchHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+                return;
+              }
+              if (url === 'https://archive.vn/snap2') {
+                resolve(
+                  new Response(validSnapshotHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+                return;
+              }
+              resolve(
+                new Response('Not found', {
+                  status: 404,
+                  headers: { 'content-type': 'text/html; charset=utf-8' },
+                }),
+              );
+            }, delay);
+
+            init?.signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        },
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const pending = fetchArchivedArticle(
+        'https://93.184.216.34/story',
+        'Fallback Title',
+      );
+      await vi.runAllTimersAsync();
+      const result = await pending;
+
+      expect(result?.archiveUrl).toBe('https://archive.vn/snap2');
+      expect(result?.content).toContain('First substantial archived paragraph');
+      expect(abortedUrls).toEqual(
+        expect.arrayContaining([
+          'https://archive.is/https://93.184.216.34/story',
+          'https://archive.today/https://93.184.216.34/story',
+          'https://archive.ph/https://93.184.216.34/story',
+          'https://archive.vn/snap1',
+          'https://archive.vn/snap3',
+        ]),
+      );
+      expect(requestedUrls).not.toContain('https://archive.vn/snap4');
+      expect(requestedUrls).not.toContain('https://archive.vn/snap5');
+      expect(requestedUrls).not.toContain(
+        'https://archive.md/https://93.184.216.34/story',
+      );
+      expect(requestedUrls).not.toContain(
+        'https://r.jina.ai/https://93.184.216.34/story',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps probing peer mirrors after an empty preferred search and falls back to Jina when peers stall', async () => {
+    vi.useFakeTimers();
+    try {
+      const challengeHtml =
+        '<html><head><title>Just a moment...</title></head><body>Verify you are a human. Ray ID: 123456</body></html>';
+      const emptySearchHtml =
+        '<html style="background-color:#FFFAE1"><body><div>No results found</div></body></html>';
+      const jinaSuccessBody =
+        'Title: Jina Fallback Title\nMarkdown Content:\nParagraph one extracted cleanly through Jina reader fallback.\n\nParagraph two with additional verified article prose.';
+
+      // 1. An empty preferred result does not cancel peers. Stalled peers reach the deadline before Jina.
+      {
+        const requestedUrls: string[] = [];
+        vi.stubGlobal(
+          'fetch',
+          vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input);
+            requestedUrls.push(url);
+            return new Promise<Response>((resolve, reject) => {
+              const onAbort = () => {
+                clearTimeout(timer);
+                reject(
+                  init?.signal?.reason ??
+                    new DOMException('Aborted', 'AbortError'),
+                );
+              };
+              const delay =
+                url === 'https://archive.is/https://93.184.216.34/empty'
+                  ? 10
+                  : url.startsWith('https://r.jina.ai/')
+                    ? 10
+                    : 60_000;
+              const timer = setTimeout(() => {
+                init?.signal?.removeEventListener('abort', onAbort);
+                if (url.startsWith('https://r.jina.ai/')) {
+                  resolve(
+                    new Response(jinaSuccessBody, {
+                      status: 200,
+                      headers: { 'content-type': 'text/plain; charset=utf-8' },
+                    }),
+                  );
+                  return;
+                }
+                resolve(
+                  new Response(emptySearchHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+              }, delay);
+              init?.signal?.addEventListener('abort', onAbort, { once: true });
+            });
+          }),
+        );
+
+        const pending = fetchArchivedArticle(
+          'https://93.184.216.34/empty',
+          'Empty Search',
+        );
+        await vi.runAllTimersAsync();
+        const result = await pending;
+
+        expect(result?.archiveUrl).toBe(
+          'https://r.jina.ai/https://93.184.216.34/empty',
+        );
+        expect(requestedUrls).toContain(
+          'https://archive.today/https://93.184.216.34/empty',
+        );
+        expect(requestedUrls).toContain(
+          'https://archive.md/https://93.184.216.34/empty',
+        );
+      }
+
+      // 2. Snapshot challenge cancels sibling snapshots on that mirror, and second challenge aborts remaining mirrors
+      {
+        const requestedUrls: string[] = [];
+        const abortedUrls: string[] = [];
+        const searchHtml = `<html style="background-color:#FFFAE1"><body>
+          <a href="https://archive.is/chlg1">1</a>
+          <a href="https://archive.is/chlg2">2</a>
+          <a href="https://archive.is/chlg3">3</a>
+          <a href="https://archive.is/chlg4">4</a>
+          <a href="https://archive.is/chlg5">5</a>
+        </body></html>`;
+
+        vi.stubGlobal(
+          'fetch',
+          vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input);
+            requestedUrls.push(url);
+            return new Promise<Response>((resolve, reject) => {
+              const onAbort = () => {
+                clearTimeout(timer);
+                abortedUrls.push(url);
+                reject(
+                  init?.signal?.reason ??
+                    new DOMException('Aborted', 'AbortError'),
+                );
+              };
+              const delay =
+                url === 'https://archive.is/https://93.184.216.34/challenged'
+                  ? 10
+                  : url === 'https://archive.is/chlg1'
+                    ? 15
+                    : url ===
+                        'https://archive.today/https://93.184.216.34/challenged'
+                      ? 40
+                      : url.startsWith('https://r.jina.ai/')
+                        ? 10
+                        : 60_000;
+              const timer = setTimeout(() => {
+                init?.signal?.removeEventListener('abort', onAbort);
+                if (
+                  url === 'https://archive.is/https://93.184.216.34/challenged'
+                ) {
+                  resolve(
+                    new Response(searchHtml, {
+                      status: 200,
+                      headers: { 'content-type': 'text/html; charset=utf-8' },
+                    }),
+                  );
+                  return;
+                }
+                if (url.startsWith('https://r.jina.ai/')) {
+                  resolve(
+                    new Response(jinaSuccessBody, {
+                      status: 200,
+                      headers: { 'content-type': 'text/plain; charset=utf-8' },
+                    }),
+                  );
+                  return;
+                }
+                resolve(
+                  new Response(challengeHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+              }, delay);
+              init?.signal?.addEventListener('abort', onAbort, { once: true });
+            });
+          }),
+        );
+
+        const pending = fetchArchivedArticle(
+          'https://93.184.216.34/challenged',
+          'Challenged Story',
+        );
+        await vi.runAllTimersAsync();
+        const result = await pending;
+
+        expect(result?.archiveUrl).toBe(
+          'https://r.jina.ai/https://93.184.216.34/challenged',
+        );
+        expect(abortedUrls).toEqual(
+          expect.arrayContaining([
+            'https://archive.is/chlg2',
+            'https://archive.is/chlg3',
+            'https://archive.ph/https://93.184.216.34/challenged',
+            'https://archive.vn/https://93.184.216.34/challenged',
+          ]),
+        );
+        expect(requestedUrls).not.toContain('https://archive.is/chlg4');
+        expect(requestedUrls).not.toContain('https://archive.is/chlg5');
+        expect(requestedUrls).not.toContain(
+          'https://archive.fo/https://93.184.216.34/challenged',
+        );
+      }
+
+      // 3. Single challenge does not abort a healthy sibling mirror
+      {
+        const singleChallengeSnapshot = `<!doctype html>
+          <html style="background-color:#EEEEEE">
+            <head><title>Healthy Sibling</title></head>
+            <body>
+              <article>
+                <h1>Healthy Sibling</h1>
+                <p>Substantial archived paragraph one from healthy mirror after one sibling challenged.</p>
+                <p>Substantial archived paragraph two with complete editorial detail and structure.</p>
+                <p>Substantial archived paragraph three finishing the article cleanly.</p>
+              </article>
+            </body>
+          </html>`;
+
+        vi.stubGlobal(
+          'fetch',
+          vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input);
+            return new Promise<Response>((resolve, reject) => {
+              const onAbort = () => {
+                clearTimeout(timer);
+                reject(
+                  init?.signal?.reason ??
+                    new DOMException('Aborted', 'AbortError'),
+                );
+              };
+              const delay =
+                url === 'https://archive.is/https://93.184.216.34/one-chl'
+                  ? 10
+                  : url ===
+                      'https://archive.today/https://93.184.216.34/one-chl'
+                    ? 30
+                    : 60_000;
+              const timer = setTimeout(() => {
+                init?.signal?.removeEventListener('abort', onAbort);
+                if (
+                  url === 'https://archive.is/https://93.184.216.34/one-chl'
+                ) {
+                  resolve(
+                    new Response(challengeHtml, {
+                      status: 200,
+                      headers: { 'content-type': 'text/html; charset=utf-8' },
+                    }),
+                  );
+                  return;
+                }
+                resolve(
+                  new Response(singleChallengeSnapshot, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+              }, delay);
+              init?.signal?.addEventListener('abort', onAbort, { once: true });
+            });
+          }),
+        );
+
+        const pending = fetchArchivedArticle(
+          'https://93.184.216.34/one-chl',
+          'Single Challenge',
+        );
+        await vi.runAllTimersAsync();
+        const result = await pending;
+
+        expect(result?.archiveUrl).toBe(
+          'https://archive.today/https://93.184.216.34/one-chl',
+        );
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('returns a peer mirror snapshot when the preferred mirror reports an empty search', async () => {
+    vi.useFakeTimers();
+    try {
+      const requestedUrls: string[] = [];
+      const abortedUrls: string[] = [];
+      const emptySearchHtml =
+        '<html style="background-color:#FFFAE1"><body><div>No results found</div></body></html>';
+      const validSnapshotHtml = `<!doctype html>
+        <html style="background-color:#EEEEEE">
+          <head><title>Peer Archive Post</title></head>
+          <body>
+            <article>
+              <h1>Peer Archive Post</h1>
+              <p>First substantial paragraph from the peer archive mirror with enough context for clean extraction.</p>
+              <p>Second substantial paragraph provides the additional narrative detail needed for article recovery.</p>
+              <p>Third substantial paragraph concludes the archived story and verifies that the snapshot is usable.</p>
+            </article>
+          </body>
+        </html>`;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          requestedUrls.push(url);
+
+          return new Promise<Response>((resolve, reject) => {
+            const onAbort = () => {
+              clearTimeout(timer);
+              abortedUrls.push(url);
+              reject(
+                init?.signal?.reason ??
+                  new DOMException('Aborted', 'AbortError'),
+              );
+            };
+            const delay =
+              url === 'https://archive.is/https://93.184.216.34/empty-preferred'
+                ? 10
+                : url ===
+                    'https://archive.today/https://93.184.216.34/empty-preferred'
+                  ? 20
+                  : 60_000;
+            const timer = setTimeout(() => {
+              init?.signal?.removeEventListener('abort', onAbort);
+              if (
+                url ===
+                'https://archive.is/https://93.184.216.34/empty-preferred'
+              ) {
+                resolve(
+                  new Response(emptySearchHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+                return;
+              }
+              if (
+                url ===
+                'https://archive.today/https://93.184.216.34/empty-preferred'
+              ) {
+                resolve(
+                  new Response(validSnapshotHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+                return;
+              }
+              resolve(new Response('Not found', { status: 404 }));
+            }, delay);
+            init?.signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        }),
+      );
+
+      const pending = fetchArchivedArticle(
+        'https://93.184.216.34/empty-preferred',
+        'Fallback Title',
+      );
+      await vi.runAllTimersAsync();
+      const result = await pending;
+
+      expect(result?.archiveUrl).toBe(
+        'https://archive.today/https://93.184.216.34/empty-preferred',
+      );
+      expect(result?.content).toContain(
+        'First substantial paragraph from the peer archive mirror',
+      );
+      expect(requestedUrls).toContain(
+        'https://archive.today/https://93.184.216.34/empty-preferred',
+      );
+      expect(abortedUrls).not.toContain(
+        'https://archive.today/https://93.184.216.34/empty-preferred',
+      );
+      expect(requestedUrls).not.toContain(
+        'https://r.jina.ai/https://93.184.216.34/empty-preferred',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives tryJinaAi an independent 5,000 ms timeout after mirrors hit the 6,000 ms deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const timeoutBudgets: number[] = [];
+      vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+        timeoutBudgets.push(ms);
+        const controller = new AbortController();
+        setTimeout(
+          () =>
+            controller.abort(
+              new DOMException(
+                'The operation was aborted due to timeout',
+                'TimeoutError',
+              ),
+            ),
+          ms,
+        );
+        return controller.signal;
+      });
+
+      let jinaSignalAbortedAtStart: boolean | undefined;
+      let jinaStartedAt = -1;
+      const startTime = Date.now();
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          return new Promise<Response>((resolve, reject) => {
+            let timer: ReturnType<typeof setTimeout>;
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(
+                init?.signal?.reason ??
+                  new DOMException('Aborted', 'AbortError'),
+              );
+            };
+
+            if (url.startsWith('https://r.jina.ai/')) {
+              jinaStartedAt = Date.now() - startTime;
+              jinaSignalAbortedAtStart = init?.signal?.aborted;
+              timer = setTimeout(() => {
+                init?.signal?.removeEventListener('abort', onAbort);
+                resolve(
+                  new Response(
+                    'Title: Recovered via Jina\nMarkdown Content:\nParagraph one recovered via independent Jina timeout budget after mirror deadline.\n\nParagraph two with complete article text and context.',
+                    {
+                      status: 200,
+                      headers: { 'content-type': 'text/plain; charset=utf-8' },
+                    },
+                  ),
+                );
+              }, 3_500);
+              init?.signal?.addEventListener('abort', onAbort, { once: true });
+              return;
+            }
+
+            // All archive mirrors stall past the 6,000 ms mirror deadline
+            timer = setTimeout(() => {
+              init?.signal?.removeEventListener('abort', onAbort);
+              resolve(new Response('Too late', { status: 200 }));
+            }, 60_000);
+            init?.signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        }),
+      );
+
+      let resolvedElapsed = 0;
+      const pending = fetchArchivedArticle(
+        'https://93.184.216.34/stalled',
+        'Stalled Mirrors Story',
+      ).then((res) => {
+        resolvedElapsed = Date.now() - startTime;
+        return res;
+      });
+
+      await vi.runAllTimersAsync();
+      const result = await pending;
+
+      expect(jinaStartedAt).toBe(6_000);
+      expect(jinaSignalAbortedAtStart).toBe(false);
+      expect(timeoutBudgets).toContain(6_000);
+      expect(timeoutBudgets).toContain(5_000);
+      expect(resolvedElapsed).toBe(9_500);
+      expect(result?.archiveUrl).toBe(
+        'https://r.jina.ai/https://93.184.216.34/stalled',
+      );
+      expect(result?.title).toBe('Recovered via Jina');
+      expect(result?.content).toContain(
+        'Paragraph one recovered via independent Jina timeout budget',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('detects challenge and error wrappers accurately', () => {
     expect(
       isCloudflareChallenge(
@@ -130,10 +794,214 @@ describe('archive fetching safety and challenge detection', () => {
       ),
     ).toBe(true);
     expect(
+      isJinaErrorPayload(
+        'Title: Story\r\nwarning:   Target URL returned error 451\r\nMarkdown Content:\r\nUnavailable',
+      ),
+    ).toBe(true);
+    expect(
+      isJinaErrorPayload(
+        'Title: Story\r\nWarning: Cached snapshot\r\nWARNING:\tUpstream 502 Bad Gateway\r\nMarkdown Content:\r\nBody',
+      ),
+    ).toBe(true);
+    expect(
+      isJinaErrorPayload(
+        'Title: HTTP Guide\r\nWarning:   \r\nMarkdown Content:\r\nStatus 404, 403 forbidden, and 500 errors are explained below.',
+      ),
+    ).toBe(false);
+    expect(
+      isJinaErrorPayload(
+        'Title: HTTP Guide\nWarning: Rendered from cached copy (5000 words, port 4040)\nMarkdown Content:\nStatus 404, 429, and 503 responses in normal prose.',
+      ),
+    ).toBe(false);
+
+    const jinaPayload = [
+      'Title: Large Archive Check',
+      'URL Source: https://93.184.216.34/large',
+      'Markdown Content:',
+      'This archived article body has enough normal prose to exceed the short feed summary.',
+      '',
+      'Warning:' + ' '.repeat(16_000) + 'inert',
+    ].join('\n');
+    expect(isJinaErrorPayload(jinaPayload)).toBe(false);
+
+    expect(
       isGarbageContent(
         '<p>Target URL returned error 404: Page not found on this server</p>',
       ),
     ).toBe(true);
+  });
+
+  it('scans space-padded Jina Warning lines in linear time during GET /articles/[id]?mode=archive without stalling GET /login', async () => {
+    const jinaPayload = [
+      'Title: Large Archive Check',
+      'URL Source: https://93.184.216.34/large',
+      'Markdown Content:',
+      'This archived article body has enough normal prose to exceed the short feed summary.',
+      '',
+      'Warning:' + ' '.repeat(16_000) + 'inert',
+    ].join('\n');
+    const headerPaddedPayload = [
+      'Title: Header Padded Archive Check',
+      'URL Source: https://93.184.216.34/header-padded',
+      'Warning:' + ' '.repeat(32_000) + 'inert',
+      'Markdown Content:',
+      'This archived article body has enough normal prose to exceed the short feed summary.',
+    ].join('\r\n');
+    const millionSpacePayload =
+      'Title: Megabyte Check\nWarning:' +
+      ' '.repeat(1_000_000) +
+      'inert\nMarkdown Content:\nBody';
+
+    const scanStart = performance.now();
+    expect(isJinaErrorPayload(jinaPayload)).toBe(false);
+    expect(isJinaErrorPayload(headerPaddedPayload)).toBe(false);
+    expect(isJinaErrorPayload(millionSpacePayload)).toBe(false);
+    expect(
+      isJinaErrorPayload(
+        'Warning:' + ' '.repeat(64_000) + 'Access Denied\r\nBody',
+      ),
+    ).toBe(true);
+    const scanElapsedMs = performance.now() - scanStart;
+    expect(scanElapsedMs).toBeLessThan(100);
+
+    const testDb = createTestDb('feed-me-maybe-jina-warning-linear-');
+    try {
+      const { getDb } = await import('./db/index');
+      const db = getDb();
+      const now = Date.now();
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        'feed-jina-linear',
+        'https://93.184.216.34/rss',
+        'Jina Linear Feed',
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)`,
+      ).run(
+        'art-jina-header',
+        'feed-jina-linear',
+        'https://93.184.216.34/header-padded',
+        'Short Header Title',
+        'Short summary.',
+        now,
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)`,
+      ).run(
+        'art-jina-large',
+        'feed-jina-linear',
+        'https://93.184.216.34/large',
+        'Short Feed Title',
+        'Short summary.',
+        now,
+        now,
+        now,
+      );
+
+      let scheduledLoginElapsedMs = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url === 'https://r.jina.ai/https://93.184.216.34/header-padded') {
+            const loginTickStart = performance.now();
+            setImmediate(() => {
+              scheduledLoginElapsedMs = performance.now() - loginTickStart;
+            });
+            return new Response(headerPaddedPayload, {
+              status: 200,
+              headers: { 'content-type': 'text/plain; charset=utf-8' },
+            });
+          }
+          if (url === 'https://r.jina.ai/https://93.184.216.34/large') {
+            return new Response(jinaPayload, {
+              status: 200,
+              headers: { 'content-type': 'text/plain; charset=utf-8' },
+            });
+          }
+          return new Response('Not found', {
+            status: 404,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }),
+      );
+
+      const headerRouteStart = performance.now();
+      const [headerPageData, headerLoginData] = await Promise.all([
+        loadArticlePage({
+          locals: { sessionId: 'sess-jina-linear' },
+          params: { id: 'art-jina-header' },
+          url: new URL(
+            'http://localhost/articles/art-jina-header?mode=archive',
+          ),
+        } as unknown as Parameters<typeof loadArticlePage>[0]),
+        loadLoginPage({
+          cookies: { get: () => undefined },
+          url: new URL('http://localhost/login'),
+        } as unknown as Parameters<typeof loadLoginPage>[0]),
+      ]);
+      const headerRouteElapsedMs = performance.now() - headerRouteStart;
+
+      const headerLoaded = headerPageData as {
+        article: Record<string, unknown>;
+        archiveFailed: boolean;
+      };
+      expect(headerLoaded.archiveFailed).toBe(false);
+      expect(headerLoaded.article.title).toBe('Header Padded Archive Check');
+      expect(headerLoginData).toEqual({ returnTo: '/' });
+      expect(scheduledLoginElapsedMs).toBeLessThan(100);
+      expect(headerRouteElapsedMs).toBeLessThan(200);
+
+      const loginStart = performance.now();
+      const loginPromise = Promise.resolve(
+        loadLoginPage({
+          cookies: { get: () => undefined },
+          url: new URL('http://localhost/login'),
+        } as unknown as Parameters<typeof loadLoginPage>[0]),
+      ).then((data) => ({
+        data,
+        elapsedMs: performance.now() - loginStart,
+      }));
+
+      const routeStart = performance.now();
+      const [archivePageData, loginOutcome] = await Promise.all([
+        loadArticlePage({
+          locals: { sessionId: 'sess-jina-linear' },
+          params: { id: 'art-jina-large' },
+          url: new URL('http://localhost/articles/art-jina-large?mode=archive'),
+        } as unknown as Parameters<typeof loadArticlePage>[0]),
+        loginPromise,
+      ]);
+      const routeElapsedMs = performance.now() - routeStart;
+
+      const loaded = archivePageData as {
+        article: Record<string, unknown>;
+        archiveFailed: boolean;
+      };
+      expect(loaded.archiveFailed).toBe(false);
+      expect(loaded.article.archive_url).toBe(
+        'https://r.jina.ai/https://93.184.216.34/large',
+      );
+      expect(loaded.article.title).toBe('Large Archive Check');
+      expect(String(loaded.article.content)).toContain(
+        'This archived article body has enough normal prose to exceed the short feed summary.',
+      );
+      expect(loginOutcome.data).toEqual({ returnTo: '/' });
+      expect(loginOutcome.elapsedMs).toBeLessThan(50);
+      expect(routeElapsedMs).toBeLessThan(1_000);
+    } finally {
+      testDb.cleanup();
+    }
   });
 
   it('inspects only the root <html> background-color style across quote, CSS, comment, and unclosed-tag edge cases', async () => {
@@ -582,6 +1450,12 @@ describe('archive fetching safety and challenge detection', () => {
       if (url.startsWith('https://archive.is/')) {
         return new Response(searchHtml, {
           status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      if (url.startsWith('https://archive.')) {
+        return new Response('Not found', {
+          status: 404,
           headers: { 'content-type': 'text/html; charset=utf-8' },
         });
       }
