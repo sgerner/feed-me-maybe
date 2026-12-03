@@ -1,5 +1,6 @@
 export {
   activateOfflineUser,
+  applyMutationsToCachedArticles,
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
@@ -19,6 +20,7 @@ export {
   clearSupersededOfflineMutations,
   dismissBlockedOfflineMutations,
   enqueueOfflineMutation,
+  enqueueOfflineMutations,
   getOfflineSyncStatus,
   getSnapshotRefreshInFlight,
   isOfflineQueueDrained,
@@ -35,13 +37,16 @@ export { installOfflineSync } from './sync';
 export {
   applyMutationToArticle,
   buildOfflineDataEnvelope,
+  isValidOfflineHideReason,
   matchesOfflineVisibility,
   parseStoredHideOnOpen,
+  resolveOfflineHideReason,
   supersedesMutationType,
 } from './state';
 export type {
   OfflineArticle,
   OfflineGlobalSettings,
+  OfflineHideReason,
   OfflineJsonValue,
   OfflineMutationType,
 } from './types';
