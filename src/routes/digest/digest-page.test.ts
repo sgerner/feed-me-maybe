@@ -2,25 +2,24 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { build, transformSync } from 'esbuild';
+import { build } from 'esbuild';
 import { parseHTML } from 'linkedom';
-import { compile, compileModule } from 'svelte/compiler';
+import { compile, preprocess } from 'svelte/compiler';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import {
   afterAll,
   afterEach,
   beforeAll,
-  beforeEach,
   describe,
   expect,
   it,
   vi,
 } from 'vitest';
 import {
-  EMPTY_DIGEST_INCLUSION_COUNTS,
+  createEmptyDigest,
   type DigestArticle,
   type WeeklyDigestResult,
 } from '#lib/digest-types.ts';
-import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
 
 interface ClientBundleModule {
   mount: (
@@ -30,11 +29,22 @@ interface ClientBundleModule {
   unmount: (component: Record<string, unknown>) => Promise<void> | void;
   flushSync: (fn?: () => void) => void;
   Page: unknown;
-  cacheDigest: (
-    scope: string,
-    digest: { id: string; generatedAt?: number | null; payload: unknown },
-  ) => Promise<void>;
-  getCachedDigests: (scope: string, limit?: number) => Promise<unknown[]>;
+}
+
+type DigestPageTestMocks = {
+  cacheDigest: ReturnType<typeof vi.fn>;
+  cacheArticles: ReturnType<typeof vi.fn>;
+  getCachedDigests: ReturnType<typeof vi.fn>;
+  getCachedArticles: ReturnType<typeof vi.fn>;
+  applyMutationToCachedArticle: ReturnType<typeof vi.fn>;
+  enqueueOfflineMutation: ReturnType<typeof vi.fn>;
+  syncFeeds: ReturnType<typeof vi.fn>;
+  addToast: ReturnType<typeof vi.fn>;
+};
+
+declare global {
+  var __digestPageTestMocks: DigestPageTestMocks | undefined;
+  var __digestPageTestUrl: URL | undefined;
 }
 
 const GLOBAL_DOM_KEYS = [
@@ -59,29 +69,6 @@ const GLOBAL_DOM_KEYS = [
   'requestAnimationFrame',
   'cancelAnimationFrame',
 ] as const;
-
-interface MemoryOfflineDb {
-  stores: Map<string, Map<string, unknown>>;
-  meta: Map<string, string | number>;
-  reset: () => void;
-}
-
-function createMemoryOfflineDb(): MemoryOfflineDb {
-  const stores = new Map<string, Map<string, unknown>>([
-    ['articles', new Map()],
-    ['digests', new Map()],
-    ['outbox', new Map()],
-  ]);
-  const meta = new Map<string, string | number>();
-  return {
-    stores,
-    meta,
-    reset() {
-      for (const map of stores.values()) map.clear();
-      meta.clear();
-    },
-  };
-}
 
 function installLinkedomDom() {
   const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
@@ -120,113 +107,6 @@ function installLinkedomDom() {
           getterCache.set(proto, getter);
         }
         return getter ? getter.call(this) : null;
-      },
-    });
-  }
-
-  // Ensure LinkeDOM <select> and <option> support standard DOM selectedIndex / options / value semantics
-  const optionProto = window.HTMLOptionElement?.prototype as
-    | {
-        selected?: boolean;
-        value?: string;
-        getAttribute: (name: string) => string | null;
-        setAttribute: (name: string, val: string) => void;
-        removeAttribute: (name: string) => void;
-        parentElement?: Element | null;
-      }
-    | undefined;
-  if (optionProto) {
-    Object.defineProperty(optionProto, 'selected', {
-      configurable: true,
-      get(this: typeof optionProto) {
-        return this.getAttribute('selected') !== null;
-      },
-      set(this: typeof optionProto, flag: boolean) {
-        const selectEl = this.parentElement;
-        if (flag && selectEl?.tagName === 'SELECT') {
-          for (const sibling of selectEl.querySelectorAll('option')) {
-            if (sibling !== (this as unknown as Element)) {
-              sibling.removeAttribute('selected');
-            }
-          }
-        }
-        if (flag) this.setAttribute('selected', '');
-        else this.removeAttribute('selected');
-      },
-    });
-  }
-
-  const selectProto = window.HTMLSelectElement?.prototype as unknown as
-    | {
-        options?: HTMLOptionElement[];
-        selectedIndex?: number;
-        value?: string;
-        querySelector: (sel: string) => HTMLOptionElement | null;
-        querySelectorAll: (sel: string) => Iterable<HTMLOptionElement>;
-      }
-    | undefined;
-  if (selectProto) {
-    const origSelectQuerySelector = selectProto.querySelector;
-    const origSelectQuerySelectorAll = selectProto.querySelectorAll;
-    selectProto.querySelector = function (
-      this: typeof selectProto,
-      sel: string,
-    ) {
-      return origSelectQuerySelector.call(
-        this,
-        sel === ':checked' ? 'option[selected]' : sel,
-      );
-    };
-    selectProto.querySelectorAll = function (
-      this: typeof selectProto,
-      sel: string,
-    ) {
-      return origSelectQuerySelectorAll.call(
-        this,
-        sel === ':checked' ? 'option[selected]' : sel,
-      );
-    };
-    Object.defineProperty(selectProto, 'options', {
-      configurable: true,
-      get(this: typeof selectProto) {
-        return [...this.querySelectorAll('option')];
-      },
-    });
-    Object.defineProperty(selectProto, 'selectedIndex', {
-      configurable: true,
-      get(this: typeof selectProto) {
-        const opts = [...this.querySelectorAll('option')];
-        return opts.findIndex((opt) => opt.getAttribute('selected') !== null);
-      },
-      set(this: typeof selectProto, index: number) {
-        const opts = [...this.querySelectorAll('option')];
-        opts.forEach((opt, idx) => {
-          if (idx === index) opt.setAttribute('selected', '');
-          else opt.removeAttribute('selected');
-        });
-      },
-    });
-    Object.defineProperty(selectProto, 'value', {
-      configurable: true,
-      get(this: typeof selectProto) {
-        const opts = [...this.querySelectorAll('option')];
-        const selected = opts.find(
-          (opt) => opt.getAttribute('selected') !== null,
-        );
-        return selected ? (selected.getAttribute('value') ?? '') : '';
-      },
-      set(this: typeof selectProto, nextVal: string) {
-        const target = String(nextVal);
-        const opts = [...this.querySelectorAll('option')];
-        let matched = false;
-        for (const opt of opts) {
-          if (!matched && (opt.getAttribute('value') ?? '') === target) {
-            opt.setAttribute('selected', '');
-            matched = true;
-          } else {
-            opt.removeAttribute('selected');
-          }
-        }
       },
     });
   }
@@ -316,16 +196,182 @@ function installLinkedomDom() {
   (
     window.Element.prototype as unknown as { scrollIntoView?: () => void }
   ).scrollIntoView ??= () => {};
+  let activeEl: Element | null = null;
+  Object.defineProperty(document, 'activeElement', {
+    configurable: true,
+    get() {
+      if (
+        activeEl &&
+        activeEl.isConnected !== false &&
+        activeEl.getAttribute('disabled') === null &&
+        activeEl.getAttribute('hidden') === null
+      ) {
+        return activeEl;
+      }
+      return document.body;
+    },
+  });
+  const setActiveElement = (el: Element | null) => {
+    activeEl = el;
+  };
+  (
+    window.HTMLElement.prototype as unknown as {
+      focus?: (options?: FocusOptions) => void;
+      blur?: () => void;
+    }
+  ).focus = function (this: Element) {
+    if (
+      this.isConnected === false ||
+      this.getAttribute('disabled') !== null ||
+      this.getAttribute('hidden') !== null
+    ) {
+      return;
+    }
+    setActiveElement(this);
+  };
+  (
+    window.HTMLElement.prototype as unknown as {
+      blur?: () => void;
+    }
+  ).blur = function (this: Element) {
+    if (activeEl === this) setActiveElement(null);
+  };
+  const optionProto = (
+    window as unknown as {
+      HTMLOptionElement?: {
+        prototype: {
+          selected?: boolean;
+          value?: string;
+          getAttribute: (name: string) => string | null;
+          setAttribute: (name: string, val: string) => void;
+          removeAttribute: (name: string) => void;
+          parentElement?: Element | null;
+        };
+      };
+    }
+  ).HTMLOptionElement?.prototype;
+  if (optionProto) {
+    Object.defineProperty(optionProto, 'selected', {
+      configurable: true,
+      get(this: NonNullable<typeof optionProto>) {
+        return this.getAttribute('selected') !== null;
+      },
+      set(this: NonNullable<typeof optionProto>, flag: boolean) {
+        const selectEl = this.parentElement;
+        if (flag && selectEl?.tagName === 'SELECT') {
+          for (const sibling of selectEl.querySelectorAll('option')) {
+            if (sibling !== (this as unknown as Element)) {
+              sibling.removeAttribute('selected');
+            }
+          }
+        }
+        if (flag) this.setAttribute('selected', '');
+        else this.removeAttribute('selected');
+      },
+    });
+  }
+
+  const selectProto = (
+    window as unknown as {
+      HTMLSelectElement?: {
+        prototype: {
+          options?: HTMLOptionElement[];
+          selectedOptions?: HTMLOptionElement[];
+          selectedIndex?: number;
+          value?: string;
+          querySelector: (sel: string) => HTMLOptionElement | null;
+          querySelectorAll: (sel: string) => Iterable<HTMLOptionElement>;
+        };
+      };
+    }
+  ).HTMLSelectElement?.prototype;
+  if (selectProto) {
+    const origSelectQuerySelector = selectProto.querySelector;
+    const origSelectQuerySelectorAll = selectProto.querySelectorAll;
+    selectProto.querySelector = function (
+      this: NonNullable<typeof selectProto>,
+      sel: string,
+    ) {
+      return origSelectQuerySelector.call(
+        this,
+        sel === ':checked' ? 'option[selected]' : sel,
+      );
+    };
+    selectProto.querySelectorAll = function (
+      this: NonNullable<typeof selectProto>,
+      sel: string,
+    ) {
+      return origSelectQuerySelectorAll.call(
+        this,
+        sel === ':checked' ? 'option[selected]' : sel,
+      );
+    };
+    Object.defineProperty(selectProto, 'options', {
+      configurable: true,
+      get(this: NonNullable<typeof selectProto>) {
+        return [...this.querySelectorAll('option')];
+      },
+    });
+    Object.defineProperty(selectProto, 'selectedOptions', {
+      configurable: true,
+      get(this: NonNullable<typeof selectProto>) {
+        return [...this.querySelectorAll('option')].filter(
+          (opt) => opt.getAttribute('selected') !== null,
+        );
+      },
+    });
+    Object.defineProperty(selectProto, 'selectedIndex', {
+      configurable: true,
+      get(this: NonNullable<typeof selectProto>) {
+        const opts = [...this.querySelectorAll('option')];
+        return opts.findIndex((opt) => opt.getAttribute('selected') !== null);
+      },
+      set(this: NonNullable<typeof selectProto>, index: number) {
+        const opts = [...this.querySelectorAll('option')];
+        opts.forEach((opt, idx) => {
+          if (idx === index) opt.setAttribute('selected', '');
+          else opt.removeAttribute('selected');
+        });
+      },
+    });
+    Object.defineProperty(selectProto, 'value', {
+      configurable: true,
+      get(this: NonNullable<typeof selectProto>) {
+        const opts = [...this.querySelectorAll('option')];
+        const selected = opts.find(
+          (opt) => opt.getAttribute('selected') !== null,
+        );
+        return selected ? (selected.getAttribute('value') ?? '') : '';
+      },
+      set(this: NonNullable<typeof selectProto>, nextVal: string) {
+        const target = String(nextVal);
+        const opts = [...this.querySelectorAll('option')];
+        let matched = false;
+        for (const opt of opts) {
+          if (!matched && (opt.getAttribute('value') ?? '') === target) {
+            opt.setAttribute('selected', '');
+            matched = true;
+          } else {
+            opt.removeAttribute('selected');
+          }
+        }
+      },
+    });
+  }
 
   Object.assign(globalThis, {
     window,
     document,
     Element: window.Element,
     HTMLElement: window.HTMLElement,
-    HTMLSelectElement: window.HTMLSelectElement,
-    HTMLOptionElement: window.HTMLOptionElement,
-    HTMLInputElement: window.HTMLInputElement,
-    HTMLAnchorElement: window.HTMLAnchorElement,
+    HTMLSelectElement: (window as unknown as { HTMLSelectElement?: unknown })
+      .HTMLSelectElement,
+    HTMLOptionElement: (window as unknown as { HTMLOptionElement?: unknown })
+      .HTMLOptionElement,
+    HTMLInputElement: (window as unknown as { HTMLInputElement?: unknown })
+      .HTMLInputElement,
+    HTMLAnchorElement: (window as unknown as { HTMLAnchorElement?: unknown })
+      .HTMLAnchorElement,
     HTMLMediaElement:
       (window as unknown as { HTMLMediaElement?: unknown }).HTMLMediaElement ??
       class HTMLMediaElement {},
@@ -336,7 +382,15 @@ function installLinkedomDom() {
     DocumentFragment: window.DocumentFragment,
     Event,
     CustomEvent,
-    MutationObserver: window.MutationObserver,
+    MutationObserver:
+      (window as unknown as { MutationObserver?: unknown }).MutationObserver ??
+      class MutationObserver {
+        observe() {}
+        disconnect() {}
+        takeRecords() {
+          return [];
+        }
+      },
     getComputedStyle: computedStyleStub,
     requestAnimationFrame: (cb: FrameRequestCallback) =>
       setTimeout(() => cb(Date.now()), 0),
@@ -363,193 +417,125 @@ function installLinkedomDom() {
   };
 }
 
-function assertAllVisibleLabelsMatchAccessibleNames(root: ParentNode) {
-  for (const el of root.querySelectorAll('button, a, summary')) {
-    const ariaLabel = el.getAttribute('aria-label');
-    if (!ariaLabel) continue;
-    const clone = el.cloneNode(true) as HTMLElement;
-    for (const hidden of clone.querySelectorAll('[aria-hidden="true"]')) {
-      hidden.remove();
-    }
-    const visibleText = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
-    if (!visibleText) continue;
-    expect(
-      hasExactVisibleLabelPrefix(ariaLabel, visibleText),
-      `Expected aria-label "${ariaLabel}" to start with exact visible text "${visibleText}"`,
-    ).toBe(true);
-  }
+function normalizedBodyText(doc: Document): string {
+  return (doc.body.textContent ?? '').replace(/\s+/g, ' ').trim();
 }
 
-function makeDigestArticle(
-  id: string,
-  feedId: string,
-  feedTitle: string,
-  title: string,
-  rankScore: number,
-  now = 1_700_000_000_000,
-): DigestArticle {
-  return {
-    id,
-    feed_id: feedId,
-    feed_title: feedTitle,
-    url: `https://example.com/${id}`,
-    title,
-    published_at: now - 3_600_000,
-    fetched_at: now - 3_600_000,
+function selectWindowOption(
+  doc: Document,
+  EventCtor: typeof globalThis.Event,
+  optionLabel: string,
+): void {
+  const select = doc.querySelector('#briefing-window') as HTMLSelectElement;
+  const options = Array.from(
+    select.querySelectorAll('option'),
+  ) as HTMLOptionElement[];
+  for (const opt of options) {
+    opt.selected = opt.textContent?.trim() === optionLabel;
+  }
+  select.dispatchEvent(new EventCtor('change', { bubbles: true }));
+}
+
+function getSelectedWindowLabel(doc: Document): string | undefined {
+  const select = doc.querySelector('#briefing-window') as HTMLSelectElement;
+  const options = Array.from(
+    select?.querySelectorAll('option') ?? [],
+  ) as HTMLOptionElement[];
+  return options.find((opt) => opt.selected)?.textContent?.trim();
+}
+
+function buildArticles(count: number, prefix: string): DigestArticle[] {
+  return Array.from({ length: count }, (_, index) => ({
+    id: `${prefix}-article-${index + 1}`,
+    feed_id: 'feed-1',
+    url: `https://example.com/${prefix}/${index + 1}`,
+    title: `${prefix.toUpperCase()} Story ${index + 1}`,
+    feed_title: 'Systems Weekly',
+    published_at: 1_700_000_000_000 - index * 60_000,
+    fetched_at: 1_700_000_000_000 - index * 60_000,
     read: 0,
     saved: 0,
     hidden: 0,
-    rank_score: rankScore,
-  };
+  }));
 }
 
-function makeBriefingFixture(
-  overrides: Partial<WeeklyDigestResult> = {},
-): WeeklyDigestResult {
-  const now = overrides.generatedAt ?? 1_700_000_000_000;
-  const windowDays = overrides.windowDays ?? 7;
-  const a1 = makeDigestArticle(
-    'art-1',
-    'feed-alpha',
-    'Alpha Systems',
-    'Regional grid storage expands capacity',
-    96,
-    now,
+function buildDigestFixture(options: {
+  windowDays: number;
+  headline: string;
+  articleCount: number;
+  generatedAt?: number;
+}): WeeklyDigestResult {
+  const generatedAt = options.generatedAt ?? 1_700_000_000_000;
+  const allArticles = buildArticles(
+    options.articleCount,
+    `w${options.windowDays}`,
   );
-  const a2 = makeDigestArticle(
-    'art-2',
-    'feed-beta',
-    'Beta Policy',
-    'Regional grid storage expands capacity across states',
-    88,
-    now,
-  );
-  const a3 = makeDigestArticle(
-    'art-3',
-    'feed-gamma',
-    'Gamma Research',
-    'Compiler verification pass reduces latency',
-    82,
-    now,
-  );
-  const allArticles = overrides.allArticles ?? [a1, a2, a3];
-  const headline = overrides.headline ?? `Briefing for ${windowDays}d`;
-  const summary = overrides.summary ?? 'Calm synthesis across your feeds.';
   return {
-    totalArticles: overrides.totalArticles ?? allArticles.length,
-    totalFeeds: overrides.totalFeeds ?? 3,
+    ...createEmptyDigest(generatedAt),
+    headline: options.headline,
+    summary: `${options.headline} summary.`,
+    windowDays: options.windowDays,
+    generatedAt,
+    totalArticles: allArticles.length,
+    totalFeeds: 1,
     unreadArticles: allArticles.length,
-    savedArticles: 0,
-    windowStart: now - windowDays * 86_400_000,
-    windowEnd: now,
-    generatedAt: now,
-    cacheHit: false,
     aiEnabled: true,
     aiGenerated: true,
     synthesisStatus: 'ai',
-    windowDays,
-    headline,
-    summary,
-    takeaways: ['Grid storage deployment accelerated across two feeds.'],
-    themes: [
-      {
-        name: 'Grid Storage',
-        summary: '2 articles centered on Grid Storage.',
-        articles: [a1, a2],
-      },
-    ],
-    topStories: [
-      {
-        article: a1,
-        reason: 'Covered by two independent feeds.',
-        status: 'ongoing',
-        sourceCount: 2,
-        relatedArticleIds: ['art-1', 'art-2'],
-      },
-    ],
-    missedStories: [
-      {
-        article: a3,
-        reason: 'Unread technical deep dive.',
-        status: 'new',
-        sourceCount: 1,
-        relatedArticleIds: ['art-3'],
-      },
-    ],
     activeFeeds: [
-      { feedId: 'feed-alpha', title: 'Alpha Systems', count: 1 },
-      { feedId: 'feed-beta', title: 'Beta Policy', count: 1 },
-      { feedId: 'feed-gamma', title: 'Gamma Research', count: 1 },
+      { feedId: 'feed-1', title: 'Systems Weekly', count: allArticles.length },
     ],
     allArticles,
-    totalPages: 1,
-    limit: 60,
+    deduplicatedArticles: allArticles.length,
+    inclusionCounts: {
+      windowArticles: allArticles.length,
+      eligibleArticles: allArticles.length,
+      excludedArticles: 0,
+      excludedThumbsDown: 0,
+      excludedRejected: 0,
+      excludedHiddenUnread: 0,
+      visibleUnread: allArticles.length,
+      hiddenRead: 0,
+      read: 0,
+      unread: allArticles.length,
+      saved: 0,
+      duplicateArticles: 0,
+      deduplicatedArticles: allArticles.length,
+    },
     briefing: {
-      headline,
-      summary,
-      topSignal: [
-        {
-          article: a1,
-          reason: 'Covered by two independent feeds.',
-          status: 'ongoing',
-          sourceCount: 2,
-          relatedArticleIds: ['art-1', 'art-2'],
-        },
-      ],
-      worthYourTime: [
-        {
-          article: a3,
-          reason: 'Unread technical deep dive.',
-          status: 'new',
-          sourceCount: 1,
-          relatedArticleIds: ['art-3'],
-        },
-      ],
+      headline: options.headline,
+      summary: `${options.headline} summary.`,
+      topSignal: allArticles[0]
+        ? [
+            {
+              article: allArticles[0],
+              reason: 'Lead story.',
+              status: 'new',
+              sourceCount: 1,
+              relatedArticleIds: [allArticles[0].id],
+            },
+          ]
+        : [],
+      worthYourTime: [],
       whatChanged: [],
       uncertainty: [],
     },
-    inclusionCounts: {
-      ...EMPTY_DIGEST_INCLUSION_COUNTS,
-      windowArticles: allArticles.length,
-      eligibleArticles: allArticles.length,
-      visibleUnread: allArticles.length,
-      unread: allArticles.length,
-      duplicateArticles: 1,
-      deduplicatedArticles: 2,
-    },
-    history: [
-      {
-        generatedAt: now,
-        windowDays,
-        headline: `Briefing for ${windowDays}d`,
-        totalArticles: allArticles.length,
-        deduplicatedArticles: 2,
-        signature: `sig-${windowDays}`,
-      },
-    ],
-    deduplicatedArticles: 2,
-    ...overrides,
   };
 }
 
-describe('Calm Daily Briefing client controls and bounded offline behavior', () => {
+describe('/digest page pagination, window tracking, refresh coalescing, and offline fallback', () => {
   let tempDir = '';
   let bundlePath = '';
-  const memoryOfflineDb = createMemoryOfflineDb();
   const cleanupFns: Array<() => Promise<void> | void> = [];
 
   beforeAll(async () => {
     tempDir = mkdtempSync(join(tmpdir(), 'fmm-digest-page-test-'));
     bundlePath = join(tempDir, 'digest-page-bundle.mjs');
     const pagePath = resolve(process.cwd(), 'src/routes/digest/+page.svelte');
-    const offlineStorePath = resolve(process.cwd(), 'src/lib/offline/store.ts');
-    const offlineDbPath = resolve(process.cwd(), 'src/lib/offline/db.ts');
-
     const wrapperSource = `
       import { mount, unmount, flushSync } from 'svelte';
       import Page from ${JSON.stringify(pagePath)};
-      import { cacheDigest, getCachedDigests } from ${JSON.stringify(offlineStorePath)};
-      export { mount, unmount, flushSync, Page, cacheDigest, getCachedDigests };
+      export { mount, unmount, flushSync, Page };
     `;
 
     const result = await build({
@@ -565,100 +551,95 @@ describe('Calm Daily Briefing client controls and bounded offline behavior', () 
       conditions: ['browser', 'svelte'],
       plugins: [
         {
-          name: 'digest-page-stubs',
+          name: 'digest-page-mocks',
           setup(builder) {
             builder.onResolve({ filter: /^\$app\/state$/ }, () => ({
-              path: '$app/state',
-              namespace: 'app-stub',
+              path: 'virtual:app-state',
+              namespace: 'digest-test-mocks',
             }));
-            builder.onLoad(
-              { filter: /^\$app\/state$/, namespace: 'app-stub' },
-              () => ({
-                contents: `
-                  export const page = {
-                    url: new URL('http://localhost/digest'),
-                    data: { userId: 'reader' },
-                  };
-                `,
-                loader: 'ts',
-              }),
-            );
             builder.onResolve({ filter: /^\$app\/navigation$/ }, () => ({
-              path: '$app/navigation',
-              namespace: 'app-stub',
+              path: 'virtual:app-navigation',
+              namespace: 'digest-test-mocks',
             }));
-            builder.onLoad(
-              { filter: /^\$app\/navigation$/, namespace: 'app-stub' },
-              () => ({
-                contents: `
-                  export const goto = async () => {};
-                `,
-                loader: 'ts',
-              }),
-            );
-            builder.onLoad(
+            builder.onResolve(
               {
-                filter: new RegExp(
-                  `^${offlineDbPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`,
-                ),
+                filter:
+                  /^#lib\/(?:offline\/index\.ts|feeds\.ts|stores\/toast\.svelte\.ts)$/,
               },
-              () => ({
-                contents: `
-                  const getBridge = () => globalThis.__digestOfflineMemory;
-                  const keyFor = (record) => record?.key ?? record?.id ?? '';
-                  export const OFFLINE_STORE_NAMES = ['meta', 'articles', 'digests', 'outbox'];
-                  export const openOfflineDatabase = async () => null;
-                  export const normalizeOfflineScope = (scope) => String(scope || '').trim();
-                  export const scopedKey = (scope, id) => \`\${scope}\\u0000\${id}\`;
-                  export async function getAllRecords(name) {
-                    return [...(getBridge().stores.get(name)?.values() ?? [])];
-                  }
-                  export async function getMetaValue(key) {
-                    return getBridge().meta.get(key);
-                  }
-                  export async function putMetaValue(key, value) {
-                    getBridge().meta.set(key, value);
-                  }
-                  export async function clearOfflineStores() {
-                    getBridge().reset();
-                  }
-                  export async function putRecords(name, records) {
-                    const map = getBridge().stores.get(name);
-                    for (const record of records) map.set(keyFor(record), record);
-                  }
-                  export async function replaceRecords(name, records, removed) {
-                    const map = getBridge().stores.get(name);
-                    for (const key of removed) map.delete(key);
-                    for (const record of records) map.set(keyFor(record), record);
-                  }
-                  export async function settleOutboxReplay(updated, removedIds) {
-                    const map = getBridge().stores.get('outbox');
-                    for (const id of removedIds) map.delete(id);
-                    for (const mutation of updated) {
-                      if (map.has(mutation.id)) map.set(mutation.id, mutation);
-                    }
-                  }
-                `,
-                loader: 'js',
+              (args) => ({
+                path: args.path,
+                namespace: 'digest-test-mocks',
               }),
             );
-            builder.onLoad({ filter: /\.svelte\.(js|ts)$/ }, (args) => {
+            builder.onLoad(
+              { filter: /.*/, namespace: 'digest-test-mocks' },
+              (args) => {
+                if (args.path === 'virtual:app-state') {
+                  return {
+                    contents: `
+                      export const page = {
+                        data: { userId: 'user-digest-test' },
+                        get url() {
+                          return globalThis.__digestPageTestUrl ?? new URL('http://localhost/digest');
+                        },
+                      };
+                    `,
+                    loader: 'ts',
+                  };
+                }
+                if (args.path === 'virtual:app-navigation') {
+                  return {
+                    contents: `
+                      export const goto = async () => {};
+                      export const afterNavigate = () => {};
+                      export const invalidate = async () => {};
+                    `,
+                    loader: 'ts',
+                  };
+                }
+                if (args.path === '#lib/offline/index.ts') {
+                  return {
+                    contents: `
+                      export const cacheDigest = (...args) =>
+                        globalThis.__digestPageTestMocks.cacheDigest(...args);
+                      export const cacheArticles = (...args) =>
+                        globalThis.__digestPageTestMocks.cacheArticles(...args);
+                      export const getCachedDigests = (...args) =>
+                        globalThis.__digestPageTestMocks.getCachedDigests(...args);
+                      export const getCachedArticles = (...args) =>
+                        globalThis.__digestPageTestMocks.getCachedArticles(...args);
+                      export const applyMutationToCachedArticle = (...args) =>
+                        globalThis.__digestPageTestMocks.applyMutationToCachedArticle(...args);
+                      export const enqueueOfflineMutation = (...args) =>
+                        globalThis.__digestPageTestMocks.enqueueOfflineMutation(...args);
+                    `,
+                    loader: 'ts',
+                  };
+                }
+                if (args.path === '#lib/feeds.ts') {
+                  return {
+                    contents: `
+                      export const syncFeeds = (...args) =>
+                        globalThis.__digestPageTestMocks.syncFeeds(...args);
+                    `,
+                    loader: 'ts',
+                  };
+                }
+                return {
+                  contents: `
+                    export const addToast = (...args) =>
+                      globalThis.__digestPageTestMocks.addToast(...args);
+                  `,
+                  loader: 'ts',
+                };
+              },
+            );
+            builder.onLoad({ filter: /\.svelte$/ }, async (args) => {
               const source = readFileSync(args.path, 'utf8');
-              const stripped = args.path.endsWith('.ts')
-                ? transformSync(source, { loader: 'ts', format: 'esm' }).code
-                : source;
-              const compiled = compileModule(stripped, {
+              const preprocessed = await preprocess(source, vitePreprocess(), {
                 filename: args.path,
-                generate: 'client',
               });
-              return {
-                contents: compiled.js.code,
-                loader: 'js',
-              };
-            });
-            builder.onLoad({ filter: /\.svelte$/ }, (args) => {
-              const source = readFileSync(args.path, 'utf8');
-              const compiled = compile(source, {
+              const compiled = compile(preprocessed.code, {
                 filename: args.path,
                 generate: 'client',
                 css: 'injected',
@@ -676,20 +657,15 @@ describe('Calm Daily Briefing client controls and bounded offline behavior', () 
     writeFileSync(bundlePath, result.outputFiles[0].text, 'utf8');
   });
 
-  beforeEach(() => {
-    memoryOfflineDb.reset();
-    (
-      globalThis as unknown as { __digestOfflineMemory: MemoryOfflineDb }
-    ).__digestOfflineMemory = memoryOfflineDb;
-  });
-
   afterEach(async () => {
     while (cleanupFns.length > 0) {
       const fn = cleanupFns.pop();
       await fn?.();
     }
-    Reflect.deleteProperty(globalThis, '__digestOfflineMemory');
+    globalThis.__digestPageTestMocks = undefined;
+    globalThis.__digestPageTestUrl = undefined;
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   afterAll(() => {
@@ -698,515 +674,859 @@ describe('Calm Daily Briefing client controls and bounded offline behavior', () 
     }
   });
 
-  async function settle(mod: ClientBundleModule) {
-    await new Promise((r) => setTimeout(r, 25));
-    mod.flushSync();
-  }
-
   async function mountDigestPage(
-    fetchHandler: (url: URL) => Promise<Response>,
+    fetchImpl: (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => Promise<Response>,
+    mockOverrides: Partial<DigestPageTestMocks> = {},
+    mountOptions: { url?: string; props?: Record<string, unknown> } = {},
   ) {
     const dom = installLinkedomDom();
     cleanupFns.push(() => dom.restore());
-
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((input: RequestInfo | URL) => {
-        const parsed = new URL(String(input), 'http://localhost');
-        return fetchHandler(parsed);
-      }),
+    globalThis.__digestPageTestUrl = new URL(
+      mountOptions.url ?? 'http://localhost/digest',
     );
+
+    const mocks: DigestPageTestMocks = {
+      cacheDigest: vi.fn(async () => undefined),
+      cacheArticles: vi.fn(async () => undefined),
+      getCachedDigests: vi.fn(async () => []),
+      getCachedArticles: vi.fn(async () => []),
+      applyMutationToCachedArticle: vi.fn(async () => undefined),
+      enqueueOfflineMutation: vi.fn(async () => undefined),
+      syncFeeds: vi.fn(async () => undefined),
+      addToast: vi.fn(),
+      ...mockOverrides,
+    };
+    globalThis.__digestPageTestMocks = mocks;
+
+    const fetchMock = vi.fn(fetchImpl);
+    vi.stubGlobal('fetch', fetchMock);
 
     const mod = (await import(
       `${pathToFileURL(bundlePath).href}?t=${Date.now()}-${Math.random()}`
     )) as ClientBundleModule;
 
-    const instance = mod.mount(mod.Page, { target: dom.target });
-    cleanupFns.push(() => mod.unmount(instance));
+    const instance = mod.mount(mod.Page, {
+      target: dom.target,
+      ...(mountOptions.props ? { props: mountOptions.props } : {}),
+    });
+    let unmounted = false;
+    const unmountPage = async () => {
+      if (unmounted) return;
+      unmounted = true;
+      await mod.unmount(instance);
+    };
+    cleanupFns.push(unmountPage);
     mod.flushSync();
 
     return {
       ...dom,
       mod,
+      instance,
+      unmountPage,
+      mocks,
+      fetchMock,
     };
   }
 
-  it('displays "Past 7 days" immediately on mount, supports custom windows and interactive history, and omits zero-story history entries', async () => {
-    let resolveInitial!: (res: Response) => void;
-    const requestedUrls: string[] = [];
+  it('paginates included stories, preserves same-window refresh flights, resets pagination on refresh, and caches updated briefings', async () => {
+    let refreshResolvers: Array<(res: Response) => void> = [];
+    const refreshSignals: AbortSignal[] = [];
 
-    const { target, mod, Event } = await mountDigestPage((url) => {
-      requestedUrls.push(url.search);
-      const days = Number(url.searchParams.get('days') || '7');
-      if (requestedUrls.length === 1) {
-        return new Promise<Response>((res) => {
-          resolveInitial = res;
+    const initialDigest = buildDigestFixture({
+      windowDays: 7,
+      headline: 'Initial 7-day briefing',
+      articleCount: 75,
+      generatedAt: 1_700_000_001_000,
+    });
+    const refreshedDigest = buildDigestFixture({
+      windowDays: 7,
+      headline: 'Refreshed 7-day briefing',
+      articleCount: 75,
+      generatedAt: 1_700_000_002_000,
+    });
+
+    const ctx = await mountDigestPage((input, init) => {
+      const url = String(input);
+      if (url.includes('refresh=1')) {
+        if (init?.signal) refreshSignals.push(init.signal);
+        return new Promise<Response>((resolve) => {
+          refreshResolvers.push(resolve);
         });
       }
-      return Promise.resolve(
-        Response.json(
-          makeBriefingFixture({
-            windowDays: days,
-            headline: `Custom ${days}-day briefing`,
-          }),
-        ),
+      return Promise.resolve(Response.json(initialDigest));
+    });
+
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Initial 7-day briefing',
       );
     });
 
-    // Immediately on mount (before /api/digest resolves), #briefing-window has a valid selectedIndex and shows "Past 7 days"
-    const select = target.querySelector(
-      '#briefing-window',
-    ) as HTMLSelectElement;
-    expect(select).not.toBeNull();
-    expect(select.selectedIndex).toBe(2);
-    expect(select.value).toBe('7');
-    expect(select.options[select.selectedIndex]?.textContent?.trim()).toBe(
-      'Past 7 days',
+    expect(ctx.mocks.cacheDigest).toHaveBeenCalledTimes(1);
+    expect(ctx.mocks.cacheDigest).toHaveBeenLastCalledWith(
+      'user-digest-test',
+      expect.objectContaining({
+        id: 'briefing-7',
+        generatedAt: 1_700_000_001_000,
+      }),
     );
 
-    resolveInitial(
-      Response.json(
-        makeBriefingFixture({
-          windowDays: 7,
-          history: [
-            {
-              generatedAt: 1_700_000_000_000,
-              windowDays: 7,
-              headline: 'Briefing for 7d',
-              totalArticles: 3,
-              deduplicatedArticles: 2,
-              signature: 'sig-7',
-            },
-            {
-              generatedAt: 1_699_990_000_000,
-              windowDays: 1,
-              headline: 'Empty 1d run',
-              totalArticles: 0,
-              deduplicatedArticles: 0,
-              signature: 'sig-0',
-            },
-            {
-              generatedAt: 1_699_980_000_000,
-              windowDays: 5,
-              headline: 'Custom five-day digest',
-              totalArticles: 9,
-              deduplicatedArticles: 7,
-              signature: 'sig-5',
-            },
-          ],
-        }),
-      ),
+    const browseButton = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.includes('Browse 75'));
+    expect(browseButton).toBeDefined();
+    browseButton?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+
+    expect(normalizedBodyText(ctx.document)).toContain(
+      'Showing 60 of 75 stories',
     );
-    await settle(mod);
+    const showMoreButton = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.includes('Show 15 more'));
+    expect(showMoreButton).toBeDefined();
+    showMoreButton?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
 
-    assertAllVisibleLabelsMatchAccessibleNames(target);
-    expect(select.selectedIndex).toBe(2);
-    expect(select.options[select.selectedIndex]?.textContent?.trim()).toBe(
-      'Past 7 days',
+    // All 75 included stories are now visible on page 2
+    expect(normalizedBodyText(ctx.document)).not.toContain(
+      'Showing 60 of 75 stories',
     );
+    expect(normalizedBodyText(ctx.document)).toContain('W7 Story 75');
 
-    // Zero-story history entry is excluded while non-empty entries render as interactive buttons
-    const historyButtons = [
-      ...target.querySelectorAll('button[data-history-window]'),
-    ];
-    expect(
-      historyButtons.map((btn) => btn.getAttribute('data-history-window')),
-    ).toEqual(['7', '5']);
-    expect(target.textContent).not.toContain('Empty 1d run');
-
-    // Clicking the custom 5-day history entry loads days=5 and injects "Past 5 days" into #briefing-window
-    const fiveDayHistoryBtn = target.querySelector(
-      'button[data-history-window="5"]',
-    ) as HTMLButtonElement;
-    fiveDayHistoryBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-    await settle(mod);
-
-    expect(requestedUrls).toEqual(['?days=7', '?days=5']);
-    expect(select.value).toBe('5');
-    expect(select.selectedIndex).toBe(2); // [1, 3, 5, 7, 14, 30]
-    expect(select.options[select.selectedIndex]?.textContent?.trim()).toBe(
-      'Past 5 days',
-    );
-    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
-      'Custom 5-day briefing',
-    );
-  });
-
-  it('syncs #briefing-window, renders cross-window offline banner, retains tail cluster siblings, reconciles offline counts, and selects newer heuristic caches', async () => {
-    const now = 1_700_000_000_000;
-    // Build a 75-story 7-day online briefing where art-70 (ranked #70, outside top 60!) is a clustered sibling of art-1,
-    // and feed-tail-empty only has stories ranked #65..#75 (except art-70 on feed-beta) so feed-tail-empty retains 0 stories offline.
-    const manyArticles: DigestArticle[] = Array.from({ length: 75 }, (_, i) => {
-      const idx = i + 1;
-      const feedId =
-        idx === 70 ? 'feed-beta' : idx > 60 ? 'feed-tail-empty' : 'feed-alpha';
-      const feedTitle =
-        feedId === 'feed-alpha'
-          ? 'Alpha Systems'
-          : feedId === 'feed-beta'
-            ? 'Beta Policy'
-            : 'Tail Only Weekly';
-      return makeDigestArticle(
-        `art-${idx}`,
-        feedId,
-        feedTitle,
-        `Story ${idx} headline`,
-        100 - idx,
-        now,
-      );
-    });
-
-    const onlineSevenDay = makeBriefingFixture({
-      windowDays: 7,
-      generatedAt: now,
-      totalArticles: 75,
-      totalFeeds: 3,
-      allArticles: manyArticles,
-      activeFeeds: [
-        { feedId: 'feed-alpha', title: 'Alpha Systems', count: 60 },
-        { feedId: 'feed-tail-empty', title: 'Tail Only Weekly', count: 14 },
-        { feedId: 'feed-beta', title: 'Beta Policy', count: 1 },
-      ],
-      topStories: [
-        {
-          article: manyArticles[0],
-          reason: 'Clustered across Alpha and Beta.',
-          status: 'ongoing',
-          sourceCount: 2,
-          relatedArticleIds: ['art-1', 'art-70'],
-        },
-      ],
-      briefing: {
-        headline: 'AI Seven Day Briefing',
-        summary: 'Online AI synthesis.',
-        topSignal: [
-          {
-            article: manyArticles[0],
-            reason: 'Clustered across Alpha and Beta.',
-            status: 'ongoing',
-            sourceCount: 2,
-            relatedArticleIds: ['art-1', 'art-70'],
-          },
-        ],
-        worthYourTime: [],
-        whatChanged: [],
-        uncertainty: [],
-      },
-    });
-
-    let isOffline = false;
-    let currentSevenDayPayload = onlineSevenDay;
-
-    const { target, mod, Event } = await mountDigestPage(async (url) => {
-      if (isOffline) {
-        throw new TypeError('Failed to fetch');
-      }
-      const days = Number(url.searchParams.get('days') || '7');
-      if (days === 7) {
-        return Response.json(currentSevenDayPayload);
-      }
-      return Response.json(makeBriefingFixture({ windowDays: days }));
-    });
-    await settle(mod);
-
-    // Online payload was not mutated by cacheDigest
-    expect(onlineSevenDay.allArticles).toHaveLength(75);
-    expect(onlineSevenDay.activeFeeds).toHaveLength(3);
-    expect(target.querySelector('[data-offline-banner]')).toBeNull();
-
-    // Go offline and request uncached 30-day window -> falls back to cached 7-day window!
-    isOffline = true;
-    const select = target.querySelector(
-      '#briefing-window',
-    ) as HTMLSelectElement;
-    select.value = '30';
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-    mod.flushSync();
-    await settle(mod);
-
-    // #briefing-window syncs back to "Past 7 days" and cross-window banner names both windows
-    expect(select.value).toBe('7');
-    expect(select.options[select.selectedIndex]?.textContent?.trim()).toBe(
-      'Past 7 days',
-    );
-    const offlineBanner = target.querySelector('[data-offline-banner]');
-    expect(offlineBanner).not.toBeNull();
-    expect(offlineBanner?.textContent).toContain('Past 30 days');
-    expect(offlineBanner?.textContent).toContain('Past 7 days');
-
-    // Retained offline stories = 60 top-ranked (art-1..art-60) + 1 tail sibling (art-70) = 61
-    const browseBtn = [
-      ...target.querySelectorAll(
-        'section[aria-labelledby="all-included"] button',
-      ),
-    ].find((btn) => btn.textContent?.includes('Browse')) as HTMLButtonElement;
-    expect(browseBtn?.textContent?.trim()).toBe('Browse 61');
-
-    // Zero-retained-story source ("Tail Only Weekly") is hidden; Alpha (60) + Beta (1) = 61
-    expect(target.textContent).not.toContain('Tail Only Weekly');
-    expect(
-      target.querySelector(
-        'button[aria-label="Alpha Systems, filter included stories by source (60 stories)"]',
-      ),
-    ).not.toBeNull();
-    expect(
-      target.querySelector(
-        'button[aria-label="Beta Policy, filter included stories by source (1 story)"]',
-      ),
-    ).not.toBeNull();
-
-    // Clicking the single cluster button offline shows BOTH art-1 and tail sibling art-70 in #all-included
-    const clusterButtons = target.querySelectorAll(
-      'article button[data-cluster-filter]',
-    );
-    expect(clusterButtons).toHaveLength(1);
-    (clusterButtons[0] as HTMLButtonElement).dispatchEvent(
-      new Event('click', { bubbles: true }),
-    );
-    mod.flushSync();
-
-    const includedSection = target.querySelector(
-      'section[aria-labelledby="all-included"]',
-    )!;
-    expect(includedSection.textContent).toContain('Story 1 headline');
-    expect(includedSection.textContent).toContain('Story 70 headline');
-    assertAllVisibleLabelsMatchAccessibleNames(target);
-
-    // Reconnect, disable AI, load fresh deterministic 7d briefing, then go offline again -> serves newer heuristic 7d briefing
-    isOffline = false;
-    currentSevenDayPayload = makeBriefingFixture({
-      windowDays: 7,
-      generatedAt: now + 50_000,
-      aiEnabled: false,
-      aiGenerated: false,
-      synthesisStatus: 'heuristic',
-      headline: 'Fresh Deterministic 7d',
-      briefing: {
-        headline: 'Fresh Deterministic 7d',
-        summary: 'Deterministic summary after disabling AI.',
-        topSignal: onlineSevenDay.briefing.topSignal,
-        worthYourTime: [],
-        whatChanged: [],
-        uncertainty: [],
-      },
-    });
-
-    const refreshBtn = target.querySelector(
+    // Clicking Refresh sets aria-disabled="true" (without native disabled) and blocks duplicate clicks while in-flight
+    const refreshButton = ctx.document.querySelector(
       'button[aria-label="Refresh briefing"]',
     ) as HTMLButtonElement;
-    refreshBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-    await settle(mod);
-    expect(target.querySelector('[data-offline-banner]')).toBeNull();
-    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
-      'Fresh Deterministic 7d',
+    expect(refreshButton).not.toBeNull();
+    refreshButton.focus();
+    refreshButton.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    expect(refreshButton.getAttribute('aria-disabled')).toBe('true');
+    expect(refreshButton.hasAttribute('disabled')).toBe(false);
+    expect(ctx.document.activeElement).toBe(refreshButton);
+    refreshButton.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+
+    expect(refreshSignals).toHaveLength(1);
+    expect(refreshSignals[0].aborted).toBe(false);
+
+    for (const resolveRefresh of refreshResolvers) {
+      resolveRefresh(Response.json(refreshedDigest));
+    }
+    refreshResolvers = [];
+
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Refreshed 7-day briefing',
+      );
+    });
+    ctx.mod.flushSync();
+    expect(ctx.document.activeElement).toBe(refreshButton);
+
+    // Included pagination resets back to page 1 (60 stories) and new briefing is cached
+    expect(normalizedBodyText(ctx.document)).toContain(
+      'Showing 60 of 75 stories',
     );
-
-    isOffline = true;
-    refreshBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-    await settle(mod);
-
-    expect(target.querySelector('[data-offline-banner]')).not.toBeNull();
-    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
-      'Fresh Deterministic 7d',
+    expect(ctx.mocks.cacheDigest).toHaveBeenCalledWith(
+      'user-digest-test',
+      expect.objectContaining({
+        id: 'briefing-7',
+        generatedAt: 1_700_000_002_000,
+      }),
     );
   });
 
-  it('renders one cluster button per card, preserves active filters on Hide list, dismisses chips individually, and clears incompatible filters on window change', async () => {
-    const sevenDay = makeBriefingFixture({ windowDays: 7 });
-    const onlyGamma = makeDigestArticle(
-      'art-gamma-only',
-      'feed-gamma',
-      'Gamma Research',
-      'Fresh day-one compiler note',
-      91,
+  it('aborts stale-window requests, ignores stale responses or other-window fallbacks, and restores matching-window offline caches on retry', async () => {
+    const initialSevenDay = buildDigestFixture({
+      windowDays: 7,
+      headline: 'Seven-day live briefing',
+      articleCount: 65,
+      generatedAt: 1_700_000_010_000,
+    });
+    const staleSevenDayRefresh = buildDigestFixture({
+      windowDays: 7,
+      headline: 'Stale seven-day refresh that must be ignored',
+      articleCount: 65,
+      generatedAt: 1_700_000_020_000,
+    });
+    const cachedSevenDayEntry = {
+      id: 'briefing-7-1700000010000',
+      generatedAt: 1_700_000_010_000,
+      payload: initialSevenDay,
+    };
+
+    let staleRefreshSignal: AbortSignal | undefined;
+    let unmountRefreshSignal: AbortSignal | undefined;
+    let resolveStaleSevenRefresh!: (res: Response) => void;
+    let rejectFirstThirtyLoad!: (err: Error) => void;
+    let thirtyAttempt = 0;
+
+    const getCachedDigests = vi.fn(async () => [cachedSevenDayEntry]);
+
+    const ctx = await mountDigestPage(
+      (input, init) => {
+        const url = String(input);
+        if (url.includes('days=7') && url.includes('refresh=1')) {
+          staleRefreshSignal = init?.signal ?? undefined;
+          return new Promise<Response>((resolve) => {
+            resolveStaleSevenRefresh = resolve;
+          });
+        }
+        if (url.includes('days=30')) {
+          thirtyAttempt += 1;
+          if (thirtyAttempt === 1) {
+            return new Promise<Response>((_resolve, reject) => {
+              rejectFirstThirtyLoad = reject;
+            });
+          }
+          if (thirtyAttempt === 2) {
+            // Mismatched-window response (7d payload returned for a 30d request) must not change selectedDays
+            return Promise.resolve(Response.json(staleSevenDayRefresh));
+          }
+          if (thirtyAttempt === 3) {
+            return Promise.reject(new Error('Offline during 30-day retry'));
+          }
+          unmountRefreshSignal = init?.signal ?? undefined;
+          return new Promise<Response>(() => {});
+        }
+        return Promise.resolve(Response.json(initialSevenDay));
+      },
+      { getCachedDigests },
     );
-    const oneDay = makeBriefingFixture({
-      windowDays: 1,
-      allArticles: [onlyGamma],
+
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Seven-day live briefing',
+      );
+    });
+
+    // Expand included stories pagination to page 2 on the 7-day window
+    const browseSevenButton = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.includes('Browse 65'));
+    browseSevenButton?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    const showMoreSevenButton = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.includes('Show 5 more'));
+    showMoreSevenButton?.dispatchEvent(
+      new ctx.Event('click', { bubbles: true }),
+    );
+    ctx.mod.flushSync();
+    expect(normalizedBodyText(ctx.document)).toContain('W7 Story 65');
+
+    // Start an in-flight 7-day refresh, then immediately switch window to 30 days
+    const refreshButton = ctx.document.querySelector(
+      'button[aria-label="Refresh briefing"]',
+    ) as HTMLButtonElement;
+    refreshButton.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    expect(staleRefreshSignal?.aborted).toBe(false);
+
+    selectWindowOption(ctx.document, ctx.Event, 'Past 30 days');
+    ctx.mod.flushSync();
+
+    // Switching windows aborts the stale 7-day request immediately
+    expect(staleRefreshSignal?.aborted).toBe(true);
+
+    // Even if the stale 7-day fetch resolves anyway, it must NOT overwrite selectedDays or headline
+    resolveStaleSevenRefresh(Response.json(staleSevenDayRefresh));
+    await Promise.resolve();
+    await Promise.resolve();
+    ctx.mod.flushSync();
+
+    expect(getSelectedWindowLabel(ctx.document)).toBe('Past 30 days');
+    expect(normalizedBodyText(ctx.document)).not.toContain(
+      'Stale seven-day refresh that must be ignored',
+    );
+
+    // Now fail the 30-day fetch when NO offline cache is available yet:
+    // must keep selectedDays at 30 and show Briefing unavailable
+    getCachedDigests.mockResolvedValueOnce([]);
+    rejectFirstThirtyLoad(new Error('Network offline for 30-day window'));
+
+    await vi.waitFor(() => {
+      expect(normalizedBodyText(ctx.document)).toContain(
+        'Briefing unavailable',
+      );
+    });
+    ctx.mod.flushSync();
+
+    expect(getSelectedWindowLabel(ctx.document)).toBe('Past 30 days');
+    expect(ctx.document.querySelector('[role="alert"]')?.textContent).toBe(
+      'Network offline for 30-day window',
+    );
+
+    // Attempt 2: even if a response resolves with windowDays=7 on a 30-day retry, selectedDays stays 30
+    const firstRetryButton = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Retry');
+    firstRetryButton?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('[role="alert"]')?.textContent).toBe(
+        'Failed to load the briefing for the selected window.',
+      );
+    });
+    ctx.mod.flushSync();
+    expect(getSelectedWindowLabel(ctx.document)).toBe('Past 30 days');
+
+    // Seed a matching 30-day legacy cached briefing (missing inclusionCounts) and click Retry
+    const legacyThirtyDayPayload = {
+      ...buildDigestFixture({
+        windowDays: 30,
+        headline: 'Recovered 30-day offline briefing',
+        articleCount: 65,
+        generatedAt: 1_700_000_030_000,
+      }),
+      briefing: undefined,
+      inclusionCounts: undefined,
+    };
+    getCachedDigests.mockResolvedValueOnce([
+      cachedSevenDayEntry,
+      {
+        id: 'briefing-30-1700000030000',
+        generatedAt: 1_700_000_030_000,
+        payload: legacyThirtyDayPayload as unknown as WeeklyDigestResult,
+      },
+    ]);
+
+    const retryButton = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Retry');
+    expect(retryButton).toBeDefined();
+    retryButton?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Recovered 30-day offline briefing',
+      );
+    });
+    ctx.mod.flushSync();
+
+    expect(getSelectedWindowLabel(ctx.document)).toBe('Past 30 days');
+    // Included-story pagination was reset to page 1 (60 of 65 stories) across window switch + offline fallback
+    expect(normalizedBodyText(ctx.document)).toContain(
+      'Showing 60 of 65 stories',
+    );
+    expect(normalizedBodyText(ctx.document)).not.toContain('W30 Story 65');
+
+    // Start an in-flight 30-day refresh and verify unmounting /digest aborts it immediately
+    const postRecoveryRefreshButton = ctx.document.querySelector(
+      'button[aria-label="Refresh briefing"]',
+    ) as HTMLButtonElement;
+    postRecoveryRefreshButton.dispatchEvent(
+      new ctx.Event('click', { bubbles: true }),
+    );
+    ctx.mod.flushSync();
+    expect(unmountRefreshSignal?.aborted).toBe(false);
+
+    await ctx.unmountPage();
+    expect(unmountRefreshSignal?.aborted).toBe(true);
+  });
+
+  it('renders an explicit unavailable state for unknown or expired ?signature= without falling through to live generation until Return to live briefing is clicked', async () => {
+    const liveDigest = buildDigestFixture({
+      windowDays: 7,
+      headline: 'Live 7-day briefing',
+      articleCount: 5,
+      generatedAt: 1_700_000_050_000,
+    });
+
+    const ctx = await mountDigestPage(
+      async (input) => {
+        const url = String(input);
+        if (url.includes('signature=')) {
+          return new Response(
+            JSON.stringify({
+              error: 'Saved briefing snapshot is no longer available.',
+            }),
+            { status: 404, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify(liveDigest), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+      {},
+      {
+        url: 'http://localhost/digest?signature=expired-sig-99',
+        props: {
+          data: {
+            snapshotUnavailable: true,
+            unavailableSignature: 'expired-sig-99',
+            unavailableError: 'Saved briefing snapshot is no longer available.',
+          },
+        },
+      },
+    );
+
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('[role="alert"]')?.textContent).toBe(
+        'Saved briefing snapshot is no longer available.',
+      );
+    });
+    expect(ctx.fetchMock).not.toHaveBeenCalled();
+
+    const returnBtn = Array.from(ctx.document.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Return to live briefing',
+    );
+    expect(returnBtn).toBeDefined();
+    returnBtn?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Live 7-day briefing',
+      );
+    });
+    expect(ctx.fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(ctx.fetchMock.mock.calls[0]?.[0])).toBe('/api/digest?days=7');
+  });
+
+  it('preselects Past 7 days on initial mount, shows cross-window offline provenance banner, reconciles bounded source counts and single cluster pills, preserves filters on Hide list, and revalidates filters across windows', async () => {
+    let resolveInitialFetch!: (res: Response) => void;
+    const sevenDayBounded = {
+      ...buildDigestFixture({
+        windowDays: 7,
+        headline: 'Bounded 7-day offline briefing',
+        articleCount: 4,
+        generatedAt: 1_700_000_100_000,
+      }),
+      totalArticles: 90,
+      totalFeeds: 3,
       activeFeeds: [
-        { feedId: 'feed-gamma', title: 'Gamma Research', count: 1 },
+        { feedId: 'feed-1', title: 'Systems Weekly', count: 60 },
+        { feedId: 'feed-2', title: 'Kernel Dispatch', count: 29 },
+        { feedId: 'feed-empty', title: 'Dropped Tail Feed', count: 1 },
       ],
-      topStories: [
+      allArticles: [
         {
-          article: onlyGamma,
-          reason: 'Today only.',
-          status: 'new',
-          sourceCount: 1,
-          relatedArticleIds: ['art-gamma-only'],
+          id: 'lead-1',
+          feed_id: 'feed-1',
+          feed_title: 'Systems Weekly',
+          url: 'https://example.com/lead-1',
+          title: 'Clustered Lead Story',
+          published_at: 1_700_000_100_000,
+          fetched_at: 1_700_000_100_000,
+          read: 0,
+          saved: 0,
+          hidden: 0,
+        },
+        {
+          id: 'tail-sibling-88',
+          feed_id: 'feed-2',
+          feed_title: 'Kernel Dispatch',
+          url: 'https://example.com/tail-88',
+          title: 'Retained Tail Cluster Sibling',
+          published_at: 1_700_000_090_000,
+          fetched_at: 1_700_000_090_000,
+          read: 0,
+          saved: 0,
+          hidden: 0,
         },
       ],
       briefing: {
-        headline: 'One Day Briefing',
-        summary: 'Single feed window.',
+        headline: 'Bounded 7-day offline briefing',
+        summary: 'Bounded offline summary.',
         topSignal: [
           {
-            article: onlyGamma,
-            reason: 'Today only.',
-            status: 'new',
-            sourceCount: 1,
-            relatedArticleIds: ['art-gamma-only'],
+            article: {
+              id: 'lead-1',
+              feed_id: 'feed-1',
+              feed_title: 'Systems Weekly',
+              url: 'https://example.com/lead-1',
+              title: 'Clustered Lead Story',
+              published_at: 1_700_000_100_000,
+              fetched_at: 1_700_000_100_000,
+              read: 0,
+              saved: 0,
+              hidden: 0,
+            },
+            reason: 'Covered across two feeds.',
+            status: 'ongoing' as const,
+            sourceCount: 2,
+            relatedArticleIds: ['lead-1', 'tail-sibling-88'],
           },
         ],
         worthYourTime: [],
         whatChanged: [],
         uncertainty: [],
       },
+      history: [
+        {
+          generatedAt: 1_700_000_050_000,
+          windowDays: 1,
+          totalArticles: 0,
+          headline: 'Empty 1-day run that must stay hidden',
+          aiGenerated: false,
+          signature: 'sig-empty',
+        },
+        {
+          generatedAt: 1_700_000_060_000,
+          windowDays: 14,
+          totalArticles: 12,
+          headline: 'Saved 14-day snapshot',
+          aiGenerated: true,
+          signature: 'sig-14',
+        },
+      ],
+    };
+
+    const fourteenDayLive = buildDigestFixture({
+      windowDays: 14,
+      headline: 'Live 14-day briefing',
+      articleCount: 3,
+      generatedAt: 1_700_000_200_000,
     });
 
-    const { target, mod, Event } = await mountDigestPage(async (url) => {
-      const days = Number(url.searchParams.get('days') || '7');
-      return Response.json(days === 1 ? oneDay : sevenDay);
-    });
-    await settle(mod);
+    const getCachedDigests = vi.fn(async () => [
+      {
+        id: 'briefing-7',
+        generatedAt: 1_700_000_100_000,
+        payload: sevenDayBounded,
+      },
+    ]);
 
-    // 1. Multi-source story card renders exactly ONE cluster button (no duplicate "+1 related" button)
-    const firstCard = target.querySelector(
-      'section[aria-labelledby="start-here"] article',
-    )!;
-    expect(firstCard.querySelectorAll('[data-cluster-filter]')).toHaveLength(1);
-    expect(firstCard.textContent).toContain('2 sources');
-    expect(firstCard.textContent).not.toContain('+1 related');
-
-    // Activate cluster filter + search query filter
-    const clusterBtn = firstCard.querySelector(
-      '[data-cluster-filter]',
-    ) as HTMLButtonElement;
-    clusterBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-
-    const searchInput = target.querySelector(
-      '#all-included-search',
-    ) as HTMLInputElement;
-    searchInput.value = 'Beta';
-    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
-    mod.flushSync();
-
-    assertAllVisibleLabelsMatchAccessibleNames(target);
-    expect(target.querySelector('[data-filter-chip="cluster"]')).not.toBeNull();
-    expect(target.querySelector('[data-filter-chip="query"]')).not.toBeNull();
-
-    const includedSection = target.querySelector(
-      'section[aria-labelledby="all-included"]',
-    )!;
-    expect(includedSection.querySelectorAll('article')).toHaveLength(1);
-
-    // 2. Clicking "Hide list" collapses the article list while preserving active cluster + query filters!
-    const toggleListBtn = [...includedSection.querySelectorAll('button')].find(
-      (btn) => btn.textContent?.trim() === 'Hide list',
-    ) as HTMLButtonElement;
-    expect(toggleListBtn).not.toBeNull();
-    toggleListBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-
-    expect(includedSection.querySelectorAll('article')).toHaveLength(0);
-    expect(target.querySelector('[data-filter-chip="cluster"]')).not.toBeNull();
-    expect(target.querySelector('[data-filter-chip="query"]')).not.toBeNull();
-    expect(searchInput.value).toBe('Beta');
-
-    // Re-expanding restores the filtered list with both filters intact
-    toggleListBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-    expect(includedSection.querySelectorAll('article')).toHaveLength(1);
-
-    // 3. Individual chip dismissal: dismiss Filter: chip first -> Cluster: chip stays active (2 clustered articles shown)
-    (
-      target.querySelector('[data-filter-chip="query"]') as HTMLButtonElement
-    ).dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-    expect(target.querySelector('[data-filter-chip="query"]')).toBeNull();
-    expect(searchInput.value).toBe('');
-    expect(target.querySelector('[data-filter-chip="cluster"]')).not.toBeNull();
-    expect(includedSection.querySelectorAll('article')).toHaveLength(2);
-
-    // Dismiss Cluster: chip individually -> all 3 articles shown
-    (
-      target.querySelector('[data-filter-chip="cluster"]') as HTMLButtonElement
-    ).dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-    expect(target.querySelector('[data-filter-chip="cluster"]')).toBeNull();
-    expect(includedSection.querySelectorAll('article')).toHaveLength(3);
-
-    // 4. Individual Source: chip dismissal + Hide list preserving active Source: filter + Clear all
-    const alphaSourceBtn = target.querySelector(
-      'button[aria-label^="Alpha Systems, filter included stories"]',
-    ) as HTMLButtonElement;
-    alphaSourceBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-    expect(target.querySelector('[data-filter-chip="source"]')).not.toBeNull();
-    expect(includedSection.querySelectorAll('article')).toHaveLength(1);
-
-    // Collapsing Hide list preserves Source: filter as well
-    toggleListBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-    expect(includedSection.querySelectorAll('article')).toHaveLength(0);
-    expect(target.querySelector('[data-filter-chip="source"]')).not.toBeNull();
-    toggleListBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-    expect(includedSection.querySelectorAll('article')).toHaveLength(1);
-
-    // Dismiss Source: chip individually
-    (
-      target.querySelector('[data-filter-chip="source"]') as HTMLButtonElement
-    ).dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-    expect(target.querySelector('[data-filter-chip="source"]')).toBeNull();
-    expect(includedSection.querySelectorAll('article')).toHaveLength(3);
-
-    // Clear all clears combined Source + Filter chips together
-    alphaSourceBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    searchInput.value = 'Alpha';
-    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
-    mod.flushSync();
-    expect(target.querySelector('[data-filter-chip="source"]')).not.toBeNull();
-    expect(target.querySelector('[data-filter-chip="query"]')).not.toBeNull();
-    (
-      target.querySelector('[data-clear-all-filters]') as HTMLButtonElement
-    ).dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-    expect(target.querySelector('[data-filter-chip="source"]')).toBeNull();
-    expect(target.querySelector('[data-filter-chip="query"]')).toBeNull();
-
-    // 5. Activate Source: Alpha Systems filter, then switch to 1-day window where Alpha Systems has 0 stories -> clears stale source filter!
-    alphaSourceBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-    expect(target.querySelector('[data-filter-chip="source"]')).not.toBeNull();
-
-    const select = target.querySelector(
-      '#briefing-window',
-    ) as HTMLSelectElement;
-    select.value = '1';
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-    mod.flushSync();
-    await settle(mod);
-
-    expect(select.value).toBe('1');
-    expect(target.querySelector('[data-filter-chip="source"]')).toBeNull();
-    expect(includedSection.querySelectorAll('article')).toHaveLength(1);
-    expect(includedSection.textContent).toContain(
-      'Fresh day-one compiler note',
+    const ctx = await mountDigestPage(
+      (input) => {
+        const url = String(input);
+        if (url.includes('days=30')) {
+          return Promise.reject(new Error('Offline on 30d'));
+        }
+        if (url.includes('days=14')) {
+          return Promise.resolve(Response.json(fourteenDayLive));
+        }
+        return new Promise<Response>((resolve) => {
+          resolveInitialFetch = resolve;
+        });
+      },
+      { getCachedDigests },
     );
 
-    // Switch back to 7d, activate Cluster: filter (art-1, art-2), then switch to 1d where neither art-1 nor art-2 exists -> clears stale cluster filter!
-    select.value = '7';
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-    mod.flushSync();
-    await settle(mod);
+    // #briefing-window is mounted immediately during initial loading with selectedIndex === 2 ("Past 7 days")
+    const initialSelect = ctx.document.querySelector(
+      '#briefing-window',
+    ) as HTMLSelectElement;
+    expect(initialSelect).not.toBeNull();
+    expect(initialSelect.selectedIndex).toBe(2);
+    expect(getSelectedWindowLabel(ctx.document)).toBe('Past 7 days');
 
-    const refreshedClusterBtn = target.querySelector(
-      'section[aria-labelledby="start-here"] article [data-cluster-filter]',
+    resolveInitialFetch(Response.json(sevenDayBounded));
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Bounded 7-day offline briefing',
+      );
+    });
+    ctx.mod.flushSync();
+
+    // 0-story history entry is hidden while valid 14-day snapshot is rendered
+    expect(normalizedBodyText(ctx.document)).not.toContain(
+      'Empty 1-day run that must stay hidden',
+    );
+    expect(normalizedBodyText(ctx.document)).toContain('Saved 14-day snapshot');
+
+    // Requesting 30-day window while offline falls back to cached 7-day window with explicit provenance banner
+    selectWindowOption(ctx.document, ctx.Event, 'Past 30 days');
+    await vi.waitFor(() => {
+      expect(
+        ctx.document.querySelector('[data-offline-banner]'),
+      ).not.toBeNull();
+    });
+    ctx.mod.flushSync();
+
+    const bannerText =
+      ctx.document
+        .querySelector('[data-offline-banner]')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim() ?? '';
+    expect(bannerText).toContain('Past 30 days');
+    expect(bannerText).toContain('Past 7 days');
+    expect(getSelectedWindowLabel(ctx.document)).toBe('Past 7 days');
+
+    // Bounded Sources panel omits 0-story feed-empty and reconciles counts to retained allArticles (2 feeds, 1 each)
+    expect(normalizedBodyText(ctx.document)).not.toContain('Dropped Tail Feed');
+    expect(normalizedBodyText(ctx.document)).toContain('Browse 2');
+
+    // Story card renders exactly 1 [data-cluster-filter] pill and clicking it reveals retained tail cluster sibling
+    const clusterPills = ctx.document.querySelectorAll('[data-cluster-filter]');
+    expect(clusterPills).toHaveLength(1);
+    clusterPills[0]?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    expect(normalizedBodyText(ctx.document)).toContain(
+      'Retained Tail Cluster Sibling',
+    );
+
+    // Filter by Kernel Dispatch source and type a search query, then click Hide list -> filters remain active
+    const kernelSourceBtn = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) =>
+      btn.getAttribute('aria-label')?.startsWith('Kernel Dispatch (1 stories'),
+    );
+    expect(kernelSourceBtn).toBeDefined();
+    kernelSourceBtn?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    const searchInput = ctx.document.querySelector(
+      '#all-included-search',
+    ) as HTMLInputElement;
+    searchInput.value = 'Sibling';
+    searchInput.dispatchEvent(new ctx.Event('input', { bubbles: true }));
+    ctx.mod.flushSync();
+
+    expect(
+      ctx.document.querySelector('[data-filter-chip="source"]'),
+    ).not.toBeNull();
+    expect(
+      ctx.document.querySelector('[data-filter-chip="query"]'),
+    ).not.toBeNull();
+
+    const hideListBtn = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Hide list');
+    expect(hideListBtn).toBeDefined();
+    hideListBtn?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+
+    // Chips remain mounted after Hide list so user can dismiss query chip individually or reopen list
+    const queryChip = ctx.document.querySelector('[data-filter-chip="query"]');
+    expect(queryChip).not.toBeNull();
+    queryChip?.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    expect(ctx.document.querySelector('[data-filter-chip="query"]')).toBeNull();
+    expect(
+      ctx.document.querySelector('[data-filter-chip="source"]'),
+    ).not.toBeNull();
+
+    // Switching to live 14-day window (which only has feed-1, not feed-2) revalidates and clears stale feed-2 filter
+    selectWindowOption(ctx.document, ctx.Event, 'Past 14 days');
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Live 14-day briefing',
+      );
+    });
+    ctx.mod.flushSync();
+    expect(
+      ctx.document.querySelector('[data-filter-chip="source"]'),
+    ).toBeNull();
+    expect(ctx.document.querySelector('[data-offline-banner]')).toBeNull();
+  });
+
+  it('preserves and restores keyboard focus across filter jumps, chip dismissals, Hide list, intermediate/final pagination, user tab-away, and Refresh/Retry error recovery', async () => {
+    const baseFixture = buildDigestFixture({
+      windowDays: 7,
+      headline: 'Focus Restoration Briefing',
+      articleCount: 135,
+      generatedAt: 1_700_000_300_000,
+    });
+    baseFixture.briefing.topSignal = [
+      {
+        article: baseFixture.allArticles[0]!,
+        reason: 'Clustered lead story.',
+        status: 'ongoing',
+        sourceCount: 2,
+        relatedArticleIds: [
+          baseFixture.allArticles[0]!.id,
+          baseFixture.allArticles[1]!.id,
+        ],
+      },
+    ];
+
+    let refreshCount = 0;
+    let resolveTabAwayRefresh!: (res: Response) => void;
+    let rejectFailingRefresh!: (err: Error) => void;
+    let rejectFailingRetry!: (err: Error) => void;
+    let resolveRecoveringRetry!: (res: Response) => void;
+
+    const ctx = await mountDigestPage((input) => {
+      const url = String(input);
+      if (url.includes('refresh=1')) {
+        refreshCount += 1;
+        if (refreshCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveTabAwayRefresh = resolve;
+          });
+        }
+        if (refreshCount === 2) {
+          return new Promise<Response>((_resolve, reject) => {
+            rejectFailingRefresh = reject;
+          });
+        }
+        if (refreshCount === 3) {
+          return new Promise<Response>((_resolve, reject) => {
+            rejectFailingRetry = reject;
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRecoveringRetry = resolve;
+        });
+      }
+      return Promise.resolve(Response.json(baseFixture));
+    });
+
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Focus Restoration Briefing',
+      );
+    });
+    ctx.mod.flushSync();
+
+    // 1. Source filter button and cluster pill jump focus to <h2 id="all-included" tabindex="-1">
+    const clusterPill = ctx.document.querySelector(
+      '[data-cluster-filter]',
     ) as HTMLButtonElement;
-    refreshedClusterBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
-    expect(target.querySelector('[data-filter-chip="cluster"]')).not.toBeNull();
+    expect(clusterPill).not.toBeNull();
+    clusterPill.focus();
+    clusterPill.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.id).toBe('all-included');
+    });
 
-    select.value = '1';
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-    mod.flushSync();
-    await settle(mod);
-    expect(target.querySelector('[data-filter-chip="cluster"]')).toBeNull();
-    expect(includedSection.querySelectorAll('article')).toHaveLength(1);
+    const sourceButton = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) =>
+      btn
+        .getAttribute('aria-label')
+        ?.startsWith('Systems Weekly (135 stories, filter included list)'),
+    ) as HTMLButtonElement;
+    expect(sourceButton).toBeDefined();
+    sourceButton.focus();
+    sourceButton.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.id).toBe('all-included');
+    });
+
+    // 2. Dismissing one of two chips focuses Clear all; dismissing last filter focuses #all-included-search; Hide list keeps focus on toggle
+    const searchInput = ctx.document.querySelector(
+      '#all-included-search',
+    ) as HTMLInputElement;
+    searchInput.value = 'Story';
+    searchInput.dispatchEvent(new ctx.Event('input', { bubbles: true }));
+    ctx.mod.flushSync();
+
+    const queryChip = ctx.document.querySelector(
+      '[data-filter-chip="query"]',
+    ) as HTMLButtonElement;
+    queryChip.focus();
+    queryChip.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(
+        ctx.document.activeElement?.hasAttribute('data-clear-all-filters'),
+      ).toBe(true);
+    });
+
+    const clearAllBtn = ctx.document.querySelector(
+      '[data-clear-all-filters]',
+    ) as HTMLButtonElement;
+    clearAllBtn.focus();
+    clearAllBtn.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.id).toBe('all-included-search');
+    });
+
+    const hideListBtn = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Hide list') as
+      HTMLButtonElement | undefined;
+    expect(hideListBtn).toBeDefined();
+    hideListBtn!.focus();
+    hideListBtn!.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    expect(ctx.document.activeElement).toBe(hideListBtn);
+    expect(hideListBtn!.textContent?.trim()).toBe('Browse 135');
+
+    // Reopen list and test PaginationControl intermediate (page 2 -> item 61) and final (page 3 -> item 121) focus restoration
+    hideListBtn!.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+
+    const firstShowMoreBtn = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) =>
+      btn.textContent?.includes('Show 60 more'),
+    ) as HTMLButtonElement;
+    expect(firstShowMoreBtn).toBeDefined();
+    firstShowMoreBtn.focus();
+    firstShowMoreBtn.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.id).toBe(
+        'digest-included-title-w7-article-61',
+      );
+    });
+
+    const finalShowMoreBtn = Array.from(
+      ctx.document.querySelectorAll('button'),
+    ).find((btn) =>
+      btn.textContent?.includes('Show 15 more'),
+    ) as HTMLButtonElement;
+    expect(finalShowMoreBtn).toBeDefined();
+    finalShowMoreBtn.focus();
+    finalShowMoreBtn.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.id).toBe(
+        'digest-included-title-w7-article-121',
+      );
+    });
+
+    // 3. User tabbing away during an in-flight Refresh must NOT have focus stolen back on completion
+    const refreshButton = ctx.document.querySelector(
+      'button[aria-label="Refresh briefing"]',
+    ) as HTMLButtonElement;
+    const windowSelect = ctx.document.querySelector(
+      '#briefing-window',
+    ) as HTMLSelectElement;
+    refreshButton.focus();
+    refreshButton.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    expect(ctx.document.activeElement).toBe(refreshButton);
+
+    windowSelect.focus();
+    expect(ctx.document.activeElement).toBe(windowSelect);
+    resolveTabAwayRefresh(Response.json(baseFixture));
+    await vi.waitFor(() => {
+      expect(refreshButton.getAttribute('aria-disabled')).toBe('false');
+    });
+    expect(ctx.document.activeElement).toBe(windowSelect);
+
+    // 4. Refresh failure moves focus to Retry; failing Retry keeps focus on Retry; recovering Retry restores focus to Refresh
+    refreshButton.focus();
+    refreshButton.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    rejectFailingRefresh(new Error('Simulated network failure'));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.textContent?.trim()).toBe('Retry');
+    });
+
+    const retryBtn1 = ctx.document.activeElement as HTMLButtonElement;
+    retryBtn1.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    expect(ctx.document.activeElement).toBe(refreshButton);
+
+    rejectFailingRetry(new Error('Still offline'));
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement?.textContent?.trim()).toBe('Retry');
+    });
+
+    const retryBtn2 = ctx.document.activeElement as HTMLButtonElement;
+    retryBtn2.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    ctx.mod.flushSync();
+    resolveRecoveringRetry(
+      Response.json({
+        ...baseFixture,
+        headline: 'Recovered Briefing Focus',
+        briefing: {
+          ...baseFixture.briefing,
+          headline: 'Recovered Briefing Focus',
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(ctx.document.querySelector('h1')?.textContent?.trim()).toBe(
+        'Recovered Briefing Focus',
+      );
+    });
+    await vi.waitFor(() => {
+      expect(ctx.document.activeElement).toBe(refreshButton);
+    });
   });
 });

@@ -1,18 +1,85 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
-import type { OfflineArticle } from '#lib/offline/types.ts';
+import type { WeeklyDigestResult } from '#lib/digest-types.ts';
+import {
+  DEFAULT_OFFLINE_LIMITS,
+  type OfflineArticle,
+  type OfflineDigest,
+} from '#lib/offline/types.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { getCachedOfflineDigests } from '#lib/server/digest.ts';
 import { rankingOrderExpression } from '#lib/server/ranking.ts';
 
-const SAVED_ARTICLE_LIMIT = 100;
-const UNREAD_ARTICLE_LIMIT = 150;
+const SAVED_ARTICLE_LIMIT = DEFAULT_OFFLINE_LIMITS.savedArticles;
+const UNREAD_ARTICLE_LIMIT = DEFAULT_OFFLINE_LIMITS.articles;
+const BRIEFING_READ_ARTICLE_LIMIT = 25;
+const BRIEFING_CANDIDATE_ID_LIMIT = 80;
 const MAX_BODY_CHARS = 30_000;
+
+function collectBriefingCandidateArticleIds(
+  digests: OfflineDigest[],
+): string[] {
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  const addId = (id: unknown) => {
+    if (typeof id !== 'string') return;
+    const trimmed = id.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    orderedIds.push(trimmed);
+  };
+
+  for (const digest of digests) {
+    if (
+      !digest.payload ||
+      typeof digest.payload !== 'object' ||
+      Array.isArray(digest.payload)
+    ) {
+      continue;
+    }
+    const payload = digest.payload as Partial<WeeklyDigestResult>;
+    const featuredStories = [
+      ...(payload.briefing?.topSignal ?? []),
+      ...(payload.briefing?.worthYourTime ?? []),
+      ...(payload.briefing?.whatChanged ?? []),
+      ...(payload.topStories ?? []),
+      ...(payload.missedStories ?? []),
+    ];
+    for (const story of featuredStories) {
+      addId(story?.article?.id);
+      if (orderedIds.length >= BRIEFING_CANDIDATE_ID_LIMIT) return orderedIds;
+    }
+    for (const theme of payload.themes ?? []) {
+      for (const article of (theme?.articles ?? []).slice(0, 3)) {
+        addId(article?.id);
+        if (orderedIds.length >= BRIEFING_CANDIDATE_ID_LIMIT) return orderedIds;
+      }
+    }
+  }
+
+  for (const digest of digests) {
+    if (
+      !digest.payload ||
+      typeof digest.payload !== 'object' ||
+      Array.isArray(digest.payload)
+    ) {
+      continue;
+    }
+    const payload = digest.payload as Partial<WeeklyDigestResult>;
+    for (const article of payload.allArticles ?? []) {
+      addId(article?.id);
+      if (orderedIds.length >= BRIEFING_CANDIDATE_ID_LIMIT) return orderedIds;
+    }
+  }
+
+  return orderedIds;
+}
 
 export const GET: RequestHandler = async ({ locals }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
 
   const db = getDb();
-  const columns = `a.id, a.feed_id, a.url, a.title, a.author,
+  const columns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
                    substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
                    a.image_url, a.published_at, a.fetched_at, a.read, a.saved,
@@ -32,43 +99,88 @@ export const GET: RequestHandler = async ({ locals }) => {
     )
     .all(MAX_BODY_CHARS, SAVED_ARTICLE_LIMIT) as OfflineArticle[];
 
+  const digests = getCachedOfflineDigests(DEFAULT_OFFLINE_LIMITS.digests);
+  const candidateBriefingIds = collectBriefingCandidateArticleIds(digests);
   const scoreExpr = rankingOrderExpression('a');
-  const articles = db
-    .prepare(
-      `WITH ranked_unread AS (
-         SELECT a.id,
-                (${scoreExpr}) AS rank_score,
-                ROW_NUMBER() OVER (
-                  PARTITION BY a.feed_id
-                  ORDER BY ${scoreExpr} DESC,
-                           COALESCE(a.published_at, a.fetched_at) DESC,
-                           a.id DESC
-                ) AS feed_rank
+
+  let briefingReadArticles: OfflineArticle[] = [];
+  if (candidateBriefingIds.length > 0) {
+    const placeholders = candidateBriefingIds.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT ${columns},
+                (${scoreExpr}) AS offline_rank_score
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
-         WHERE a.saved = 0 AND a.read = 0 AND f.enabled = 1
-           AND COALESCE(a.hidden, 0) = 0
-           AND COALESCE(a.rejected, 0) = 0
-           AND COALESCE(a.thumbs_down, 0) = 0
-           AND a.cleared_at IS NULL
-         ORDER BY rank_score - MIN((feed_rank - 1) * 2.5, 15) DESC,
-                  COALESCE(a.published_at, a.fetched_at) DESC,
-                  a.id DESC
-         LIMIT ?
-       )
-       SELECT ${columns},
-              (r.rank_score - MIN((r.feed_rank - 1) * 2.5, 15)) AS offline_rank_score
-       FROM ranked_unread r
-       JOIN articles a ON a.id = r.id
-       JOIN feeds f ON f.id = a.feed_id
-       ORDER BY offline_rank_score DESC,
-                COALESCE(a.published_at, a.fetched_at) DESC,
-                a.id DESC`,
-    )
-    .all(UNREAD_ARTICLE_LIMIT, MAX_BODY_CHARS) as OfflineArticle[];
+         WHERE a.id IN (${placeholders})
+           AND a.saved = 0
+           AND (
+             a.read = 1
+             OR COALESCE(a.hidden, 0) = 1
+             OR COALESCE(a.rejected, 0) = 1
+             OR COALESCE(a.thumbs_down, 0) = 1
+             OR f.enabled = 0
+             OR a.cleared_at IS NOT NULL
+           )`,
+      )
+      .all(MAX_BODY_CHARS, ...candidateBriefingIds) as OfflineArticle[];
+    const priorityMap = new Map(
+      candidateBriefingIds.map((id, idx) => [id, idx]),
+    );
+    briefingReadArticles = rows
+      .sort(
+        (left, right) =>
+          (priorityMap.get(left.id) ?? Number.MAX_SAFE_INTEGER) -
+          (priorityMap.get(right.id) ?? Number.MAX_SAFE_INTEGER),
+      )
+      .slice(0, BRIEFING_READ_ARTICLE_LIMIT);
+  }
+
+  const unreadLimit = Math.max(
+    0,
+    UNREAD_ARTICLE_LIMIT - briefingReadArticles.length,
+  );
+  const unreadArticles =
+    unreadLimit > 0
+      ? (db
+          .prepare(
+            `WITH ranked_unread AS (
+               SELECT a.id,
+                      (${scoreExpr}) AS rank_score,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY a.feed_id
+                        ORDER BY ${scoreExpr} DESC,
+                                 COALESCE(a.published_at, a.fetched_at) DESC,
+                                 a.id DESC
+                      ) AS feed_rank
+               FROM articles a
+               JOIN feeds f ON f.id = a.feed_id
+               WHERE a.saved = 0 AND a.read = 0 AND f.enabled = 1
+                 AND COALESCE(a.hidden, 0) = 0
+                 AND COALESCE(a.rejected, 0) = 0
+                 AND COALESCE(a.thumbs_down, 0) = 0
+                 AND a.cleared_at IS NULL
+               ORDER BY rank_score - MIN((feed_rank - 1) * 2.5, 15) DESC,
+                        COALESCE(a.published_at, a.fetched_at) DESC,
+                        a.id DESC
+               LIMIT ?
+             )
+             SELECT ${columns},
+                    (r.rank_score - MIN((r.feed_rank - 1) * 2.5, 15)) AS offline_rank_score
+             FROM ranked_unread r
+             JOIN articles a ON a.id = r.id
+             JOIN feeds f ON f.id = a.feed_id
+             ORDER BY offline_rank_score DESC,
+                      COALESCE(a.published_at, a.fetched_at) DESC,
+                      a.id DESC`,
+          )
+          .all(unreadLimit, MAX_BODY_CHARS) as OfflineArticle[])
+      : [];
+
+  const articles = [...unreadArticles, ...briefingReadArticles];
 
   return Response.json(
-    { articles, savedArticles },
+    { articles, savedArticles, digests },
     {
       headers: {
         'Cache-Control': 'private, no-store, max-age=0',

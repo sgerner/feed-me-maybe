@@ -10,6 +10,7 @@ import {
 } from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
+  advanceAiConfigRevision,
   decryptProviderCredentials,
   hasProviderCredentials,
   mergeProviderCredentials,
@@ -198,6 +199,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       db.prepare(
         "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
       ).run();
+      advanceAiConfigRevision(db);
     })();
     return Response.json({ success: true, cleared: true });
   }
@@ -417,6 +419,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     db.prepare(
       "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
     ).run();
+    advanceAiConfigRevision(db);
   })();
 
   enqueueAiBackfill({ limit: 25 });

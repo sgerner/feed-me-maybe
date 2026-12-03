@@ -1,4 +1,71 @@
+import crypto from 'node:crypto';
+import type { getDb } from '../db/index.ts';
 import { decrypt } from './crypto';
+
+export const AI_CONFIG_REVISION_SETTING = 'ai_config_revision';
+
+type SettingsStatementDb = Pick<ReturnType<typeof getDb>, 'prepare'>;
+
+export function parseAiConfigRevision(
+  value: string | null | undefined,
+): number {
+  const revision = Number(value || 0);
+  return Number.isSafeInteger(revision) && revision >= 0 ? revision : 0;
+}
+
+export function getAiConfigRevision(db: SettingsStatementDb): number {
+  const row = db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get(AI_CONFIG_REVISION_SETTING) as { value: string | null } | undefined;
+  return parseAiConfigRevision(row?.value);
+}
+
+export function advanceAiConfigRevision(
+  db: SettingsStatementDb,
+  now = Date.now(),
+): number {
+  db.prepare(
+    `INSERT INTO app_settings (key, value, updated_at)
+     VALUES (?, '1', ?)
+     ON CONFLICT(key) DO UPDATE SET
+       value = CAST(COALESCE(value, '0') AS INTEGER) + 1,
+       updated_at = excluded.updated_at`,
+  ).run(AI_CONFIG_REVISION_SETTING, now);
+  return getAiConfigRevision(db);
+}
+
+export function buildAiConfigRevisionToken(input: {
+  revision: number;
+  configId?: string | null;
+  providerId?: string | null;
+  modelId?: string | null;
+  customBaseUrl?: string | null;
+  updatedAt?: number | null;
+  apiKeyNonce?: string | null;
+  apiKeyEncrypted?: string | null;
+}): string {
+  const normalizedRevision =
+    Number.isSafeInteger(input.revision) && input.revision >= 0
+      ? input.revision
+      : 0;
+  const envelopeDigest = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        id: input.configId ?? '',
+        providerId: input.providerId ?? '',
+        modelId: input.modelId ?? '',
+        customBaseUrl: (input.customBaseUrl ?? '').trim().replace(/\/+$/, ''),
+        updatedAt: Number(input.updatedAt) || 0,
+        nonce: input.apiKeyNonce ?? '',
+        ciphertextLength: (input.apiKeyEncrypted ?? '').length,
+        ciphertextTag: (input.apiKeyEncrypted ?? '').slice(-32),
+      }),
+    )
+    .digest('hex')
+    .slice(0, 16);
+  return `rev-${normalizedRevision}-${envelopeDigest}`;
+}
 
 export const CREDENTIAL_KEY_PATTERN =
   /(?:API[_-]?KEY|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|(?:^|[_-])(?:TOKEN|PAT|KEY|SECRET))$/i;

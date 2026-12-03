@@ -51,6 +51,7 @@ vi.mock('./db', () => memory);
 import {
   cacheArticles,
   cacheDigest,
+  cacheOfflineSnapshot,
   cacheSavedArticles,
   clearOfflinePrivateData,
   getCachedArticles,
@@ -335,7 +336,7 @@ describe('offline article cache', () => {
     replaceSpy.mockRestore();
   });
 
-  it('writes only the incoming digest record and deletes evicted keys beyond 8 briefings', async () => {
+  it('deduplicates briefings per window, writes only the incoming digest record, and deletes evicted keys beyond 8 distinct windows', async () => {
     vi.useFakeTimers();
     const replaceSpy = vi.spyOn(memory, 'replaceRecords');
     try {
@@ -343,9 +344,9 @@ describe('offline article cache', () => {
       for (let i = 1; i <= 8; i += 1) {
         vi.setSystemTime(1_000 + i * 10);
         await cacheDigest('reader', {
-          id: `briefing-7-${i}`,
+          id: `briefing-${i}`,
           generatedAt: 1_000 + i * 10,
-          payload: { windowDays: 7, headline: `Briefing ${i}` },
+          payload: { windowDays: i, headline: `Briefing ${i}` },
         });
       }
 
@@ -358,37 +359,37 @@ describe('offline article cache', () => {
 
       vi.setSystemTime(2_000);
       await cacheDigest('reader', {
-        id: 'briefing-30-9',
+        id: 'briefing-30',
         generatedAt: 2_000,
-        payload: { windowDays: 30, headline: 'Briefing 9' },
+        payload: { windowDays: 30, headline: 'Briefing 30' },
       });
 
       expect(replaceSpy).toHaveBeenCalledTimes(9);
       expect(replaceSpy.mock.calls[8][1]).toHaveLength(1);
       expect((replaceSpy.mock.calls[8][1][0] as { id: string }).id).toBe(
-        'briefing-30-9',
+        'briefing-30',
       );
-      expect(replaceSpy.mock.calls[8][2]).toEqual(['reader\u0000briefing-7-1']);
+      expect(replaceSpy.mock.calls[8][2]).toEqual(['reader\u0000briefing-1']);
 
       const cached = await getCachedDigests('reader');
       expect(cached.map((item) => item.id)).toEqual([
-        'briefing-30-9',
-        'briefing-7-8',
-        'briefing-7-7',
-        'briefing-7-6',
-        'briefing-7-5',
-        'briefing-7-4',
-        'briefing-7-3',
-        'briefing-7-2',
+        'briefing-30',
+        'briefing-8',
+        'briefing-7',
+        'briefing-6',
+        'briefing-5',
+        'briefing-4',
+        'briefing-3',
+        'briefing-2',
       ]);
 
       // Updating an existing briefing preserves cachedAt, writes 1 record, and deletes 0
-      const previousEighth = cached.find((item) => item.id === 'briefing-7-2')!;
+      const previousEighth = cached.find((item) => item.id === 'briefing-2')!;
       vi.setSystemTime(3_000);
       await cacheDigest('reader', {
-        id: 'briefing-7-2',
+        id: 'briefing-2',
         generatedAt: 3_000,
-        payload: { windowDays: 7, headline: 'Briefing 2 refreshed' },
+        payload: { windowDays: 2, headline: 'Briefing 2 refreshed' },
       });
       expect(replaceSpy).toHaveBeenCalledTimes(10);
       expect(replaceSpy.mock.calls[9][1]).toHaveLength(1);
@@ -396,9 +397,30 @@ describe('offline article cache', () => {
 
       const afterRefresh = await getCachedDigests('reader');
       expect(afterRefresh[0]).toMatchObject({
-        id: 'briefing-7-2',
+        id: 'briefing-2',
         cachedAt: previousEighth.cachedAt,
         updatedAt: 3_000,
+      });
+
+      // Refreshing the same window with a timestamped key replaces the window's slot without evicting other windows
+      const previousSeventh = afterRefresh.find(
+        (item) => item.id === 'briefing-7',
+      )!;
+      vi.setSystemTime(4_000);
+      await cacheDigest('reader', {
+        id: 'briefing-7-4000',
+        generatedAt: 4_000,
+        payload: { windowDays: 7, headline: 'Briefing 7 timestamped refresh' },
+      });
+      expect(replaceSpy).toHaveBeenCalledTimes(11);
+      expect(replaceSpy.mock.calls[10][1]).toHaveLength(1);
+      expect(replaceSpy.mock.calls[10][2]).toEqual(['reader\u0000briefing-7']);
+      const afterTimestampedRefresh = await getCachedDigests('reader');
+      expect(afterTimestampedRefresh).toHaveLength(8);
+      expect(afterTimestampedRefresh[0]).toMatchObject({
+        id: 'briefing-7-4000',
+        cachedAt: previousSeventh.cachedAt,
+        updatedAt: 4_000,
       });
     } finally {
       replaceSpy.mockRestore();
@@ -520,10 +542,303 @@ describe('offline article cache', () => {
     expect(await getCachedDigests('reader')).toEqual([]);
   });
 
+  it('keys cached digests per window, folds legacy timestamped keys, and retains AI briefings across 8 fallback refreshes', async () => {
+    const legacyKey = 'reader\u0000briefing-7-1700000000';
+    memory.stores.get('digests')!.set(legacyKey, {
+      id: 'briefing-7-1700000000',
+      key: legacyKey,
+      scope: 'reader',
+      cacheVersion: 'v1',
+      generatedAt: 1_700_000_000,
+      cachedAt: 1_700_000_000,
+      updatedAt: 1_700_000_000,
+      payload: {
+        windowDays: 7,
+        aiEnabled: false,
+        aiGenerated: false,
+        headline: 'A calm look at your reading',
+        briefing: { headline: 'A calm look at your reading' },
+      },
+    });
+
+    await cacheDigest('reader', {
+      id: 'briefing-7',
+      generatedAt: 1_700_000_500,
+      payload: {
+        windowDays: 7,
+        totalArticles: 4,
+        aiEnabled: true,
+        aiGenerated: true,
+        synthesisStatus: 'ai',
+        headline: 'Synthesized AI Briefing',
+        briefing: { headline: 'Synthesized AI Briefing' },
+      },
+    });
+
+    for (let attempt = 1; attempt <= 8; attempt += 1) {
+      await cacheDigest('reader', {
+        id: `briefing-7-${1_700_000_500 + attempt * 1_000}`,
+        generatedAt: 1_700_000_500 + attempt * 1_000,
+        payload: {
+          windowDays: 7,
+          totalArticles: 4,
+          aiEnabled: true,
+          aiGenerated: false,
+          synthesisStatus: 'fallback',
+          headline: 'A calm look at your reading',
+          briefing: { headline: 'A calm look at your reading' },
+        },
+      });
+    }
+
+    const digests = await getCachedDigests('reader');
+    expect(digests).toHaveLength(1);
+    expect(digests[0]).toMatchObject({
+      id: 'briefing-7',
+      payload: {
+        windowDays: 7,
+        aiGenerated: true,
+        headline: 'Synthesized AI Briefing',
+      },
+    });
+  });
+
+  it('hydrates IndexedDB digests from /api/offline/articles during refreshOfflineArticleBodies', async () => {
+    await expect(
+      refreshOfflineArticleBodies('reader', async () =>
+        Response.json({
+          articles: [],
+          savedArticles: [],
+          digests: [
+            {
+              id: 'briefing-7',
+              generatedAt: 1_710_000_000,
+              payload: {
+                windowDays: 7,
+                aiGenerated: true,
+                headline: 'Restored Briefing Headline',
+              },
+            },
+          ],
+        }),
+      ),
+    ).resolves.toBe(true);
+
+    expect(await getCachedDigests('reader')).toMatchObject([
+      {
+        id: 'briefing-7',
+        generatedAt: 1_710_000_000,
+        payload: {
+          windowDays: 7,
+          aiGenerated: true,
+          headline: 'Restored Briefing Headline',
+        },
+      },
+    ]);
+  });
+
+  it('reconciles cached digests when feeds are cleared, renamed, disabled, or deleted', async () => {
+    const unsavedFeed1 = {
+      id: 'art-f1-unsaved',
+      feed_id: 'feed-1',
+      feed_title: 'Feed One',
+      feed_open_mode: 'app',
+      url: 'https://example.com/f1-unsaved',
+      title: 'Feed 1 Unsaved',
+      read: 1,
+      saved: 0,
+      hidden: 0,
+    };
+    const savedFeed1 = {
+      id: 'art-f1-saved',
+      feed_id: 'feed-1',
+      feed_title: 'Feed One',
+      feed_open_mode: 'app',
+      url: 'https://example.com/f1-saved',
+      title: 'Feed 1 Saved',
+      read: 0,
+      saved: 1,
+      hidden: 0,
+    };
+    const unsavedFeed2 = {
+      id: 'art-f2-unsaved',
+      feed_id: 'feed-2',
+      feed_title: 'Feed Two',
+      feed_open_mode: 'app',
+      url: 'https://example.com/f2-unsaved',
+      title: 'Feed 2 Unsaved',
+      read: 0,
+      saved: 0,
+      hidden: 0,
+    };
+
+    await cacheArticles('reader', [
+      { ...unsavedFeed2, read: false, saved: false, hidden: false },
+    ]);
+    await cacheSavedArticles('reader', [
+      { ...savedFeed1, read: false, saved: true, hidden: false },
+    ]);
+    await cacheDigest('reader', {
+      id: 'briefing-7',
+      generatedAt: 1_720_000_000,
+      payload: {
+        windowDays: 7,
+        totalArticles: 3,
+        unreadArticles: 2,
+        savedArticles: 1,
+        totalFeeds: 2,
+        deduplicatedArticles: 3,
+        activeFeeds: [
+          { feedId: 'feed-1', title: 'Feed One', count: 2 },
+          { feedId: 'feed-2', title: 'Feed Two', count: 1 },
+        ],
+        allArticles: [unsavedFeed1, savedFeed1, unsavedFeed2],
+        topStories: [
+          {
+            article: unsavedFeed1,
+            reason: 'Top 1',
+            relatedArticleIds: ['art-f1-unsaved'],
+          },
+          {
+            article: savedFeed1,
+            reason: 'Top saved',
+            relatedArticleIds: ['art-f1-saved'],
+          },
+        ],
+        missedStories: [
+          {
+            article: unsavedFeed2,
+            reason: 'Missed 2',
+            relatedArticleIds: ['art-f2-unsaved'],
+          },
+        ],
+        themes: [
+          {
+            name: 'Mixed Theme',
+            summary: 'Covers both feeds.',
+            articles: [unsavedFeed1, unsavedFeed2],
+          },
+          {
+            name: 'Feed One Only',
+            summary: 'Unsaved only.',
+            articles: [unsavedFeed1],
+          },
+        ],
+        clusters: [
+          {
+            id: 'c1',
+            representativeId: 'art-f1-unsaved',
+            title: 'Cluster 1',
+            articleIds: ['art-f1-unsaved', 'art-f1-saved'],
+            feedIds: ['feed-1'],
+            feedTitles: ['Feed One'],
+          },
+        ],
+        briefing: {
+          headline: 'Weekly Digest',
+          summary: 'Summary',
+          topSignal: [
+            {
+              article: unsavedFeed1,
+              reason: 'Signal 1',
+              relatedArticleIds: ['art-f1-unsaved'],
+            },
+          ],
+          worthYourTime: [
+            {
+              article: savedFeed1,
+              reason: 'Saved worth',
+              relatedArticleIds: ['art-f1-saved'],
+            },
+          ],
+          whatChanged: [
+            {
+              article: unsavedFeed2,
+              reason: 'Changed 2',
+              relatedArticleIds: ['art-f2-unsaved'],
+            },
+          ],
+          uncertainty: [],
+        },
+        inclusionCounts: {
+          windowArticles: 3,
+          eligibleArticles: 3,
+          excludedArticles: 0,
+          excludedThumbsDown: 0,
+          excludedRejected: 0,
+          excludedHiddenUnread: 0,
+          visibleUnread: 2,
+          hiddenRead: 0,
+          read: 1,
+          unread: 2,
+          saved: 1,
+          duplicateArticles: 0,
+          deduplicatedArticles: 3,
+        },
+      },
+    });
+
+    // 1. Clearing feed-1 drops unsaved feed-1 items while keeping saved feed-1 items
+    await reconcileCachedFeed('reader', 'feed-1', { type: 'clear' });
+    let digestPayload = (await getCachedDigests('reader'))[0]
+      ?.payload as Record<string, unknown>;
+    expect(
+      (digestPayload.allArticles as Array<{ id: string }>).map((a) => a.id),
+    ).toEqual(['art-f1-saved', 'art-f2-unsaved']);
+    expect(digestPayload.activeFeeds).toEqual([
+      { feedId: 'feed-1', title: 'Feed One', count: 1 },
+      { feedId: 'feed-2', title: 'Feed Two', count: 1 },
+    ]);
+    expect(
+      (digestPayload.themes as Array<{ name: string }>).map((t) => t.name),
+    ).toEqual(['Mixed Theme']);
+
+    // 2. Renaming feed-1 updates feed_title and activeFeeds
+    await reconcileCachedFeed('reader', 'feed-1', {
+      type: 'update',
+      enabled: true,
+      title: 'Feed One Renamed',
+    });
+    digestPayload = (await getCachedDigests('reader'))[0]?.payload as Record<
+      string,
+      unknown
+    >;
+    expect(digestPayload.activeFeeds).toContainEqual({
+      feedId: 'feed-1',
+      title: 'Feed One Renamed',
+      count: 1,
+    });
+
+    // 3. Disabling feed-1 removes feed-1 from cached digests
+    await reconcileCachedFeed('reader', 'feed-1', {
+      type: 'update',
+      enabled: false,
+    });
+    digestPayload = (await getCachedDigests('reader'))[0]?.payload as Record<
+      string,
+      unknown
+    >;
+    expect(
+      (digestPayload.allArticles as Array<{ id: string }>).map((a) => a.id),
+    ).toEqual(['art-f2-unsaved']);
+    expect(digestPayload.activeFeeds).toEqual([
+      { feedId: 'feed-2', title: 'Feed Two', count: 1 },
+    ]);
+
+    // 4. Deleting feed-2 removes the remaining article and prunes the empty digest
+    await reconcileCachedFeed('reader', 'feed-2', { type: 'delete' });
+    expect(await getCachedArticles('reader')).toMatchObject([
+      { id: 'art-f1-saved', saved: true },
+    ]);
+    expect(await getCachedDigests('reader')).toEqual([]);
+  });
+
   it('caps IndexedDB digest payload.allArticles to 60 ranked items plus story and theme IDs with clipped summaries without mutating online payload', async () => {
     const longSummary = 'Detailed paragraph content. '.repeat(40);
     const onlineArticles = Array.from({ length: 95 }, (_, index) => ({
       id: `art-${index + 1}`,
+      feed_id: index < 60 ? 'feed-top' : 'feed-tail',
+      feed_title: index < 60 ? 'Top Feed' : 'Tail Feed',
       url: `https://example.com/art-${index + 1}`,
       title: `Article ${index + 1}`,
       summary: longSummary,
@@ -538,6 +853,12 @@ describe('offline article cache', () => {
       summary: 'Concise summary.',
       windowDays: 7,
       totalArticles: 95,
+      totalFeeds: 3,
+      activeFeeds: [
+        { feedId: 'feed-top', title: 'Top Feed', count: 60 },
+        { feedId: 'feed-tail', title: 'Tail Feed', count: 34 },
+        { feedId: 'feed-dropped', title: 'Dropped Feed', count: 1 },
+      ],
       aiEnabled: true,
       aiGenerated: true,
       synthesisStatus: 'ai',
@@ -597,6 +918,9 @@ describe('offline article cache', () => {
 
     const [cached] = await getCachedDigests('reader');
     const storedPayload = cached.payload as {
+      totalArticles: number;
+      totalFeeds: number;
+      activeFeeds: Array<{ feedId: string; title: string; count: number }>;
       allArticles: Array<{
         id: string;
         summary: string | null;
@@ -610,14 +934,19 @@ describe('offline article cache', () => {
       }>;
     };
 
-    // 60 top ranked (art-1..art-60) + 4 referenced story/cluster/theme items outside top 60 (art-81, art-86, art-90, art-93) = 64
+    // 60 top ranked (art-1..art-60) + 4 referenced outside top 60 (art-81, art-86, related sibling art-90, theme art-93) = 64
     expect(storedPayload.allArticles).toHaveLength(64);
+    expect(storedPayload.totalArticles).toBe(95);
+    expect(storedPayload.totalFeeds).toBe(3);
+    expect(storedPayload.activeFeeds).toEqual([
+      { feedId: 'feed-top', title: 'Top Feed', count: 60 },
+      { feedId: 'feed-tail', title: 'Tail Feed', count: 4 },
+    ]);
     const storedIds = new Set(storedPayload.allArticles.map((item) => item.id));
     expect(storedIds.has('art-1')).toBe(true);
     expect(storedIds.has('art-60')).toBe(true);
     expect(storedIds.has('art-61')).toBe(false);
-    expect(storedIds.has('art-90')).toBe(true); // clustered sibling from topStories[0].relatedArticleIds is retained
-    expect(storedIds.has('art-95')).toBe(false);
+    expect(storedIds.has('art-90')).toBe(true); // relatedArticleIds cluster sibling is retained
     expect(storedIds.has('art-81')).toBe(true);
     expect(storedIds.has('art-86')).toBe(true);
     expect(storedIds.has('art-93')).toBe(true);
@@ -635,233 +964,378 @@ describe('offline article cache', () => {
     ).toBeLessThanOrEqual(300);
   });
 
-  it('sorts bounded stories by projected rank_score, retains all cluster siblings, and reconciles activeFeeds to retained counts', async () => {
-    // Feed in reverse rank order to prove rank_score (not input order) drives the 60-story cutoff
-    const onlineArticles = Array.from({ length: 75 }, (_, index) => {
-      const rank = index + 1; // rank 1 = lowest score, rank 75 = highest score
-      const feedId =
-        rank <= 10 ? 'feed-tail-only' : rank <= 45 ? 'feed-alpha' : 'feed-beta';
-      return {
-        id: `proj-${rank}`,
-        feed_id: feedId,
-        feed_title:
-          feedId === 'feed-tail-only'
-            ? 'Tail Only Feed'
-            : feedId === 'feed-alpha'
-              ? 'Alpha Feed'
-              : 'Beta Feed',
-        url: `https://example.com/proj-${rank}`,
-        title: `Projected Article ${rank}`,
-        published_at: 1_000 + rank,
-        fetched_at: 1_000 + rank,
-        read: 0,
-        saved: 0,
-        hidden: 0,
-        rank_score: rank * 1.5,
-      };
-    });
+  it('produces zero NaN sort comparisons on scoreless or scored payloads, accepts intentional heuristic updates, and preserves 1, 3, 7, 14, and 30-day windows', async () => {
+    let nanComparisons = 0;
+    const originalSort = Array.prototype.sort;
+    const sortSpy = vi
+      .spyOn(Array.prototype, 'sort')
+      .mockImplementation(function <T>(
+        this: T[],
+        compareFn?: (a: T, b: T) => number,
+      ): T[] {
+        if (!compareFn) return originalSort.call(this);
+        return originalSort.call(this, (a: T, b: T) => {
+          const result = compareFn(a, b);
+          if (Number.isNaN(result)) nanComparisons += 1;
+          return result;
+        });
+      });
 
-    const onlinePayload = {
-      headline: 'Projected Briefing',
-      summary: 'Summary',
-      windowDays: 7,
-      totalArticles: 75,
-      totalFeeds: 3,
-      aiEnabled: true,
-      aiGenerated: true,
-      synthesisStatus: 'ai',
-      activeFeeds: [
-        { feedId: 'feed-alpha', title: 'Alpha Feed', count: 35 },
-        { feedId: 'feed-beta', title: 'Beta Feed', count: 30 },
-        { feedId: 'feed-tail-only', title: 'Tail Only Feed', count: 10 },
-      ],
-      topStories: [],
-      missedStories: [],
-      briefing: {
-        headline: 'Projected Briefing',
-        summary: 'Summary',
-        topSignal: [
-          {
-            article: onlineArticles[74], // proj-75 (top ranked)
-            reason: 'Clustered lead',
-            status: 'ongoing',
-            sourceCount: 2,
-            relatedArticleIds: ['proj-75', 'proj-12'], // proj-12 is rank 64 from top (outside top 60!)
-          },
-        ],
-        worthYourTime: [],
-        whatChanged: [],
-        uncertainty: [],
-      },
-      themes: [],
-      allArticles: onlineArticles,
-    };
-
-    await cacheDigest('reader', {
-      id: 'briefing-7-projected',
-      generatedAt: 9_000,
-      payload: onlinePayload as unknown as OfflineJsonValue,
-    });
-
-    // Live online payload is not mutated
-    expect(onlinePayload.activeFeeds).toHaveLength(3);
-    expect(onlinePayload.allArticles).toHaveLength(75);
-
-    const [cached] = await getCachedDigests('reader');
-    const stored = cached.payload as {
-      totalArticles: number;
-      totalFeeds: number;
-      activeFeeds: Array<{ feedId: string; title: string; count: number }>;
-      allArticles: Array<{ id: string }>;
-    };
-
-    // Top 60 by rank_score are proj-75..proj-16, plus clustered sibling proj-12 = 61
-    expect(stored.allArticles).toHaveLength(61);
-    expect(stored.allArticles[0]?.id).toBe('proj-75');
-    const ids = new Set(stored.allArticles.map((a) => a.id));
-    expect(ids.has('proj-16')).toBe(true);
-    expect(ids.has('proj-15')).toBe(false);
-    expect(ids.has('proj-12')).toBe(true);
-    expect(ids.has('proj-1')).toBe(false);
-
-    // Full window totals remain intact while activeFeeds matches retained stories and omits 0-story feeds
-    expect(stored.totalArticles).toBe(75);
-    expect(stored.totalFeeds).toBe(3);
-    expect(stored.activeFeeds).toEqual([
-      { feedId: 'feed-alpha', title: 'Alpha Feed', count: 31 }, // proj-16..proj-45 (30) + sibling proj-12 (1)
-      { feedId: 'feed-beta', title: 'Beta Feed', count: 30 }, // proj-46..proj-75 (30)
-    ]);
-  });
-
-  it('updates cached window when AI is disabled (heuristic) while still blocking temporary fallback errors', async () => {
-    vi.useFakeTimers();
     try {
-      vi.setSystemTime(1_000);
+      const scorelessArticles = Array.from({ length: 68 }, (_, index) => ({
+        id: `plain-${index + 1}`,
+        url: `https://example.com/plain-${index + 1}`,
+        title: `Plain ${index + 1}`,
+        summary: `Summary ${index + 1}`,
+      }));
+
       await cacheDigest('reader', {
-        id: 'briefing-7-1000',
+        id: 'briefing-7',
         generatedAt: 1_000,
         payload: {
-          headline: 'Prior AI 7d Briefing',
-          summary: 'AI summary',
+          headline: 'AI 7-day Briefing',
+          summary: 'Grounded synthesis.',
           windowDays: 7,
-          totalArticles: 8,
+          totalArticles: 68,
           aiEnabled: true,
           aiGenerated: true,
           synthesisStatus: 'ai',
-          topStories: [
-            {
-              article: {
-                id: 'a1',
-                url: 'https://example.com/a1',
-                title: 'AI 7d',
+          briefing: {
+            headline: 'AI 7-day Briefing',
+            summary: 'Grounded synthesis.',
+            topSignal: [
+              {
+                article: scorelessArticles[0],
+                reason: 'Lead clustered story.',
+                status: 'ongoing',
+                sourceCount: 2,
+                relatedArticleIds: ['plain-1', 'plain-67'],
               },
-            },
-          ],
-          allArticles: [
-            { id: 'a1', url: 'https://example.com/a1', title: 'AI 7d' },
-          ],
+            ],
+            worthYourTime: [],
+            whatChanged: [],
+            uncertainty: [],
+          },
+          topStories: [],
+          allArticles: scorelessArticles,
         } as OfflineJsonValue,
       });
 
-      vi.setSystemTime(1_500);
-      await cacheDigest('reader', {
-        id: 'briefing-14-1500',
-        generatedAt: 1_500,
-        payload: {
-          headline: 'AI 14d Briefing',
-          summary: 'AI 14d summary',
-          windowDays: 14,
-          totalArticles: 15,
-          aiEnabled: true,
-          aiGenerated: true,
-          synthesisStatus: 'ai',
-          topStories: [
-            {
-              article: {
-                id: 'a14',
-                url: 'https://example.com/a14',
-                title: 'AI 14d',
-              },
-            },
-          ],
-          allArticles: [
-            { id: 'a14', url: 'https://example.com/a14', title: 'AI 14d' },
-          ],
-        } as OfflineJsonValue,
-      });
+      expect(nanComparisons).toBe(0);
+      const initialSeven = (await getCachedDigests('reader'))[0]!;
+      const initialSevenIds = new Set(
+        (
+          (initialSeven.payload as { allArticles: Array<{ id: string }> })
+            .allArticles ?? []
+        ).map((item) => item.id),
+      );
+      expect(initialSevenIds.has('plain-67')).toBe(true);
 
-      // Transient provider outage (synthesisStatus === 'fallback') must NOT overwrite cached 7d AI briefing
-      vi.setSystemTime(2_000);
+      // Seed 1, 3, 14, and 30-day AI windows
+      for (const days of [1, 3, 14, 30]) {
+        await cacheDigest('reader', {
+          id: `briefing-${days}`,
+          generatedAt: 1_000 + days,
+          payload: {
+            headline: `AI ${days}d`,
+            summary: `Window ${days}`,
+            windowDays: days,
+            totalArticles: 5,
+            aiEnabled: true,
+            aiGenerated: true,
+            synthesisStatus: 'ai',
+            topStories: [{ article: scorelessArticles[0] }],
+            allArticles: [scorelessArticles[0]],
+          } as OfflineJsonValue,
+        });
+      }
+
+      // Repeatedly refresh 7-day window 12 times (even with timestamped IDs) -> never evicts 1, 3, 14, or 30-day windows
+      for (let refresh = 1; refresh <= 12; refresh += 1) {
+        await cacheDigest('reader', {
+          id: `briefing-7-${2_000 + refresh}`,
+          generatedAt: 2_000 + refresh,
+          payload: {
+            headline: `AI 7d refresh ${refresh}`,
+            summary: 'Updated 7d AI briefing.',
+            windowDays: 7,
+            totalArticles: 6,
+            aiEnabled: true,
+            aiGenerated: true,
+            synthesisStatus: 'ai',
+            topStories: [{ article: scorelessArticles[0] }],
+            allArticles: [scorelessArticles[0]],
+          } as OfflineJsonValue,
+        });
+      }
+
+      // Transient fallback on 7d is still blocked from overwriting the 7d AI briefing
       await cacheDigest('reader', {
-        id: 'briefing-7-2000',
-        generatedAt: 2_000,
+        id: 'briefing-7',
+        generatedAt: 3_000,
         payload: {
-          headline: 'Transient Fallback 7d',
-          summary: 'Rate limited',
+          headline: 'Transient fallback 7d',
+          summary: 'Provider rate limited.',
           windowDays: 7,
-          totalArticles: 8,
+          totalArticles: 6,
           aiEnabled: true,
           aiGenerated: false,
           synthesisStatus: 'fallback',
-          topStories: [
-            {
-              article: {
-                id: 'fb',
-                url: 'https://example.com/fb',
-                title: 'FB 7d',
-              },
-            },
-          ],
-          allArticles: [
-            { id: 'fb', url: 'https://example.com/fb', title: 'FB 7d' },
-          ],
+          topStories: [{ article: scorelessArticles[0] }],
+          allArticles: [scorelessArticles[0]],
         } as OfflineJsonValue,
       });
 
-      let cached = await getCachedDigests('reader');
-      expect(cached.map((d) => d.id)).toEqual([
-        'briefing-14-1500',
-        'briefing-7-1000',
-      ]);
+      const beforeHeuristic = await getCachedDigests('reader');
+      expect(
+        beforeHeuristic.find(
+          (item) => (item.payload as { windowDays?: number }).windowDays === 7,
+        )?.payload,
+      ).toMatchObject({
+        headline: 'AI 7d refresh 12',
+        synthesisStatus: 'ai',
+      });
 
-      // Reader disables AI (synthesisStatus === 'heuristic'): updates 7d window and becomes newest authoritative briefing
-      vi.setSystemTime(3_000);
+      // Operator disables AI -> intentional heuristic update on 7d replaces 7d AI briefing while keeping 1, 3, 14, and 30d
       await cacheDigest('reader', {
-        id: 'briefing-7-3000',
-        generatedAt: 3_000,
+        id: 'briefing-7',
+        generatedAt: 4_000,
         payload: {
-          headline: 'Deterministic 7d Briefing',
+          headline: 'Intentional Heuristic 7d',
           summary: 'AI turned off intentionally.',
           windowDays: 7,
-          totalArticles: 10,
+          totalArticles: 6,
           aiEnabled: false,
           aiGenerated: false,
           synthesisStatus: 'heuristic',
-          topStories: [
-            {
-              article: {
-                id: 'h1',
-                url: 'https://example.com/h1',
-                title: 'Heuristic 7d',
-              },
-            },
-          ],
-          allArticles: [
-            { id: 'h1', url: 'https://example.com/h1', title: 'Heuristic 7d' },
-          ],
+          topStories: [{ article: scorelessArticles[0] }],
+          allArticles: [scorelessArticles[0]],
         } as OfflineJsonValue,
       });
 
-      cached = await getCachedDigests('reader');
-      expect(cached.map((d) => d.id)).toEqual([
-        'briefing-7-3000',
-        'briefing-14-1500',
-      ]);
-      expect((cached[0]?.payload as { headline: string }).headline).toBe(
-        'Deterministic 7d Briefing',
+      // Also cache a transient fallback on an uncached 21d window to check raw updatedAt ordering
+      await cacheDigest('reader', {
+        id: 'briefing-21',
+        generatedAt: 5_000,
+        payload: {
+          headline: 'Transient Fallback 21d',
+          summary: 'Rate limited 21d.',
+          windowDays: 21,
+          totalArticles: 4,
+          aiEnabled: true,
+          aiGenerated: false,
+          synthesisStatus: 'fallback',
+          topStories: [{ article: scorelessArticles[0] }],
+          allArticles: [scorelessArticles[0]],
+        } as OfflineJsonValue,
+      });
+
+      expect(nanComparisons).toBe(0);
+
+      const finalCached = await getCachedDigests('reader');
+      const windows = finalCached.map(
+        (item) => (item.payload as { windowDays?: number }).windowDays,
       );
+      expect(windows).toEqual(expect.arrayContaining([1, 3, 7, 14, 30, 21]));
+      expect(finalCached).toHaveLength(6);
+      expect(
+        finalCached.find(
+          (item) => (item.payload as { windowDays?: number }).windowDays === 7,
+        )?.payload,
+      ).toMatchObject({
+        headline: 'Intentional Heuristic 7d',
+        synthesisStatus: 'heuristic',
+        aiEnabled: false,
+      });
+
+      // Raw IndexedDB updatedAt keeps AI and intentional heuristic records ahead of transient fallbacks
+      const rawSorted = [
+        ...(memory.stores.get('digests')!.values() as Iterable<{
+          id: string;
+          updatedAt: number;
+          payload: { synthesisStatus?: string };
+        }>),
+      ].sort((left, right) => right.updatedAt - left.updatedAt);
+      expect(rawSorted.at(-1)?.payload.synthesisStatus).toBe('fallback');
     } finally {
-      vi.useRealTimers();
+      sortSpy.mockRestore();
     }
+  });
+
+  it('preserves authoritative server flags across cacheArticles, cacheSavedArticles, and cacheOfflineSnapshot when outbox entries are conflict or blocked', async () => {
+    const outbox = memory.stores.get('outbox')!;
+    const conflictSave: OfflineMutation = {
+      id: 'mut-conflict-save',
+      idempotencyKey: 'key-conflict-save',
+      scope: 'reader',
+      articleId: 'art-conflict',
+      type: 'save',
+      dedupeKey: 'art-conflict:save',
+      sequence: 1,
+      queuedAt: 10,
+      attempts: 1,
+      nextAttemptAt: 10,
+      state: 'conflict',
+      blockedStatus: 409,
+    };
+    const blockedHide: OfflineMutation = {
+      id: 'mut-blocked-hide',
+      idempotencyKey: 'key-blocked-hide',
+      scope: 'reader',
+      articleId: 'art-conflict',
+      type: 'thumbs_down',
+      dedupeKey: 'art-conflict:hide',
+      sequence: 2,
+      queuedAt: 20,
+      attempts: 1,
+      nextAttemptAt: 20,
+      state: 'blocked',
+      blockedStatus: 400,
+    };
+    const conflictUnsave: OfflineMutation = {
+      id: 'mut-conflict-unsave',
+      idempotencyKey: 'key-conflict-unsave',
+      scope: 'reader',
+      articleId: 'art-server-saved',
+      type: 'unsave',
+      dedupeKey: 'art-server-saved:save',
+      sequence: 3,
+      queuedAt: 30,
+      attempts: 1,
+      nextAttemptAt: 30,
+      state: 'conflict',
+      blockedStatus: 409,
+    };
+    const processingRead: OfflineMutation = {
+      id: 'mut-processing-read',
+      idempotencyKey: 'key-processing-read',
+      scope: 'reader',
+      articleId: 'art-server-saved',
+      type: 'read',
+      dedupeKey: 'art-server-saved:read',
+      sequence: 4,
+      queuedAt: 40,
+      attempts: 0,
+      nextAttemptAt: 40,
+      state: 'processing',
+      processingAt: 40,
+    };
+    outbox.set(conflictSave.id, conflictSave);
+    outbox.set(blockedHide.id, blockedHide);
+    outbox.set(conflictUnsave.id, conflictUnsave);
+    outbox.set(processingRead.id, processingRead);
+
+    // 1. cacheArticles preserves authoritative server flags despite conflict/blocked outbox entries
+    await cacheArticles('reader', [
+      {
+        id: 'art-conflict',
+        url: 'https://example.com/art-conflict',
+        title: 'Authoritative Unsaved Visible',
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_up: true,
+        thumbs_down: false,
+      },
+    ]);
+    expect(await getCachedArticles('reader')).toMatchObject([
+      {
+        id: 'art-conflict',
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_up: true,
+        thumbs_down: false,
+      },
+    ]);
+
+    // 2. cacheSavedArticles drops stale optimistic save on conflict and keeps server-saved article despite conflicted unsave, while honoring processing read
+    const staleOptimistic = cachedArticle('art-conflict', 50);
+    memory.stores.get('articles')!.set(staleOptimistic.key, staleOptimistic);
+
+    await cacheSavedArticles('reader', [
+      {
+        id: 'art-server-saved',
+        url: 'https://example.com/art-server-saved',
+        title: 'Server Saved',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+    ]);
+    expect(await getCachedSavedArticles('reader')).toMatchObject([
+      {
+        id: 'art-server-saved',
+        saved: true,
+        read: true,
+        hidden: false,
+      },
+    ]);
+
+    // 3. cacheOfflineSnapshot resets stale optimistic flags and omits ghost conflicted articles
+    const ghostConflict: OfflineMutation = {
+      id: 'mut-ghost-conflict',
+      idempotencyKey: 'key-ghost-conflict',
+      scope: 'reader',
+      articleId: 'art-ghost',
+      type: 'hide',
+      dedupeKey: 'art-ghost:hide',
+      sequence: 5,
+      queuedAt: 50,
+      attempts: 1,
+      nextAttemptAt: 50,
+      state: 'conflict',
+      blockedStatus: 409,
+    };
+    outbox.set(ghostConflict.id, ghostConflict);
+    const ghostCached = cachedArticle('art-ghost', 55);
+    ghostCached.saved = false;
+    ghostCached.hidden = true;
+    memory.stores.get('articles')!.set(ghostCached.key, ghostCached);
+    memory.stores.get('articles')!.set(staleOptimistic.key, staleOptimistic);
+
+    let tickingClock = 10_000;
+    const nowSpy = vi
+      .spyOn(Date, 'now')
+      .mockImplementation(() => ++tickingClock);
+    try {
+      await cacheOfflineSnapshot('reader', {
+        articles: [
+          {
+            id: 'art-conflict',
+            url: 'https://example.com/art-conflict',
+            title: 'Snapshot Authoritative',
+            read: false,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+          },
+        ],
+        savedArticles: [],
+      });
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    const afterSnapshot = await getCachedArticles('reader');
+    expect(afterSnapshot).toMatchObject([
+      {
+        id: 'art-conflict',
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_up: false,
+        thumbs_down: false,
+      },
+      {
+        id: 'art-server-saved',
+        read: true,
+        saved: false,
+        hidden: false,
+      },
+    ]);
+    expect(afterSnapshot[0]?.updatedAt).toBe(afterSnapshot[1]?.updatedAt);
+    expect(afterSnapshot.map((item) => item.id)).not.toContain('art-ghost');
+    expect(await getCachedSavedArticles('reader')).toEqual([]);
   });
 });

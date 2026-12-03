@@ -340,7 +340,7 @@ describe('archive fetching safety and challenge detection', () => {
     }
   });
 
-  it('aborts remaining mirrors on empty archive search page or two challenges while tolerating one challenge', async () => {
+  it('keeps probing peer mirrors after an empty preferred search and falls back to Jina when peers stall', async () => {
     vi.useFakeTimers();
     try {
       const challengeHtml =
@@ -350,10 +350,9 @@ describe('archive fetching safety and challenge detection', () => {
       const jinaSuccessBody =
         'Title: Jina Fallback Title\nMarkdown Content:\nParagraph one extracted cleanly through Jina reader fallback.\n\nParagraph two with additional verified article prose.';
 
-      // 1. Empty search page aborts remaining mirrors and proceeds to Jina
+      // 1. An empty preferred result does not cancel peers. Stalled peers reach the deadline before Jina.
       {
         const requestedUrls: string[] = [];
-        const abortedUrls: string[] = [];
         vi.stubGlobal(
           'fetch',
           vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
@@ -362,7 +361,6 @@ describe('archive fetching safety and challenge detection', () => {
             return new Promise<Response>((resolve, reject) => {
               const onAbort = () => {
                 clearTimeout(timer);
-                abortedUrls.push(url);
                 reject(
                   init?.signal?.reason ??
                     new DOMException('Aborted', 'AbortError'),
@@ -407,8 +405,10 @@ describe('archive fetching safety and challenge detection', () => {
         expect(result?.archiveUrl).toBe(
           'https://r.jina.ai/https://93.184.216.34/empty',
         );
-        expect(abortedUrls).toHaveLength(3);
-        expect(requestedUrls).not.toContain(
+        expect(requestedUrls).toContain(
+          'https://archive.today/https://93.184.216.34/empty',
+        );
+        expect(requestedUrls).toContain(
           'https://archive.md/https://93.184.216.34/empty',
         );
       }
@@ -579,6 +579,108 @@ describe('archive fetching safety and challenge detection', () => {
           'https://archive.today/https://93.184.216.34/one-chl',
         );
       }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('returns a peer mirror snapshot when the preferred mirror reports an empty search', async () => {
+    vi.useFakeTimers();
+    try {
+      const requestedUrls: string[] = [];
+      const abortedUrls: string[] = [];
+      const emptySearchHtml =
+        '<html style="background-color:#FFFAE1"><body><div>No results found</div></body></html>';
+      const validSnapshotHtml = `<!doctype html>
+        <html style="background-color:#EEEEEE">
+          <head><title>Peer Archive Post</title></head>
+          <body>
+            <article>
+              <h1>Peer Archive Post</h1>
+              <p>First substantial paragraph from the peer archive mirror with enough context for clean extraction.</p>
+              <p>Second substantial paragraph provides the additional narrative detail needed for article recovery.</p>
+              <p>Third substantial paragraph concludes the archived story and verifies that the snapshot is usable.</p>
+            </article>
+          </body>
+        </html>`;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          requestedUrls.push(url);
+
+          return new Promise<Response>((resolve, reject) => {
+            const onAbort = () => {
+              clearTimeout(timer);
+              abortedUrls.push(url);
+              reject(
+                init?.signal?.reason ??
+                  new DOMException('Aborted', 'AbortError'),
+              );
+            };
+            const delay =
+              url === 'https://archive.is/https://93.184.216.34/empty-preferred'
+                ? 10
+                : url ===
+                    'https://archive.today/https://93.184.216.34/empty-preferred'
+                  ? 20
+                  : 60_000;
+            const timer = setTimeout(() => {
+              init?.signal?.removeEventListener('abort', onAbort);
+              if (
+                url ===
+                'https://archive.is/https://93.184.216.34/empty-preferred'
+              ) {
+                resolve(
+                  new Response(emptySearchHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+                return;
+              }
+              if (
+                url ===
+                'https://archive.today/https://93.184.216.34/empty-preferred'
+              ) {
+                resolve(
+                  new Response(validSnapshotHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'text/html; charset=utf-8' },
+                  }),
+                );
+                return;
+              }
+              resolve(new Response('Not found', { status: 404 }));
+            }, delay);
+            init?.signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        }),
+      );
+
+      const pending = fetchArchivedArticle(
+        'https://93.184.216.34/empty-preferred',
+        'Fallback Title',
+      );
+      await vi.runAllTimersAsync();
+      const result = await pending;
+
+      expect(result?.archiveUrl).toBe(
+        'https://archive.today/https://93.184.216.34/empty-preferred',
+      );
+      expect(result?.content).toContain(
+        'First substantial paragraph from the peer archive mirror',
+      );
+      expect(requestedUrls).toContain(
+        'https://archive.today/https://93.184.216.34/empty-preferred',
+      );
+      expect(abortedUrls).not.toContain(
+        'https://archive.today/https://93.184.216.34/empty-preferred',
+      );
+      expect(requestedUrls).not.toContain(
+        'https://r.jina.ai/https://93.184.216.34/empty-preferred',
+      );
     } finally {
       vi.useRealTimers();
     }
@@ -1279,6 +1381,101 @@ describe('archive fetching safety and challenge detection', () => {
     );
     expect(ssrfBlocked).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rewrites same-article #fragment links to local #user-content-* anchors in publisher and archive extraction', async () => {
+    const publisherUrl = 'https://93.184.216.34/essays/deep-dive';
+    const essayHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head><title>Deep Dive Essay</title></head>
+        <body>
+          <article>
+            <h1>Deep Dive Essay</h1>
+            <p>Long editorial lead paragraph providing enough prose for Readability extraction. See <sup id="fnref2"><a href="/essays/deep-dive#fn2">[2]</a></sup> and <a href="https://93.184.216.34/essays/deep-dive#fn3">[3]</a> and <a href="#fn1">[1]</a>.</p>
+            <p>Cross-page references such as <a href="/essays/other-story#fn2">other post</a>, <a href="/essays/deep-dive?page=2#fn2">page two</a>, and <a href="https://external.example.org/essays/deep-dive#fn2">external site</a> remain external links.</p>
+            <ol>
+              <li id="fn1">First note.</li>
+              <li id="fn2">Second note <a href="https://93.184.216.34/essays/deep-dive#fnref2">↩</a></li>
+              <li id="fn3">Third note.</li>
+            </ol>
+          </article>
+        </body>
+      </html>`;
+
+    const cssExtracted = extractWithCssSelector(
+      essayHtml,
+      publisherUrl,
+      'article',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="#user-content-fn2">[2]</a>',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="#user-content-fn3">[3]</a>',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="#user-content-fn1">[1]</a>',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="#user-content-fnref2">↩</a>',
+    );
+    expect(cssExtracted?.content).toContain('<li id="user-content-fn2">');
+    expect(cssExtracted?.content).not.toContain(
+      'href="https://93.184.216.34/essays/deep-dive#fn2"',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="https://93.184.216.34/essays/other-story#fn2" target="_blank" rel="noopener noreferrer">other post</a>',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="https://93.184.216.34/essays/deep-dive?page=2#fn2" target="_blank" rel="noopener noreferrer">page two</a>',
+    );
+    expect(cssExtracted?.content).toContain(
+      '<a href="https://external.example.org/essays/deep-dive#fn2" target="_blank" rel="noopener noreferrer">external site</a>',
+    );
+
+    const snapshotHtml = essayHtml.replace(
+      '/essays/deep-dive#fn2',
+      '/AbCdEf#fn2',
+    );
+    const searchHtml =
+      '<!doctype html><html style="background-color:#FFFAE1"><body><a href="https://archive.is/AbCdEf">Snapshot</a></body></html>';
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'https://archive.is/AbCdEf') {
+        return new Response(snapshotHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      if (url.startsWith('https://archive.is/')) {
+        return new Response(searchHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      if (url.startsWith('https://archive.')) {
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response(essayHtml, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const published = await fetchPublisherArticle(publisherUrl);
+    expect(published?.content).toContain('<a href="#user-content-fn2">[2]</a>');
+    expect(published?.content).toContain('<a href="#user-content-fn3">[3]</a>');
+
+    const archived = await fetchArchivedArticle(
+      publisherUrl,
+      'Deep Dive Essay',
+    );
+    expect(archived?.content).toContain('<a href="#user-content-fn2">[2]</a>');
+    expect(archived?.content).toContain('<a href="#user-content-fn3">[3]</a>');
   });
 
   it('reuses cached probe document in validateCssSelector without reparsing HTML', () => {

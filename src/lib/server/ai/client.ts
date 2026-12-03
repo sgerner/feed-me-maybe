@@ -15,6 +15,8 @@ import { ProviderHttpError, retryAtFromHeader } from './provider-error';
 import { redactSecrets } from './redact';
 
 const ERROR_BODY_MAX_BYTES = 16 * 1024;
+const MAX_JSON_OBJECT_CANDIDATES = 32;
+const MAX_JSON_CANDIDATE_CHARS = 64 * 1024;
 
 export class AiTruncationError extends Error {
   readonly permanent = true;
@@ -54,30 +56,85 @@ function stripThinkingTraces(value: string): {
   hadThinking: boolean;
   unclosedThinking: boolean;
 } {
+  const parts: string[] = [];
   let hadThinking = false;
-  const withoutClosed = value.replace(
-    /<think\b[^>]*>[\s\S]*?<\/think\s*>/gi,
-    () => {
-      hadThinking = true;
-      return '';
-    },
-  );
-
   let unclosedThinking = false;
-  let cleaned = withoutClosed;
-  const unclosedMatch = /(?:^|\r?\n)[ \t]*<think\b[^>]*>[\s\S]*$/i.exec(
-    withoutClosed,
-  );
-  if (unclosedMatch) {
-    const prefix = withoutClosed.slice(0, unclosedMatch.index);
-    if (!/[{"]/.test(prefix)) {
-      hadThinking = true;
-      unclosedThinking = true;
-      cleaned = prefix;
+  let jsonDepth = 0;
+  let inString = false;
+  let escaped = false;
+  let retainedStart = 0;
+  let retainedEnd = value.length;
+  let sawJsonSyntax = false;
+
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === '\\') {
+        escaped = true;
+      } else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (
+      char === '<' &&
+      value.slice(index, index + 6).toLowerCase() === '<think'
+    ) {
+      const boundary = value[index + 6];
+      if (!boundary || !/[a-z0-9_]/i.test(boundary)) {
+        const openingEnd = value.indexOf('>', index + 6);
+        if (openingEnd === -1) break;
+        let closingEnd = -1;
+        for (let cursor = openingEnd + 1; cursor < value.length; cursor += 1) {
+          if (
+            value[cursor] !== '<' ||
+            value.slice(cursor, cursor + 7).toLowerCase() !== '</think'
+          ) {
+            continue;
+          }
+          let closingCursor = cursor + 7;
+          while (/\s/.test(value[closingCursor] ?? '')) closingCursor += 1;
+          if (value[closingCursor] === '>') {
+            closingEnd = closingCursor;
+            break;
+          }
+        }
+
+        if (closingEnd >= 0) {
+          parts.push(value.slice(retainedStart, index));
+          retainedStart = closingEnd + 1;
+          hadThinking = true;
+          index = closingEnd;
+          continue;
+        }
+
+        const lineStart = value.lastIndexOf('\n', index - 1) + 1;
+        const linePrefix = value.slice(lineStart, index);
+        if (/^[ \t]*$/.test(linePrefix) && !sawJsonSyntax) {
+          hadThinking = true;
+          unclosedThinking = true;
+          retainedEnd = index;
+        }
+
+        break;
+      }
+    }
+
+    if (char === '"' || char === '{') sawJsonSyntax = true;
+    if (char === '"' && jsonDepth > 0) {
+      inString = true;
+    } else if (char === '{') {
+      jsonDepth += 1;
+    } else if (char === '}' && jsonDepth > 0) {
+      jsonDepth -= 1;
     }
   }
 
-  return { text: cleaned, hadThinking, unclosedThinking };
+  parts.push(value.slice(retainedStart, retainedEnd));
+  return { text: parts.join(''), hadThinking, unclosedThinking };
 }
 
 function findBalancedObjectEnd(text: string, start: number): number {
@@ -85,7 +142,8 @@ function findBalancedObjectEnd(text: string, start: number): number {
   let inString = false;
   let escaped = false;
 
-  for (let index = start; index < text.length; index += 1) {
+  const endLimit = Math.min(text.length, start + MAX_JSON_CANDIDATE_CHARS);
+  for (let index = start; index < endLimit; index += 1) {
     const char = text[index];
     if (inString) {
       if (escaped) {
@@ -135,9 +193,16 @@ function tryParseJsonObject(
 export function parseLlmJsonObject(result: string): unknown {
   const { text: cleaned } = stripThinkingTraces(result);
   let firstValid: Record<string, unknown> | undefined;
+  let candidateCount = 0;
+  const scanLimit = Math.min(cleaned.length, MAX_JSON_RESPONSE_BYTES);
 
-  for (let index = 0; index < cleaned.length; index += 1) {
+  for (
+    let index = 0;
+    index < scanLimit && candidateCount < MAX_JSON_OBJECT_CANDIDATES;
+    index += 1
+  ) {
     if (cleaned[index] !== '{') continue;
+    candidateCount += 1;
     const end = findBalancedObjectEnd(cleaned, index);
     if (end < 0) continue;
 
@@ -533,43 +598,58 @@ export function createAiClient(config: AiClientConfig) {
       if (supportsTemperature) requestBody.temperature = 0.1;
     }
 
-    const timeoutSignal = AbortSignal.timeout(30_000);
+    const timeoutController = new AbortController();
+    const timeoutTimer = setTimeout(() => {
+      timeoutController.abort(
+        new DOMException(
+          'The operation was aborted due to timeout',
+          'TimeoutError',
+        ),
+      );
+    }, 30_000);
     const signal = options.signal
-      ? AbortSignal.any([timeoutSignal, options.signal])
-      : timeoutSignal;
+      ? AbortSignal.any([timeoutController.signal, options.signal])
+      : timeoutController.signal;
 
-    const { response: res } = await fetchSafe(
-      endpoint,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-          ...defaultHeaders,
+    let res: Response;
+    let rawBody: string;
+    try {
+      ({ response: res } = await fetchSafe(
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+            ...defaultHeaders,
+          },
+          body: JSON.stringify(requestBody),
+          signal,
         },
-        body: JSON.stringify(requestBody),
-        signal,
-      },
-      { maxRedirects: 0, maxBytes: MAX_JSON_RESPONSE_BYTES },
-    );
+        { maxRedirects: 0, maxBytes: MAX_JSON_RESPONSE_BYTES },
+      ));
 
-    if (!res.ok) {
-      const rawError = await readResponseText(res, ERROR_BODY_MAX_BYTES).catch(
-        () => '',
-      );
-      const detail = redactSecrets(
-        rawError.slice(0, 300).replace(/\s+/g, ' '),
-        [apiKey],
-      );
-      const message = `AI provider returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
-      throw new ProviderHttpError(
-        message,
-        res.status,
-        retryAtFromHeader(res.headers.get('retry-after')),
-      );
+      if (!res.ok) {
+        const rawError = await readResponseText(
+          res,
+          ERROR_BODY_MAX_BYTES,
+        ).catch(() => '');
+        const detail = redactSecrets(
+          rawError.slice(0, 300).replace(/\s+/g, ' '),
+          [apiKey],
+        );
+        const message = `AI provider returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
+        throw new ProviderHttpError(
+          message,
+          res.status,
+          retryAtFromHeader(res.headers.get('retry-after')),
+        );
+      }
+
+      rawBody = await readResponseText(res, MAX_JSON_RESPONSE_BYTES);
+    } finally {
+      clearTimeout(timeoutTimer);
     }
-
-    const rawBody = await readResponseText(res, MAX_JSON_RESPONSE_BYTES);
     let parsedBody: unknown;
     try {
       parsedBody = JSON.parse(rawBody);

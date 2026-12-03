@@ -46,6 +46,7 @@ type TestFeed = {
 type FeedsPageMocks = {
   refreshAll: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
+  reconcileCachedFeed: ReturnType<typeof vi.fn>;
   importOpmlWithToasts: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   openAddFeed: ReturnType<typeof vi.fn>;
@@ -616,8 +617,10 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       [
         'export const fade = () => ({ duration: 0 });',
         'export const fly = () => ({ duration: 0 });',
+        'export const page = { data: { userId: "admin" } };',
         'export const refreshAll = (...args) => globalThis.__feedsPageTestMocks.refreshAll(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
+        'export const reconcileCachedFeed = (...args) => globalThis.__feedsPageTestMocks.reconcileCachedFeed(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
         'export const addToast = (...args) => globalThis.__feedsPageTestMocks.addToast(...args);',
         'export const hasShortcutModifiers = (...args) => globalThis.__feedsPageTestMocks.hasShortcutModifiers(...args);',
@@ -672,7 +675,15 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         `from ${JSON.stringify(stubsUrl)}`,
       )
       .replace(
+        /from\s+['"]\$app\/state['"]/g,
+        `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
         /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
+        `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
+        /from\s+['"]#lib\/offline\/index\.ts['"]/g,
         `from ${JSON.stringify(stubsUrl)}`,
       )
       .replace(
@@ -719,6 +730,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         ok: true,
         json: async () => ({ updated: 1 }),
       }),
+      reconcileCachedFeed: vi.fn().mockResolvedValue(undefined),
       importOpmlWithToasts: vi.fn(),
       addToast: vi.fn(),
       openAddFeed: vi.fn(),
@@ -965,6 +977,9 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const feedsHeading = document.getElementById('feeds-heading');
     expect(feedsHeading).not.toBeNull();
     expect(document.activeElement).toBe(feedsHeading);
+    expect(mocks.reconcileCachedFeed).toHaveBeenCalledWith('admin', 'feed-1', {
+      type: 'delete',
+    });
   });
 
   it('restores focus to Delete when a batch delete request fails and keeps selection intact', async () => {
@@ -993,6 +1008,121 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(target.querySelector('[role="alertdialog"]')).toBeNull();
     expect(deleteButton.disabled).toBe(false);
     expect(document.activeElement).toBe(deleteButton);
+  });
+
+  it('groups feeds with cleared empty category under Unsorted and renders full OPML import counts and expandable error disclosure', async () => {
+    const target = mountFeedsPage(
+      sampleFeeds([
+        {
+          id: 'feed-curated',
+          url: 'https://curated.example/rss',
+          title: 'Curated Tech Feed',
+          category: 'Engineering',
+        },
+        {
+          id: 'feed-cleared-fmm',
+          url: 'https://unsorted.example/rss',
+          title: 'Restored Top-Level Backup Feed',
+          category: '',
+        },
+      ]),
+    );
+
+    const headings = Array.from(target.querySelectorAll('h2')).map((h) =>
+      h.textContent?.trim(),
+    );
+    expect(headings).toContain('Engineering');
+    expect(headings).toContain('Unsorted');
+
+    const unsortedSection = Array.from(target.querySelectorAll('section')).find(
+      (sec) => sec.querySelector('h2')?.textContent?.trim() === 'Unsorted',
+    );
+    expect(unsortedSection?.textContent).toContain(
+      'Restored Top-Level Backup Feed',
+    );
+
+    const importButton = findButtonByText(target, 'Import OPML');
+    importButton.click();
+    await flushUi();
+
+    expect(mocks.importOpmlWithToasts).toHaveBeenCalledTimes(1);
+    const callOptions = mocks.importOpmlWithToasts.mock.calls[0]?.[0] as {
+      userScope?: string;
+      onStart?: () => void;
+      onResult?: (result: {
+        imported: number;
+        added: number;
+        updated: number;
+        unchanged: number;
+        errors: string[];
+      }) => void;
+      onError?: (message: string) => void;
+      onInspectErrors?: () => Promise<void>;
+      onImported?: () => Promise<void>;
+    };
+    expect(callOptions.userScope).toBe('admin');
+    await callOptions.onImported?.();
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+
+    const allErrors = [
+      'Error importing https://bad-one.example/rss: Feed URL must use http or https',
+      'Error importing http://127.0.0.1/feed.xml: Blocked private address',
+      'Error importing https://bad-three.example/rss: Invalid hostname',
+    ];
+    callOptions.onStart?.();
+    callOptions.onResult?.({
+      imported: 3,
+      added: 2,
+      updated: 1,
+      unchanged: 4,
+      errors: allErrors,
+    });
+    await flushUi();
+
+    expect(target.textContent).toContain('2 added');
+    expect(target.textContent).toContain('1 updated');
+    expect(target.textContent).toContain('4 unchanged');
+    expect(target.textContent).toContain('3 failed');
+
+    const detailsEl = target.querySelector(
+      'details',
+    ) as HTMLDetailsElement | null;
+    expect(detailsEl).not.toBeNull();
+    expect(detailsEl?.textContent).toContain(
+      '3 failed subscriptions — view error details',
+    );
+
+    const errorItems = Array.from(detailsEl!.querySelectorAll('li')).map((li) =>
+      li.textContent?.trim(),
+    );
+    expect(errorItems).toEqual(allErrors);
+
+    await callOptions.onInspectErrors?.();
+    await flushUi();
+    expect(Boolean(detailsEl?.open || detailsEl?.hasAttribute('open'))).toBe(
+      true,
+    );
+    expect(document.activeElement).toBe(detailsEl?.querySelector('summary'));
+
+    // Refresh failure during onImported does not throw or wipe structured OPML summary and error disclosure
+    mocks.refreshAll.mockRejectedValueOnce(new Error('Refresh failed'));
+    await expect(callOptions.onImported?.()).resolves.toBeUndefined();
+    await flushUi();
+    expect(target.textContent).toContain('2 added');
+    expect(target.textContent).toContain('3 failed');
+    expect(
+      Array.from(detailsEl!.querySelectorAll('li')).map((li) =>
+        li.textContent?.trim(),
+      ),
+    ).toEqual(allErrors);
+
+    // Dismissing the OPML summary card clears it and restores focus to Import OPML
+    const dismissButton = findButtonByText(target, 'Dismiss');
+    dismissButton.focus();
+    dismissButton.click();
+    await flushUi();
+    expect(target.querySelector('details')).toBeNull();
+    expect(document.activeElement).toBe(importButton);
   });
 
   it('manages focus across inline category Edit, Cancel, Escape, Save, Enter, and filter-hidden fallbacks', async () => {

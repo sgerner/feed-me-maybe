@@ -102,8 +102,8 @@ function makeCachedArticle(
   scope: string,
   article: OfflineArticle,
   previous?: CachedArticle,
+  timestamp: number = now(),
 ): CachedArticle {
-  const timestamp = now();
   const normalized = normalizeArticleFlags(article);
   const candidate: CachedArticle = {
     ...normalized,
@@ -126,6 +126,8 @@ function hasCachedArticleChanged(
   return (
     previous.id !== next.id ||
     previous.url !== next.url ||
+    (previous.external_url ?? null) !== (next.external_url ?? null) ||
+    (previous.comments_url ?? null) !== (next.comments_url ?? null) ||
     previous.title !== next.title ||
     (previous.author ?? null) !== (next.author ?? null) ||
     (previous.summary ?? null) !== (next.summary ?? null) ||
@@ -203,6 +205,10 @@ function sortArticles(a: CachedArticle, b: CachedArticle): number {
   return bDate - aDate || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
 }
 
+function isActiveOutboxMutation(mutation: OfflineMutation): boolean {
+  return mutation.state === 'pending' || mutation.state === 'processing';
+}
+
 function applyPendingIntent(
   scope: string,
   article: OfflineArticle,
@@ -211,7 +217,9 @@ function applyPendingIntent(
   return mutations
     .filter(
       (mutation) =>
-        mutation.scope === scope && mutation.articleId === article.id,
+        mutation.scope === scope &&
+        mutation.articleId === article.id &&
+        isActiveOutboxMutation(mutation),
     )
     .sort((a, b) => a.sequence - b.sequence)
     .reduce(
@@ -256,6 +264,7 @@ function getPendingSaveKeys(
     .filter(
       (candidate) =>
         candidate.scope === scope &&
+        isActiveOutboxMutation(candidate) &&
         (candidate.type === 'save' || candidate.type === 'unsave'),
     )
     .sort((a, b) => a.sequence - b.sequence)) {
@@ -303,6 +312,7 @@ export async function cacheArticles(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -321,7 +331,10 @@ export async function cacheArticles(
           },
           pending,
         );
-        merged.set(key, makeCachedArticle(scope, withLocalIntent, previous));
+        merged.set(
+          key,
+          makeCachedArticle(scope, withLocalIntent, previous, timestamp),
+        );
       }
     }
     const kept = trimArticles(
@@ -339,6 +352,7 @@ export async function cacheSavedArticles(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
@@ -350,6 +364,7 @@ export async function cacheSavedArticles(
           scope,
           applyPendingIntent(scope, article, pending),
           article,
+          timestamp,
         ),
       )
       .filter(
@@ -372,7 +387,7 @@ export async function cacheSavedArticles(
         },
         pending,
       );
-      return makeCachedArticle(scope, withLocalIntent, previous);
+      return makeCachedArticle(scope, withLocalIntent, previous, timestamp);
     });
     for (const article of incoming) merged.set(article.key, article);
     const kept = trimArticles(
@@ -447,7 +462,7 @@ function boundDigestArticleRecord(
   return next;
 }
 
-function getDigestArticleScore(article: DigestPayloadRecord): number {
+function getDigestArticleScore(article: DigestPayloadRecord): number | null {
   for (const key of ['rank_score', 'offline_rank_score']) {
     const raw = article[key];
     if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
@@ -464,7 +479,7 @@ function getDigestArticleScore(article: DigestPayloadRecord): number {
   if (typeof heuristic === 'number' && Number.isFinite(heuristic)) {
     return heuristic;
   }
-  return -Infinity;
+  return null;
 }
 
 function isDigestPayloadEmpty(payload: OfflineJsonValue): boolean {
@@ -490,44 +505,111 @@ function isDigestPayloadEmpty(payload: OfflineJsonValue): boolean {
 function isAiDigestPayload(payload: OfflineJsonValue): boolean {
   const record = asObjectRecord(payload);
   if (!record) return false;
-  return record.aiGenerated === true || record.synthesisStatus === 'ai';
-}
-
-function isHeuristicDigestPayload(payload: OfflineJsonValue): boolean {
-  const record = asObjectRecord(payload);
-  if (!record || isAiDigestPayload(payload)) return false;
-  return (
+  if (
+    record.aiGenerated === true ||
+    record.synthesisStatus === 'ai' ||
+    record.source === 'ai'
+  ) {
+    return true;
+  }
+  if (
+    record.aiGenerated === false ||
+    record.synthesisStatus === 'fallback' ||
     record.synthesisStatus === 'heuristic' ||
-    (record.aiEnabled === false &&
-      record.synthesisStatus !== 'empty' &&
-      record.synthesisStatus !== 'fallback')
-  );
-}
-
-function isAuthoritativeDigestPayload(payload: OfflineJsonValue): boolean {
-  return isAiDigestPayload(payload) || isHeuristicDigestPayload(payload);
-}
-
-function isAuthoritativeDigestRecord(
-  item: Pick<CachedDigest, 'payload'>,
-): boolean {
-  return isAuthoritativeDigestPayload(item.payload);
-}
-
-function hasSynthesisClassification(payload: OfflineJsonValue): boolean {
-  const record = asObjectRecord(payload);
-  if (!record) return false;
+    record.synthesisStatus === 'empty' ||
+    record.source === 'fallback' ||
+    record.source === 'empty'
+  ) {
+    return false;
+  }
+  const briefing = asObjectRecord(record.briefing);
+  const headline =
+    typeof briefing?.headline === 'string' && briefing.headline.trim()
+      ? briefing.headline.trim()
+      : typeof record.headline === 'string'
+        ? record.headline.trim()
+        : '';
   return (
-    typeof record.synthesisStatus === 'string' ||
-    typeof record.aiGenerated === 'boolean' ||
-    typeof record.aiEnabled === 'boolean'
+    Boolean(headline) &&
+    headline !== 'A calm look at your reading' &&
+    headline !== 'Calm Daily Briefing'
   );
 }
 
-function getDigestWindowDays(payload: OfflineJsonValue): number | null {
+function isAiDigestRecord(item: Pick<CachedDigest, 'payload'>): boolean {
+  return isAiDigestPayload(item.payload);
+}
+
+function isFallbackDigestPayload(payload: OfflineJsonValue): boolean {
+  const record = asObjectRecord(payload);
+  if (!record || isAiDigestPayload(record)) return false;
+  if (record.synthesisStatus === 'fallback') return true;
+  if (record.synthesisStatus === 'heuristic') return false;
+  return record.aiEnabled === true;
+}
+
+function isFallbackDigestRecord(item: Pick<CachedDigest, 'payload'>): boolean {
+  return isFallbackDigestPayload(item.payload);
+}
+
+function getDigestWindowDays(
+  digestOrPayload: Pick<OfflineDigest, 'id' | 'payload'> | OfflineJsonValue,
+): number | null {
+  const maybeDigest = asObjectRecord(digestOrPayload);
+  const payload =
+    maybeDigest &&
+    'payload' in maybeDigest &&
+    typeof maybeDigest.id === 'string'
+      ? maybeDigest.payload
+      : digestOrPayload;
   const record = asObjectRecord(payload);
   const days = record?.windowDays;
-  return typeof days === 'number' && Number.isFinite(days) ? days : null;
+  if (typeof days === 'number' && Number.isFinite(days) && days >= 1) {
+    return days;
+  }
+  if (maybeDigest && typeof maybeDigest.id === 'string') {
+    const match =
+      /^briefing-(?:(?:cat|feed)-.+?-)?(\d+)(?:-[A-Za-z0-9_-]+)?$/.exec(
+        maybeDigest.id,
+      );
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isInteger(parsed) && parsed >= 1) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+function getDigestCacheSlotKey(
+  digest: Pick<OfflineDigest, 'id' | 'payload'>,
+): string | null {
+  const payload = asObjectRecord(digest.payload);
+  if (digest.id.startsWith('briefing-sig-') || payload?.isHistorical === true) {
+    const sig =
+      typeof payload?.signature === 'string' && payload.signature.trim()
+        ? payload.signature.trim()
+        : digest.id;
+    return `sig:${sig}`;
+  }
+  const windowDays = getDigestWindowDays(digest);
+  if (windowDays === null) return null;
+  const payloadCategory =
+    typeof payload?.category === 'string' && payload.category.trim()
+      ? payload.category.trim()
+      : null;
+  const payloadFeedId =
+    typeof payload?.feedId === 'string' && payload.feedId.trim()
+      ? payload.feedId.trim()
+      : null;
+  if (payloadCategory) return `cat:${payloadCategory}:${windowDays}`;
+  if (payloadFeedId) return `feed:${payloadFeedId}:${windowDays}`;
+  const catMatch = /^briefing-cat-(.+)-\d+$/.exec(digest.id);
+  if (catMatch?.[1]) return `cat:${catMatch[1]}:${windowDays}`;
+  const feedMatch = /^briefing-feed-(.+)-\d+$/.exec(digest.id);
+  if (feedMatch?.[1]) return `feed:${feedMatch[1]}:${windowDays}`;
+  return `global:${windowDays}`;
 }
 
 function boundStoryArray(
@@ -703,9 +785,16 @@ function boundOfflineDigestPayload(
       );
 
     const ranked = [...indexed].sort((a, b) => {
-      const scoreDiff =
-        getDigestArticleScore(b.article) - getDigestArticleScore(a.article);
-      return scoreDiff !== 0 ? scoreDiff : a.index - b.index;
+      const aScore = getDigestArticleScore(a.article);
+      const bScore = getDigestArticleScore(b.article);
+      if (aScore !== null && bScore !== null) {
+        if (bScore !== aScore) return bScore - aScore;
+      } else if (aScore !== null) {
+        return -1;
+      } else if (bScore !== null) {
+        return 1;
+      }
+      return a.index - b.index;
     });
 
     const keptIds = new Set<string>();
@@ -827,10 +916,9 @@ function boundOfflineDigestPayload(
 }
 
 function sortCachedDigests(a: CachedDigest, b: CachedDigest): number {
-  const authDiff =
-    Number(isAuthoritativeDigestRecord(b)) -
-    Number(isAuthoritativeDigestRecord(a));
-  if (authDiff !== 0) return authDiff;
+  const fallbackDiff =
+    Number(isFallbackDigestRecord(a)) - Number(isFallbackDigestRecord(b));
+  if (fallbackDiff !== 0) return fallbackDiff;
   return b.updatedAt - a.updatedAt || a.key.localeCompare(b.key);
 }
 
@@ -850,6 +938,105 @@ function makeCachedDigest(
   };
 }
 
+function mergePreviousDigestArticleMetadata(
+  nextPayload: OfflineJsonValue,
+  previousPayload: OfflineJsonValue | undefined,
+): void {
+  const prevRecord = asObjectRecord(previousPayload);
+  const nextRecord = asObjectRecord(nextPayload);
+  if (!prevRecord || !nextRecord) return;
+
+  const metaById = new Map<
+    string,
+    { author?: OfflineJsonValue; summary?: string | null }
+  >();
+  const collectArticle = (raw: unknown) => {
+    const art = asObjectRecord(raw);
+    if (!art || typeof art.id !== 'string' || !art.id) return;
+    const hasAuthor = typeof art.author === 'string' && art.author.trim();
+    const clippedSummary = clipDigestArticleSummary(art.summary);
+    const hasSummary = Boolean(clippedSummary);
+    if (!hasAuthor && !hasSummary) return;
+    const existing = metaById.get(art.id) ?? {};
+    if (existing.author === undefined && hasAuthor) {
+      existing.author = art.author;
+    }
+    if (existing.summary === undefined && hasSummary) {
+      existing.summary = clippedSummary;
+    }
+    metaById.set(art.id, existing);
+  };
+  const collectStories = (stories: unknown) => {
+    if (!Array.isArray(stories)) return;
+    for (const entry of stories) {
+      const story = asObjectRecord(entry);
+      if (story) collectArticle(story.article);
+    }
+  };
+
+  if (Array.isArray(prevRecord.allArticles)) {
+    for (const item of prevRecord.allArticles) collectArticle(item);
+  }
+  collectStories(prevRecord.topStories);
+  collectStories(prevRecord.missedStories);
+  const prevBriefing = asObjectRecord(prevRecord.briefing);
+  if (prevBriefing) {
+    collectStories(prevBriefing.topSignal);
+    collectStories(prevBriefing.worthYourTime);
+    collectStories(prevBriefing.whatChanged);
+  }
+  if (Array.isArray(prevRecord.themes)) {
+    for (const rawTheme of prevRecord.themes) {
+      const theme = asObjectRecord(rawTheme);
+      if (Array.isArray(theme?.articles)) {
+        for (const item of theme.articles) collectArticle(item);
+      }
+    }
+  }
+
+  if (metaById.size === 0) return;
+
+  const applyArticle = (raw: unknown) => {
+    const art = asObjectRecord(raw);
+    if (!art || typeof art.id !== 'string' || !art.id) return;
+    const meta = metaById.get(art.id);
+    if (!meta) return;
+    if (art.author === undefined && meta.author !== undefined) {
+      art.author = meta.author;
+    }
+    if (art.summary === undefined && meta.summary !== undefined) {
+      art.summary = meta.summary;
+    }
+  };
+  const applyStories = (stories: unknown) => {
+    if (!Array.isArray(stories)) return;
+    for (const entry of stories) {
+      const story = asObjectRecord(entry);
+      if (story) applyArticle(story.article);
+    }
+  };
+
+  if (Array.isArray(nextRecord.allArticles)) {
+    for (const item of nextRecord.allArticles) applyArticle(item);
+  }
+  applyStories(nextRecord.topStories);
+  applyStories(nextRecord.missedStories);
+  const nextBriefing = asObjectRecord(nextRecord.briefing);
+  if (nextBriefing) {
+    applyStories(nextBriefing.topSignal);
+    applyStories(nextBriefing.worthYourTime);
+    applyStories(nextBriefing.whatChanged);
+  }
+  if (Array.isArray(nextRecord.themes)) {
+    for (const rawTheme of nextRecord.themes) {
+      const theme = asObjectRecord(rawTheme);
+      if (Array.isArray(theme?.articles)) {
+        for (const item of theme.articles) applyArticle(item);
+      }
+    }
+  }
+}
+
 export async function cacheDigest(
   userScope: string,
   digest: OfflineDigest,
@@ -867,58 +1054,57 @@ export async function cacheDigest(
         item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
     );
     const boundedPayload = boundOfflineDigestPayload(digest.payload);
-    const incomingIsAuthoritative =
-      isAuthoritativeDigestPayload(boundedPayload);
-    const incomingWindowDays = getDigestWindowDays(boundedPayload);
-
-    // Protect existing authoritative (AI or intentional heuristic) briefings from temporary fallback errors.
-    if (
-      !incomingIsAuthoritative &&
-      incomingWindowDays !== null &&
-      existing.some(
-        (item) =>
-          isAuthoritativeDigestRecord(item) &&
-          getDigestWindowDays(item.payload) === incomingWindowDays,
-      )
-    ) {
-      return;
-    }
+    const incomingIsFallback = isFallbackDigestPayload(boundedPayload);
+    const incomingSlotKey = getDigestCacheSlotKey({
+      id: digest.id,
+      payload: boundedPayload,
+    });
 
     const existingByKey = new Map(existing.map((item) => [item.key, item]));
-    const merged = new Map(existingByKey);
-    const targetKey = scopedKey(scope, digest.id);
-    const previous = merged.get(targetKey);
+    const sameSlotExisting =
+      incomingSlotKey !== null
+        ? existing
+            .filter((item) => getDigestCacheSlotKey(item) === incomingSlotKey)
+            .sort(sortCachedDigests)
+        : [];
 
-    // Prevent overwriting an authoritative briefing at the same key with a temporary fallback payload.
+    // Do not let a transient fallback response shadow an existing AI briefing for the same slot.
     if (
-      previous &&
-      isAuthoritativeDigestRecord(previous) &&
-      !incomingIsAuthoritative
+      incomingIsFallback &&
+      sameSlotExisting.some((item) => isAiDigestRecord(item))
     ) {
       return;
     }
 
+    const targetKey = scopedKey(scope, digest.id);
+    const previousAtKey = existingByKey.get(targetKey);
+
+    // Prevent overwriting an existing AI briefing at the same key with a transient fallback payload.
     if (
-      incomingIsAuthoritative &&
-      hasSynthesisClassification(boundedPayload) &&
-      incomingWindowDays !== null
+      previousAtKey &&
+      isAiDigestRecord(previousAtKey) &&
+      incomingIsFallback
     ) {
-      for (const [key, item] of merged) {
-        if (
-          key !== targetKey &&
-          hasSynthesisClassification(item.payload) &&
-          getDigestWindowDays(item.payload) === incomingWindowDays
-        ) {
-          merged.delete(key);
-        }
+      return;
+    }
+
+    const previous = previousAtKey ?? sameSlotExisting[0];
+    if (previous) {
+      mergePreviousDigestArticleMetadata(boundedPayload, previous.payload);
+    }
+
+    const merged = new Map(existingByKey);
+    for (const duplicate of sameSlotExisting) {
+      if (duplicate.key !== targetKey) {
+        merged.delete(duplicate.key);
       }
     }
 
-    const maxExistingUpdatedAt = existing.reduce(
+    const maxExistingUpdatedAt = [...merged.values()].reduce(
       (max, item) => Math.max(max, item.updatedAt),
       0,
     );
-    const timestamp = incomingIsAuthoritative
+    const timestamp = !incomingIsFallback
       ? Math.max(now(), maxExistingUpdatedAt + 1)
       : now();
 
@@ -937,16 +1123,16 @@ export async function cacheDigest(
       .sort(sortCachedDigests)
       .slice(0, digestLimit);
 
-    const authoritativeKept = prioritized.filter(isAuthoritativeDigestRecord);
-    const fallbackKept = prioritized.filter(
-      (item) => !isAuthoritativeDigestRecord(item),
+    const primaryKept = prioritized.filter(
+      (item) => !isFallbackDigestRecord(item),
     );
-    if (authoritativeKept.length > 0 && fallbackKept.length > 0) {
-      const minAuthoritativeUpdatedAt = authoritativeKept.reduce(
+    const fallbackKept = prioritized.filter(isFallbackDigestRecord);
+    if (primaryKept.length > 0 && fallbackKept.length > 0) {
+      const minPrimaryUpdatedAt = primaryKept.reduce(
         (min, item) => Math.min(min, item.updatedAt),
         Infinity,
       );
-      let ceiling = minAuthoritativeUpdatedAt - 1;
+      let ceiling = minPrimaryUpdatedAt - 1;
       for (let i = 0; i < fallbackKept.length; i += 1) {
         if (fallbackKept[i].updatedAt > ceiling) {
           fallbackKept[i] = {
@@ -958,7 +1144,7 @@ export async function cacheDigest(
       }
     }
 
-    const kept = [...authoritativeKept, ...fallbackKept];
+    const kept = [...primaryKept, ...fallbackKept];
     const keptKeys = new Set(kept.map((item) => item.key));
     const deleteKeys = existing
       .filter((item) => !keptKeys.has(item.key))
@@ -990,22 +1176,33 @@ export async function cacheOfflineSnapshot(
   limits: OfflineStorageLimits = {},
 ): Promise<void> {
   await serialize(async () => {
+    const timestamp = now();
     const scope = await activateOfflineUserInternal(userScope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
     const pendingArticleKeys = new Set(
       pending
-        .filter((mutation) => mutation.scope === scope)
+        .filter(
+          (mutation) =>
+            mutation.scope === scope && isActiveOutboxMutation(mutation),
+        )
         .map((mutation) => scopedKey(scope, mutation.articleId)),
     );
     const existingByKey = new Map(
       existing.map((article) => [article.key, article]),
     );
     const reconciled = new Map<string, CachedArticle>();
+    const savedSnapshotIds = Array.isArray(snapshot.savedArticles)
+      ? new Set(snapshot.savedArticles.map((article) => article.id))
+      : null;
 
     const incomingArticles = [
-      ...(snapshot.articles ?? []),
+      ...(snapshot.articles ?? []).map((article) =>
+        savedSnapshotIds && article.saved === undefined
+          ? { ...article, saved: savedSnapshotIds.has(article.id) }
+          : article,
+      ),
       ...(snapshot.savedArticles ?? []).map((article) => ({
         ...article,
         saved: true,
@@ -1027,7 +1224,12 @@ export async function cacheOfflineSnapshot(
       );
       reconciled.set(
         key,
-        makeCachedArticle(scope, withLocalIntent, existingByKey.get(key)),
+        makeCachedArticle(
+          scope,
+          withLocalIntent,
+          existingByKey.get(key),
+          timestamp,
+        ),
       );
     }
 
@@ -1047,7 +1249,7 @@ export async function cacheOfflineSnapshot(
         );
         reconciled.set(
           previous.key,
-          makeCachedArticle(scope, withLocalIntent, previous),
+          makeCachedArticle(scope, withLocalIntent, previous, timestamp),
         );
       }
     }
@@ -1065,20 +1267,459 @@ export async function cacheOfflineSnapshot(
   }
 }
 
+type FeedReconcileAction =
+  | { type: 'delete' }
+  | { type: 'clear' }
+  | {
+      type: 'update';
+      enabled: boolean;
+      title?: string | null;
+      openMode?: string | null;
+    };
+
+function isFlagTrue(value: unknown): boolean {
+  return value === true || value === 1;
+}
+
+function reconcileDigestPayloadForFeed(
+  payload: OfflineJsonValue,
+  feedId: string,
+  action: FeedReconcileAction,
+): { changed: boolean; empty: boolean; payload: OfflineJsonValue } {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { changed: false, empty: false, payload };
+  }
+
+  const record = payload as Record<string, unknown>;
+  let changed = false;
+  const removedIds = new Set<string>();
+
+  const reconcileArticleRecord = (
+    rawArticle: unknown,
+  ): { keep: boolean; article: Record<string, unknown> | null } => {
+    if (
+      !rawArticle ||
+      typeof rawArticle !== 'object' ||
+      Array.isArray(rawArticle)
+    ) {
+      return { keep: true, article: null };
+    }
+    const art = rawArticle as Record<string, unknown>;
+    if (art.feed_id !== feedId) {
+      return { keep: true, article: art };
+    }
+    const artId = typeof art.id === 'string' ? art.id : '';
+    if (action.type === 'delete') {
+      changed = true;
+      if (artId) removedIds.add(artId);
+      return { keep: false, article: null };
+    }
+    if (action.type === 'clear') {
+      if (isFlagTrue(art.saved)) {
+        return { keep: true, article: art };
+      }
+      changed = true;
+      if (artId) removedIds.add(artId);
+      return { keep: false, article: null };
+    }
+    if (!action.enabled) {
+      changed = true;
+      if (artId) removedIds.add(artId);
+      return { keep: false, article: null };
+    }
+
+    const nextTitle =
+      action.title !== undefined ? action.title : art.feed_title;
+    const nextOpenMode =
+      action.openMode !== undefined ? action.openMode : art.feed_open_mode;
+    if (nextTitle !== art.feed_title || nextOpenMode !== art.feed_open_mode) {
+      changed = true;
+      return {
+        keep: true,
+        article: {
+          ...art,
+          ...(action.title !== undefined ? { feed_title: action.title } : {}),
+          ...(action.openMode !== undefined
+            ? { feed_open_mode: action.openMode }
+            : {}),
+        },
+      };
+    }
+    return { keep: true, article: art };
+  };
+
+  const reconcileArticleArray = (value: unknown): unknown => {
+    if (!Array.isArray(value)) return value;
+    const next: unknown[] = [];
+    for (const item of value) {
+      const res = reconcileArticleRecord(item);
+      if (!res.keep) continue;
+      next.push(res.article ?? item);
+    }
+    return next;
+  };
+
+  const reconcileStoryArray = (value: unknown): unknown => {
+    if (!Array.isArray(value)) return value;
+    const next: Array<Record<string, unknown>> = [];
+    for (const rawStory of value) {
+      if (
+        !rawStory ||
+        typeof rawStory !== 'object' ||
+        Array.isArray(rawStory)
+      ) {
+        continue;
+      }
+      const story = rawStory as Record<string, unknown>;
+      const res = reconcileArticleRecord(story.article);
+      if (!res.keep) continue;
+      next.push(
+        res.article && res.article !== story.article
+          ? { ...story, article: res.article }
+          : story,
+      );
+    }
+    return next;
+  };
+
+  const hadAllArticles =
+    Array.isArray(record.allArticles) && record.allArticles.length > 0;
+  const nextAllArticles = reconcileArticleArray(record.allArticles);
+  let nextTopStories = reconcileStoryArray(record.topStories);
+  let nextMissedStories = reconcileStoryArray(record.missedStories);
+
+  let nextBriefing = record.briefing;
+  if (
+    record.briefing &&
+    typeof record.briefing === 'object' &&
+    !Array.isArray(record.briefing)
+  ) {
+    const briefingObj = record.briefing as Record<string, unknown>;
+    nextBriefing = {
+      ...briefingObj,
+      topSignal: reconcileStoryArray(briefingObj.topSignal),
+      worthYourTime: reconcileStoryArray(briefingObj.worthYourTime),
+      whatChanged: reconcileStoryArray(briefingObj.whatChanged),
+    };
+  }
+
+  let nextThemes = record.themes;
+  if (Array.isArray(record.themes)) {
+    const updatedThemes: unknown[] = [];
+    for (const rawTheme of record.themes) {
+      if (
+        !rawTheme ||
+        typeof rawTheme !== 'object' ||
+        Array.isArray(rawTheme)
+      ) {
+        updatedThemes.push(rawTheme);
+        continue;
+      }
+      const theme = rawTheme as Record<string, unknown>;
+      if (!Array.isArray(theme.articles)) {
+        updatedThemes.push(theme);
+        continue;
+      }
+      const hadArticles = theme.articles.length > 0;
+      const articles = reconcileArticleArray(theme.articles) as unknown[];
+      if (hadArticles && articles.length === 0) {
+        changed = true;
+        continue;
+      }
+      updatedThemes.push({ ...theme, articles });
+    }
+    nextThemes = updatedThemes;
+  }
+
+  let nextClusters = record.clusters;
+  const clusterByArticleId = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(record.clusters)) {
+    const remainingFeedByArticleId = new Map<string, string>();
+    if (Array.isArray(nextAllArticles)) {
+      for (const item of nextAllArticles) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const art = item as Record<string, unknown>;
+          if (typeof art.id === 'string' && typeof art.feed_id === 'string') {
+            remainingFeedByArticleId.set(art.id, art.feed_id);
+          }
+        }
+      }
+    }
+    const updatedClusters: Array<Record<string, unknown>> = [];
+    for (const rawCluster of record.clusters) {
+      if (
+        !rawCluster ||
+        typeof rawCluster !== 'object' ||
+        Array.isArray(rawCluster)
+      ) {
+        continue;
+      }
+      const cluster = rawCluster as Record<string, unknown>;
+      const rawIds = Array.isArray(cluster.articleIds)
+        ? cluster.articleIds.filter(
+            (id): id is string => typeof id === 'string',
+          )
+        : [];
+      const articleIds = rawIds.filter((id) => !removedIds.has(id));
+      if (rawIds.length !== articleIds.length) changed = true;
+      if (articleIds.length === 0) {
+        changed = true;
+        continue;
+      }
+      const rawFeedIds = Array.isArray(cluster.feedIds)
+        ? cluster.feedIds.filter((id): id is string => typeof id === 'string')
+        : [];
+      const feedIds =
+        remainingFeedByArticleId.size > 0
+          ? Array.from(
+              new Set(
+                articleIds
+                  .map((id) => remainingFeedByArticleId.get(id))
+                  .filter((id): id is string => Boolean(id)),
+              ),
+            )
+          : action.type === 'delete' ||
+              (action.type === 'update' && !action.enabled)
+            ? rawFeedIds.filter((id) => id !== feedId)
+            : rawFeedIds;
+      const representativeId =
+        typeof cluster.representativeId === 'string' &&
+        articleIds.includes(cluster.representativeId)
+          ? cluster.representativeId
+          : articleIds[0];
+      const nextCluster = {
+        ...cluster,
+        representativeId,
+        articleIds,
+        feedIds:
+          feedIds.length > 0
+            ? feedIds
+            : rawFeedIds.filter((id) => id !== feedId),
+      };
+      updatedClusters.push(nextCluster);
+      for (const id of articleIds) clusterByArticleId.set(id, nextCluster);
+    }
+    nextClusters = updatedClusters;
+  }
+
+  if (removedIds.size > 0) {
+    const pruneRelatedOnStories = (stories: unknown): unknown => {
+      if (!Array.isArray(stories)) return stories;
+      return stories.map((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          return entry;
+        }
+        const story = entry as Record<string, unknown>;
+        const art =
+          story.article && typeof story.article === 'object'
+            ? (story.article as Record<string, unknown>)
+            : null;
+        const artId = typeof art?.id === 'string' ? art.id : '';
+        const related = Array.isArray(story.relatedArticleIds)
+          ? story.relatedArticleIds.filter(
+              (id): id is string =>
+                typeof id === 'string' && !removedIds.has(id),
+            )
+          : [];
+        const cluster = artId ? clusterByArticleId.get(artId) : undefined;
+        const clusterFeedCount = Array.isArray(cluster?.feedIds)
+          ? cluster.feedIds.length
+          : undefined;
+        return {
+          ...story,
+          ...(Array.isArray(story.relatedArticleIds)
+            ? {
+                relatedArticleIds:
+                  related.length > 0 ? related : artId ? [artId] : [],
+              }
+            : {}),
+          ...(clusterFeedCount !== undefined
+            ? { sourceCount: Math.max(1, clusterFeedCount) }
+            : {}),
+        };
+      });
+    };
+
+    nextTopStories = pruneRelatedOnStories(nextTopStories);
+    nextMissedStories = pruneRelatedOnStories(nextMissedStories);
+    if (
+      nextBriefing &&
+      typeof nextBriefing === 'object' &&
+      !Array.isArray(nextBriefing)
+    ) {
+      const briefingObj = nextBriefing as Record<string, unknown>;
+      nextBriefing = {
+        ...briefingObj,
+        topSignal: pruneRelatedOnStories(briefingObj.topSignal),
+        worthYourTime: pruneRelatedOnStories(briefingObj.worthYourTime),
+        whatChanged: pruneRelatedOnStories(briefingObj.whatChanged),
+      };
+    }
+  }
+
+  let nextActiveFeeds = record.activeFeeds;
+  if (hadAllArticles && Array.isArray(nextAllArticles)) {
+    const counts = new Map<
+      string,
+      { feedId: string; title: string; count: number }
+    >();
+    for (const rawArt of nextAllArticles) {
+      if (!rawArt || typeof rawArt !== 'object' || Array.isArray(rawArt)) {
+        continue;
+      }
+      const art = rawArt as Record<string, unknown>;
+      const fId = typeof art.feed_id === 'string' ? art.feed_id : '';
+      if (!fId) continue;
+      const rawTitle =
+        typeof art.feed_title === 'string' ? art.feed_title.trim() : '';
+      const current = counts.get(fId) || {
+        feedId: fId,
+        title: rawTitle || 'Unknown Feed',
+        count: 0,
+      };
+      current.count += 1;
+      counts.set(fId, current);
+    }
+    nextActiveFeeds = [...counts.values()].sort(
+      (a, b) =>
+        b.count - a.count ||
+        a.title.localeCompare(b.title) ||
+        a.feedId.localeCompare(b.feedId),
+    );
+  } else if (Array.isArray(record.activeFeeds)) {
+    const updatedFeeds: unknown[] = [];
+    for (const rawFeed of record.activeFeeds) {
+      if (!rawFeed || typeof rawFeed !== 'object' || Array.isArray(rawFeed)) {
+        updatedFeeds.push(rawFeed);
+        continue;
+      }
+      const feedEntry = rawFeed as Record<string, unknown>;
+      if (feedEntry.feedId !== feedId) {
+        updatedFeeds.push(feedEntry);
+        continue;
+      }
+      if (
+        action.type === 'delete' ||
+        action.type === 'clear' ||
+        (action.type === 'update' && !action.enabled)
+      ) {
+        changed = true;
+        continue;
+      }
+      if (action.type === 'update' && action.title !== undefined) {
+        const nextTitle = action.title?.trim() || 'Unknown Feed';
+        if (nextTitle !== feedEntry.title) {
+          changed = true;
+          updatedFeeds.push({ ...feedEntry, title: nextTitle });
+          continue;
+        }
+      }
+      updatedFeeds.push(feedEntry);
+    }
+    nextActiveFeeds = updatedFeeds;
+  }
+
+  if (!changed) {
+    return { changed: false, empty: false, payload };
+  }
+
+  const nextRecord: Record<string, unknown> = {
+    ...record,
+    ...(Array.isArray(record.allArticles)
+      ? { allArticles: nextAllArticles }
+      : {}),
+    ...(Array.isArray(record.topStories) ? { topStories: nextTopStories } : {}),
+    ...(Array.isArray(record.missedStories)
+      ? { missedStories: nextMissedStories }
+      : {}),
+    ...(nextBriefing !== undefined ? { briefing: nextBriefing } : {}),
+    ...(Array.isArray(record.themes) ? { themes: nextThemes } : {}),
+    ...(Array.isArray(record.clusters) ? { clusters: nextClusters } : {}),
+    ...(Array.isArray(record.activeFeeds)
+      ? { activeFeeds: nextActiveFeeds }
+      : {}),
+  };
+
+  if (Array.isArray(nextAllArticles)) {
+    const artRecords = nextAllArticles.filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item && typeof item === 'object' && !Array.isArray(item)),
+    );
+    const totalArticles = artRecords.length;
+    const totalFeeds = new Set(
+      artRecords
+        .map((item) => item.feed_id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    ).size;
+    const unreadArticles = artRecords.filter(
+      (item) => !isFlagTrue(item.read),
+    ).length;
+    const savedArticles = artRecords.filter((item) =>
+      isFlagTrue(item.saved),
+    ).length;
+    const readCount = totalArticles - unreadArticles;
+    const visibleUnread = artRecords.filter(
+      (item) => !isFlagTrue(item.read) && !isFlagTrue(item.hidden),
+    ).length;
+    const hiddenRead = artRecords.filter(
+      (item) => isFlagTrue(item.read) && isFlagTrue(item.hidden),
+    ).length;
+    const deduplicatedArticles = Array.isArray(nextClusters)
+      ? nextClusters.length
+      : Math.min(Number(record.deduplicatedArticles) || 0, totalArticles);
+    const pageLimit = Math.max(1, Number(record.limit) || 60);
+
+    nextRecord.totalArticles = totalArticles;
+    nextRecord.totalFeeds = totalFeeds;
+    nextRecord.unreadArticles = unreadArticles;
+    nextRecord.savedArticles = savedArticles;
+    nextRecord.deduplicatedArticles = deduplicatedArticles;
+    nextRecord.totalPages = Math.max(1, Math.ceil(totalArticles / pageLimit));
+
+    if (
+      record.inclusionCounts &&
+      typeof record.inclusionCounts === 'object' &&
+      !Array.isArray(record.inclusionCounts)
+    ) {
+      const prevInclusion = record.inclusionCounts as Record<string, unknown>;
+      const excludedArticles = Math.max(
+        0,
+        Number(prevInclusion.excludedArticles) || 0,
+      );
+      nextRecord.inclusionCounts = {
+        ...prevInclusion,
+        windowArticles: totalArticles + excludedArticles,
+        eligibleArticles: totalArticles,
+        visibleUnread,
+        hiddenRead,
+        read: readCount,
+        unread: unreadArticles,
+        saved: savedArticles,
+        deduplicatedArticles,
+        duplicateArticles: Math.max(0, totalArticles - deduplicatedArticles),
+      };
+    }
+  }
+
+  const empty =
+    hadAllArticles &&
+    Array.isArray(nextAllArticles) &&
+    nextAllArticles.length === 0;
+
+  return {
+    changed: true,
+    empty,
+    payload: nextRecord as OfflineJsonValue,
+  };
+}
+
 export async function reconcileCachedFeed(
   userScope: string,
   feedId: string,
-  action:
-    | { type: 'delete' }
-    | { type: 'clear' }
-    | {
-        type: 'update';
-        enabled: boolean;
-        title?: string | null;
-        openMode?: string | null;
-      },
+  action: FeedReconcileAction,
 ): Promise<void> {
   return serialize(async () => {
+    const timestamp = now();
     const scope = normalizeOfflineScope(userScope);
     const existing = await getScopedArticles(scope);
     const updated: CachedArticle[] = [];
@@ -1113,12 +1754,52 @@ export async function reconcileCachedFeed(
               : {}),
           },
           article,
+          timestamp,
         ),
       );
     }
 
     await commitArticleChanges(existing, updated);
+
+    const existingDigests = (
+      await getAllRecords<CachedDigest>('digests')
+    ).filter(
+      (item) =>
+        item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
+    );
+    const updatedDigests: CachedDigest[] = [];
+    const deletedDigestKeys: string[] = [];
+    for (const digest of existingDigests) {
+      const reconciled = reconcileDigestPayloadForFeed(
+        digest.payload,
+        feedId,
+        action,
+      );
+      if (!reconciled.changed) continue;
+      if (reconciled.empty) {
+        deletedDigestKeys.push(digest.key);
+        continue;
+      }
+      updatedDigests.push({
+        ...digest,
+        payload: reconciled.payload,
+        updatedAt: digest.updatedAt,
+      });
+    }
+    if (updatedDigests.length > 0 || deletedDigestKeys.length > 0) {
+      await replaceRecords('digests', updatedDigests, deletedDigestKeys);
+    }
   });
+}
+
+function isOfflineDigest(value: unknown): value is OfflineDigest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const digest = value as Partial<OfflineDigest>;
+  return (
+    typeof digest.id === 'string' &&
+    digest.id.trim().length > 0 &&
+    digest.payload !== undefined
+  );
 }
 
 function isOfflineArticle(value: unknown): value is OfflineArticle {
@@ -1154,6 +1835,7 @@ export async function refreshOfflineArticleBodies(
   const snapshot = payload as {
     articles?: unknown;
     savedArticles?: unknown;
+    digests?: unknown;
   };
   if (
     !Array.isArray(snapshot.articles) ||
@@ -1165,6 +1847,9 @@ export async function refreshOfflineArticleBodies(
   await cacheOfflineSnapshot(userScope, {
     articles: snapshot.articles.filter(isOfflineArticle),
     savedArticles: snapshot.savedArticles.filter(isOfflineArticle),
+    ...(Array.isArray(snapshot.digests)
+      ? { digests: snapshot.digests.filter(isOfflineDigest) }
+      : {}),
   });
   return true;
 }

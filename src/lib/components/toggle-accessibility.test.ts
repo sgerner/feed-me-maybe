@@ -1,6 +1,11 @@
 import { parseHTML } from 'linkedom';
 import { render } from 'svelte/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  formatSpeechJumpMenuLabels,
+  formatSpeechJumpToolbarLabel,
+  READER_SPEECH_DESCRIPTION_ID,
+} from '#lib/utils/reader-tts.ts';
 import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
 
 const mockPage = vi.hoisted(() => ({
@@ -20,6 +25,8 @@ vi.mock('$app/state', () => ({
 }));
 
 vi.mock('$app/navigation', () => ({
+  afterNavigate: vi.fn(),
+  beforeNavigate: vi.fn(),
   goto: vi.fn(),
   invalidate: vi.fn(),
   refreshAll: vi.fn(),
@@ -27,6 +34,7 @@ vi.mock('$app/navigation', () => ({
 
 import ArticleList from '#lib/components/ArticleList.svelte';
 import ReaderPage from '../../routes/articles/[id]/+page.svelte';
+import DigestPage from '../../routes/digest/+page.svelte';
 import FeedDetailPage from '../../routes/feeds/[id]/+page.svelte';
 import SearchPage from '../../routes/search/+page.svelte';
 
@@ -242,17 +250,25 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(unlikedToggle?.getAttribute('aria-pressed')).toBe('false');
     expect(unlikedToggle?.textContent?.trim()).toBe('Like');
 
-    const listenToggle = unreadUnsavedDoc.querySelector(
+    const listenBtn = unreadUnsavedDoc.querySelector(
       'button[aria-label="Listen to article"]',
     );
-    expect(listenToggle?.getAttribute('aria-pressed')).toBe('false');
-    expect(listenToggle?.textContent?.trim()).toBe('Listen');
+    expect(listenBtn).not.toBeNull();
+    expect(listenBtn?.getAttribute('type')).toBe('button');
+    expect(listenBtn?.hasAttribute('aria-pressed')).toBe(false);
+    expect(listenBtn?.hasAttribute('disabled')).toBe(false);
+    expect(listenBtn?.textContent?.trim()).toBe('Listen');
+    expect(
+      unreadUnsavedDoc.querySelector('button[aria-label="Stop reading aloud"]'),
+    ).toBeNull();
 
     const idleToolbarListen = unreadUnsavedDoc.querySelector(
       'button[aria-label="Read article aloud"]',
     );
     expect(idleToolbarListen).not.toBeNull();
+    expect(idleToolbarListen?.getAttribute('type')).toBe('button');
     expect(idleToolbarListen?.hasAttribute('aria-pressed')).toBe(false);
+    expect(idleToolbarListen?.hasAttribute('disabled')).toBe(false);
 
     const slowerBtn = unreadUnsavedDoc.querySelector(
       'button[aria-label="Slower speech speed"]',
@@ -314,6 +330,107 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(likedToggle?.textContent?.trim()).toBe('Like');
     expect(activeDoc.querySelector('[aria-label="Unsave article"]')).toBeNull();
     expect(activeDoc.querySelector('[aria-label="Remove like"]')).toBeNull();
+
+    const activeSpeechDesc = activeDoc.getElementById(
+      READER_SPEECH_DESCRIPTION_ID,
+    );
+    expect(activeSpeechDesc).not.toBeNull();
+    expect(activeSpeechDesc?.hasAttribute('data-tts-ignore')).toBe(true);
+    expect(activeSpeechDesc?.textContent).toBe('');
+
+    const speechStatusEl = activeDoc.getElementById('reader-tts-status');
+    expect(speechStatusEl?.getAttribute('role')).toBe('status');
+    expect(speechStatusEl?.getAttribute('aria-live')).toBe('polite');
+    expect(speechStatusEl?.hasAttribute('data-tts-ignore')).toBe(true);
+    expect(speechStatusEl?.textContent?.trim()).toBe('');
+
+    // Verify archive mode keeps speech state nodes while iframe mode omits them
+    mockPage.url = new URL('http://localhost/articles/a2?mode=archive');
+    const archiveDoc = renderDom(ReaderPage, {
+      data: {
+        article: {
+          id: 'a2',
+          url: 'https://example.com/a2',
+          title: 'Archived Story',
+          content: '<p>Archived body</p>',
+        },
+      },
+    });
+    expect(
+      archiveDoc.getElementById(READER_SPEECH_DESCRIPTION_ID),
+    ).not.toBeNull();
+    expect(archiveDoc.getElementById('reader-tts-status')).not.toBeNull();
+
+    mockPage.url = new URL('http://localhost/articles/a2?mode=iframe');
+    const iframeDoc = renderDom(ReaderPage, {
+      data: {
+        article: {
+          id: 'a2',
+          url: 'https://example.com/a2',
+          title: 'Embedded Story',
+          content: '<p>Embedded body</p>',
+        },
+      },
+    });
+    expect(iframeDoc.getElementById(READER_SPEECH_DESCRIPTION_ID)).toBeNull();
+    expect(iframeDoc.getElementById('reader-tts-status')).toBeNull();
+
+    // Jump button block count labels satisfy WCAG 2.5.3 Label in Name
+    for (const [index, total] of [
+      [0, 1],
+      [2, 9],
+      [11, 12],
+    ] as const) {
+      const toolbarLabel = formatSpeechJumpToolbarLabel(index, total);
+      expect(toolbarLabel).toBe(
+        `Jump to spoken block (${index + 1} of ${total})`,
+      );
+      const menuLabels = formatSpeechJumpMenuLabels(index, total);
+      expect(menuLabels.visibleLabel).toBe(`Jump (${index + 1}/${total})`);
+      expect(
+        hasExactVisibleLabelPrefix(
+          menuLabels.ariaLabel,
+          menuLabels.visibleLabel,
+        ),
+      ).toBe(true);
+    }
+
+    // Reader controls expose aria-disabled/aria-busy instead of native disabled
+    const fetchFullTextBtn = Array.from(
+      unreadUnsavedDoc.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Fetch full text');
+    expect(fetchFullTextBtn).toBeDefined();
+    expect(fetchFullTextBtn?.hasAttribute('disabled')).toBe(false);
+    expect(fetchFullTextBtn?.getAttribute('aria-disabled')).toBe('false');
+    expect(fetchFullTextBtn?.getAttribute('aria-busy')).toBe('false');
+
+    for (const selector of [
+      'button[aria-label="Save article"]',
+      'button[aria-label="Read article"]',
+      'button[aria-label="Like article"]',
+      'button[aria-label="Dislike and hide article"]',
+      'button[aria-label="Slower speech speed"]',
+      'button[aria-label="Faster speech speed"]',
+      'button[aria-label="Hide article"]',
+    ]) {
+      const btn = unreadUnsavedDoc.querySelector(selector);
+      expect(btn, `Expected ${selector} to exist`).not.toBeNull();
+      expect(
+        btn?.hasAttribute('disabled'),
+        `Expected ${selector} not to render native disabled`,
+      ).toBe(false);
+      expect(btn?.getAttribute('aria-disabled')).toBe('false');
+    }
+    expect(
+      unreadUnsavedDoc
+        .querySelector('button[aria-label="Save article"]')
+        ?.getAttribute('aria-busy'),
+    ).toBe('false');
+    expect(
+      unreadUnsavedDoc
+        .querySelector('button[aria-label="Read article"]')
+        ?.getAttribute('aria-busy'),
+    ).toBe('false');
   });
 
   it('omits aria-pressed on Restore article across manual hides, auto-hides, and dislikes', () => {
@@ -326,6 +443,7 @@ describe('ArticleList and Reader accessible toggle controls', () => {
         explicitly_hidden: true,
         thumbs_down: false,
         rejected: false,
+        locked: true,
       },
       {
         label: 'auto-hide',
@@ -333,6 +451,7 @@ describe('ArticleList and Reader accessible toggle controls', () => {
         explicitly_hidden: false,
         thumbs_down: false,
         rejected: false,
+        locked: false,
       },
       {
         label: 'dislike',
@@ -340,6 +459,7 @@ describe('ArticleList and Reader accessible toggle controls', () => {
         explicitly_hidden: false,
         thumbs_down: true,
         rejected: true,
+        locked: true,
       },
     ];
 
@@ -368,12 +488,24 @@ describe('ArticleList and Reader accessible toggle controls', () => {
         `Missing Restore button for ${scenario.label}`,
       ).not.toBeNull();
       expect(restoreBtn?.hasAttribute('aria-pressed')).toBe(false);
+      expect(restoreBtn?.hasAttribute('disabled')).toBe(false);
+      expect(restoreBtn?.getAttribute('aria-disabled')).toBe('false');
       expect(restoreBtn?.textContent?.trim()).toBe('Restore');
+
+      const likeBtn = doc.querySelector('button[aria-label="Like article"]');
+      expect(likeBtn?.hasAttribute('disabled')).toBe(false);
+      expect(likeBtn?.getAttribute('aria-disabled')).toBe(
+        scenario.locked ? 'true' : 'false',
+      );
 
       const dislikeBtn = doc.querySelector(
         'button[aria-label="Dislike and hide article"]',
       );
       expect(dislikeBtn?.hasAttribute('aria-pressed')).toBe(false);
+      expect(dislikeBtn?.hasAttribute('disabled')).toBe(false);
+      expect(dislikeBtn?.getAttribute('aria-disabled')).toBe(
+        scenario.locked ? 'true' : 'false',
+      );
     }
   });
 
@@ -502,5 +634,181 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(
       showHiddenToggle?.querySelector('span.hidden.lg\\:inline')?.textContent,
     ).toBe('Show hidden');
+  });
+
+  it('exposes constant Save, Read, and Like ToggleButton labels on /digest triage groups and omits aria-pressed on Hide and Dislike', () => {
+    mockPage.url = new URL(
+      'http://localhost/digest?category=Work&signature=snap-1',
+    );
+    mockPage.data = {
+      ...mockPage.data,
+      feedCategories: ['Work'],
+      feeds: [{ id: 'f-work', title: 'Work Feed', category: 'Work' }],
+    };
+
+    const firstArticle = {
+      id: 'dig-1',
+      feed_id: 'f-work',
+      feed_title: 'Work Feed',
+      feed_category: 'Work',
+      url: 'https://example.com/dig-1',
+      title: 'Fresh Briefing Signal',
+      saved: 0,
+      read: 0,
+      hidden: 0,
+      thumbs_up: 0,
+      thumbs_down: 0,
+      published_at: 1_700_000_000_000,
+      fetched_at: 1_700_000_000_000,
+    };
+    const secondArticle = {
+      id: 'dig-2',
+      feed_id: 'f-work',
+      feed_title: 'Work Feed',
+      feed_category: 'Work',
+      url: 'https://example.com/dig-2',
+      title: 'Saved Briefing Signal',
+      saved: 1,
+      read: 1,
+      hidden: 0,
+      thumbs_up: 1,
+      thumbs_down: 0,
+      published_at: 1_700_000_000_000,
+      fetched_at: 1_700_000_000_000,
+    };
+
+    const digestDoc = renderDom(DigestPage, {
+      data: {
+        generatedAt: 1_700_000_100_000,
+        windowDays: 7,
+        windowStart: 1_699_395_300_000,
+        windowEnd: 1_700_000_100_000,
+        limit: 60,
+        category: 'Work',
+        feedId: null,
+        signature: 'snap-1',
+        isHistorical: true,
+        cacheHit: true,
+        aiEnabled: false,
+        aiGenerated: false,
+        synthesisStatus: 'heuristic',
+        totalFeeds: 1,
+        totalArticles: 2,
+        unreadArticles: 1,
+        savedArticles: 1,
+        deduplicatedArticles: 2,
+        headline: 'Work Briefing',
+        summary: 'Summary of Work stories.',
+        takeaways: [],
+        briefing: {
+          headline: 'Work Briefing',
+          summary: 'Summary of Work stories.',
+          topSignal: [
+            {
+              article: firstArticle,
+              reason: 'Top signal reason',
+              status: 'new',
+              sourceCount: 1,
+              relatedArticleIds: ['dig-1'],
+            },
+            {
+              article: secondArticle,
+              reason: 'Second signal reason',
+              status: 'new',
+              sourceCount: 1,
+              relatedArticleIds: ['dig-2'],
+            },
+          ],
+          worthYourTime: [],
+          whatChanged: [],
+          uncertainty: [],
+        },
+        topStories: [],
+        missedStories: [],
+        themes: [],
+        activeFeeds: [{ feedId: 'f-work', title: 'Work Feed', count: 2 }],
+        inclusionCounts: {
+          eligibleArticles: 2,
+          read: 1,
+          unread: 1,
+          visibleUnread: 1,
+          saved: 1,
+          hiddenRead: 0,
+          excludedHiddenUnread: 0,
+          excludedThumbsDown: 0,
+          excludedRejected: 0,
+          deduplicatedArticles: 2,
+          duplicateArticles: 0,
+        },
+        allArticles: [firstArticle, secondArticle],
+        history: [],
+      },
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(digestDoc);
+
+    for (const group of digestDoc.querySelectorAll(
+      '[role="group"][aria-label^="Triage actions for "]',
+    )) {
+      for (const btn of group.querySelectorAll('button')) {
+        const ariaLabel = btn.getAttribute('aria-label') ?? '';
+        const visibleText = (btn.textContent ?? '').replace(/\s+/g, ' ').trim();
+        expect(
+          hasExactVisibleLabelPrefix(ariaLabel, visibleText),
+          `Expected "${ariaLabel}" to start with "${visibleText}"`,
+        ).toBe(true);
+      }
+    }
+
+    const resetScopeBtn = digestDoc.querySelector(
+      'button[aria-label="All feeds — reset briefing scope"]',
+    );
+    expect(resetScopeBtn?.textContent?.trim()).toBe('All feeds');
+
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Save Fresh Briefing Signal"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('false');
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Save Saved Briefing Signal"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(digestDoc.querySelector('[aria-label^="Unsave "]')).toBeNull();
+
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Read Fresh Briefing Signal"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('false');
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Read Saved Briefing Signal"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('true');
+
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Like Fresh Briefing Signal"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('false');
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Like Saved Briefing Signal"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('true');
+
+    expect(
+      digestDoc
+        .querySelector('button[aria-label="Hide Fresh Briefing Signal"]')
+        ?.hasAttribute('aria-pressed'),
+    ).toBe(false);
+    expect(
+      digestDoc
+        .querySelector(
+          'button[aria-label="Dislike and hide Saved Briefing Signal"]',
+        )
+        ?.hasAttribute('aria-pressed'),
+    ).toBe(false);
   });
 });
