@@ -778,6 +778,289 @@ describe('Feed Fetcher', () => {
     }
   });
 
+  it('extracts fallback <img> src across quote styles, quoted chevrons, entities, and malformed prefixes without matching lookalike tags', async () => {
+    const { extractFirstImgSrc, fetchFeed } = await import('./fetcher');
+
+    expect(
+      extractFirstImgSrc(
+        '<p>Intro</p><IMG alt="a > b" title=\'c < d\' SRC = "https://cdn.example.com/hero.jpg?w=800&amp;fit=crop&#038;v=2" />',
+      ),
+    ).toBe('https://cdn.example.com/hero.jpg?w=800&fit=crop&v=2');
+
+    expect(extractFirstImgSrc("<img/src='/images/card.png?x=1&amp;y=2'>")).toBe(
+      '/images/card.png?x=1&y=2',
+    );
+
+    // Ignore tag-name prefixes like <imgx> and bare <img>, and skip empty/missing src
+    expect(
+      extractFirstImgSrc(
+        '<imgx src="https://cdn.example.com/wrong.jpg">' +
+          '<img>' +
+          '<img alt="no src">' +
+          '<img src="">' +
+          '<img src="   ">' +
+          '<img data-src="https://cdn.example.com/lazy.jpg">' +
+          '<img src="https://cdn.example.com/first.jpg" src="https://cdn.example.com/second.jpg">',
+      ),
+    ).toBe('https://cdn.example.com/first.jpg');
+
+    // Restart at unquoted < without using unclosed <img candidate, and preserve offsets after Unicode case-folding chars like İ
+    expect(
+      extractFirstImgSrc(
+        '<p>İstanbul</p><img src="https://cdn.example.com/unclosed.jpg" <img src="https://cdn.example.com/closed.jpg">',
+      ),
+    ).toBe('https://cdn.example.com/closed.jpg');
+
+    // Many unclosed <img prefixes before a closing > or unclosed quote at EOF return empty string rapidly, or fall through to a subsequent valid <img>
+    expect(extractFirstImgSrc(`${'<img '.repeat(20000)}>`)).toBe('');
+    expect(extractFirstImgSrc(`${'<img '.repeat(20000)}src="inert`)).toBe('');
+    expect(
+      extractFirstImgSrc(
+        `${'<img '.repeat(20000)}><img src="https://cdn.example.com/after-unclosed.jpg">`,
+      ),
+    ).toBe('https://cdn.example.com/after-unclosed.jpg');
+
+    // End-to-end RSS, Atom, and JSON Feed fallback resolution and explicit media precedence
+    const rss = `<?xml version="1.0"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>Fallback Images</title>
+          <item>
+            <title>Relative Fallback With Entities</title>
+            <link>https://publisher.example/posts/story-1</link>
+            <content:encoded><![CDATA[<imgx src="https://publisher.example/ignore.jpg"><img alt="x > y" src="../media/lead.jpg?a=1&amp;b=2&#038;c=3">]]></content:encoded>
+          </item>
+          <item>
+            <title>Explicit Media Wins</title>
+            <link>https://publisher.example/posts/story-2</link>
+            <media:thumbnail url="https://publisher.example/explicit.jpg"/>
+            <description><![CDATA[<img src="https://publisher.example/fallback.jpg">]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const atom = `<?xml version="1.0"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Atom Fallback Images</title>
+        <entry>
+          <id>urn:atom:fallback-1</id>
+          <title>Atom Entry</title>
+          <link href="https://publisher.example/atom/entry-1"/>
+          <content type="html">&lt;p&gt;&lt;img alt="1 &amp;gt; 0" src="/assets/atom-hero.png?x=1&amp;amp;y=2"&gt;&lt;/p&gt;</content>
+        </entry>
+      </feed>`;
+    const jsonFeed = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'JSON Fallback Images',
+      home_page_url: 'https://publisher.example/',
+      items: [
+        {
+          id: 'jf-fallback',
+          url: 'https://publisher.example/json/1',
+          title: 'JSON Fallback Item',
+          content_html:
+            '<img><img src="https://publisher.example/json-fallback.webp?k=1&#038;m=2">',
+        },
+        {
+          id: 'jf-explicit',
+          url: 'https://publisher.example/json/2',
+          title: 'JSON Explicit Image Item',
+          image: 'https://publisher.example/json-explicit.webp',
+          content_html:
+            '<img src="https://publisher.example/json-ignored.webp">',
+        },
+      ],
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(rss, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(atom, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(jsonFeed, {
+            headers: { 'content-type': 'application/feed+json' },
+          }),
+        ),
+    );
+    const rssResult = await fetchFeed('https://publisher.example/feed.xml');
+    expect(rssResult.success).toBe(true);
+    expect(rssResult.items[0]?.imageUrl).toBe(
+      'https://publisher.example/media/lead.jpg?a=1&b=2&c=3',
+    );
+    expect(rssResult.items[1]?.imageUrl).toBe(
+      'https://publisher.example/explicit.jpg',
+    );
+
+    const atomResult = await fetchFeed('https://publisher.example/feed.atom');
+    expect(atomResult.success).toBe(true);
+    expect(atomResult.items[0]?.imageUrl).toBe(
+      'https://publisher.example/assets/atom-hero.png?x=1&y=2',
+    );
+
+    const jsonResult = await fetchFeed('https://publisher.example/feed.json');
+    expect(jsonResult.success).toBe(true);
+    expect(jsonResult.items[0]?.imageUrl).toBe(
+      'https://publisher.example/json-fallback.webp?k=1&m=2',
+    );
+    expect(jsonResult.items[1]?.imageUrl).toBe(
+      'https://publisher.example/json-explicit.webp',
+    );
+  });
+
+  it('scans 20000 unclosed <img markers in linear time without stalling concurrent GET /login', async () => {
+    const http = await import('node:http');
+    const { fetchFeed } = await import('./fetcher');
+    const { load: loadLogin } =
+      await import('../../../routes/login/+page.server');
+
+    function buildUnclosedImgFeed(
+      idPrefix: string,
+      repeatCount: number,
+    ): string {
+      const repeated = '<img '.repeat(repeatCount) + 'src="inert';
+      return JSON.stringify({
+        version: 'https://jsonfeed.org/version/1.1',
+        title: `Fixture Feed ${idPrefix}`,
+        home_page_url: 'https://publisher.example/',
+        items: [
+          {
+            id: `${idPrefix}-${repeatCount}`,
+            url: `https://publisher.example/posts/${idPrefix}`,
+            title: `Inert Item ${idPrefix}`,
+            content_html: repeated,
+          },
+        ],
+      });
+    }
+
+    const measureUnclosedImgFetch = async (
+      payload: string,
+    ): Promise<{
+      elapsedMs: number;
+      imageUrl?: string;
+      itemCount: number;
+      success: boolean;
+    }> => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(payload, {
+            headers: { 'content-type': 'application/feed+json' },
+          }),
+        ),
+      );
+      const startedAt = performance.now();
+      const result = await fetchFeed('https://publisher.example/feed.json');
+      return {
+        elapsedMs: performance.now() - startedAt,
+        imageUrl: result.items[0]?.imageUrl,
+        itemCount: result.items.length,
+        success: result.success,
+      };
+    };
+
+    // Warm up JIT before measuring scaling ratio
+    await measureUnclosedImgFetch(buildUnclosedImgFeed('warmup', 1000));
+
+    const feed5000 = buildUnclosedImgFeed('scale', 5000);
+    const feed20000 = buildUnclosedImgFeed('scale', 20000);
+
+    const samples5000: number[] = [];
+    const samples20000: number[] = [];
+    for (let run = 0; run < 5; run += 1) {
+      const r5000 = await measureUnclosedImgFetch(feed5000);
+      expect(r5000.success).toBe(true);
+      expect(r5000.itemCount).toBe(1);
+      expect(r5000.imageUrl).toBeUndefined();
+      expect(r5000.elapsedMs).toBeLessThan(200);
+      samples5000.push(r5000.elapsedMs);
+
+      const r20000 = await measureUnclosedImgFetch(feed20000);
+      expect(r20000.success).toBe(true);
+      expect(r20000.itemCount).toBe(1);
+      expect(r20000.imageUrl).toBeUndefined();
+      expect(r20000.elapsedMs).toBeLessThan(200);
+      samples20000.push(r20000.elapsedMs);
+    }
+
+    const median = (values: number[]) =>
+      [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
+    const scalingRatio =
+      median(samples20000) / Math.max(median(samples5000), 1);
+    expect(scalingRatio).toBeLessThan(5.0);
+
+    const server = http.createServer(async (req, res) => {
+      if (req.method === 'GET' && req.url?.startsWith('/login')) {
+        const data = await loadLogin({
+          cookies: { get: () => undefined },
+          url: new URL(req.url, 'http://127.0.0.1'),
+        } as unknown as Parameters<typeof loadLogin>[0]);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(data));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+
+      const requestLogin = () =>
+        new Promise<{ statusCode?: number; elapsedMs: number }>(
+          (resolve, reject) => {
+            const loginStartedAt = performance.now();
+            const req = http.get(`http://127.0.0.1:${port}/login`, (res) => {
+              res.resume();
+              res.on('end', () => {
+                resolve({
+                  statusCode: res.statusCode,
+                  elapsedMs: performance.now() - loginStartedAt,
+                });
+              });
+            });
+            req.on('error', reject);
+          },
+        );
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(feed20000, {
+            headers: { 'content-type': 'application/feed+json' },
+          }),
+        ),
+      );
+
+      const [feedResult, loginResult] = await Promise.all([
+        fetchFeed('https://publisher.example/feed.json'),
+        requestLogin(),
+      ]);
+
+      expect(feedResult.success).toBe(true);
+      expect(feedResult.items[0]?.imageUrl).toBeUndefined();
+      expect(loginResult.statusCode).toBe(200);
+      expect(loginResult.elapsedMs).toBeLessThan(200);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
   it('parses RSS bare ampersands, image over audio media, empty guid objects, dc:date, and regional timezones', async () => {
     const rss = `<?xml version="1.0"?>
       <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/" xmlns:dc="http://purl.org/dc/elements/1.1/">
