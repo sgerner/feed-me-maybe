@@ -293,7 +293,11 @@
             openMode: openMode || null,
           },
         ).catch(() => undefined);
-        await refreshAll();
+        try {
+          await refreshAll();
+        } catch {
+          // Keep saved state and focus restoration if background refresh fails.
+        }
         setTimeout(() => {
           saveSuccess = false;
         }, 2000);
@@ -322,9 +326,7 @@
         error instanceof Error ? error.message : 'Failed to save settings';
     } finally {
       saving = false;
-      if (focusGuard.shouldRestore()) {
-        await handoffFocus([() => saveButtonEl]);
-      }
+      await handoffFocus([() => saveButtonEl], { guard: focusGuard });
     }
   }
 

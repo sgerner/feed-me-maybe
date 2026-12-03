@@ -6,7 +6,6 @@ import {
   findElementById,
   focusFirstAvailable,
   focusFirstConnected,
-  guardAriaDisabled,
   guardAriaDisabledClick,
   handleEscapeKeydown,
   handoffFocus,
@@ -139,16 +138,6 @@ describe('focus handoff utilities', () => {
     expect(isConnectedFocusable(null)).toBe(false);
   });
 
-  it('guards aria-disabled activations by preventing default only when disabled', () => {
-    const blockedEvent = { preventDefault: vi.fn() };
-    expect(guardAriaDisabled(blockedEvent, true)).toBe(true);
-    expect(blockedEvent.preventDefault).toHaveBeenCalledOnce();
-
-    const allowedEvent = { preventDefault: vi.fn() };
-    expect(guardAriaDisabled(allowedEvent, false)).toBe(false);
-    expect(allowedEvent.preventDefault).not.toHaveBeenCalled();
-  });
-
   it('focuses the first connected candidate and falls back when an opener was unmounted', () => {
     const unmountedOpener = createMockTarget({ isConnected: false });
     const disabledControl = createMockTarget({ disabled: true });
@@ -180,13 +169,34 @@ describe('focus handoff utilities', () => {
 
     const result = await handoffFocus([fallbackButton], {
       flush: async () => undefined,
-      preserveWithin: formContainer,
+      preserveWithin: () => formContainer,
       doc,
     });
 
     expect(result).toBe(activeRadio);
     expect(activeRadio.focusMock).not.toHaveBeenCalled();
     expect(fallbackButton.focusMock).not.toHaveBeenCalled();
+  });
+
+  it('respects FocusGuard when user moves focus outside origin before or during flush', async () => {
+    const { doc, makeElement } = createMockDom();
+    const urlInput = makeElement('INPUT', { id: 'modal-feed-url' });
+    const form = makeElement('FORM', { children: [urlInput] });
+    const outsideButton = makeElement('BUTTON', { id: 'close-modal' });
+
+    urlInput.focus();
+    const guard = createFocusGuard(() => form, { doc });
+
+    const skipped = await handoffFocus([urlInput], {
+      guard,
+      doc,
+      flush: async () => {
+        outsideButton.focus();
+      },
+    });
+
+    expect(skipped).toBeNull();
+    expect(doc.activeElement).toBe(outsideButton);
   });
 
   it('falls back to candidates when activeElement dropped to document.body', async () => {

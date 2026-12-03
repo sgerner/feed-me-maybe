@@ -1,21 +1,5 @@
 import { tick } from 'svelte';
 
-export type FocusTarget = {
-  isConnected?: boolean;
-  disabled?: boolean;
-  hidden?: boolean | string;
-  focus: (options?: FocusOptions) => void;
-  getAttribute?: (name: string) => string | null;
-  closest?: (selector: string) => unknown;
-};
-
-export type FocusContainerLike = {
-  contains: (other: Node | null) => boolean;
-};
-
-export type FocusCandidate =
-  FocusTarget | (() => FocusTarget | null | undefined) | null | undefined;
-
 export type FocusableElement = {
   focus: (options?: FocusOptions) => void;
   contains?: (other: Node | null) => boolean;
@@ -26,6 +10,8 @@ export type FocusableElement = {
   tagName?: string;
   getAttribute?: (name: string) => string | null;
 };
+
+export type FocusTarget = FocusableElement;
 
 export type QueryableElement = FocusableElement & {
   querySelector?: (selector: string) => unknown;
@@ -38,20 +24,23 @@ export type FocusDocumentLike = {
   getElementById?: (id: string) => unknown;
 };
 
-export type HandoffFocusOptions = FocusOptions & {
-  flush?: () => Promise<void>;
-  preserveWithin?: FocusContainerLike | null;
-  doc?: FocusDocumentLike | null;
-};
-
 export type FocusTargetResolver =
   | FocusableElement
   | null
   | undefined
   | (() => FocusableElement | null | undefined);
 
+export type FocusCandidate = FocusTargetResolver;
+
 export type FocusOrigin =
   unknown | (() => unknown) | ReadonlyArray<unknown | (() => unknown)>;
+
+export type HandoffFocusOptions = FocusOptions & {
+  flush?: () => Promise<void>;
+  preserveWithin?: FocusOrigin;
+  guard?: FocusGuard | null;
+  doc?: FocusDocumentLike | null;
+};
 
 export type EscapeKeyEventLike = {
   key: string;
@@ -110,34 +99,20 @@ function getDefaultDocument(
   return typeof document !== 'undefined' ? document : null;
 }
 
-function resolveCandidate(candidate: FocusCandidate): FocusTarget | null {
-  const value = typeof candidate === 'function' ? candidate() : candidate;
-  return value ?? null;
-}
-
 export function isConnectedFocusable(
-  target: FocusTarget | null | undefined,
-): target is FocusTarget {
+  target: FocusableElement | null | undefined,
+): target is FocusableElement {
   if (!target || typeof target.focus !== 'function') return false;
   return !isElementUnavailable(target);
-}
-
-export function guardAriaDisabled(
-  event: { preventDefault: () => void },
-  disabled: boolean,
-): boolean {
-  if (!disabled) return false;
-  event.preventDefault();
-  return true;
 }
 
 export function focusFirstConnected(
   candidates: readonly FocusCandidate[],
   options?: FocusOptions,
-): FocusTarget | null {
+): FocusableElement | null {
   for (const candidate of candidates) {
-    const resolved = resolveCandidate(candidate);
-    if (isConnectedFocusable(resolved)) {
+    const resolved = resolveTarget(candidate);
+    if (resolved) {
       resolved.focus(options);
       return resolved;
     }
@@ -148,19 +123,24 @@ export function focusFirstConnected(
 export async function handoffFocus(
   candidates: readonly FocusCandidate[],
   options: HandoffFocusOptions = {},
-): Promise<FocusTarget | null> {
+): Promise<FocusableElement | null> {
   const {
     flush = tick,
     preserveWithin,
+    guard,
     doc: providedDoc,
     ...focusOptions
   } = options;
+  if (guard && !guard.hadFocus) return null;
+
   await flush();
+
+  if (guard && !guard.shouldRestore()) return null;
 
   const doc = getDefaultDocument(providedDoc);
 
-  if (preserveWithin && doc) {
-    const active = doc.activeElement as FocusTarget | null | undefined;
+  if (preserveWithin !== undefined && preserveWithin !== null && doc) {
+    const active = asFocusableElement(doc.activeElement);
     if (
       !isBodyOrMissingFocus(active, doc) &&
       isConnectedFocusable(active) &&
@@ -177,7 +157,7 @@ export async function runWithFocusHandoff(
   action: () => void | Promise<void>,
   candidates: readonly FocusCandidate[],
   options: HandoffFocusOptions = {},
-): Promise<FocusTarget | null> {
+): Promise<FocusableElement | null> {
   const flush = options.flush ?? tick;
   await action();
   // Flush intermediate reactive effects (such as child stream state updates)

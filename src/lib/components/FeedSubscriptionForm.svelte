@@ -245,9 +245,9 @@
           response.status === 409 ||
           response.status === 422;
         setBusy(false);
-        if (focusGuard.shouldRestore()) {
-          await handoffFocus([() => urlInputEl, resolveSubmitButton]);
-        }
+        await handoffFocus([() => urlInputEl, resolveSubmitButton], {
+          guard: focusGuard,
+        });
         return;
       }
 
@@ -258,9 +258,9 @@
         feedError = 'No readable feeds were found at this URL';
         feedUrlInvalid = true;
         setBusy(false);
-        if (focusGuard.shouldRestore()) {
-          await handoffFocus([() => urlInputEl, resolveSubmitButton]);
-        }
+        await handoffFocus([() => urlInputEl, resolveSubmitButton], {
+          guard: focusGuard,
+        });
         return;
       }
 
@@ -279,9 +279,9 @@
       }
       setBusy(false);
 
-      if (focusGuard.shouldRestore()) {
-        if (previewCandidates.length > 1) {
-          await handoffFocus([
+      if (previewCandidates.length > 1) {
+        await handoffFocus(
+          [
             () =>
               previewContainerEl?.querySelector<HTMLInputElement>(
                 'input[type="checkbox"]:checked:not(:disabled)',
@@ -291,20 +291,25 @@
                 'input[type="checkbox"]:not(:disabled)',
               ),
             () => changeUrlButtonEl,
-          ]);
-        } else if (allSubscribed) {
-          await handoffFocus([() => changeUrlButtonEl, () => cancelButtonEl]);
-        } else {
-          await handoffFocus([resolveSubmitButton, () => changeUrlButtonEl]);
-        }
+          ],
+          { guard: focusGuard },
+        );
+      } else if (allSubscribed) {
+        await handoffFocus([() => changeUrlButtonEl, () => cancelButtonEl], {
+          guard: focusGuard,
+        });
+      } else {
+        await handoffFocus([resolveSubmitButton, () => changeUrlButtonEl], {
+          guard: focusGuard,
+        });
       }
     } catch {
       feedError =
         'Failed to preview feed. Check your connection and try again.';
       setBusy(false);
-      if (focusGuard.shouldRestore()) {
-        await handoffFocus([() => urlInputEl, resolveSubmitButton]);
-      }
+      await handoffFocus([() => urlInputEl, resolveSubmitButton], {
+        guard: focusGuard,
+      });
     } finally {
       if (loading) setBusy(false);
     }
@@ -359,23 +364,21 @@
       if (!response.ok) {
         feedError = payload?.error || 'Failed to add feed';
         setBusy(false);
-        if (focusGuard.shouldRestore()) {
-          await handoffFocus(
-            [
-              () =>
-                previewContainerEl?.querySelector<HTMLInputElement>(
-                  'input[type="checkbox"]:checked:not(:disabled)',
-                ),
-              () =>
-                previewContainerEl?.querySelector<HTMLInputElement>(
-                  'input[type="checkbox"]:not(:disabled)',
-                ),
-              () => changeUrlButtonEl,
-              resolveSubmitButton,
-            ],
-            { preserveWithin: formEl },
-          );
-        }
+        await handoffFocus(
+          [
+            () =>
+              previewContainerEl?.querySelector<HTMLInputElement>(
+                'input[type="checkbox"]:checked:not(:disabled)',
+              ),
+            () =>
+              previewContainerEl?.querySelector<HTMLInputElement>(
+                'input[type="checkbox"]:not(:disabled)',
+              ),
+            () => changeUrlButtonEl,
+            resolveSubmitButton,
+          ],
+          { guard: focusGuard, preserveWithin: () => formEl },
+        );
         return;
       }
 
@@ -386,55 +389,43 @@
           : [];
       const keepOpen = Boolean(allowAddAnother && addAnother);
 
-      if (keepOpen) {
-        feedUrl = '';
-        feedTitle = '';
-        feedCategory = '';
-        candidates = [];
-        selectedCandidateUrls = [];
-        submittedSiteUrl = '';
-        sessionAddedCount += Math.max(1, createdFeeds.length);
-        setBusy(false);
+      try {
         await onSuccess?.(createdFeeds[0] ?? {}, {
           feeds: createdFeeds,
-          addAnother: true,
+          addAnother: keepOpen,
         });
-        if (focusGuard.shouldRestore()) {
-          await handoffFocus([() => urlInputEl]);
-        }
-        return;
+      } catch {
+        // Keep created subscription state and focus restoration if post-create refresh fails.
       }
 
-      await onSuccess?.(createdFeeds[0] ?? {}, {
-        feeds: createdFeeds,
-        addAnother: false,
-      });
       feedUrl = '';
       feedTitle = '';
       feedCategory = '';
       candidates = [];
       selectedCandidateUrls = [];
       submittedSiteUrl = '';
+      if (keepOpen) {
+        sessionAddedCount += Math.max(1, createdFeeds.length);
+      }
+
       setBusy(false);
-      if (formEl?.isConnected && focusGuard.shouldRestore()) {
-        await handoffFocus([() => urlInputEl]);
+      if (keepOpen || (formEl?.isConnected && !formEl.closest?.('[inert]'))) {
+        await handoffFocus([() => urlInputEl], { guard: focusGuard });
       }
     } catch {
       feedError = 'Failed to add feed. Check your connection and try again.';
       setBusy(false);
-      if (focusGuard.shouldRestore()) {
-        await handoffFocus(
-          [
-            () =>
-              previewContainerEl?.querySelector<HTMLInputElement>(
-                'input[type="checkbox"]:checked:not(:disabled)',
-              ),
-            () => changeUrlButtonEl,
-            resolveSubmitButton,
-          ],
-          { preserveWithin: formEl },
-        );
-      }
+      await handoffFocus(
+        [
+          () =>
+            previewContainerEl?.querySelector<HTMLInputElement>(
+              'input[type="checkbox"]:checked:not(:disabled)',
+            ),
+          () => changeUrlButtonEl,
+          resolveSubmitButton,
+        ],
+        { guard: focusGuard, preserveWithin: () => formEl },
+      );
     } finally {
       if (loading) setBusy(false);
     }

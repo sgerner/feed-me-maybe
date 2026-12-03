@@ -219,11 +219,10 @@
     } catch {
       setupError = 'Could not finish setup. Please try again.';
       finishingSetup = false;
-      if (focusGuard.shouldRestore()) {
-        await handoffFocus([resolveStartReadingButton], {
-          preserveWithin: stepTwoCardEl,
-        });
-      }
+      await handoffFocus([resolveStartReadingButton], {
+        guard: focusGuard,
+        preserveWithin: () => stepTwoCardEl,
+      });
     } finally {
       if (finishingSetup) finishingSetup = false;
     }

@@ -347,16 +347,24 @@
 
     if (meta?.addAnother) {
       addToast(toastMessage, 'success');
-      await refreshAll();
+      try {
+        await refreshAll();
+      } catch {
+        // Keep persistent modal session active if background refresh fails.
+      }
       return;
     }
 
     const opener = addFeedPreviouslyFocused;
     await runWithFocusHandoff(async () => {
-      // Refresh the page before closing the modal so empty-state openers
-      // unmount prior to focus restoration.
-      await refreshAll();
-      await tick();
+      try {
+        // Refresh the page before closing the modal so empty-state openers
+        // unmount prior to focus restoration.
+        await refreshAll();
+        await tick();
+      } catch {
+        // Still close the modal and restore focus if post-create refresh fails.
+      }
       suppressAddFeedCleanupFocus = true;
       addFeedPreviouslyFocused = null;
       showAddFeedModal = false;
