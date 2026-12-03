@@ -325,12 +325,26 @@ describe('reading history query, routes, and offline snapshot', () => {
       page: number;
       totalPages: number;
       totalArticles: number;
+      initialHasMore: boolean;
       snapshotAt: number;
     };
     expect(pageData.totalArticles).toBe(60);
     expect(pageData.totalPages).toBe(3);
+    expect(pageData.initialHasMore).toBe(true);
     expect(pageData.articles).toHaveLength(25);
     expect(pageData.articles[0]?.id).toBe('hist-59');
+
+    const lastPageData = (await loadHistoryPage({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/history?page=3'),
+    } as never)) as {
+      articles: Array<{ id: string }>;
+      page: number;
+      initialHasMore: boolean;
+    };
+    expect(lastPageData.page).toBe(3);
+    expect(lastPageData.initialHasMore).toBe(false);
+    expect(lastPageData.articles).toHaveLength(10);
 
     // /api/articles?history=1 pagination
     const apiRes = await getArticlesApi({
@@ -342,11 +356,88 @@ describe('reading history query, routes, and offline snapshot', () => {
       page: number;
       totalPages: number;
       totalArticles: number;
+      hasMore: boolean;
     };
     expect(apiData.page).toBe(2);
     expect(apiData.totalArticles).toBe(60);
+    expect(apiData.hasMore).toBe(true);
     expect(apiData.articles).toHaveLength(25);
     expect(apiData.articles[0]?.id).toBe('hist-34');
+
+    // Snapshot-bounded pagination after marking two page-1 items unread + adding a post-snapshot read item
+    insertTestArticle(db, {
+      id: 'hist-after-snapshot',
+      feedId,
+      title: 'Read After Snapshot',
+      fetchedAt: pageData.snapshotAt + 5_000,
+      read: 1,
+      saved: 1,
+      hidden: 0,
+      now: pageData.snapshotAt + 5_000,
+    });
+    db.prepare(
+      'UPDATE articles SET read_at = ?, saved_at = ? WHERE id = ?',
+    ).run(
+      pageData.snapshotAt + 5_000,
+      pageData.snapshotAt + 5_000,
+      'hist-after-snapshot',
+    );
+    db.prepare(
+      'UPDATE articles SET read = 0, read_at = NULL WHERE id IN (?, ?)',
+    ).run('hist-58', 'hist-45');
+
+    const remainingPage1Ids = pageData.articles
+      .map((a) => a.id)
+      .filter((id) => id !== 'hist-58' && id !== 'hist-45');
+    const gaplessUrl = new URL('http://localhost/api/articles');
+    gaplessUrl.searchParams.set('history', '1');
+    gaplessUrl.searchParams.set('page', '2');
+    gaplessUrl.searchParams.set('offset', '23');
+    gaplessUrl.searchParams.set('limit', '25');
+    gaplessUrl.searchParams.set('snapshotAt', String(pageData.snapshotAt));
+    gaplessUrl.searchParams.set('excludeIds', remainingPage1Ids.join(','));
+
+    const gaplessRes = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: gaplessUrl,
+    } as never);
+    const gaplessData = (await gaplessRes.json()) as {
+      articles: Array<{ id: string }>;
+    };
+    expect(gaplessData.articles).toHaveLength(25);
+    // Item 26 ('hist-34') is not skipped after 2 unread removals, and post-snapshot read is excluded
+    expect(gaplessData.articles[0]?.id).toBe('hist-34');
+    expect(gaplessData.articles[24]?.id).toBe('hist-10');
+    expect(
+      gaplessData.articles.some((a) => a.id === 'hist-after-snapshot'),
+    ).toBe(false);
+
+    // /api/articles?history=1&id=... rehydrates visible history items and omits unread items
+    const byIdRes = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/api/articles?history=1&id=hist-59&id=hist-58&id=hist-after-snapshot',
+      ),
+    } as never);
+    const byIdData = (await byIdRes.json()) as {
+      articles: Array<{ id: string }>;
+    };
+    expect(byIdData.articles.map((a) => a.id)).toEqual([
+      'hist-after-snapshot',
+      'hist-59',
+    ]);
+
+    // /api/articles?saved=1 continues to work independently alongside history=1
+    const savedRes = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/api/articles?saved=1&page=1&limit=25'),
+    } as never);
+    const savedData = (await savedRes.json()) as {
+      articles: Array<{ id: string }>;
+    };
+    expect(savedData.articles.map((a) => a.id)).toEqual([
+      'hist-after-snapshot',
+    ]);
 
     // Bounded /api/offline/articles historyArticles snapshot (50 max)
     const snapshotRes = await getOfflineSnapshot({
@@ -356,7 +447,7 @@ describe('reading history query, routes, and offline snapshot', () => {
       historyArticles: Array<{ id: string }>;
     };
     expect(snapshotData.historyArticles).toHaveLength(50);
-    expect(snapshotData.historyArticles[0]?.id).toBe('hist-59');
-    expect(snapshotData.historyArticles[49]?.id).toBe('hist-10');
+    expect(snapshotData.historyArticles[0]?.id).toBe('hist-after-snapshot');
+    expect(snapshotData.historyArticles[1]?.id).toBe('hist-59');
   });
 });

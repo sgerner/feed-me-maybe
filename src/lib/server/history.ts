@@ -14,6 +14,7 @@ export type HistoryArticlesQueryOptions = {
   offset?: number;
   snapshotAt?: number;
   excludeIds?: string[];
+  ids?: string[];
 };
 
 export type HistoryArticlesQueryResult = {
@@ -21,6 +22,7 @@ export type HistoryArticlesQueryResult = {
   page: number;
   totalPages: number;
   totalArticles: number;
+  hasMore: boolean;
 };
 
 export function readOrderExpression(alias = 'a'): string {
@@ -226,12 +228,18 @@ export function listHistoryArticles(
 
   const queryWhere = [...filterWhere];
   const queryParams = [...filterParams];
+  const requestedIds = (options.ids || []).filter(Boolean).slice(0, 100);
+  if (requestedIds.length > 0) {
+    queryWhere.push(`a.id IN (${requestedIds.map(() => '?').join(', ')})`);
+    queryParams.push(...requestedIds);
+  }
   const excludeIds = (options.excludeIds || []).filter(Boolean).slice(0, 200);
   if (excludeIds.length > 0) {
     queryWhere.push(`a.id NOT IN (${excludeIds.map(() => '?').join(', ')})`);
     queryParams.push(...excludeIds);
   }
 
+  const queryLimit = requestedIds.length > 0 ? limit : limit + 1;
   const rows = db
     .prepare(
       `SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url,
@@ -248,11 +256,17 @@ export function listHistoryArticles(
        ORDER BY ${readExpr} DESC, a.id DESC
        LIMIT ? OFFSET ?`,
     )
-    .all(...queryParams, limit, offset) as Array<
+    .all(
+      ...queryParams,
+      queryLimit,
+      requestedIds.length > 0 ? 0 : offset,
+    ) as Array<
     Omit<HistoryArticleRow, 'hide_on_open'> & { hide_on_open: number }
   >;
 
-  const articles: HistoryArticleRow[] = rows.map((row) => ({
+  const hasMore = requestedIds.length === 0 && rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  const articles: HistoryArticleRow[] = pageRows.map((row) => ({
     ...row,
     read: Boolean(row.read),
     saved: Boolean(row.saved),
@@ -267,5 +281,6 @@ export function listHistoryArticles(
     page,
     totalPages,
     totalArticles,
+    hasMore,
   };
 }

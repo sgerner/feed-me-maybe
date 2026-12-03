@@ -22,6 +22,7 @@
       page?: number;
       totalPages: number;
       totalArticles: number;
+      initialHasMore?: boolean;
       snapshotAt: number;
     };
   } = $props();
@@ -124,6 +125,8 @@
 
   <ArticleList
     bind:articles
+    initialPage={data.page}
+    initialHasMore={data.initialHasMore}
     totalPages={data.totalPages}
     historyOnly
     onSnapshotCountDelta={applySnapshotCountDelta}

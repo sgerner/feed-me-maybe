@@ -21,6 +21,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     page: result.page,
     totalPages: result.totalPages,
     totalArticles: result.totalArticles,
+    initialHasMore: result.hasMore,
     snapshotAt,
   };
 };
