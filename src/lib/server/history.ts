@@ -242,8 +242,8 @@ export function listHistoryArticles(
   const queryLimit = requestedIds.length > 0 ? limit : limit + 1;
   const rows = db
     .prepare(
-      `SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url,
-              a.categories, a.published_at, a.fetched_at, a.read, a.read_at, a.saved,
+      `SELECT a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary, a.image_url,
+              a.categories, a.published_at, a.fetched_at, a.updated_at, a.read, a.read_at, a.saved,
               a.hidden, a.thumbs_up, a.thumbs_down, a.rejected,
               a.heuristic_score, a.combined_score,
               CASE WHEN a.hidden = 1 THEN 1 ELSE 0 END AS hide_on_open,

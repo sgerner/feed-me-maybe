@@ -762,9 +762,9 @@ describe('pinned saved search links and active search matching', () => {
     expect(
       buildPinnedSearchHref({ query: 'quantum is:saved', sort: 'relevance' }),
     ).toBe('/search?q=quantum+is%3Asaved&sort=relevance');
-    expect(buildPinnedSearchHref({ query: 'is:saved', sort: 'relevance' })).toBe(
-      '/search?q=is%3Asaved&sort=relevance',
-    );
+    expect(
+      buildPinnedSearchHref({ query: 'is:saved', sort: 'relevance' }),
+    ).toBe('/search?q=is%3Asaved&sort=relevance');
     expect(buildPinnedSearchHref({ query: 'is:saved', sort: 'recent' })).toBe(
       '/search?q=is%3Asaved&sort=recent',
     );

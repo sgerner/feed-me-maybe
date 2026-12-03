@@ -78,6 +78,7 @@ export const articles = sqliteTable(
     content: text('content').default(''),
     imageUrl: text('image_url').default(''),
     externalUrl: text('external_url').default(''),
+    commentsUrl: text('comments_url').default(''),
     categories: text('categories').default(''), // JSON array of category strings
     publishedAt: integer('published_at', { mode: 'timestamp' }),
     fetchedAt: integer('fetched_at', { mode: 'timestamp' }).notNull(),
@@ -129,19 +130,20 @@ export const articles = sqliteTable(
       index('idx_articles_read_order')
         .on(readOrderExpr, sql`${table.id} DESC`)
         .where(sql`${table.read} = 1`),
-      index('idx_articles_search_counts').on(
-        table.read,
-        table.hidden,
-        table.clearedAt,
-        table.feedId,
-        table.saved,
-        table.rejected,
-        table.thumbsDown,
-        table.categories,
-        table.publishedAt,
-        table.fetchedAt,
-        table.id,
-      ),
+      index('idx_articles_search_counts')
+        .on(
+          table.hidden,
+          table.clearedAt,
+          table.feedId,
+          table.saved,
+          table.rejected,
+          table.thumbsDown,
+          table.categories,
+          table.publishedAt,
+          table.fetchedAt,
+          table.id,
+        )
+        .where(sql`${table.read} = 0`),
       index('idx_articles_effective_publication').on(
         sql`CASE WHEN ${table.publishedAt} IS NOT NULL THEN ${table.publishedAt} ELSE ${table.fetchedAt} END`,
       ),
@@ -302,6 +304,11 @@ export const jobs = sqliteTable(
       index('idx_jobs_active_type_status')
         .on(table.type, table.status)
         .where(sql`${table.status} IN ('queued', 'processing')`),
+      index('idx_jobs_article_lookup').on(
+        table.type,
+        jobArticleIdExpr,
+        table.status,
+      ),
       index('idx_jobs_active_article_lookup')
         .on(table.type, jobArticleIdExpr, table.status, table.createdAt)
         .where(sql`${table.status} IN ('queued', 'processing')`),

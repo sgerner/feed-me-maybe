@@ -1,11 +1,7 @@
 import type { OfflineArticle, OfflineMutationType } from './types';
 
 export type OfflineVisibilityFilter =
-  | 'visible'
-  | 'history'
-  | 'searchable'
-  | 'hidden'
-  | 'rejected';
+  'visible' | 'history' | 'searchable' | 'hidden' | 'rejected';
 
 export function matchesOfflineVisibility(
   article: Pick<

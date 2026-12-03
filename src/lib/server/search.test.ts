@@ -661,7 +661,7 @@ describe('personal search engine', () => {
       await import('./search');
     const db = getDb();
 
-    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 16').run();
     initializeDatabase();
     initializeDatabase();
 
@@ -824,7 +824,7 @@ describe('personal search engine', () => {
       await import('./search');
     const db = getDb();
 
-    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 16').run();
     initializeDatabase();
 
     // 1. INSERT OR REPLACE on primary key (same id) removes stale terms and indexes updated terms
@@ -1765,45 +1765,93 @@ describe('personal search engine', () => {
     }
   });
 
-  it('verifies search parity across pre-v14 migrated rows, unique v14/v15 migrations, scopes, and offline snapshots', async () => {
+  it('verifies search parity across pre-v16 migrated rows, legacy read_at=NULL rows, unique v16/v17 migrations, scopes, and offline snapshots', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
     const { recordInteraction } = await import('./interactions');
-    const { countSearchMatches, countSearchMatchesBatch, searchArticles } =
-      await import('./search');
+    const {
+      countSearchMatches,
+      countSearchMatchesBatch,
+      parseSearchQuery,
+      searchArticles,
+    } = await import('./search');
     const { searchCachedArticles } = await import('#lib/search-query.ts');
     const { GET: getOfflineSnapshot } =
       await import('../../routes/api/offline/articles/+server');
     const db = getDb();
 
-    // 1. Simulate a pre-v14 database state (drop v14/v15 artifacts & triggers, re-run migrations 14 & 15)
+    // 1. Simulate a pre-v16 database state with legacy rowid-keyed FTS triggers
+    // and a legacy read row whose read_at is NULL, then upgrade via v16 & v17.
     db.exec(`
-      DROP TRIGGER IF EXISTS articles_ai;
-      DROP TRIGGER IF EXISTS articles_ad;
-      DROP TRIGGER IF EXISTS articles_au;
+      DROP TRIGGER IF EXISTS articles_search_after_insert;
+      DROP TRIGGER IF EXISTS articles_search_after_update;
+      DROP TRIGGER IF EXISTS articles_search_after_delete;
+      DROP TRIGGER IF EXISTS feeds_search_after_update;
       DROP INDEX IF EXISTS idx_articles_read_order;
       DROP INDEX IF EXISTS idx_articles_search_counts;
       DROP INDEX IF EXISTS idx_saved_searches_pinned_order;
       DROP TABLE IF EXISTS article_search_map;
-      DELETE FROM schema_migrations WHERE version IN (14, 15);
+      DELETE FROM article_search;
+      INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+      SELECT a.rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+             strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+             COALESCE(f.title, ''),
+             TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
+      FROM articles a JOIN feeds f ON f.id = a.feed_id;
+      DELETE FROM schema_migrations WHERE version IN (16, 17);
     `);
 
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, guid, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, read_at, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, 'feed-science', ?, ?, ?, ?, ?, ?, '["quantum","legacy"]', ?, ?, 1, NULL, 0, 0, 0, 79, 79, ?, ?)`,
+    ).run(
+      'article-legacy-read-null-ts',
+      'guid-legacy-read-null-ts',
+      'https://legacy.example.com/archive/quantum-notes',
+      'Legacy quantum archive before read_at column',
+      ' Emmy Noether ',
+      'Historical quantum symmetry notes.',
+      'Pre-migration article body with legacy NULL read_at timestamp.',
+      now - 9_000,
+      now - 9_000,
+      now - 900,
+      now - 900,
+    );
+
+    initializeDatabase();
+    // Verify second-startup initializeDatabase() idempotency
     initializeDatabase();
 
     const versions = db
       .prepare(
-        'SELECT version, name FROM schema_migrations WHERE version IN (14, 15) ORDER BY version ASC',
+        'SELECT version, name FROM schema_migrations WHERE version IN (16, 17) ORDER BY version ASC',
       )
       .all();
     expect(versions).toEqual([
-      { version: 14, name: 'decouple_fts_keys_and_triggers' },
-      { version: 15, name: 'articles_read_order_and_search_indexes' },
+      { version: 16, name: 'decouple_fts_keys_and_triggers' },
+      { version: 17, name: 'articles_read_order_and_search_indexes' },
     ]);
 
-    // 2. Mutate an old row via UPDATE, open a hide_on_open read story, delete a row, and VACUUM so rowids diverge
+    // 2. Churn SQLite rowids via DELETE + INSERT OR REPLACE + UPDATE + VACUUM,
+    // and record a pure hide_on_open read story.
     db.prepare(
       'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
     ).run('hide_on_open', 'true', now);
+
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, guid, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES ('article-ephemeral-gap', 'feed-science', 'guid-gap', 'https://example.com/gap',
+               'Ephemeral row', 'Gap', 'Gap', 'Gap', '[]', ?, ?, 0, 0, 0, 0, 10, 10, ?, ?)`,
+    ).run(now - 7_000, now - 7_000, now, now);
+    db.prepare('DELETE FROM articles WHERE id = ?').run(
+      'article-ephemeral-gap',
+    );
 
     db.prepare(
       `INSERT INTO articles
@@ -1833,12 +1881,36 @@ describe('personal search engine', () => {
       'article-climate',
     );
 
-    // Update pre-v14 row so article_search_map allocates a fresh AUTOINCREMENT fts_rowid != articles.rowid
-    db.prepare('UPDATE articles SET summary = ? WHERE id = ?').run(
-      'Updated pre-v14 quantum processor summary after migration.',
-      'article-quantum',
-    );
+    // Replace pre-v16 row via INSERT OR REPLACE + VACUUM so articles.rowid != fts_rowid
+    db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, guid, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES ('article-quantum', 'feed-science', 'guid-quantum', 'https://example.com/quantum',
+               'Quantum breakthrough', 'Ada Lovelace',
+               'Updated pre-v16 quantum processor summary after INSERT OR REPLACE.',
+               'Quantum computing processors reached a new coherence milestone.',
+               '["physics","quantum"]', ?, ?, 0, 1, 0, 0, 92, 92, ?, ?)`,
+    ).run(now - 1_000, now - 1_000, now, now);
     db.exec('VACUUM');
+
+    const rowidCheck = db
+      .prepare(
+        `SELECT a.rowid AS article_rowid, m.fts_rowid AS fts_rowid
+         FROM articles a
+         JOIN article_search_map m ON m.article_id = a.id
+         WHERE a.id = 'article-quantum'`,
+      )
+      .get() as { article_rowid: number; fts_rowid: number };
+    expect(rowidCheck.fts_rowid).not.toBe(rowidCheck.article_rowid);
+
+    // Verify FTS5 highlight snippet still binds cleanly after rowid divergence
+    const quantumRes = searchArticles({ query: 'quantum', sort: 'relevance' });
+    const quantumHit = quantumRes.articles.find(
+      (item) => item.id === 'article-quantum',
+    );
+    expect(quantumHit?.titleHighlight).toContain('<mark>Quantum</mark>');
 
     // 3. Fetch real offline snapshot payload from GET /api/offline/articles and deduplicate by id (matching IndexedDB store)
     const snapshotResponse = await getOfflineSnapshot({
@@ -1866,7 +1938,7 @@ describe('personal search engine', () => {
       typeof searchCachedArticles
     >[0];
 
-    // 4. Verify exact result & ordering parity across old rows, DSL scopes, read/history, and sort modes
+    // 4. Verify exact result & ordering parity across old rows (including read_at=NULL), DSL scopes, read/history, negations, and sort modes
     const parityQueries: Array<{
       query: string;
       sort: 'relevance' | 'recent';
@@ -1877,11 +1949,24 @@ describe('personal search engine', () => {
       { query: 'content:mitigation domain:lab.example.com', sort: 'relevance' },
       { query: 'url:/climate category:environment is:read', sort: 'recent' },
       { query: 'is:read', sort: 'recent' },
+      { query: '-is:unread', sort: 'recent' },
       { query: 'is:unread,saved', sort: 'relevance' },
       { query: 'feed:"Science Feed" -climate', sort: 'recent' },
+      { query: 'NOT "warming acceleration" after:7d', sort: 'recent' },
     ];
 
-    for (const { query, sort } of parityQueries) {
+    const parsedBatch = parityQueries.map(({ query }) =>
+      parseSearchQuery(query),
+    );
+    const batchedWithTotals = countSearchMatchesBatch(parsedBatch, {
+      includeTotal: true,
+    });
+    const batchedUnreadOnly = countSearchMatchesBatch(parsedBatch, {
+      includeTotal: false,
+    });
+
+    for (let idx = 0; idx < parityQueries.length; idx += 1) {
+      const { query, sort } = parityQueries[idx];
       const onlineIds = searchArticles({ query, sort }).articles.map(
         (a) => a.id,
       );
@@ -1896,10 +1981,44 @@ describe('personal search engine', () => {
       });
 
       const singleCounts = countSearchMatches(query);
-      const batchCounts = countSearchMatchesBatch([
-        (await import('./search')).parseSearchQuery(query),
-      ])[0];
-      expect(batchCounts).toEqual(singleCounts);
+      expect(batchedWithTotals[idx]).toEqual(singleCounts);
+      expect(batchedUnreadOnly[idx]).toEqual({
+        unreadCount: singleCounts.unreadCount,
+        totalCount: 0,
+      });
     }
+
+    // Legacy read_at = NULL row falls back to updated_at (now - 900) between opened-history (now - 200) and climate (now - 1500)
+    expect(
+      searchArticles({ query: 'is:read', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual([
+      'article-opened-history',
+      'article-legacy-read-null-ts',
+      'article-climate',
+    ]);
+  });
+
+  it('projects externalUrl and commentsUrl on search results', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { searchArticles } = await import('./search');
+    const db = getDb();
+
+    db.prepare(
+      'UPDATE articles SET external_url = ?, comments_url = ? WHERE id = ?',
+    ).run(
+      'https://publisher.example/quantum-paper',
+      'https://news.ycombinator.com/item?id=4242',
+      'article-quantum',
+    );
+
+    const res = searchArticles({ query: 'quantum', sort: 'relevance' });
+    const match = res.articles.find((item) => item.id === 'article-quantum');
+    expect(match).toMatchObject({
+      id: 'article-quantum',
+      externalUrl: 'https://publisher.example/quantum-paper',
+      commentsUrl: 'https://news.ycombinator.com/item?id=4242',
+    });
   });
 });

@@ -33,11 +33,7 @@ export type SavedSearchInput = {
 };
 
 export type SavedSearchField =
-  | 'name'
-  | 'query'
-  | 'description'
-  | 'sort'
-  | 'pinned';
+  'name' | 'query' | 'description' | 'sort' | 'pinned';
 
 export class SavedSearchError extends Error {
   status: number;
@@ -347,7 +343,15 @@ export function updateSavedSearch(
     `UPDATE saved_searches
      SET name = ?, query = ?, description = ?, sort = ?, pinned = ?, updated_at = ?
      WHERE id = ?`,
-  ).run(name, queryState.query, description, sort, pinned ? 1 : 0, updatedAt, id);
+  ).run(
+    name,
+    queryState.query,
+    description,
+    sort,
+    pinned ? 1 : 0,
+    updatedAt,
+    id,
+  );
   const updatedRow = db
     .prepare(`SELECT ${SAVED_SEARCH_COLUMNS} FROM saved_searches WHERE id = ?`)
     .get(id) as SavedSearchRow;

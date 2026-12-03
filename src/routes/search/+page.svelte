@@ -63,6 +63,8 @@
     id: string;
     feed_id?: string | null;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     author?: string | null;
     summary?: string | null;
@@ -142,11 +144,9 @@
     (
       untrack(() => pageData?.savedSearches) ??
       (pageStore.data.savedSearches as
-        | Partial<SavedSearchItem>[]
-        | undefined) ??
+        Partial<SavedSearchItem>[] | undefined) ??
       (pageStore.data.pinnedSearches as
-        | Partial<SavedSearchItem>[]
-        | undefined) ??
+        Partial<SavedSearchItem>[] | undefined) ??
       []
     ).map(normalizeSavedSearchItem),
   );
@@ -299,6 +299,14 @@
       id: String(article.id),
       feed_id: feedId,
       url: String(article.url || ''),
+      external_url:
+        (article.externalUrl as string | null) ??
+        (article.external_url as string | null) ??
+        null,
+      comments_url:
+        (article.commentsUrl as string | null) ??
+        (article.comments_url as string | null) ??
+        null,
       title: String(article.title || 'Untitled'),
       author: (article.author as string | null) ?? null,
       summary: (article.summary as string | null) ?? null,

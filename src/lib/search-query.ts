@@ -24,20 +24,10 @@ const CONCRETE_STATE_VALUES: readonly ConcreteSearchStateFilter[] = [
 ];
 
 export type SearchScope =
-  | 'all'
-  | 'title'
-  | 'content'
-  | 'author'
-  | 'domain'
-  | 'url';
+  'all' | 'title' | 'content' | 'author' | 'domain' | 'url';
 
 export type SearchDatePresetValue =
-  | ''
-  | '24h'
-  | '7d'
-  | '30d'
-  | 'P1Y'
-  | 'custom';
+  '' | '24h' | '7d' | '30d' | 'P1Y' | 'custom';
 
 export type SavedSearchQueryTarget = {
   id: string;
@@ -2460,7 +2450,14 @@ function buildTokenizedOfflineFields(
     feedTitle,
     category,
     bodyCombined: [...summary, ...content],
-    all: [...title, ...author, ...summary, ...content, ...feedTitle, ...category],
+    all: [
+      ...title,
+      ...author,
+      ...summary,
+      ...content,
+      ...feedTitle,
+      ...category,
+    ],
   };
 }
 
@@ -2537,7 +2534,9 @@ function evaluateOfflineFtsEntries(
   return true;
 }
 
-function computeOfflineEffectiveScore(article: CachedSearchableArticle): number {
+function computeOfflineEffectiveScore(
+  article: CachedSearchableArticle,
+): number {
   const combined =
     typeof article.combined_score === 'number' &&
     Number.isFinite(article.combined_score) &&
@@ -2557,7 +2556,8 @@ function computeOfflineRankingScore(
   const base = computeOfflineEffectiveScore(article);
   const pubTs = effectivePublicationTimestamp(article) ?? nowMs;
   const ageDays = Math.max(0, (nowMs - pubTs) / 86_400_000);
-  const recentBoost = ageDays <= 1 ? 8 : ageDays <= 3 ? 4 : ageDays <= 7 ? 1.5 : 0;
+  const recentBoost =
+    ageDays <= 1 ? 8 : ageDays <= 3 ? 4 : ageDays <= 7 ? 1.5 : 0;
   const agePenalty = Math.min(28, ageDays / 45);
   const feedback =
     (article.thumbs_up ? 14 : 0) -
@@ -2664,7 +2664,6 @@ function evaluateOfflineArticle(
   const isRejected = Boolean(article.rejected || article.thumbs_down);
   const positiveFeeds = getPositiveFeedFilters(filters);
   const positiveCategories = getPositiveCategoryFilters(filters);
-  const positiveFts = hasPositiveFts(parsed);
 
   if (article.cleared_at != null && !isSaved) {
     return { matches: false };
@@ -2801,7 +2800,8 @@ export function matchesOfflineSearchArticle(
   const catOverride = article.feed_id
     ? feedCategoryById?.[article.feed_id]
     : undefined;
-  return evaluateOfflineArticle(article, parsed, undefined, catOverride).matches;
+  return evaluateOfflineArticle(article, parsed, undefined, catOverride)
+    .matches;
 }
 
 export function searchCachedArticles<T extends CachedSearchableArticle>(

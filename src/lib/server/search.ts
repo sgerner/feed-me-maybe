@@ -45,6 +45,8 @@ export type SearchArticle = {
   id: string;
   feedId: string;
   url: string;
+  externalUrl: string | null;
+  commentsUrl: string | null;
   title: string;
   author: string | null;
   summary: string | null;
@@ -384,7 +386,7 @@ function limitValue(limit: number | undefined): number {
 }
 
 const BASE_ARTICLE_COLUMNS = `
-  a.id, a.feed_id, a.url, a.title, a.author, a.summary, a.image_url,
+  a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary, a.image_url,
   a.categories, a.published_at, a.fetched_at, a.read, a.saved,
   a.hidden,
   CASE WHEN a.hidden = 1 AND ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
@@ -428,6 +430,8 @@ function toSearchArticle(row: Record<string, unknown>): SearchArticle {
     id: String(row.id),
     feedId: String(row.feed_id),
     url: String(row.url),
+    externalUrl: (row.external_url as string | null) ?? null,
+    commentsUrl: (row.comments_url as string | null) ?? null,
     title: String(row.title || ''),
     author: (row.author as string | null) ?? null,
     summary: (row.summary as string | null) ?? null,
@@ -763,8 +767,7 @@ export function countSearchMatchesBatch(
     const chunk = queries.slice(offset, offset + MAX_QUERIES_PER_BATCH);
     const built = buildBatchCountQuery(chunk, { includeTotal });
     const row = db.prepare(built.sql).get(...built.params) as
-      | Record<string, number | null>
-      | undefined;
+      Record<string, number | null> | undefined;
     for (let index = 0; index < chunk.length; index += 1) {
       results.push({
         unreadCount: Number(row?.[`u_${index}`] ?? 0),
@@ -1064,8 +1067,7 @@ export function findSearchNeighbors(
              SELECT previous_id, next_id FROM ordered WHERE id = ?`,
           )
           .get(...parts.params, articleId) as
-          | { previous_id: string | null; next_id: string | null }
-          | undefined)
+          { previous_id: string | null; next_id: string | null } | undefined)
       : (db
           .prepare(
             `WITH matched AS (
@@ -1083,8 +1085,7 @@ export function findSearchNeighbors(
              SELECT previous_id, next_id FROM ordered WHERE id = ?`,
           )
           .get(...parts.params, articleId) as
-          | { previous_id: string | null; next_id: string | null }
-          | undefined);
+          { previous_id: string | null; next_id: string | null } | undefined);
 
     return {
       previous: row?.previous_id ?? null,
