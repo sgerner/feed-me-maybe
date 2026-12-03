@@ -1540,6 +1540,48 @@ describe('offline article cache', () => {
         state_changed_at: 43_000,
       });
 
+      // 2b. Pending outbox unsave on a paused feed's bookmark causes a subsequent metadata-only category rename (#213) to evict it while keeping still-protected bookmarks updated
+      const pendingUnsaveOnPaused: OfflineMutation = {
+        id: 'bulk-pending-unsave-paused',
+        idempotencyKey: 'key-bulk-pending-unsave-paused',
+        scope: 'reader',
+        articleId: 'a-server-saved',
+        type: 'unsave',
+        dedupeKey: 'a-server-saved:save',
+        sequence: 5,
+        queuedAt: 140,
+        attempts: 0,
+        nextAttemptAt: 140,
+        state: 'pending',
+      };
+      outbox.set(pendingUnsaveOnPaused.id, pendingUnsaveOnPaused);
+      dispatchedEvents.length = 0;
+      replaceSpy.mockClear();
+      await syncOfflineFeedAction('reader', ['feed-a', 'feed-b'], {
+        type: 'update',
+        category: 'Archived Security',
+      });
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      expect(dispatchedEvents).toEqual([OFFLINE_ARTICLES_CHANGED_EVENT]);
+      const afterPausedRename = await getCachedArticles('reader');
+      expect(afterPausedRename.map((item) => item.id)).not.toContain(
+        'a-server-saved',
+      );
+      expect(
+        afterPausedRename.find((item) => item.id === 'a-pending-save'),
+      ).toMatchObject({
+        saved: true,
+        feed_enabled: false,
+        feed_category: 'Archived Security',
+      });
+      expect(
+        afterPausedRename.find((item) => item.id === 'b-local-only-saved'),
+      ).toMatchObject({
+        saved: true,
+        feed_enabled: false,
+        feed_category: 'Archived Security',
+      });
+
       // 3. Bulk clear across ['feed-b', 'feed-c'] drops unsaved items on feed-c while keeping protected saved items on feed-b
       dispatchedEvents.length = 0;
       replaceSpy.mockClear();
@@ -1553,7 +1595,6 @@ describe('offline article cache', () => {
       ).toEqual([
         'a-pending-save',
         'a-recovery-saved',
-        'a-server-saved',
         'b-auth-blocked-save',
         'b-local-only-saved',
         'u-unsaved',

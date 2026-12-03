@@ -1236,7 +1236,11 @@ async function reconcileCachedFeedMap(
         continue;
       }
       if (action.type !== 'update') continue;
-      if (action.enabled === false && !isSavedOrProtected) {
+      const isDisabled =
+        action.enabled === false ||
+        (action.enabled === undefined &&
+          (article.feed_enabled === false || article.feed_enabled === 0));
+      if (isDisabled && !isSavedOrProtected) {
         continue;
       }
       updated.push(
@@ -1317,14 +1321,16 @@ function triggerOfflineBodyRefreshIfOnline(
   }
 }
 
+export type SyncOfflineFeedActionOptions = {
+  resumed?: boolean;
+  fetchImpl?: typeof fetch;
+};
+
 export async function syncOfflineFeedAction(
   userScope: string | null | undefined,
   feedIds: string | ReadonlyArray<string>,
   action: ReconcileCachedFeedAction,
-  options: {
-    resumed?: boolean;
-    fetchImpl?: typeof fetch;
-  } = {},
+  options: SyncOfflineFeedActionOptions = {},
 ): Promise<void> {
   const scope = userScope?.trim() || 'admin';
   await reconcileCachedFeeds(scope, feedIds, action);

@@ -52,7 +52,7 @@
 
   type StatusFilter = 'all' | 'active' | 'paused' | 'errored';
 
-  let { data }: { data: { feeds: Feed[]; userId?: string } } = $props();
+  let { data }: { data: { feeds: Feed[]; userId?: string | null } } = $props();
   let query = $state('');
   let statusFilter = $state<StatusFilter>('all');
   let selectedIds = $state<string[]>([]);

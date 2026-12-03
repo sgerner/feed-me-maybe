@@ -18,6 +18,7 @@ export {
   syncOfflineFeedUpdates,
   type ReconcileCachedFeedAction,
   type ReconcileCachedFeedUpdateEntry,
+  type SyncOfflineFeedActionOptions,
 } from './store';
 export {
   dismissBlockedOfflineMutations,

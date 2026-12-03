@@ -82,7 +82,7 @@
       snapshotAt?: number;
       proxyAvailable?: boolean;
       feedCategories?: string[];
-      userId?: string;
+      userId?: string | null;
     };
   }>();
 
