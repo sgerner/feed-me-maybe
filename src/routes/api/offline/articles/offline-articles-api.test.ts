@@ -211,7 +211,7 @@ describe('GET /api/offline/articles', () => {
     const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
     const { getWeeklyDigestArticles, projectDigestResponse } =
       await import('#lib/server/digest.ts');
-    const { getCachedDigests, refreshOfflineArticleBodies } =
+    const { getCachedArticles, getCachedDigests, refreshOfflineArticleBodies } =
       await import('#lib/offline/store.ts');
     const { GET } = await import('./+server');
     const db = testDb.db;
@@ -327,6 +327,10 @@ describe('GET /api/offline/articles', () => {
         'UPDATE articles SET published_at = ?, fetched_at = ?, thumbs_down = 1, heuristic_score = 2, combined_score = 2 WHERE id = ?',
       ).run(now - 20 * 86_400_000, now - 20 * 86_400_000, 'orig-third-aged');
       db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, created_at)
+         VALUES ('am-third', 'orig-third-aged', 'Ready AI recovery summary.', 'ready', ?)`,
+      ).run(now + 1_200);
+      db.prepare(
         'UPDATE articles SET rejected = 1, cleared_at = ?, thumbs_up = 1 WHERE id = ?',
       ).run(now + 1_500, 'orig-fourth-cleared-rejected');
       insertTestArticle(db, {
@@ -350,6 +354,12 @@ describe('GET /api/offline/articles', () => {
       expect(aiSpy).not.toHaveBeenCalled();
 
       const serverBody = (await res.clone().json()) as {
+        recoveryArticles: Array<{
+          id: string;
+          summary?: string | null;
+          hide_reason?: string | null;
+          state_changed_at?: number | null;
+        }>;
         digests: Array<{
           id: string;
           payload: {
@@ -364,6 +374,13 @@ describe('GET /api/offline/articles', () => {
           };
         }>;
       };
+      expect(
+        serverBody.recoveryArticles.find((a) => a.id === 'orig-third-aged'),
+      ).toMatchObject({
+        id: 'orig-third-aged',
+        summary: 'Ready AI recovery summary.',
+        hide_reason: 'rejected',
+      });
       const serverHydrated = serverBody.digests.find(
         (d) => d.id === 'briefing-7',
       )!.payload;
@@ -452,6 +469,16 @@ describe('GET /api/offline/articles', () => {
       expect(payload.allArticles[3]).toMatchObject({
         id: 'orig-fourth-cleared-rejected',
         thumbs_up: 1,
+      });
+
+      const cachedAfterHydration = await getCachedArticles('reader');
+      expect(
+        cachedAfterHydration.find((a) => a.id === 'orig-third-aged'),
+      ).toMatchObject({
+        id: 'orig-third-aged',
+        summary: 'Ready AI recovery summary.',
+        thumbs_down: true,
+        hide_reason: 'rejected',
       });
     } finally {
       aiSpy.mockRestore();
