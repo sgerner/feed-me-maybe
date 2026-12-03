@@ -4,12 +4,14 @@
 
 Self-hosted AI-powered RSS reader built with SvelteKit 3, Svelte 5 (runes), SQLite (`better-sqlite3`), Drizzle ORM schema definitions, Workbox PWA (`@vite-pwa/sveltekit`), an optional Cloudflare Worker proxy (`reddit-proxy/`), and TypeScript/Python evaluation utilities (`scripts/`).
 
+This repository runs two required GitHub Actions jobs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `verify` and `docker`. Run the matching checks locally before opening or updating a pull request.
+
 ## Runtime Isolation Boundaries
 
 TypeScript type checking (`npm run check`) and ESLint (`npm run lint`) isolate globals across five execution environments. Keep imports and global usage within each runtime's boundary:
 
 - **SvelteKit App & Server (`tsconfig.json`)**: Covers `src/**` (excluding `src/sw.ts`), `static/**/*.js`, `reddit-proxy/**/*.ts`, and root config files with `"erasableSyntaxOnly": true`.
-  - **Browser modules** (`**/*.svelte`, `static/**/*.js`, `src/lib/client/**`, `src/lib/components/**`, `src/lib/stores/**`, `src/lib/offline/sync.ts`, `src/lib/offline/index.ts`, `src/lib/utils/{disclosure-menu,focus,focus-trap,keyboard-shortcuts}.ts`, `+page.ts`, `+layout.ts`) may use DOM globals (`window`, `document`, `localStorage`) and must not reference Node globals (`Buffer`, `process`).
+  - **Browser modules** (`**/*.svelte`, `static/**/*.js`, `src/lib/client/**`, `src/lib/components/**`, `src/lib/stores/**`, `src/lib/offline/sync.ts`, `src/lib/offline/index.ts`, `src/lib/utils/{disclosure-menu,focus,focus-trap,keyboard-shortcuts,reader-tts}.ts`, `+page.ts`, `+layout.ts`) may use DOM globals (`window`, `document`, `localStorage`) and must not reference Node globals (`Buffer`, `process`).
   - **Server modules** (`src/lib/server/**`, `src/hooks.server.ts`, `src/env.ts`, `+server.ts`, `+page.server.ts`, `+layout.server.ts`) may use Node globals (`Buffer`, `process`) and must not reference DOM or worker globals (`window`, `document`, `localStorage`, `indexedDB`, `caches`, `self`).
   - **Shared modules** (`src/lib/**` outside `client/`, `server/`, `components/`, `stores/`, and `offline/`) must remain runtime-neutral.
 - **Service Worker (`tsconfig.sw.json`)**: Extends `$app/tsconfig/service-worker` with `"types": []` and `"erasableSyntaxOnly": true` for `src/sw.ts` and its worker-safe `src/lib/offline/{db,outbox,state,store,types}.ts` dependencies. Keep `window`/`document` listeners in `src/lib/offline/sync.ts`, and do not reference DOM or Node globals in worker-imported modules.
@@ -19,8 +21,13 @@ TypeScript type checking (`npm run check`) and ESLint (`npm run lint`) isolate g
 
 ## Environment Setup
 
-- **Node.js**: `>=22.19.0` (CI and Docker use Node 26). Install dependencies with `npm ci` (or `npm install`).
-- **Python 3.12**: Used by evaluation scripts and unit tests in `scripts/`. Create a local virtual environment so `ruff` and `mypy` are on `PATH`:
+- **Node.js**: `>=22.19.0` (CI and the Docker image run on Node 26). Install dependencies using the same flags as CI:
+
+```bash
+npm ci --ignore-scripts --no-audit --no-fund
+```
+
+- **Python `3.12+`**: Used by evaluation scripts, linting, type checks, and unit tests in `scripts/`. Create a local virtual environment so `ruff` and `mypy` are on `PATH`:
 
 ```bash
 python3 -m venv .venv
@@ -30,11 +37,36 @@ python -m pip install -r requirements-dev.txt
 
 `package.json` invokes `ruff` and `mypy` directly rather than `python3 -m ...` so standalone binaries, `.venv/bin`, and CI runners resolve tools consistently on `PATH`.
 
+- **Docker** (with `curl` on the host): Required for `jobs.docker` container smoke verification (`npm run test:container`).
 - **Test secret**: Set `APP_SECRET` to a random value of at least 32 characters when running tests locally (`vitest.config.ts` isolates `.env` loading to `src/`, so a root `.env` file is not loaded during Vitest runs):
 
 ```bash
 export APP_SECRET=ci-only-test-key-not-for-production
 ```
+
+## Development Commands
+
+| Command                  | Description                                                                                      |
+| ------------------------ | ------------------------------------------------------------------------------------------------ |
+| `npm run dev`            | Start development server with hot reload                                                         |
+| `npm run build`          | Build SvelteKit app for production                                                               |
+| `npm run audit:prod`     | Audit externalized and Vite-bundled production packages                                          |
+| `npm run build:worker`   | Dry-run bundle the Cloudflare Worker proxy                                                       |
+| `npm run preview`        | Preview the production build locally                                                             |
+| `npm run check`          | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker (fails on warnings) |
+| `npm run check:python`   | Run mypy checks for Python scripts                                                               |
+| `npm run check:watch`    | SvelteKit type checking in watch mode                                                            |
+| `npm run lint`           | Run Prettier and runtime-scoped ESLint (fails on warnings)                                       |
+| `npm run lint:python`    | Run Ruff format and lint checks for Python scripts                                               |
+| `npm run format`         | Auto-format code with Prettier and Ruff                                                          |
+| `npm run format:python`  | Auto-format Python scripts with Ruff                                                             |
+| `npm run test`           | Run Vitest (including `reddit-proxy` in `workerd`) and unittest                                  |
+| `npm run test:container` | Build (if needed) and smoke-check the Docker container image                                     |
+| `npm run test:unit`      | Run JavaScript and TypeScript tests with Vitest                                                  |
+| `npm run test:python`    | Run Python unit tests                                                                            |
+| `npm run test:watch`     | Run tests in watch mode                                                                          |
+| `npm run db:generate`    | Generate Drizzle migration files                                                                 |
+| `npm run db:migrate`     | Apply generated migrations to the Drizzle scratch database                                       |
 
 ## Local Verification (Matches CI)
 
@@ -45,9 +77,11 @@ npm run format         # Runs prettier --write . && npm run format:python
 npm run format:python  # Runs ruff format scripts
 ```
 
-Run the same verification sequence as `.github/workflows/ci.yml` before opening or updating a pull request:
+Run the same verification sequence as `.github/workflows/ci.yml` (`jobs.verify` and `jobs.docker`) before opening or updating a pull request:
 
 ```bash
+npm ci --ignore-scripts --no-audit --no-fund
+
 # Check formatting and runtime-scoped ESLint rules (fails on warnings)
 npm run lint
 
@@ -64,12 +98,32 @@ npm run db:generate && npm run db:migrate
 # Run Vitest (including reddit-proxy in workerd) and Python unit tests
 APP_SECRET=ci-only-test-key-not-for-production npm test
 
-# Build the SvelteKit application and dry-run bundle the Cloudflare Worker
+# Build the SvelteKit application, audit shipped/bundled production packages, dry-run bundle the Cloudflare Worker, and smoke-check the Docker image
 APP_SECRET=ci-only-test-key-not-for-production npm run build
+npm run audit:prod
 npm run build:worker
+docker build -t feed-me-maybe:ci . && npm run test:container
 ```
 
-## Targeted Checks
+### Container Smoke Check (`jobs.docker`)
+
+`vite build` sets `$app/env` `building = true`, which skips runtime startup hooks in `src/hooks.server.ts`, `docker-entrypoint.sh`, SQLite initialization in `/app/data`, and externalized `node_modules` resolution. Always run the container smoke check when touching `Dockerfile`, `docker-entrypoint.sh`, `package.json` dependencies, authentication, or server startup code:
+
+```bash
+docker build -t feed-me-maybe:ci .
+npm run test:container
+```
+
+`npm run test:container` runs [`scripts/smoke-container.sh`](scripts/smoke-container.sh), which:
+
+1. Starts `feed-me-maybe:ci` detached as `USER node` (`uid=1000`) on an ephemeral `127.0.0.1` port with runtime `APP_PASSWORD`, a 64-character hex `APP_SECRET`, `ORIGIN=http://127.0.0.1:3000`, and fast healthcheck overrides (`--health-interval=1s`, `--health-start-interval=250ms`, `--health-timeout=3s`, `--health-start-period=5s`, `--health-retries=5`).
+2. Polls `docker inspect` until the container reaches `running:healthy`, failing fast if it exits or becomes `unhealthy`.
+3. Verifies HTTP `200` on `GET /login` and `GET /service-worker.js`, HTTP `401` on unauthenticated `GET /api/feeds`, HTTP `200` + `feed-me-maybe-session` cookie issuance on `POST /api/login`, and HTTP `200` on authenticated `GET /api/feeds`.
+4. Stops the container cleanly with `docker stop -t 5` and removes temporary resources (or dumps health state and `docker logs` to `stderr` and exits `1` on failure).
+
+Tip: If `feed-me-maybe:ci` has not been built yet, `npm run test:container` builds it automatically. After local edits, run `BUILD_IMAGE=1 npm run test:container` (or `docker build -t feed-me-maybe:ci . && npm run test:container`) so you test the latest image.
+
+## Targeted Checks & Notes
 
 - Run a single Vitest file:
   ```bash
@@ -81,11 +135,19 @@ npm run build:worker
   ```
 - Clean untracked local build or migration scratch directories (`./dist`, `./.wrangler`, `./data`, `./drizzle`) before committing.
 
+## Production Build & Dependency Auditing
+
+- **Why framework packages stay in `devDependencies`**: Following SvelteKit's `@sveltejs/adapter-node` conventions, Vite bundles SvelteKit, Svelte, service worker (`@vite-pwa/workbox-swkit`), and stylesheet (`tailwindcss`, `@skeletonlabs/skeleton`) packages into `build/`, while externalizing runtime `dependencies` (`@mozilla/readability`, `better-sqlite3`, `linkedom`, `marked`, `rss-parser`, `undici`). Keeping bundled framework packages and CLI-only packages in `devDependencies` allows `npm ci --omit=dev` in `Dockerfile`'s `prod-deps` stage to keep the runtime `node_modules` directory small. Do not move bundled framework packages into `dependencies`.
+- **Automatic bundle manifest**: Running `npm run build` writes `.svelte-kit/bundled-packages.json` with every `node_modules` package bundled into the server, client, service worker (`src/sw.ts`), and CSS (`src/app.css`) outputs without modifying `build/` or emitting public `.map` files.
+- **Production vulnerability audit (`npm run audit:prod`)**: Always run `npm run build` before `npm run audit:prod`. `scripts/audit-prod.ts` reads `.svelte-kit/bundled-packages.json`, verifies every recorded package resolves in `package-lock.json`, combines those bundled packages with all non-development `package-lock.json` entries, and runs `npm audit --package-lock-only --omit=dev --audit-level=moderate` over the combined shipped set. It fails immediately if `.svelte-kit/bundled-packages.json` is missing or contains unresolved packages, fails on `moderate`, `high`, or `critical` advisories in any shipped or bundled package, and ignores advisories that affect only unbundled CLI tools (such as linters, test runners, `wrangler`, or `drizzle-kit`).
+
 ## Guardrails & Conventions
 
+- **CI workflow & branch protection**: Preserve the `verify` and `docker` job names and `permissions: contents: read` in `.github/workflows/ci.yml` for branch protection.
 - **Python formatting and line length (`scripts/`)**: `pyproject.toml` enforces `line-length = 100` with Ruff formatter checks and rule `E501`. `ruff format` wraps Python expressions automatically, but long comments, docstrings, and SQL or provenance strings must be wrapped manually. Use parenthesized string concatenation when wrapping SQL clauses or provenance strings so whitespace and serialized cohort outputs stay identical.
 - **Ignored local directories**: `.wrangler/`, `.venv/`, `data/`, and `drizzle/` are untracked in `.gitignore` and globally ignored in `eslint.config.js` (alongside `build/`, `.svelte-kit/`, `dist/`, and `.opencode/`). Do not commit files from these directories.
-- **Database migrations**: Do not use Drizzle CLI commands against the runtime SQLite database; runtime schema migrations live in `src/lib/server/db/migrate.ts`, while `drizzle.config.ts` outputs generated files to `./drizzle` and targets `./data/drizzle-scratch.db`.
+- **Database migrations**: Do not use Drizzle CLI commands against the runtime SQLite database; runtime schema migrations live in `src/lib/server/db/migrate.ts` (executed at server startup), while `drizzle.config.ts` outputs generated files to `./drizzle` and targets `./data/drizzle-scratch.db`.
 - **Service Worker & offline fallback**: Preserve the `buildSW` service worker source (`src/sw.ts`) and output filename (`service-worker.js`) in `vite.config.ts`, as well as `static/offline.html` and `static/offline.js`.
 - **ESLint rules**: Keep `@typescript-eslint/no-explicit-any` set to `'off'` in `eslint.config.js`.
+- **Container secrets**: Never bake `APP_PASSWORD` or `APP_SECRET` into `Dockerfile` layers; pass secrets via runtime environment variables.
 - **No pre-commit hooks**: Do not add local Git hook tooling; formatting, linting, type checks, and tests are enforced via `npm` scripts and `.github/workflows/ci.yml`.
