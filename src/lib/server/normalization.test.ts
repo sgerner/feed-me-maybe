@@ -144,12 +144,29 @@ describe('provider value normalization', () => {
     const netLarge = measureMedianBatchMs(largeBody);
     expect(netLarge / netSmall).toBeLessThan(8.0);
 
-    for (const token of ['&lt;script&gt;', '&lt;style&gt;', '&lt;div a=1 ']) {
+    for (const token of [
+      '&lt;script&gt;',
+      '&lt;style&gt;',
+      '&lt;div a=1 ',
+      '&lt;div title=&quot;',
+      '<div title="',
+    ]) {
       const payload = `${marker} ${token.repeat(12000)}`;
       const start = performance.now();
       expect(stripHtml(payload)).toBe(marker);
       expect(performance.now() - start).toBeLessThan(800);
     }
+  });
+
+  it('strips tags whose quoted attributes contain > across elements, script/style openers, and entity-encoded markup', () => {
+    expect(
+      stripHtml(
+        '<span title="a > b">Alpha</span> <img alt=\'1 > 0\' src="x" /> <script data-expr="x > y">alert(1)</script><style media="(width > 600px)">body > p { color: red; }</style>Beta',
+      ),
+    ).toBe('Alpha Beta');
+    expect(
+      stripHtml('&lt;span title=&quot;a &gt; b&quot;&gt;Gamma&lt;/span&gt;'),
+    ).toBe('Gamma');
   });
 
   it('preserves escaped code literals inside raw HTML and truncates summaries without broken entities or lone surrogates', async () => {

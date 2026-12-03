@@ -235,10 +235,10 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
   }
   const plain = (value) =>
     String(value ?? '')
-      .replace(/<script\b(?![^>]*\/\s*>)[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style\b(?![^>]*\/\s*>)[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<script\b(?!(?:\x22[^\x22]*\x22|'[^']*'|[^\x22>'])*\/\s*>)(?:\x22[^\x22]*\x22|'[^']*'|[^\x22>'])*>[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b(?!(?:\x22[^\x22]*\x22|'[^']*'|[^\x22>'])*\/\s*>)(?:\x22[^\x22]*\x22|'[^']*'|[^\x22>'])*>[\s\S]*?<\/style>/gi, ' ')
       .replace(/<!--[\s\S]*?-->/g, ' ')
-      .replace(/<\/?[a-z!][^>]*>/gi, ' ')
+      .replace(/<\/?[a-z!](?:\x22[^\x22]*\x22|'[^']*'|[^\x22>'])*>/gi, ' ')
       .replace(/&(amp|apos|gt|lt|nbsp|quot|#160|#xa0|#60|#x3c|#62|#x3e);/gi, (m) => {
         const lower = m.toLowerCase();
         if (lower === '&lt;' || lower === '&#60;' || lower === '&#x3c;') return '<';

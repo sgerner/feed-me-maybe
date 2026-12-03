@@ -1450,11 +1450,21 @@ describe('feed ingester identity and duplicate handling', () => {
           content: '<p>Unchanged teaser v1 with extra context.</p>',
           categories: [],
         },
+        {
+          guid: 'saved-feed-item',
+          url: 'https://example.com/p/saved',
+          title: 'Bookmarked Story',
+          summary: 'Bookmarked original summary.',
+          content:
+            '<p>Bookmarked original feed prose that must remain locked across publisher edits.</p>',
+          imageUrl: 'https://example.com/saved-original.jpg',
+          categories: [],
+        },
       ],
     });
     expect(
       (await ingestFeed({ feedId: 'feed-crawl-preserve' })).articlesNew,
-    ).toBe(3);
+    ).toBe(4);
 
     const idByGuid = Object.fromEntries(
       (
@@ -1533,8 +1543,11 @@ describe('feed ingester identity and duplicate handling', () => {
       db.prepare("UPDATE articles SET body_origin = '' WHERE id = ?").run(
         idByGuid['crawled-ok'],
       );
+      db.prepare('UPDATE articles SET saved = 1 WHERE id = ?').run(
+        idByGuid['saved-feed-item'],
+      );
 
-      // Poll 2: publisher edits teasers on all 3 items
+      // Poll 2: publisher edits teasers on all 4 items
       vi.mocked(fetchFeed).mockResolvedValueOnce({
         success: true,
         items: [
@@ -1562,12 +1575,33 @@ describe('feed ingester identity and duplicate handling', () => {
             content: '<p>Shortened correction.</p>',
             categories: [],
           },
+          {
+            guid: 'saved-feed-item',
+            url: 'https://example.com/p/saved',
+            title: 'Bookmarked Story',
+            summary: 'Truncated replacement summary.',
+            content: '<p>Truncated replacement body.</p>',
+            imageUrl: 'https://example.com/saved-replaced.jpg',
+            categories: [],
+          },
         ],
       });
       await ingestFeed({ feedId: 'feed-crawl-preserve' });
 
-      // Crawled article keeps extracted body + crawled image_url while updating summary;
+      // Crawled and saved=1 articles keep their body + hero image_url while updating summary metadata;
       // failed and unchanged crawls accept in-place feed body edits!
+      expect(
+        db
+          .prepare(
+            'SELECT summary, content, image_url FROM articles WHERE id = ?',
+          )
+          .get(idByGuid['saved-feed-item']),
+      ).toEqual({
+        summary: 'Truncated replacement summary.',
+        content:
+          '<p>Bookmarked original feed prose that must remain locked across publisher edits.</p>',
+        image_url: 'https://example.com/saved-original.jpg',
+      });
       expect(
         db
           .prepare(

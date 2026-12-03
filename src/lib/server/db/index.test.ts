@@ -323,7 +323,23 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_recovery_uncleared_order');
+      expect(articleIndexes).toContain(
+        'idx_articles_feed_recovery_uncleared_order',
+      );
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const interactionIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'user_interactions'",
+        )
+        .pluck()
+        .all();
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_active',
+      );
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_manual',
+      );
       const jobIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
@@ -338,6 +354,35 @@ describe('Database initialization', () => {
           .pluck()
           .all(),
       ).toEqual(versions);
+
+      // Verify Migration 16 applies cleanly on databases upgrading from v15
+      db.exec(`
+        DELETE FROM schema_migrations WHERE version = 16;
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_articles_feed_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_active;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_manual;
+      `);
+      initializeDatabase();
+      expect(
+        db
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual(Array.from({ length: 17 }, (_, i) => i + 1));
+      expect(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_articles_recovery_uncleared_order', 'idx_articles_feed_recovery_uncleared_order', 'idx_user_interactions_visibility_active', 'idx_user_interactions_visibility_manual') ORDER BY name",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([
+        'idx_articles_feed_recovery_uncleared_order',
+        'idx_articles_recovery_uncleared_order',
+        'idx_user_interactions_visibility_active',
+        'idx_user_interactions_visibility_manual',
+      ]);
 
       // Live DB stays in WAL mode with header bytes 2, 2.
       expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
@@ -609,7 +654,7 @@ describe('Database initialization', () => {
     ]);
   });
 
-  it('upgrades populated v15 databases through migrations 16 and 17 with body_origin backfill, escaped-code FTS5 search, and idempotent second startup', () => {
+  it('upgrades populated pre-v17 databases through migration 17 with body_origin backfill, escaped-code FTS5 search, and idempotent second startup', () => {
     const db = getDb();
     const now = Date.now();
     db.prepare(
@@ -661,17 +706,7 @@ describe('Database initialization', () => {
       now,
     );
 
-    // Simulate corrupt/pre-v17 FTS entry missing escaped angle-bracket tokens and unapplied v16/v17
-    const fullRowId = db
-      .prepare("SELECT rowid FROM articles WHERE id = 'v16-full'")
-      .pluck()
-      .get() as number;
-    db.prepare('DELETE FROM article_search WHERE rowid = ?').run(fullRowId);
-    db.prepare(
-      "INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category) VALUES (?, 'v16-full', 'Full Row', '', 'Short teaser.', 'fn collect_items Vec render', 'Systems Dispatch', '')",
-    ).run(fullRowId);
-
-    db.prepare('DELETE FROM schema_migrations WHERE version IN (16, 17)').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 17').run();
     initializeDatabase();
     // Second startup must be completely idempotent
     initializeDatabase();

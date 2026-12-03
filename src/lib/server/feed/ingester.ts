@@ -1277,6 +1277,7 @@ export function commitFetchedFeedResult(options: {
       if (
         (!existing.image_url && item.imageUrl) ||
         (isPopulatedGuidMatch &&
+          (!existing.saved || upgradedLegacyRedditGuid) &&
           (!isCrawledBody || shouldUpgradeContent) &&
           item.imageUrl &&
           item.imageUrl !== existing.image_url)

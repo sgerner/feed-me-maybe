@@ -200,6 +200,26 @@ function isSelfClosingTagEnd(
   return pos >= attrStart && source.charCodeAt(pos) === 0x2f;
 }
 
+function findRawTagEnd(source: string, searchFrom: number): number {
+  let quote = 0;
+  for (let i = searchFrom; i < source.length; i++) {
+    const ch = source.charCodeAt(i);
+    if (quote !== 0) {
+      if (ch === quote) {
+        quote = 0;
+      }
+      continue;
+    }
+    if (ch === 0x3e) {
+      return i;
+    }
+    if (ch === 0x22 || ch === 0x27) {
+      quote = ch;
+    }
+  }
+  return -1;
+}
+
 const ENTITY_ENCODED_HTML_MARKUP_RE =
   /&(?:#0*60|#x0*3c|lt);(?:!--|!doctype\b|\/?(?:a|abbr|address|article|aside|audio|b|blockquote|body|br|canvas|caption|cite|code|col|colgroup|data|dd|del|details|dfn|dialog|div|dl|dt|em|embed|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|i|iframe|img|input|ins|kbd|label|legend|li|link|main|map|mark|math|menu|meta|meter|nav|noscript|object|ol|optgroup|option|output|p|picture|pre|progress|q|rp|rt|ruby|s|samp|script|search|section|select|small|source|span|strong|style|sub|summary|sup|svg|table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|track|u|ul|var|video|wbr)(?:[\s/>]|&(?:#0*62|#x0*3e|gt);|$))/i;
 
@@ -270,7 +290,7 @@ function stripRawHtmlMarkup(value: string): string {
     ) {
       if (lt > textStart) chunks.push(value.slice(textStart, lt));
       chunks.push(' ');
-      const tagEnd = value.indexOf('>', lt + 7);
+      const tagEnd = findRawTagEnd(value, lt + 7);
       if (tagEnd === -1) {
         textStart = value.length;
         break;
@@ -296,7 +316,7 @@ function stripRawHtmlMarkup(value: string): string {
     ) {
       if (lt > textStart) chunks.push(value.slice(textStart, lt));
       chunks.push(' ');
-      const tagEnd = value.indexOf('>', lt + 6);
+      const tagEnd = findRawTagEnd(value, lt + 6);
       if (tagEnd === -1) {
         textStart = value.length;
         break;
@@ -322,7 +342,7 @@ function stripRawHtmlMarkup(value: string): string {
       if (lt > textStart) chunks.push(value.slice(textStart, lt));
       chunks.push(' ');
       const gtSearchStart = c1 === 0x2f ? lt + 3 : lt + 2;
-      const tagEnd = value.indexOf('>', gtSearchStart);
+      const tagEnd = findRawTagEnd(value, gtSearchStart);
       if (tagEnd === -1) {
         textStart = value.length;
         break;

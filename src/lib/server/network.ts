@@ -41,16 +41,70 @@ export function isPermanentSafeFetchError(err: unknown): err is SafeFetchError {
   return err instanceof SafeFetchError && err.code !== 'dns_failure';
 }
 
+const DUPLICATE_RETRY_AFTER_SPLIT =
+  /(?<!\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)),/i;
+const DATE_LIKE_RETRY_AFTER =
+  /^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s|\d{1,2}\s+[A-Za-z]{3}\s+\d{2,4}\s+\d{2}:\d{2}|\d{4}-\d{2}-\d{2}(?:[T\s]|$))/i;
+
+function parseSingleRetryAt(
+  part: string,
+  now: number,
+  maxRetryAt: number | undefined,
+): number | undefined {
+  if (!part || part.startsWith('-') || part.startsWith('+')) return undefined;
+
+  if (/^\d+(?:\.\d+)?$/.test(part)) {
+    const numeric = Number(part);
+    if (Number.isNaN(numeric) || numeric < 0) return undefined;
+    if (maxRetryAt !== undefined) {
+      return now + Math.min(Math.round(numeric * 1000), maxRetryAt - now);
+    }
+    const target = now + Math.round(numeric * 1000);
+    return Number.isSafeInteger(target) ? target : undefined;
+  }
+
+  if (!DATE_LIKE_RETRY_AFTER.test(part)) return undefined;
+
+  const parsed = Date.parse(part);
+  if (!Number.isFinite(parsed) || parsed < now) return undefined;
+  const rounded = Math.round(parsed);
+  if (maxRetryAt !== undefined) {
+    return Math.min(rounded, maxRetryAt);
+  }
+  return Number.isSafeInteger(rounded) ? rounded : undefined;
+}
+
 export function retryAtFromHeader(
   value: string | null | undefined,
   now = Date.now(),
+  maxDelayMs?: number,
 ): number | undefined {
-  const trimmed = value?.trim();
+  if (
+    !value ||
+    !Number.isFinite(now) ||
+    (maxDelayMs !== undefined && !Number.isFinite(maxDelayMs))
+  ) {
+    return undefined;
+  }
+  const trimmed = value.trim();
   if (!trimmed) return undefined;
-  const time = /^\d+$/.test(trimmed)
-    ? now + Number(trimmed) * 1000
-    : Date.parse(trimmed);
-  return Number.isSafeInteger(time) && time > 0 ? time : undefined;
+
+  const maxRetryAt =
+    maxDelayMs !== undefined
+      ? now + Math.max(0, Math.round(maxDelayMs))
+      : undefined;
+  let latest: number | undefined;
+  for (const rawPart of trimmed.split(DUPLICATE_RETRY_AFTER_SPLIT)) {
+    const candidate = parseSingleRetryAt(rawPart.trim(), now, maxRetryAt);
+    if (
+      candidate !== undefined &&
+      Number.isSafeInteger(candidate) &&
+      candidate > 0
+    ) {
+      latest = latest === undefined ? candidate : Math.max(latest, candidate);
+    }
+  }
+  return latest;
 }
 
 const PRIVATE_IP_BLOCKLIST = new net.BlockList();

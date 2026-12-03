@@ -11,6 +11,7 @@ export const OFFLINE_CACHE_VERSION = 'v1';
 export const DEFAULT_OFFLINE_LIMITS = {
   articles: 150,
   savedArticles: 100,
+  recoveryArticles: 100,
   digests: 8,
 } as const;
 
@@ -36,6 +37,9 @@ export type OfflineJsonValue =
   | OfflineJsonValue[]
   | { [key: string]: OfflineJsonValue };
 
+export type OfflineHideReason =
+  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open';
+
 export interface OfflineArticle {
   id: string;
   url: string;
@@ -47,20 +51,25 @@ export interface OfflineArticle {
   content?: string | null;
   body_origin?: string | null;
   image_url?: string | null;
+  categories?: string | null;
   published_at?: number | null;
   fetched_at?: number | null;
   feed_id?: string | null;
   feed_title?: string | null;
   feed_url?: string | null;
   feed_site_url?: string | null;
+  feed_category?: string | null;
   feed_open_mode?: string | null;
   feed_enabled?: boolean | number | null;
   cleared_at?: number | null;
   read?: boolean | null;
   saved?: boolean | null;
   hidden?: boolean | null;
+  rejected?: boolean | null;
   thumbs_up?: boolean | null;
   thumbs_down?: boolean | null;
+  hide_reason?: OfflineHideReason | null;
+  state_changed_at?: number | null;
   heuristic_score?: number | null;
   combined_score?: number | null;
   offline_rank_score?: number | null;
@@ -109,12 +118,14 @@ export interface OfflineMutation {
 export interface OfflineStorageLimits {
   articles?: number;
   savedArticles?: number;
+  recoveryArticles?: number;
   digests?: number;
 }
 
 export interface OfflineLibrarySnapshot {
   articles?: OfflineArticle[];
   savedArticles?: OfflineArticle[];
+  recoveryArticles?: OfflineArticle[];
   digests?: OfflineDigest[];
 }
 
