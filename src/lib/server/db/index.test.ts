@@ -317,6 +317,13 @@ describe('Database initialization', () => {
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const jobIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+        )
+        .pluck()
+        .all();
+      expect(jobIndexes).toContain('idx_jobs_article_lookup');
       initializeDatabase();
       expect(
         db
@@ -554,13 +561,13 @@ describe('Database initialization', () => {
     }
   });
 
-  it('backfills comments_url for existing Reddit /comments/ rows during migration 14', () => {
+  it('backfills comments_url for existing Reddit /comments/ rows during migration 15', () => {
     const db = getDb();
     const now = Date.now();
     db.prepare(
       'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
     ).run(
-      'v14-backfill-feed',
+      'v15-backfill-feed',
       'https://www.reddit.com/r/rust/.rss',
       'r/rust',
       now,
@@ -569,27 +576,27 @@ describe('Database initialization', () => {
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, comments_url, title, fetched_at, created_at, updated_at)
        VALUES
-         ('v14-reddit-post', 'v14-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
-         ('v14-regular-post', 'v14-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
+         ('v15-reddit-post', 'v15-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
+         ('v15-regular-post', 'v15-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
     ).run(now, now, now, now, now, now);
 
-    // Simulate re-running migration 14 after upgrade from v13
-    db.prepare('DELETE FROM schema_migrations WHERE version = 14').run();
+    // Simulate re-running migration 15 after upgrade from v14
+    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
     initializeDatabase();
 
     expect(
       db
         .prepare(
-          "SELECT id, comments_url FROM articles WHERE id IN ('v14-reddit-post', 'v14-regular-post') ORDER BY id",
+          "SELECT id, comments_url FROM articles WHERE id IN ('v15-reddit-post', 'v15-regular-post') ORDER BY id",
         )
         .all(),
     ).toEqual([
       {
-        id: 'v14-reddit-post',
+        id: 'v15-reddit-post',
         comments_url: 'https://www.reddit.com/r/rust/comments/abc123/story/',
       },
       {
-        id: 'v14-regular-post',
+        id: 'v15-regular-post',
         comments_url: '',
       },
     ]);
