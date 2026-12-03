@@ -32,6 +32,7 @@
   } from '#lib/components/FeedSubscriptionForm.svelte';
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
   import ModalHeader from '#lib/components/ModalHeader.svelte';
+  import QuickJumpModal from '#lib/components/QuickJumpModal.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
@@ -40,9 +41,32 @@
   } from '#lib/utils/focus.ts';
   import {
     createShortcutDispatcher,
+    isQuickJumpShortcut,
     SHORTCUT_SHELL_CONTEXT_KEY,
     type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
+  import {
+    applyFeedStateMutationToCategories,
+    applyFeedStateMutationToFeeds,
+    applyFeedStateMutationToSearches,
+    buildCategoryStreamHref,
+    FEED_STATE_SYNC_EVENT,
+    type FeedStateMutation,
+    type FeedStateSyncEventDetail,
+    filterSidebarFeedGroups,
+    getActiveArticleSort,
+    getBrowseSourcesOpen,
+    getOpenSidebarCategories,
+    getSidebarUnreadOnly,
+    getUnreadToggleHref,
+    resolveAutoExpandedSidebarTargets,
+    setBrowseSourcesOpen,
+    setSidebarUnreadOnly,
+    SIDEBAR_STATE_CHANGE_EVENT,
+    toggleSidebarCategoryOpen,
+    withPreservedArticleSort,
+  } from '#lib/utils/sidebar-state.ts';
+  import { normalizeCategory } from '#lib/category.ts';
   import {
     buildPinnedSearchQuery,
     findActiveSavedSearchId,
@@ -51,6 +75,7 @@
   import { syncFeeds } from '#lib/feeds.ts';
   import { isActiveArticleReaderPage } from '#lib/reader-queue.ts';
   import { buildLoginHref } from '#lib/redirect.ts';
+  import type { LayoutProps } from './$types';
   import {
     activateOfflineUser,
     applyMutationToArticle,
@@ -74,6 +99,12 @@
   let mobileMoreButtonEl = $state<HTMLButtonElement | null>(null);
   let sidebarOpener: HTMLElement | null = null;
   let showShortcuts = $state(false);
+  let showQuickJump = $state(false);
+  let sidebarStateHydrated = $state(false);
+  let browseSourcesOpen = $state(false);
+  let openCategories = $state<string[]>([]);
+  let sidebarUnreadOnly = $state(false);
+  let lastAutoExpandedRouteKey = '';
   let syncing = $state(false);
   let offlineState = $state<
     'online' | 'offline' | 'queued' | 'blocked' | 'syncing'
@@ -87,27 +118,110 @@
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
   let suppressAddFeedCleanupFocus = false;
+  let stopOfflineSync: (() => void) | null = null;
+  let {
+    children,
+    data,
+  }: {
+    children: LayoutProps['children'];
+    data: Omit<LayoutProps['data'], 'savedSearches'> & {
+      savedSearches?: LayoutProps['data']['savedSearches'];
+    };
+  } = $props();
   const toasts = getToasts();
-  const sidebarFeedGroups = $derived.by(() => {
-    type SidebarFeed = NonNullable<typeof data.feeds>[number];
-    const groups: Record<string, SidebarFeed[]> = Object.create(null);
-    for (const feed of data.feeds || []) {
-      const group = feed.category?.trim() || '';
-      const entries = groups[group] || (groups[group] = []);
-      entries.push(feed);
+  let lastLiveFeeds = $state<NonNullable<typeof data.feeds>>([]);
+  let lastLiveFeedCategories = $state<string[] | undefined>(undefined);
+  let lastLivePinnedSearches = $state<NonNullable<typeof data.pinnedSearches>>(
+    [],
+  );
+  let lastLiveSavedSearches = $state<NonNullable<typeof data.savedSearches>>(
+    [],
+  );
+  type PendingShellFeedMutation = {
+    id: number;
+    mutation: FeedStateMutation;
+    baseFeedsRef: unknown;
+    pruneOnNextServerData: boolean;
+  };
+  let pendingShellFeedMutations = $state.raw<PendingShellFeedMutation[]>([]);
+  let lastServerFeedsRef: unknown = undefined;
+
+  const baseShellFeeds = $derived(
+    data.sessionId === 'offline' ? lastLiveFeeds : data.feeds || [],
+  );
+  const baseShellFeedCategories = $derived(
+    data.sessionId === 'offline' ? lastLiveFeedCategories : data.feedCategories,
+  );
+  const shellFeeds = $derived.by(() => {
+    let current = baseShellFeeds;
+    for (const entry of pendingShellFeedMutations) {
+      current = applyFeedStateMutationToFeeds(current, entry.mutation, {
+        activeOnly: true,
+      });
     }
-    return Object.entries(groups).sort(([left], [right]) =>
-      left.localeCompare(right),
-    );
+    return current;
   });
+  const shellFeedCategories = $derived.by(() => {
+    let current = baseShellFeedCategories;
+    for (const entry of pendingShellFeedMutations) {
+      current = applyFeedStateMutationToCategories(current, entry.mutation);
+    }
+    return current;
+  });
+
+  $effect(() => {
+    if (!data.sessionId) {
+      lastLiveFeeds = [];
+      lastLiveFeedCategories = undefined;
+      lastLivePinnedSearches = [];
+      lastLiveSavedSearches = [];
+      pendingShellFeedMutations = [];
+      lastServerFeedsRef = undefined;
+      return;
+    }
+    if (data.sessionId !== 'offline') {
+      const serverFeedsChanged = data.feeds !== lastServerFeedsRef;
+      lastServerFeedsRef = data.feeds;
+      if (serverFeedsChanged && pendingShellFeedMutations.length > 0) {
+        const remaining = pendingShellFeedMutations
+          .filter((entry) => !entry.pruneOnNextServerData)
+          .map((entry) =>
+            entry.baseFeedsRef === data.feeds
+              ? entry
+              : { ...entry, baseFeedsRef: data.feeds },
+          );
+        if (remaining.length !== pendingShellFeedMutations.length) {
+          pendingShellFeedMutations = remaining;
+          return;
+        }
+      }
+      lastLiveFeeds = shellFeeds;
+      lastLiveFeedCategories = Array.isArray(shellFeedCategories)
+        ? shellFeedCategories
+        : undefined;
+      lastLivePinnedSearches = pinnedSearches;
+      lastLiveSavedSearches = shellSavedSearches;
+    }
+  });
+  const sidebarFilteredSources = $derived(
+    filterSidebarFeedGroups(shellFeeds, sidebarUnreadOnly),
+  );
+  const openCategorySet = $derived(new Set(openCategories));
+  const activeArticleSort = $derived(getActiveArticleSort(page.url));
+  const ssrAutoExpand = $derived(
+    resolveAutoExpandedSidebarTargets(
+      page.url.pathname,
+      page.url.searchParams,
+      shellFeeds,
+    ),
+  );
   const modalCategories = $derived.by(() => {
-    if (Array.isArray(data.feedCategories)) return data.feedCategories;
-    return sidebarFeedGroups
-      .map(([category]) => category)
+    if (Array.isArray(shellFeedCategories)) return shellFeedCategories;
+    const allGroups = filterSidebarFeedGroups(shellFeeds, false).groups;
+    return allGroups
+      .map((group) => group.category)
       .filter((category) => category.length > 0);
   });
-  let stopOfflineSync: (() => void) | null = null;
-  let { children, data } = $props();
   const sessionId = $derived(data.sessionId);
   const userId = $derived(String(data.userId || 'admin'));
   const signInHref = $derived(
@@ -118,6 +232,62 @@
   let cachedArticle = $state<OfflineArticle | null>(null);
 
   onMount(() => {
+    const syncSidebarPreferences = () => {
+      browseSourcesOpen = getBrowseSourcesOpen();
+      openCategories = getOpenSidebarCategories();
+      sidebarUnreadOnly = getSidebarUnreadOnly();
+    };
+    syncSidebarPreferences();
+    sidebarStateHydrated = true;
+    window.addEventListener(SIDEBAR_STATE_CHANGE_EVENT, syncSidebarPreferences);
+    const handleFeedStateSync = (event: Event) => {
+      const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
+      if (!detail) return;
+      if (detail.phase === 'apply') {
+        pendingShellFeedMutations = [
+          ...pendingShellFeedMutations,
+          {
+            id: detail.id,
+            mutation: detail.mutation,
+            baseFeedsRef: data.feeds,
+            pruneOnNextServerData: false,
+          },
+        ];
+        lastLiveFeeds = applyFeedStateMutationToFeeds(
+          lastLiveFeeds,
+          detail.mutation,
+          { activeOnly: true },
+        );
+        lastLiveFeedCategories = applyFeedStateMutationToCategories(
+          lastLiveFeedCategories,
+          detail.mutation,
+        );
+        lastLivePinnedSearches = applyFeedStateMutationToSearches(
+          lastLivePinnedSearches,
+          detail.mutation,
+        );
+        lastLiveSavedSearches = applyFeedStateMutationToSearches(
+          lastLiveSavedSearches,
+          detail.mutation,
+        );
+      } else if (detail.phase === 'complete') {
+        pendingShellFeedMutations = pendingShellFeedMutations.flatMap(
+          (entry) => {
+            if (entry.id !== detail.id) return [entry];
+            if (
+              detail.refreshSucceeded &&
+              data.sessionId !== 'offline' &&
+              data.feeds !== entry.baseFeedsRef
+            ) {
+              return [];
+            }
+            return [{ ...entry, pruneOnNextServerData: true }];
+          },
+        );
+      }
+    };
+    window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+
     const media = window.matchMedia('(max-width: 767px)');
     const updateViewport = () => {
       isMobileViewport = media.matches;
@@ -125,11 +295,47 @@
     };
     updateViewport();
     media.addEventListener('change', updateViewport);
-    return () => media.removeEventListener('change', updateViewport);
+    return () => {
+      window.removeEventListener(
+        SIDEBAR_STATE_CHANGE_EVENT,
+        syncSidebarPreferences,
+      );
+      window.removeEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+      media.removeEventListener('change', updateViewport);
+    };
   });
 
   $effect(() => {
-    if (!isMobileViewport || !sidebarOpen || showAddFeedModal || showShortcuts)
+    if (!sidebarStateHydrated) return;
+    const targets = resolveAutoExpandedSidebarTargets(
+      page.url.pathname,
+      page.url.searchParams,
+      shellFeeds,
+    );
+    const routeKey = `${page.url.pathname}?category=${normalizeCategory(page.url.searchParams.get('category'))}:${targets.expandCategory || ''}`;
+    if (routeKey === lastAutoExpandedRouteKey) return;
+    lastAutoExpandedRouteKey = routeKey;
+
+    if (targets.expandBrowse && !browseSourcesOpen) {
+      browseSourcesOpen = true;
+      setBrowseSourcesOpen(true);
+    }
+    if (
+      targets.expandCategory &&
+      !openCategories.includes(targets.expandCategory)
+    ) {
+      openCategories = toggleSidebarCategoryOpen(targets.expandCategory, true);
+    }
+  });
+
+  $effect(() => {
+    if (
+      !isMobileViewport ||
+      !sidebarOpen ||
+      showAddFeedModal ||
+      showShortcuts ||
+      showQuickJump
+    )
       return;
 
     const sidebar = sidebarEl;
@@ -159,6 +365,7 @@
     addFeedBusy = false;
     showAddFeedModal = false;
     showShortcuts = false;
+    showQuickJump = false;
     if (cachedReader?.open) {
       cachedReader.close();
     }
@@ -649,13 +856,21 @@
     };
   });
 
-  const G_CHORD_ROUTES: Record<string, string> = {
-    a: '/',
-    u: '/inbox',
-    b: '/saved',
-    d: '/digest',
-    f: '/feeds',
-    s: '/settings',
+  function openQuickJumpModal() {
+    if (isMobileViewport && sidebarOpen) closeSidebar(false);
+    showQuickJump = true;
+  }
+
+  type GChordAction = { type: 'route'; href: string } | { type: 'quick-jump' };
+
+  const G_CHORD_ACTIONS: Record<string, GChordAction> = {
+    a: { type: 'route', href: '/' },
+    u: { type: 'route', href: '/inbox' },
+    b: { type: 'route', href: '/saved' },
+    d: { type: 'route', href: '/digest' },
+    f: { type: 'route', href: '/feeds' },
+    s: { type: 'route', href: '/settings' },
+    c: { type: 'quick-jump' },
   };
 
   async function focusSearchFromShortcut() {
@@ -676,14 +891,29 @@
   }
 
   const shortcutDispatcher = createShortcutDispatcher({
-    chordRoutes: G_CHORD_ROUTES,
-    onChordNavigate: (chordRoute) => {
+    chordRoutes: G_CHORD_ACTIONS,
+    onChordNavigate: (chordAction) => {
+      if (chordAction.type === 'quick-jump') {
+        openQuickJumpModal();
+        return;
+      }
       const current = `${page.url.pathname}${page.url.search}`;
-      if (current !== chordRoute) {
-        void goto(chordRoute);
+      if (current !== chordAction.href) {
+        void goto(chordAction.href);
       }
     },
     onGlobalShortcut: (action) => {
+      if (action === 'toggle-unread') {
+        const toggleHref = getUnreadToggleHref(page.url);
+        if (!toggleHref) {
+          return false;
+        }
+        const current = `${page.url.pathname}${page.url.search}`;
+        if (toggleHref !== current) {
+          void goto(toggleHref, { replace: true, reset: false });
+        }
+        return true;
+      }
       if (action === 'help') {
         showShortcuts = true;
       } else if (action === 'add-feed') {
@@ -695,7 +925,11 @@
       }
     },
     isModalOpen: () =>
-      showAddFeedModal || showShortcuts || (isMobileViewport && sidebarOpen),
+      showAddFeedModal ||
+      showShortcuts ||
+      showQuickJump ||
+      Boolean(cachedReader?.open) ||
+      (isMobileViewport && sidebarOpen),
   });
 
   setContext<ShortcutShellContext>(SHORTCUT_SHELL_CONTEXT_KEY, {
@@ -711,6 +945,20 @@
     }
 
     const handleGlobalShortcut = (event: KeyboardEvent) => {
+      if (isQuickJumpShortcut(event)) {
+        if (showAddFeedModal || showShortcuts || cachedReader?.open) {
+          return;
+        }
+        event.preventDefault();
+        shortcutDispatcher.reset();
+        if (showQuickJump) {
+          showQuickJump = false;
+        } else {
+          openQuickJumpModal();
+        }
+        return;
+      }
+
       shortcutDispatcher.handleKeydown(event);
     };
 
@@ -735,7 +983,30 @@
   );
   const isArticleView = $derived(isActiveArticleReaderPage(page));
 
-  const pinnedSearches = $derived(data.pinnedSearches || []);
+  const basePinnedSearches = $derived(
+    data.sessionId === 'offline'
+      ? lastLivePinnedSearches
+      : data.pinnedSearches || [],
+  );
+  const pinnedSearches = $derived.by(() => {
+    let current = basePinnedSearches;
+    for (const entry of pendingShellFeedMutations) {
+      current = applyFeedStateMutationToSearches(current, entry.mutation);
+    }
+    return current;
+  });
+  const baseShellSavedSearches = $derived(
+    data.sessionId === 'offline'
+      ? lastLiveSavedSearches
+      : data.savedSearches || basePinnedSearches,
+  );
+  const shellSavedSearches = $derived.by(() => {
+    let current = baseShellSavedSearches;
+    for (const entry of pendingShellFeedMutations) {
+      current = applyFeedStateMutationToSearches(current, entry.mutation);
+    }
+    return current;
+  });
 
   function savedSearchHref(search: {
     query: string;
@@ -1179,7 +1450,7 @@
           >
             {#each navItems as item (item.href)}
               <a
-                href={item.href}
+                href={withPreservedArticleSort(item.href, page.url)}
                 data-sveltekit-preload-data
                 class={'nav-item' +
                   (isCurrentNavItem(item.href) ? ' nav-item-active' : '')}
@@ -1252,95 +1523,181 @@
               </div>
             {/if}
 
-            <div class="mt-4 flex items-center justify-between px-3 pb-1">
+            <div class="mt-4 flex items-center justify-between gap-2 px-3 pb-1">
               <div
                 class="text-[10px] font-bold uppercase tracking-widest"
                 style="color: var(--color-surface-300);"
               >
                 Sources
               </div>
-              <button
-                type="button"
-                class="nav-icon-button"
-                onclick={openAddFeedModal}
-                aria-label="Add feed"
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  width="12"
-                  height="12"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="3"
-                  ><line x1="12" y1="5" x2="12" y2="19" /><line
-                    x1="5"
-                    y1="12"
-                    x2="19"
-                    y2="12"
-                  /></svg
+              <div class="flex items-center gap-1.5">
+                {#if shellFeeds.length > 0}
+                  <button
+                    type="button"
+                    data-sidebar-unread-toggle
+                    aria-pressed={sidebarUnreadOnly}
+                    onclick={() => {
+                      sidebarUnreadOnly = !sidebarUnreadOnly;
+                      setSidebarUnreadOnly(sidebarUnreadOnly);
+                    }}
+                    class={'inline-flex min-h-7 items-center rounded-full px-2.5 text-[11px] font-semibold transition-colors max-md:min-h-9 max-md:px-3 ' +
+                      (sidebarUnreadOnly
+                        ? 'bg-primary-500/20 text-primary-300 ring-1 ring-primary-400/40'
+                        : 'bg-white/5 text-surface-300 hover:bg-white/10 hover:text-surface-100')}
+                  >
+                    Unread
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="nav-icon-button"
+                  onclick={openAddFeedModal}
+                  aria-label="Add feed"
                 >
-              </button>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="3"
+                    ><line x1="12" y1="5" x2="12" y2="19" /><line
+                      x1="5"
+                      y1="12"
+                      x2="19"
+                      y2="12"
+                    /></svg
+                  >
+                </button>
+              </div>
             </div>
-            {#if data.feeds && data.feeds.length > 0}
+            {#if shellFeeds.length > 0}
               <details
                 class="nav-feed-group"
-                open={page.url.pathname.startsWith('/feeds/') ||
-                  page.url.searchParams.has('category')}
+                data-sidebar-browse-sources
+                open={sidebarStateHydrated
+                  ? browseSourcesOpen
+                  : ssrAutoExpand.expandBrowse}
+                ontoggle={(event) => {
+                  if (
+                    !sidebarStateHydrated ||
+                    event.target !== event.currentTarget
+                  )
+                    return;
+                  const nextOpen = event.currentTarget.open;
+                  if (nextOpen !== browseSourcesOpen) {
+                    browseSourcesOpen = nextOpen;
+                    setBrowseSourcesOpen(nextOpen);
+                  }
+                }}
               >
-                <summary class="nav-feed-summary">
+                <summary
+                  class="nav-feed-summary"
+                  onclick={(event) => {
+                    if (!sidebarStateHydrated) return;
+                    event.preventDefault();
+                    const nextOpen = !browseSourcesOpen;
+                    browseSourcesOpen = nextOpen;
+                    setBrowseSourcesOpen(nextOpen);
+                  }}
+                >
                   <span>Browse sources</span>
                   <span class="text-[10px] text-surface-300"
-                    >{data.feeds.length}</span
+                    >{sidebarFilteredSources.visibleFeedCount}</span
                   >
                 </summary>
                 <div class="mt-1 flex flex-col gap-1">
-                  {#each sidebarFeedGroups as [category, feeds] (category)}
-                    {#if category}
-                      <details
-                        open={feeds.some(
-                          (feed) => page.url.pathname === `/feeds/${feed.id}`,
-                        ) || page.url.searchParams.get('category') === category}
-                      >
-                        <summary class="nav-feed-summary">
-                          <span>{category}</span>
-                          <span
-                            >{feeds.reduce(
-                              (total, feed) => total + feed.unread_count,
-                              0,
-                            )} unread</span
+                  {#if sidebarFilteredSources.groups.length === 0}
+                    <p class="px-3 py-2 text-xs text-surface-300">
+                      No unread sources
+                    </p>
+                  {:else}
+                    {#each sidebarFilteredSources.groups as group (group.category)}
+                      {#if group.category}
+                        <details
+                          data-sidebar-category={group.category}
+                          open={sidebarStateHydrated
+                            ? openCategorySet.has(group.category)
+                            : ssrAutoExpand.expandCategory === group.category}
+                          ontoggle={(event) => {
+                            if (
+                              !sidebarStateHydrated ||
+                              event.target !== event.currentTarget
+                            )
+                              return;
+                            const nextOpen = event.currentTarget.open;
+                            if (
+                              nextOpen !== openCategorySet.has(group.category)
+                            ) {
+                              openCategories = toggleSidebarCategoryOpen(
+                                group.category,
+                                nextOpen,
+                              );
+                            }
+                          }}
+                        >
+                          <summary
+                            class="nav-feed-summary"
+                            onclick={(event) => {
+                              if (!sidebarStateHydrated) return;
+                              event.preventDefault();
+                              const nextOpen = !openCategorySet.has(
+                                group.category,
+                              );
+                              openCategories = toggleSidebarCategoryOpen(
+                                group.category,
+                                nextOpen,
+                              );
+                            }}
                           >
-                        </summary>
-                        <a
-                          class="nav-item nav-item-subtle"
-                          href="/?category={encodeURIComponent(category)}"
-                          aria-current={page.url.pathname === '/' &&
-                          page.url.searchParams.get('category') === category
-                            ? 'page'
-                            : undefined}>All {category}</a
-                        >
-                        <a
-                          class="nav-item nav-item-subtle"
-                          href="/inbox?category={encodeURIComponent(category)}"
-                          aria-current={page.url.pathname === '/inbox' &&
-                          page.url.searchParams.get('category') === category
-                            ? 'page'
-                            : undefined}>Unread {category}</a
-                        >
-                        {#each feeds as feed (feed.id)}
+                            <span>{group.category}</span>
+                            <span>{group.unreadCount} unread</span>
+                          </summary>
+                          <a
+                            class="nav-item nav-item-subtle"
+                            href={buildCategoryStreamHref(
+                              group.category,
+                              false,
+                              activeArticleSort,
+                            )}
+                            aria-current={page.url.pathname === '/' &&
+                            page.url.searchParams.get('category') ===
+                              group.category
+                              ? 'page'
+                              : undefined}>All {group.category}</a
+                          >
+                          <a
+                            class="nav-item nav-item-subtle"
+                            href={buildCategoryStreamHref(
+                              group.category,
+                              true,
+                              activeArticleSort,
+                            )}
+                            aria-current={page.url.pathname === '/inbox' &&
+                            page.url.searchParams.get('category') ===
+                              group.category
+                              ? 'page'
+                              : undefined}>Unread {group.category}</a
+                          >
+                          {#each group.feeds as feed (feed.id)}
+                            {@render feedLink(feed)}
+                          {/each}
+                        </details>
+                      {:else}
+                        {#each group.feeds as feed (feed.id)}
                           {@render feedLink(feed)}
                         {/each}
-                      </details>
-                    {:else}
-                      {#each feeds as feed (feed.id)}
-                        {@render feedLink(feed)}
-                      {/each}
-                    {/if}
-                  {/each}
+                      {/if}
+                    {/each}
+                  {/if}
                 </div>
                 {#snippet feedLink(feed: (typeof data.feeds)[number])}
                   <a
-                    href="/feeds/{feed.id}"
+                    href={withPreservedArticleSort(
+                      `/feeds/${feed.id}`,
+                      page.url,
+                    )}
                     aria-current={page.url.pathname === `/feeds/${feed.id}`
                       ? 'page'
                       : undefined}
@@ -1691,7 +2048,7 @@
       >
         {#each mobileCoreItems as item (item.href)}
           <a
-            href={item.href}
+            href={withPreservedArticleSort(item.href, page.url)}
             data-sveltekit-preload-data
             class={'mobile-core-nav-link' +
               (isCurrentNavItem(item.href, { ignorePinnedSearch: true })
@@ -1989,6 +2346,13 @@
     {#if !isArticleView}
       <PWABanner />
     {/if}
+    <QuickJumpModal
+      bind:open={showQuickJump}
+      feeds={shellFeeds}
+      feedCategories={modalCategories}
+      savedSearches={shellSavedSearches}
+      currentUrl={page.url}
+    />
     <KeyboardShortcuts bind:open={showShortcuts} reader={isArticleView} />
   </div>
 {:else}
