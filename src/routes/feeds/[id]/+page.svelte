@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
+  import type { DiscoveredCandidateOption } from '#lib/components/FeedSubscriptionForm.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
@@ -44,6 +45,7 @@
     url?: string;
     id?: string;
     title?: string | null;
+    custom_title?: boolean | number | null;
     category?: string | null;
     enabled?: boolean;
     error_count: number;
@@ -102,6 +104,50 @@
   let useProxy = $state(false);
   let fetchFullText = $state(false);
   let cssSelector = $state('');
+  let urlCandidates = $state<DiscoveredCandidateOption[]>([]);
+  let selectedCandidateUrl = $state('');
+  let submittedDiscoveryUrl = $state('');
+  let feedUrlInputEl = $state<HTMLInputElement | null>(null);
+  let candidateFieldsetEl = $state<HTMLFieldSetElement | null>(null);
+  let changeCandidateUrlBtnEl = $state<HTMLButtonElement | null>(null);
+  let lastSyncedFeedId = '';
+  let unmounted = false;
+
+  onDestroy(() => {
+    unmounted = true;
+  });
+
+  const isSelectingCandidate = $derived(urlCandidates.length > 1);
+  const selectedCandidate = $derived(
+    urlCandidates.find(
+      (candidate) =>
+        candidate.url === selectedCandidateUrl && !candidate.alreadySubscribed,
+    ) ?? null,
+  );
+  const allCandidatesSubscribed = $derived(
+    isSelectingCandidate &&
+      urlCandidates.every((candidate) => Boolean(candidate.alreadySubscribed)),
+  );
+  const saveInactive = $derived(
+    saving || (isSelectingCandidate ? !selectedCandidate : !feedUrl.trim()),
+  );
+
+  function formatBadgeLabel(format: string | undefined): string {
+    if (format === 'atom') return 'Atom';
+    if (format === 'json') return 'JSON';
+    return 'RSS';
+  }
+
+  async function resetCandidateSelection() {
+    if (saving) return;
+    urlCandidates = [];
+    selectedCandidateUrl = '';
+    submittedDiscoveryUrl = '';
+    saveError = '';
+    saveErrorField = null;
+    await tick();
+    feedUrlInputEl?.focus();
+  }
 
   let syncing = $state(false);
   let refreshButtonEl = $state<HTMLButtonElement | null>(null);
@@ -227,19 +273,31 @@
   });
 
   $effect(() => {
-    feed = pageData.feed;
-    title = String(pageData.feed.title ?? '');
-    feedUrl = pageData.feed.url ?? '';
-    category = String(pageData.feed.category ?? '');
-    enabled = !!pageData.feed.enabled;
-    openMode = pageData.feed.open_mode ?? '';
-    pollInterval =
-      pageData.feed.poll_interval_mins == null
-        ? ''
-        : String(pageData.feed.poll_interval_mins);
-    useProxy = Boolean(pageData.feed.use_proxy);
-    fetchFullText = Boolean(pageData.feed.fetch_full_text);
-    cssSelector = String(pageData.feed.css_selector ?? '');
+    const incomingFeed = pageData.feed;
+    const incomingFeedId = pageData.feedId;
+    const feedSwitched = incomingFeedId !== lastSyncedFeedId;
+    lastSyncedFeedId = incomingFeedId;
+    if (feedSwitched) {
+      urlCandidates = [];
+      selectedCandidateUrl = '';
+      submittedDiscoveryUrl = '';
+    }
+    feed = incomingFeed;
+    const selectingNow = untrack(() => urlCandidates.length > 1);
+    if (!selectingNow || feedSwitched) {
+      title = String(incomingFeed.title ?? '');
+      feedUrl = incomingFeed.url ?? '';
+      category = String(incomingFeed.category ?? '');
+      enabled = !!incomingFeed.enabled;
+      openMode = incomingFeed.open_mode ?? '';
+      pollInterval =
+        incomingFeed.poll_interval_mins == null
+          ? ''
+          : String(incomingFeed.poll_interval_mins);
+      useProxy = Boolean(incomingFeed.use_proxy);
+      fetchFullText = Boolean(incomingFeed.fetch_full_text);
+      cssSelector = String(incomingFeed.css_selector ?? '');
+    }
   });
 
   async function handleSync() {
@@ -271,6 +329,23 @@
 
   async function saveSettings() {
     if (saving) return;
+    const submittingCandidate = isSelectingCandidate;
+    const targetUrl = submittingCandidate
+      ? selectedCandidateUrl.trim()
+      : feedUrl.trim();
+    if (!targetUrl) {
+      saveError = submittingCandidate
+        ? 'Select an available feed stream to continue.'
+        : 'Enter a public HTTP or HTTPS feed URL';
+      saveErrorField = submittingCandidate ? null : 'url';
+      return;
+    }
+    if (submittingCandidate && !selectedCandidate) {
+      saveError = 'Select an available feed stream to continue.';
+      saveErrorField = null;
+      return;
+    }
+
     const previousActive =
       typeof document !== 'undefined'
         ? (document.activeElement as HTMLElement | null)
@@ -286,19 +361,15 @@
             : null,
         () => saveButtonEl,
       ]);
+
     saving = true;
     saveSuccess = false;
     saveError = '';
     saveErrorField = null;
     try {
-      const trimmedUrl = feedUrl.trim();
-      if (!trimmedUrl) {
-        saveErrorField = 'url';
-        throw new Error('Feed URL is required.');
-      }
-
+      const existingTitle = String(feed.title ?? '').trim();
       const payload: Record<string, unknown> = {
-        url: trimmedUrl,
+        url: targetUrl,
         category,
         enabled,
         open_mode: openMode || null,
@@ -306,8 +377,18 @@
         fetch_full_text: fetchFullText,
         css_selector: cssSelector.trim(),
       };
-      if (title.trim() !== String(feed.title ?? '').trim()) {
+      if (title.trim() !== existingTitle) {
         payload.title = title;
+      }
+      if (submittingCandidate) {
+        payload.discover = false;
+        if (
+          title.trim() === existingTitle &&
+          !feed.custom_title &&
+          selectedCandidate?.title
+        ) {
+          payload.candidateTitle = selectedCandidate.title;
+        }
       }
       const trimmedInterval = pollInterval.trim();
       if (trimmedInterval === '') {
@@ -331,6 +412,7 @@
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        timeoutMs: null,
       });
       if (!res.ok) {
         const result = (await res.json().catch(() => null)) as {
@@ -343,7 +425,42 @@
       }
 
       const data = await res.json();
-      if (data.feed) {
+      if (Array.isArray(data?.candidates) && data.candidates.length > 1) {
+        if (unmounted) return;
+        const discoveredCandidates =
+          data.candidates as DiscoveredCandidateOption[];
+        const firstUnsubscribed = discoveredCandidates.find(
+          (candidate) => !candidate.alreadySubscribed,
+        );
+        urlCandidates = discoveredCandidates;
+        submittedDiscoveryUrl = targetUrl;
+        selectedCandidateUrl = firstUnsubscribed?.url ?? '';
+        saving = false;
+        await tick();
+        if (firstUnsubscribed) {
+          const focusTarget =
+            candidateFieldsetEl?.querySelector<HTMLInputElement>(
+              'input[type="radio"]:checked',
+            ) ??
+            candidateFieldsetEl?.querySelector<HTMLInputElement>(
+              'input[type="radio"]:not(:disabled)',
+            );
+          focusTarget?.focus();
+        } else {
+          changeCandidateUrlBtnEl?.focus();
+        }
+        return;
+      }
+
+      if (!data?.feed || typeof data.feed !== 'object') {
+        throw new Error('Failed to save settings');
+      }
+
+      if (!unmounted) {
+        urlCandidates = [];
+        selectedCandidateUrl = '';
+        submittedDiscoveryUrl = '';
+        saveSuccess = true;
         feed = data.feed;
         title = data.feed.title || '';
         feedUrl = data.feed.url || '';
@@ -357,35 +474,10 @@
         useProxy = Boolean(data.feed.use_proxy);
         fetchFullText = Boolean(data.feed.fetch_full_text);
         cssSelector = String(data.feed.css_selector ?? '');
+        saving = false;
       }
-      saveSuccess = true;
-      saving = false;
-
-      await reconcileCachedFeed(
-        String(pageStore.data.userId || 'admin'),
-        pageData.feedId,
-        {
-          type: 'update',
-          enabled,
-          title,
-          openMode: openMode || null,
-        },
-      ).catch(() => undefined);
-
-      try {
-        await refreshAll();
-      } catch {
-        // Keep saved state successful if post-save refresh fails
-      }
-
-      if (focusGuard.shouldRestore()) {
-        await tick();
-        restoreSettingsFocus();
-      }
-      setTimeout(() => {
-        saveSuccess = false;
-      }, 2000);
     } catch (error) {
+      if (unmounted) return;
       saveError =
         error instanceof Error ? error.message : 'Failed to save settings';
       saving = false;
@@ -393,9 +485,37 @@
         await tick();
         restoreSettingsFocus();
       }
+      return;
     } finally {
-      saving = false;
+      if (!unmounted) {
+        saving = false;
+      }
     }
+
+    await reconcileCachedFeed(
+      String(pageStore.data.userId || 'admin'),
+      pageData.feedId,
+      {
+        type: 'update',
+        enabled,
+        title,
+        openMode: openMode || null,
+      },
+    ).catch(() => undefined);
+    try {
+      await refreshAll();
+    } catch {
+      addToast('Settings saved, but failed to refresh the view.', 'warning');
+    }
+    if (!unmounted && focusGuard.shouldRestore()) {
+      await tick();
+      restoreSettingsFocus();
+    }
+    setTimeout(() => {
+      if (!unmounted) {
+        saveSuccess = false;
+      }
+    }, 2000);
   }
 
   async function deleteFeed() {
@@ -741,27 +861,149 @@
             aria-disabled={saving ? 'true' : undefined}
           />
         </label>
-        <label class="label">
-          <span class="mb-1 block text-sm font-medium">Feed URL</span>
-          <input
-            class="input glass-input"
-            type="url"
-            bind:value={feedUrl}
-            oninput={() => {
-              if (saveErrorField === 'url') {
+        {#if isSelectingCandidate}
+          <div class="space-y-3 md:col-span-2">
+            <div
+              class="flex items-start justify-between gap-3 rounded-sm border border-white/10 bg-white/5 px-3 py-2.5 text-xs text-surface-200"
+            >
+              <div class="min-w-0">
+                <p class="font-semibold text-surface-100">
+                  Multiple feeds found ({urlCandidates.length})
+                </p>
+                <p
+                  class="mt-0.5 truncate text-surface-300"
+                  title={submittedDiscoveryUrl}
+                >
+                  Choose a stream from {submittedDiscoveryUrl}
+                </p>
+              </div>
+              <button
+                bind:this={changeCandidateUrlBtnEl}
+                type="button"
+                class="shrink-0 text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
+                aria-disabled={saving}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, saving)) return;
+                  void resetCandidateSelection();
+                }}
+                onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+              >
+                Change URL
+              </button>
+            </div>
+
+            <fieldset
+              bind:this={candidateFieldsetEl}
+              class="space-y-2"
+              aria-busy={saving || undefined}
+              aria-disabled={saving ? 'true' : undefined}
+            >
+              <legend class="mb-1 block text-sm font-medium text-surface-200">
+                Select a feed stream
+              </legend>
+              {#each urlCandidates as candidate (candidate.url)}
+                {@const isSelected = selectedCandidateUrl === candidate.url}
+                {@const isSubscribed = Boolean(candidate.alreadySubscribed)}
+                <label
+                  class="flex items-start gap-3 rounded-sm border p-3 transition {isSubscribed
+                    ? 'cursor-not-allowed border-white/10 bg-white/[0.03] opacity-60'
+                    : isSelected
+                      ? 'cursor-pointer border-primary-400/60 bg-primary-500/12'
+                      : 'cursor-pointer border-white/10 bg-white/5 hover:border-white/25'}"
+                >
+                  <input
+                    type="radio"
+                    name="feed-settings-candidate"
+                    value={candidate.url}
+                    bind:group={selectedCandidateUrl}
+                    onchange={() => {
+                      if (saving) return;
+                      saveError = '';
+                    }}
+                    class="mt-1 shrink-0 accent-primary-500"
+                    disabled={isSubscribed}
+                    aria-disabled={!isSubscribed && saving ? 'true' : undefined}
+                    onclick={(event) => {
+                      if (!isSubscribed) guardAriaDisabledClick(event, saving);
+                    }}
+                    onkeydown={(event) => {
+                      if (!isSubscribed) {
+                        guardAriaDisabledKeydown(event, saving, {
+                          keys: SELECT_ACTIVATION_KEYS,
+                        });
+                      }
+                    }}
+                  />
+                  <span class="min-w-0 flex-1">
+                    <span class="flex flex-wrap items-center gap-2">
+                      <span class="font-medium text-sm text-surface-100">
+                        {candidate.title}
+                      </span>
+                      <span
+                        class="rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-surface-200"
+                      >
+                        {formatBadgeLabel(candidate.format ?? candidate.type)}
+                      </span>
+                      {#if isSubscribed}
+                        <span
+                          class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
+                        >
+                          Subscribed
+                        </span>
+                      {/if}
+                    </span>
+                    {#if candidate.description}
+                      <span
+                        class="mt-1 block line-clamp-2 text-xs text-surface-200"
+                      >
+                        {candidate.description}
+                      </span>
+                    {/if}
+                    <span class="mt-1 block break-all text-xs text-surface-300">
+                      {candidate.url}
+                    </span>
+                  </span>
+                </label>
+              {/each}
+            </fieldset>
+
+            {#if allCandidatesSubscribed}
+              <p
+                class="rounded-sm border border-warning-500/25 bg-warning-500/10 px-3 py-2 text-xs text-warning-200"
+                role="status"
+              >
+                You're already subscribed to every other feed discovered at this
+                URL. Choose a different URL to update this feed.
+              </p>
+            {/if}
+          </div>
+        {:else}
+          <label class="label">
+            <span class="mb-1 block text-sm font-medium">Feed URL</span>
+            <input
+              bind:this={feedUrlInputEl}
+              class="input glass-input"
+              type="text"
+              inputmode="url"
+              autocapitalize="none"
+              spellcheck="false"
+              bind:value={feedUrl}
+              oninput={() => {
                 saveError = '';
-                saveErrorField = null;
-              }
-            }}
-            required
-            readonly={saving}
-            aria-disabled={saving ? 'true' : undefined}
-            aria-invalid={saveErrorField === 'url' ? 'true' : undefined}
-            aria-describedby={saveErrorField === 'url' && saveError
-              ? 'feed-settings-error'
-              : undefined}
-          />
-        </label>
+                if (saveErrorField === 'url') {
+                  saveErrorField = null;
+                }
+              }}
+              required
+              readonly={saving}
+              aria-disabled={saving ? 'true' : undefined}
+              aria-invalid={saveErrorField === 'url' ? 'true' : undefined}
+              aria-describedby={saveErrorField === 'url' && saveError
+                ? 'feed-settings-error'
+                : undefined}
+            />
+          </label>
+        {/if}
         <label class="label">
           <span class="mb-1 block text-sm font-medium">Category</span>
           <input
@@ -915,7 +1157,7 @@
           <button
             bind:this={saveButtonEl}
             class="btn preset-filled-primary-500"
-            aria-disabled={saving}
+            aria-disabled={saveInactive}
             aria-busy={saving}
             aria-describedby={saveError
               ? 'feed-settings-error'
@@ -923,13 +1165,17 @@
                 ? 'feed-settings-saved'
                 : undefined}
             onclick={(event) => {
-              if (guardAriaDisabledClick(event, saving)) return;
+              if (guardAriaDisabledClick(event, saveInactive)) return;
               void saveSettings();
             }}
-            onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, saveInactive)}
             type="button"
           >
-            {saving ? 'Saving...' : 'Save Changes'}
+            {saving
+              ? 'Saving...'
+              : isSelectingCandidate
+                ? 'Confirm & Save Changes'
+                : 'Save Changes'}
           </button>
           {#if saveSuccess}
             <span

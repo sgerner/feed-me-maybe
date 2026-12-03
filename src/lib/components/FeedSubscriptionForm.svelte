@@ -1,13 +1,21 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
-  import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    FEED_DISCOVERY_TIMEOUT_MS,
+    fetchWithCsrf,
+  } from '#lib/client/csrf.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import {
     createFocusGuard,
     guardAriaDisabledClick,
     guardAriaDisabledKeydown,
     handoffFocus,
+    isBodyOrMissingFocus,
+    isFocusWithin,
+    type FocusCandidate,
+    type FocusGuard,
+    type HandoffFocusOptions,
   } from '#lib/utils/focus.ts';
   import {
     formatDisplaySiteUrl,
@@ -17,8 +25,19 @@
     type FeedPreviewFormat,
     type FeedPreviewResponse,
   } from '#lib/feed-preview.ts';
+  import { addToast } from '#lib/stores/toast.svelte.ts';
 
-  export type DiscoveredCandidateOption = FeedPreviewCandidate;
+  export type DiscoveredCandidateOption = {
+    url: string;
+    title: string;
+    type?: FeedPreviewFormat;
+    format?: FeedPreviewFormat;
+    mimeType?: string;
+    siteUrl?: string;
+    description?: string;
+    hasStreamTitle?: boolean;
+    alreadySubscribed?: boolean;
+  };
 
   export type FeedSubscriptionSuccessMeta = {
     feeds: Array<Record<string, unknown>>;
@@ -81,6 +100,7 @@
   let feedCategory = $state('');
   let loading = $state(false);
   let feedError = $state('');
+  let postSaveError = $state('');
   let feedUrlInvalid = $state(false);
   let candidates = $state<FeedPreviewCandidate[]>(seededCandidates);
   let selectedCandidateUrls = $state<string[]>(
@@ -95,13 +115,23 @@
   let changeUrlButtonEl = $state<HTMLButtonElement | null>(null);
   let cancelButtonEl = $state<HTMLButtonElement | null>(null);
   let submitButtonEl = $state<HTMLButtonElement | null>(null);
+  let unmounted = false;
+  let activePreviewController: AbortController | null = null;
+
+  onDestroy(() => {
+    unmounted = true;
+    activePreviewController?.abort();
+    activePreviewController = null;
+    if (loading) {
+      onBusyChange?.(false);
+    }
+  });
 
   const isPreviewing = $derived(candidates.length > 0);
   const isMultiStream = $derived(candidates.length > 1);
   const singleCandidate = $derived(
     candidates.length === 1 ? candidates[0] : null,
   );
-  const selectedSet = $derived(new Set(selectedCandidateUrls));
   const selectedCount = $derived(
     isMultiStream
       ? selectedCandidateUrls.length
@@ -109,9 +139,15 @@
         ? 1
         : 0,
   );
+  const allCandidatesSubscribed = $derived(
+    isMultiStream &&
+      candidates.every((candidate) => Boolean(candidate.alreadySubscribed)),
+  );
   const selectedPrimaryCandidate = $derived(
     isMultiStream
-      ? (candidates.find((candidate) => selectedSet.has(candidate.url)) ??
+      ? (candidates.find((candidate) =>
+          selectedCandidateUrls.includes(candidate.url),
+        ) ??
           candidates[0] ??
           null)
       : singleCandidate,
@@ -151,6 +187,31 @@
     onBusyChange?.(nextBusy);
   }
 
+  function captureFormFocusGuard(): FocusGuard | null {
+    return isFocusWithin(() => formEl) ? createFocusGuard(() => formEl) : null;
+  }
+
+  async function handoffFormFocus(
+    targets: readonly FocusCandidate[],
+    focusGuard: FocusGuard | null,
+    options: Omit<HandoffFocusOptions, 'guard'> = {},
+  ) {
+    if (unmounted) return null;
+    if (
+      !focusGuard &&
+      !isBodyOrMissingFocus(
+        typeof document !== 'undefined' ? document.activeElement : null,
+      )
+    ) {
+      return null;
+    }
+    return handoffFocus(targets, {
+      flush: tick,
+      ...options,
+      ...(focusGuard ? { guard: focusGuard } : {}),
+    });
+  }
+
   function formatBadgeLabel(format: FeedPreviewFormat | undefined): string {
     if (format === 'atom') return 'Atom';
     if (format === 'json') return 'JSON';
@@ -176,7 +237,14 @@
   }
 
   function toggleCandidateSelection(url: string, checked: boolean) {
-    if (formDisabled) return;
+    if (
+      formDisabled ||
+      candidates.some(
+        (candidate) => candidate.url === url && candidate.alreadySubscribed,
+      )
+    ) {
+      return;
+    }
     feedError = '';
     if (checked) {
       if (!selectedCandidateUrls.includes(url)) {
@@ -203,10 +271,13 @@
 
   async function handleChangeUrl() {
     if (formDisabled) return;
+    activePreviewController?.abort();
+    activePreviewController = null;
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
     feedError = '';
+    postSaveError = '';
     feedUrlInvalid = false;
     await handoffFocus([() => urlInputEl, () => submitButtonEl], {
       flush: tick,
@@ -215,6 +286,8 @@
 
   async function handleCancelAction() {
     if (formDisabled) return;
+    activePreviewController?.abort();
+    activePreviewController = null;
     if (onCancel) {
       onCancel();
       return;
@@ -225,16 +298,54 @@
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
     feedError = '';
+    postSaveError = '';
     feedUrlInvalid = false;
     await handoffFocus([() => urlInputEl, () => submitButtonEl], {
       flush: tick,
     });
   }
 
+  function normalizeDiscoveredToPreviewCandidate(
+    candidate: DiscoveredCandidateOption & Partial<FeedPreviewCandidate>,
+  ): FeedPreviewCandidate {
+    const format: FeedPreviewFormat =
+      candidate.format ?? candidate.type ?? 'rss';
+    return {
+      url: candidate.url,
+      title: candidate.title || candidate.url,
+      description: candidate.description ?? '',
+      siteUrl: candidate.siteUrl ?? '',
+      format,
+      type: candidate.type ?? format,
+      ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+      ...(candidate.hasStreamTitle ? { hasStreamTitle: true } : {}),
+      alreadySubscribed: Boolean(candidate.alreadySubscribed),
+      totalItems: candidate.totalItems ?? 0,
+      latestPostAt: candidate.latestPostAt ?? null,
+      recentPostCount30d: candidate.recentPostCount30d ?? 0,
+      postsPerWeek: candidate.postsPerWeek ?? 0,
+      hasPublishDates: candidate.hasPublishDates ?? false,
+      isDormant: candidate.isDormant ?? false,
+      sampleItems: Array.isArray(candidate.sampleItems)
+        ? candidate.sampleItems
+        : [],
+    };
+  }
+
   async function requestFeedPreview(targetUrl: string) {
-    const focusGuard = createFocusGuard(formEl);
+    const focusGuard = captureFormFocusGuard();
+    activePreviewController?.abort();
+    const controller = new AbortController();
+    activePreviewController = controller;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, FEED_DISCOVERY_TIMEOUT_MS);
+
     setBusy(true);
     feedError = '';
+    postSaveError = '';
     feedUrlInvalid = false;
 
     try {
@@ -242,6 +353,8 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: targetUrl }),
+        signal: controller.signal,
+        timeoutMs: FEED_DISCOVERY_TIMEOUT_MS,
       });
 
       if (response.status === 401) {
@@ -257,16 +370,15 @@
         | null;
 
       if (!response.ok) {
+        if (unmounted) return;
         feedError = payload?.error || 'Failed to preview feed';
         feedUrlInvalid =
           payload?.field === 'url' || [400, 409, 422].includes(response.status);
         setBusy(false);
-        if (focusGuard.shouldRestore()) {
-          await handoffFocus([() => urlInputEl, () => submitButtonEl], {
-            flush: tick,
-            guard: focusGuard,
-          });
-        }
+        await handoffFormFocus(
+          [() => urlInputEl, () => submitButtonEl],
+          focusGuard,
+        );
         return;
       }
 
@@ -274,58 +386,72 @@
         ? payload.candidates
         : [];
       if (previewCandidates.length === 0) {
+        if (unmounted) return;
         feedError = 'No readable feeds were found at this URL';
         feedUrlInvalid = true;
         setBusy(false);
-        if (focusGuard.shouldRestore()) {
-          await handoffFocus([() => urlInputEl, () => submitButtonEl], {
-            flush: tick,
-            guard: focusGuard,
-          });
-        }
+        await handoffFormFocus(
+          [() => urlInputEl, () => submitButtonEl],
+          focusGuard,
+        );
         return;
       }
 
+      if (unmounted) return;
       candidates = previewCandidates;
       submittedSiteUrl = payload?.requestedUrl || targetUrl;
       selectedCandidateUrls = buildInitialSelectedUrls(previewCandidates);
-      if (previewCandidates.every((candidate) => candidate.alreadySubscribed)) {
-        feedError =
-          previewCandidates.length > 1
-            ? 'You already follow every feed discovered at this URL.'
-            : 'You already follow this feed.';
+      if (
+        previewCandidates.length === 1 &&
+        previewCandidates[0]?.alreadySubscribed
+      ) {
+        feedError = 'You already follow this feed.';
       }
       setBusy(false);
-      if (focusGuard.shouldRestore()) {
-        await handoffFocus(
-          [
-            () =>
-              previewContainerEl?.querySelector<HTMLInputElement>(
-                'input[type="checkbox"]:not(:disabled)',
-              ),
-            () =>
-              previewCandidates.length === 1 &&
-              !previewCandidates[0]?.alreadySubscribed
-                ? submitButtonEl
-                : null,
-            () => changeUrlButtonEl,
-            () => submitButtonEl,
-          ],
-          { flush: tick, guard: focusGuard },
+      await handoffFormFocus(
+        [
+          () =>
+            previewContainerEl?.querySelector<HTMLInputElement>(
+              'input[type="checkbox"]:checked:not(:disabled)',
+            ),
+          () =>
+            previewContainerEl?.querySelector<HTMLInputElement>(
+              'input[type="checkbox"]:not(:disabled)',
+            ),
+          () =>
+            previewCandidates.length === 1 &&
+            !previewCandidates[0]?.alreadySubscribed
+              ? submitButtonEl
+              : null,
+          () => changeUrlButtonEl,
+          () => submitButtonEl,
+        ],
+        focusGuard,
+      );
+    } catch {
+      if (unmounted) return;
+      let shouldRefocus = false;
+      if (timedOut) {
+        feedError = 'Feed discovery timed out. Check the URL and try again.';
+        shouldRefocus = true;
+      } else if (!controller.signal.aborted) {
+        feedError =
+          'Failed to preview feed. Check your connection and try again.';
+        shouldRefocus = true;
+      }
+      setBusy(false);
+      if (shouldRefocus) {
+        await handoffFormFocus(
+          [() => urlInputEl, () => submitButtonEl],
+          focusGuard,
         );
       }
-    } catch {
-      feedError =
-        'Failed to preview feed. Check your connection and try again.';
-      setBusy(false);
-      if (focusGuard.shouldRestore()) {
-        await handoffFocus([() => urlInputEl, () => submitButtonEl], {
-          flush: tick,
-          guard: focusGuard,
-        });
-      }
     } finally {
-      if (loading) setBusy(false);
+      clearTimeout(timeoutId);
+      if (activePreviewController === controller) {
+        activePreviewController = null;
+      }
+      if (!unmounted && loading) setBusy(false);
     }
   }
 
@@ -333,37 +459,71 @@
     if (selectedCount === 0 || formDisabled) return;
 
     const targetUrls = isMultiStream
-      ? selectedCandidateUrls
-      : singleCandidate
+      ? candidates
+          .filter(
+            (candidate) =>
+              selectedCandidateUrls.includes(candidate.url) &&
+              !candidate.alreadySubscribed,
+          )
+          .map((candidate) => candidate.url)
+      : singleCandidate && !singleCandidate.alreadySubscribed
         ? [singleCandidate.url]
         : [];
     if (targetUrls.length === 0) return;
 
-    const focusGuard = createFocusGuard(formEl);
+    const focusGuard = captureFormFocusGuard();
+    activePreviewController?.abort();
+    activePreviewController = null;
+
     setBusy(true);
     feedError = '';
+    postSaveError = '';
     feedUrlInvalid = false;
 
-    let createdFeeds: Array<Record<string, unknown>> | null = null;
-    const keepOpen = Boolean(allowAddAnother && addAnother);
+    let createdFeeds: Array<Record<string, unknown>>;
+    let keepOpen: boolean;
 
     try {
-      const requestBody =
-        targetUrls.length === 1
-          ? {
-              url: targetUrls[0],
-              title: feedTitle.trim(),
-              category: feedCategory.trim(),
-            }
-          : {
-              urls: targetUrls,
-              category: feedCategory.trim(),
-            };
+      const trimmedTitle = feedTitle.trim();
+      let requestBody: Record<string, unknown>;
+      if (targetUrls.length === 1) {
+        const targetUrl = targetUrls[0];
+        const matchedCandidate =
+          candidates.find((candidate) => candidate.url === targetUrl) ?? null;
+        requestBody = {
+          url: targetUrl,
+          title: trimmedTitle,
+          category: feedCategory.trim(),
+          discover: false,
+          ...(!trimmedTitle &&
+          matchedCandidate?.title &&
+          (matchedCandidate.hasStreamTitle || isMultiStream)
+            ? { candidateTitle: matchedCandidate.title }
+            : {}),
+        };
+      } else {
+        const candidateTitles: Record<string, string> = {};
+        for (const url of targetUrls) {
+          const matched = candidates.find((candidate) => candidate.url === url);
+          if (matched?.title && (matched.hasStreamTitle || isMultiStream)) {
+            candidateTitles[url] = matched.title;
+          }
+        }
+        requestBody = {
+          urls: targetUrls,
+          category: feedCategory.trim(),
+          discover: false,
+          ...(Object.keys(candidateTitles).length > 0
+            ? { candidateTitles }
+            : {}),
+        };
+      }
 
       const response = await fetchWithCsrf('/api/feeds', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
+        timeoutMs: null,
       });
 
       if (response.status === 401) {
@@ -376,13 +536,16 @@
         field?: string;
         feed?: Record<string, unknown>;
         feeds?: Array<Record<string, unknown>>;
+        candidates?: Array<
+          DiscoveredCandidateOption & Partial<FeedPreviewCandidate>
+        >;
       } | null;
 
       if (!response.ok) {
-        feedError = payload?.error || 'Failed to add feed';
-        setBusy(false);
-        if (focusGuard.shouldRestore()) {
-          await handoffFocus(
+        if (!unmounted) {
+          feedError = payload?.error || 'Failed to add feed';
+          setBusy(false);
+          await handoffFormFocus(
             [
               () =>
                 previewContainerEl?.querySelector<HTMLInputElement>(
@@ -391,75 +554,137 @@
               () => submitButtonEl,
               () => changeUrlButtonEl,
             ],
-            { flush: tick, guard: focusGuard },
+            focusGuard,
           );
         }
         return;
       }
 
-      createdFeeds = Array.isArray(payload?.feeds)
-        ? payload.feeds
-        : payload?.feed
-          ? [payload.feed]
-          : [];
-    } catch {
-      feedError = 'Failed to add feed. Check your connection and try again.';
-      setBusy(false);
-      if (focusGuard.shouldRestore()) {
-        await handoffFocus(
+      if (Array.isArray(payload?.candidates) && payload.candidates.length > 0) {
+        if (unmounted) return;
+        const discoveredCandidates = payload.candidates.map(
+          normalizeDiscoveredToPreviewCandidate,
+        );
+        candidates = discoveredCandidates;
+        submittedSiteUrl = targetUrls[0] || submittedSiteUrl;
+        selectedCandidateUrls = buildInitialSelectedUrls(discoveredCandidates);
+        if (
+          discoveredCandidates.length === 1 &&
+          discoveredCandidates[0]?.alreadySubscribed
+        ) {
+          feedError = 'You already follow this feed.';
+        }
+        setBusy(false);
+        await handoffFormFocus(
           [
+            () =>
+              previewContainerEl?.querySelector<HTMLInputElement>(
+                'input[type="checkbox"]:checked:not(:disabled)',
+              ),
             () =>
               previewContainerEl?.querySelector<HTMLInputElement>(
                 'input[type="checkbox"]:not(:disabled)',
               ),
-            () => submitButtonEl,
+            () =>
+              discoveredCandidates.length === 1 &&
+              !discoveredCandidates[0]?.alreadySubscribed
+                ? submitButtonEl
+                : null,
             () => changeUrlButtonEl,
+            () => submitButtonEl,
           ],
-          { flush: tick, guard: focusGuard },
+          focusGuard,
         );
+        return;
       }
-      return;
-    } finally {
-      if (loading && createdFeeds === null) {
+
+      createdFeeds = Array.isArray(payload?.feeds)
+        ? payload.feeds.filter(
+            (entry): entry is Record<string, unknown> =>
+              Boolean(entry) && typeof entry === 'object',
+          )
+        : payload?.feed && typeof payload.feed === 'object'
+          ? [payload.feed]
+          : [];
+
+      if (response.status !== 201 || createdFeeds.length === 0) {
+        if (!unmounted) {
+          feedError = payload?.error || 'Failed to add feed';
+          setBusy(false);
+          await handoffFormFocus(
+            [
+              () =>
+                previewContainerEl?.querySelector<HTMLInputElement>(
+                  'input[type="checkbox"]:not(:disabled)',
+                ),
+              () => submitButtonEl,
+              () => changeUrlButtonEl,
+            ],
+            focusGuard,
+          );
+        }
+        return;
+      }
+
+      keepOpen = Boolean(allowAddAnother && addAnother);
+
+      if (!unmounted) {
+        feedUrl = '';
+        feedTitle = '';
+        feedCategory = '';
+        candidates = [];
+        selectedCandidateUrls = [];
+        submittedSiteUrl = '';
+        feedError = '';
+        feedUrlInvalid = false;
+        if (keepOpen) {
+          sessionAddedCount += Math.max(1, createdFeeds.length);
+        }
         setBusy(false);
       }
+    } catch {
+      if (unmounted) return;
+      feedError = 'Failed to add feed. Check your connection and try again.';
+      setBusy(false);
+      await handoffFormFocus(
+        [
+          () =>
+            previewContainerEl?.querySelector<HTMLInputElement>(
+              'input[type="checkbox"]:not(:disabled)',
+            ),
+          () => submitButtonEl,
+          () => changeUrlButtonEl,
+        ],
+        focusGuard,
+      );
+      return;
+    } finally {
+      if (!unmounted && loading) setBusy(false);
     }
-
-    feedUrl = '';
-    feedTitle = '';
-    feedCategory = '';
-    candidates = [];
-    selectedCandidateUrls = [];
-    submittedSiteUrl = '';
-    feedError = '';
-    feedUrlInvalid = false;
-    if (keepOpen) {
-      sessionAddedCount += Math.max(1, createdFeeds.length);
-    }
-    setBusy(false);
 
     try {
       await onSuccess?.(createdFeeds[0] ?? {}, {
         feeds: createdFeeds,
         addAnother: keepOpen,
       });
-    } catch (error) {
-      console.error(
-        'Post-create subscription refresh callback failed after feed creation',
-        error,
-      );
+    } catch {
+      const refreshErrorMessage =
+        createdFeeds.length > 1
+          ? 'Feeds added, but failed to refresh the view.'
+          : 'Feed added, but failed to refresh the view.';
+      addToast(refreshErrorMessage, 'warning');
+      if (!unmounted) {
+        postSaveError = refreshErrorMessage;
+      }
     }
 
     const formRemainsActive =
       Boolean(formEl?.isConnected) && !formEl?.closest?.('[inert]');
-    if (
-      (keepOpen || !onCancel || formRemainsActive) &&
-      focusGuard.shouldRestore()
-    ) {
-      await handoffFocus([() => urlInputEl, () => submitButtonEl], {
-        flush: tick,
-        guard: focusGuard,
-      });
+    if (!unmounted && (keepOpen || !onCancel || formRemainsActive)) {
+      await handoffFormFocus(
+        [() => urlInputEl, () => submitButtonEl],
+        focusGuard,
+      );
     }
   }
 
@@ -565,7 +790,7 @@
     </div>
   {/if}
 
-  {#if candidate.sampleItems.length > 0}
+  {#if Array.isArray(candidate.sampleItems) && candidate.sampleItems.length > 0}
     <div class="mt-2.5 border-t border-white/10 pt-2">
       <p
         class="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-surface-400"
@@ -612,7 +837,9 @@
   aria-busy={loading || undefined}
   aria-describedby={feedError && !feedUrlInvalid
     ? `${idPrefix}-error`
-    : undefined}
+    : postSaveError
+      ? `${idPrefix}-post-save-status`
+      : undefined}
   onsubmit={handleSubmit}
 >
   {#if allowAddAnother && sessionAddedCount > 0 && !isPreviewing}
@@ -679,7 +906,9 @@
           </legend>
           <div class="max-h-72 space-y-2.5 overflow-y-auto pr-1">
             {#each candidates as candidate, index (candidate.url)}
-              {@const isSelected = selectedSet.has(candidate.url)}
+              {@const isSelected = selectedCandidateUrls.includes(
+                candidate.url,
+              )}
               {@const checkboxId = `${idPrefix}-candidate-${index}`}
               <div
                 class="rounded-sm border p-3 transition {candidate.alreadySubscribed
@@ -748,6 +977,15 @@
             {/each}
           </div>
         </fieldset>
+        {#if allCandidatesSubscribed}
+          <p
+            class="rounded-sm border border-warning-500/25 bg-warning-500/10 px-3 py-2 text-xs text-warning-200"
+            role="status"
+          >
+            You're already subscribed to every feed discovered at this URL.
+            Choose a different URL to add another source.
+          </p>
+        {/if}
       {:else if singleCandidate}
         <div class="rounded-sm border border-white/12 bg-white/5 p-3.5">
           <div class="flex flex-wrap items-center gap-1.5">
@@ -792,10 +1030,14 @@
         bind:this={urlInputEl}
         id="{idPrefix}-url"
         name="feedUrl"
-        type="url"
+        type="text"
+        inputmode="url"
+        autocapitalize="none"
+        spellcheck="false"
         bind:value={feedUrl}
         oninput={() => {
           feedError = '';
+          postSaveError = '';
           feedUrlInvalid = false;
         }}
         placeholder="https://example.com/feed.xml"
@@ -890,6 +1132,16 @@
       />
       <span>Add another feed after subscribing</span>
     </label>
+  {/if}
+
+  {#if postSaveError}
+    <p
+      id="{idPrefix}-post-save-status"
+      class="rounded-sm border border-warning-500/25 bg-warning-500/10 px-3 py-2 text-xs text-warning-200"
+      role="status"
+    >
+      {postSaveError}
+    </p>
   {/if}
 
   {#if feedError}

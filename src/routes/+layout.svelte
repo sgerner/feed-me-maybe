@@ -2,7 +2,13 @@
   import '../app.css';
   import { onMount, setContext, tick } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
-  import { renderContent } from '#lib/utils/format.ts';
+  import {
+    extractArticleHeadings,
+    extractSameDocumentFragment,
+    renderContent,
+    resolveReaderAnchorFocusTarget,
+  } from '#lib/utils/format.ts';
+  import { findReaderFragmentTarget } from '#lib/client/reader-scroll.ts';
   import { page } from '$app/state';
   import { navigating } from '$app/state';
   import {
@@ -72,7 +78,7 @@
   let syncNeedsSignIn = $state(false);
   let liveStreamNeedsSignIn = $state(false);
   let showAddFeedModal = $state(false);
-  let addingFeedBusy = $state(false);
+  let addFeedBusy = $state(false);
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
   let suppressAddFeedCleanupFocus = false;
@@ -145,8 +151,8 @@
     if (showAddFeedModal) {
       suppressAddFeedCleanupFocus = true;
     }
+    addFeedBusy = false;
     showAddFeedModal = false;
-    addingFeedBusy = false;
     showShortcuts = false;
     if (cachedReader?.open) {
       cachedReader.close();
@@ -222,9 +228,78 @@
     }
   }
 
+  function handleCachedReaderClick(event: MouseEvent): void {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    const target = event.target instanceof Element ? event.target : null;
+    const anchor = target?.closest('a');
+    if (!anchor || !cachedReader) return;
+
+    const rawHref = anchor.getAttribute('href')?.trim();
+    const fragment = extractSameDocumentFragment(rawHref, cachedArticle?.url);
+    if (fragment === null) {
+      return;
+    }
+
+    event.preventDefault();
+    if (!fragment) return;
+
+    let targetEl = findReaderFragmentTarget(cachedReader, fragment);
+    if (!targetEl) {
+      extractArticleHeadings(cachedReader);
+      targetEl = findReaderFragmentTarget(cachedReader, fragment);
+    }
+    if (!targetEl) return;
+
+    let ancestor = targetEl.parentElement;
+    while (ancestor && ancestor !== cachedReader) {
+      if (ancestor instanceof HTMLDetailsElement && !ancestor.open) {
+        ancestor.open = true;
+      }
+      ancestor = ancestor.parentElement;
+    }
+
+    const focusEl = resolveReaderAnchorFocusTarget(targetEl, cachedReader);
+    if (focusEl !== targetEl) {
+      let focusAncestor = focusEl.parentElement;
+      while (focusAncestor && focusAncestor !== cachedReader) {
+        if (
+          focusAncestor instanceof HTMLDetailsElement &&
+          !focusAncestor.open
+        ) {
+          focusAncestor.open = true;
+        }
+        focusAncestor = focusAncestor.parentElement;
+      }
+    }
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
+    const dialogRect = cachedReader.getBoundingClientRect();
+    const focusRect = focusEl.getBoundingClientRect();
+    const stickyHeader = cachedReader.querySelector<HTMLElement>('form');
+    const stickyOffset = (stickyHeader?.offsetHeight ?? 48) + 12;
+    const nextTop = Math.max(
+      0,
+      cachedReader.scrollTop + (focusRect.top - dialogRect.top) - stickyOffset,
+    );
+    cachedReader.scrollTo({ top: nextTop, behavior });
+    focusEl.focus({ preventScroll: true });
+  }
+
   function openAddFeedModal() {
     suppressAddFeedCleanupFocus = false;
-    addingFeedBusy = false;
+    addFeedBusy = false;
     addFeedPreviouslyFocused =
       isMobileViewport && sidebarOpen
         ? mobileMoreButtonEl
@@ -394,10 +469,20 @@
   });
 
   async function handleFeedSubscribed(
-    _feed: Record<string, unknown>,
+    createdFeed: Record<string, unknown>,
     meta?: FeedSubscriptionSuccessMeta,
   ) {
-    const addedCount = Math.max(1, meta?.feeds?.length ?? 1);
+    addFeedBusy = false;
+    const validFeeds = Array.isArray(meta?.feeds)
+      ? meta.feeds.filter(
+          (entry) => Boolean(entry) && Object.keys(entry).length > 0,
+        )
+      : createdFeed && Object.keys(createdFeed).length > 0
+        ? [createdFeed]
+        : [];
+    if (validFeeds.length === 0) return;
+
+    const addedCount = validFeeds.length;
     const keepOpen = Boolean(meta?.addAnother);
 
     addToast(
@@ -408,34 +493,35 @@
     );
 
     if (keepOpen) {
-      try {
-        await refreshAll();
-      } catch (error) {
-        console.error('Failed to refresh feed state after adding feed', error);
-      }
+      await refreshAll();
       return;
     }
 
     const opener = addFeedPreviouslyFocused;
-    try {
-      await refreshAll();
-    } catch (error) {
-      console.error('Failed to refresh feed state after adding feed', error);
-    }
-    if (!showAddFeedModal) {
-      return;
-    }
-
+    let refreshError: unknown = null;
     await runWithFocusHandoff(
-      () => {
+      async () => {
+        try {
+          await refreshAll();
+          await tick();
+        } catch (error) {
+          refreshError = error;
+        }
+        if (!showAddFeedModal) {
+          return;
+        }
         suppressAddFeedCleanupFocus = true;
         addFeedPreviouslyFocused = null;
-        addingFeedBusy = false;
+        addFeedBusy = false;
         showAddFeedModal = false;
       },
       [opener, () => mainContentEl],
       { flush: tick },
     );
+
+    if (refreshError) {
+      throw refreshError;
+    }
   }
 
   async function logout() {
@@ -541,25 +627,37 @@
       addFeedPreviouslyFocused = document.activeElement as HTMLElement | null;
     }
 
-    const detachFocusTrap = attachFocusTrap({
+    const rafId = requestAnimationFrame(() => {
+      if (!showAddFeedModal) return;
+      const urlInput =
+        addFeedDialogEl?.querySelector<HTMLInputElement>('#modal-feed-url') ??
+        (document.getElementById('modal-feed-url') as HTMLInputElement | null);
+      if (urlInput && !urlInput.disabled) {
+        urlInput.focus();
+      } else {
+        addFeedDialogEl?.focus();
+      }
+    });
+
+    const detachTrap = attachFocusTrap({
       container: () => addFeedDialogEl,
-      initialFocus: 'container',
-      initialFocusTiming: 'raf',
+      initialFocus: false,
       restoreFocus: false,
       onEscape: () => {
-        if (!addingFeedBusy) {
+        if (!addFeedBusy) {
           showAddFeedModal = false;
         }
       },
     });
 
     return () => {
-      detachFocusTrap();
+      cancelAnimationFrame(rafId);
+      detachTrap();
       const opener = addFeedPreviouslyFocused;
       const suppressRestore = suppressAddFeedCleanupFocus;
       suppressAddFeedCleanupFocus = false;
       addFeedPreviouslyFocused = null;
-      addingFeedBusy = false;
+      addFeedBusy = false;
       if (!suppressRestore) {
         focusFirstAvailable([opener, () => mainContentEl], {
           preventScroll: true,
@@ -1716,6 +1814,7 @@
       bind:this={cachedReader}
       aria-labelledby="offline-article-title"
       class="fixed inset-0 m-auto max-h-[90dvh] w-[min(45rem,calc(100%-2rem))] overflow-auto rounded-md bg-surface-900 p-5 text-surface-100 backdrop:bg-black/70 md:p-8"
+      onclick={handleCachedReaderClick}
       onclose={() => (cachedArticle = null)}
     >
       <form
@@ -1861,11 +1960,11 @@
       <div
         class="app-toasts fixed right-5 z-50 flex max-h-[50dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto {isArticleView
           ? offlineState !== 'online'
-            ? 'bottom-[calc(var(--fmm-reader-bar-height)+var(--fmm-mobile-status-height)+0.75rem+env(safe-area-inset-bottom))]'
-            : 'bottom-[calc(var(--fmm-reader-bar-height)+0.75rem+env(safe-area-inset-bottom))]'
+            ? 'app-toasts-reader bottom-[calc(var(--fmm-reader-toast-bottom)+var(--fmm-mobile-status-height))] md:bottom-[var(--fmm-reader-toast-bottom)]'
+            : 'app-toasts-reader bottom-[var(--fmm-reader-toast-bottom)]'
           : offlineState !== 'online'
-            ? 'bottom-[calc(var(--fmm-mobile-nav-height)+var(--fmm-mobile-status-height)+1.25rem+env(safe-area-inset-bottom))]'
-            : 'bottom-[calc(var(--fmm-mobile-nav-height)+1.25rem+env(safe-area-inset-bottom))]'} md:bottom-5"
+            ? 'bottom-[calc(var(--fmm-mobile-nav-height)+var(--fmm-mobile-status-height)+1.25rem+env(safe-area-inset-bottom))] md:bottom-5'
+            : 'bottom-[calc(var(--fmm-mobile-nav-height)+1.25rem+env(safe-area-inset-bottom))] md:bottom-5'}"
         aria-live="polite"
         aria-atomic="false"
       >
@@ -1881,7 +1980,7 @@
         inert={!showAddFeedModal}
         transition:fade={{ duration: 200 }}
         onclick={(event) => {
-          if (!addingFeedBusy && event.target === event.currentTarget) {
+          if (event.target === event.currentTarget && !addFeedBusy) {
             showAddFeedModal = false;
           }
         }}
@@ -1894,14 +1993,15 @@
           role="dialog"
           aria-modal={showAddFeedModal ? 'true' : undefined}
           aria-labelledby="add-feed-title"
+          aria-busy={addFeedBusy}
           tabindex="-1"
         >
           <ModalHeader
             id="add-feed-title"
             title="Add New Feed"
-            closeDisabled={addingFeedBusy}
+            closeDisabled={addFeedBusy}
             onClose={() => {
-              if (!addingFeedBusy) showAddFeedModal = false;
+              if (!addFeedBusy) showAddFeedModal = false;
             }}
           />
 
@@ -1912,10 +2012,10 @@
             submittingLabel="Adding..."
             allowAddAnother={true}
             onBusyChange={(busy) => {
-              addingFeedBusy = busy;
+              addFeedBusy = busy;
             }}
             onCancel={() => {
-              if (!addingFeedBusy) showAddFeedModal = false;
+              if (!addFeedBusy) showAddFeedModal = false;
             }}
             onSuccess={handleFeedSubscribed}
           />

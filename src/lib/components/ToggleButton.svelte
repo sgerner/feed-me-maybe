@@ -25,13 +25,13 @@
     label: string;
     accessibleLabel?: string;
     iconOnly?: boolean;
+    busy?: boolean;
+    disabled?: boolean;
+    buttonEl?: HTMLButtonElement | null;
     labelClass?: string;
     pressedClass?: string;
     unpressedClass?: string;
     contextKey?: unknown;
-    busy?: boolean;
-    disabled?: boolean;
-    buttonEl?: HTMLButtonElement | null;
     icon?: Snippet;
   }
 
@@ -40,13 +40,13 @@
     label,
     accessibleLabel,
     iconOnly = false,
+    busy = false,
+    disabled = false,
+    buttonEl = $bindable<HTMLButtonElement | null>(null),
     labelClass,
     pressedClass = '',
     unpressedClass = '',
     contextKey,
-    busy = false,
-    disabled = false,
-    buttonEl = $bindable<HTMLButtonElement | null>(null),
     icon,
     class: className = '',
     onclick,
@@ -113,8 +113,8 @@
 </script>
 
 <button
-  bind:this={buttonEl}
   {...restProps}
+  bind:this={buttonEl}
   type="button"
   class={resolvedClass || undefined}
   aria-pressed={contract.ariaPressed}
