@@ -1,5 +1,6 @@
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -9,9 +10,20 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
-vi.mock('./fetcher', () => ({
-  fetchFeed: vi.fn(),
+vi.mock('node:dns/promises', () => ({
+  default: {
+    lookup: vi
+      .fn()
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }]),
+  },
 }));
+vi.mock('./fetcher', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./fetcher')>();
+  return {
+    ...actual,
+    fetchFeed: vi.fn(),
+  };
+});
 vi.mock('#lib/server/preferences.ts', () => ({
   applyPreferenceModelToArticle: vi.fn(),
   updateHeuristicScore: vi.fn(),
@@ -55,6 +67,17 @@ describe('feed ingester identity and duplicate handling', () => {
       'old-etag',
       'old-modified',
       'rss',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'wh-etag-rollback',
+      'https://hooks.example.com/ingested',
+      'Ingested Hook',
+      null,
+      JSON.stringify(['article.ingested']),
       now,
       now,
     );
@@ -105,6 +128,10 @@ describe('feed ingester identity and duplicate handling', () => {
         .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
         .get('feed-etag-rollback'),
     ).toEqual({ etag: 'new-etag', last_modified_header: 'new-modified' });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   afterAll(() => {
@@ -1247,6 +1274,604 @@ describe('feed ingester identity and duplicate handling', () => {
     }
   });
 
+  it('handles JSON "null" and non-string originalUrl in Reddit source_metadata and maps SafeFetchError permanentFailure without errorCode', async () => {
+    const reddit = await import('#lib/server/sources/reddit.ts');
+    const { SafeFetchError } = await import('#lib/server/network.ts');
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, source_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-reddit-null-meta',
+      'https://www.reddit.com/r/sveltejs',
+      'reddit',
+      'null',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, source_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-reddit-bad-url-meta',
+      'https://www.reddit.com/r/typescript',
+      'reddit',
+      JSON.stringify({ originalUrl: 12345 }),
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-safe-fetch-err', 'https://example.com/rss', 'rss', now, now);
+
+    const redditSpy = vi.spyOn(reddit, 'fetchRedditSource').mockResolvedValue({
+      success: true,
+      title: 'r/sveltejs',
+      items: [],
+    });
+
+    try {
+      const nullMetaResult = await ingestFeed({
+        feedId: 'feed-reddit-null-meta',
+      });
+      expect(nullMetaResult.success).toBe(true);
+      expect(redditSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          originalUrl: 'https://www.reddit.com/r/sveltejs',
+          normalizedUrl: 'https://www.reddit.com/r/sveltejs',
+        }),
+        expect.anything(),
+      );
+
+      const badUrlMetaResult = await ingestFeed({
+        feedId: 'feed-reddit-bad-url-meta',
+      });
+      expect(badUrlMetaResult.success).toBe(true);
+      expect(redditSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          originalUrl: 'https://www.reddit.com/r/typescript',
+          normalizedUrl: 'https://www.reddit.com/r/typescript',
+        }),
+        expect.anything(),
+      );
+
+      vi.mocked(fetchFeed).mockRejectedValueOnce(
+        new SafeFetchError('Blocked private host', 'private_network'),
+      );
+      const permanentErr = await ingestFeed({ feedId: 'feed-safe-fetch-err' });
+      expect(permanentErr).toEqual({
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        error: 'Blocked private host',
+        permanentFailure: true,
+      });
+      expect(permanentErr).not.toHaveProperty('errorCode');
+
+      vi.mocked(fetchFeed).mockRejectedValueOnce(
+        new SafeFetchError('DNS timeout', 'dns_failure'),
+      );
+      const transientErr = await ingestFeed({ feedId: 'feed-safe-fetch-err' });
+      expect(transientErr).toEqual({
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        error: 'DNS timeout',
+      });
+    } finally {
+      redditSpy.mockRestore();
+    }
+  });
+
+  it('batches 200-item commits, gates disabled webhooks, flushes same-batch duplicate URLs, and uses idx_jobs_article_lookup on full-text polls', async () => {
+    const originalJevApiKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-ranking-key';
+    vi.resetModules();
+    vi.doUnmock('#lib/server/preferences.ts');
+
+    try {
+      const { getDb, closeDb } = await import('#lib/server/db/index.ts');
+      const { commitFetchedFeedResult, ingestFeed } =
+        await import('./ingester');
+      const { fetchFeed } = await import('./fetcher');
+      const { settleArticleCrawlJob, DEFAULT_JEV_QUEUE_CAPACITY } =
+        await import('./job-queue');
+      const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+      const actualFetcher =
+        await vi.importActual<typeof import('./fetcher')>('./fetcher');
+      const db = getDb();
+
+      try {
+        const now = Date.now();
+        db.prepare(
+          'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+        ).run(
+          'feed-batch-200',
+          'https://example.com/batch-200.xml',
+          'Batch Full Text',
+          now,
+          now,
+        );
+
+        // Seed unmatched/disabled webhooks to verify SELECT * FROM articles and dispatchWebhookEvent are skipped
+        db.prepare(
+          'INSERT INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+        ).run(
+          'wh-saved-only',
+          'https://hooks.example.com/saved',
+          'Saved Only',
+          null,
+          JSON.stringify(['article.saved']),
+          now,
+          now,
+        );
+        db.prepare(
+          'INSERT INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)',
+        ).run(
+          'wh-ingested-disabled',
+          'https://hooks.example.com/ingested-off',
+          'Ingested Disabled',
+          null,
+          JSON.stringify(['article.ingested']),
+          now,
+          now,
+        );
+
+        // Seed preference memory: strong positive topic 'systems' and auto-hide negative topic 'sponsored_spam' + obituary filter
+        db.prepare(
+          'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(
+          'pref-pos-systems',
+          'topic:systems',
+          'topic',
+          'positive',
+          1.0,
+          4,
+          now,
+          '',
+          now,
+        );
+        db.prepare(
+          'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(
+          'pref-neg-spam',
+          'topic:sponsored_spam',
+          'topic',
+          'negative',
+          2.5,
+          5,
+          now,
+          '',
+          now,
+        );
+        db.prepare(
+          'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(
+          'pref-neg-obit',
+          'negative_filter:obituary',
+          'negative_filter',
+          'negative',
+          2.0,
+          5,
+          now,
+          '',
+          now,
+        );
+
+        // Warm PRAGMA cache on initial empty commit so steady-state commit statements are measured cleanly
+        commitFetchedFeedResult({
+          feedId: 'feed-batch-200',
+          fetchResult: { success: true, items: [] },
+        });
+
+        const items200 = Array.from({ length: 200 }, (_, i) => {
+          const isAutoHidden = i === 5 || i === 155;
+          return actualFetcher.attachLazySanitizedBodies(
+            {
+              guid: `batch-guid-${i}`,
+              url: `https://example.com/posts/${i}`,
+              title: isAutoHidden
+                ? `Obituary: Sponsored Spam ${i}`
+                : `Systems Engineering Deep Dive ${i}`,
+              author: `Author ${i % 8}`,
+              categories: isAutoHidden ? ['sponsored_spam'] : ['systems'],
+            },
+            {
+              rawSummary: `<p>Teaser summary ${i}</p>`,
+              summaryBase: `https://example.com/posts/${i}`,
+              rawContent: `<p>Teaser summary ${i}</p>`,
+              contentBase: `https://example.com/posts/${i}`,
+            },
+          );
+        });
+
+        vi.mocked(dispatchWebhookEvent).mockClear();
+        const commitSql: string[] = [];
+        const origPrepare = db.prepare.bind(db);
+        const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+          sql: string,
+        ) => {
+          const stmt = origPrepare(sql);
+          return new Proxy(stmt, {
+            get(target, prop, receiver) {
+              const val = Reflect.get(target, prop, receiver);
+              if (prop === 'run' || prop === 'get' || prop === 'all') {
+                return (...args: unknown[]) => {
+                  commitSql.push(sql);
+                  return (val as (...a: unknown[]) => unknown).apply(
+                    target,
+                    args,
+                  );
+                };
+              }
+              return typeof val === 'function' ? val.bind(target) : val;
+            },
+          });
+        }) as typeof db.prepare);
+
+        const commitRes = commitFetchedFeedResult({
+          feedId: 'feed-batch-200',
+          fetchResult: {
+            success: true,
+            title: 'Batch Full Text Updated',
+            etag: '"batch-etag-1"',
+            items: items200,
+          },
+        });
+        prepareSpy.mockRestore();
+
+        expect(commitRes).toMatchObject({
+          success: true,
+          articlesFound: 200,
+          articlesNew: 200,
+        });
+        expect(commitSql.length).toBeLessThanOrEqual(35);
+        expect(
+          commitSql.some((sql) => sql.includes('SELECT * FROM articles')),
+        ).toBe(false);
+        expect(commitSql.some((sql) => sql.includes('PRAGMA table_info'))).toBe(
+          false,
+        );
+        expect(
+          commitSql.filter((sql) => sql.trim().startsWith('UPDATE feeds SET')),
+        ).toHaveLength(1);
+        expect(dispatchWebhookEvent).not.toHaveBeenCalled();
+
+        // Verify FTS5 rows, preference scores, auto-hidden articles + interactions, crawl jobs, and capped Jev jobs
+        expect(
+          db.prepare('SELECT COUNT(*) FROM article_search').pluck().get(),
+        ).toBe(200);
+        const ftsMatchCount = db
+          .prepare(
+            "SELECT COUNT(*) FROM article_search WHERE article_search MATCH 'Engineering'",
+          )
+          .pluck()
+          .get();
+        expect(ftsMatchCount).toBe(198);
+
+        const visibleScore = db
+          .prepare(
+            "SELECT heuristic_score, hidden FROM articles WHERE guid = 'batch-guid-0'",
+          )
+          .get() as { heuristic_score: number; hidden: number };
+        expect(visibleScore.hidden).toBe(0);
+        expect(visibleScore.heuristic_score).toBeGreaterThan(50);
+
+        const hiddenRows = db
+          .prepare(
+            'SELECT guid, hidden, heuristic_score FROM articles WHERE hidden = 1 ORDER BY guid ASC',
+          )
+          .all() as Array<{
+          guid: string;
+          hidden: number;
+          heuristic_score: number;
+        }>;
+        expect(hiddenRows.map((r) => r.guid)).toEqual([
+          'batch-guid-155',
+          'batch-guid-5',
+        ]);
+        expect(hiddenRows.every((r) => r.heuristic_score <= 32)).toBe(true);
+        expect(
+          db
+            .prepare(
+              "SELECT COUNT(*) FROM user_interactions WHERE interaction_type = 'hide'",
+            )
+            .pluck()
+            .get(),
+        ).toBe(2);
+
+        expect(
+          db
+            .prepare(
+              "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+            )
+            .pluck()
+            .get(),
+        ).toBe(198);
+        expect(
+          db
+            .prepare(
+              "SELECT COUNT(*) FROM jobs WHERE type = 'jev_process' AND status = 'queued'",
+            )
+            .pluck()
+            .get(),
+        ).toBe(DEFAULT_JEV_QUEUE_CAPACITY);
+
+        // Verify idx_jobs_article_lookup covering-index and idx_jobs_active_article_lookup query plans without sqlite_stat1
+        const jobIndexNames = db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+          )
+          .pluck()
+          .all();
+        expect(jobIndexNames).toContain('idx_jobs_article_lookup');
+        expect(jobIndexNames).not.toContain('idx_jobs_crawl_article_id');
+
+        const crawlPlanDetails = (
+          db
+            .prepare(
+              `EXPLAIN QUERY PLAN
+               SELECT je.value AS article_id
+               FROM json_each(?) je
+               WHERE EXISTS (
+                 SELECT 1 FROM jobs j
+                 WHERE j.type = 'article_crawl'
+                   AND CASE WHEN json_valid(j.payload) = 1
+                            THEN json_extract(j.payload, '$.articleId') END = je.value
+               )`,
+            )
+            .all('["sample-id"]') as Array<{ detail: string }>
+        ).map((r) => r.detail);
+        expect(
+          crawlPlanDetails.some((detail) =>
+            detail.includes('COVERING INDEX idx_jobs_article_lookup'),
+          ),
+        ).toBe(true);
+
+        const settleCrawlPlanDetails = (
+          db
+            .prepare(
+              `EXPLAIN QUERY PLAN
+               SELECT 1 FROM jobs
+               WHERE type = ?
+                 AND CASE WHEN json_valid(payload) = 1
+                          THEN json_extract(payload, '$.articleId') END = ?
+               LIMIT 1`,
+            )
+            .all('article_crawl', 'sample-id') as Array<{ detail: string }>
+        ).map((r) => r.detail);
+        expect(
+          settleCrawlPlanDetails.some((detail) =>
+            detail.includes('COVERING INDEX idx_jobs_article_lookup'),
+          ),
+        ).toBe(true);
+
+        const jevDeletePlanDetails = (
+          db
+            .prepare(
+              `EXPLAIN QUERY PLAN
+               DELETE FROM jobs
+               WHERE type = 'jev_process'
+                 AND status != 'processing'
+                 AND CASE WHEN json_valid(payload) = 1
+                          THEN json_extract(payload, '$.articleId') END = ?`,
+            )
+            .all('sample-id') as Array<{ detail: string }>
+        ).map((r) => r.detail);
+        expect(
+          jevDeletePlanDetails.some((detail) =>
+            detail.includes('idx_jobs_article_lookup'),
+          ),
+        ).toBe(true);
+
+        const activePlanDetails = (
+          db
+            .prepare(
+              `EXPLAIN QUERY PLAN
+               SELECT * FROM jobs
+               WHERE type = ?
+                 AND status = ?
+                 AND status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(payload) = 1
+                          THEN json_extract(payload, '$.articleId') END = ?
+               ORDER BY created_at ASC, id ASC
+               LIMIT 1`,
+            )
+            .all('article_crawl', 'queued', 'sample-id') as Array<{
+            detail: string;
+          }>
+        ).map((r) => r.detail);
+        expect(
+          activePlanDetails.some((detail) =>
+            detail.includes('idx_jobs_active_article_lookup'),
+          ),
+        ).toBe(true);
+
+        // Simulate Readability crawl completion on the first 100 items and poll unchanged 100-item full-text feed
+        const first100Articles = db
+          .prepare(
+            'SELECT id, guid FROM articles WHERE feed_id = ? ORDER BY fetched_at DESC LIMIT 100',
+          )
+          .all('feed-batch-200') as Array<{ id: string; guid: string }>;
+        db.transaction(() => {
+          const setFullContent = db.prepare(
+            'UPDATE articles SET content = ? WHERE id = ?',
+          );
+          for (const art of first100Articles) {
+            setFullContent.run(
+              `<article><p>${'Full Readability extracted prose word '.repeat(80)}</p></article>`,
+              art.id,
+            );
+            settleArticleCrawlJob(art.id, 'completed', {
+              feedId: 'feed-batch-200',
+            });
+          }
+        })();
+
+        const pollItems100 = items200.slice(0, 100);
+        vi.mocked(fetchFeed).mockResolvedValueOnce({
+          success: true,
+          title: 'Batch Full Text Updated',
+          items: pollItems100,
+        });
+
+        const pollSql: string[] = [];
+        const pollSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+          sql: string,
+        ) => {
+          const stmt = origPrepare(sql);
+          return new Proxy(stmt, {
+            get(target, prop, receiver) {
+              const val = Reflect.get(target, prop, receiver);
+              if (prop === 'run' || prop === 'get' || prop === 'all') {
+                return (...args: unknown[]) => {
+                  pollSql.push(sql);
+                  return (val as (...a: unknown[]) => unknown).apply(
+                    target,
+                    args,
+                  );
+                };
+              }
+              return typeof val === 'function' ? val.bind(target) : val;
+            },
+          });
+        }) as typeof db.prepare);
+
+        const pollRes = await ingestFeed({ feedId: 'feed-batch-200' });
+        pollSpy.mockRestore();
+
+        expect(pollRes).toMatchObject({
+          success: true,
+          articlesFound: 100,
+          articlesNew: 0,
+        });
+        expect(pollSql.length).toBeLessThanOrEqual(15);
+
+        // Verify same-batch duplicate URL flush + webhook delivery when article.ingested webhook is enabled
+        db.prepare(
+          "UPDATE webhooks SET enabled = 1 WHERE id = 'wh-ingested-disabled'",
+        ).run();
+        vi.mocked(dispatchWebhookEvent).mockClear();
+
+        const sameBatchDupRes = commitFetchedFeedResult({
+          feedId: 'feed-batch-200',
+          fetchResult: {
+            success: true,
+            items: [
+              {
+                guid: 'dup-same-batch-1',
+                url: 'https://example.com/same-batch-story?utm_source=rss',
+                title: 'Same Batch Story',
+                summary: 'Short stub',
+                content: '<p>Short stub</p>',
+                categories: [],
+              },
+              {
+                guid: 'dup-same-batch-2',
+                url: 'https://example.com/same-batch-story',
+                title: 'Same Batch Story',
+                summary: 'Upgraded summary',
+                content: `<p>${'Expanded body text after flush '.repeat(10)}</p>`,
+                author: 'Flushed Author',
+                categories: ['systems'],
+              },
+            ],
+          },
+        });
+        expect(sameBatchDupRes.articlesNew).toBe(1);
+        const reconciledDup = db
+          .prepare(
+            "SELECT author, content FROM articles WHERE guid = 'dup-same-batch-1'",
+          )
+          .get() as { author: string; content: string };
+        expect(reconciledDup.author).toBe('Flushed Author');
+        expect(reconciledDup.content).toContain(
+          'Expanded body text after flush',
+        );
+        expect(dispatchWebhookEvent).toHaveBeenCalledTimes(1);
+
+        // Verify single-vs-batch preference parity, interaction exemption, and idempotent re-run
+        const {
+          applyPreferenceModelToArticle,
+          applyPreferenceModelToArticles,
+        } = await import('#lib/server/preferences.ts');
+        const seedParityArticle = (id: string) => {
+          db.prepare(
+            'INSERT INTO articles (id, feed_id, url, title, categories, saved, hidden, state_version, jev_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0.8, ?, ?, ?)',
+          ).run(
+            id,
+            'feed-batch-200',
+            `https://example.com/${id}`,
+            `Obituary: Sponsored Spam ${id}`,
+            JSON.stringify(['sponsored_spam']),
+            now,
+            now,
+            now,
+          );
+        };
+        seedParityArticle('parity-single');
+        seedParityArticle('parity-batch');
+        seedParityArticle('parity-exempt-restore');
+        db.prepare(
+          'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+        ).run(
+          'parity-ui-restore',
+          'parity-exempt-restore',
+          'restore',
+          now,
+          '{}',
+        );
+
+        const parityNow = now + 5_000;
+        applyPreferenceModelToArticle('parity-single');
+        const parityHidden = applyPreferenceModelToArticles(
+          ['parity-batch', 'parity-exempt-restore'],
+          { db, now: parityNow },
+        );
+        expect([...parityHidden]).toEqual(['parity-batch']);
+
+        const paritySingleRow = db
+          .prepare(
+            'SELECT heuristic_score, combined_score, hidden, state_version FROM articles WHERE id = ?',
+          )
+          .get('parity-single');
+        const parityBatchRow = db
+          .prepare(
+            'SELECT heuristic_score, combined_score, hidden, state_version FROM articles WHERE id = ?',
+          )
+          .get('parity-batch');
+        expect(parityBatchRow).toEqual(paritySingleRow);
+        expect(
+          db
+            .prepare(
+              "SELECT hidden FROM articles WHERE id = 'parity-exempt-restore'",
+            )
+            .pluck()
+            .get(),
+        ).toBe(0);
+        expect(
+          applyPreferenceModelToArticles(['parity-batch'], {
+            db,
+            now: parityNow + 1_000,
+          }).size,
+        ).toBe(0);
+      } finally {
+        closeDb();
+      }
+    } finally {
+      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = originalJevApiKey;
+      vi.doMock('#lib/server/preferences.ts', () => ({
+        applyPreferenceModelToArticle: vi.fn(),
+        updateHeuristicScore: vi.fn(),
+      }));
+      vi.resetModules();
+    }
+  });
+
   it('recovers stale pending and fetching logs with null started_at via created_at fallback instead of wedging on already_running', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { ingestFeed } = await import('./ingester');
@@ -1298,6 +1923,556 @@ describe('feed ingester identity and duplicate handling', () => {
     expect(expiredStatuses).toEqual([
       { id: 'fresh-null-log', status: 'error' },
       { id: 'stale-fetching-null-log', status: 'error' },
+    ]);
+  });
+
+  it('persists external_url and comments_url and backfills empty values on re-ingest while keeping canonical url identity', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-reddit-parity',
+      'https://www.reddit.com/r/programming/.rss',
+      'reddit',
+      now,
+      now,
+    );
+
+    // First commit simulates an older row before aggregator URLs were extracted.
+    vi.mocked(fetchFeed).mockReset();
+    const first = commitFetchedFeedResult({
+      feedId: 'feed-reddit-parity',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 't3_backfill1',
+            url: 'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+            title: 'Link Story',
+            summary: 'Submitted link',
+            categories: ['r/programming'],
+          },
+          {
+            guid: 't3_fresh1',
+            url: 'https://www.reddit.com/r/programming/comments/fresh1/fresh_story/',
+            externalUrl: 'https://publisher.example/fresh-story',
+            commentsUrl:
+              'https://www.reddit.com/r/programming/comments/fresh1/fresh_story/',
+            title: 'Fresh Story',
+            summary: 'Fresh link',
+            categories: ['r/programming'],
+          },
+        ],
+      },
+    });
+    expect(first.articlesNew).toBe(2);
+
+    const freshRow = db
+      .prepare(
+        'SELECT url, external_url, comments_url FROM articles WHERE guid = ?',
+      )
+      .get('t3_fresh1') as {
+      url: string;
+      external_url: string;
+      comments_url: string;
+    };
+    expect(freshRow).toEqual({
+      url: 'https://www.reddit.com/r/programming/comments/fresh1/fresh_story',
+      external_url: 'https://publisher.example/fresh-story',
+      comments_url:
+        'https://www.reddit.com/r/programming/comments/fresh1/fresh_story/',
+    });
+
+    // Re-commit with extracted externalUrl and commentsUrl backfills the older row
+    // without creating a duplicate or changing its canonical url/id.
+    const originalId = db
+      .prepare('SELECT id FROM articles WHERE guid = ?')
+      .pluck()
+      .get('t3_backfill1') as string;
+
+    const second = commitFetchedFeedResult({
+      feedId: 'feed-reddit-parity',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 't3_backfill1',
+            url: 'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+            externalUrl: 'https://publisher.example/link-story',
+            commentsUrl:
+              'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+            title: 'Link Story',
+            summary: 'Submitted link',
+            categories: ['r/programming'],
+          },
+        ],
+      },
+    });
+    expect(second.articlesNew).toBe(0);
+
+    const backfilledRow = db
+      .prepare(
+        'SELECT id, url, external_url, comments_url FROM articles WHERE guid = ?',
+      )
+      .get('t3_backfill1') as {
+      id: string;
+      url: string;
+      external_url: string;
+      comments_url: string;
+    };
+    expect(backfilledRow).toEqual({
+      id: originalId,
+      url: 'https://www.reddit.com/r/programming/comments/backfill1/link_story',
+      external_url: 'https://publisher.example/link-story',
+      comments_url:
+        'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+    });
+  });
+
+  it('deduplicates entity-titled Reddit posts and comments across bidirectional .rss and .json fallback polls without losing triage state or Markdown', async () => {
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const { fetchFeed } = await import('./fetcher');
+    const actualFetcher =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { renderContent } = await import('#lib/utils/format.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, source_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-reddit-fallback',
+      'https://www.reddit.com/r/rust',
+      'reddit',
+      JSON.stringify({ originalUrl: 'https://www.reddit.com/r/rust' }),
+      now,
+      now,
+    );
+
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>r/rust</title>
+        <entry>
+          <id>t3_post1</id>
+          <title>Rust &amp; TypeScript: Vec&lt;T&gt; &#8212; 2026</title>
+          <link href="https://www.reddit.com/r/rust/comments/post1/rust_typescript/" />
+          <author><name>/u/alice</name></author>
+          <category term="rust" label="r/rust" />
+          <updated>2026-03-01T12:00:00Z</updated>
+          <content type="html">&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;p&gt;Spec: &lt;a href="https://example.com/spec"&gt;https://example.com/spec&lt;/a&gt; with &lt;code&gt;Result&amp;lt;Vec&amp;lt;String&amp;gt;, Error&amp;gt;&lt;/code&gt;&lt;/p&gt;&lt;pre&gt;&lt;code&gt;&amp;lt;script&amp;gt;console.log("demo");&amp;lt;/script&amp;gt;
+&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;</content>
+        </entry>
+        <entry>
+          <id>t1_com1</id>
+          <title>/u/carol on Async &amp; Await &lt;2026&gt;</title>
+          <link href="https://www.reddit.com/r/rust/comments/post0/async_await/com1/" />
+          <author><name>/u/carol</name></author>
+          <category term="rust" label="r/rust" />
+          <updated>2026-03-01T12:05:00Z</updated>
+          <content type="html">&lt;div class="md"&gt;&lt;p&gt;Try &lt;code&gt;Pin&amp;lt;Box&amp;lt;dyn Future&amp;gt;&amp;gt;&lt;/code&gt;&lt;/p&gt;&lt;/div&gt;</content>
+        </entry>
+      </feed>`;
+
+    const jsonListingPayload = {
+      kind: 'Listing',
+      data: {
+        children: [
+          {
+            kind: 't3',
+            data: {
+              id: 'post1',
+              title: 'Rust &amp; TypeScript: Vec&lt;T&gt; &#8212; 2026',
+              permalink: '/r/rust/comments/post1/rust_typescript/',
+              author: 'alice',
+              subreddit: 'rust',
+              link_flair_text: 'Types &amp; Lifetimes',
+              is_self: true,
+              created_utc: 1772366400,
+              selftext_html: null,
+              selftext: [
+                'Spec: &lt;https://example.com/spec&gt; with `Result&lt;Vec&lt;String&gt;, Error&gt;`',
+                '',
+                '```html',
+                '&lt;script&gt;console.log("demo");&lt;/script&gt;',
+                '```',
+              ].join('\n'),
+            },
+          },
+          {
+            kind: 't1',
+            data: {
+              id: 'com1',
+              author: 'carol',
+              subreddit: 'rust',
+              link_title: 'Async &amp; Await &lt;2026&gt;',
+              permalink: '/r/rust/comments/post0/async_await/com1/',
+              created_utc: 1772366700,
+              body_html: null,
+              body: 'Try `Pin&lt;Box&lt;dyn Future&gt;&gt;`',
+            },
+          },
+        ],
+      },
+    };
+
+    try {
+      // Direction 1: .rss succeeds first, user bookmarks post and hides comment, then .rss fails -> .json fallback
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(atomXml, {
+            status: 200,
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+      );
+      vi.mocked(fetchFeed).mockImplementationOnce((url, opts) =>
+        actualFetcher.fetchFeed(url, opts),
+      );
+
+      const rssFirst = await ingestFeed({ feedId: 'feed-reddit-fallback' });
+      expect(rssFirst).toMatchObject({
+        success: true,
+        articlesFound: 2,
+        articlesNew: 2,
+      });
+
+      db.prepare(
+        "UPDATE articles SET saved = 1, read = 1, thumbs_up = 1 WHERE guid = 't3_post1'",
+      ).run();
+      db.prepare("UPDATE articles SET hidden = 1 WHERE guid = 't1_com1'").run();
+
+      // Poll 2: .rss fails (503), falling back to .json
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: false,
+        items: [],
+        httpStatus: 503,
+        error: 'HTTP error 503',
+      });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify(jsonListingPayload), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        ),
+      );
+
+      const jsonFallback = await ingestFeed({ feedId: 'feed-reddit-fallback' });
+      expect(jsonFallback).toMatchObject({
+        success: true,
+        articlesFound: 2,
+        articlesNew: 0,
+      });
+
+      const rowsAfterFallback = db
+        .prepare(
+          'SELECT guid, title, saved, read, hidden, thumbs_up FROM articles WHERE feed_id = ? ORDER BY guid',
+        )
+        .all('feed-reddit-fallback') as Array<{
+        guid: string;
+        title: string;
+        saved: number;
+        read: number;
+        hidden: number;
+        thumbs_up: number;
+      }>;
+      expect(rowsAfterFallback).toEqual([
+        {
+          guid: 't1_com1',
+          title: '/u/carol on Async & Await <2026>',
+          saved: 0,
+          read: 0,
+          hidden: 1,
+          thumbs_up: 0,
+        },
+        {
+          guid: 't3_post1',
+          title: 'Rust & TypeScript: Vec<T> — 2026',
+          saved: 1,
+          read: 1,
+          hidden: 0,
+          thumbs_up: 1,
+        },
+      ]);
+
+      // Direction 2: Fresh feed starts on .json fallback, then recovers to .rss
+      db.prepare(
+        'INSERT INTO feeds (id, url, source_type, source_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(
+        'feed-json-then-rss',
+        'https://www.reddit.com/r/typescript',
+        'reddit',
+        JSON.stringify({ originalUrl: 'https://www.reddit.com/r/typescript' }),
+        now,
+        now,
+      );
+
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: false,
+        items: [],
+        httpStatus: 502,
+        error: 'HTTP error 502',
+      });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify(jsonListingPayload), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        ),
+      );
+
+      const jsonInitial = await ingestFeed({ feedId: 'feed-json-then-rss' });
+      expect(jsonInitial).toMatchObject({
+        success: true,
+        articlesFound: 2,
+        articlesNew: 2,
+      });
+
+      const jsonStoredPost = db
+        .prepare(
+          "SELECT content, categories FROM articles WHERE feed_id = 'feed-json-then-rss' AND guid = 't3_post1'",
+        )
+        .get() as { content: string; categories: string };
+      expect(JSON.parse(jsonStoredPost.categories)).toEqual([
+        'r/rust',
+        'Types & Lifetimes',
+      ]);
+      const renderedJsonBody = renderContent(
+        jsonStoredPost.content,
+        'https://www.reddit.com/r/rust/comments/post1/rust_typescript/',
+      );
+      expect(renderedJsonBody).toContain('href="https://example.com/spec"');
+      expect(renderedJsonBody).toContain(
+        '<code>Result&lt;Vec&lt;String&gt;, Error&gt;</code>',
+      );
+      expect(renderedJsonBody).toContain(
+        '&lt;script&gt;console.log(&quot;demo&quot;);&lt;/script&gt;',
+      );
+
+      // Recover to .rss on next poll: zero duplicate rows
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(atomXml, {
+            status: 200,
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+      );
+      vi.mocked(fetchFeed).mockImplementationOnce((url, opts) =>
+        actualFetcher.fetchFeed(url, opts),
+      );
+
+      const rssRecovery = await ingestFeed({ feedId: 'feed-json-then-rss' });
+      expect(rssRecovery).toMatchObject({
+        success: true,
+        articlesFound: 2,
+        articlesNew: 0,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM articles WHERE feed_id = 'feed-json-then-rss'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+      dnsSpy.mockRestore();
+    }
+  });
+
+  it('reconciles standalone legacy reddit_ GUIDs in place, repairs truncated bookmarked bodies once, updates summaries, and preserves saved=1 lock afterward', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-legacy-reddit',
+      'https://www.reddit.com/r/rust',
+      'reddit',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, author, summary, content, categories, saved, read, hidden, fetched_at, created_at, updated_at)
+       VALUES
+         ('legacy-self-row', 'feed-legacy-reddit', 'reddit_self1', 'https://www.reddit.com/r/rust/comments/self1/types/', 'Rust &amp; Generics', 'u/alice', 'See  and use Vec', 'See  and use Vec', '["r/rust","Q&amp;A"]', 1, 1, 0, ?, ?, ?),
+         ('legacy-link-row', 'feed-legacy-reddit', 'reddit_link1', 'https://www.reddit.com/r/rust/comments/link1/news/', 'Release &amp; Notes', 'u/bob', 'Old summary', '', '["r/rust"]', 0, 0, 1, ?, ?, ?),
+         ('legacy-com-row', 'feed-legacy-reddit', 'reddit_com9', 'https://www.reddit.com/r/rust/comments/self1/types/com9/', 'Comment on: Rust &amp; Generics', 'u/carol', 'Short', 'Use Option', '["r/rust"]', 1, 0, 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now);
+
+    const canonicalContent =
+      '<p>See <a href="https://example.com/docs" target="_blank" rel="noopener noreferrer">https://example.com/docs</a> and use <code>Vec&lt;String&gt;</code></p>';
+    const canonicalCommentContent = '<p>Use <code>Option&lt;T&gt;</code></p>';
+
+    const upgradeResult = commitFetchedFeedResult({
+      feedId: 'feed-legacy-reddit',
+      fetchResult: {
+        success: true,
+        title: 'r/rust',
+        items: [
+          {
+            guid: 't3_self1',
+            url: 'https://www.reddit.com/r/rust/comments/self1/types/',
+            commentsUrl: 'https://www.reddit.com/r/rust/comments/self1/types/',
+            title: 'Rust & Generics',
+            author: 'u/alice',
+            summary: canonicalContent,
+            content: canonicalContent,
+            categories: ['r/rust', 'Q&A'],
+          },
+          {
+            guid: 't3_link1',
+            url: 'https://www.reddit.com/r/rust/comments/link1/news/',
+            commentsUrl: 'https://www.reddit.com/r/rust/comments/link1/news/',
+            title: 'Release & Notes',
+            author: 'u/bob',
+            summary: 'Edited link summary',
+            categories: ['r/rust'],
+          },
+          {
+            guid: 't1_com9',
+            url: 'https://www.reddit.com/r/rust/comments/self1/types/com9/',
+            title: '/u/carol on Rust & Generics',
+            author: 'u/carol',
+            summary: canonicalCommentContent,
+            content: canonicalCommentContent,
+            categories: ['r/rust'],
+          },
+        ],
+      },
+    });
+
+    expect(upgradeResult.articlesNew).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM articles WHERE feed_id = 'feed-legacy-reddit'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(3);
+
+    const upgradedSelf = db
+      .prepare(
+        "SELECT id, guid, title, summary, content, categories, comments_url, saved, read FROM articles WHERE id = 'legacy-self-row'",
+      )
+      .get() as Record<string, unknown>;
+    expect(upgradedSelf).toEqual({
+      id: 'legacy-self-row',
+      guid: 't3_self1',
+      title: 'Rust & Generics',
+      summary: canonicalContent,
+      content: canonicalContent,
+      categories: '["r/rust","Q&A"]',
+      comments_url: 'https://www.reddit.com/r/rust/comments/self1/types/',
+      saved: 1,
+      read: 1,
+    });
+
+    const upgradedLink = db
+      .prepare(
+        "SELECT guid, title, summary, comments_url, hidden FROM articles WHERE id = 'legacy-link-row'",
+      )
+      .get() as Record<string, unknown>;
+    expect(upgradedLink).toEqual({
+      guid: 't3_link1',
+      title: 'Release & Notes',
+      summary: 'Edited link summary',
+      comments_url: 'https://www.reddit.com/r/rust/comments/link1/news/',
+      hidden: 1,
+    });
+
+    const upgradedComment = db
+      .prepare(
+        "SELECT guid, title, content, saved FROM articles WHERE id = 'legacy-com-row'",
+      )
+      .get() as Record<string, unknown>;
+    expect(upgradedComment).toEqual({
+      guid: 't1_com9',
+      title: '/u/carol on Rust & Generics',
+      content: canonicalCommentContent,
+      saved: 1,
+    });
+
+    // Subsequent poll on the now-canonical saved=1 row must honor the saved=1 content lock!
+    commitFetchedFeedResult({
+      feedId: 'feed-legacy-reddit',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 't3_self1',
+            url: 'https://www.reddit.com/r/rust/comments/self1/types/',
+            title: 'Rust & Generics',
+            summary: '<p>Upstream edit attempt</p>',
+            content: '<p>' + 'Upstream edited body '.repeat(20) + '</p>',
+            categories: ['r/rust', 'Q&A'],
+          },
+        ],
+      },
+    });
+
+    expect(
+      db
+        .prepare("SELECT content FROM articles WHERE id = 'legacy-self-row'")
+        .pluck()
+        .get(),
+    ).toBe(canonicalContent);
+
+    // Pre-existing duplicate pair (reddit_dup1 + t3_dup1) reconciles canonical row without colliding
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES
+         ('dup-legacy', 'feed-legacy-reddit', 'reddit_dup1', 'https://www.reddit.com/r/rust/comments/dup1/p/', 'Dup Old', 'Old', '', ?, ?, ?),
+         ('dup-canon', 'feed-legacy-reddit', 't3_dup1', 'https://www.reddit.com/r/rust/comments/dup1/p/', 'Dup Canon', 'Canon', '', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const dupResult = commitFetchedFeedResult({
+      feedId: 'feed-legacy-reddit',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 't3_dup1',
+            url: 'https://www.reddit.com/r/rust/comments/dup1/p/',
+            title: 'Dup Canon Updated',
+            summary: 'Updated summary',
+            categories: ['r/rust'],
+          },
+        ],
+      },
+    });
+    expect(dupResult.articlesNew).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT guid, title FROM articles WHERE id IN ('dup-legacy', 'dup-canon') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      { guid: 't3_dup1', title: 'Dup Canon Updated' },
+      { guid: 'reddit_dup1', title: 'Dup Old' },
     ]);
   });
 });
