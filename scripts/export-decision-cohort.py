@@ -7,7 +7,8 @@ of reading the mutable ``user_preference_memory`` table. Current mode reproduces
 the present profile builder and selects a recent, still-unlabeled candidate pool.
 
 Only Python's standard library is used. The SQLite connection is opened in
-read-only/query-only mode; only the requested JSON output path is written.
+read-only/query-only mode by default (pass ``--immutable`` for detached snapshots
+on read-only mounts); only the requested JSON output path is written.
 """
 
 from __future__ import annotations
@@ -310,14 +311,9 @@ def article_features(row: sqlite3.Row, implicit: bool) -> list[tuple[str, str, f
     return [(kind, label, weight) for (kind, label), weight in features.items()]
 
 
-def open_readonly(path: Path) -> sqlite3.Connection:
+def open_readonly(path: Path, immutable: bool = False) -> sqlite3.Connection:
     absolute = path.expanduser().resolve()
-    wal_path = Path(f"{absolute}-wal")
-    try:
-        has_nonempty_wal = wal_path.is_file() and wal_path.stat().st_size > 0
-    except OSError:
-        has_nonempty_wal = False
-    query = "?mode=ro" if has_nonempty_wal else "?mode=ro&immutable=1"
+    query = "?mode=ro&immutable=1" if immutable else "?mode=ro"
     uri = "file:" + quote(str(absolute), safe="/:") + query
     connection = sqlite3.connect(uri, uri=True)
     connection.row_factory = sqlite3.Row
@@ -939,7 +935,7 @@ def candidate_select(
 
 def export_cohort(args: argparse.Namespace) -> dict[str, Any]:
     input_path = Path(args.input)
-    connection = open_readonly(input_path)
+    connection = open_readonly(input_path, immutable=bool(getattr(args, "immutable", False)))
     try:
         tables = validate_schema(connection)
         cutoff_ms = parse_timestamp(args.cutoff)
@@ -1104,6 +1100,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", help="SQLite production snapshot path (opened read-only)")
     parser.add_argument("output", help="JSON output path, or '-' for stdout")
+    parser.add_argument(
+        "--immutable",
+        action="store_true",
+        help=(
+            "Open with SQLite immutable=1 for a detached snapshot that cannot change "
+            "(skips locking/sidecars on read-only mounts; ignores any -wal file)"
+        ),
+    )
     parser.add_argument("--profile", choices=("current", "temporal"), default="temporal")
     parser.add_argument(
         "--cutoff",

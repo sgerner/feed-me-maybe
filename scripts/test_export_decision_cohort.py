@@ -10,6 +10,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from argparse import Namespace
@@ -26,6 +27,8 @@ class ExporterModule(Protocol):
     def export_cohort(self, args: Namespace) -> dict[str, Any]: ...
 
     def iso_timestamp(self, epoch_ms: int | float | None) -> str | None: ...
+
+    def open_readonly(self, path: Path, immutable: bool = False) -> sqlite3.Connection: ...
 
     def parse_authors(self, raw_author: str) -> list[str]: ...
 
@@ -346,7 +349,7 @@ class TemporalExportTests(unittest.TestCase):
         if wal_file.exists():
             self.assertEqual(wal_file.read_bytes(), before_wal)
 
-        # Standalone online backup keeps WAL header bytes (2, 2) with no sidecars.
+        # Detached online backup with WAL header bytes (2, 2) and explicit immutable=True.
         writable_dir = Path(self.temp.name) / "writable-snap"
         writable_dir.mkdir()
         writable_snap = writable_dir / "snapshot.sqlite"
@@ -361,6 +364,7 @@ class TemporalExportTests(unittest.TestCase):
         writable_result = exporter.export_cohort(
             Namespace(
                 input=str(writable_snap),
+                immutable=True,
                 profile="temporal",
                 cutoff="2026-09-22T00:00:00Z",
                 as_of="2026-10-13T03:05:00Z",
@@ -375,23 +379,53 @@ class TemporalExportTests(unittest.TestCase):
         self.assertEqual(writable_snap.read_bytes(), snap_before)
         self.assertEqual([p.name for p in writable_dir.iterdir()], ["snapshot.sqlite"])
 
-        # Read-only 0555 directory with WAL-header snapshot (and 0-byte -wal edge case).
+        # Read-only 0555 directories: WAL-header snapshots require explicit immutable mode,
+        # whereas rollback-header (1, 1) snapshots succeed under default mode=ro.
         readonly_dir = Path(self.temp.name) / "readonly-snap"
         readonly_dir.mkdir()
         readonly_snap = readonly_dir / "snapshot.sqlite"
         shutil.copy2(writable_snap, readonly_snap)
+
         empty_wal_dir = Path(self.temp.name) / "readonly-empty-wal"
         empty_wal_dir.mkdir()
         empty_wal_snap = empty_wal_dir / "snapshot.sqlite"
         shutil.copy2(writable_snap, empty_wal_snap)
         Path(f"{empty_wal_snap}-wal").touch()
 
+        rollback_dir = Path(self.temp.name) / "readonly-rollback"
+        rollback_dir.mkdir()
+        rollback_snap = rollback_dir / "snapshot.sqlite"
+        shutil.copy2(writable_snap, rollback_snap)
+        rollback_conn = sqlite3.connect(rollback_snap)
+        try:
+            rollback_conn.execute("PRAGMA journal_mode = DELETE")
+        finally:
+            rollback_conn.close()
+        self.assertEqual(list(rollback_snap.read_bytes()[18:20]), [1, 1])
+
+        cli_cohort_path = Path(self.temp.name) / "cli-immutable-cohort.json"
+
         os.chmod(readonly_dir, 0o555)
         os.chmod(empty_wal_dir, 0o555)
+        os.chmod(rollback_dir, 0o555)
         try:
+            for unflagged_snap in (readonly_snap, empty_wal_snap):
+                with self.assertRaises(sqlite3.OperationalError):
+                    exporter.export_cohort(
+                        Namespace(
+                            input=str(unflagged_snap),
+                            profile="temporal",
+                            cutoff="2026-09-22T00:00:00Z",
+                            as_of="2026-10-13T03:05:00Z",
+                            max_per_label=40,
+                            current_limit=80,
+                        )
+                    )
+
             ro_result = exporter.export_cohort(
                 Namespace(
                     input=str(readonly_snap),
+                    immutable=True,
                     profile="temporal",
                     cutoff="2026-09-22T00:00:00Z",
                     as_of="2026-10-13T03:05:00Z",
@@ -409,6 +443,7 @@ class TemporalExportTests(unittest.TestCase):
             empty_wal_result = exporter.export_cohort(
                 Namespace(
                     input=str(empty_wal_snap),
+                    immutable=True,
                     profile="temporal",
                     cutoff="2026-09-22T00:00:00Z",
                     as_of="2026-10-13T03:05:00Z",
@@ -420,9 +455,223 @@ class TemporalExportTests(unittest.TestCase):
                 {row["id"] for row in empty_wal_result["rows"]},
                 {"new-open", "new-down-late-ai", "new-mixed"},
             )
+
+            rollback_result = exporter.export_cohort(
+                Namespace(
+                    input=str(rollback_snap),
+                    profile="temporal",
+                    cutoff="2026-09-22T00:00:00Z",
+                    as_of="2026-10-13T03:05:00Z",
+                    max_per_label=40,
+                    current_limit=80,
+                )
+            )
+            self.assertEqual(
+                {row["id"] for row in rollback_result["rows"]},
+                {"new-open", "new-down-late-ai", "new-mixed"},
+            )
+            self.assertEqual([p.name for p in rollback_dir.iterdir()], ["snapshot.sqlite"])
+
+            cli_completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(EXPORTER_PATH),
+                    "--immutable",
+                    str(readonly_snap),
+                    str(cli_cohort_path),
+                    "--profile",
+                    "temporal",
+                    "--cutoff",
+                    "2026-09-22T00:00:00Z",
+                    "--as-of",
+                    "2026-10-13T03:05:00Z",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=ROOT,
+            )
+            self.assertEqual(cli_completed.returncode, 0)
+            cli_payload = json.loads(cli_cohort_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                {row["id"] for row in cli_payload["rows"]},
+                {"new-open", "new-down-late-ai", "new-mixed"},
+            )
         finally:
             os.chmod(readonly_dir, 0o755)
             os.chmod(empty_wal_dir, 0o755)
+            os.chmod(rollback_dir, 0o755)
+
+    def test_live_wal_database_with_truncated_or_absent_wal_sees_subsequent_commits(self) -> None:
+        # 1. Live WAL database whose -wal was just truncated to 0 bytes before open_readonly()
+        #    and receives a WAL commit immediately afterwards.
+        live_dir = Path(self.temp.name) / "live-truncated-wal"
+        live_dir.mkdir()
+        live_db = live_dir / "live.db"
+        live_wal = Path(f"{live_db}-wal")
+        writer = sqlite3.connect(live_db)
+        try:
+            self.connection.backup(writer)
+            writer.execute("PRAGMA journal_mode = WAL")
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+            self.assertTrue(live_wal.is_file())
+            self.assertEqual(live_wal.stat().st_size, 0)
+
+            real_open_readonly = exporter.open_readonly
+
+            def open_then_writer_commits(path: Path, immutable: bool = False) -> sqlite3.Connection:
+                self.assertFalse(immutable)
+                self.assertEqual(live_wal.stat().st_size, 0)
+                conn = real_open_readonly(path, immutable=immutable)
+                writer.execute(
+                    """INSERT INTO articles
+                       (id, feed_id, url, image_url, title, author, summary, content,
+                        categories, published_at, fetched_at, heuristic_score,
+                        combined_score, jev_score)
+                       VALUES ('truncated-wal-live-open', 'feed',
+                               'https://example.test/truncated-wal',
+                               'https://example.test/truncated-wal.jpg',
+                               'Post-truncate live WAL candidate', 'WAL Writer',
+                               'live summary', 'live body', '["science"]',
+                               ?, ?, 60, 66, 0.74)""",
+                    (self.cutoff + 45_000, self.cutoff + 50_000),
+                )
+                writer.execute(
+                    "INSERT INTO user_interactions "
+                    "VALUES ('truncated-wal-evt', 'truncated-wal-live-open', 'open', ?, '{}')",
+                    (self.cutoff + 140_000,),
+                )
+                writer.commit()
+                self.assertGreater(live_wal.stat().st_size, 0)
+                return conn
+
+            with mock.patch.object(exporter, "open_readonly", side_effect=open_then_writer_commits):
+                live_result = exporter.export_cohort(
+                    Namespace(
+                        input=str(live_db),
+                        profile="temporal",
+                        cutoff="2026-09-22T00:00:00Z",
+                        as_of="2026-10-13T03:05:00Z",
+                        max_per_label=40,
+                        current_limit=80,
+                    )
+                )
+            self.assertIn("truncated-wal-live-open", {row["id"] for row in live_result["rows"]})
+
+            # Truncating again to 0 bytes on the live DB still exports cleanly and allows
+            # subsequent commits without locking errors.
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.assertEqual(live_wal.stat().st_size, 0)
+            after_second_truncate = exporter.export_cohort(
+                Namespace(
+                    input=str(live_db),
+                    profile="temporal",
+                    cutoff="2026-09-22T00:00:00Z",
+                    as_of="2026-10-13T03:05:00Z",
+                    max_per_label=40,
+                    current_limit=80,
+                )
+            )
+            self.assertIn(
+                "truncated-wal-live-open",
+                {row["id"] for row in after_second_truncate["rows"]},
+            )
+        finally:
+            writer.close()
+
+        # 2. WAL-mode database whose -wal file is absent when open_readonly() runs and
+        #    receives a live writer commit immediately afterwards.
+        absent_dir = Path(self.temp.name) / "live-absent-wal"
+        absent_dir.mkdir()
+        absent_db = absent_dir / "absent.db"
+        absent_wal = Path(f"{absent_db}-wal")
+        seed_writer = sqlite3.connect(absent_db)
+        try:
+            self.connection.backup(seed_writer)
+            seed_writer.execute("PRAGMA journal_mode = WAL")
+            seed_writer.commit()
+        finally:
+            seed_writer.close()
+        self.assertEqual(list(absent_db.read_bytes()[18:20]), [2, 2])
+        self.assertFalse(absent_wal.exists())
+
+        late_writer: sqlite3.Connection | None = None
+        try:
+            real_open_readonly = exporter.open_readonly
+
+            def open_absent_then_commit(path: Path, immutable: bool = False) -> sqlite3.Connection:
+                nonlocal late_writer
+                self.assertFalse(immutable)
+                self.assertFalse(absent_wal.exists())
+                conn = real_open_readonly(path, immutable=immutable)
+                late_writer = sqlite3.connect(absent_db)
+                late_writer.execute("PRAGMA wal_autocheckpoint = 0")
+                late_writer.execute(
+                    """INSERT INTO articles
+                       (id, feed_id, url, image_url, title, author, summary, content,
+                        categories, published_at, fetched_at, heuristic_score,
+                        combined_score, jev_score)
+                       VALUES ('absent-wal-live-open', 'feed',
+                               'https://example.test/absent-wal',
+                               'https://example.test/absent-wal.jpg',
+                               'Post-absent live WAL candidate', 'WAL Writer',
+                               'absent summary', 'absent body', '["science"]',
+                               ?, ?, 62, 68, 0.77)""",
+                    (self.cutoff + 48_000, self.cutoff + 52_000),
+                )
+                late_writer.execute(
+                    "INSERT INTO user_interactions "
+                    "VALUES ('absent-wal-evt', 'absent-wal-live-open', 'open', ?, '{}')",
+                    (self.cutoff + 150_000,),
+                )
+                late_writer.commit()
+                self.assertTrue(absent_wal.is_file())
+                self.assertGreater(absent_wal.stat().st_size, 0)
+                return conn
+
+            with mock.patch.object(exporter, "open_readonly", side_effect=open_absent_then_commit):
+                absent_result = exporter.export_cohort(
+                    Namespace(
+                        input=str(absent_db),
+                        profile="temporal",
+                        cutoff="2026-09-22T00:00:00Z",
+                        as_of="2026-10-13T03:05:00Z",
+                        max_per_label=40,
+                        current_limit=80,
+                    )
+                )
+            self.assertIn("absent-wal-live-open", {row["id"] for row in absent_result["rows"]})
+        finally:
+            if late_writer is not None:
+                late_writer.close()
+
+        if shutil.which("node"):
+            cohort_json = live_dir / "live-cohort.json"
+            cohort_json.write_text(json.dumps(live_result), encoding="utf-8")
+            verify_shared_reader = """
+import assert from 'node:assert/strict';
+import { isObject, readCohortFile } from './scripts/evaluation-common.ts';
+
+const parsed = readCohortFile(process.argv[1], {
+  parseBaseline: (raw) => (isObject(raw) ? raw : null),
+});
+assert.ok(parsed.rows.some((row) => row.id === 'truncated-wal-live-open'));
+"""
+            subprocess.run(
+                [
+                    "node",
+                    "--experimental-strip-types",
+                    "--input-type=module",
+                    "-e",
+                    verify_shared_reader,
+                    str(cohort_json),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=ROOT,
+            )
 
     def test_file_copy_backup_reads_uncheckpointed_wal_frames(self) -> None:
         source_dir = Path(self.temp.name) / "wal-source"
