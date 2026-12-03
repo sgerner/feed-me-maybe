@@ -62,7 +62,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     const hideReasonExpr = buildOptionalHideReasonExpression('a');
     const stateChangedExpr = `CASE WHEN COALESCE(a.hidden, 0) = 1 OR COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) ELSE NULL END`;
     const savedSelectColumns = `
-      a.id, a.feed_id, a.title, a.url, a.summary, a.image_url, a.categories,
+      a.id, a.feed_id, a.title, a.url, a.external_url, a.comments_url, a.summary, a.image_url, a.categories,
       a.published_at, a.fetched_at, a.saved, a.read, a.hidden, a.rejected,
       a.thumbs_up, a.thumbs_down, a.cleared_at,
       (${hideReasonExpr}) as hide_reason,

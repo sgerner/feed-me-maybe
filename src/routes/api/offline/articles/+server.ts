@@ -17,7 +17,7 @@ export const GET: RequestHandler = async ({ locals }) => {
   const hideReasonExpr = buildOptionalHideReasonExpression('a');
   const rejectedExpr =
     'CASE WHEN COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN 1 ELSE 0 END';
-  const columns = `a.id, a.feed_id, a.url, a.title, a.author,
+  const columns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
                    substr(COALESCE(a.summary, ''), 1, 3000) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
                    a.image_url, a.categories, a.published_at, a.fetched_at, a.read, a.saved,
@@ -89,7 +89,7 @@ export const GET: RequestHandler = async ({ locals }) => {
            AND a.cleared_at IS NULL
            AND (a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1)
        )
-       SELECT id, feed_id, url, title, author, summary, content,
+       SELECT id, feed_id, url, external_url, comments_url, title, author, summary, content,
               image_url, categories, published_at, fetched_at, read, saved,
               hidden, rejected, thumbs_up, thumbs_down, cleared_at,
               hide_reason, state_changed_at, heuristic_score, combined_score,
