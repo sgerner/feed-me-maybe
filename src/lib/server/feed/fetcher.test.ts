@@ -1781,7 +1781,7 @@ describe('Feed Fetcher', () => {
     expect(emptyResult.link).toBeUndefined();
   });
 
-  it('normalizes decimal, HTTP-date, and epoch Retry-After headers and caps feed retryAt at 1 hour', async () => {
+  it('normalizes decimal, HTTP-date, and large Retry-After headers and caps feed retryAt at 1 hour', async () => {
     const { readRetryAt } = await import('./fetcher');
     const { DEFAULT_MAX_RETRY_DELAY_MS } =
       await import('#lib/server/ai/provider-error.ts');
