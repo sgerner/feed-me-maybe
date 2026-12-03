@@ -1,3 +1,9 @@
+import {
+  closeDisclosureMenu,
+  focusDisclosureSummary,
+  isDisclosureOpen,
+} from './disclosure-menu.ts';
+
 export const SWIPE_INTENT_THRESHOLD = 10;
 export const SWIPE_DIRECTION_RATIO = 1.2;
 export const SWIPE_ACTION_THRESHOLD = 60;
@@ -6,6 +12,7 @@ export const MAX_SWIPE_OFFSET = 180;
 export const SWIPE_DAMPING = 0.8;
 export const DEFAULT_OVERFLOW_MENU_HEIGHT = 160;
 export const OVERFLOW_MENU_MARGIN = 8;
+export const OVERFLOW_FOCUS_SCROLL_GUARD_MS = 250;
 
 export type CardSwipeDirection =
   'none' | 'undecided' | 'horizontal' | 'vertical';
@@ -38,57 +45,185 @@ export type OverflowMenuPlacementInput = {
   margin?: number;
 };
 
+export type OverflowMenuSummaryLike = {
+  isConnected?: boolean;
+  tagName?: string;
+  focus?: (options?: { preventScroll?: boolean }) => void;
+};
+
 export type OverflowMenuElementLike = {
-  open: boolean;
+  open?: boolean;
+  isConnected?: boolean;
+  tagName?: string;
+  children?: ArrayLike<unknown>;
+  hasAttribute?: (name: string) => boolean;
   removeAttribute?: (name: string) => void;
+  contains?: (other: Node | null) => boolean;
+  querySelector?: (selector: string) => OverflowMenuSummaryLike | null;
 };
 
 export type OverflowMenuRootLike = {
+  activeElement?: unknown;
   querySelectorAll: (selector: string) => Iterable<OverflowMenuElementLike>;
+};
+
+export type CloseOpenOverflowMenusOptions = {
+  except?: OverflowMenuElementLike | null;
+  isRestoringScroll?: boolean;
+  activeElement?: unknown;
+  focusScrollGuardArmedAt?: number | null;
+  now?: number;
+  focusScrollGuardMs?: number;
+  restoreFocusSummary?: boolean;
 };
 
 export function shouldFlipOverflowMenu(
   input: OverflowMenuPlacementInput,
 ): boolean {
   const effectiveTop = Math.max(0, input.containerTop ?? 0);
+  const fullBottom = input.containerBottom;
   const effectiveBottom =
     input.obstructionTop != null && input.obstructionTop > effectiveTop
-      ? Math.min(input.containerBottom, input.obstructionTop)
-      : input.containerBottom;
+      ? Math.min(fullBottom, input.obstructionTop)
+      : fullBottom;
   const resolvedMenuHeight =
     input.menuHeight > 0 ? input.menuHeight : DEFAULT_OVERFLOW_MENU_HEIGHT;
   const margin = input.margin ?? OVERFLOW_MENU_MARGIN;
   const requiredSpace = resolvedMenuHeight + margin;
 
   const spaceAbove = input.triggerTop - effectiveTop;
-  const spaceBelow = effectiveBottom - input.triggerBottom;
+  const unobstructedSpaceBelow = effectiveBottom - input.triggerBottom;
+  const fullSpaceBelow = fullBottom - input.triggerBottom;
 
   if (spaceAbove >= requiredSpace) {
     return false;
   }
 
-  return spaceBelow > spaceAbove;
+  if (unobstructedSpaceBelow >= requiredSpace) {
+    return true;
+  }
+
+  if (fullSpaceBelow >= requiredSpace) {
+    return true;
+  }
+
+  const isTightContainer = effectiveBottom - effectiveTop < requiredSpace * 2;
+  return (
+    (isTightContainer ? fullSpaceBelow : unobstructedSpaceBelow) > spaceAbove
+  );
+}
+
+export function isWithinOverflowFocusScrollGuard(options: {
+  focusScrollGuardArmedAt?: number | null;
+  now?: number;
+  focusScrollGuardMs?: number;
+}): boolean {
+  if (options.focusScrollGuardArmedAt == null) {
+    return false;
+  }
+  const now = options.now ?? Date.now();
+  const guardMs = options.focusScrollGuardMs ?? OVERFLOW_FOCUS_SCROLL_GUARD_MS;
+  const elapsed = now - options.focusScrollGuardArmedAt;
+  return elapsed >= 0 && elapsed < guardMs;
+}
+
+function menuContainsFocusTarget(
+  menu: OverflowMenuElementLike,
+  target: unknown,
+): boolean {
+  if (!target || typeof target !== 'object') return false;
+  if (menu === target) return true;
+
+  if (typeof menu.contains === 'function') {
+    try {
+      if (menu.contains(target as Node)) {
+        return true;
+      }
+    } catch {
+      // Fall back to parent traversal for non-Node mocks.
+    }
+  }
+
+  let current: unknown =
+    (target as { parentElement?: unknown; parentNode?: unknown })
+      .parentElement ??
+    (target as { parentElement?: unknown; parentNode?: unknown }).parentNode ??
+    null;
+  while (current && typeof current === 'object') {
+    if (current === menu) return true;
+    current =
+      (current as { parentElement?: unknown; parentNode?: unknown })
+        .parentElement ??
+      (current as { parentElement?: unknown; parentNode?: unknown })
+        .parentNode ??
+      null;
+  }
+
+  return false;
+}
+
+function restoreMenuSummaryFocus(menu: OverflowMenuElementLike): void {
+  const focused = focusDisclosureSummary(
+    menu as unknown as HTMLDetailsElement,
+    { preventScroll: true },
+  );
+  if (focused) return;
+
+  if (menu.isConnected === false) return;
+  const summary = menu.querySelector?.('summary');
+  if (
+    summary &&
+    summary.isConnected !== false &&
+    typeof summary.focus === 'function'
+  ) {
+    summary.focus({ preventScroll: true });
+  }
 }
 
 export function closeOpenOverflowMenus(
   root: OverflowMenuRootLike | null | undefined,
-  options: {
-    except?: OverflowMenuElementLike | null;
-    isRestoringScroll?: boolean;
-  } = {},
+  options: CloseOpenOverflowMenusOptions = {},
 ): number {
   if (!root || options.isRestoringScroll) {
     return 0;
   }
 
+  const activeElement =
+    options.activeElement !== undefined
+      ? options.activeElement
+      : root.activeElement;
+  const guardActive = isWithinOverflowFocusScrollGuard({
+    focusScrollGuardArmedAt: options.focusScrollGuardArmedAt,
+    now: options.now,
+    focusScrollGuardMs: options.focusScrollGuardMs,
+  });
+
   let closed = 0;
   for (const menu of root.querySelectorAll('[data-article-overflow][open]')) {
-    if (menu === options.except || !menu.open) {
+    if (
+      menu === options.except ||
+      !isDisclosureOpen(
+        menu as Pick<HTMLDetailsElement, 'open'> & {
+          hasAttribute?: (name: string) => boolean;
+        },
+      )
+    ) {
       continue;
     }
+
+    const menuHasFocus = menuContainsFocusTarget(menu, activeElement);
+    if (guardActive && menuHasFocus) {
+      continue;
+    }
+
+    closeDisclosureMenu(menu as unknown as Element, { focusSummary: false });
     menu.open = false;
     menu.removeAttribute?.('open');
     closed += 1;
+
+    if (menuHasFocus && options.restoreFocusSummary !== false) {
+      restoreMenuSummaryFocus(menu);
+    }
   }
 
   return closed;

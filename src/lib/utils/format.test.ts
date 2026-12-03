@@ -11,6 +11,7 @@ import {
   normalizeFragmentHref,
   normalizeUserContentId,
   renderContent,
+  resolveReaderAnchorFocusTarget,
   restoresUserContentIds,
   sanitizeHtml,
   shouldToggleReaderOutline,
@@ -448,6 +449,30 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     expect(css).not.toContain('rgb(255, 255, 0)');
   });
 
+  it('omits dead classes and shadowed declarations while keeping mobile border-color in app.css', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+
+    expect(css).not.toContain('.glass-header');
+    expect(css).not.toContain('.hero-image');
+    expect(css).not.toContain('.step-dot');
+    expect(css).not.toContain('background-image: none');
+
+    expect(css).toMatch(/^\.glass-card\s*\{\s*background-color:/m);
+    expect(css).toMatch(/^\.glass-sidebar\s*\{\s*background-color:/m);
+    expect(css).toMatch(/^\.stat-card\s*\{\s*background-color:/m);
+
+    expect(css).toMatch(
+      /@media \(pointer: coarse\), \(max-width: 1024px\)\s*\{[\s\S]*?\.glass-card,\s*\.glass-sidebar\s*\{\s*background:\s*color-mix\(in oklch, var\(--color-surface-950\) 94%, transparent\);\s*border-color:\s*color-mix\(\s*in oklch,\s*var\(--color-primary-500\) 16%,\s*var\(--color-surface-100\) 6%\s*\);\s*\}/,
+    );
+
+    const aiSettingsSource = readFileSync(
+      resolve(process.cwd(), 'src/routes/settings/ai/+page.svelte'),
+      'utf8',
+    );
+    expect(aiSettingsSource).not.toContain('<style>');
+    expect(aiSettingsSource).not.toContain('rgba(var(--color-primary-500)');
+  });
+
   it('extracts h1-h4 headings, assigns missing user-content- IDs, and deduplicates repeated slugs', () => {
     const { document } = parseHTML(
       '<div id="article"><h2>Overview</h2><h3>   </h3><h3 id="user-content-architecture">Architecture</h3><h2>Overview</h2><h4>Deep Dive!</h4><h5>Ignored h5</h5><p id="user-content-deep-dive-2">Existing anchor</p><h4>Deep Dive!</h4></div>',
@@ -538,5 +563,108 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
         baseContext,
       ),
     ).toBe(false);
+  });
+
+  it('preserves native Tab order on focusable anchor targets while making headings and list items focusable', () => {
+    const { document } = parseHTML(
+      '<article id="reader"><p><a id="user-content-fnref1" href="#user-content-fn1">[1]</a></p><details><summary id="user-content-summary">Details</summary><pre id="user-content-code" tabindex="0"><code>const x = 1;</code></pre></details><button id="user-content-fig" type="button">Figure</button><h2 id="user-content-intro">Introduction</h2><ol><li id="user-content-fn1">Footnote <a href="#user-content-fnref1">↩</a></li></ol></article>',
+    );
+    const reader = document.getElementById('reader')!;
+    const linkTarget = document.getElementById('user-content-fnref1')!;
+    const summaryTarget = document.getElementById('user-content-summary')!;
+    const preTarget = document.getElementById('user-content-code')!;
+    const buttonTarget = document.getElementById('user-content-fig')!;
+    const headingTarget = document.getElementById('user-content-intro')!;
+    const listItemTarget = document.getElementById('user-content-fn1')!;
+
+    expect(resolveReaderAnchorFocusTarget(linkTarget, reader)).toBe(linkTarget);
+    expect(linkTarget.hasAttribute('tabindex')).toBe(false);
+
+    expect(resolveReaderAnchorFocusTarget(summaryTarget, reader)).toBe(
+      summaryTarget,
+    );
+    expect(summaryTarget.hasAttribute('tabindex')).toBe(false);
+
+    expect(resolveReaderAnchorFocusTarget(preTarget, reader)).toBe(preTarget);
+    expect(preTarget.getAttribute('tabindex')).toBe('0');
+
+    expect(resolveReaderAnchorFocusTarget(buttonTarget, reader)).toBe(
+      buttonTarget,
+    );
+    expect(buttonTarget.hasAttribute('tabindex')).toBe(false);
+
+    expect(resolveReaderAnchorFocusTarget(headingTarget, reader)).toBe(
+      headingTarget,
+    );
+    expect(headingTarget.getAttribute('tabindex')).toBe('-1');
+
+    expect(resolveReaderAnchorFocusTarget(listItemTarget, reader)).toBe(
+      listItemTarget,
+    );
+    expect(listItemTarget.getAttribute('tabindex')).toBe('-1');
+  });
+
+  it('sanitizes legacy <a name> anchors without target="_blank" and resolves empty anchors to visible targets', () => {
+    const sanitized = sanitizeHtml(
+      '<p>Claim<a name="fnref1"></a><a href="#fn1">[1]</a></p><h2><a name="inside-heading"></a>Inside Heading</h2><a name="before-heading"></a><h3>Sibling Heading</h3><details><summary><a name="inside-summary"></a>More info</summary><p><a name="parent-block"></a>Standalone paragraph body.</p></details><ol><li><a name="fn1"></a>Source details <a href="#fnref1">↩</a></li></ol>',
+    );
+
+    expect(sanitized).toContain('<a id="user-content-fnref1"></a>');
+    expect(sanitized).toContain('<a id="user-content-inside-heading"></a>');
+    expect(sanitized).toContain('<a id="user-content-before-heading"></a>');
+    expect(sanitized).toContain('<a id="user-content-inside-summary"></a>');
+    expect(sanitized).toContain('<a id="user-content-parent-block"></a>');
+    expect(sanitized).toContain('<a id="user-content-fn1"></a>');
+    expect(sanitized).not.toContain('target="_blank"');
+    expect(sanitized).not.toContain('rel="noopener noreferrer"');
+
+    const { document } = parseHTML(
+      `<article id="reader">${sanitized}</article>`,
+    );
+    const reader = document.getElementById('reader')!;
+
+    const fnRefResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-fnref1'),
+      reader,
+    );
+    expect(fnRefResolved?.tagName).toBe('A');
+    expect(fnRefResolved?.getAttribute('href')).toBe('#user-content-fn1');
+    expect(fnRefResolved?.hasAttribute('tabindex')).toBe(false);
+
+    const fnBackResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-fn1'),
+      reader,
+    );
+    expect(fnBackResolved?.tagName).toBe('A');
+    expect(fnBackResolved?.getAttribute('href')).toBe('#user-content-fnref1');
+    expect(fnBackResolved?.hasAttribute('tabindex')).toBe(false);
+
+    const insideHeadingResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-inside-heading'),
+      reader,
+    );
+    expect(insideHeadingResolved?.tagName).toBe('H2');
+    expect(insideHeadingResolved?.getAttribute('tabindex')).toBe('-1');
+
+    const beforeHeadingResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-before-heading'),
+      reader,
+    );
+    expect(beforeHeadingResolved?.tagName).toBe('H3');
+    expect(beforeHeadingResolved?.getAttribute('tabindex')).toBe('-1');
+
+    const summaryResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-inside-summary'),
+      reader,
+    );
+    expect(summaryResolved?.tagName).toBe('SUMMARY');
+    expect(summaryResolved?.hasAttribute('tabindex')).toBe(false);
+
+    const parentBlockResolved = resolveReaderAnchorFocusTarget(
+      document.getElementById('user-content-parent-block'),
+      reader,
+    );
+    expect(parentBlockResolved?.tagName).toBe('P');
+    expect(parentBlockResolved?.getAttribute('tabindex')).toBe('-1');
   });
 });
