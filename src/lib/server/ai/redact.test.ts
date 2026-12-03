@@ -21,4 +21,18 @@ describe('redactSecrets', () => {
     expect(redacted).not.toContain(authToken);
     expect(redacted).not.toContain('tok_live_12345');
   });
+
+  it('redacts userinfo containing @ symbols and non-http feed:// URLs', () => {
+    const complexCreds = ['member@site.test', 'p@ss:w0rd'].join(':');
+    const feedSchemeCreds = ['reader-user', 'reader-secret'].join(':');
+    const message = `Import error on https://${complexCreds}@vault.example.com/rss.xml and feed://${feedSchemeCreds}@vault.example.com/atom.xml`;
+    const redacted = redactSecrets(message);
+    expect(redacted).toBe(
+      'Import error on https://[REDACTED]@vault.example.com/rss.xml and feed://[REDACTED]@vault.example.com/atom.xml',
+    );
+    expect(redacted).not.toContain('member@site.test');
+    expect(redacted).not.toContain('p@ss:w0rd');
+    expect(redacted).not.toContain('reader-user');
+    expect(redacted).not.toContain('reader-secret');
+  });
 });

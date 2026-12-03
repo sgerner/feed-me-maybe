@@ -1,6 +1,6 @@
 import type { RequestHandler } from './$types';
 import { readJsonObject } from '#lib/server/request-body.ts';
-import { importOpmlDetailed, OpmlValidationError } from '#lib/server/opml.ts';
+import { importOpml, OpmlValidationError } from '#lib/server/opml.ts';
 
 export const POST: RequestHandler = async ({ request, locals }) => {
   if (!locals.sessionId)
@@ -16,7 +16,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return Response.json({ error: 'OPML content required' }, { status: 400 });
 
   try {
-    const result = importOpmlDetailed(opml);
+    const result = importOpml(opml);
     return Response.json(result);
   } catch (err: unknown) {
     if (err instanceof OpmlValidationError) {

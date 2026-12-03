@@ -312,7 +312,8 @@ describe('Database initialization', () => {
         .pluck()
         .all();
       expect(versions).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 172,
+        ...Array.from({ length: 16 }, (_, i) => i + 1),
+        172,
       ]);
       const articleIndexes = db
         .prepare(
@@ -322,7 +323,23 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_recovery_uncleared_order');
+      expect(articleIndexes).toContain(
+        'idx_articles_feed_recovery_uncleared_order',
+      );
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const interactionIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'user_interactions'",
+        )
+        .pluck()
+        .all();
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_active',
+      );
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_manual',
+      );
       const jobIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
@@ -338,13 +355,40 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual(versions);
 
-      // Verify Migration 172 applies cleanly when peer PR migrations (16..18, 162, 222) already exist
+      // Verify Migration 16 applies cleanly on databases upgrading from v15
+      db.exec(`
+        DELETE FROM schema_migrations WHERE version = 16;
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_articles_feed_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_active;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_manual;
+      `);
+      initializeDatabase();
+      expect(
+        db
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual([...Array.from({ length: 16 }, (_, i) => i + 1), 172]);
+      expect(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_articles_recovery_uncleared_order', 'idx_articles_feed_recovery_uncleared_order', 'idx_user_interactions_visibility_active', 'idx_user_interactions_visibility_manual') ORDER BY name",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([
+        'idx_articles_feed_recovery_uncleared_order',
+        'idx_articles_recovery_uncleared_order',
+        'idx_user_interactions_visibility_active',
+        'idx_user_interactions_visibility_manual',
+      ]);
+
+      // Verify Migration 172 applies cleanly when peer PR migrations (17..18, 162, 222) already exist
       db.prepare('DELETE FROM schema_migrations WHERE version = 172').run();
       db.prepare(
-        'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (16, ?, ?), (17, ?, ?), (18, ?, ?), (162, ?, ?), (222, ?, ?)',
+        'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (17, ?, ?), (18, ?, ?), (162, ?, ?), (222, ?, ?)',
       ).run(
-        'peer_migration_16',
-        now,
         'peer_migration_17',
         now,
         'peer_migration_18',
@@ -365,7 +409,7 @@ describe('Database initialization', () => {
         222,
       ]);
       db.prepare(
-        'DELETE FROM schema_migrations WHERE version IN (16, 17, 18, 162, 222)',
+        'DELETE FROM schema_migrations WHERE version IN (17, 18, 162, 222)',
       ).run();
 
       // Live DB stays in WAL mode with header bytes 2, 2.
@@ -623,6 +667,10 @@ describe('Database initialization', () => {
       registerDbFunctions(seedDb);
       seedDb.exec(`
         DROP INDEX IF EXISTS idx_jobs_article_lookup;
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_articles_feed_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_active;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_manual;
         ALTER TABLE articles DROP COLUMN comments_url;
         ALTER TABLE feeds DROP COLUMN auth_username;
         ALTER TABLE feeds DROP COLUMN auth_password;
@@ -642,7 +690,7 @@ describe('Database initialization', () => {
         .prepare(
           `INSERT INTO feeds (
             id, url, title, category, enabled, fetch_full_text, css_selector, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 1, 1, '.article-body', ?, ?)`,
+          ) VALUES (?, ?, ?, ?, 1, 1, '.article-body', ?, ?), (?, ?, ?, ?, 1, 0, '', ?, ?)`,
         )
         .run(
           'released-feed-1',
@@ -651,13 +699,21 @@ describe('Database initialization', () => {
           'Tech',
           now,
           now,
+          'released-reddit-feed',
+          'https://www.reddit.com/r/programming',
+          'r/programming',
+          'Dev',
+          now,
+          now,
         );
 
       seedDb
         .prepare(
           `INSERT INTO articles (
-            id, feed_id, guid, url, title, summary, content, read, saved, fetched_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?)`,
+            id, feed_id, guid, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at
+          ) VALUES
+            (?, ?, ?, ?, ?, ?, ?, 1, 1, 0, ?, ?, ?),
+            (?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?)`,
         )
         .run(
           'released-article-1',
@@ -670,7 +726,32 @@ describe('Database initialization', () => {
           now,
           now,
           now,
+          'released-reddit-article-1',
+          'released-reddit-feed',
+          't3_rel1',
+          'https://www.reddit.com/r/programming/comments/rel1/schema_upgrade_test/',
+          'Reddit Thread Backfill Check',
+          'Pre-upgrade thread summary',
+          '<p>Thread body</p>',
+          now,
+          now,
+          now,
         );
+
+      seedDb
+        .prepare(
+          `INSERT INTO user_interactions (
+            id, article_id, interaction_type, timestamp, metadata
+          ) VALUES (?, ?, 'hide', ?, '{"auto":false}')`,
+        )
+        .run('released-interaction-1', 'released-reddit-article-1', now);
+
+      seedDb
+        .prepare(
+          `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+           VALUES ('poll_interval_mins', '30', ?)`,
+        )
+        .run(now);
 
       const preUpgradeCols = (
         seedDb.pragma('table_info(feeds)') as Array<{ name: string }>
@@ -694,7 +775,7 @@ describe('Database initialization', () => {
           .prepare('SELECT version FROM schema_migrations ORDER BY version')
           .pluck()
           .all(),
-      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 172]);
+      ).toEqual([...Array.from({ length: 16 }, (_, i) => i + 1), 172]);
 
       const upgradedFeed = upgradedDb
         .prepare(
@@ -725,6 +806,30 @@ describe('Database initialization', () => {
         read: 1,
         saved: 1,
       });
+      expect(
+        upgradedDb
+          .prepare('SELECT comments_url FROM articles WHERE id = ?')
+          .get('released-reddit-article-1'),
+      ).toEqual({
+        comments_url:
+          'https://www.reddit.com/r/programming/comments/rel1/schema_upgrade_test/',
+      });
+      expect(
+        upgradedDb
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'poll_interval_mins'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('30');
+      expect(
+        upgradedDb
+          .prepare(
+            'SELECT COUNT(*) FROM article_search WHERE article_search MATCH ?',
+          )
+          .pluck()
+          .get('"Upgrade"'),
+      ).toBe(2);
 
       // Verify upgraded table stores encrypted secrets and redacts masked responses
       upgradedDb
@@ -780,7 +885,7 @@ describe('Database initialization', () => {
           .prepare('SELECT version FROM schema_migrations ORDER BY version')
           .pluck()
           .all(),
-      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 172]);
+      ).toEqual([...Array.from({ length: 16 }, (_, i) => i + 1), 172]);
       const reopenedSecretRow = reopenedDb
         .prepare(
           'SELECT auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE id = ?',

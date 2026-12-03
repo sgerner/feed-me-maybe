@@ -8,7 +8,7 @@ import {
   fetchSafe,
   isPermanentSafeFetchError,
   readResponseText,
-  retryAtFromHeader as readRetryAt,
+  retryAtFromHeader,
   validatePublicUrl,
 } from '#lib/server/network.ts';
 import {
@@ -424,6 +424,15 @@ function safeHttpUrl(value: unknown, baseUrl: string): string {
   }
 }
 
+export function readRetryAt(
+  value: string | null | undefined,
+  now = Date.now(),
+  maxDelayMs?: number,
+): number | undefined {
+  const parsed = retryAtFromHeader(value, now, maxDelayMs);
+  return parsed !== undefined && parsed > now ? parsed : undefined;
+}
+
 function safeCommentsHttpUrl(value: unknown, baseUrl: string): string {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
@@ -706,8 +715,6 @@ export function populateRedditAtomLinks(items: FetchedItem[]): void {
     }
   }
 }
-
-export { readRetryAt };
 
 export async function buildHttpErrorFetchResult(
   response: Response,

@@ -123,7 +123,7 @@ export function redactUrlCredentials(rawUrl: string): string {
     parsed.password = '';
     return parsed.href;
   } catch {
-    return rawUrl.replace(/\/\/[^/@]+@/g, '//');
+    return rawUrl.replace(/\/\/[^/\s?#]+@/g, '//');
   }
 }
 
