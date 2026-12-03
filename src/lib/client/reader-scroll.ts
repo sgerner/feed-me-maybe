@@ -1,0 +1,542 @@
+import {
+  normalizeUserContentId,
+  slugifyHeadingText,
+  type ReaderHeading,
+} from '#lib/utils/format.ts';
+
+export const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
+export const MAX_READING_PROGRESS_ENTRIES = 200;
+export const READING_PROGRESS_DEBOUNCE_MS = 150;
+export const ACTIVE_HEADING_OFFSET_PX = 96;
+
+export type SavedReadingProgress = {
+  ratio: number;
+  scrollTop: number;
+  updatedAt: number;
+};
+
+export type StorageLike = Pick<Storage, 'getItem' | 'setItem'>;
+
+export type AnimationFrameEnv = {
+  requestAnimationFrame: (callback: FrameRequestCallback) => number;
+  cancelAnimationFrame: (handle: number) => void;
+};
+
+export type CachedHeadingEntry = {
+  id: string;
+  element: HTMLElement | null;
+};
+
+export type ReaderReturnSpot = {
+  scrollTop: number;
+  proseOffsetTop: number | null;
+  targetId: string;
+  triggerEl: HTMLElement | null;
+};
+
+function hasOwnEntry<T extends object>(obj: T, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isPrototypeKey(key: string): boolean {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
+function parseProgressRecord(
+  raw: string | null | undefined,
+): Record<string, SavedReadingProgress> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    const clean: Record<string, SavedReadingProgress> = {};
+    for (const [key, value] of Object.entries(
+      parsed as Record<string, unknown>,
+    )) {
+      if (isPrototypeKey(key)) {
+        continue;
+      }
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        clean[key] = value as SavedReadingProgress;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function trimProgressEntries(
+  map: Record<string, SavedReadingProgress>,
+  maxEntries: number,
+): Record<string, SavedReadingProgress> {
+  const entries = Object.entries(map);
+  if (entries.length <= maxEntries) return map;
+  entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+  return Object.fromEntries(entries.slice(0, maxEntries));
+}
+
+export function createReadingProgressCache(options?: {
+  storage?: StorageLike | null;
+  debounceMs?: number;
+  maxEntries?: number;
+  now?: () => number;
+}) {
+  const debounceMs = options?.debounceMs ?? READING_PROGRESS_DEBOUNCE_MS;
+  const maxEntries = options?.maxEntries ?? MAX_READING_PROGRESS_ENTRIES;
+  const now = options?.now ?? Date.now;
+
+  let cache: Record<string, SavedReadingProgress> | null = null;
+  let lastSeenRaw: string | null | undefined = undefined;
+  const dirtyEntries = new Map<string, SavedReadingProgress>();
+  let writeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function resolveStorage(): StorageLike | null {
+    if (options && 'storage' in options) {
+      return options.storage ?? null;
+    }
+    try {
+      return typeof localStorage !== 'undefined' ? localStorage : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function ensureLoaded(): Record<string, SavedReadingProgress> {
+    if (cache !== null) return cache;
+    try {
+      const raw =
+        resolveStorage()?.getItem(READING_PROGRESS_STORAGE_KEY) ?? null;
+      lastSeenRaw = raw;
+      cache = parseProgressRecord(raw);
+    } catch {
+      lastSeenRaw = null;
+      cache = {};
+    }
+    return cache;
+  }
+
+  function syncWithStorage(): Record<string, SavedReadingProgress> {
+    const storage = resolveStorage();
+    if (!storage) {
+      cache ??= {};
+      return cache;
+    }
+    try {
+      const raw = storage.getItem(READING_PROGRESS_STORAGE_KEY) ?? null;
+      if (cache === null || raw !== lastSeenRaw) {
+        const merged = parseProgressRecord(raw);
+        for (const [articleId, dirtyEntry] of dirtyEntries.entries()) {
+          const existing = hasOwnEntry(merged, articleId)
+            ? merged[articleId]
+            : undefined;
+          if (!existing || dirtyEntry.updatedAt >= (existing.updatedAt || 0)) {
+            merged[articleId] = dirtyEntry;
+          }
+        }
+        cache = trimProgressEntries(merged, maxEntries);
+        lastSeenRaw = raw;
+      }
+    } catch {
+      cache ??= {};
+    }
+    return cache;
+  }
+
+  function persistDirty(): void {
+    if (dirtyEntries.size === 0 || cache === null) return;
+    const merged = syncWithStorage();
+    const trimmed = trimProgressEntries(merged, maxEntries);
+    cache = trimmed;
+    dirtyEntries.clear();
+    try {
+      const serialized = JSON.stringify(trimmed);
+      resolveStorage()?.setItem(READING_PROGRESS_STORAGE_KEY, serialized);
+      lastSeenRaw = serialized;
+    } catch {
+      // Storage quota or privacy mode must not break scrolling.
+    }
+  }
+
+  function scheduleFlush(): void {
+    if (writeTimer !== null) {
+      clearTimeout(writeTimer);
+    }
+    writeTimer = setTimeout(() => {
+      writeTimer = null;
+      persistDirty();
+    }, debounceMs);
+  }
+
+  function get(articleId: string): SavedReadingProgress | undefined {
+    if (!articleId || isPrototypeKey(articleId)) return undefined;
+    if (dirtyEntries.has(articleId)) {
+      return dirtyEntries.get(articleId);
+    }
+    const map = syncWithStorage();
+    return hasOwnEntry(map, articleId) ? map[articleId] : undefined;
+  }
+
+  function record(
+    targetArticleId: string,
+    scrollTop: number,
+    maxScroll: number,
+    recordOptions?: { restoringScroll?: boolean; paused?: boolean },
+  ): boolean {
+    if (
+      !targetArticleId ||
+      isPrototypeKey(targetArticleId) ||
+      recordOptions?.restoringScroll ||
+      recordOptions?.paused
+    ) {
+      return false;
+    }
+    const map = ensureLoaded();
+    const hadExisting =
+      dirtyEntries.has(targetArticleId) || hasOwnEntry(map, targetArticleId);
+    if (scrollTop <= 0 && !hadExisting) {
+      return false;
+    }
+    const entry: SavedReadingProgress = {
+      ratio:
+        maxScroll > 0 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0,
+      scrollTop: Math.max(0, Math.round(scrollTop)),
+      updatedAt: now(),
+    };
+    map[targetArticleId] = entry;
+    dirtyEntries.set(targetArticleId, entry);
+    if (!hadExisting) {
+      const trimmed = trimProgressEntries(map, maxEntries);
+      cache = trimmed;
+      if (dirtyEntries.size > maxEntries) {
+        for (const key of dirtyEntries.keys()) {
+          if (!hasOwnEntry(trimmed, key)) {
+            dirtyEntries.delete(key);
+          }
+        }
+      }
+    }
+    scheduleFlush();
+    return true;
+  }
+
+  function flush(): void {
+    if (writeTimer !== null) {
+      clearTimeout(writeTimer);
+      writeTimer = null;
+    }
+    persistDirty();
+  }
+
+  return {
+    get,
+    record,
+    flush,
+    isDirty: () => dirtyEntries.size > 0,
+  };
+}
+
+export function createScrollFrameCoalescer(
+  onFrame: () => void,
+  options?: {
+    isRestoringScroll?: () => boolean;
+    env?: AnimationFrameEnv;
+  },
+) {
+  let rafHandle: number | null = null;
+
+  function resolveEnv(): AnimationFrameEnv | null {
+    if (options?.env) return options.env;
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.requestAnimationFrame === 'function' &&
+      typeof window.cancelAnimationFrame === 'function'
+    ) {
+      return window;
+    }
+    return null;
+  }
+
+  function onScroll(): void {
+    if (options?.isRestoringScroll?.()) return;
+    if (rafHandle !== null) return;
+    const env = resolveEnv();
+    if (!env) {
+      onFrame();
+      return;
+    }
+    rafHandle = env.requestAnimationFrame(() => {
+      rafHandle = null;
+      if (options?.isRestoringScroll?.()) return;
+      onFrame();
+    });
+  }
+
+  function cancel(): void {
+    if (rafHandle === null) return;
+    const pendingHandle = rafHandle;
+    rafHandle = null;
+    resolveEnv()?.cancelAnimationFrame(pendingHandle);
+  }
+
+  return {
+    onScroll,
+    cancel,
+    hasPendingFrame: () => rafHandle !== null,
+  };
+}
+
+export function escapeCssIdent(value: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(value);
+  }
+  return value.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+}
+
+export function normalizeHeadingComparisonText(
+  value: string | null | undefined,
+): string {
+  return (value ?? '')
+    .replace(/['’‘]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function isInsideBlockquote(
+  element: Element | null,
+  boundary: ParentNode,
+): boolean {
+  let node: Element | null = element;
+  while (node && node !== boundary) {
+    if (node.tagName.toLowerCase() === 'blockquote') {
+      return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
+export function filterReaderOutlineHeadings(
+  container: ParentNode | null | undefined,
+  headings: readonly ReaderHeading[],
+  articleTitle: string | null | undefined,
+): ReaderHeading[] {
+  if (!container || headings.length === 0) return [];
+  const normalizedTitle = normalizeHeadingComparisonText(articleTitle);
+  const filtered: ReaderHeading[] = [];
+  let seenLeadingHeading = false;
+
+  for (const heading of headings) {
+    const el = container.querySelector<HTMLElement>(
+      `#${escapeCssIdent(heading.id)}`,
+    );
+    if (isInsideBlockquote(el, container)) {
+      continue;
+    }
+    if (!seenLeadingHeading) {
+      if (
+        heading.level === 1 &&
+        normalizedTitle.length > 0 &&
+        normalizeHeadingComparisonText(heading.text) === normalizedTitle
+      ) {
+        continue;
+      }
+      seenLeadingHeading = true;
+    }
+    filtered.push(heading);
+  }
+
+  return filtered;
+}
+
+export function findReaderFragmentTarget(
+  container: ParentNode | null | undefined,
+  rawFragment: string | null | undefined,
+): HTMLElement | null {
+  if (!container || !rawFragment) return null;
+  let decoded = rawFragment.trim();
+  if (!decoded) return null;
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    // Keep raw fragment if percent-encoding is malformed.
+  }
+
+  const candidates: string[] = [];
+  const directId = normalizeUserContentId(decoded);
+  if (directId) candidates.push(directId);
+
+  const slugId = normalizeUserContentId(slugifyHeadingText(decoded));
+  if (slugId && !candidates.includes(slugId)) {
+    candidates.push(slugId);
+  }
+
+  for (const candidateId of candidates) {
+    const target = container.querySelector<HTMLElement>(
+      `#${escapeCssIdent(candidateId)}`,
+    );
+    if (target) return target;
+  }
+
+  return null;
+}
+
+export function resolveHeadingElements(
+  container: ParentNode | null | undefined,
+  headings: readonly ReaderHeading[],
+): CachedHeadingEntry[] {
+  if (!container || headings.length === 0) return [];
+
+  const elementsById = new Map<string, HTMLElement>();
+  if (typeof container.querySelectorAll === 'function') {
+    for (const el of Array.from(
+      container.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id]'),
+    )) {
+      const id = el.getAttribute('id');
+      if (id && !elementsById.has(id)) {
+        elementsById.set(id, el);
+      }
+    }
+  }
+
+  return headings.map((heading) => ({
+    id: heading.id,
+    element:
+      elementsById.get(heading.id) ??
+      (typeof container.querySelector === 'function'
+        ? container.querySelector<HTMLElement>(`#${escapeCssIdent(heading.id)}`)
+        : null),
+  }));
+}
+
+export function computeActiveHeadingId(options: {
+  isReaderMode: boolean;
+  articleContentEl: object | null | undefined;
+  mainEl?: Pick<HTMLElement, 'getBoundingClientRect'> | null;
+  cachedHeadings: readonly CachedHeadingEntry[];
+  scrollTop?: number;
+  maxScrollTop?: number;
+  mainBottom?: number;
+  lockedHeadingId?: string;
+}): string {
+  const {
+    isReaderMode,
+    articleContentEl,
+    mainEl,
+    cachedHeadings,
+    scrollTop = 0,
+    maxScrollTop = 0,
+    mainBottom,
+    lockedHeadingId,
+  } = options;
+  if (!isReaderMode || cachedHeadings.length < 2 || !articleContentEl) {
+    return '';
+  }
+  if (
+    lockedHeadingId &&
+    cachedHeadings.some((heading) => heading.id === lockedHeadingId)
+  ) {
+    return lockedHeadingId;
+  }
+
+  const mainRect = mainEl?.getBoundingClientRect();
+  const mainTop = mainRect?.top ?? 0;
+  const effectiveBottom =
+    mainBottom ??
+    mainRect?.bottom ??
+    (typeof window !== 'undefined' ? window.innerHeight : 800);
+  const threshold = mainTop + ACTIVE_HEADING_OFFSET_PX;
+  const atBottom = maxScrollTop > 0 && scrollTop >= maxScrollTop - 2;
+
+  let current = cachedHeadings[0]?.id ?? '';
+  for (const heading of cachedHeadings) {
+    const el = heading.element;
+    if (!el) continue;
+    const rect = el.getBoundingClientRect();
+    const rectBottom = rect.bottom ?? rect.top;
+    if (rect.top <= threshold) {
+      current = heading.id;
+    } else if (atBottom && rect.top < effectiveBottom && rectBottom > mainTop) {
+      current = heading.id;
+    } else {
+      break;
+    }
+  }
+  return current;
+}
+
+export function computeCollapsedOutlineScrollTop(options: {
+  beforeScrollTop: number;
+  currentScrollTop: number;
+  beforeHeight: number;
+  afterHeight: number;
+  beforeProseTop: number | null;
+  afterProseTop: number | null;
+}): number {
+  const {
+    beforeScrollTop,
+    currentScrollTop,
+    beforeHeight,
+    afterHeight,
+    beforeProseTop,
+    afterProseTop,
+  } = options;
+  const heightDelta = afterHeight - beforeHeight;
+
+  if (beforeProseTop !== null && afterProseTop !== null) {
+    const remainingProseShift = afterProseTop - beforeProseTop;
+    if (Math.abs(remainingProseShift) >= 0.5) {
+      return Math.max(0, Math.round(currentScrollTop + remainingProseShift));
+    }
+    if (
+      heightDelta !== 0 &&
+      currentScrollTop === beforeScrollTop &&
+      beforeProseTop === 0 &&
+      afterProseTop === 0
+    ) {
+      return Math.max(0, Math.round(beforeScrollTop + heightDelta));
+    }
+    return currentScrollTop;
+  }
+
+  if (heightDelta !== 0) {
+    const browserAppliedDelta = currentScrollTop - beforeScrollTop;
+    const remainingDelta = heightDelta - browserAppliedDelta;
+    if (Math.abs(remainingDelta) >= 0.5) {
+      return Math.max(0, Math.round(currentScrollTop + remainingDelta));
+    }
+  }
+
+  return currentScrollTop;
+}
+
+export function computeReturnTargetScrollTop(options: {
+  spotScrollTop: number;
+  spotProseOffsetTop: number | null;
+  currentProseOffsetTop: number | null;
+  maxScrollTop: number;
+}): number {
+  const {
+    spotScrollTop,
+    spotProseOffsetTop,
+    currentProseOffsetTop,
+    maxScrollTop,
+  } = options;
+  let targetTop = spotScrollTop;
+  if (
+    spotProseOffsetTop !== null &&
+    currentProseOffsetTop !== null &&
+    spotScrollTop >= spotProseOffsetTop - 24
+  ) {
+    targetTop = spotScrollTop + (currentProseOffsetTop - spotProseOffsetTop);
+  }
+  const rounded = Math.round(targetTop);
+  return Math.max(
+    0,
+    maxScrollTop > 0 ? Math.min(maxScrollTop, rounded) : rounded,
+  );
+}
