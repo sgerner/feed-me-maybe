@@ -16,7 +16,9 @@
   import { afterNavigate, goto, invalidate, refreshAll } from '$app/navigation';
   import PWABanner from '#lib/components/PWABanner.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
-  import FeedSubscriptionForm from '#lib/components/FeedSubscriptionForm.svelte';
+  import FeedSubscriptionForm, {
+    type FeedSubscriptionSuccessMeta,
+  } from '#lib/components/FeedSubscriptionForm.svelte';
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
   import ModalHeader from '#lib/components/ModalHeader.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
@@ -330,11 +332,22 @@
     };
   });
 
-  async function handleFeedSubscribed() {
+  async function handleFeedSubscribed(
+    _feed: Record<string, unknown>,
+    meta?: FeedSubscriptionSuccessMeta,
+  ) {
     addFeedBusy = false;
-    showAddFeedModal = false;
-    addToast('Feed added successfully', 'success');
-    // Refresh the page to show the new feed in the sidebar
+    const addedCount = Math.max(1, meta?.feeds?.length ?? 1);
+    if (!meta?.addAnother) {
+      showAddFeedModal = false;
+    }
+    addToast(
+      addedCount > 1
+        ? `${addedCount} feeds added successfully`
+        : 'Feed added successfully',
+      'success',
+    );
+    // Refresh the page to show the new feed(s) in the sidebar
     await refreshAll();
   }
 
@@ -1762,6 +1775,7 @@
             categories={modalCategories}
             submitLabel="Add Feed"
             submittingLabel="Adding..."
+            allowAddAnother={true}
             onBusyChange={(busy) => {
               addFeedBusy = busy;
             }}

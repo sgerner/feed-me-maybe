@@ -1,5 +1,6 @@
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { FeedPreviewCandidate } from '#lib/feed-preview.ts';
 import {
   setInputValue,
   setupDomTestEnv,
@@ -18,6 +19,27 @@ vi.mock('#lib/client/csrf.ts', () => ({
 }));
 
 import FeedSubscriptionForm from './FeedSubscriptionForm.svelte';
+
+function makePreviewCandidate(
+  overrides: Partial<FeedPreviewCandidate> & { url: string; title: string },
+): FeedPreviewCandidate {
+  const format = overrides.format ?? overrides.type ?? 'rss';
+  return {
+    description: '',
+    siteUrl: 'https://blog.example.com',
+    format,
+    type: format,
+    alreadySubscribed: false,
+    totalItems: 3,
+    latestPostAt: Date.now() - 86_400_000,
+    recentPostCount30d: 3,
+    postsPerWeek: 0.7,
+    hasPublishDates: true,
+    isDormant: false,
+    sampleItems: [],
+    ...overrides,
+  };
+}
 
 describe('FeedSubscriptionForm DOM behavior', () => {
   let env: DomTestEnv;
@@ -44,11 +66,13 @@ describe('FeedSubscriptionForm DOM behavior', () => {
 
   it('renders a schemeless-friendly text URL input and aborts an active request on unmount', async () => {
     const busyStates: boolean[] = [];
+    let capturedUrl: string | undefined;
     let capturedSignal: AbortSignal | undefined;
     let capturedTimeoutMs: number | undefined;
 
     csrfMocks.fetchWithCsrf.mockImplementation(
-      (_url: string, init?: { signal?: AbortSignal; timeoutMs?: number }) => {
+      (url: string, init?: { signal?: AbortSignal; timeoutMs?: number }) => {
+        capturedUrl = url;
         capturedSignal = init?.signal;
         capturedTimeoutMs = init?.timeoutMs;
         return new Promise<Response>(() => {});
@@ -82,6 +106,7 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     );
     flushSync();
 
+    expect(capturedUrl).toBe('/api/feeds/preview');
     expect(busyStates).toEqual([true]);
     expect(capturedTimeoutMs).toBe(30_000);
     expect(capturedSignal).toBeInstanceOf(AbortSignal);
@@ -94,26 +119,28 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     expect(busyStates).toEqual([true, false]);
   });
 
-  it('disables alreadySubscribed candidate radios, renders candidate descriptions, and selects the first unsubscribed stream', async () => {
+  it('disables alreadySubscribed candidate checkboxes, renders candidate descriptions, and selects the first unsubscribed stream', async () => {
     csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
       Response.json({
+        requestedUrl: 'https://blog.example.com',
+        sourceType: 'rss',
         candidates: [
-          {
+          makePreviewCandidate({
             url: 'https://blog.example.com/posts.xml',
             title: 'Main Posts',
             type: 'rss',
             format: 'rss',
             description: 'Longform essays and engineering deep dives',
             alreadySubscribed: true,
-          },
-          {
+          }),
+          makePreviewCandidate({
             url: 'https://blog.example.com/notes.atom',
             title: 'Short Notes',
             type: 'atom',
             format: 'atom',
             description: 'Daily links and release notes',
             alreadySubscribed: false,
-          },
+          }),
         ],
       }),
     );
@@ -137,19 +164,22 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     await vi.waitFor(() => {
       flushSync();
       expect(
-        env.container.querySelectorAll('input[type="radio"]'),
+        env.container.querySelectorAll('input[type="checkbox"]'),
       ).toHaveLength(2);
     });
     await tick();
     flushSync();
 
-    const radios = Array.from(
-      env.container.querySelectorAll<HTMLInputElement>('input[type="radio"]'),
+    const checkboxes = Array.from(
+      env.container.querySelectorAll<HTMLInputElement>(
+        'input[type="checkbox"]',
+      ),
     );
-    expect(radios[0].disabled).toBe(true);
-    expect(radios[0].checked).toBe(false);
-    expect(radios[1].disabled).toBe(false);
-    expect(radios[1].checked).toBe(true);
+    expect(checkboxes[0].disabled).toBe(true);
+    expect(checkboxes[0].checked).toBe(false);
+    expect(checkboxes[1].disabled).toBe(false);
+    expect(checkboxes[1].checked).toBe(true);
+    expect(env.document.activeElement).toBe(checkboxes[1]);
     expect(env.container.textContent).toContain(
       'Longform essays and engineering deep dives',
     );
@@ -161,25 +191,27 @@ describe('FeedSubscriptionForm DOM behavior', () => {
       'button[type="submit"]',
     ) as HTMLButtonElement;
     expect(submitBtn.disabled).toBe(false);
-    expect(submitBtn.textContent?.trim()).toBe('Subscribe');
+    expect(submitBtn.textContent?.trim()).toBe('Add feed');
   });
 
-  it('clears selectedCandidateUrl, disables Subscribe, shows a notice, and focuses Change URL when all candidates are alreadySubscribed', async () => {
+  it('clears selectedCandidateUrls, disables submit, shows a notice, and focuses Change URL when all candidates are alreadySubscribed', async () => {
     csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
       Response.json({
+        requestedUrl: 'https://blog.example.com',
+        sourceType: 'rss',
         candidates: [
-          {
+          makePreviewCandidate({
             url: 'https://blog.example.com/posts.xml',
             title: 'Main Posts',
             type: 'rss',
             alreadySubscribed: true,
-          },
-          {
+          }),
+          makePreviewCandidate({
             url: 'https://blog.example.com/notes.atom',
             title: 'Short Notes',
             type: 'atom',
             alreadySubscribed: true,
-          },
+          }),
         ],
       }),
     );
@@ -203,18 +235,18 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     await vi.waitFor(() => {
       flushSync();
       expect(
-        env.container.querySelectorAll('input[type="radio"]'),
+        env.container.querySelectorAll('input[type="checkbox"]'),
       ).toHaveLength(2);
     });
     await tick();
     flushSync();
 
-    const radios = Array.from(
-      env.container.querySelectorAll<HTMLInputElement>('input[type="radio"]'),
+    const checkboxes = Array.from(
+      env.container.querySelectorAll<HTMLInputElement>(
+        'input[type="checkbox"]',
+      ),
     );
-    expect(radios.every((radio) => radio.disabled && !radio.checked)).toBe(
-      true,
-    );
+    expect(checkboxes.every((box) => box.disabled && !box.checked)).toBe(true);
 
     const submitBtn = env.container.querySelector(
       'button[type="submit"]',
@@ -241,19 +273,21 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     csrfMocks.fetchWithCsrf
       .mockResolvedValueOnce(
         Response.json({
+          requestedUrl: 'https://blog.example.com',
+          sourceType: 'rss',
           candidates: [
-            {
+            makePreviewCandidate({
               url: 'https://blog.example.com/posts.xml',
               title: 'Main Posts',
               type: 'rss',
               alreadySubscribed: true,
-            },
-            {
+            }),
+            makePreviewCandidate({
               url: 'https://blog.example.com/notes.atom',
               title: 'Short Notes',
               type: 'atom',
               alreadySubscribed: false,
-            },
+            }),
           ],
         }),
       )
@@ -302,13 +336,13 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     await vi.waitFor(() => {
       flushSync();
       expect(
-        env.container.querySelectorAll('input[type="radio"]'),
+        env.container.querySelectorAll('input[type="checkbox"]'),
       ).toHaveLength(2);
     });
     await tick();
     flushSync();
 
-    // Submit the selected unsubscribed candidate
+    // Confirm the selected unsubscribed candidate
     form.dispatchEvent(
       new Event('submit', { bubbles: true, cancelable: true }),
     );
@@ -323,19 +357,32 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     await tick();
     flushSync();
 
-    expect(onSuccess).toHaveBeenCalledWith({
-      id: 'feed-42',
-      url: 'https://blog.example.com/notes.atom',
-      title: 'Short Notes',
-      category: 'Tech',
-    });
+    expect(onSuccess).toHaveBeenCalledWith(
+      {
+        id: 'feed-42',
+        url: 'https://blog.example.com/notes.atom',
+        title: 'Short Notes',
+        category: 'Tech',
+      },
+      {
+        feeds: [
+          {
+            id: 'feed-42',
+            url: 'https://blog.example.com/notes.atom',
+            title: 'Short Notes',
+            category: 'Tech',
+          },
+        ],
+        addAnother: false,
+      },
+    );
     expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
     expect(busyStates).toEqual([true, false, true, false]);
 
     // Saved feed remains a success: candidate selection and form inputs are cleared, no add-failure alert
-    expect(env.container.querySelectorAll('input[type="radio"]')).toHaveLength(
-      0,
-    );
+    expect(
+      env.container.querySelectorAll('input[type="checkbox"]'),
+    ).toHaveLength(0);
     expect(env.document.getElementById('modal-feed-error')).toBeNull();
     expect(env.container.querySelector('[role="alert"]')).toBeNull();
     expect(env.container.textContent).not.toContain('Failed to add feed');
@@ -378,29 +425,55 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     await tick();
     expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
 
-    // Typing a new URL clears the post-save refresh status banner, and a direct single-feed submit handles a synchronous onSuccess throw without add-failure or retry
+    // Typing a new URL clears the post-save refresh status banner, and a single-stream preview+confirm handles a synchronous onSuccess throw without add-failure or retry
     onSuccess.mockImplementationOnce(() => {
       throw new Error('Synchronous consumer error');
     });
-    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
-      Response.json(
-        {
-          feed: {
-            id: 'feed-43',
-            url: 'https://another.example.com/rss.xml',
-            title: 'Another Feed',
-            category: '',
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          requestedUrl: 'https://another.example.com/rss.xml',
+          sourceType: 'rss',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://another.example.com/rss.xml',
+              title: 'Another Feed',
+              alreadySubscribed: false,
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            feed: {
+              id: 'feed-43',
+              url: 'https://another.example.com/rss.xml',
+              title: 'Another Feed',
+              category: '',
+            },
           },
-        },
-        { status: 201 },
-      ),
-    );
+          { status: 201 },
+        ),
+      );
     setInputValue(resetUrlInput, 'another.example.com');
     flushSync();
     expect(
       env.document.getElementById('modal-feed-post-save-status'),
     ).toBeNull();
 
+    // Preview step
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Feed preview');
+    });
+    await tick();
+    flushSync();
+
+    // Confirm step
     form.dispatchEvent(
       new Event('submit', { bubbles: true, cancelable: true }),
     );
@@ -414,8 +487,11 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     await tick();
     flushSync();
 
-    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(3);
-    expect(resetUrlInput.value).toBe('');
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(4);
+    const finalUrlInput = env.document.getElementById(
+      'modal-feed-url',
+    ) as HTMLInputElement;
+    expect(finalUrlInput.value).toBe('');
     expect(env.document.getElementById('modal-feed-error')).toBeNull();
     expect(env.container.textContent).not.toContain('Failed to add feed');
   });

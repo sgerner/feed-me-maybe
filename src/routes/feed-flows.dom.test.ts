@@ -7,6 +7,7 @@ import {
   unmount,
 } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { FeedPreviewCandidate } from '#lib/feed-preview.ts';
 import {
   setInputValue,
   setupDomTestEnv,
@@ -82,6 +83,27 @@ vi.mock('#lib/components/ArticleList.svelte', () => ({
 import Layout from './+layout.svelte';
 import OnboardingPage from './onboarding/+page.svelte';
 import FeedDetailPage from './feeds/[id]/+page.svelte';
+
+function makePreviewCandidate(
+  overrides: Partial<FeedPreviewCandidate> & { url: string; title: string },
+): FeedPreviewCandidate {
+  const format = overrides.format ?? overrides.type ?? 'rss';
+  return {
+    description: '',
+    siteUrl: 'https://example.com',
+    format,
+    type: format,
+    alreadySubscribed: false,
+    totalItems: 2,
+    latestPostAt: Date.now() - 86_400_000,
+    recentPostCount30d: 2,
+    postsPerWeek: 0.5,
+    hasPublishDates: true,
+    isDormant: false,
+    sampleItems: [],
+    ...overrides,
+  };
+}
 
 describe('modal focus & dismissal, multi-feed onboarding, and feed settings discovery', () => {
   let env: DomTestEnv;
@@ -272,6 +294,18 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     pageState.page.url = new URL('http://localhost/onboarding');
     csrfMocks.fetchWithCsrf
       .mockResolvedValueOnce(
+        Response.json({
+          requestedUrl: 'https://one.example.com/rss.xml',
+          sourceType: 'rss',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://one.example.com/rss.xml',
+              title: 'First Feed',
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
         Response.json(
           {
             feed: {
@@ -283,6 +317,20 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
           },
           { status: 201 },
         ),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          requestedUrl: 'https://two.example.com/atom.xml',
+          sourceType: 'rss',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://two.example.com/atom.xml',
+              title: 'Second Feed',
+              format: 'atom',
+              type: 'atom',
+            }),
+          ],
+        }),
       )
       .mockResolvedValueOnce(
         Response.json(
@@ -306,44 +354,69 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(env.container.textContent).toContain('Step 1 of 2');
     expect(env.container.textContent).toContain("I'll add feeds later");
 
-    const submitFirst = env.container.querySelector('form') as HTMLFormElement;
+    const form = env.container.querySelector('form') as HTMLFormElement;
     const urlInput = env.document.getElementById(
       'onboarding-feed-url',
     ) as HTMLInputElement;
     setInputValue(urlInput, 'one.example.com');
     flushSync();
-    submitFirst.dispatchEvent(
+    // Preview first feed
+    form.dispatchEvent(
       new Event('submit', { bubbles: true, cancelable: true }),
     );
-
     await vi.waitFor(() => {
       flushSync();
-      expect(env.container.textContent).toContain('First Feed');
+      expect(env.container.textContent).toContain('Feed preview');
     });
+    await tick();
+    flushSync();
+
+    // Confirm first feed
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Added feeds (1)');
+    });
+    await tick();
+    flushSync();
 
     // Still on Step 1! Secondary button switched to Continue
     expect(env.container.textContent).toContain('Step 1 of 2');
-    expect(env.container.textContent).toContain('Added (1)');
+    expect(env.container.textContent).toContain('First Feed');
     expect(env.container.textContent).not.toContain("I'll add feeds later");
-    expect(env.container.textContent).toContain('Continue');
+    expect(env.container.textContent).toContain('Continue (1)');
 
     // Add a second feed without leaving Step 1
-    setInputValue(urlInput, 'two.example.com');
+    const nextUrlInput = env.document.getElementById(
+      'onboarding-feed-url',
+    ) as HTMLInputElement;
+    setInputValue(nextUrlInput, 'two.example.com');
     flushSync();
-    submitFirst.dispatchEvent(
+    form.dispatchEvent(
       new Event('submit', { bubbles: true, cancelable: true }),
     );
-
     await vi.waitFor(() => {
       flushSync();
-      expect(env.container.textContent).toContain('Second Feed');
+      expect(env.container.textContent).toContain('Feed preview');
     });
-    expect(env.container.textContent).toContain('Added (2)');
+    await tick();
+    flushSync();
+
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Added feeds (2)');
+    });
+    expect(env.container.textContent).toContain('Second Feed');
 
     // Click Continue -> advances to Step 2
     const continueBtn = Array.from(
       env.container.querySelectorAll<HTMLButtonElement>('button'),
-    ).find((btn) => btn.textContent?.trim() === 'Continue')!;
+    ).find((btn) => btn.textContent?.trim().startsWith('Continue'))!;
     continueBtn.click();
     flushSync();
 
@@ -361,7 +434,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(env.container.textContent).toContain('Step 1 of 2');
     expect(env.container.textContent).toContain('First Feed');
     expect(env.container.textContent).toContain('Second Feed');
-    expect(env.container.textContent).toContain('Continue');
+    expect(env.container.textContent).toContain('Continue (2)');
   });
 
   it('renders candidate selection in feeds/[id]/+page.svelte when PATCH returns multiple feeds and resubmits the confirmed stream', async () => {
@@ -499,19 +572,32 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       },
     }));
 
-    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
-      Response.json(
-        {
-          feed: {
-            id: 'f-99',
-            url: 'https://example.com/rss.xml',
-            title: 'Example Feed',
-            category: 'Tech',
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          requestedUrl: 'https://example.com/rss.xml',
+          sourceType: 'rss',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://example.com/rss.xml',
+              title: 'Example Feed',
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            feed: {
+              id: 'f-99',
+              url: 'https://example.com/rss.xml',
+              title: 'Example Feed',
+              category: 'Tech',
+            },
           },
-        },
-        { status: 201 },
-      ),
-    );
+          { status: 201 },
+        ),
+      );
     navMocks.refreshAll.mockRejectedValueOnce(new Error('Refresh failed'));
 
     mounted = mount(Layout, {
@@ -549,6 +635,18 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       '[role="dialog"]',
     ) as HTMLDivElement;
     const form = dialog.querySelector('form') as HTMLFormElement;
+    // Preview step
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.textContent).toContain('Feed preview');
+    });
+    await tick();
+    flushSync();
+
+    // Confirm step
     form.dispatchEvent(
       new Event('submit', { bubbles: true, cancelable: true }),
     );
@@ -561,7 +659,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     await tick();
     flushSync();
 
-    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
     expect(env.container.querySelector('[role="dialog"]')).toBeNull();
     expect(env.container.textContent).not.toContain('Failed to add feed');
     expect(
