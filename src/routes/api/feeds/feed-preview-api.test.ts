@@ -1112,4 +1112,76 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       },
     ]);
   });
+
+  it('preserves cached preview when css_selector validation fails and persists fetch_full_text + css_selector on retry', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const feedUrl = 'https://selector-preview.example.com/feed.xml';
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: feedUrl,
+      title: 'Selector Preview Feed',
+      link: 'https://selector-preview.example.com',
+      items: [
+        {
+          guid: 'sp-1',
+          url: 'https://selector-preview.example.com/post-1',
+          title: 'Preview Teaser',
+          summary: 'Short teaser.',
+          bodyOrigin: 'summary',
+          categories: [],
+        },
+      ],
+    });
+
+    const previewRes = await sendPreview({ url: feedUrl });
+    expect(previewRes.status).toBe(200);
+    expect(
+      getCachedFeedPreview(feedUrl, 'https://proxy.example.workers.dev'),
+    ).not.toBeNull();
+
+    // Invalid css_selector returns 400 without evicting cached preview
+    const invalidRes = await sendCreate({
+      url: feedUrl,
+      discover: false,
+      fetch_full_text: true,
+      css_selector: 'article >> invalid',
+    });
+    expect(invalidRes.status).toBe(400);
+    await expect(invalidRes.json()).resolves.toMatchObject({
+      field: 'css_selector',
+    });
+    expect(
+      getCachedFeedPreview(feedUrl, 'https://proxy.example.workers.dev'),
+    ).not.toBeNull();
+
+    // Corrected retry reuses cached preview without calling fetchFeed a second time
+    const validRes = await sendCreate({
+      url: feedUrl,
+      discover: false,
+      fetch_full_text: true,
+      css_selector: '  article.entry-content  ',
+    });
+    expect(validRes.status).toBe(201);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+    const createdBody = (await validRes.json()) as {
+      feed: { id: string; fetch_full_text: number; css_selector: string };
+    };
+    expect(createdBody.feed).toMatchObject({
+      fetch_full_text: 1,
+      css_selector: 'article.entry-content',
+    });
+
+    const db = getDb();
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+  });
 });

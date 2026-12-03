@@ -9,17 +9,24 @@ import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   AI_PROCESS_JOB_TYPE,
+  ARTICLE_CRAWL_BATCH_STAGGER_MS,
   ARTICLE_CRAWL_JOB_TYPE,
   DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
   DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
   DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
+  FAILED_ARTICLE_CRAWL_COOLDOWN_MS,
   FEED_FETCH_JOB_TYPE,
+  MAX_CONCURRENT_ARTICLE_CRAWLS,
   MAX_RETRY_DELAY_MS,
+  normalizeCrawlSettings,
   type AiProcessJobPayload,
   type ArticleCrawlJobPayload,
   type FeedFetchJobPayload,
 } from '#lib/server/feed/job-queue.ts';
-import { stripHtml } from '#lib/server/normalization.ts';
+import {
+  resolveArticleBodyOrigin,
+  shouldCrawlArticleBody,
+} from '#lib/server/feed/body-origin.ts';
 import {
   reconcileAutoHiddenArticles,
   reconcileFeedArticlesPreferences,
@@ -32,8 +39,6 @@ import {
 import { getRankingProviderSnapshot } from '#lib/server/ranking-provider.ts';
 
 const RECENT_RESUME_WINDOW_MS = 60 * 24 * 60 * 60 * 1000;
-const JOB_HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-const MIN_CRAWLED_PLAIN_TEXT_CHARS = 1200;
 const MIN_PER_FEED_RECENT_ARTICLES = 25;
 const MAX_PER_FEED_RECENT_ARTICLES = 100;
 const SQLITE_IN_CHUNK_SIZE = 400;
@@ -44,6 +49,7 @@ export const MAX_RESUME_RECONCILE_ARTICLES = 500;
 export type ResumeFeedsOptions = {
   now?: number;
   enqueueFetch?: boolean;
+  enqueueCrawl?: boolean;
   db?: Database.Database;
 };
 
@@ -75,10 +81,13 @@ type ResumeArticleCandidateRow = {
   allow_enrichment: number;
   summary: string | null;
   content: string | null;
+  body_origin: string | null;
   jev_score: number | null;
   ranking_refreshed_at: number | null;
   fetched_at: number;
   fetch_full_text: number;
+  css_selector: string | null;
+  use_proxy: number;
   ai_article_id: string | null;
   ai_analysis_status: string | null;
   has_any_crawl_job: number;
@@ -210,6 +219,7 @@ export function reconcileResumedFeeds(
   const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
   const enqueueFetch = options.enqueueFetch !== false;
+  const enqueueCrawl = options.enqueueCrawl !== false;
   const serializedFeedIds = JSON.stringify(uniqueFeedIds);
 
   const feedbackRevision = getRankingFeedbackRevision(db);
@@ -225,6 +235,7 @@ export function reconcileResumedFeeds(
   reconcileAutoHiddenArticles({ feedIds: uniqueFeedIds, now, db });
 
   const recentCutoff = now - RECENT_RESUME_WINDOW_MS;
+  const failedCrawlCooldownCutoff = now - FAILED_ARTICLE_CRAWL_COOLDOWN_MS;
   const failedJevCooldownCutoff = now - MAX_RETRY_DELAY_MS;
   const candidates = db
     .prepare(
@@ -286,17 +297,39 @@ export function reconcileResumedFeeds(
                s.allow_enrichment,
                a.summary,
                a.content,
+               a.body_origin,
                a.jev_score,
                a.ranking_refreshed_at,
                a.fetched_at,
                COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
+               f.css_selector,
+               COALESCE(f.use_proxy, 0) AS use_proxy,
                am.article_id AS ai_article_id,
                am.analysis_status AS ai_analysis_status,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs crawl
                  WHERE crawl.type = 'article_crawl'
+                   AND crawl.status IN ('queued', 'processing', 'completed')
                    AND CASE WHEN json_valid(crawl.payload) = 1
                             THEN json_extract(crawl.payload, '$.articleId') END = +a.id
+               ) OR EXISTS (
+                 SELECT 1 FROM jobs crawl_fail
+                 WHERE crawl_fail.type = 'article_crawl'
+                   AND crawl_fail.status = 'failed'
+                   AND CASE WHEN json_valid(crawl_fail.payload) = 1
+                            THEN json_extract(crawl_fail.payload, '$.articleId') END = +a.id
+                   AND (
+                     COALESCE(
+                       CASE WHEN json_valid(crawl_fail.result) = 1
+                            THEN json_extract(crawl_fail.result, '$.retryable') END,
+                       0
+                     ) != 1
+                     OR COALESCE(
+                       CASE WHEN json_valid(crawl_fail.result) = 1
+                            THEN json_extract(crawl_fail.result, '$.cooldownUntil') END,
+                       COALESCE(crawl_fail.completed_at, crawl_fail.created_at) + ?
+                     ) > ?
+                   )
                ) THEN 1 ELSE 0 END AS has_any_crawl_job,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs ai
@@ -343,6 +376,8 @@ export function reconcileResumedFeeds(
       MIN_PER_FEED_RECENT_ARTICLES,
       MAX_PER_FEED_RECENT_ARTICLES,
       MAX_RESUME_RECONCILE_ARTICLES,
+      FAILED_ARTICLE_CRAWL_COOLDOWN_MS,
+      now,
       failedJevCooldownCutoff,
     ) as ResumeArticleCandidateRow[];
 
@@ -406,6 +441,7 @@ export function reconcileResumedFeeds(
     createdAt: number;
   }> = [];
 
+  void failedCrawlCooldownCutoff;
   const articlesHidden = hiddenIds.size;
   let refreshesQueued = 0;
   let crawlJobsQueued = 0;
@@ -417,29 +453,42 @@ export function reconcileResumedFeeds(
     }
 
     if (row.allow_enrichment === 1) {
-      if (row.fetch_full_text === 1 && row.has_any_crawl_job === 0) {
-        const olderThanJobRetention =
-          row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
-        const shouldCrawl = !olderThanJobRetention
-          ? true
-          : (() => {
-              const contentLen = stripHtml(row.content || '').length;
-              const summaryLen = stripHtml(row.summary || '').length;
-              return (
-                contentLen <= summaryLen ||
-                contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
-              );
-            })();
-        if (shouldCrawl) {
+      if (
+        enqueueCrawl &&
+        row.fetch_full_text === 1 &&
+        row.has_any_crawl_job === 0
+      ) {
+        const settings = normalizeCrawlSettings({
+          cssSelector: row.css_selector,
+          useProxy: row.use_proxy,
+        });
+        const origin = resolveArticleBodyOrigin({
+          bodyOrigin: row.body_origin,
+          summary: row.summary,
+          content: row.content,
+        });
+        const savedWithFullBody =
+          row.saved === 1 && (origin === 'full' || origin === 'crawled');
+        if (
+          !savedWithFullBody &&
+          shouldCrawlArticleBody(origin, settings.cssSelector)
+        ) {
+          const scheduledAt =
+            now +
+            Math.floor(crawlJobsQueued / MAX_CONCURRENT_ARTICLE_CRAWLS) *
+              ARTICLE_CRAWL_BATCH_STAGGER_MS;
           queuedJobsToInsert.push({
             id: crypto.randomUUID(),
             type: ARTICLE_CRAWL_JOB_TYPE,
             payload: JSON.stringify({
               articleId: row.id,
               feedId: row.feed_id,
+              cssSelector: settings.cssSelector,
+              useProxy: settings.useProxy,
+              ...(settings.cssSelector ? { force: true } : {}),
             } satisfies ArticleCrawlJobPayload),
             maxAttempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
-            scheduledAt: now,
+            scheduledAt,
             createdAt: now,
           });
           crawlJobsQueued += 1;

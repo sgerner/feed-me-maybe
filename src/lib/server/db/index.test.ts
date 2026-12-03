@@ -307,10 +307,7 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([
-        ...Array.from({ length: 15 }, (_, i) => i + 1),
-        138,
-      ]);
+      expect(versions).toEqual(Array.from({ length: 17 }, (_, i) => i + 1));
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -602,6 +599,55 @@ describe('Database initialization', () => {
         id: 'v15-regular-post',
         comments_url: '',
       },
+    ]);
+  });
+
+  it('backfills body_origin from completed upgraded crawls and text lengths during migration 16', () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'v16-backfill-feed',
+      'https://example.com/v16.xml',
+      'Migration 16 Feed',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES
+         ('v16-crawled', 'v16-backfill-feed', 'https://example.com/crawled', 'Crawled Post', 'Short teaser', '<p>Extracted publisher body</p>', '', ?, ?, ?),
+         ('v16-summary', 'v16-backfill-feed', 'https://example.com/summary', 'Summary Post', 'Same teaser text', '<p>Same teaser text</p>', '', ?, ?, ?),
+         ('v16-full', 'v16-backfill-feed', 'https://example.com/full', 'Full Post', 'Brief summary', '<p>Brief summary plus full inline article body.</p>', '', ?, ?, ?),
+         ('v16-empty', 'v16-backfill-feed', 'https://example.com/empty', 'Empty Post', '', '', '', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, created_at, completed_at)
+       VALUES ('v16-crawl-job', 'article_crawl', 'completed', ?, ?, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'v16-crawled', feedId: 'v16-backfill-feed' }),
+      JSON.stringify({ status: 'upgraded', upgraded: true }),
+      now,
+      now,
+    );
+
+    db.prepare('DELETE FROM schema_migrations WHERE version = 16').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, body_origin FROM articles WHERE feed_id = 'v16-backfill-feed' ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      { id: 'v16-crawled', body_origin: 'crawled' },
+      { id: 'v16-empty', body_origin: 'empty' },
+      { id: 'v16-full', body_origin: 'full' },
+      { id: 'v16-summary', body_origin: 'summary' },
     ]);
   });
 });

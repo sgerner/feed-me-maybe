@@ -5,11 +5,13 @@ export {
   cacheDigest,
   cacheOfflineSnapshot,
   cacheSavedArticles,
+  cancelScheduledOfflineArticleBodyRefresh,
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
+  scheduleOfflineArticleBodyRefresh,
 } from './store';
 export {
   dismissBlockedOfflineMutations,

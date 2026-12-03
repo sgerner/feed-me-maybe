@@ -63,6 +63,7 @@ export interface OfflineArticle {
   heuristic_score?: number | null;
   combined_score?: number | null;
   offline_rank_score?: number | null;
+  replaceContent?: boolean;
 }
 
 export interface CachedArticle extends OfflineArticle {

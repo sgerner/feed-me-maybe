@@ -1610,14 +1610,15 @@ describe('feed ingester identity and duplicate handling', () => {
             .pluck()
             .get(),
         ).toBe(198);
-        expect(
-          db
-            .prepare(
-              "SELECT COUNT(*) FROM jobs WHERE type = 'jev_process' AND status = 'queued'",
-            )
-            .pluck()
-            .get(),
-        ).toBe(DEFAULT_JEV_QUEUE_CAPACITY);
+        const queuedJevDuringCrawl = db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'jev_process' AND status = 'queued'",
+          )
+          .pluck()
+          .get() as number;
+        expect(DEFAULT_JEV_QUEUE_CAPACITY - queuedJevDuringCrawl).toBe(
+          DEFAULT_JEV_QUEUE_CAPACITY,
+        );
 
         // Verify idx_jobs_article_lookup covering-index and idx_jobs_active_article_lookup query plans without sqlite_stat1
         const jobIndexNames = db
@@ -2493,5 +2494,177 @@ describe('feed ingester identity and duplicate handling', () => {
       { guid: 't3_dup1', title: 'Dup Canon Updated' },
       { guid: 'reddit_dup1', title: 'Dup Old' },
     ]);
+  });
+
+  it('applies shorter GUID edits and link repairs while protecting crawled bodies from summary/feed overwrites', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { fetchFeed } =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
+       VALUES ('feed-guid-reconcile', 'https://93.184.216.34/rss', 'Publisher', 1, 1, 'article.story', ?, ?)`,
+    ).run(now, now);
+
+    const longTeaser =
+      'Long feed teaser exceeding five hundred characters without full body. '.repeat(
+        9,
+      );
+    const poll1Xml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel>
+          <title>Publisher</title>
+          <item>
+            <guid isPermaLink="false">post-edit-1</guid>
+            <link>https://93.184.216.34/post-1</link>
+            <title>Draft Headline</title>
+            <dc:creator>Original Author</dc:creator>
+            <category>draft</category>
+            <description><![CDATA[<p>Original summary with broken link text.</p>]]></description>
+            <content:encoded><![CDATA[<p>Original long draft paragraph with preliminary unverified claims that will be retracted shortly.</p>]]></content:encoded>
+          </item>
+          <item>
+            <guid isPermaLink="false">post-crawled-1</guid>
+            <link>https://93.184.216.34/post-2</link>
+            <title>Teaser Story</title>
+            <category>news</category>
+            <description><![CDATA[<p>${longTeaser}</p>]]></description>
+          </item>
+        </channel>
+      </rss>`;
+
+    const poll2Xml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel>
+          <title>Publisher</title>
+          <item>
+            <guid isPermaLink="false">post-edit-1</guid>
+            <link>https://93.184.216.34/post-1-corrected</link>
+            <title>Corrected Headline</title>
+            <dc:creator>Corrected Author</dc:creator>
+            <category>correction</category>
+            <description><![CDATA[<p>Original summary with <a href="https://93.184.216.34/correction">repaired link</a>.</p>]]></description>
+            <content:encoded><![CDATA[<p>Concise editorial retraction replacing the preliminary draft claims.</p>]]></content:encoded>
+          </item>
+          <item>
+            <guid isPermaLink="false">post-crawled-1</guid>
+            <link>https://93.184.216.34/post-2</link>
+            <title>Teaser Story Updated Title</title>
+            <category>news</category>
+            <description><![CDATA[<p>Shorter edited teaser in feed.</p>]]></description>
+          </item>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(poll1Xml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(poll2Xml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        ),
+    );
+
+    try {
+      const fetch1 = await fetchFeed('https://93.184.216.34/rss');
+      commitFetchedFeedResult({
+        feedId: 'feed-guid-reconcile',
+        fetchResult: fetch1,
+      });
+
+      // Both items queue article_crawl on initial poll (post-edit-1 via css_selector on full body; post-crawled-1 via summary bodyOrigin)
+      const initialCrawls = db
+        .prepare(
+          "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .all() as Array<{ payload: string }>;
+      expect(initialCrawls).toHaveLength(2);
+
+      // Mark post-crawled-1 as upgraded by publisher crawl (body_origin = 'crawled')
+      const crawledContent =
+        '<p>' +
+        'Complete extracted publisher article text from the canonical web page. '.repeat(
+          20,
+        ) +
+        '</p>';
+      const crawledRow = db
+        .prepare(
+          "SELECT id FROM articles WHERE feed_id = 'feed-guid-reconcile' AND guid = 'post-crawled-1'",
+        )
+        .get() as { id: string };
+      db.prepare(
+        "UPDATE articles SET content = ?, body_origin = 'crawled' WHERE id = ?",
+      ).run(crawledContent, crawledRow.id);
+      db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+
+      const fetch2 = await fetchFeed('https://93.184.216.34/rss');
+      commitFetchedFeedResult({
+        feedId: 'feed-guid-reconcile',
+        fetchResult: fetch2,
+      });
+
+      const updatedEditRow = db
+        .prepare(
+          "SELECT url, title, author, summary, content, body_origin, categories FROM articles WHERE feed_id = 'feed-guid-reconcile' AND guid = 'post-edit-1'",
+        )
+        .get() as {
+        url: string;
+        title: string;
+        author: string;
+        summary: string;
+        content: string;
+        body_origin: string;
+        categories: string;
+      };
+      expect(updatedEditRow).toMatchObject({
+        url: 'https://93.184.216.34/post-1-corrected',
+        title: 'Corrected Headline',
+        author: 'Corrected Author',
+        content:
+          '<p>Concise editorial retraction replacing the preliminary draft claims.</p>',
+        body_origin: 'full',
+        categories: JSON.stringify(['correction']),
+      });
+      expect(updatedEditRow.summary).toContain(
+        'href="https://93.184.216.34/correction"',
+      );
+
+      const preservedCrawledRow = db
+        .prepare(
+          'SELECT title, content, body_origin FROM articles WHERE id = ?',
+        )
+        .get(crawledRow.id) as {
+        title: string;
+        content: string;
+        body_origin: string;
+      };
+      expect(preservedCrawledRow).toEqual({
+        title: 'Teaser Story Updated Title',
+        content: crawledContent,
+        body_origin: 'crawled',
+      });
+
+      // Crawled article is not re-queued for crawl on normal poll
+      const postPollCrawlIds = (
+        db
+          .prepare(
+            "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+          )
+          .all() as Array<{ payload: string }>
+      ).map((r) => (JSON.parse(r.payload) as { articleId: string }).articleId);
+      expect(postPollCrawlIds).not.toContain(crawledRow.id);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

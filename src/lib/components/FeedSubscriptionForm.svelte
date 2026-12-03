@@ -87,10 +87,13 @@
   let feedUrl = $state(seededUrl);
   let feedTitle = $state('');
   let feedCategory = $state('');
+  let fetchFullText = $state(false);
+  let cssSelector = $state('');
   let loading = $state(false);
   let feedError = $state('');
   let postSaveError = $state('');
   let feedUrlInvalid = $state(false);
+  let cssSelectorInvalid = $state(false);
   let candidates = $state<FeedPreviewCandidate[]>(seededCandidates);
   let selectedCandidateUrls = $state<string[]>(
     buildInitialSelectedUrls(seededCandidates),
@@ -226,6 +229,7 @@
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
     await tick();
     urlInputEl?.focus();
   }
@@ -239,12 +243,15 @@
     }
     feedUrl = '';
     feedTitle = '';
+    fetchFullText = false;
+    cssSelector = '';
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
     await tick();
     urlInputEl?.focus();
   }
@@ -290,6 +297,7 @@
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
 
     try {
       const response = await fetchWithCsrf('/api/feeds/preview', {
@@ -385,12 +393,14 @@
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
+    cssSelectorInvalid = false;
 
     let createdFeeds: Array<Record<string, unknown>>;
     let keepOpen: boolean;
 
     try {
       const trimmedTitle = feedTitle.trim();
+      const trimmedCssSelector = cssSelector.trim();
       let requestBody: Record<string, unknown>;
       if (targetUrls.length === 1) {
         const targetUrl = targetUrls[0];
@@ -400,6 +410,8 @@
           url: targetUrl,
           title: trimmedTitle,
           category: feedCategory.trim(),
+          ...(fetchFullText ? { fetch_full_text: true } : {}),
+          ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
           discover: false,
           ...(!trimmedTitle &&
           matchedCandidate?.title &&
@@ -418,6 +430,8 @@
         requestBody = {
           urls: targetUrls,
           category: feedCategory.trim(),
+          ...(fetchFullText ? { fetch_full_text: true } : {}),
+          ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
           discover: false,
           ...(Object.keys(candidateTitles).length > 0
             ? { candidateTitles }
@@ -450,6 +464,7 @@
       if (!response.ok) {
         if (!unmounted) {
           feedError = payload?.error || 'Failed to add feed';
+          cssSelectorInvalid = payload?.field === 'css_selector';
         }
         return;
       }
@@ -501,6 +516,9 @@
         feedUrl = '';
         feedTitle = '';
         feedCategory = '';
+        fetchFullText = false;
+        cssSelector = '';
+        cssSelectorInvalid = false;
         candidates = [];
         selectedCandidateUrls = [];
         submittedSiteUrl = '';
@@ -658,7 +676,7 @@
 
 <form
   class="space-y-4"
-  aria-describedby={feedError && !feedUrlInvalid
+  aria-describedby={feedError && !feedUrlInvalid && !cssSelectorInvalid
     ? `${idPrefix}-error`
     : postSaveError
       ? `${idPrefix}-post-save-status`
@@ -915,6 +933,62 @@
       <option value={category}></option>
     {/each}
   </datalist>
+
+  {#if !isMultiStream}
+    <div class="space-y-1">
+      <label class="flex cursor-pointer items-center gap-3">
+        <input
+          id="{idPrefix}-fetch-full-text"
+          name="fetchFullText"
+          type="checkbox"
+          bind:checked={fetchFullText}
+          class="checkbox"
+          aria-describedby="{idPrefix}-fetch-full-text-help"
+          disabled={formDisabled}
+        />
+        <span class="text-sm font-medium text-surface-200">
+          Fetch full text automatically
+        </span>
+      </label>
+      <p id="{idPrefix}-fetch-full-text-help" class="text-xs text-surface-300">
+        Queue background publisher extraction for summary-only articles.
+      </p>
+    </div>
+
+    <label class="label block">
+      <span class="mb-1 block text-sm font-medium text-surface-200">
+        CSS selector <span class="font-normal text-surface-300">(optional)</span
+        >
+      </span>
+      <input
+        id="{idPrefix}-css-selector"
+        name="cssSelector"
+        type="text"
+        bind:value={cssSelector}
+        oninput={() => {
+          if (cssSelectorInvalid) {
+            feedError = '';
+            cssSelectorInvalid = false;
+          }
+        }}
+        placeholder="e.g. article .post-body, .entry-content"
+        autocomplete="off"
+        spellcheck="false"
+        class="input glass-input w-full font-mono text-sm"
+        aria-invalid={cssSelectorInvalid ? 'true' : undefined}
+        aria-describedby={cssSelectorInvalid
+          ? `${idPrefix}-css-selector-help ${idPrefix}-error`
+          : `${idPrefix}-css-selector-help`}
+        disabled={formDisabled}
+      />
+      <span
+        id="{idPrefix}-css-selector-help"
+        class="mt-1 block text-xs text-surface-300"
+      >
+        Tried before Readability when extracting publisher pages.
+      </span>
+    </label>
+  {/if}
 
   {#if allowAddAnother}
     <label

@@ -11,8 +11,10 @@ import {
   isCloudflareChallenge,
   isGarbageContent,
   isJinaErrorPayload,
+  PublisherFetchError,
   validateCssSelector,
 } from './archive';
+import { capturePublisherFetchFailure } from './publisher-fetch-context';
 import { createTestDb } from './db/test-db';
 import { POST as postArticleContent } from '../../routes/api/articles/[id]/content/+server';
 import { load as loadArticlePage } from '../../routes/articles/[id]/+page.server';
@@ -2047,5 +2049,150 @@ describe('archive fetching safety and challenge detection', () => {
       );
       expect(publisherElapsedMs).toBeLessThan(200);
     }
+  });
+
+  it('prunes hidden, aria-hidden, closed-dialog, nav, and button chrome in CSS selector extraction while keeping open dialogs + tables and setting selectorMatched', async () => {
+    const storyParagraph =
+      'Clean editorial paragraph with substantive reporting on compiler design and memory layouts. '.repeat(
+        4,
+      );
+    const bloatedHtml = `<!doctype html><html><head><title>Compiler Notes</title></head><body>
+      <article class="post-body">
+        <dialog><p>Closed modal subscriber gate that must be pruned.</p></dialog>
+        <aside aria-hidden="true"><p>Hidden screen-reader duplicate sidebar text that must not appear.</p></aside>
+        <div hidden><p>Hidden modal promo text that must be stripped.</p></div>
+        <nav><a href="#s1">Jump to section</a></nav>
+        <div role="navigation">Docs / Compilers</div>
+        <button type="button">Copy article link</button>
+        <h1>Compiler Notes</h1>
+        <p>${storyParagraph}</p>
+        <dialog open><p>Open callout note retained for readers.</p></dialog>
+        <table><thead><tr><th>Pass</th><th>Time</th></tr></thead><tbody><tr><td>SSA</td><td>1.2ms</td></tr></tbody></table>
+        <div class="newsletter-signup" style="display: none"><p>Subscribe to our daily newsletter for exclusive updates.</p></div>
+      </article>
+    </body></html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(bloatedHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+
+    const selectorResult = await fetchPublisherArticle(
+      'https://93.184.216.34/compiler-notes',
+      undefined,
+      'article.post-body',
+    );
+    expect(selectorResult?.selectorMatched).toBe(true);
+    expect(selectorResult?.content).toContain(
+      'Clean editorial paragraph with substantive reporting',
+    );
+    expect(selectorResult?.content).toContain(
+      'Open callout note retained for readers.',
+    );
+    expect(selectorResult?.content).toContain('<table>');
+    expect(selectorResult?.content).not.toContain(
+      'Closed modal subscriber gate',
+    );
+    expect(selectorResult?.content).not.toContain(
+      'Hidden screen-reader duplicate',
+    );
+    expect(selectorResult?.content).not.toContain('Hidden modal promo');
+    expect(selectorResult?.content).not.toContain('Jump to section');
+    expect(selectorResult?.content).not.toContain('Docs / Compilers');
+    expect(selectorResult?.content).not.toContain('Copy article link');
+    expect(selectorResult?.content).not.toContain('daily newsletter');
+  });
+
+  it('captures retryable PublisherFetchFailure metadata for 408/425/429/503/network errors while marking permanent 404/410/SSRF non-retryable', async () => {
+    const now = Date.now();
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('Too Many Requests', {
+            status: 429,
+            headers: { 'retry-after': '90' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response('Service Unavailable', { status: 503 }),
+        )
+        .mockRejectedValueOnce(new TypeError('fetch failed'))
+        .mockResolvedValueOnce(new Response('Not Found', { status: 404 }))
+        .mockResolvedValueOnce(new Response('Gone', { status: 410 })),
+    );
+
+    const res429 = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('https://93.184.216.34/rate-limited'),
+    );
+    expect(res429.value).toBeNull();
+    expect(res429.failure).toMatchObject({
+      httpStatus: 429,
+      retryable: true,
+      permanent: false,
+    });
+    expect(res429.failure?.retryAt).toBeGreaterThanOrEqual(now + 85_000);
+
+    const errFrom429 = new PublisherFetchError(
+      res429.failure!.error,
+      res429.failure!,
+    );
+    expect(errFrom429.httpStatus).toBe(429);
+    expect(errFrom429.retryable).toBe(true);
+
+    const res503 = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('https://93.184.216.34/unavailable'),
+    );
+    expect(res503.value).toBeNull();
+    expect(res503.failure).toMatchObject({
+      httpStatus: 503,
+      retryable: true,
+      permanent: false,
+    });
+
+    const resNet = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('https://93.184.216.34/network-drop'),
+    );
+    expect(resNet.value).toBeNull();
+    expect(resNet.failure).toMatchObject({
+      retryable: true,
+      permanent: false,
+    });
+
+    const res404 = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('https://93.184.216.34/missing'),
+    );
+    expect(res404.value).toBeNull();
+    expect(res404.failure).toMatchObject({
+      httpStatus: 404,
+      retryable: false,
+      permanent: true,
+    });
+
+    const res410 = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('https://93.184.216.34/gone'),
+    );
+    expect(res410.value).toBeNull();
+    expect(res410.failure).toMatchObject({
+      httpStatus: 410,
+      retryable: false,
+      permanent: true,
+    });
+
+    const resSsrf = await capturePublisherFetchFailure(() =>
+      fetchPublisherArticle('http://private.internal/secret'),
+    );
+    expect(resSsrf.value).toBeNull();
+    expect(resSsrf.failure).toMatchObject({
+      retryable: false,
+      permanent: true,
+    });
   });
 });

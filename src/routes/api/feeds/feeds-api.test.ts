@@ -779,4 +779,88 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       dnsSpy.mockRestore();
     }
   });
+
+  it('validates and persists fetch_full_text and css_selector on POST /api/feeds and exposes them in GET /api/feeds', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const badBool = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://example.com/fulltext.xml',
+          fetch_full_text: 'yes',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(badBool.status).toBe(400);
+    await expect(badBool.json()).resolves.toMatchObject({
+      field: 'fetch_full_text',
+    });
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://example.com/fulltext.xml',
+      title: 'Full Text Blog',
+      description: 'Publisher excerpts',
+      link: 'https://example.com',
+      items: [
+        {
+          guid: 'ft-item-1',
+          url: 'https://example.com/posts/1',
+          title: 'First Teaser',
+          summary: 'Read more on our site.',
+          bodyOrigin: 'summary',
+          categories: [],
+        },
+      ],
+    });
+
+    const createRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://example.com/fulltext.xml',
+          fetch_full_text: true,
+          css_selector: ' main article.post ',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(createRes.status).toBe(201);
+
+    const listRes = await GET({
+      locals: { sessionId: 'sess-1' },
+    } as Parameters<typeof GET>[0]);
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      feeds: Array<{
+        url: string;
+        fetch_full_text: number;
+        css_selector: string;
+      }>;
+    };
+    expect(listBody.feeds).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          url: 'https://example.com/fulltext.xml',
+          fetch_full_text: 1,
+          css_selector: 'main article.post',
+        }),
+      ]),
+    );
+
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+  });
 });

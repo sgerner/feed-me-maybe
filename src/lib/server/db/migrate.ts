@@ -781,7 +781,15 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 138,
+    version: 16,
+    name: 'article_body_origin_provenance',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
+      backfillMissingArticleBodyOrigins(db);
+    },
+  },
+  {
+    version: 17,
     name: 'rebuild_fts_preserved_escaped_code',
     apply: (db) => {
       db.exec(`
@@ -796,6 +804,40 @@ const migrations: Migration[] = [
     },
   },
 ];
+
+function backfillMissingArticleBodyOrigins(db: Database): void {
+  const legacyExtractedClause = hasColumn(db, 'articles', 'content_extracted')
+    ? 'OR COALESCE(content_extracted, 0) = 1'
+    : '';
+  db.exec(`
+    UPDATE articles
+    SET body_origin = CASE
+      WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+       AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+       AND COALESCE(TRIM(COALESCE(content, '')), '') = ''
+      THEN 'empty'
+      WHEN (
+        EXISTS (
+          SELECT 1 FROM jobs j
+          WHERE j.type = 'article_crawl'
+            AND j.status = 'completed'
+            AND json_valid(j.payload) = 1
+            AND json_extract(j.payload, '$.articleId') = articles.id
+            AND json_valid(j.result) = 1
+            AND json_extract(j.result, '$.upgraded') = 1
+        )
+        ${legacyExtractedClause}
+      )
+      AND COALESCE(TRIM(COALESCE(content, '')), '') != ''
+      THEN 'crawled'
+      WHEN length(TRIM(strip_html(COALESCE(content, '')))) <=
+           length(TRIM(strip_html(COALESCE(summary, ''))))
+      THEN 'summary'
+      ELSE 'full'
+    END
+    WHERE COALESCE(body_origin, '') = '';
+  `);
+}
 
 function parseStoredValue(value: string | null | undefined): unknown {
   if (!value) return [];
@@ -857,6 +899,7 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
+  ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
   db.prepare(
     "CREATE TABLE IF NOT EXISTS article_ai_metadata (id TEXT PRIMARY KEY, article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE, summary TEXT DEFAULT '', topics TEXT DEFAULT '[]', entities TEXT DEFAULT '[]', content_type TEXT DEFAULT '', ai_relevance_score REAL DEFAULT 0, novelty_score REAL DEFAULT 0, quality_score REAL DEFAULT 0, likely_user_interest TEXT DEFAULT '', signals TEXT DEFAULT '[]', explanation TEXT DEFAULT '', analysis_status TEXT NOT NULL DEFAULT 'pending', analysis_error TEXT NOT NULL DEFAULT '', processed_at INTEGER, created_at INTEGER NOT NULL)",
@@ -926,6 +969,7 @@ export function initializeDatabase(): void {
   ).run();
 
   runVersionedMigrations();
+  backfillMissingArticleBodyOrigins(db);
 
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_feed_id ON articles(feed_id)',

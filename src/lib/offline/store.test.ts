@@ -53,12 +53,14 @@ import {
   cacheDigest,
   cacheOfflineSnapshot,
   cacheSavedArticles,
+  cancelScheduledOfflineArticleBodyRefresh,
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
   getCachedSavedArticles,
   reconcileCachedFeed,
   refreshOfflineArticleBodies,
+  scheduleOfflineArticleBodyRefresh,
 } from './store';
 import type { CachedArticle, OfflineJsonValue, OfflineMutation } from './types';
 
@@ -810,5 +812,154 @@ describe('offline article cache', () => {
     expect(afterSnapshot[0]?.updatedAt).toBe(afterSnapshot[1]?.updatedAt);
     expect(afterSnapshot.map((item) => item.id)).not.toContain('art-ghost');
     expect(await getCachedSavedArticles('reader')).toEqual([]);
+  });
+
+  it('debounces rapid scheduleOfflineArticleBodyRefresh bursts and schedules one trailing pass when queued mid-flight', async () => {
+    vi.useFakeTimers();
+    try {
+      await cacheOfflineSnapshot('reader', {
+        articles: [
+          {
+            id: 'crawl-1',
+            url: 'https://example.com/1',
+            title: 'Crawl 1',
+            summary: 'Short teaser 1',
+            content: '<p>Short teaser 1</p>',
+            read: false,
+            saved: false,
+          },
+          {
+            id: 'crawl-2',
+            url: 'https://example.com/2',
+            title: 'Crawl 2',
+            summary: 'Short teaser 2',
+            content: '<p>Short teaser 2</p>',
+            read: false,
+            saved: false,
+          },
+        ],
+        savedArticles: [],
+      });
+
+      let releaseFirstFetch!: () => void;
+      const firstFetchGate = new Promise<void>((resolve) => {
+        releaseFirstFetch = resolve;
+      });
+      let fetchCalls = 0;
+      const fetchMock = vi.fn(async () => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          await firstFetchGate;
+          return new Response(
+            JSON.stringify({
+              articles: [
+                {
+                  id: 'crawl-1',
+                  url: 'https://example.com/1',
+                  title: 'Crawl 1',
+                  summary: 'Short teaser 1',
+                  content:
+                    '<p>Upgraded full publisher text for crawl-1 after background crawl completed.</p>',
+                  read: false,
+                  saved: false,
+                },
+                {
+                  id: 'crawl-2',
+                  url: 'https://example.com/2',
+                  title: 'Crawl 2',
+                  summary: 'Short teaser 2',
+                  content: '<p>Short teaser 2</p>',
+                  read: false,
+                  saved: false,
+                },
+              ],
+              savedArticles: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            articles: [
+              {
+                id: 'crawl-1',
+                url: 'https://example.com/1',
+                title: 'Crawl 1',
+                summary: 'Short teaser 1',
+                content:
+                  '<p>Upgraded full publisher text for crawl-1 after background crawl completed.</p>',
+                read: false,
+                saved: false,
+              },
+              {
+                id: 'crawl-2',
+                url: 'https://example.com/2',
+                title: 'Crawl 2',
+                summary: 'Short teaser 2',
+                content:
+                  '<p>Upgraded full publisher text for crawl-2 on trailing pass.</p>',
+                read: false,
+                saved: false,
+              },
+            ],
+            savedArticles: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch;
+
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 100,
+        fetchImpl: fetchMock,
+      });
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 100,
+        fetchImpl: fetchMock,
+      });
+      expect(fetchCalls).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fetchCalls).toBe(1);
+
+      // Queue another refresh while the first pass is still in flight
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 100,
+        fetchImpl: fetchMock,
+      });
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 100,
+        fetchImpl: fetchMock,
+      });
+      expect(fetchCalls).toBe(1);
+
+      releaseFirstFetch();
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      await vi.advanceTimersByTimeAsync(200);
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      expect(fetchCalls).toBe(2);
+
+      const cached = await getCachedArticles('reader');
+      expect(cached).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: 'crawl-1',
+            content:
+              '<p>Upgraded full publisher text for crawl-1 after background crawl completed.</p>',
+          }),
+          expect.objectContaining({
+            id: 'crawl-2',
+            content:
+              '<p>Upgraded full publisher text for crawl-2 on trailing pass.</p>',
+          }),
+        ]),
+      );
+    } finally {
+      cancelScheduledOfflineArticleBodyRefresh();
+      vi.useRealTimers();
+    }
   });
 });

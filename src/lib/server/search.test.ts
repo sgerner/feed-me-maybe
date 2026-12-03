@@ -561,7 +561,7 @@ describe('personal search engine', () => {
       searchArticles({ query: 'CustomJsxWidget', sort: 'relevance' }).articles,
     ).toHaveLength(0);
 
-    db.prepare('DELETE FROM schema_migrations WHERE version = 138').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 17').run();
     initializeDatabase();
     expect(
       searchArticles({

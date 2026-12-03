@@ -97,12 +97,61 @@ export function pruneOperationalHistory(now: number): void {
            ) WHERE newest = 1
          )`,
     ).run(cutoff);
+    const hasBodyOrigin = (
+      db.prepare('PRAGMA table_info(articles)').all() as Array<{ name: string }>
+    ).some((col) => col.name === 'body_origin');
+    if (hasBodyOrigin) {
+      db.prepare(
+        `UPDATE articles
+         SET body_origin = 'crawled'
+         WHERE COALESCE(body_origin, '') != 'crawled'
+           AND id IN (
+             SELECT CASE WHEN json_valid(payload) = 1
+                         THEN json_extract(payload, '$.articleId') END
+             FROM jobs
+             WHERE type = 'article_crawl'
+               AND status = 'completed'
+               AND completed_at < ?
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.articleId') IS NOT NULL
+               AND json_valid(result) = 1
+               AND COALESCE(json_extract(result, '$.upgraded'), 0) = 1
+           )`,
+      ).run(cutoff);
+    }
     db.prepare(
       `DELETE FROM jobs
        WHERE status IN ('completed', 'failed')
          AND completed_at < ?
          AND (
-           type IN ('feed_fetch', 'article_crawl', 'ai_process')
+           type IN ('feed_fetch', 'ai_process')
+           OR (
+             type = 'article_crawl'
+             AND id NOT IN (
+               SELECT id FROM (
+                 SELECT j.id,
+                        ROW_NUMBER() OVER (
+                          PARTITION BY json_extract(j.payload, '$.articleId')
+                          ORDER BY j.completed_at DESC, j.created_at DESC, j.id DESC
+                        ) AS newest
+                 FROM jobs j
+                 JOIN articles a ON a.id = CASE
+                   WHEN json_valid(j.payload) = 1
+                   THEN json_extract(j.payload, '$.articleId')
+                 END
+                 LEFT JOIN feeds f ON f.id = a.feed_id
+                 WHERE j.type = 'article_crawl'
+                   AND j.status = 'completed'
+                   AND COALESCE(a.read, 0) = 0
+                   AND a.cleared_at IS NULL
+                   AND COALESCE(a.body_origin, '') != 'crawled'
+                   AND (
+                     COALESCE(TRIM(f.css_selector), '') != ''
+                     OR length(strip_html(COALESCE(a.content, ''))) <= length(strip_html(COALESCE(a.summary, '')))
+                   )
+               ) WHERE newest = 1
+             )
+           )
            OR (
              type = 'jev_process'
              AND NOT (

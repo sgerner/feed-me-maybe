@@ -3,6 +3,10 @@ import Parser from 'rss-parser';
 import { ensureHttpsWww, isRedditUrl } from '#lib/reddit-comments.ts';
 import { decodeHtmlEntities, sanitizeHtml } from '#lib/utils/format.ts';
 import {
+  inferBodyOriginFromText,
+  type ArticleBodyOrigin,
+} from '#lib/server/feed/body-origin.ts';
+import {
   MAX_FEED_RESPONSE_BYTES,
   SafeFetchError,
   fetchSafe,
@@ -60,6 +64,7 @@ export interface FetchedItem {
   author?: string;
   summary?: string;
   content?: string;
+  bodyOrigin?: ArticleBodyOrigin;
   imageUrl?: string;
   externalUrl?: string;
   commentsUrl?: string;
@@ -94,7 +99,12 @@ export function attachLazySanitizedBodies(
   let sanitizedContent: string | undefined;
   let contentComputed = false;
 
-  const target = { ...item } as FetchedItem & {
+  const target = {
+    ...item,
+    bodyOrigin:
+      item.bodyOrigin ??
+      inferBodyOriginFromText(bodies.rawSummary, bodies.rawContent),
+  } as FetchedItem & {
     [RAW_FETCHED_BODIES]?: RawFetchedBodies;
   };
   Object.defineProperty(target, RAW_FETCHED_BODIES, {
@@ -1548,11 +1558,11 @@ function parseJsonFeed(source: string) {
       const summaryRaw = coerceText(item.summary);
       const contentTextRaw = coerceText(item.content_text);
       const contentHtmlRaw = coerceText(item.content_html);
-      const derivedSummary = summaryRaw
-        ? htmlText(summaryRaw)
-        : contentTextRaw
-          ? htmlText(contentTextRaw)
-          : contentHtmlRaw || '';
+      const explicitSummary = summaryRaw ? htmlText(summaryRaw) : '';
+      const explicitContent = contentHtmlRaw || htmlText(contentTextRaw);
+      const derivedSummary =
+        explicitSummary ||
+        (contentTextRaw ? htmlText(contentTextRaw) : contentHtmlRaw || '');
       return [
         {
           guid: item.id,
@@ -1561,7 +1571,9 @@ function parseJsonFeed(source: string) {
           title: item.title,
           author: authorName,
           summary: derivedSummary,
-          content: contentHtmlRaw || htmlText(contentTextRaw),
+          content: explicitContent,
+          explicitSummary,
+          explicitContent,
           mediaContent: { url: item.image || item.banner_image },
           categories: item.tags,
           pubDate: date,
@@ -1888,6 +1900,37 @@ export async function fetchFeed(
           coerceText(item['content:encoded']) ||
           coerceText(item.content) ||
           summary;
+        const explicitSummary =
+          format === 'json'
+            ? coerceText(item.explicitSummary)
+            : format === 'atom'
+              ? coerceText(item.summary)
+              : coerceText(item.summary) ||
+                coerceText(item.content) ||
+                coerceText(item.contentSnippet);
+        const explicitContent =
+          format === 'json'
+            ? coerceText(item.explicitContent)
+            : format === 'atom'
+              ? coerceText(item.content)
+              : coerceText(item['content:encoded']);
+        const hasExplicitFullBody =
+          Boolean(explicitContent.trim()) &&
+          (!explicitSummary.trim() ||
+            stripHtml(explicitContent).length >
+              stripHtml(explicitSummary).length ||
+            (!/<(?:img|video|audio|iframe|figure|svg)\b/i.test(
+              explicitSummary,
+            ) &&
+              /<(?:img|video|audio|iframe|figure|svg)\b/i.test(
+                explicitContent,
+              )));
+        const bodyOrigin: ArticleBodyOrigin =
+          !summary && !content
+            ? 'empty'
+            : hasExplicitFullBody
+              ? 'full'
+              : 'summary';
 
         // Fallback: extract first img src from HTML content
         if (!imageUrl) {
@@ -1933,6 +1976,7 @@ export async function fetchFeed(
                 coerceText(item.author) ||
                 coerceText(item['dc:creator'])
               ).slice(0, MAX_AUTHOR_LENGTH) || undefined,
+            bodyOrigin,
             imageUrl: safeImageUrl || undefined,
             externalUrl:
               externalUrl &&

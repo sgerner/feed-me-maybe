@@ -87,6 +87,11 @@
     type ReaderReturnSpot,
   } from '#lib/client/reader-scroll.ts';
   import {
+    formatFullTextFetchError,
+    OFFLINE_FULL_TEXT_NOTICE,
+    type ArticleUpdatedEventDetail,
+  } from '#lib/client/reader-crawl.ts';
+  import {
     executeArticleTriage,
     shareArticleLink,
     type TriageAction,
@@ -128,6 +133,10 @@
     feed_site_url?: string | null;
     feed_use_proxy?: boolean | number | null;
     feed_open_mode?: string | null;
+    feed_fetch_full_text?: boolean | number | null;
+    feed_css_selector?: string | null;
+    body_origin?: string | null;
+    crawl_error?: string | null;
     published_at?: number | null;
     fetched_at?: number | null;
     feed_id?: string | null;
@@ -148,6 +157,7 @@
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
       archiveFailed?: boolean;
+      crawlStatus?: 'idle' | 'pending' | 'failed';
     };
   }>();
 
@@ -192,6 +202,9 @@
   let moreSpeechNavGroupEl = $state<HTMLDivElement | null>(null);
   let readingProgress = $state(0);
   let fetchedContent = $state<string | null>(null);
+  let crawledImageUrl = $state<string | null>(null);
+  let crawlStatus = $state<'idle' | 'pending' | 'failed'>('idle');
+  let crawlStatusResolvedClientSide = $state(false);
   let fetchingContent = $state(false);
   let fetchContentError = $state('');
   let fullTextConfirmed = $state(false);
@@ -325,6 +338,7 @@
     isSavedStreamOrigin(readerQueue?.source ?? preservedFrom),
   );
   const articleContent = $derived(fetchedContent ?? article.content);
+  const heroImageUrl = $derived(crawledImageUrl || article.image_url);
 
   const canToggleSummaryAndFullText = $derived.by(() => {
     const bodyText = stripHtmlToText(articleContent);
@@ -503,6 +517,74 @@
     restoringScroll = false;
   }
 
+  async function applyUpgradedReaderContent(
+    nextContent: string,
+    nextImageUrl?: string | null,
+    targetArticleId = article.id,
+  ): Promise<void> {
+    if (article.id !== targetArticleId) return;
+    const main =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('#main-content, main')
+        : null;
+    const previousScrollTop = main?.scrollTop ?? 0;
+    const beforeAnchorTop =
+      previousScrollTop > 0 && readerArticleEl
+        ? readerArticleEl.getBoundingClientRect().top
+        : null;
+
+    restoringScroll = true;
+    fetchedContent = nextContent;
+    if (nextImageUrl && !article.image_url) {
+      crawledImageUrl = nextImageUrl;
+    }
+    crawlStatus = 'idle';
+    crawlStatusResolvedClientSide = true;
+    fullTextConfirmed = true;
+    fetchContentError = '';
+
+    await tick();
+
+    if (main && article.id === targetArticleId) {
+      const updatedMax = Math.max(0, main.scrollHeight - main.clientHeight);
+      if (previousScrollTop > 0) {
+        const afterAnchorTop = readerArticleEl
+          ? readerArticleEl.getBoundingClientRect().top
+          : null;
+        const hasLayoutRects =
+          beforeAnchorTop !== null &&
+          afterAnchorTop !== null &&
+          (beforeAnchorTop !== 0 || afterAnchorTop !== 0);
+        const desiredTop = hasLayoutRects
+          ? main.scrollTop + (afterAnchorTop - beforeAnchorTop)
+          : previousScrollTop;
+        main.scrollTop = Math.max(
+          0,
+          Math.min(updatedMax || desiredTop, Math.round(desiredTop)),
+        );
+      } else {
+        main.scrollTop = 0;
+      }
+      readingProgress =
+        updatedMax > 0 ? Math.round((main.scrollTop / updatedMax) * 100) : 0;
+      restoringScroll = false;
+      saveArticleScrollProgress(targetArticleId, main.scrollTop, updatedMax);
+    } else {
+      restoringScroll = false;
+    }
+
+    void cacheReaderState(
+      {
+        read,
+        saved,
+        hidden,
+        thumbsUp: liked,
+        thumbsDown: disliked,
+      },
+      targetArticleId,
+    );
+  }
+
   function persistReaderQueue(
     queue: ReaderQueue | null,
     nextDismissed: readonly string[],
@@ -602,9 +684,12 @@
       loadFullTextController?.abort();
       loadFullTextController = null;
       fetchedContent = null;
+      crawledImageUrl = null;
+      crawlStatus = pageData.crawlStatus ?? 'idle';
+      crawlStatusResolvedClientSide = false;
       fetchingContent = false;
       fetchContentError = '';
-      fullTextConfirmed = false;
+      fullTextConfirmed = article.body_origin === 'crawled';
       showSummaryInstead = false;
       heroImageBroken = false;
       cachedHeadingElements = [];
@@ -627,6 +712,8 @@
       if (hadPreviousArticle) {
         void restoreArticleScrollProgress(nextArticleId);
       }
+    } else if (!crawlStatusResolvedClientSide) {
+      crawlStatus = pageData.crawlStatus ?? 'idle';
     }
   });
 
@@ -658,14 +745,14 @@
   const showHero = $derived(
     shouldShowArticleHero({
       articleUrl: primaryExternalHref,
-      heroUrl: heroImageBroken ? null : article.image_url,
+      heroUrl: heroImageBroken ? null : heroImageUrl,
       content: activeBodyContent,
     }),
   );
   const articleImages = $derived(
     extractArticleImages({
       articleUrl: primaryExternalHref,
-      heroUrl: showHero ? article.image_url : null,
+      heroUrl: showHero ? heroImageUrl : null,
       content: activeBodyContent,
     }),
   );
@@ -709,7 +796,10 @@
       const existing = (await getCachedArticles(scope)).find(
         (item) => item.id === targetId,
       );
-      if (existing?.content) {
+      const allowConfirmedReplacement = Boolean(
+        fetchedContent || fullTextConfirmed,
+      );
+      if (existing?.content && !allowConfirmedReplacement) {
         const existingPlainLen = stripHtmlToText(existing.content).length;
         const candidatePlainLen = stripHtmlToText(candidateContent).length;
         const candidateHasMoreIds =
@@ -734,7 +824,8 @@
           title: article.title,
           summary: article.summary ?? '',
           content: bestContent,
-          image_url: article.image_url,
+          ...(allowConfirmedReplacement ? { replaceContent: true } : {}),
+          image_url: heroImageUrl,
           published_at: article.published_at,
           fetched_at: article.fetched_at,
           feed_title: article.feed_title,
@@ -807,6 +898,98 @@
       passive: true,
     });
     window.addEventListener('pagehide', handlePageHide);
+
+    const handleArticleUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<ArticleUpdatedEventDetail>).detail;
+      if (!detail || detail.articleId !== article.id) return;
+
+      if (detail.status === 'upgraded' || detail.upgraded) {
+        if (
+          typeof detail.content === 'string' &&
+          detail.content.trim().length > 0
+        ) {
+          const incomingLength = stripHtmlToText(detail.content).length;
+          const currentLength = Math.max(
+            stripHtmlToText(articleContent).length,
+            stripHtmlToText(article.summary).length,
+          );
+          if (incomingLength > currentLength || !fetchedContent) {
+            void applyUpgradedReaderContent(
+              detail.content,
+              detail.imageUrl,
+              detail.articleId,
+            );
+          } else {
+            crawlStatus = 'idle';
+            crawlStatusResolvedClientSide = true;
+          }
+          return;
+        }
+
+        const targetId = detail.articleId;
+        void fetch('/api/offline/articles', {
+          credentials: 'include',
+          cache: 'no-store',
+        })
+          .then(async (res) => {
+            if (!res.ok || article.id !== targetId) return;
+            const snapshot = (await res.json()) as {
+              articles?: Array<{
+                id?: string;
+                content?: string | null;
+                image_url?: string | null;
+              }>;
+              savedArticles?: Array<{
+                id?: string;
+                content?: string | null;
+                image_url?: string | null;
+              }>;
+            };
+            const matched = [
+              ...(snapshot.articles ?? []),
+              ...(snapshot.savedArticles ?? []),
+            ].find((entry) => entry.id === targetId);
+            if (
+              matched?.content &&
+              (stripHtmlToText(matched.content).length >
+                stripHtmlToText(articleContent).length ||
+                !fetchedContent)
+            ) {
+              await applyUpgradedReaderContent(
+                matched.content,
+                matched.image_url,
+                targetId,
+              );
+            } else if (article.id === targetId) {
+              crawlStatus = 'idle';
+              crawlStatusResolvedClientSide = true;
+            }
+          })
+          .catch(() => {
+            if (article.id === targetId) {
+              crawlStatus = 'idle';
+              crawlStatusResolvedClientSide = true;
+            }
+          });
+        return;
+      }
+
+      if (detail.status === 'unchanged') {
+        crawlStatus = 'idle';
+        crawlStatusResolvedClientSide = true;
+        return;
+      }
+
+      if (detail.status === 'failed' && !fetchedContent && !fullTextConfirmed) {
+        crawlStatus = 'failed';
+        crawlStatusResolvedClientSide = true;
+      }
+    };
+
+    window.addEventListener(
+      'feed-me-maybe:article-updated',
+      handleArticleUpdated,
+    );
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onCloseMenu: (menu) => {
         readerMoreOpen = false;
@@ -843,6 +1026,10 @@
       mainScrollEl?.removeEventListener('wheel', handleUserScrollInput);
       mainScrollEl?.removeEventListener('touchmove', handleUserScrollInput);
       window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener(
+        'feed-me-maybe:article-updated',
+        handleArticleUpdated,
+      );
       scrollCoalescer.cancel();
       readingProgressCache.flush();
       cachedHeadingElements = [];
@@ -2534,7 +2721,16 @@
     }
     if (key === 'd') {
       event.preventDefault();
-      if (!isEmbeddedMode) void loadFullText();
+      if (!isEmbeddedMode) {
+        void loadFullText({
+          force: Boolean(
+            fetchedContent ||
+            fullTextConfirmed ||
+            crawlStatus === 'failed' ||
+            fetchContentError,
+          ),
+        });
+      }
       return true;
     }
     if (key === 'h' || key === 's' || key === 'm') {
@@ -2852,11 +3048,16 @@
     action();
   }
 
-  async function loadFullText() {
+  async function loadFullText(options: { force?: boolean } = {}) {
     if (fetchingContent) return;
-    if (fetchedContent || fullTextConfirmed) {
+    const force = options.force === true;
+    if (!force && (fetchedContent || fullTextConfirmed)) {
       showSummaryInstead = false;
       addToast('Full article text is already loaded', 'info');
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      fetchContentError = OFFLINE_FULL_TEXT_NOTICE;
       return;
     }
     const requestedId = article.id;
@@ -2869,10 +3070,16 @@
     try {
       const response = await fetchWithCsrf(
         `/api/articles/${encodeURIComponent(requestedId)}/content`,
-        { method: 'POST', signal: controller.signal },
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force }),
+          signal: controller.signal,
+        },
       );
       const result = (await response.json()) as {
         content?: string;
+        imageUrl?: string;
         error?: string;
         alreadyFullText?: boolean;
       };
@@ -2880,36 +3087,29 @@
       if (!response.ok) {
         if (
           response.status === 422 &&
-          (result.alreadyFullText ||
-            result.error?.includes('more text than is already available'))
+          (result.alreadyFullText === true ||
+            (result.alreadyFullText !== false &&
+              result.error?.includes('more text than is already available')))
         ) {
           fullTextConfirmed = true;
+          crawlStatus = 'idle';
+          crawlStatusResolvedClientSide = true;
           fetchContentError = '';
           addToast('Full article text is already loaded', 'info');
         } else {
           throw new Error(result.error);
         }
       } else if (result.content) {
-        fetchedContent = result.content;
-        fullTextConfirmed = true;
         showSummaryInstead = false;
-        void cacheReaderState(
-          {
-            read,
-            saved,
-            hidden,
-            thumbsUp: liked,
-            thumbsDown: disliked,
-          },
+        await applyUpgradedReaderContent(
+          result.content,
+          result.imageUrl ?? null,
           requestedId,
         );
       }
     } catch (error) {
       if (controller.signal.aborted || article.id !== requestedId) return;
-      fetchContentError =
-        error instanceof Error && error.message
-          ? error.message
-          : 'Could not load full article text.';
+      fetchContentError = formatFullTextFetchError(error);
     } finally {
       if (loadFullTextController === controller) {
         loadFullTextController = null;
@@ -3097,15 +3297,28 @@
           aria-busy={fetchingContent}
           onclick={(event) =>
             runGuardedButtonClick(event, fetchFullTextInactive, () => {
-              void loadFullText();
+              void loadFullText({
+                force: crawlStatus === 'failed' || Boolean(fetchContentError),
+              });
             })}
         >
           {fetchingContent
             ? 'Fetching full text…'
             : fetchedContent || fullTextConfirmed
               ? 'Full text loaded'
-              : 'Fetch full text'}
+              : crawlStatus === 'failed' || fetchContentError
+                ? 'Retry full text'
+                : 'Fetch full text'}
         </button>
+        {#if !fetchingContent && (fetchedContent || fullTextConfirmed)}
+          <button
+            type="button"
+            class="btn btn-sm preset-outlined"
+            onclick={() => void loadFullText({ force: true })}
+          >
+            Refresh full text
+          </button>
+        {/if}
         {#if canToggleSummaryAndFullText}
           <button
             type="button"
@@ -3118,6 +3331,32 @@
         {#if fetchContentError}
           <p role="alert" class="w-full text-sm text-error-300">
             {fetchContentError}
+          </p>
+        {/if}
+        {#if mode === 'app' && crawlStatus === 'pending' && !fetchedContent && !fullTextConfirmed}
+          <div
+            role="status"
+            aria-live="polite"
+            class="flex w-full items-center gap-2 rounded-sm border px-3 py-2 text-xs"
+            style="color: var(--color-surface-200); border-color: color-mix(in oklch, var(--color-primary-400) 28%, transparent); background: color-mix(in oklch, var(--color-surface-800) 45%, transparent);"
+          >
+            <span
+              class="inline-block h-3.5 w-3.5 flex-none animate-spin rounded-full border-2 border-primary-400 border-t-transparent"
+              aria-hidden="true"
+            ></span>
+            <span>
+              Fetching full article text in the background — showing saved feed
+              summary for now.
+            </span>
+          </div>
+        {:else if mode === 'app' && crawlStatus === 'failed' && !fetchedContent && !fullTextConfirmed && !fetchContentError}
+          <p
+            role="status"
+            class="w-full rounded-sm border px-3 py-2 text-xs"
+            style="color: var(--color-warning-300, var(--color-surface-200)); border-color: color-mix(in oklch, var(--color-surface-100) 18%, transparent); background: color-mix(in oklch, var(--color-surface-800) 40%, transparent);"
+          >
+            Automatic full-text extraction couldn’t load the publisher page;
+            showing saved feed summary. You can try Retry full text above.
           </p>
         {/if}
         {#if mode === 'archive' && pageData.archiveFailed}
@@ -3140,7 +3379,7 @@
           aria-label="Open article image"
         >
           <img
-            src={article.image_url}
+            src={heroImageUrl}
             alt={articleImages[0]?.alt || `Illustration for ${article.title}`}
             class="h-64 w-full object-cover transition-transform duration-300 group-hover:scale-[1.01] md:h-80 cursor-zoom-in"
             decoding="async"

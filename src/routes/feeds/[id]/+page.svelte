@@ -53,10 +53,17 @@
     source_metadata?: string | null;
   };
 
+  type FeedHealthSummary = {
+    crawlFailureCount?: number;
+    crawlPendingCount?: number;
+    lastCrawlError?: string;
+  };
+
   let { data: pageData } = $props<{
     data: {
       articles: FeedArticle[];
       feed: FeedData;
+      health?: FeedHealthSummary | null;
       feedId: string;
       page: number;
       totalPages: number;
@@ -78,10 +85,12 @@
 
   let articles = $state<FeedArticle[]>([]);
   let feed = $state<FeedData>({ error_count: 0 });
+  let health = $state<FeedHealthSummary | null>(null);
   let showSettings = $state(false);
   let saving = $state(false);
   let deleting = $state(false);
   let clearing = $state(false);
+  let retryingCrawls = $state(false);
   let saveSuccess = $state(false);
 
   // Settings form state
@@ -226,6 +235,7 @@
       submittedDiscoveryUrl = '';
     }
     feed = incomingFeed;
+    health = pageData.health ?? null;
     const selectingNow = untrack(() => urlCandidates.length > 1);
     if (!selectingNow || feedSwitched) {
       title = String(incomingFeed.title ?? '');
@@ -257,6 +267,42 @@
       }
     } finally {
       syncing = false;
+    }
+  }
+
+  async function retryFailedCrawls() {
+    if (retryingCrawls) return;
+    retryingCrawls = true;
+    try {
+      const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ retryCrawls: true }),
+      });
+      const result = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(result?.error || 'Could not retry article crawls');
+      }
+      if (result?.health) {
+        health = result.health;
+      }
+      const count = Number(result?.retriedCrawls ?? 0);
+      addToast(
+        count > 0
+          ? `Queued ${count} full-text ${count === 1 ? 'crawl' : 'crawls'}`
+          : 'No failed crawls to retry',
+        'success',
+      );
+      await refreshAll();
+    } catch (error) {
+      addToast(
+        error instanceof Error
+          ? error.message
+          : 'Could not retry article crawls',
+        'error',
+      );
+    } finally {
+      retryingCrawls = false;
     }
   }
 
@@ -377,6 +423,9 @@
           useProxy = Boolean(data.feed.use_proxy);
           fetchFullText = Boolean(data.feed.fetch_full_text);
           cssSelector = String(data.feed.css_selector ?? '');
+        }
+        if (!unmounted && data.health !== undefined) {
+          health = data.health;
         }
       } else {
         const result = await res.json().catch(() => null);
@@ -532,11 +581,22 @@
             >
           {/if}
           {#if feed.fetch_full_text}
+            {@const crawlFailures = Number(health?.crawlFailureCount || 0)}
+            {@const crawlPending = Number(health?.crawlPendingCount || 0)}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-success-500) 14%, transparent); color: var(--color-success-300); border-radius: 2px;"
-              >Full Text</span
+              style={crawlFailures > 0
+                ? 'background: color-mix(in oklch, var(--color-warning-500) 16%, transparent); color: var(--color-warning-300); border-radius: 2px;'
+                : 'background: color-mix(in oklch, var(--color-success-500) 14%, transparent); color: var(--color-success-300); border-radius: 2px;'}
             >
+              {#if crawlFailures > 0}
+                Full Text · {crawlFailures} failed
+              {:else if crawlPending > 0}
+                Full Text · {crawlPending} queued
+              {:else}
+                Full Text
+              {/if}
+            </span>
           {/if}
           {#if pageData.showHiddenContent}
             <span
@@ -556,6 +616,33 @@
             : 'attempts'}
           {#if feed.last_error}<span class="block">{feed.last_error}</span>{/if}
         </p>
+      {/if}
+      {#if Number(health?.crawlFailureCount || 0) > 0}
+        <div
+          class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-sm border border-warning-500/25 bg-warning-500/10 px-3 py-2.5 text-sm"
+        >
+          <div class="min-w-0">
+            <p class="font-semibold text-warning-300">
+              {health?.crawlFailureCount} failed full-text {health?.crawlFailureCount ===
+              1
+                ? 'crawl'
+                : 'crawls'}
+            </p>
+            {#if health?.lastCrawlError}
+              <p class="mt-0.5 break-words text-xs text-surface-200">
+                {health.lastCrawlError}
+              </p>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="btn preset-tonal shrink-0 px-3 py-1.5 text-xs"
+            disabled={retryingCrawls}
+            onclick={() => void retryFailedCrawls()}
+          >
+            {retryingCrawls ? 'Retrying…' : 'Retry failed crawls'}
+          </button>
+        </div>
       {/if}
     {/snippet}
 

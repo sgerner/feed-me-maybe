@@ -1403,4 +1403,247 @@ describe('feed settings, refresh, and batch APIs', () => {
       scheduledAt: retryAt,
     });
   });
+
+  it('reconciles crawl jobs on PATCH /api/feeds/[id] when toggling fetch_full_text or updating css_selector', async () => {
+    const originalAiKey = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = 'test-ai-patch-crawl';
+    try {
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const { PATCH } = await import('./[id]/+server');
+      const db = getDb();
+      const now = Date.now();
+
+      db.prepare(
+        `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+         VALUES ('prov-patch-crawl', 'openai', 'gpt-4o-mini', 'enc-key', 'nonce-1', 1, ?, ?)`,
+      ).run(now, now);
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at)
+         VALUES ('feed-patch-crawl', 'https://example.com/patch.xml', 'Patch Crawl Feed', 1, 0, '', ?, ?)`,
+      ).run(now, now);
+
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at)
+         VALUES
+           ('art-stub-unread', 'feed-patch-crawl', 'https://example.com/s1', 'Unread Stub', 'Short teaser', '<p>Short teaser</p>', 'summary', 0, 0, ?, ?, ?),
+           ('art-saved-full', 'feed-patch-crawl', 'https://example.com/s2', 'Saved Full', 'Short', '<p>Saved full inline body preserved untouched.</p>', 'full', 0, 1, ?, ?, ?)`,
+      ).run(now, now, now, now, now, now);
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES ('ai-meta-saved', 'art-saved-full', 'Ready summary', 'ready', ?, ?)`,
+      ).run(now, now);
+
+      // 1) Enabling fetch_full_text backfills unread summary stub but skips saved full body
+      const enableRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          { fetch_full_text: true },
+          { id: 'feed-patch-crawl' },
+        ),
+      );
+      expect(enableRes.status).toBe(200);
+      expect(pollerMocks.wakePoller).toHaveBeenCalled();
+
+      const queuedAfterEnable = (
+        db
+          .prepare(
+            "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+          )
+          .all() as Array<{ payload: string }>
+      ).map((r) => JSON.parse(r.payload) as { articleId: string });
+      expect(queuedAfterEnable).toEqual([
+        expect.objectContaining({ articleId: 'art-stub-unread' }),
+      ]);
+
+      // Mark art-stub-unread as crawled with old selector '', then set css_selector -> forces re-crawl with force: true
+      db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+      db.prepare(
+        "UPDATE articles SET body_origin = 'crawled', content = ? WHERE id = 'art-stub-unread'",
+      ).run(
+        '<p>' +
+          'Initial crawled paragraph with substantive text ready for fallback AI scoring when full-text crawling is disabled. '.repeat(
+            2,
+          ) +
+          '</p>',
+      );
+      pollerMocks.wakePoller.mockClear();
+
+      const selectorRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          { css_selector: 'article.refined' },
+          { id: 'feed-patch-crawl' },
+        ),
+      );
+      expect(selectorRes.status).toBe(200);
+      const forcedPayloads = (
+        db
+          .prepare(
+            "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+          )
+          .all() as Array<{ payload: string }>
+      ).map(
+        (r) =>
+          JSON.parse(r.payload) as {
+            articleId: string;
+            force?: boolean;
+            cssSelector?: string;
+          },
+      );
+      expect(forcedPayloads).toEqual([
+        expect.objectContaining({
+          articleId: 'art-stub-unread',
+          force: true,
+          cssSelector: 'article.refined',
+        }),
+        expect.objectContaining({
+          articleId: 'art-saved-full',
+          force: true,
+          cssSelector: 'article.refined',
+        }),
+      ]);
+
+      // 3) Disabling fetch_full_text cancels queued crawl jobs and queues fallback AI processing for pending articles
+      const disableRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          { fetch_full_text: false },
+          { id: 'feed-patch-crawl' },
+        ),
+      );
+      expect(disableRes.status).toBe(200);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(1);
+    } finally {
+      if (originalAiKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = originalAiKey;
+    }
+  });
+
+  it('supports manual crawl retries via POST /api/feeds/[id]/refresh (retryCrawls) and POST /api/feeds/crawl-retry with batch cap and staggering', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: refreshFeedPost } = await import('./[id]/refresh/+server');
+    const { POST: globalCrawlRetryPost } =
+      await import('./crawl-retry/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    // Auth and input validation on /api/feeds/crawl-retry
+    const unauth = await globalCrawlRetryPost(
+      requestEvent('POST', {}, { sessionId: '' }),
+    );
+    expect(unauth.status).toBe(401);
+
+    const badLimit = await globalCrawlRetryPost(
+      requestEvent('POST', { limit: 0 }),
+    );
+    expect(badLimit.status).toBe(400);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES
+         ('feed-retry-a', 'https://example.com/a.xml', 'Feed A', 1, 1, ?, ?),
+         ('feed-retry-b', 'https://example.com/b.xml', 'Feed B', 1, 1, ?, ?)`,
+    ).run(now, now, now, now);
+
+    // Seed 1 failed crawl on feed-retry-a (with active future cooldown) and 28 failed crawls on feed-retry-b
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES ('art-retry-a1', 'feed-retry-a', 'https://example.com/a/1', 'A1', 'Stub', '<p>Stub</p>', 'summary', ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at, completed_at)
+       VALUES ('fail-a1', 'article_crawl', 'failed', ?, ?, 3, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-retry-a1', feedId: 'feed-retry-a' }),
+      JSON.stringify({
+        httpStatus: 503,
+        retryable: true,
+        cooldownUntil: now + 3_600_000,
+      }),
+      now - 1_000,
+      now - 500,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-retry-b', ?, ?, 'Stub', '<p>Stub</p>', 'summary', ?, ?, ?)`,
+    );
+    const insertFailedJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at, completed_at)
+       VALUES (?, 'article_crawl', 'failed', ?, '{}', 2, 2, ?, ?)`,
+    );
+    for (let i = 1; i <= 28; i += 1) {
+      const artId = `art-retry-b${i}`;
+      insertArt.run(
+        artId,
+        `https://example.com/b/${i}`,
+        `B${i}`,
+        now - i * 100,
+        now - i * 100,
+        now - i * 100,
+      );
+      insertFailedJob.run(
+        `fail-b${i}`,
+        JSON.stringify({ articleId: artId, feedId: 'feed-retry-b' }),
+        now - i * 100,
+        now - i * 50,
+      );
+    }
+
+    // Per-feed retryCrawls bypasses cooldown for feed-retry-a without touching feed-retry-b
+    const perFeedRes = await refreshFeedPost(
+      requestEvent('POST', { retryCrawls: true }, { id: 'feed-retry-a' }),
+    );
+    expect(perFeedRes.status).toBe(202);
+    await expect(perFeedRes.json()).resolves.toMatchObject({
+      success: true,
+      queued: true,
+      retriedCrawls: 1,
+    });
+
+    db.prepare("DELETE FROM jobs WHERE status = 'queued'").run();
+
+    // Global crawl-retry caps batch at 25 and staggers scheduled_at by 1_500ms
+    const globalRes = await globalCrawlRetryPost(
+      requestEvent('POST', { limit: 100 }),
+    );
+    expect(globalRes.status).toBe(200);
+    await expect(globalRes.json()).resolves.toEqual({
+      success: true,
+      queued: 25,
+      limit: 25,
+    });
+
+    const scheduledRows = db
+      .prepare(
+        "SELECT scheduled_at FROM jobs WHERE type = 'article_crawl' AND status = 'queued' ORDER BY scheduled_at ASC",
+      )
+      .all() as Array<{ scheduled_at: number }>;
+    expect(scheduledRows).toHaveLength(25);
+    expect(
+      scheduledRows[2]!.scheduled_at - scheduledRows[0]!.scheduled_at,
+    ).toBe(0);
+    expect(
+      scheduledRows[3]!.scheduled_at - scheduledRows[0]!.scheduled_at,
+    ).toBe(2_000);
+    expect(
+      scheduledRows[24]!.scheduled_at - scheduledRows[0]!.scheduled_at,
+    ).toBe(8 * 2_000);
+  });
 });

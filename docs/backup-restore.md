@@ -235,16 +235,19 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
   }
   const plain = (value) =>
     String(value ?? '')
-      .replace(/&(amp|apos|gt|lt|nbsp|quot|#160|#xa0|#60|#x3c|#62|#x3e);/gi, (m) => {
-        const lower = m.toLowerCase();
-        if (lower === '&lt;' || lower === '&#60;' || lower === '&#x3c;') return '<';
-        if (lower === '&gt;' || lower === '&#62;' || lower === '&#x3e;') return '>';
-        return ' ';
-      })
       .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
       .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
       .replace(/<!--[\s\S]*?-->/g, ' ')
       .replace(/<\/?[a-z!][^>]*>/gi, ' ')
+      .replace(/&(amp|apos|gt|lt|nbsp|quot|#160|#xa0|#60|#x3c|#62|#x3e);/gi, (m) => {
+        const lower = m.toLowerCase();
+        if (lower === '&lt;' || lower === '&#60;' || lower === '&#x3c;') return '<';
+        if (lower === '&gt;' || lower === '&#62;' || lower === '&#x3e;') return '>';
+        if (lower === '&amp;') return '&';
+        if (lower === '&quot;') return '\"';
+        if (lower === '&apos;') return \"'\";
+        return ' ';
+      })
       .replace(/\s+/g, ' ')
       .trim();
   const db = new Database(dbPath, { readonly: true });
@@ -339,5 +342,7 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
 
 The poller retains 30 days of app errors, finished feed fetch logs, and
 finished feed and article-enrichment jobs. Each feed keeps its latest
-fetch log and latest successful fetch for diagnostics. Reader history,
+fetch log and latest successful fetch for diagnostics, and each unread
+summary-only article keeps its latest completed full-text crawl marker so
+30-day cleanup does not trigger duplicate re-crawls. Reader history,
 active jobs, and ranking jobs are excluded from this cleanup.

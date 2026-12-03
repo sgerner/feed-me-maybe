@@ -1,16 +1,41 @@
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
 import {
+  MIN_CSS_SELECTOR_TEXT_LENGTH,
+  MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+  MIN_FORCED_CSS_SELECTOR_TEXT_LENGTH,
+} from '../constants/article-extraction';
+import {
   formatContent,
   sanitizeHtml as sanitizeContent,
+  stripHtmlToText,
 } from '../utils/format';
+import { readRetryAt } from './feed/fetcher';
 import {
   BROWSER_USER_AGENT,
   MAX_HTML_RESPONSE_BYTES,
+  SafeFetchError,
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
 } from './network';
+import {
+  PublisherFetchError,
+  capturePublisherFetchFailure,
+  isRetryablePublisherHttpStatus,
+  recordPublisherFailure,
+  type PublisherFetchFailure,
+} from './publisher-fetch-context';
+
+export {
+  MIN_CSS_SELECTOR_TEXT_LENGTH,
+  MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+  MIN_FORCED_CSS_SELECTOR_TEXT_LENGTH,
+  PublisherFetchError,
+  capturePublisherFetchFailure,
+  isRetryablePublisherHttpStatus,
+  type PublisherFetchFailure,
+};
 
 const ARCHIVE_MIRRORS = [
   'https://archive.is',
@@ -38,6 +63,114 @@ export type ArchivedArticle = {
   imageUrl?: string;
 };
 
+function getErrorCode(value: unknown): string {
+  if (!value || typeof value !== 'object') return '';
+  const code = (value as { code?: unknown }).code;
+  return typeof code === 'string' ? code : '';
+}
+
+function isTimeoutOrAbortError(candidates: unknown[]): boolean {
+  for (const item of candidates) {
+    const name = item instanceof Error ? item.name : '';
+    if (name === 'TimeoutError' || name === 'AbortError') return true;
+    const code = getErrorCode(item).toUpperCase();
+    if (
+      code === 'ETIMEDOUT' ||
+      code === 'ESOCKETTIMEDOUT' ||
+      code === 'UND_ERR_CONNECT_TIMEOUT' ||
+      code === 'UND_ERR_HEADERS_TIMEOUT' ||
+      code === 'UND_ERR_BODY_TIMEOUT'
+    ) {
+      return true;
+    }
+    const msg = item instanceof Error ? item.message : String(item);
+    if (/\b(?:timed?\s*out|timeout|aborted)\b/i.test(msg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function classifyPublisherFetchException(
+  error: unknown,
+): PublisherFetchFailure {
+  const chain: unknown[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (
+    current !== undefined &&
+    current !== null &&
+    !seen.has(current) &&
+    chain.length < 8
+  ) {
+    seen.add(current);
+    chain.push(current);
+    current = current instanceof Error ? current.cause : undefined;
+  }
+
+  const safeFetchErr = chain.find(
+    (item): item is SafeFetchError => item instanceof SafeFetchError,
+  );
+  if (safeFetchErr) {
+    if (safeFetchErr.code === 'dns_failure') {
+      return {
+        error: safeFetchErr.message || 'Unable to resolve remote host',
+        retryable: true,
+        permanent: false,
+        reason: 'dns_failure',
+      };
+    }
+    const ssrfBlocked =
+      safeFetchErr.code === 'private_network' ||
+      safeFetchErr.code === 'invalid_url' ||
+      safeFetchErr.code === 'unsafe_redirect';
+    return {
+      error: safeFetchErr.message || 'Blocked publisher fetch',
+      retryable: false,
+      permanent: true,
+      ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+      reason: 'blocked_fetch',
+    };
+  }
+
+  if (isTimeoutOrAbortError(chain)) {
+    return {
+      error:
+        error instanceof Error && error.message
+          ? error.message
+          : 'Publisher request timed out',
+      retryable: true,
+      permanent: false,
+      reason: 'timeout',
+    };
+  }
+
+  for (const item of chain) {
+    const code = getErrorCode(item).toUpperCase();
+    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'EAI_FAIL') {
+      return {
+        error:
+          error instanceof Error && error.message
+            ? error.message
+            : 'Unable to resolve remote host',
+        retryable: true,
+        permanent: false,
+        reason: 'dns_failure',
+      };
+    }
+  }
+
+  return {
+    error:
+      error instanceof Error && error.message
+        ? error.message
+        : 'Publisher network request failed',
+    retryable: true,
+    permanent: false,
+    reason: 'network_error',
+  };
+}
+
 function buildHeaders(): HeadersInit {
   return {
     'User-Agent': BROWSER_USER_AGENT,
@@ -63,8 +196,17 @@ async function fetchPage(
   timeoutMs = 15000,
   proxyBaseUrl?: string,
   deadline?: AbortSignal,
+  recordDiagnostics = false,
 ): Promise<{ url: string; html: string } | null> {
   if (deadline?.aborted) {
+    if (recordDiagnostics) {
+      recordPublisherFailure({
+        error: 'Publisher request timed out',
+        retryable: true,
+        permanent: false,
+        reason: 'timeout',
+      });
+    }
     return null;
   }
   try {
@@ -83,12 +225,29 @@ async function fetchPage(
       },
     );
     if (!response.ok) {
+      if (recordDiagnostics) {
+        const retryable = isRetryablePublisherHttpStatus(response.status);
+        const retryAt = retryable
+          ? readRetryAt(response.headers.get('retry-after'))
+          : undefined;
+        recordPublisherFailure({
+          error: `Publisher returned HTTP ${response.status}`,
+          retryable,
+          permanent: !retryable,
+          httpStatus: response.status,
+          ...(retryAt !== undefined ? { retryAt } : {}),
+          reason: 'http_error',
+        });
+      }
       await response.body?.cancel();
       return null;
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
     return { url: finalUrl, html };
-  } catch {
+  } catch (error) {
+    if (recordDiagnostics) {
+      recordPublisherFailure(classifyPublisherFetchException(error));
+    }
     return null;
   }
 }
@@ -1295,12 +1454,88 @@ function filterTopLevelMatches<T extends { parentNode: unknown }>(
   });
 }
 
+const INLINE_HIDDEN_STYLE_RE =
+  /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)(?:\s*!important)?\s*(?:;|$)/i;
+
+const PRUNED_SELECTOR_TAGS = new Set([
+  'button',
+  'form',
+  'label',
+  'nav',
+  'select',
+]);
+
+type SelectorDomElement = {
+  tagName?: string;
+  parentNode: unknown;
+  outerHTML?: string;
+  innerHTML?: string;
+  hasAttribute?: (name: string) => boolean;
+  getAttribute?: (name: string) => string | null;
+  cloneNode?: (deep?: boolean) => SelectorDomElement;
+  querySelectorAll?: (selector: string) => ArrayLike<
+    SelectorDomElement & {
+      remove?: () => void;
+    }
+  >;
+};
+
+function isHiddenOrClosedElement(node: SelectorDomElement): boolean {
+  if (node.hasAttribute?.('hidden')) return true;
+  const ariaHidden = node.getAttribute?.('aria-hidden');
+  if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') return true;
+  const style = node.getAttribute?.('style');
+  if (style && INLINE_HIDDEN_STYLE_RE.test(style)) return true;
+  const tag = (node.tagName || '').toLowerCase();
+  if (tag === 'dialog' && !node.hasAttribute?.('open')) return true;
+  return false;
+}
+
+function isPrunedSelectorElement(node: SelectorDomElement): boolean {
+  if (isHiddenOrClosedElement(node)) return true;
+  const tag = (node.tagName || '').toLowerCase();
+  if (PRUNED_SELECTOR_TAGS.has(tag)) return true;
+  const role = node.getAttribute?.('role');
+  if (role && role.trim().toLowerCase() === 'navigation') return true;
+  return false;
+}
+
+function hasHiddenOrClosedAncestor(node: SelectorDomElement): boolean {
+  let current = node.parentNode as SelectorDomElement | null;
+  while (current && typeof current === 'object') {
+    if (isHiddenOrClosedElement(current)) return true;
+    current = (current.parentNode as SelectorDomElement | null) ?? null;
+  }
+  return false;
+}
+
+function serializePrunedSelectorElement(element: SelectorDomElement): string {
+  if (isPrunedSelectorElement(element) || hasHiddenOrClosedAncestor(element)) {
+    return '';
+  }
+  const clone = element.cloneNode ? element.cloneNode(true) : element;
+  if (clone.querySelectorAll) {
+    const candidates = Array.from(
+      clone.querySelectorAll(
+        '[hidden], [aria-hidden], [style], dialog, nav, [role], button, select, label, form',
+      ),
+    );
+    for (const candidate of candidates) {
+      if (isPrunedSelectorElement(candidate)) {
+        candidate.remove?.();
+      }
+    }
+  }
+  return clone.outerHTML || clone.innerHTML || '';
+}
+
 function extractFromDocumentWithCssSelector(
   document: ParsedDocument,
   pageUrl: string,
   cssSelector: string,
   resolveTitle: () => string,
-): { title: string; content: string } | null {
+  options?: { force?: boolean },
+): { title: string; content: string; selectorMatched: true } | null {
   const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
     return null;
@@ -1309,14 +1544,14 @@ function extractFromDocumentWithCssSelector(
   try {
     const matches = Array.from(
       document.querySelectorAll(validation.normalized),
-    );
+    ) as unknown as SelectorDomElement[];
     if (matches.length === 0) {
       return null;
     }
 
     const topLevelMatches = filterTopLevelMatches(matches);
     const combinedHtml = topLevelMatches
-      .map((element) => element.outerHTML || element.innerHTML || '')
+      .map((element) => serializePrunedSelectorElement(element))
       .filter(Boolean)
       .join('\n');
     if (!combinedHtml.trim()) {
@@ -1324,13 +1559,22 @@ function extractFromDocumentWithCssSelector(
     }
 
     const content = normalizeContent(combinedHtml, pageUrl);
-    if (!content.trim() || isGarbageContent(content)) {
+    const minLength = options?.force
+      ? MIN_FORCED_CSS_SELECTOR_TEXT_LENGTH
+      : MIN_CSS_SELECTOR_TEXT_LENGTH;
+    if (
+      !content.trim() ||
+      stripHtmlToText(content).length < minLength ||
+      isCloudflareChallenge(content) ||
+      isGarbageContent(content)
+    ) {
       return null;
     }
 
     return {
       title: resolveTitle(),
       content,
+      selectorMatched: true,
     };
   } catch {
     return null;
@@ -1341,7 +1585,8 @@ export function extractWithCssSelector(
   html: string,
   pageUrl: string,
   cssSelector: string,
-): { title: string; content: string } | null {
+  options?: { force?: boolean },
+): { title: string; content: string; selectorMatched: true } | null {
   const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
     return null;
@@ -1354,6 +1599,7 @@ export function extractWithCssSelector(
       pageUrl,
       validation.normalized,
       () => extractTitleFromHtml(html, ''),
+      options,
     );
   } catch {
     return null;
@@ -1395,14 +1641,35 @@ export async function fetchPublisherArticle(
   url: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
-) {
-  const page = await fetchPage(url, 12000, proxyBaseUrl);
-  if (!page || isCloudflareChallenge(page.html)) return null;
+  options?: { force?: boolean },
+): Promise<{
+  title: string;
+  content: string;
+  imageUrl?: string;
+  selectorMatched?: boolean;
+} | null> {
+  const page = await fetchPage(url, 12000, proxyBaseUrl, undefined, true);
+  if (!page) return null;
+  if (isCloudflareChallenge(page.html)) {
+    recordPublisherFailure({
+      error: 'Publisher returned a bot challenge page',
+      retryable: false,
+      permanent: true,
+      reason: 'challenge',
+    });
+    return null;
+  }
 
   let document: ParsedDocument;
   try {
     ({ document } = parseHTML(page.html));
   } catch {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+      reason: 'empty_extraction',
+    });
     return null;
   }
 
@@ -1416,6 +1683,7 @@ export async function fetchPublisherArticle(
         page.url,
         trimmedSelector,
         () => extractTitleFromLower(cleanedHtml, lowerHtml, ''),
+        options,
       )
     : null;
   if (selectorParsed) {
@@ -1431,10 +1699,31 @@ export async function fetchPublisherArticle(
     !readabilityParsed.content.trim() ||
     isGarbageContent(readabilityParsed.content)
   ) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+      reason: 'empty_extraction',
+    });
     return null;
   }
 
-  return { ...readabilityParsed, imageUrl };
+  return { ...readabilityParsed, imageUrl, selectorMatched: false };
+}
+
+export async function fetchPublisherArticleDetailed(
+  url: string,
+  proxyBaseUrl?: string,
+  cssSelector?: string | null,
+  options?: { force?: boolean },
+): Promise<{
+  article: Awaited<ReturnType<typeof fetchPublisherArticle>>;
+  failure: PublisherFetchFailure | null;
+}> {
+  const { value, failure } = await capturePublisherFetchFailure(() =>
+    fetchPublisherArticle(url, proxyBaseUrl, cssSelector, options),
+  );
+  return { article: value, failure };
 }
 
 function extractWithFallback(

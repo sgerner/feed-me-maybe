@@ -122,6 +122,153 @@ export const load: PageServerLoad = async ({ locals }) => {
     last_error: string;
     error_count: number;
   }>;
+  const crawlJobGroups = db
+    .prepare(
+      `
+      SELECT status, COUNT(*) AS count FROM jobs
+      WHERE type = 'article_crawl' GROUP BY status
+    `,
+    )
+    .all() as Array<{ status: string; count: number }>;
+  const crawlCounts = {
+    queued: 0,
+    processing: 0,
+    completed: 0,
+    failed: 0,
+  };
+  for (const group of crawlJobGroups) {
+    if (
+      group.status === 'queued' ||
+      group.status === 'processing' ||
+      group.status === 'completed' ||
+      group.status === 'failed'
+    ) {
+      crawlCounts[group.status] = Number(group.count || 0);
+    }
+  }
+  const retryableCrawlRow = db
+    .prepare(
+      `
+      SELECT COUNT(DISTINCT a.id) AS retryable_count
+      FROM jobs j
+      JOIN articles a ON a.id = CASE
+        WHEN json_valid(j.payload) = 1
+        THEN json_extract(j.payload, '$.articleId')
+      END
+      JOIN feeds f ON f.id = a.feed_id
+      WHERE j.type = 'article_crawl'
+        AND j.status = 'failed'
+        AND f.enabled = 1
+        AND f.fetch_full_text = 1
+        AND a.cleared_at IS NULL
+        AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+        AND COALESCE(a.rejected, 0) = 0
+        AND COALESCE(a.thumbs_down, 0) = 0
+        AND NOT EXISTS (
+          SELECT 1 FROM jobs active
+          WHERE active.type = 'article_crawl'
+            AND active.status IN ('queued', 'processing')
+            AND CASE WHEN json_valid(active.payload) = 1
+                     THEN json_extract(active.payload, '$.articleId') END = a.id
+        )
+    `,
+    )
+    .get() as { retryable_count?: number } | undefined;
+  const retryableFailedCount =
+    typeof retryableCrawlRow?.retryable_count === 'number'
+      ? retryableCrawlRow.retryable_count
+      : crawlCounts.failed;
+  const rawCrawlFailures = db
+    .prepare(
+      `
+      SELECT j.id,
+             j.status,
+             j.attempts,
+             j.max_attempts,
+             j.scheduled_at,
+             j.completed_at,
+             j.created_at,
+             j.error_message,
+             j.payload,
+             j.result,
+             a.id AS article_id,
+             a.title AS article_title,
+             COALESCE(
+               a.feed_id,
+               CASE WHEN json_valid(j.payload) = 1 THEN json_extract(j.payload, '$.feedId') END
+             ) AS feed_id,
+             f.title AS feed_title
+      FROM jobs j
+      LEFT JOIN articles a ON a.id = CASE
+        WHEN json_valid(j.payload) = 1
+        THEN json_extract(j.payload, '$.articleId')
+      END
+      LEFT JOIN feeds f ON f.id = COALESCE(
+        a.feed_id,
+        CASE WHEN json_valid(j.payload) = 1 THEN json_extract(j.payload, '$.feedId') END
+      )
+      WHERE j.type = 'article_crawl'
+        AND (
+          j.status = 'failed'
+          OR (j.status = 'queued' AND j.attempts > 0 AND COALESCE(j.error_message, '') != '')
+        )
+      ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.id DESC
+      LIMIT 10
+    `,
+    )
+    .all() as Array<{
+    id: string;
+    status: string;
+    attempts: number;
+    max_attempts: number;
+    scheduled_at: number | null;
+    completed_at: number | null;
+    created_at: number;
+    error_message: string | null;
+    payload?: string | null;
+    result?: string | null;
+    article_id?: string | null;
+    article_title?: string | null;
+    feed_id?: string | null;
+    feed_title?: string | null;
+  }>;
+  const crawl = {
+    jobs: crawlJobGroups,
+    counts: crawlCounts,
+    retryableFailedCount,
+    recentFailures: rawCrawlFailures.map((row) => {
+      const payload = parseDetails(row.payload);
+      const resultObj = parseDetails(row.result);
+      const articleId =
+        row.article_id ||
+        (typeof payload.articleId === 'string' ? payload.articleId : '');
+      const feedId =
+        row.feed_id ||
+        (typeof payload.feedId === 'string' ? payload.feedId : '');
+      return {
+        id: row.id,
+        status: row.status,
+        articleId,
+        articleTitle: row.article_title || '',
+        feedId,
+        feedTitle: row.feed_title || '',
+        attempts: Number(row.attempts || 0),
+        maxAttempts: Number(row.max_attempts || 0),
+        errorMessage: row.error_message || '',
+        httpStatus:
+          typeof resultObj.httpStatus === 'number'
+            ? resultObj.httpStatus
+            : null,
+        retryable: resultObj.retryable === true,
+        cooldownUntil:
+          typeof resultObj.cooldownUntil === 'number'
+            ? resultObj.cooldownUntil
+            : null,
+        scheduledAt: row.scheduled_at ?? null,
+        failedAt: row.completed_at ?? row.created_at,
+      };
+    }),
+  };
   const recentJobs = db
     .prepare(
       `SELECT id, feed_id, status, articles_found, articles_new,
@@ -152,6 +299,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     recentJobs,
     recentErrors,
     jev,
+    crawl,
     failingFeeds,
   };
 };

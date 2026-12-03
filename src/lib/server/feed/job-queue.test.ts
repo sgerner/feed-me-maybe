@@ -3180,10 +3180,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // The lookup index (14), Reddit comments (15), and FTS rebuild (138) migrations coexist.
+    // The lookup index (14), Reddit comments (15), body_origin provenance (16), and FTS rebuild (17) migrations coexist.
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(138);
+    ).toBe(17);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(
@@ -3701,5 +3701,257 @@ describe('feed job queue', () => {
       attempts: 4,
     });
     expect(enqueueJevBackfill({ now: now + 7_000, limit: 10 })).toBe(0);
+  });
+
+  it('enforces unified crawl retry policy, ordered crawl->AI->Jev execution, and 30-day durable crawl marker retention', async () => {
+    const originalJevKey = process.env.JEV_API_KEY;
+    const originalAiKey = process.env.OPENAI_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-unified-crawl';
+    process.env.OPENAI_API_KEY = 'test-ai-unified-crawl';
+
+    const archiveMod = await import('#lib/server/archive.ts');
+    const aiProcessorMod = await import('#lib/server/ai/processor.ts');
+    const jevMod = await import('#lib/server/ai/jev.ts');
+    const { markArticleForRankingRefresh } =
+      await import('#lib/server/ranking-freshness.ts');
+    const fetchSpy = vi.spyOn(archiveMod, 'fetchPublisherArticle');
+    const aiSpy = vi.spyOn(aiProcessorMod, 'processArticle');
+    const jevSpy = vi.spyOn(jevMod, 'processJevArticle');
+
+    try {
+      const { enqueueArticleCrawl, getJob, runDueJobs } =
+        await import('./job-queue');
+      const { pruneOperationalHistory } =
+        await import('#lib/server/logging.ts');
+      const { commitFetchedFeedResult } = await import('./ingester');
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const db = getDb();
+      const baseNow = Date.now();
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, error_count, last_fetch_status, created_at, updated_at)
+         VALUES ('feed-unified-crawl', 'https://unified.example/rss', 'Unified Feed', 1, 1, 0, 'success', ?, ?)`,
+      ).run(baseNow, baseNow);
+
+      commitFetchedFeedResult({
+        feedId: 'feed-unified-crawl',
+        startedAt: baseNow,
+        fetchResult: {
+          success: true,
+          items: [
+            {
+              guid: 'u-429',
+              url: 'https://unified.example/429',
+              title: 'Rate Limited Story',
+              summary: 'Short teaser 429',
+              bodyOrigin: 'summary',
+              categories: [],
+            },
+            {
+              guid: 'u-404',
+              url: 'https://unified.example/404',
+              title: 'Missing Story',
+              summary: 'Short teaser 404',
+              bodyOrigin: 'summary',
+              categories: [],
+            },
+          ],
+        },
+      });
+
+      const art429 = db
+        .prepare("SELECT id FROM articles WHERE guid = 'u-429'")
+        .pluck()
+        .get() as string;
+      const art404 = db
+        .prepare("SELECT id FROM articles WHERE guid = 'u-404'")
+        .pluck()
+        .get() as string;
+
+      // Initially only article_crawl jobs are queued; AI and Jev wait for crawl completion
+      expect(
+        db
+          .prepare(
+            "SELECT type, COUNT(*) AS c FROM jobs WHERE status = 'queued' GROUP BY type",
+          )
+          .all(),
+      ).toEqual([{ type: 'article_crawl', c: 2 }]);
+
+      const callOrder: string[] = [];
+      const retryDeadline = baseNow + 120_000;
+      fetchSpy.mockImplementation(async (url: string) => {
+        callOrder.push(`crawl:${url}`);
+        if (url.endsWith('/429')) {
+          throw new archiveMod.PublisherFetchError('HTTP error 429', {
+            retryable: true,
+            httpStatus: 429,
+            retryAt: retryDeadline,
+          });
+        }
+        return null; // Permanent 404 / unextractable
+      });
+      aiSpy.mockImplementation(async (articleId: string) => {
+        callOrder.push(`ai:${articleId}`);
+        markArticleForRankingRefresh(articleId);
+      });
+      jevSpy.mockImplementation(async (articleId: string) => {
+        callOrder.push(`jev:${articleId}`);
+        db.prepare(
+          'UPDATE articles SET jev_score = 0.85, jev_processed_at = ? WHERE id = ?',
+        ).run(baseNow + 200_000, articleId);
+        db.prepare(
+          'DELETE FROM ranking_refresh_queue WHERE article_id = ?',
+        ).run(articleId);
+      });
+
+      // Run initial crawl attempts:
+      // - u-429 requeues with Retry-After deadline and max_attempts bumped to 3 without touching feeds.error_count
+      // - u-404 fails immediately on attempt 1 and still unblocks downstream AI -> Jev on the summary fallback
+      await runDueJobs({ now: baseNow + 2_000, maxJobs: 10 });
+
+      const job429Row = db
+        .prepare(
+          "SELECT id FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .pluck()
+        .get(art429) as string;
+      const job404Row = db
+        .prepare(
+          "SELECT id FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .pluck()
+        .get(art404) as string;
+
+      expect(getJob(job429Row)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        maxAttempts: 3,
+        scheduledAt: retryDeadline,
+        result: expect.objectContaining({
+          httpStatus: 429,
+          retryable: true,
+          retryAt: retryDeadline,
+        }),
+      });
+      expect(getJob(job404Row)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT error_count, last_fetch_status FROM feeds WHERE id = 'feed-unified-crawl'",
+          )
+          .get(),
+      ).toEqual({ error_count: 0, last_fetch_status: 'success' });
+
+      // Drain downstream AI -> Jev for failed u-404 while u-429 is still waiting for Retry-After
+      await runDueJobs({ now: baseNow + 5_000, maxJobs: 10 });
+      expect(callOrder.filter((s) => s.endsWith(art404))).toEqual([
+        `ai:${art404}`,
+        `jev:${art404}`,
+      ]);
+      expect(callOrder.filter((s) => s.endsWith(art429))).toEqual([]);
+
+      // Now Retry-After elapses and u-429 succeeds with full publisher text -> AI -> Jev run in strict order
+      const extractedHtml =
+        '<p>' +
+        'Full publisher body extracted after Retry-After window elapsed. '.repeat(
+          15,
+        ) +
+        '</p>';
+      fetchSpy.mockImplementationOnce(async (url: string) => {
+        callOrder.push(`crawl:${url}`);
+        return {
+          title: 'Rate Limited Story',
+          content: extractedHtml,
+        };
+      });
+
+      await runDueJobs({ now: retryDeadline + 1_000, maxJobs: 10 });
+      await runDueJobs({ now: retryDeadline + 3_000, maxJobs: 10 });
+
+      expect(callOrder.slice(-3)).toEqual([
+        'crawl:https://unified.example/429',
+        `ai:${art429}`,
+        `jev:${art429}`,
+      ]);
+      expect(
+        db
+          .prepare('SELECT body_origin FROM articles WHERE id = ?')
+          .pluck()
+          .get(art429),
+      ).toBe('crawled');
+
+      // Verify 30-day pruneOperationalHistory:
+      // 1) Backfills legacy body_origin='crawled' from upgraded crawl jobs and prevents re-crawl via body_origin
+      // 2) Retains the single newest completed crawl marker for unchanged summary stubs while pruning older duplicates
+      const fortyDaysAgo = retryDeadline - 40 * 24 * 60 * 60 * 1_000;
+      const thirtyFiveDaysAgo = retryDeadline - 35 * 24 * 60 * 60 * 1_000;
+      db.prepare(
+        "UPDATE articles SET body_origin = 'summary' WHERE id = ?",
+      ).run(art429);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, body_origin, read, fetched_at, created_at, updated_at)
+         VALUES ('art-unchanged-35d', 'feed-unified-crawl', 'u-unchanged', 'https://unified.example/unchanged', 'Unchanged Teaser', 'Short teaser', '<p>Short teaser</p>', 'summary', 0, ?, ?, ?)`,
+      ).run(fortyDaysAgo, fortyDaysAgo, fortyDaysAgo);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, created_at, completed_at)
+         VALUES
+           ('older-unchanged-crawl', 'article_crawl', 'completed', ?, ?, ?, ?),
+           ('newest-unchanged-crawl', 'article_crawl', 'completed', ?, ?, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'art-unchanged-35d',
+          feedId: 'feed-unified-crawl',
+          cssSelector: '',
+          useProxy: false,
+        }),
+        JSON.stringify({ status: 'unchanged', upgraded: false }),
+        fortyDaysAgo,
+        fortyDaysAgo,
+        JSON.stringify({
+          articleId: 'art-unchanged-35d',
+          feedId: 'feed-unified-crawl',
+          cssSelector: '',
+          useProxy: false,
+        }),
+        JSON.stringify({ status: 'unchanged', upgraded: false }),
+        thirtyFiveDaysAgo,
+        thirtyFiveDaysAgo,
+      );
+      db.prepare(
+        'UPDATE jobs SET created_at = ?, completed_at = ? WHERE id = ?',
+      ).run(thirtyFiveDaysAgo, thirtyFiveDaysAgo, job429Row);
+
+      pruneOperationalHistory(retryDeadline + 10_000);
+
+      expect(
+        db
+          .prepare('SELECT body_origin FROM articles WHERE id = ?')
+          .pluck()
+          .get(art429),
+      ).toBe('crawled');
+      expect(getJob('older-unchanged-crawl')).toBeNull();
+      expect(getJob('newest-unchanged-crawl')?.status).toBe('completed');
+
+      // Both upgraded (via body_origin='crawled') and unchanged (via retained marker) avoid duplicate re-crawl after 35 days
+      expect(
+        enqueueArticleCrawl(art429, { now: retryDeadline + 20_000 }),
+      ).toBeNull();
+      expect(
+        enqueueArticleCrawl('art-unchanged-35d', {
+          now: retryDeadline + 20_000,
+        }),
+      ).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+      aiSpy.mockRestore();
+      jevSpy.mockRestore();
+      if (originalJevKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = originalJevKey;
+      if (originalAiKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = originalAiKey;
+    }
   });
 });

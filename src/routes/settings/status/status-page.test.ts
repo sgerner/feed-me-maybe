@@ -199,4 +199,108 @@ describe('settings status page load', () => {
       oldestQueuedJobAt: 42_000,
     });
   });
+
+  it('surfaces full-text crawl counts, retryableFailedCount, recentFailures, and renders Retry failed crawls in SSR', async () => {
+    const { render } = await import('svelte/server');
+    const StatusPage = (await import('./+page.svelte')).default;
+    const now = Date.now();
+    const cooldownUntil = now + 300_000;
+
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => ({
+        get: vi.fn(() => {
+          if (sql.includes('retryable_count')) {
+            return { retryable_count: 2 };
+          }
+          if (sql.includes('FROM feeds')) return { c: 3 };
+          if (sql.includes('COUNT(jev_score)')) {
+            return { total: 5, scored: 5, missing: 0 };
+          }
+          if (sql.includes('FROM articles')) return { c: 5 };
+          if (sql.includes('MIN(created_at)')) return { oldest: null };
+          if (sql.includes("status = 'queued'")) return { c: 1 };
+          return undefined;
+        }),
+        all: vi.fn(() => {
+          if (
+            sql.includes("WHERE type = 'article_crawl'") &&
+            sql.includes('GROUP BY status')
+          ) {
+            return [
+              { status: 'queued', count: 1 },
+              { status: 'completed', count: 4 },
+              { status: 'failed', count: 2 },
+            ];
+          }
+          if (sql.includes("WHERE j.type = 'article_crawl'")) {
+            return [
+              {
+                id: 'crawl-fail-1',
+                status: 'failed',
+                attempts: 3,
+                max_attempts: 3,
+                scheduled_at: null,
+                completed_at: now - 10_000,
+                created_at: now - 40_000,
+                error_message: 'HTTP error 429',
+                payload: JSON.stringify({
+                  articleId: 'art-fail-1',
+                  feedId: 'feed-1',
+                }),
+                result: JSON.stringify({
+                  httpStatus: 429,
+                  retryable: true,
+                  cooldownUntil,
+                }),
+                article_id: 'art-fail-1',
+                article_title: 'Rate Limited Publisher Story',
+                feed_id: 'feed-1',
+                feed_title: 'Systems Weekly',
+              },
+            ];
+          }
+          return [];
+        }),
+      })),
+    });
+    mockIsJevConfigured.mockReturnValue(false);
+    mockIsRankingProviderConfigured.mockReturnValue(false);
+    mockIsSubqConfigured.mockReturnValue(false);
+    mockGetRankingProvider.mockReturnValue('jev');
+
+    const data = await load(eventWithSession('user-session'));
+    expect(data).toMatchObject({
+      crawl: {
+        counts: {
+          queued: 1,
+          processing: 0,
+          completed: 4,
+          failed: 2,
+        },
+        retryableFailedCount: 2,
+        recentFailures: [
+          expect.objectContaining({
+            id: 'crawl-fail-1',
+            status: 'failed',
+            articleId: 'art-fail-1',
+            articleTitle: 'Rate Limited Publisher Story',
+            feedId: 'feed-1',
+            feedTitle: 'Systems Weekly',
+            httpStatus: 429,
+            retryable: true,
+            cooldownUntil,
+            errorMessage: 'HTTP error 429',
+          }),
+        ],
+      },
+    });
+
+    const rendered = render(StatusPage, {
+      props: { data: data as never },
+    });
+    expect(rendered.body).toContain('Full-Text Crawling');
+    expect(rendered.body).toContain('Retry failed crawls');
+    expect(rendered.body).toContain('Rate Limited Publisher Story');
+    expect(rendered.body).toContain('Systems Weekly');
+  });
 });

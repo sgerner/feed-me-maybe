@@ -568,6 +568,18 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
       ? permalink
       : undefined;
 
+  const resolvedExternalUrl =
+    candidateExternalUrl &&
+    !areEquivalentRedditTargetUrls(candidateExternalUrl, permalink)
+      ? candidateExternalUrl
+      : undefined;
+  const bodyOrigin =
+    cleanContent && !resolvedExternalUrl
+      ? 'full'
+      : cleanContent || summary
+        ? 'summary'
+        : 'empty';
+
   return {
     guid: resolveRedditFullname(post, normalizedKind, isComment),
     url: permalink,
@@ -575,12 +587,9 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
     author: hasValidAuthor ? `u/${rawAuthor}` : undefined,
     summary,
     content: cleanContent,
+    bodyOrigin,
     imageUrl: extractBestRedditImage(post),
-    externalUrl:
-      candidateExternalUrl &&
-      !areEquivalentRedditTargetUrls(candidateExternalUrl, permalink)
-        ? candidateExternalUrl
-        : undefined,
+    externalUrl: resolvedExternalUrl,
     commentsUrl,
     categories,
     publishedAt: post.created_utc

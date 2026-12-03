@@ -9,9 +9,14 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
-vi.mock('#lib/server/archive.ts', () => ({
-  fetchPublisherArticle: vi.fn(),
-}));
+vi.mock('#lib/server/archive.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/archive.ts')>();
+  return {
+    ...actual,
+    fetchPublisherArticle: vi.fn(),
+  };
+});
 vi.mock('#lib/server/poller.ts', () => ({
   wakePoller: vi.fn(),
 }));
@@ -332,5 +337,105 @@ describe('POST /api/articles/[id]/content', () => {
         .prepare('SELECT content FROM articles WHERE id = ?')
         .get('art-equal-length'),
     ).toEqual({ content: '<p>Original story body.</p>' });
+  });
+
+  it('replaces longer chrome-bloated article bodies when selectorMatched or force: true and returns 502 on transient PublisherFetchError', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle, PublisherFetchError } =
+      await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, css_selector, created_at, updated_at)
+       VALUES ('feed-selector-replace', 'https://example.com/rss', 'Selector Feed', 'article.clean', ?, ?)`,
+    ).run(now, now);
+
+    const bloatedStored =
+      '<p>Actual concise story body.</p>' +
+      '<p>Bloated newsletter and related-links sidebar noise that inflated the stored feed body length significantly.</p>';
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-sel-short', 'feed-selector-replace', 'https://example.com/sel', 'Selector Post', 'Teaser', ?, 'full', ?, ?, ?),
+         ('art-force-short', 'feed-selector-replace', 'https://example.com/force', 'Force Post', 'Teaser', ?, 'crawled', ?, ?, ?)`,
+    ).run(bloatedStored, now, now, now, bloatedStored, now, now, now);
+
+    // 1) selectorMatched: true replaces longer bloated body and sets body_origin = 'crawled'
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Selector Post',
+      content: '<p>Actual concise story body.</p>',
+      selectorMatched: true,
+    });
+
+    const selRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-sel-short' },
+      request: new Request(
+        'http://localhost/api/articles/art-sel-short/content',
+        {
+          method: 'POST',
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(selRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get('art-sel-short'),
+    ).toEqual({
+      content: '<p>Actual concise story body.</p>',
+      body_origin: 'crawled',
+    });
+
+    // 2) Explicit { force: true } replaces longer stored body even without selectorMatched
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Force Post',
+      content: '<p>Refreshed concise body.</p>',
+    });
+
+    const forceRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-force-short' },
+      request: new Request(
+        'http://localhost/api/articles/art-force-short/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(forceRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get('art-force-short'),
+    ).toEqual({
+      content: '<p>Refreshed concise body.</p>',
+      body_origin: 'crawled',
+    });
+
+    // 3) Transient PublisherFetchError surfaces 502 Bad Gateway
+    vi.mocked(fetchPublisherArticle).mockRejectedValueOnce(
+      new PublisherFetchError('HTTP error 429', {
+        retryable: true,
+        httpStatus: 429,
+        retryAt: now + 60_000,
+      }),
+    );
+    const errRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-force-short' },
+      request: new Request(
+        'http://localhost/api/articles/art-force-short/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(errRes.status).toBe(502);
   });
 });
