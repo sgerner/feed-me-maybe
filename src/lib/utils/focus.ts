@@ -1,7 +1,10 @@
 export type FocusableElement = {
   focus: (options?: FocusOptions) => void;
   contains?: (other: Node | null) => boolean;
+  closest?: (selector: string) => unknown;
   isConnected?: boolean;
+  disabled?: boolean;
+  hidden?: boolean | string;
   tagName?: string;
   getAttribute?: (name: string) => string | null;
 };
@@ -23,12 +26,55 @@ export type FocusTargetResolver =
   | undefined
   | (() => FocusableElement | null | undefined);
 
+export type FocusOrigin =
+  unknown | (() => unknown) | ReadonlyArray<unknown | (() => unknown)>;
+
+export type EscapeKeyEventLike = {
+  key: string;
+  defaultPrevented?: boolean;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+  isComposing?: boolean;
+  preventDefault: () => void;
+  stopPropagation?: () => void;
+};
+
+export type EscapeDismissTarget = {
+  addEventListener: (
+    type: 'keydown',
+    listener: (event: KeyboardEvent) => void,
+  ) => void;
+  removeEventListener: (
+    type: 'keydown',
+    listener: (event: KeyboardEvent) => void,
+  ) => void;
+};
+
+export type EscapeDismissOptions<T extends EscapeDismissTarget = HTMLElement> =
+  | ((node: T) => void)
+  | {
+      enabled?: boolean;
+      onEscape: (node: T) => void;
+    };
+
+export type ClickGuardEventLike = {
+  currentTarget?: unknown;
+  preventDefault: () => void;
+  stopPropagation?: () => void;
+};
+
 export interface FocusGuard {
   readonly hadFocus: boolean;
   shouldRestore(): boolean;
   focusInterim(target: FocusTargetResolver, options?: FocusOptions): boolean;
   restore(
     targets: FocusTargetResolver | ReadonlyArray<FocusTargetResolver>,
+    options?: FocusOptions,
+  ): boolean;
+  retain(
+    fallbacks?: FocusTargetResolver | ReadonlyArray<FocusTargetResolver>,
     options?: FocusOptions,
   ): boolean;
 }
@@ -51,11 +97,130 @@ function asFocusableElement(value: unknown): FocusableElement | null {
   return null;
 }
 
+function hasBooleanAttribute(
+  node: { getAttribute?: (name: string) => string | null },
+  name: string,
+): boolean {
+  return (
+    typeof node.getAttribute === 'function' && node.getAttribute(name) !== null
+  );
+}
+
+function isElementUnavailable(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return true;
+  const node = value as {
+    isConnected?: unknown;
+    disabled?: unknown;
+    hidden?: unknown;
+    getAttribute?: (name: string) => string | null;
+    closest?: (selector: string) => unknown;
+  };
+  if (node.isConnected === false) return true;
+  if (node.disabled === true || hasBooleanAttribute(node, 'disabled')) {
+    return true;
+  }
+  if (
+    node.hidden === true ||
+    node.hidden === 'until-found' ||
+    hasBooleanAttribute(node, 'hidden')
+  ) {
+    return true;
+  }
+  if (typeof node.closest === 'function' && Boolean(node.closest('[hidden]'))) {
+    return true;
+  }
+  return false;
+}
+
 function resolveTarget(target: FocusTargetResolver): FocusableElement | null {
   const candidate = typeof target === 'function' ? target() : target;
-  if (!candidate) return null;
-  if (candidate.isConnected === false) return null;
+  if (!candidate || isElementUnavailable(candidate)) return null;
   return asFocusableElement(candidate);
+}
+
+export function isAriaDisabled(target: unknown): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const getAttribute = (
+    target as { getAttribute?: (name: string) => string | null }
+  ).getAttribute;
+  return (
+    typeof getAttribute === 'function' &&
+    getAttribute.call(target, 'aria-disabled') === 'true'
+  );
+}
+
+export function guardAriaDisabledClick(
+  event: ClickGuardEventLike,
+  inactive = false,
+): boolean {
+  if (!inactive && !isAriaDisabled(event.currentTarget)) {
+    return false;
+  }
+  event.preventDefault();
+  event.stopPropagation?.();
+  return true;
+}
+
+export function handleEscapeKeydown(
+  event: EscapeKeyEventLike,
+  onEscape: () => void,
+  enabled = true,
+): boolean {
+  if (
+    !enabled ||
+    event.key !== 'Escape' ||
+    event.defaultPrevented ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.shiftKey ||
+    event.isComposing
+  ) {
+    return false;
+  }
+  event.preventDefault();
+  event.stopPropagation?.();
+  onEscape();
+  return true;
+}
+
+export function escapeDismiss<T extends EscapeDismissTarget = HTMLElement>(
+  node: T,
+  initialOptions: EscapeDismissOptions<T>,
+): {
+  update: (nextOptions: EscapeDismissOptions<T>) => void;
+  destroy: () => void;
+} {
+  let currentOptions = initialOptions;
+
+  const listener = (event: KeyboardEvent) => {
+    const enabled =
+      typeof currentOptions === 'function'
+        ? true
+        : (currentOptions.enabled ?? true);
+    const callback =
+      typeof currentOptions === 'function'
+        ? currentOptions
+        : currentOptions.onEscape;
+    handleEscapeKeydown(
+      event,
+      () => {
+        callback(node);
+      },
+      enabled,
+    );
+  };
+
+  node.addEventListener('keydown', listener);
+
+  return {
+    update(nextOptions: EscapeDismissOptions<T>) {
+      currentOptions = nextOptions;
+    },
+    destroy() {
+      node.removeEventListener('keydown', listener);
+    },
+  };
 }
 
 export function isBodyOrMissingFocus(
@@ -68,8 +233,8 @@ export function isBodyOrMissingFocus(
     if (activeElement === resolvedDoc.body) return true;
     if (activeElement === resolvedDoc.documentElement) return true;
   }
-  const node = activeElement as { tagName?: unknown; isConnected?: unknown };
-  if (node.isConnected === false) return true;
+  const node = activeElement as { tagName?: unknown };
+  if (isElementUnavailable(activeElement)) return true;
   if (typeof node.tagName === 'string') {
     const upper = node.tagName.toUpperCase();
     if (upper === 'BODY' || upper === 'HTML') return true;
@@ -78,15 +243,22 @@ export function isBodyOrMissingFocus(
 }
 
 export function isFocusWithin(
-  origin: unknown,
+  origin: FocusOrigin,
   doc?: FocusDocumentLike | null,
 ): boolean {
   const resolvedDoc = getDefaultDocument(doc);
-  if (!origin || typeof origin !== 'object' || !resolvedDoc) return false;
+  if (!resolvedDoc) return false;
+  if (Array.isArray(origin)) {
+    return origin.some((candidate) => isFocusWithin(candidate, resolvedDoc));
+  }
+  const resolvedOrigin = typeof origin === 'function' ? origin() : origin;
+  if (!resolvedOrigin || typeof resolvedOrigin !== 'object') return false;
   const active = resolvedDoc.activeElement;
   if (!active || typeof active !== 'object') return false;
-  if (active === origin) return true;
-  const container = origin as { contains?: (other: unknown) => boolean };
+  if (active === resolvedOrigin) return true;
+  const container = resolvedOrigin as {
+    contains?: (other: unknown) => boolean;
+  };
   if (typeof container.contains === 'function') {
     return Boolean(container.contains(active));
   }
@@ -115,8 +287,23 @@ export function focusFirstAvailable(
   return false;
 }
 
+function toTargetResolvers(
+  source?:
+    FocusOrigin | FocusTargetResolver | ReadonlyArray<FocusTargetResolver>,
+): FocusTargetResolver[] {
+  if (source === undefined || source === null) return [];
+  if (Array.isArray(source)) {
+    return source.flatMap((entry) => toTargetResolvers(entry));
+  }
+  if (typeof source === 'function') {
+    return [() => asFocusableElement((source as () => unknown)())];
+  }
+  const focusable = asFocusableElement(source);
+  return focusable ? [focusable] : [];
+}
+
 export function createFocusGuard(
-  origin?: unknown,
+  origin?: FocusOrigin,
   options: { doc?: FocusDocumentLike | null } = {},
 ): FocusGuard {
   const resolvedDoc = getDefaultDocument(options.doc);
@@ -160,6 +347,23 @@ export function createFocusGuard(
     return focusFirstAvailable(list, focusOptions);
   }
 
+  function retain(
+    fallbacks?: FocusTargetResolver | ReadonlyArray<FocusTargetResolver>,
+    focusOptions?: FocusOptions,
+  ): boolean {
+    if (!shouldRestore()) return false;
+    const fallbackList: ReadonlyArray<FocusTargetResolver> =
+      fallbacks === undefined
+        ? []
+        : Array.isArray(fallbacks)
+          ? fallbacks
+          : [fallbacks as FocusTargetResolver];
+    return focusFirstAvailable(
+      [...toTargetResolvers(origin), ...fallbackList],
+      focusOptions,
+    );
+  }
+
   return {
     get hadFocus() {
       return hadFocus;
@@ -167,6 +371,7 @@ export function createFocusGuard(
     shouldRestore,
     focusInterim,
     restore,
+    retain,
   };
 }
 
