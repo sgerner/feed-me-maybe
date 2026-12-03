@@ -215,7 +215,7 @@ The feed parser extracts additional metadata beyond standard RSS/Atom fields:
 
 ### Article Deduplication
 
-Articles with a non-empty `guid` are identified by a deterministic SHA-256 hash of `feed_id|guid|<guid>`, falling back to `feed_id|url|<normalized_url>|title|<title>` when `guid` is empty (truncated to 32 characters). The partial unique composite index `idx_articles_feed_url_noguid` on `(feed_id, url)` enforces URL uniqueness only when `guid` is `NULL` or empty (`WHERE guid IS NULL OR guid = ''`), allowing feeds with distinct item GUIDs to share or rotate URLs. Reddit `.rss` and `.json` fallback polls both emit canonical `t3_<id>` (post) and `t1_<id>` (comment) GUIDs—and ingestion reconciles standalone legacy `reddit_<id>` aliases in place—so endpoint fallbacks deduplicate cleanly without splitting reader state.
+Articles with a non-empty `guid` are identified by a deterministic SHA-256 hash of `feed_id|guid|<guid>`, falling back to `feed_id|url|<normalized_url>|title|<title>` when `guid` is empty (truncated to 32 characters). The partial unique composite index `idx_articles_feed_url_noguid` on `(feed_id, url)` enforces URL uniqueness only when `guid` is `NULL` or empty (`WHERE guid IS NULL OR guid = ''`), allowing feeds with distinct item GUIDs to share or rotate URLs. Reddit `.rss` Atom feeds (via `<!-- SC_ON -->` footer `[link]`/`[comments]` extraction) and `.json?raw_json=1` fallback polls share canonical `t3_<id>` (post) and `t1_<id>` (comment) GUIDs, populate `external_url` (publisher link) and `comments_url` (Reddit thread permalink), and reconcile standalone legacy `reddit_<id>` aliases in place so endpoint fallbacks deduplicate cleanly without splitting reader state.
 
 ## Authentication Model
 

@@ -35,7 +35,14 @@ vi.mock('node:dns/promises', () => ({
   },
 }));
 vi.mock('#lib/server/poller.ts', () => pollerMocks);
-vi.mock('#lib/server/feed/fetcher.ts', () => fetcherMocks);
+vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/feed/fetcher.ts')>();
+  return {
+    ...actual,
+    ...fetcherMocks,
+  };
+});
 vi.mock('#lib/server/archive.ts', () => archiveMocks);
 vi.mock('#lib/server/ai/runtime.ts', async (importOriginal) => {
   const actual =

@@ -1,22 +1,25 @@
 import {
+  areEquivalentEntryUrls,
+  buildCaughtFetchErrorResult,
+  buildHttpErrorFetchResult,
   fetchFeed,
+  populateRedditAtomLinks,
   readRetryAt,
   type FetchResult,
   type FetchedItem,
 } from '#lib/server/feed/fetcher.ts';
 import {
   MAX_JSON_RESPONSE_BYTES,
-  SafeFetchError,
   fetchSafe,
   readResponseText,
 } from '#lib/server/network.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
-import { stripHtml } from '#lib/server/normalization.ts';
-import {
-  decodeHtmlEntities,
-  formatContent,
-  sanitizeHtml,
-} from '#lib/utils/format.ts';
+import { decodeHtmlEntities, stripHtml } from '#lib/server/normalization.ts';
+import { ensureHttpsWww, isRedditUrl } from '#lib/reddit-comments.ts';
+import { isRedditCommentsPermalink } from '#lib/utils/article-links.ts';
+import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
+
+export { isRedditUrl };
 
 export type RedditKind =
   | 'subreddit'
@@ -37,15 +40,13 @@ export interface RedditNormalizedSource {
   query?: string;
 }
 
-const REDDIT_HOSTS = new Set([
-  'reddit.com',
-  'www.reddit.com',
-  'old.reddit.com',
-  'new.reddit.com',
-  'm.reddit.com',
-  'sh.reddit.com',
-  'np.reddit.com',
-]);
+const DEFAULT_REDDIT_USER_AGENT = 'web:feed-me-maybe:v1.0 (by /u/sgerner)';
+
+export function getRedditUserAgent(): string {
+  return (
+    readPrivateEnv('REDDIT_USER_AGENT')?.trim() || DEFAULT_REDDIT_USER_AGENT
+  );
+}
 
 const SUBREDDIT_LISTINGS = new Set([
   'new',
@@ -55,24 +56,6 @@ const SUBREDDIT_LISTINGS = new Set([
   'controversial',
   'best',
 ]);
-
-export function isRedditUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return REDDIT_HOSTS.has(parsed.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
-
-function ensureHttpsWww(input: string): URL {
-  const url = new URL(input);
-  url.protocol = 'https:';
-  url.hostname = 'www.reddit.com';
-  url.port = '';
-  url.hash = '';
-  return url;
-}
 
 function stripRedditSuffix(path: string): string {
   return path
@@ -408,16 +391,78 @@ function renderRedditBody(post: any, baseUrl: string): string | undefined {
   return undefined;
 }
 
-function absolutizeRedditUrl(value: unknown): string | undefined {
+function safeRedditHttpUrl(
+  value: unknown,
+  baseUrl = 'https://www.reddit.com',
+): string | undefined {
   if (typeof value !== 'string' || !value.trim()) return undefined;
   try {
-    const resolved = new URL(value.trim(), 'https://www.reddit.com');
+    const resolved = new URL(decodeHtmlEntities(value.trim()), baseUrl);
     if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+      return undefined;
+    }
+    if (resolved.username || resolved.password) {
       return undefined;
     }
     return resolved.href;
   } catch {
     return undefined;
+  }
+}
+
+function absolutizeRedditUrl(value: unknown): string | undefined {
+  return safeRedditHttpUrl(value, 'https://www.reddit.com');
+}
+
+function isSameRedditTargetUrl(candidateUrl: string, itemUrl: string): boolean {
+  if (!itemUrl) return false;
+  if (areEquivalentEntryUrls(candidateUrl, itemUrl)) return true;
+  if (isRedditUrl(candidateUrl) && isRedditUrl(itemUrl)) {
+    return (
+      normalizeRedditUrl(candidateUrl).normalizedUrl ===
+      normalizeRedditUrl(itemUrl).normalizedUrl
+    );
+  }
+  return false;
+}
+
+function resolveRedditFullname(
+  post: any,
+  normalizedKind: string,
+  isComment: boolean,
+): string | undefined {
+  const rawName = typeof post?.name === 'string' ? post.name.trim() : '';
+  if (/^t[13]_[a-z0-9_-]+$/i.test(rawName)) {
+    return `${rawName.slice(0, 2).toLowerCase()}_${rawName.slice(3)}`;
+  }
+
+  const rawId =
+    typeof post?.id === 'string'
+      ? post.id.trim().replace(/^reddit_/i, '')
+      : typeof post?.id === 'number'
+        ? String(post.id)
+        : rawName.replace(/^(?:t[13]|reddit)_/i, '');
+  if (!rawId) return undefined;
+  if (/^t[13]_[a-z0-9_-]+$/i.test(rawId)) {
+    return `${rawId.slice(0, 2).toLowerCase()}_${rawId.slice(3)}`;
+  }
+
+  const prefix =
+    normalizedKind === 't1' || (normalizedKind !== 't3' && isComment)
+      ? 't1'
+      : 't3';
+  return `${prefix}_${rawId}`;
+}
+
+function buildRedditJsonFallbackUrl(fetchUrl: string): string {
+  const swapped = fetchUrl.replace(/\.rss(?=\?|$)/i, '.json');
+  try {
+    const parsed = new URL(swapped);
+    parsed.searchParams.set('raw_json', '1');
+    return parsed.href;
+  } catch {
+    const separator = swapped.includes('?') ? '&' : '?';
+    return `${swapped}${separator}raw_json=1`;
   }
 }
 
@@ -428,44 +473,47 @@ function capSummary(text: string): string {
 
 export function parseRedditPost(post: any, kind?: string): FetchedItem {
   const normalizedKind =
-    typeof kind === 'string' && kind.trim()
-      ? kind.trim().toLowerCase()
-      : typeof post?.name === 'string' && /^t[13]_/i.test(post.name.trim())
-        ? post.name.trim().slice(0, 2).toLowerCase()
-        : undefined;
-
+    typeof kind === 'string' ? kind.trim().toLowerCase() : '';
+  const rawName = typeof post?.name === 'string' ? post.name.trim() : '';
   const isComment =
     normalizedKind === 't1' ||
+    /^t1_/i.test(rawName) ||
     (normalizedKind !== 't3' &&
+      !/^t3_/i.test(rawName) &&
       !post.title &&
       (typeof post.body === 'string' ||
         typeof post.body_html === 'string' ||
         Boolean(post.link_title)));
 
-  const externalUrl = post.is_self ? undefined : absolutizeRedditUrl(post.url);
+  const externalUrl =
+    isComment || post.is_self ? undefined : absolutizeRedditUrl(post.url);
 
-  const permalink =
+  const threadPermalink =
     absolutizeRedditUrl(post.permalink) ||
-    absolutizeRedditUrl(post.link_permalink) ||
-    externalUrl ||
-    '';
+    absolutizeRedditUrl(post.link_permalink);
+  const permalink = threadPermalink || externalUrl || '';
+  const commentsUrl =
+    threadPermalink ||
+    (permalink && isRedditCommentsPermalink(permalink) ? permalink : undefined);
   const baseUrl = permalink || 'https://www.reddit.com';
 
   const cleanContent = renderRedditBody(post, baseUrl);
 
   const decodedTitle =
-    typeof post.title === 'string' ? decodeHtmlEntities(post.title).trim() : '';
+    typeof post.title === 'string' && post.title
+      ? decodeHtmlEntities(post.title).trim()
+      : '';
   const decodedLinkTitle =
-    typeof post.link_title === 'string'
+    typeof post.link_title === 'string' && post.link_title
       ? decodeHtmlEntities(post.link_title).trim()
       : '';
   const decodedAuthor =
-    typeof post.author === 'string'
+    typeof post.author === 'string' && post.author
       ? decodeHtmlEntities(post.author).trim()
       : '';
   const bareAuthor = decodedAuthor.replace(/^\/?u\//i, '');
   const decodedSubreddit =
-    typeof post.subreddit === 'string'
+    typeof post.subreddit === 'string' && post.subreddit
       ? decodeHtmlEntities(post.subreddit)
           .trim()
           .replace(/^\/?r\//i, '')
@@ -494,23 +542,13 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
 
   const categories: string[] = [];
   if (decodedSubreddit) categories.push(`r/${decodedSubreddit}`);
-  const decodedFlair =
-    typeof post.link_flair_text === 'string'
-      ? decodeHtmlEntities(post.link_flair_text).trim()
-      : '';
-  if (decodedFlair) categories.push(decodedFlair);
-
-  const rawId =
-    typeof post.id === 'string'
-      ? post.id.trim().replace(/^(?:t[13]|reddit)_/i, '')
-      : post.id != null
-        ? String(post.id).trim()
-        : typeof post.name === 'string'
-          ? post.name.trim().replace(/^t[13]_/i, '')
-          : '';
+  if (typeof post.link_flair_text === 'string' && post.link_flair_text) {
+    const decodedFlair = decodeHtmlEntities(post.link_flair_text).trim();
+    if (decodedFlair) categories.push(decodedFlair);
+  }
 
   return {
-    guid: rawId ? `${isComment ? 't1' : 't3'}_${rawId}` : undefined,
+    guid: resolveRedditFullname(post, normalizedKind, isComment),
     url: permalink,
     title,
     author: bareAuthor ? `u/${bareAuthor}` : undefined,
@@ -518,7 +556,10 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
     content: cleanContent,
     imageUrl: extractBestRedditImage(post),
     externalUrl:
-      externalUrl && externalUrl !== permalink ? externalUrl : undefined,
+      externalUrl && !isSameRedditTargetUrl(externalUrl, permalink)
+        ? externalUrl
+        : undefined,
+    commentsUrl,
     categories,
     publishedAt: post.created_utc
       ? new Date(post.created_utc * 1000)
@@ -553,14 +594,12 @@ function parseRedditJson(json: any): { items: FetchedItem[]; title?: string } {
   if (Array.isArray(json)) {
     const postListing = json[0];
     const commentsListing = json[1];
-    const post = postListing?.data?.children?.[0]?.data;
+    const postChild = postListing?.data?.children?.[0];
+    const post = postChild?.data;
     if (post) {
-      const item = parseRedditPost(post);
+      const item = parseRedditPost(post, postChild?.kind);
       const comments = extractCommentsPreview(commentsListing);
       if (comments) {
-        // Store comments preview in a way that won't collide with existing fields
-        // We can encode it into content or summary, but better to keep it minimal.
-        // For now, append to summary as a lightweight preview.
         const commentsText = comments
           .map((c: any) => `u/${c.author}: ${c.body}`)
           .join('\n---\n');
@@ -625,6 +664,9 @@ export async function fetchRedditSource(
     ...options,
     deadline,
   });
+  if (rssResult.success && rssResult.items.length > 0) {
+    populateRedditAtomLinks(rssResult.items);
+  }
   if (
     rssResult.notModified ||
     (rssResult.success && rssResult.items.length > 0) ||
@@ -650,14 +692,17 @@ export async function fetchRedditSource(
   }
 
   // If RSS failed or returned nothing, try the JSON API as a fallback
-  const jsonUrl = source.fetchUrl.replace(/\.rss(\?|$)/, '.json$1');
-  const userAgent =
-    readPrivateEnv('REDDIT_USER_AGENT')?.trim() ||
-    'web:feed-me-maybe:v1.0 (by /u/sgerner)';
+  const jsonUrl = buildRedditJsonFallbackUrl(source.fetchUrl);
   const headers: Record<string, string> = {
-    'User-Agent': userAgent,
+    'User-Agent': getRedditUserAgent(),
     Accept: 'application/json',
   };
+  if (options.etag) {
+    headers['If-None-Match'] = options.etag;
+  }
+  if (options.lastModified) {
+    headers['If-Modified-Since'] = options.lastModified;
+  }
 
   try {
     const { response } = await fetchSafe(
@@ -680,6 +725,22 @@ export async function fetchRedditSource(
         ],
       },
     );
+
+    const resolvedEtag = response.headers.get('etag')?.trim() || options.etag;
+    const resolvedLastModified =
+      response.headers.get('last-modified')?.trim() || options.lastModified;
+
+    if (response.status === 304) {
+      await response.body?.cancel();
+      return {
+        success: true,
+        items: [],
+        notModified: true,
+        httpStatus: 304,
+        ...(resolvedEtag ? { etag: resolvedEtag } : {}),
+        ...(resolvedLastModified ? { lastModified: resolvedLastModified } : {}),
+      };
+    }
 
     if (response.status === 429) {
       await response.body?.cancel();
@@ -714,15 +775,7 @@ export async function fetchRedditSource(
     }
 
     if (!response.ok) {
-      await response.body?.cancel();
-      return {
-        success: false,
-        items: [],
-        error: `HTTP error ${response.status}`,
-        httpStatus: response.status,
-        retryAt: readRetryAt(response.headers.get('retry-after')),
-        ...(response.status === 410 ? { permanentFailure: true } : {}),
-      };
+      return buildHttpErrorFetchResult(response);
     }
 
     const contentType = response.headers.get('content-type') || '';
@@ -764,30 +817,14 @@ export async function fetchRedditSource(
 
     const { items, title } = parseRedditJson(json);
 
-    if (items.length === 0) {
-      return {
-        success: true,
-        items: [],
-        title: title || source.subreddit || source.username || 'Reddit',
-      };
-    }
-
     return {
       success: true,
       items,
       title: title || source.subreddit || source.username || 'Reddit',
+      ...(resolvedEtag ? { etag: resolvedEtag } : {}),
+      ...(resolvedLastModified ? { lastModified: resolvedLastModified } : {}),
     };
   } catch (err: unknown) {
-    const errorMessage =
-      err instanceof Error ? err.message : 'Unknown Reddit fetch error';
-    const isPermanentSafeFetch =
-      err instanceof SafeFetchError && err.code !== 'dns_failure';
-    return {
-      success: false,
-      items: [],
-      error: errorMessage,
-      ...(err instanceof SafeFetchError ? { errorCode: err.code } : {}),
-      ...(isPermanentSafeFetch ? { permanentFailure: true } : {}),
-    };
+    return buildCaughtFetchErrorResult(err, 'Unknown Reddit fetch error');
   }
 }

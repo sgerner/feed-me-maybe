@@ -4,22 +4,10 @@ import { normalizeSourceUrl } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   fetchFeed,
+  getRawFetchedItemBodies,
   type FetchResult,
-  type FetchedItem,
-  type RawFetchedBodies,
 } from '#lib/server/feed/fetcher.ts';
-
-const RAW_FETCHED_BODIES = Symbol.for('feed-me-maybe.raw-fetched-bodies');
-const MAX_AUTHOR_LENGTH = 512;
-
-function getRawFetchedItemBodies(
-  item: FetchedItem,
-): RawFetchedBodies | undefined {
-  return (item as FetchedItem & { [RAW_FETCHED_BODIES]?: RawFetchedBodies })[
-    RAW_FETCHED_BODIES
-  ];
-}
-import { SafeFetchError } from '#lib/server/network.ts';
+import { isPermanentSafeFetchError } from '#lib/server/network.ts';
 import {
   isRedditUrl,
   normalizeRedditUrl,
@@ -44,8 +32,13 @@ import {
   enqueueArticleCrawl,
   enqueueJevProcess,
 } from '#lib/server/feed/job-queue.ts';
-import { normalizeFeedUrl } from '#lib/server/feed-management.ts';
+import {
+  normalizeFeedUrl,
+  parseRedditSourceMetadata,
+} from '#lib/server/feed-management.ts';
 import crypto from 'node:crypto';
+
+const MAX_AUTHOR_LENGTH = 512;
 
 interface IngestOptions {
   feedId: string;
@@ -119,17 +112,6 @@ function legacyArticleId(url: string, title: string, guid?: string): string {
     .update(identity)
     .digest('hex')
     .substring(0, 32);
-}
-
-function parseSourceMetadata(value: string | null | undefined): {
-  originalUrl?: string;
-} {
-  if (!value) return {};
-  try {
-    return JSON.parse(value) as { originalUrl?: string };
-  } catch {
-    return {};
-  }
 }
 
 function hasArticleColumn(column: string): boolean {
@@ -248,7 +230,9 @@ export async function ingestFeed(
 
   const sourceType = feedRecord.source_type || 'rss';
   try {
-    const sourceMetadata = parseSourceMetadata(feedRecord.source_metadata);
+    const sourceMetadata = parseRedditSourceMetadata(
+      feedRecord.source_metadata,
+    );
     const canonicalUrl =
       sourceType === 'reddit'
         ? sourceMetadata.originalUrl || feedRecord.url
@@ -417,9 +401,7 @@ export async function ingestFeed(
       articlesFound: 0,
       articlesNew: 0,
       error: errorMessage,
-      ...(err instanceof SafeFetchError && err.code !== 'dns_failure'
-        ? { permanentFailure: true }
-        : {}),
+      ...(isPermanentSafeFetchError(err) ? { permanentFailure: true } : {}),
     };
   }
 }
@@ -467,6 +449,7 @@ export function commitFetchedFeedResult(options: {
   const rankingArticleIds = new Set<string>();
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
+  const supportsCommentsUrl = hasArticleColumn('comments_url');
   const feedCrawlConfig = hasFeedColumn('fetch_full_text')
     ? (db
         .prepare('SELECT enabled, fetch_full_text FROM feeds WHERE id = ?')
@@ -508,6 +491,7 @@ export function commitFetchedFeedResult(options: {
       author: string | null;
       categories: string | null;
       external_url: string | null;
+      comments_url: string | null;
     };
 
     const existingRows = db
@@ -528,7 +512,8 @@ export function commitFetchedFeedResult(options: {
                  COALESCE(rejected, 0) AS rejected,
                  COALESCE(thumbs_down, 0) AS thumbs_down,
                  author, categories,
-                 ${supportsExternalUrl ? 'external_url' : "'' AS external_url"}
+                 ${supportsExternalUrl ? 'external_url' : "'' AS external_url"},
+                 ${supportsCommentsUrl ? 'comments_url' : "'' AS comments_url"}
           FROM articles WHERE feed_id = ?
         `,
       )
@@ -884,6 +869,13 @@ export function commitFetchedFeedResult(options: {
         needsUpdate = true;
       }
 
+      if (supportsCommentsUrl && !existing.comments_url && item.commentsUrl) {
+        articleUpdates.push('comments_url = ?');
+        params.push(item.commentsUrl);
+        existing.comments_url = item.commentsUrl;
+        needsUpdate = true;
+      }
+
       if (shouldUpgradeContent) {
         const upgradedContent = item.content;
         articleUpdates.push('content = ?');
@@ -1059,43 +1051,36 @@ export function commitFetchedFeedResult(options: {
         ? item.author.slice(0, MAX_AUTHOR_LENGTH)
         : '';
 
-      const articleColumns = supportsExternalUrl
-        ? 'id, feed_id, guid, url, title, author, summary, content, image_url, external_url, categories, published_at, fetched_at, created_at, updated_at'
-        : 'id, feed_id, guid, url, title, author, summary, content, image_url, categories, published_at, fetched_at, created_at, updated_at';
-      const articleValues = supportsExternalUrl
-        ? [
-            articleId,
-            feedId,
-            guid,
-            normalizedUrl,
-            item.title,
-            boundedAuthor,
-            sanitizedSummary,
-            sanitizedContent,
-            item.imageUrl || '',
-            item.externalUrl || '',
-            JSON.stringify(item.categories),
-            storedPublishedAt,
-            fetchedAt,
-            batchFetchedAt,
-            batchFetchedAt,
-          ]
-        : [
-            articleId,
-            feedId,
-            guid,
-            normalizedUrl,
-            item.title,
-            boundedAuthor,
-            sanitizedSummary,
-            sanitizedContent,
-            item.imageUrl || '',
-            JSON.stringify(item.categories),
-            storedPublishedAt,
-            fetchedAt,
-            batchFetchedAt,
-            batchFetchedAt,
-          ];
+      const articleColumnEntries: Array<[string, unknown]> = [
+        ['id', articleId],
+        ['feed_id', feedId],
+        ['guid', guid],
+        ['url', normalizedUrl],
+        ['title', item.title],
+        ['author', boundedAuthor],
+        ['summary', sanitizedSummary],
+        ['content', sanitizedContent],
+        ['image_url', item.imageUrl || ''],
+        ...(supportsExternalUrl
+          ? ([['external_url', item.externalUrl || '']] as Array<
+              [string, unknown]
+            >)
+          : []),
+        ...(supportsCommentsUrl
+          ? ([['comments_url', item.commentsUrl || '']] as Array<
+              [string, unknown]
+            >)
+          : []),
+        ['categories', JSON.stringify(item.categories)],
+        ['published_at', storedPublishedAt],
+        ['fetched_at', fetchedAt],
+        ['created_at', batchFetchedAt],
+        ['updated_at', batchFetchedAt],
+      ];
+      const articleColumns = articleColumnEntries
+        .map(([column]) => column)
+        .join(', ');
+      const articleValues = articleColumnEntries.map(([, value]) => value);
       db.prepare(
         `INSERT INTO articles (${articleColumns}) VALUES (${articleValues.map(() => '?').join(', ')})`,
       ).run(...articleValues);
@@ -1151,6 +1136,7 @@ export function commitFetchedFeedResult(options: {
           ? JSON.stringify(item.categories)
           : '[]',
         external_url: item.externalUrl || null,
+        comments_url: item.commentsUrl || null,
       };
       existingById.set(articleId, inserted);
       addToUrlIndex(normalizedUrl, inserted);

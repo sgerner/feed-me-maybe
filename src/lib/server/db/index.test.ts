@@ -14,7 +14,10 @@ import { tmpdir } from 'node:os';
 import Database from 'better-sqlite3';
 import { join, resolve } from 'node:path';
 import { getDb } from './index';
-import { initializeDatabase } from './migrate';
+import {
+  ARTICLES_COMMENTS_URL_MIGRATION_VERSION,
+  initializeDatabase,
+} from './migrate';
 import { createTestDb, type TestDbHandle } from './test-db';
 
 interface RecordedDockerExec {
@@ -212,6 +215,7 @@ describe('Database initialization', () => {
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'comments_url' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(
@@ -306,7 +310,22 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(versions).toEqual([
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        ARTICLES_COMMENTS_URL_MIGRATION_VERSION,
+      ]);
       const articleIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
@@ -551,5 +570,52 @@ describe('Database initialization', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it('backfills comments_url for legacy Reddit /comments/ rows via coordinated migration version 153', () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, created_at, updated_at) VALUES (?, ?, ?, ?)',
+    ).run('legacy-reddit-feed', 'https://www.reddit.com/r/rust', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, comments_url, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, '', ?, ?, ?), (?, ?, ?, '', ?, ?, ?)`,
+    ).run(
+      'legacy-reddit-thread',
+      'legacy-reddit-feed',
+      'https://www.reddit.com/r/rust/comments/abc123/thread/',
+      now,
+      now,
+      now,
+      'legacy-non-reddit',
+      'legacy-reddit-feed',
+      'https://blog.rust-lang.org/2026/release/',
+      now,
+      now,
+      now,
+    );
+
+    db.prepare('DELETE FROM schema_migrations WHERE version = ?').run(
+      ARTICLES_COMMENTS_URL_MIGRATION_VERSION,
+    );
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          'SELECT id, comments_url FROM articles WHERE feed_id = ? ORDER BY id',
+        )
+        .all('legacy-reddit-feed'),
+    ).toEqual([
+      {
+        id: 'legacy-non-reddit',
+        comments_url: '',
+      },
+      {
+        id: 'legacy-reddit-thread',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc123/thread/',
+      },
+    ]);
   });
 });

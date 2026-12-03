@@ -106,6 +106,10 @@
   } from '#lib/reader-queue.ts';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
+    resolveArticleDiscussionUrl,
+    resolveArticlePublisherUrl,
+  } from '#lib/utils/article-links.ts';
+  import {
     isUnreadOnlyStream,
     shouldRemoveArticleFromStream,
     shouldRemoveOfflineUpdatedArticle,
@@ -118,7 +122,10 @@
 
   type Article = {
     id: string;
+    feed_id?: string | null;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     summary?: string | null;
     title_highlight?: string | null;
@@ -375,7 +382,11 @@
     };
 
     if (mode === 'tab') {
-      window.open(article.url, '_blank', 'noopener,noreferrer');
+      window.open(
+        resolveArticlePublisherUrl(article),
+        '_blank',
+        'noopener,noreferrer',
+      );
       openingTimeout = setTimeout(() => {
         if (openingArticle?.id === article.id) {
           openingArticle = null;
@@ -984,6 +995,13 @@
       void openArticle(focusedArticle, { forceTab: true });
       return true;
     }
+    if (e.key === 'c') {
+      const discussionUrl = resolveArticleDiscussionUrl(focusedArticle);
+      if (!discussionUrl) return false;
+      e.preventDefault();
+      window.open(discussionUrl, '_blank', 'noopener,noreferrer');
+      return true;
+    }
     if (e.key === 'h' && !savedOnly) {
       e.preventDefault();
       void interact(focusedArticle.id, 'hide');
@@ -1013,7 +1031,10 @@
   }
 
   async function shareArticle(article: Article) {
-    await shareArticleLink(article, 'Link copied');
+    await shareArticleLink(
+      { title: article.title, url: resolveArticlePublisherUrl(article) },
+      'Link copied',
+    );
   }
 
   function currentStreamOrigin(): string {
@@ -1072,7 +1093,7 @@
   function articleHref(article: Article): string {
     const mode = articleMode(article);
     return mode === 'tab'
-      ? article.url
+      ? resolveArticlePublisherUrl(article)
       : buildReaderArticleHref(article.id, {
           mode,
           from: currentStreamOrigin(),
@@ -1255,7 +1276,8 @@
       details.closest('main');
     const triggerRect = (summary ?? details).getBoundingClientRect();
     const fallbackMenuHeight =
-      savedOnly || window.innerWidth >= 768 ? 106 : 154;
+      (savedOnly || window.innerWidth >= 768 ? 106 : 154) +
+      (menu?.querySelector('a.article-menu-item') ? 48 : 0);
     const measuredMenuHeight = menu
       ? Math.max(
           menu.scrollHeight + (menu.offsetHeight - menu.clientHeight),
@@ -2085,6 +2107,7 @@
         isBoostReview,
       })}
       {@const articleDate = article.published_at || article.fetched_at}
+      {@const discussionHref = resolveArticleDiscussionUrl(article)}
       {@const highlightedSummary = getHighlightedExcerpt(article)}
       {@const formattedSummary =
         highlightedSummary ||
@@ -2441,6 +2464,35 @@
                 onpointerup={(e) => e.stopPropagation()}
                 onclick={(e) => e.stopPropagation()}
               >
+                {#if discussionHref}
+                  <a
+                    href={discussionHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-card-action
+                    class="card-action-btn no-underline"
+                    aria-label="Discuss {article.title}"
+                    title="Open discussion (c)"
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => e.stopPropagation()}
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                      ><path
+                        d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                      /></svg
+                    >
+                    <span class="hidden md:inline">Discuss</span>
+                  </a>
+                {/if}
                 <ToggleButton
                   class="card-action-btn"
                   pressedClass="card-action-btn-liked"
@@ -2611,6 +2663,36 @@
                       >
                       Share
                     </button>
+                    {#if discussionHref}
+                      <a
+                        href={discussionHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="article-menu-item no-underline"
+                        aria-label="Open discussion for {article.title}"
+                        title="Open discussion (c)"
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                        }}
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                          ><path
+                            d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                          /></svg
+                        >
+                        Open discussion
+                      </a>
+                    {/if}
                     <button
                       type="button"
                       class="article-menu-item"

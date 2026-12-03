@@ -45,6 +45,11 @@
     type ReaderHeading,
   } from '#lib/utils/format.ts';
   import { extractArticleImages } from '#lib/utils/article-images.ts';
+  import {
+    resolveArticleDiscussionUrl,
+    resolveArticlePublisherUrl,
+    resolveRedditCommentsUrl,
+  } from '#lib/utils/article-links.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { isUnauthorizedError } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -78,6 +83,8 @@
   type ArticleData = {
     id: string;
     url: string;
+    external_url?: string | null;
+    comments_url?: string | null;
     title: string;
     author?: string | null;
     summary?: string | null;
@@ -466,18 +473,16 @@
   );
   const reactionsLocked = $derived(explicitlyHidden || disliked);
   const canRestore = $derived(hidden || explicitlyHidden || disliked);
-  const isRedditPost = $derived(
-    Boolean(
-      article.url?.includes('reddit.com') &&
-      article.url?.includes('/comments/'),
-    ),
-  );
+  const publisherUrl = $derived(resolveArticlePublisherUrl(article));
+  const discussionUrl = $derived(resolveArticleDiscussionUrl(article));
+  const redditCommentsUrl = $derived(resolveRedditCommentsUrl(article));
+  const isRedditPost = $derived(Boolean(redditCommentsUrl));
   const renderedArticleContent = $derived(
-    activeBodyContent ? renderContent(activeBodyContent, article.url) : '',
+    activeBodyContent ? renderContent(activeBodyContent, publisherUrl) : '',
   );
   const articleImages = $derived(
     extractArticleImages({
-      articleUrl: article.url,
+      articleUrl: publisherUrl,
       heroUrl: heroImageBroken ? null : article.image_url,
       content: activeBodyContent,
     }),
@@ -486,8 +491,8 @@
   const sourceHref = $derived(
     mode === 'archive'
       ? article.archive_url ||
-          `https://archive.is/${encodeURIComponent(article.url)}`
-      : article.url,
+          `https://archive.is/${encodeURIComponent(publisherUrl)}`
+      : publisherUrl,
   );
 
   function offlineScope(): string {
@@ -534,6 +539,8 @@
           id: article.id,
           feed_id: article.feed_id,
           url: article.url,
+          external_url: article.external_url,
+          comments_url: article.comments_url,
           title: article.title,
           summary: article.summary ?? '',
           content: bestContent,
@@ -1464,7 +1471,13 @@
     }
     if (key === 'v') {
       event.preventDefault();
-      window.open(article.url, '_blank', 'noopener,noreferrer');
+      window.open(publisherUrl, '_blank', 'noopener,noreferrer');
+      return true;
+    }
+    if (key === 'c') {
+      if (!discussionUrl) return false;
+      event.preventDefault();
+      window.open(discussionUrl, '_blank', 'noopener,noreferrer');
       return true;
     }
     if (key === 'd') {
@@ -1505,6 +1518,8 @@
       id: article.id,
       feed_id: article.feed_id,
       url: article.url,
+      external_url: article.external_url,
+      comments_url: article.comments_url,
       title: article.title,
       summary: article.summary ?? '',
       content: String(articleContent || article.content || ''),
@@ -1836,8 +1851,8 @@
 
   const iframeUrl = $derived(
     mode === 'proxy'
-      ? `/api/proxy?url=${encodeURIComponent(article.url)}`
-      : article.url,
+      ? `/api/proxy?url=${encodeURIComponent(publisherUrl)}`
+      : publisherUrl,
   );
 
   let touchStartX: number | null = null;
@@ -2141,6 +2156,30 @@
                 Visit Source
               </a>
             {/if}
+            {#if discussionUrl}
+              <a
+                href={discussionUrl}
+                class="flex items-center gap-1 underline transition-colors hover:text-primary-400"
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open discussion (c)"
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  aria-hidden="true"
+                  ><path
+                    d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                  /></svg
+                >
+                Discussion
+              </a>
+            {/if}
           </div>
           <h1
             bind:this={articleTitleEl}
@@ -2327,7 +2366,7 @@
         {#if isRedditPost}
           {#key article.id}
             <RedditComments
-              permalink={article.url}
+              permalink={redditCommentsUrl}
               useProxy={Boolean(article.feed_use_proxy)}
             />
           {/key}
@@ -3285,6 +3324,33 @@
             >
             <span class="ml-1.5">Source</span>
           </a>
+
+          {#if discussionUrl}
+            <a
+              href={discussionUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
+              onclick={closeReaderMore}
+              aria-label="Discussion thread"
+              title="Open Discussion (c)"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+                ><path
+                  d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                /></svg
+              >
+              <span class="ml-1.5">Discussion</span>
+            </a>
+          {/if}
 
           <button
             type="button"

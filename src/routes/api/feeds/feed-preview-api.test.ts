@@ -10,9 +10,14 @@ import {
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
-vi.mock('#lib/server/feed/fetcher.ts', () => ({
-  fetchFeed: vi.fn(),
-}));
+vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/feed/fetcher.ts')>();
+  return {
+    ...actual,
+    fetchFeed: vi.fn(),
+  };
+});
 vi.mock('#lib/server/sources/reddit.ts', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('#lib/server/sources/reddit.ts')>();

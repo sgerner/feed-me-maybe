@@ -1678,4 +1678,200 @@ describe('feed ingester identity and duplicate handling', () => {
       { guid: 'reddit_dup1', title: 'Dup Old' },
     ]);
   });
+
+  it('persists external_url and comments_url and backfills empty values on re-ingest while keeping canonical url identity', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-reddit-parity',
+      'https://www.reddit.com/r/programming/.rss',
+      'reddit',
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 't3_backfill1',
+          url: 'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+          title: 'Link Story',
+          summary: 'Submitted link',
+          categories: ['r/programming'],
+        },
+        {
+          guid: 't3_fresh1',
+          url: 'https://www.reddit.com/r/programming/comments/fresh1/fresh_story/',
+          externalUrl: 'https://publisher.example/fresh-story',
+          commentsUrl:
+            'https://www.reddit.com/r/programming/comments/fresh1/fresh_story/',
+          title: 'Fresh Story',
+          summary: 'Fresh link',
+          categories: ['r/programming'],
+        },
+      ],
+    });
+
+    const first = await ingestFeed({ feedId: 'feed-reddit-parity' });
+    expect(first.success).toBe(true);
+    expect(first.articlesNew).toBe(2);
+
+    const freshRow = db
+      .prepare(
+        'SELECT url, external_url, comments_url FROM articles WHERE guid = ?',
+      )
+      .get('t3_fresh1') as {
+      url: string;
+      external_url: string;
+      comments_url: string;
+    };
+    expect(freshRow).toEqual({
+      url: 'https://www.reddit.com/r/programming/comments/fresh1/fresh_story',
+      external_url: 'https://publisher.example/fresh-story',
+      comments_url:
+        'https://www.reddit.com/r/programming/comments/fresh1/fresh_story/',
+    });
+
+    const originalId = db
+      .prepare('SELECT id FROM articles WHERE guid = ?')
+      .pluck()
+      .get('t3_backfill1') as string;
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 't3_backfill1',
+          url: 'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+          externalUrl: 'https://publisher.example/link-story',
+          commentsUrl:
+            'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+          title: 'Link Story',
+          summary: 'Submitted link',
+          categories: ['r/programming'],
+        },
+      ],
+    });
+
+    const second = await ingestFeed({ feedId: 'feed-reddit-parity' });
+    expect(second.success).toBe(true);
+    expect(second.articlesNew).toBe(0);
+
+    const backfilledRow = db
+      .prepare(
+        'SELECT id, url, external_url, comments_url FROM articles WHERE guid = ?',
+      )
+      .get('t3_backfill1') as {
+      id: string;
+      url: string;
+      external_url: string;
+      comments_url: string;
+    };
+    expect(backfilledRow).toEqual({
+      id: originalId,
+      url: 'https://www.reddit.com/r/programming/comments/backfill1/link_story',
+      external_url: 'https://publisher.example/link-story',
+      comments_url:
+        'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+    });
+  });
+
+  it('handles JSON "null" and non-string originalUrl in Reddit source_metadata and maps SafeFetchError permanentFailure without errorCode', async () => {
+    const reddit = await import('#lib/server/sources/reddit.ts');
+    const { SafeFetchError } = await import('#lib/server/network.ts');
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, source_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-reddit-null-meta',
+      'https://www.reddit.com/r/sveltejs',
+      'reddit',
+      'null',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, source_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-reddit-bad-url-meta',
+      'https://www.reddit.com/r/typescript',
+      'reddit',
+      JSON.stringify({ originalUrl: 12345 }),
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-safe-fetch-err', 'https://example.com/rss', 'rss', now, now);
+
+    const redditSpy = vi.spyOn(reddit, 'fetchRedditSource').mockResolvedValue({
+      success: true,
+      title: 'r/sveltejs',
+      items: [],
+    });
+
+    try {
+      const nullMetaResult = await ingestFeed({
+        feedId: 'feed-reddit-null-meta',
+      });
+      expect(nullMetaResult.success).toBe(true);
+      expect(redditSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          originalUrl: 'https://www.reddit.com/r/sveltejs',
+          normalizedUrl: 'https://www.reddit.com/r/sveltejs',
+        }),
+        expect.anything(),
+      );
+
+      const badUrlMetaResult = await ingestFeed({
+        feedId: 'feed-reddit-bad-url-meta',
+      });
+      expect(badUrlMetaResult.success).toBe(true);
+      expect(redditSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          originalUrl: 'https://www.reddit.com/r/typescript',
+          normalizedUrl: 'https://www.reddit.com/r/typescript',
+        }),
+        expect.anything(),
+      );
+
+      vi.mocked(fetchFeed).mockRejectedValueOnce(
+        new SafeFetchError('Blocked private host', 'private_network'),
+      );
+      const permanentErr = await ingestFeed({ feedId: 'feed-safe-fetch-err' });
+      expect(permanentErr).toEqual({
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        error: 'Blocked private host',
+        permanentFailure: true,
+      });
+      expect(permanentErr).not.toHaveProperty('errorCode');
+
+      vi.mocked(fetchFeed).mockRejectedValueOnce(
+        new SafeFetchError('DNS timeout', 'dns_failure'),
+      );
+      const transientErr = await ingestFeed({ feedId: 'feed-safe-fetch-err' });
+      expect(transientErr).toEqual({
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        error: 'DNS timeout',
+      });
+    } finally {
+      redditSpy.mockRestore();
+    }
+  });
 });
