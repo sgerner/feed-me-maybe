@@ -1297,7 +1297,10 @@ describe('personal search engine', () => {
 
   it('maintains parity across online search, offline snapshots, saved-search counts, and pinned badges for repeated filters and unsupported tokens', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
     const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { GET: getOfflineSnapshot } =
+      await import('../../routes/api/offline/articles/+server');
     const {
       createSavedSearch,
       listPinnedSavedSearches,
@@ -1311,8 +1314,12 @@ describe('personal search engine', () => {
       searchArticles,
       SearchQueryError,
     } = await import('./search');
-    const { isReadOnlySearchQuery, searchCachedArticles } =
-      await import('#lib/search-query.ts');
+    const {
+      buildPinnedSearchHref,
+      findActiveSavedSearchId,
+      isReadOnlySearchQuery,
+      searchCachedArticles,
+    } = await import('#lib/search-query.ts');
     const db = getDb();
 
     db.prepare(
@@ -1334,6 +1341,8 @@ describe('personal search engine', () => {
          published_at, fetched_at, read, read_at, saved, hidden, thumbs_down, rejected,
          heuristic_score, combined_score, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
               (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
               (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
@@ -1397,11 +1406,69 @@ describe('personal search engine', () => {
       65,
       now,
       now,
+      'article-saved-hoo',
+      'feed-science',
+      'https://example.com/quantum-saved-hoo',
+      'Quantum saved auto-hidden bookmark',
+      'Lise Meitner',
+      'Saved bookmark opened with hide_on_open.',
+      'Quantum saved opened body.',
+      '["bookmarks"]',
+      now - 8_000,
+      now - 8_000,
+      0,
+      null,
+      0,
+      0,
+      0,
+      0,
+      74,
+      74,
+      now,
+      now,
+      'article-saved-manual-hide',
+      'feed-science',
+      'https://example.com/quantum-saved-manual-hide',
+      'Quantum saved manually hidden bookmark',
+      'Wolfgang Pauli',
+      'Saved bookmark manually hidden after open.',
+      'Quantum saved manually hidden body.',
+      '["bookmarks"]',
+      now - 9_000,
+      now - 9_000,
+      0,
+      null,
+      0,
+      0,
+      0,
+      0,
+      62,
+      62,
+      now,
+      now,
     );
     recordInteraction('article-hide-on-open', 'open');
+    recordInteraction('article-saved-hoo', 'open');
+    applyArticleState({
+      articleIds: ['article-saved-hoo'],
+      action: 'save',
+    });
+    recordInteraction('article-saved-manual-hide', 'open');
+    applyArticleState({
+      articleIds: ['article-saved-manual-hide'],
+      action: 'save',
+    });
+    applyArticleState({
+      articleIds: ['article-saved-manual-hide'],
+      action: 'hide',
+    });
     db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
       now - 500,
       'article-hide-on-open',
+    );
+    db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+      now - 650,
+      'article-saved-hoo',
     );
     db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
       now - 1_500,
@@ -1432,16 +1499,56 @@ describe('personal search engine', () => {
       categories: (row.categories as string | null) ?? null,
       published_at: (row.published_at as number | null) ?? null,
       fetched_at: Number(row.fetched_at),
+      updated_at: Number(row.updated_at),
       updatedAt: Number(row.updated_at),
       read_at: (row.read_at as number | null) ?? null,
       read: Number(row.read) === 1,
       saved: Number(row.saved) === 1,
       hidden: Number(row.hidden) === 1,
-      hide_on_open: row.id === 'article-hide-on-open',
+      hide_on_open:
+        row.id === 'article-hide-on-open' || row.id === 'article-saved-hoo',
       thumbs_down: Number(row.thumbs_down) === 1,
       rejected: Number(row.rejected) === 1,
       heuristic_score: (row.heuristic_score as number | null) ?? null,
       combined_score: (row.combined_score as number | null) ?? null,
+    }));
+
+    // Also capture the live GET /api/offline/articles payload merged just like cacheOfflineSnapshot
+    // (including simulating an older history window where savedArticles must carry authoritative hide_on_open).
+    const apiSnapshotRes = await getOfflineSnapshot({
+      locals: { sessionId: 'sess-parity' },
+    } as never);
+    const apiPayload = (await apiSnapshotRes.json()) as {
+      articles: Array<Record<string, unknown>>;
+      savedArticles: Array<Record<string, unknown>>;
+      historyArticles: Array<Record<string, unknown>>;
+    };
+    const mergedApiMap = new Map<string, Record<string, unknown>>();
+    for (const entry of [
+      ...apiPayload.articles,
+      // Simulate a pre-existing stale hide_on_open=true before savedArticles overwrites it authoritatively
+      { id: 'article-saved-manual-hide', hide_on_open: true },
+      ...apiPayload.savedArticles,
+      // Omit article-saved-hoo from historyArticles to prove savedArticles alone preserves its hide_on_open=1
+      ...apiPayload.historyArticles.filter(
+        (item) => item.id !== 'article-saved-hoo',
+      ),
+    ]) {
+      const id = String(entry.id);
+      mergedApiMap.set(id, { ...(mergedApiMap.get(id) ?? {}), ...entry });
+    }
+    const liveOfflineSnapshot = [...mergedApiMap.values()].map((row) => ({
+      ...row,
+      id: String(row.id),
+      title: String(row.title),
+      url: String(row.url),
+      feed_enabled: Number(row.feed_enabled) === 1,
+      read: Boolean(row.read),
+      saved: Boolean(row.saved),
+      hidden: Boolean(row.hidden),
+      hide_on_open: Boolean(row.hide_on_open),
+      thumbs_down: Boolean(row.thumbs_down),
+      rejected: Boolean(row.rejected || row.thumbs_down),
     }));
 
     const queries = [
@@ -1465,8 +1572,16 @@ describe('personal search engine', () => {
       'category:world category:science',
       'domain:example.org domain:example.com',
       'date:2020-01-01 date:7d quantum',
+      'after:30d after:7d before:2099-01-01 quantum',
       '-"do NOT merge" quantum',
     ];
+
+    // Queries scoped to cached offline tiers (unread + saved + history, i.e. non-unbookmarked-hidden/rejected)
+    const liveSnapshotQueries = queries.filter((q) =>
+      !q.endsWith('is:hidden') || q === 'quantum is:hidden -is:hidden'
+        ? !q.endsWith('is:rejected')
+        : false,
+    );
 
     const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
     try {
@@ -1493,6 +1608,18 @@ describe('personal search engine', () => {
 
         expect(offlineIds, `offline parity for "${query}"`).toEqual(onlineIds);
 
+        if (liveSnapshotQueries.includes(query)) {
+          const liveOfflineIds = searchCachedArticles(liveOfflineSnapshot, {
+            query,
+            sort: 'recent',
+            now,
+          }).articles.map((a) => a.id);
+          expect(
+            liveOfflineIds,
+            `live /api/offline/articles parity for "${query}"`,
+          ).toEqual(onlineIds);
+        }
+
         const singleCount = countSearchMatches(query);
         const batchedCount = batchCounts[idx];
         expect(batchedCount, `batch count parity for "${query}"`).toEqual(
@@ -1517,8 +1644,8 @@ describe('personal search engine', () => {
         const query = queries[idx]!;
         const id = createdIds[idx]!;
         const expected = countSearchMatches(query);
-        const fullItem = listed.find((s) => s.id === id);
-        const pinnedItem = pinned.find((s) => s.id === id);
+        const fullItem = listed.find((s) => s.id === id)!;
+        const pinnedItem = pinned.find((s) => s.id === id)!;
         expect(
           {
             totalCount: fullItem?.totalCount,
@@ -1526,6 +1653,19 @@ describe('personal search engine', () => {
           },
           `listSavedSearches parity for "${query}"`,
         ).toEqual(expected);
+
+        const hrefUrl = new URL(
+          buildPinnedSearchHref(pinnedItem),
+          'http://localhost',
+        );
+        expect(
+          findActiveSavedSearchId([pinnedItem], {
+            query: hrefUrl.searchParams.get('q') ?? '',
+            sort: hrefUrl.searchParams.get('sort'),
+          }),
+          `pinned href active match for "${query}"`,
+        ).toBe(id);
+
         if (isReadOnlySearchQuery(query)) {
           expect(
             {
@@ -1548,7 +1688,7 @@ describe('personal search engine', () => {
       dateNowSpy.mockRestore();
     }
 
-    // Unsupported is: tokens fail identically across online search, offline search, counts, and saved searches
+    // Unsupported is: tokens fail identically across online search, offline search, live offline snapshots, counts, and saved searches
     for (const invalid of [
       'is:',
       'is:""',
@@ -1568,6 +1708,11 @@ describe('personal search engine', () => {
       expect(
         () => searchCachedArticles(snapshot, { query: invalid, now }),
         `offline "${invalid}"`,
+      ).toThrow(SearchQueryError);
+      expect(
+        () =>
+          searchCachedArticles(liveOfflineSnapshot, { query: invalid, now }),
+        `live offline "${invalid}"`,
       ).toThrow(SearchQueryError);
       expect(() => countSearchMatches(invalid), `count "${invalid}"`).toThrow(
         SearchQueryError,

@@ -2,7 +2,10 @@ import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
-import { listHistoryArticles } from '#lib/server/history.ts';
+import {
+  buildPureHideOnOpenWhereClause,
+  listHistoryArticles,
+} from '#lib/server/history.ts';
 import {
   parseArticleSort,
   queryGlobalArticleRanking,
@@ -79,8 +82,10 @@ export const GET: RequestHandler = async ({ locals, url }) => {
           `
           SELECT a.id, a.feed_id, a.title, a.author, a.categories, a.url,
                  a.external_url, a.comments_url,
-                 a.summary, a.image_url, a.published_at, a.fetched_at,
-                 a.saved, a.read, a.hidden, a.rejected, a.thumbs_up, a.thumbs_down,
+                 a.summary, a.image_url, a.published_at, a.fetched_at, a.updated_at,
+                 a.saved, a.read, a.read_at, a.hidden, a.rejected, a.thumbs_up, a.thumbs_down,
+                 a.cleared_at, a.heuristic_score, a.combined_score,
+                 CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
                  f.title as feed_title, f.url as feed_url,
                  f.site_url as feed_site_url, f.category as feed_category,
                  f.open_mode as feed_open_mode, f.enabled as feed_enabled
@@ -110,8 +115,10 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         `
         SELECT a.id, a.feed_id, a.title, a.author, a.categories, a.url,
                a.external_url, a.comments_url,
-               a.summary, a.image_url, a.published_at, a.fetched_at,
-               a.saved, a.read, a.hidden, a.rejected, a.thumbs_up, a.thumbs_down,
+               a.summary, a.image_url, a.published_at, a.fetched_at, a.updated_at,
+               a.saved, a.read, a.read_at, a.hidden, a.rejected, a.thumbs_up, a.thumbs_down,
+               a.cleared_at, a.heuristic_score, a.combined_score,
+               CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
                f.title as feed_title, f.url as feed_url,
                f.site_url as feed_site_url, f.category as feed_category,
                f.open_mode as feed_open_mode, f.enabled as feed_enabled

@@ -33,7 +33,8 @@ function buildOfflineSvelteKitDataResponse(url: URL): Response | null {
     routePath !== '/' &&
     routePath !== '/inbox' &&
     routePath !== '/saved' &&
-    routePath !== '/history'
+    routePath !== '/history' &&
+    routePath !== '/search'
   ) {
     return null;
   }
@@ -63,28 +64,35 @@ function buildOfflineSvelteKitDataResponse(url: URL): Response | null {
         uses: { dependencies: ['app:reader-counts'] },
       }
     : null;
-  const pageNode = {
-    type: 'data',
-    data: [
-      {
-        category: 1,
-        sort: 2,
-        articles: 3,
-        page: 4,
-        totalPages: 4,
-        totalArticles: 5,
-        initialHasMore: 6,
-        snapshotAt: 5,
-      },
-      category,
-      sort,
-      [],
-      1,
-      0,
-      false,
-    ],
-    uses: { url: 1 },
-  };
+  const pageNode =
+    routePath === '/search'
+      ? {
+          type: 'data',
+          data: [{ savedSearches: 1 }, []],
+          uses: { dependencies: ['app:reader-counts'] },
+        }
+      : {
+          type: 'data',
+          data: [
+            {
+              category: 1,
+              sort: 2,
+              articles: 3,
+              page: 4,
+              totalPages: 4,
+              totalArticles: 5,
+              initialHasMore: 6,
+              snapshotAt: 5,
+            },
+            category,
+            sort,
+            [],
+            1,
+            0,
+            false,
+          ],
+          uses: { url: 1 },
+        };
   return new Response(
     JSON.stringify({
       type: 'data',

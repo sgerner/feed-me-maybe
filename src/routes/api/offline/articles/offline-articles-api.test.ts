@@ -17,10 +17,16 @@ describe('GET /api/offline/articles', () => {
     testDb.cleanup();
   });
 
-  it('includes categories, feed_category, feed_enabled, and rejected metadata in offline snapshots', async () => {
+  it('includes categories, feed_category, feed_enabled, rejected, and authoritative hide_on_open metadata in offline snapshots', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
     const db = getDb();
     const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'true', now);
 
     db.prepare(
       'INSERT INTO feeds (id, url, site_url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
@@ -86,6 +92,37 @@ describe('GET /api/offline/articles', () => {
       0,
     );
 
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, author, summary, content, categories,
+        published_at, fetched_at, created_at, updated_at, read, saved, hidden, rejected, thumbs_down
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'saved-hide-on-open-1',
+      'feed-1',
+      'guid-saved-hoo-1',
+      'https://example.com/saved-hoo-1',
+      'Saved Auto-Hidden Read Story',
+      'Barbara',
+      'Opened while saved',
+      '<p>Saved opened body</p>',
+      '["systems"]',
+      now - 3000,
+      now,
+      now,
+      now,
+      0,
+      0,
+      0,
+      0,
+      0,
+    );
+    recordInteraction('saved-hide-on-open-1', 'open');
+    applyArticleState({
+      articleIds: ['saved-hide-on-open-1'],
+      action: 'save',
+    });
+
     const response = await GET({
       locals: { sessionId: 'sess-1' },
     } as unknown as Parameters<typeof GET>[0]);
@@ -103,15 +140,30 @@ describe('GET /api/offline/articles', () => {
       categories: '["distributed","consensus"]',
       feed_category: 'Systems',
       rejected: 0,
+      hide_on_open: 0,
     });
 
-    expect(payload.savedArticles).toHaveLength(1);
-    expect(payload.savedArticles[0]).toMatchObject({
+    expect(payload.savedArticles).toHaveLength(2);
+    expect(
+      payload.savedArticles.find((item) => item.id === 'saved-rejected-1'),
+    ).toMatchObject({
       id: 'saved-rejected-1',
       categories: '["compilers"]',
       feed_category: 'Systems',
       rejected: 1,
+      hide_on_open: 0,
     });
-    expect(payload.historyArticles).toEqual([]);
+    expect(
+      payload.savedArticles.find((item) => item.id === 'saved-hide-on-open-1'),
+    ).toMatchObject({
+      id: 'saved-hide-on-open-1',
+      read: 1,
+      saved: 1,
+      hidden: 1,
+      hide_on_open: 1,
+    });
+    expect(payload.historyArticles.map((item) => item.id)).toEqual([
+      'saved-hide-on-open-1',
+    ]);
   });
 });

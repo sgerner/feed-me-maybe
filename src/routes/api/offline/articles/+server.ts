@@ -4,6 +4,7 @@ import type { OfflineArticle } from '#lib/offline/types.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   buildHistoryVisibleWhereClause,
+  buildPureHideOnOpenWhereClause,
   readOrderExpression,
 } from '#lib/server/history.ts';
 import { rankingOrderExpression } from '#lib/server/ranking.ts';
@@ -29,7 +30,8 @@ export const GET: RequestHandler = async ({ locals }) => {
   const savedSort = `ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC`;
   const savedArticles = db
     .prepare(
-      `SELECT ${columns}
+      `SELECT ${columns},
+              CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open
        FROM articles a JOIN feeds f ON f.id = a.feed_id
        WHERE a.saved = 1
        ${savedSort}
@@ -62,6 +64,7 @@ export const GET: RequestHandler = async ({ locals }) => {
          LIMIT ?
        )
        SELECT ${columns},
+              0 AS hide_on_open,
               (r.rank_score - MIN((r.feed_rank - 1) * 2.5, 15)) AS offline_rank_score
        FROM ranked_unread r
        JOIN articles a ON a.id = r.id
