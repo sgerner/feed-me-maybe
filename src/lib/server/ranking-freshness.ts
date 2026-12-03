@@ -324,6 +324,9 @@ export function refreshRankingAfterProfileMutations(
       ? reconcileAutoHiddenArticlesWithDetails({
           featureKeys: options.changedFeatureKeys,
           allowUnhide: true,
+          skipUnhiddenScoreUpdate: true,
+          now,
+          db,
         })
       : { unhiddenArticleIds: [] };
     const enabledUnhidden = reconciled.unhiddenArticleIds.length
@@ -351,7 +354,7 @@ export function refreshRankingAfterProfileMutations(
          WHERE id IN (SELECT value FROM json_each(?))`,
       ).run(enabledJson);
     }
-    updateHeuristicScores(allExistingIds);
+    updateHeuristicScores(allExistingIds, { now, db });
     if (allEnabledIds.length > 0) {
       db.prepare(
         `UPDATE ranking_refresh_queue
@@ -410,6 +413,9 @@ function refreshCohortTargets(input: {
       featureKeys: input.changedFeatureKeys,
       excludeArticleIds: input.preserveHiddenArticleIds,
       allowUnhide: input.allowAutoHideReconcileUnhide,
+      skipUnhiddenScoreUpdate: true,
+      now: input.now,
+      db,
     });
     const combinedTargets = [
       ...new Set([...targetIds, ...reconciled.unhiddenArticleIds]),
@@ -450,10 +456,13 @@ function refreshCohortTargets(input: {
           modelEvalIds.push(articleId);
         }
       }
-      updateHeuristicScores(scoreOnlyIds);
-      newlyHiddenIds = applyPreferenceModelToArticles(modelEvalIds);
+      updateHeuristicScores(scoreOnlyIds, { now: input.now, db });
+      newlyHiddenIds = applyPreferenceModelToArticles(modelEvalIds, {
+        now: input.now,
+        db,
+      });
     } else {
-      updateHeuristicScores(combinedTargets);
+      updateHeuristicScores(combinedTargets, { now: input.now, db });
     }
     const newlyHiddenSet = new Set(newlyHiddenIds);
     const activeEnabledTargetIds = enabledTargetIds.filter(
@@ -904,7 +913,11 @@ export function refreshRankingAfterGlobalProfileMutation(
             unhiddenArticleIds: [] as string[],
             remainingAutoHiddenIds: [] as string[],
           }
-        : reconcileAutoHiddenArticlesWithDetails({ skipHeuristicUpdate: true });
+        : reconcileAutoHiddenArticlesWithDetails({
+            skipHeuristicUpdate: true,
+            now,
+            db,
+          });
       const extraUnhiddenIds = [
         ...new Set([
           ...(options.unhiddenArticleIds || []),
@@ -980,7 +993,7 @@ export function refreshRankingAfterGlobalProfileMutation(
         if (hasPreferences) {
           applyPreferenceModelToArticles(
             recentCandidateRows.map((row) => row.id),
-            { skipHeuristicUpdate: true },
+            { skipHeuristicUpdate: true, now, db },
           );
         }
 
@@ -1001,7 +1014,7 @@ export function refreshRankingAfterGlobalProfileMutation(
             ...extraUnhiddenIds,
             ...reconciled.remainingAutoHiddenIds,
           ],
-          { interactionsCleared },
+          { interactionsCleared, now, db },
         );
         const overridesJson = JSON.stringify(
           Object.fromEntries(personalizedScores),

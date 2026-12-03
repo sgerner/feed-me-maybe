@@ -902,8 +902,54 @@ describe('Database initialization', () => {
             cleared_at INTEGER,
             heuristic_score REAL DEFAULT 0,
             combined_score REAL DEFAULT 0,
+            jev_score REAL,
+            jev_processed_at INTEGER,
+            jev_error TEXT NOT NULL DEFAULT '',
+            ranking_refreshed_at INTEGER,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE article_state_history (
+            id TEXT PRIMARY KEY,
+            operation_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+            action TEXT NOT NULL,
+            before_state TEXT NOT NULL DEFAULT '{}',
+            after_state TEXT NOT NULL DEFAULT '{}',
+            created_at INTEGER NOT NULL,
+            undone_at INTEGER
+          );
+          CREATE INDEX idx_article_state_history_operation ON article_state_history(operation_id);
+          CREATE INDEX idx_article_state_history_article ON article_state_history(article_id, created_at);
+          CREATE UNIQUE INDEX idx_article_state_history_idempotency ON article_state_history(idempotency_key, article_id);
+          CREATE TABLE ranking_refresh_queue (
+            article_id TEXT PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
+            requested_revision INTEGER NOT NULL,
+            heuristic_revision INTEGER,
+            not_before INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+          );
+          CREATE INDEX idx_ranking_refresh_due ON ranking_refresh_queue(not_before, created_at);
+          CREATE TABLE saved_searches (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            query TEXT NOT NULL DEFAULT '',
+            sort TEXT NOT NULL DEFAULT 'relevance',
+            description TEXT DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+          CREATE VIRTUAL TABLE article_search USING fts5(
+            article_id UNINDEXED,
+            title,
+            author,
+            summary,
+            content,
+            feed_title,
+            category,
+            tokenize = 'unicode61 remove_diacritics 2'
           );
           CREATE TABLE user_interactions (
             id TEXT PRIMARY KEY,
@@ -1202,24 +1248,30 @@ describe('Database initialization', () => {
           .get(),
       ).toBe('true');
 
+      const { rebuildArticleHeuristicScores } =
+        await import('#lib/server/preferences.ts');
       let repairCalls = 0;
       expect(
         runPendingRankingRepair(() => {
           repairCalls += 1;
-          return 3;
+          return rebuildArticleHeuristicScores();
         }),
       ).toBe(3);
       expect(repairCalls).toBe(1);
       expect(
         runPendingRankingRepair(() => {
           repairCalls += 1;
-          return 3;
+          return rebuildArticleHeuristicScores();
         }),
       ).toBe(0);
       expect(repairCalls).toBe(1);
 
-      const { getArticleState, listRecoveryArticles } =
-        await import('#lib/server/article-state.ts');
+      const {
+        applyArticleState,
+        getArticleState,
+        listRecoveryArticles,
+        undoArticleState,
+      } = await import('#lib/server/article-state.ts');
       expect(getArticleState('u-boosted')).toMatchObject({
         thumbsUp: true,
         boosted: true,
@@ -1247,6 +1299,23 @@ describe('Database initialization', () => {
       expect(recoveryAfterUpgrade.articles[0]?.hideReason).toBe(
         'preference_model',
       );
+
+      // Verify post-upgrade state transitions and undo work cleanly on migrated rows.
+      const boostedRecovery = applyArticleState({
+        articleIds: ['u-auto-hidden'],
+        action: 'boost',
+      });
+      expect(getArticleState('u-auto-hidden')).toMatchObject({
+        thumbsUp: true,
+        boosted: true,
+        hidden: false,
+      });
+      undoArticleState(boostedRecovery.operationId);
+      expect(getArticleState('u-auto-hidden')).toMatchObject({
+        thumbsUp: false,
+        boosted: false,
+        hidden: true,
+      });
 
       // Re-running initialization is idempotent.
       ensureDatabaseInitialized();

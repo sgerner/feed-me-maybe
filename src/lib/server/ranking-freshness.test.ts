@@ -1222,10 +1222,27 @@ describe('ranking freshness after explicit feedback', () => {
     expect(queuedAfterReject.has('sib-scored')).toBe(false);
     expect(queuedAfterReject.has('sib-unscored-cross-feed')).toBe(false);
 
-    // Counterbalancing positive boosts unhide recovering siblings, update heuristic_score, and re-queue them
-    recordInteraction('sib-pos-vote', 'boost');
-    insertObit('sib-pos-vote-2', { fetchedOffsetMs: 36_000, score: 0.8 });
-    recordInteraction('sib-pos-vote-2', 'boost');
+    // Counterbalancing positive boosts unhide recovering siblings, update heuristic_score, and re-queue them without duplicate WITH recovered(...) score writes
+    const preparedDuringRecovery: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      preparedDuringRecovery.push(sql);
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+    try {
+      recordInteraction('sib-pos-vote', 'boost');
+      insertObit('sib-pos-vote-2', { fetchedOffsetMs: 36_000, score: 0.8 });
+      recordInteraction('sib-pos-vote-2', 'boost');
+    } finally {
+      prepareSpy.mockRestore();
+    }
+    expect(
+      preparedDuringRecovery.some((sql) =>
+        sql.includes('WITH recovered(id, heuristic_score, combined_score)'),
+      ),
+    ).toBe(false);
 
     const recoveredScored = db
       .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')

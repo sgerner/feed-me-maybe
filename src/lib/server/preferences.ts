@@ -1823,68 +1823,6 @@ export function getPreferenceStateForArticle(
   return computePreferenceStateFromFeatures(features, resolvedByKey);
 }
 
-export function getPreferenceStatesForArticles(
-  articleIds: string[],
-  options: { now?: number; db?: Database.Database } = {},
-): Map<string, PreferenceState> {
-  const result = new Map<string, PreferenceState>();
-  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
-  if (!uniqueIds.length) return result;
-
-  const db = options.db ?? getDb();
-  const contexts = getArticleContexts(uniqueIds, db);
-  const featuresByArticle = new Map<string, Feature[]>();
-  const uniqueFeaturePairs = new Map<string, [string, string]>();
-
-  for (const id of uniqueIds) {
-    const ctx = contexts.get(id);
-    if (!ctx) {
-      result.set(id, { adjustment: 0, totalNegativeEvidence: 0 });
-      continue;
-    }
-    const features = extractFeatures(ctx);
-    featuresByArticle.set(id, features);
-    for (const feature of features) {
-      uniqueFeaturePairs.set(`${feature.type}|${feature.label}`, [
-        feature.type,
-        feature.label,
-      ]);
-    }
-  }
-
-  const allPrefRows: PreferenceMemoryInputRow[] = [];
-  if (uniqueFeaturePairs.size > 0) {
-    const pairs = [...uniqueFeaturePairs.values()];
-    for (let offset = 0; offset < pairs.length; offset += 350) {
-      const chunk = pairs.slice(offset, offset + 350);
-      const placeholders = chunk.map(() => '(?, ?)').join(', ');
-      const params = chunk.flatMap(([type, label]) => [type, label]);
-      const rows = db
-        .prepare(
-          `
-          SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced
-          FROM user_preference_memory
-          WHERE (type, label) IN (${placeholders})
-        `,
-        )
-        .all(...params) as PreferenceMemoryInputRow[];
-      allPrefRows.push(...rows);
-    }
-  }
-
-  const now = options.now ?? Date.now();
-  const resolvedByKey = new Map(
-    resolveNetPreferences(allPrefRows, { now }).map((item) => [
-      `${item.type}|${item.label}`,
-      item,
-    ]),
-  );
-  for (const [id, features] of featuresByArticle) {
-    result.set(id, computePreferenceStateFromFeatures(features, resolvedByKey));
-  }
-  return result;
-}
-
 const AUTO_HIDE_MIN_NEGATIVE_EVIDENCE = 2.5;
 
 function shouldAutoHideFromPreferenceState(
@@ -2152,6 +2090,7 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
   allowUnhide?: boolean;
   skipHeuristicUpdate?: boolean;
   skipScoreUpdate?: boolean;
+  skipUnhiddenScoreUpdate?: boolean;
   feedIds?: string[];
   now?: number;
   db?: Database.Database;
@@ -2281,6 +2220,9 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
   const skipScoreUpdate = Boolean(
     options?.skipScoreUpdate || options?.skipHeuristicUpdate,
   );
+  const skipUnhiddenScoreUpdate = Boolean(
+    skipScoreUpdate || options?.skipUnhiddenScoreUpdate,
+  );
   const activeIds = activeCandidates.map((row) => row.id);
   const prefStates = computePreferenceStatesBatch(activeCandidates, db, now);
   const explicitlyHidden = getExplicitlyHiddenArticleIds(activeIds, db);
@@ -2319,7 +2261,7 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
   }
 
   if (unhiddenRows.length > 0) {
-    if (skipScoreUpdate) {
+    if (skipUnhiddenScoreUpdate) {
       for (
         let offset = 0;
         offset < unhiddenArticleIds.length;
@@ -2461,50 +2403,6 @@ export function reconcileAutoHiddenArticles(
       skipHeuristicUpdate: options.skipHeuristicUpdate,
     }).unhiddenArticleIds.length;
   return db.inTransaction ? run() : db.transaction(run).immediate();
-}
-
-export function hasActiveHideOnOpen(articleId: string): boolean {
-  const db = getDb();
-  const state = db
-    .prepare(
-      `
-      SELECT interaction_type
-      FROM user_interactions
-      WHERE article_id = ?
-        AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
-        AND (
-          interaction_type != 'hide'
-          OR (
-            COALESCE(
-              json_extract(
-                CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-                '$.auto'
-              ),
-              0
-            ) = 1
-            AND COALESCE(
-              json_extract(
-                CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-                '$.reason'
-              ),
-              'hide_on_open'
-            ) != 'preference_model'
-          )
-        )
-        AND COALESCE(
-          json_extract(
-            CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-            '$.undone_at'
-          ),
-          0
-        ) = 0
-      ORDER BY timestamp DESC, rowid DESC
-      LIMIT 1
-    `,
-    )
-    .get(articleId) as { interaction_type: string } | undefined;
-
-  return state?.interaction_type === 'hide';
 }
 
 export type ArticleHideReason =
@@ -2892,53 +2790,20 @@ export function getActivelyHiddenArticleIds(articleIds: string[]): Set<string> {
   return result;
 }
 
-export function hasActiveHide(articleId: string): boolean {
-  const db = getDb();
-  const safeMeta =
-    "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
-  const state = db
-    .prepare(
-      `
-      SELECT ui.interaction_type
-      FROM user_interactions ui
-      WHERE ui.article_id = ?
-        AND (
-          (
-            ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject')
-            AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
-          )
-          OR (
-            ui.interaction_type = 'boost'
-            AND (
-              COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
-              OR EXISTS (
-                SELECT 1 FROM article_state_history ash
-                WHERE ash.article_id = ui.article_id
-                  AND ash.operation_id = json_extract(${safeMeta}, '$.operation_id')
-                  AND ash.undone_at IS NULL
-              )
-            )
-          )
-        )
-      ORDER BY ui.timestamp DESC, ui.rowid DESC
-      LIMIT 1
-    `,
-    )
-    .get(articleId) as { interaction_type: string } | undefined;
-
-  return state?.interaction_type === 'hide';
-}
-
 export function calculateHeuristicScoresForArticles(
   articleIds: string[],
-  options: { interactionsCleared?: boolean } = {},
+  options: {
+    interactionsCleared?: boolean;
+    now?: number;
+    db?: Database.Database;
+  } = {},
 ): Map<string, number> {
   const scores = new Map<string, number>();
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return scores;
 
-  const db = getDb();
-  const now = Date.now();
+  const db = options.db ?? getDb();
+  const now = options.now ?? Date.now();
   const prefRows = db
     .prepare(
       `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced
