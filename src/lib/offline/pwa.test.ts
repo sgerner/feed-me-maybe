@@ -113,6 +113,7 @@ describe('offline PWA contract', () => {
     expect(offlineScript).toContain('item.scope === scope');
     expect(offlineScript).toContain('heading.textContent = article.title');
     expect(offlineScript).toContain('queueOfflineAction');
+    expect(offlineScript).toContain("entry.id === 'briefing-' + requestedDays");
   });
 
   it('renders the cached AI briefing in static/offline.html even after 8 fallback or empty responses', async () => {
@@ -272,13 +273,25 @@ describe('offline PWA contract', () => {
       'utf8',
     );
 
-    expect(digestPage).toContain('id: `briefing-${nextDays}`');
+    const clientDigestHelpers = readFileSync(
+      resolve(root, 'src/lib/client/digest.ts'),
+      'utf8',
+    );
+    const offlineStore = readFileSync(
+      resolve(root, 'src/lib/offline/store.ts'),
+      'utf8',
+    );
+
+    expect(digestPage).toContain('return `briefing-${days}`;');
+    expect(digestPage).toContain('id: buildOfflineDigestId(');
     expect(digestPage).not.toContain(
       'id: `briefing-${nextDays}-${data.generatedAt}`',
     );
-    expect(digestPage).toContain(
-      "inferDigestSynthesisStatus(payload) !== 'fallback'",
+    expect(digestPage).toContain("loaded.synthesisStatus !== 'empty'");
+    expect(clientDigestHelpers).toContain(
+      "return status === 'ai' || status === 'heuristic';",
     );
+    expect(offlineStore).toContain("record.synthesisStatus === 'fallback'");
     expect(digestPage).toContain('summary: article.summary ?? null');
     expect(layoutPage).toContain(
       'summary: matched.summary || article.summary || null',
