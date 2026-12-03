@@ -1354,6 +1354,13 @@
     payload: OfflineJsonValue;
   } {
     const payload = loaded as unknown as OfflineJsonValue;
+    if (loaded.isHistorical && loaded.signature) {
+      return {
+        id: `briefing-snap-${encodeURIComponent(loaded.signature)}`,
+        generatedAt: loaded.generatedAt,
+        payload,
+      };
+    }
     if (loaded.category) {
       return {
         id: `briefing-cat-${encodeURIComponent(loaded.category)}-${nextDays}`,
@@ -1381,11 +1388,12 @@
   ): CachedDigest | undefined {
     const selected = selectCachedBriefing(cached, query);
     if (selected) return selected;
-    if (query.signature) return undefined;
+    if (query.signature || query.category || query.feedId) return undefined;
     return cached.find((item) => {
       const payload = item.payload as Partial<WeeklyDigest> | null;
       return Boolean(
         payload &&
+        !payload.isHistorical &&
         payload.windowDays === query.days &&
         inferDigestSynthesisStatus(payload) !== 'fallback',
       );
@@ -1469,9 +1477,12 @@
           if (!isStillActiveQuery()) return;
           const exactSnapshot = pickOfflineCachedBriefing(cached, query);
           if (exactSnapshot) {
-            const nextDigest = briefingFromLegacy(
+            const rawNextDigest = briefingFromLegacy(
               exactSnapshot.payload as unknown as WeeklyDigest,
             );
+            const nextDigest: WeeklyDigest = rawNextDigest.isHistorical
+              ? rawNextDigest
+              : { ...rawNextDigest, isHistorical: true };
             resetIncludedPagination();
             revalidateIncludedFilters(nextDigest);
             digest = nextDigest;
@@ -1524,14 +1535,12 @@
           ? rawLoaded
           : { ...rawLoaded, windowDays: nextDays };
 
-      if (
-        !loaded.isHistorical &&
-        loaded.synthesisStatus !== 'empty' &&
-        loaded.totalArticles > 0
-      ) {
+      if (loaded.synthesisStatus !== 'empty' && loaded.totalArticles > 0) {
         void cacheDigest(
           offlineScope(),
           buildCacheDigestRecord(loaded, nextDays),
+          {},
+          { preserveArticleOrder: true },
         ).catch(() => undefined);
       }
 
@@ -1583,9 +1592,13 @@
 
       const cachedBriefing = pickOfflineCachedBriefing(cached, query);
       if (cachedBriefing) {
-        const nextDigest = briefingFromLegacy(
+        const rawNextDigest = briefingFromLegacy(
           cachedBriefing.payload as unknown as WeeklyDigest,
         );
+        const nextDigest: WeeklyDigest =
+          query.signature && !rawNextDigest.isHistorical
+            ? { ...rawNextDigest, isHistorical: true }
+            : rawNextDigest;
         const loadedDays = nextDigest.windowDays || query.days;
         resetIncludedPagination();
         revalidateIncludedFilters(nextDigest);
@@ -1647,14 +1660,34 @@
       onShortcut: handleDigestShortcut,
     });
 
+    if (
+      initialState.hasSnapshot &&
+      initialState.digest.synthesisStatus !== 'empty' &&
+      initialState.digest.totalArticles > 0
+    ) {
+      void cacheDigest(
+        offlineScope(),
+        buildCacheDigestRecord(
+          initialState.digest,
+          initialState.digest.windowDays || selectedDays,
+        ),
+        {},
+        { preserveArticleOrder: true },
+      ).catch(() => undefined);
+    }
+
     const mountedUrl = getActivePageUrl();
     const initialRefresh = ['1', 'true'].includes(
       (mountedUrl.searchParams.get('refresh') || '').trim().toLowerCase(),
     );
     const currentQuery = parseUrlQueryParams(mountedUrl.searchParams);
+    const effectiveInitialRefresh = initialRefresh && !currentQuery.signature;
     syncDigestUrl(currentQuery);
-    if (initialRefresh || buildQueryKey(currentQuery) !== lastLoadedQueryKey) {
-      void loadDigest({ force: initialRefresh, query: currentQuery });
+    if (
+      effectiveInitialRefresh ||
+      buildQueryKey(currentQuery) !== lastLoadedQueryKey
+    ) {
+      void loadDigest({ force: effectiveInitialRefresh, query: currentQuery });
     }
 
     return () => {

@@ -480,6 +480,68 @@ describe('GET /api/offline/articles', () => {
         thumbs_down: true,
         hide_reason: 'rejected',
       });
+
+      // Regenerate a newer live 7d issue (including late-arrival-unprompted and excluding hidden/paused/aged stories),
+      // then run offline restore again: both the live 7d slot AND the superseded #154 historical snapshot (generatedIssue.signature)
+      // must be hydrated offline without AI calls, preserving generatedIssue's exact saved-story membership and order!
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      ).run(now + 4_000);
+      const newerLiveIssue = await getWeeklyDigestArticles({
+        now: now + 4_000,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(newerLiveIssue.signature).not.toBe(generatedIssue.signature);
+      expect(newerLiveIssue.allArticles[0]?.id).toBe('late-arrival-unprompted');
+
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 5_000);
+      aiSpy.mockClear();
+
+      const secondRes = await GET({ locals: { sessionId: 'sess' } } as never);
+      expect(secondRes.status).toBe(200);
+      expect(aiSpy).not.toHaveBeenCalled();
+
+      memory.reset();
+      const secondOk = await refreshOfflineArticleBodies('reader', async () =>
+        secondRes.clone(),
+      );
+      expect(secondOk).toBe(true);
+      expect(aiSpy).not.toHaveBeenCalled();
+
+      const { selectCachedBriefing } = await import('#lib/client/digest.ts');
+      const restoredDigests = await getCachedDigests('reader');
+      const liveOffline = selectCachedBriefing(restoredDigests, { days: 7 });
+      expect(
+        (liveOffline?.payload as { signature?: string; isHistorical?: boolean })
+          ?.signature,
+      ).toBe(newerLiveIssue.signature);
+      expect(
+        (liveOffline?.payload as { isHistorical?: boolean })?.isHistorical,
+      ).toBe(false);
+
+      const snapshotOffline = selectCachedBriefing(restoredDigests, {
+        days: 7,
+        signature: generatedIssue.signature,
+      });
+      expect(snapshotOffline).toBeDefined();
+      const snapshotPayload = snapshotOffline!.payload as {
+        signature: string;
+        isHistorical: boolean;
+        allArticles: Array<{ id: string; read: number; saved: number }>;
+      };
+      expect(snapshotPayload.signature).toBe(generatedIssue.signature);
+      expect(snapshotPayload.isHistorical).toBe(true);
+      expect(snapshotPayload.allArticles.map((a) => a.id)).toEqual(
+        generatedIds.slice(0, 60),
+      );
+      expect(snapshotPayload.allArticles[0]).toMatchObject({
+        id: 'orig-lead',
+        read: 1,
+        saved: 1,
+      });
     } finally {
       aiSpy.mockRestore();
     }

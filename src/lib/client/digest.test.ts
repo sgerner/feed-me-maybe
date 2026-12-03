@@ -175,6 +175,34 @@ describe('client digest helpers', () => {
         signature: 'sig-expired-missing',
       }),
     ).toBeUndefined();
+
+    // Historical snapshots are excluded from live window/fallback selection unless explicitly requested by signature
+    const historicalSeven = {
+      id: 'briefing-snap-sig-old-7',
+      generatedAt: 9_000,
+      updatedAt: 9_000,
+      payload: {
+        ...createEmptyDigest(9_000),
+        windowDays: 7,
+        signature: 'sig-old-7',
+        isHistorical: true,
+        totalArticles: 8,
+        synthesisStatus: 'ai',
+        aiEnabled: true,
+        aiGenerated: true,
+        headline: 'Historical 7d Snapshot',
+      } satisfies WeeklyDigestResult,
+    };
+    expect(findMatchingCachedBriefing([historicalSeven], 7)).toBeUndefined();
+    expect(
+      selectCachedBriefing([historicalSeven, globalSeven], { days: 7 }),
+    ).toBe(globalSeven);
+    expect(
+      selectCachedBriefing([historicalSeven, globalSeven], {
+        days: 7,
+        signature: 'sig-old-7',
+      }),
+    ).toBe(historicalSeven);
   });
 
   it('aborts stale fetches immediately on window/scope/signature switch or unmount while preserving same-query refresh flights', () => {

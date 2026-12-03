@@ -641,6 +641,12 @@ function isAuthoritativeDigestRecord(
   return isAuthoritativeDigestPayload(item.payload);
 }
 
+function isHistoricalDigestRecord(
+  item: Pick<CachedDigest, 'payload'>,
+): boolean {
+  return asObjectRecord(item.payload)?.isHistorical === true;
+}
+
 function isFallbackDigestPayload(payload: OfflineJsonValue): boolean {
   const record = asObjectRecord(payload);
   if (!record || isAuthoritativeDigestPayload(payload)) return false;
@@ -683,8 +689,6 @@ function getDigestWindowDays(
 function getDigestSlotKey(
   digestOrPayload: Pick<OfflineDigest, 'id' | 'payload'> | OfflineJsonValue,
 ): string | null {
-  const days = getDigestWindowDays(digestOrPayload);
-  if (days === null) return null;
   const maybeDigest = asObjectRecord(digestOrPayload);
   const payload =
     maybeDigest &&
@@ -693,6 +697,17 @@ function getDigestSlotKey(
       ? maybeDigest.payload
       : digestOrPayload;
   const record = asObjectRecord(payload);
+  if (record?.isHistorical === true) {
+    const sig =
+      typeof record.signature === 'string' ? record.signature.trim() : '';
+    if (sig) return `snapshot\u0000${sig}`;
+    if (maybeDigest && typeof maybeDigest.id === 'string' && maybeDigest.id) {
+      return `snapshot-id\u0000${maybeDigest.id}`;
+    }
+    return null;
+  }
+  const days = getDigestWindowDays(digestOrPayload);
+  if (days === null) return null;
   const category =
     typeof record?.category === 'string' && record.category.trim()
       ? record.category.trim()
@@ -1020,6 +1035,9 @@ function sortCachedDigests(a: CachedDigest, b: CachedDigest): number {
     Number(isAuthoritativeDigestRecord(b)) -
     Number(isAuthoritativeDigestRecord(a));
   if (authDiff !== 0) return authDiff;
+  const liveDiff =
+    Number(!isHistoricalDigestRecord(b)) - Number(!isHistoricalDigestRecord(a));
+  if (liveDiff !== 0) return liveDiff;
   return b.updatedAt - a.updatedAt || a.key.localeCompare(b.key);
 }
 
@@ -1381,7 +1399,7 @@ export async function cacheOfflineSnapshot(
     await commitArticleChanges(existing, kept);
   });
 
-  for (const digest of snapshot.digests ?? []) {
+  for (const digest of [...(snapshot.digests ?? [])].reverse()) {
     await cacheDigest(userScope, digest, limits, {
       preserveArticleOrder: true,
     });

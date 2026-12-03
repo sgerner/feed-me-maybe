@@ -1615,4 +1615,206 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
 
     await unmountPage();
   });
+
+  it('preserves saved-story membership and order across SSR signature hydration, history switches, and offline restore', async () => {
+    memoryOfflineDb.reset();
+    const now = 1_760_000_000_000;
+    // Build 65 snapshot stories where saved generation order intentionally disagrees with current rank_score:
+    // snap-1 has rank_score 1 (demoted after generation), snap-2 has rank_score 999 (boosted after generation),
+    // and snap-61..snap-65 have higher rank_score (500+) than snap-3..snap-60 so any client score re-sort would corrupt both membership and order!
+    const snapshotArticles: DigestArticle[] = Array.from(
+      { length: 65 },
+      (_, idx) => {
+        const n = idx + 1;
+        const driftedRankScore =
+          n === 1 ? 1 : n === 2 ? 999 : n > 60 ? 500 + n : 200 - n;
+        return makeDigestArticle(
+          `snap-${n}`,
+          'feed-alpha',
+          'Alpha Systems',
+          `Saved Snapshot Story ${n}`,
+          driftedRankScore,
+          now - n * 60_000,
+        );
+      },
+    );
+    const savedSnapshot = makeBriefingFixture({
+      generatedAt: now - 86_400_000,
+      windowDays: 7,
+      signature: 'sig-saved-65',
+      isHistorical: true,
+      headline: 'Saved 65-Story Snapshot',
+      totalArticles: 65,
+      allArticles: snapshotArticles,
+      themes: [
+        {
+          name: 'Alpha Coverage',
+          summary: '2 articles centered on Alpha Coverage.',
+          articles: [snapshotArticles[0], snapshotArticles[1]],
+        },
+      ],
+      topStories: [
+        {
+          article: snapshotArticles[0],
+          reason: 'Original lead story.',
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: ['snap-1'],
+        },
+      ],
+      missedStories: [
+        {
+          article: snapshotArticles[2],
+          reason: 'Original third story.',
+          status: 'ongoing',
+          sourceCount: 1,
+          relatedArticleIds: ['snap-3'],
+        },
+      ],
+      briefing: {
+        headline: 'Saved 65-Story Snapshot',
+        summary: 'Saved historical summary.',
+        topSignal: [
+          {
+            article: snapshotArticles[0],
+            reason: 'Original lead story.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['snap-1'],
+          },
+        ],
+        worthYourTime: [
+          {
+            article: snapshotArticles[2],
+            reason: 'Original third story.',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['snap-3'],
+          },
+        ],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      activeFeeds: [
+        { feedId: 'feed-alpha', title: 'Alpha Systems', count: 65 },
+      ],
+      history: [
+        {
+          generatedAt: now,
+          windowDays: 7,
+          headline: 'Live 7-Day Briefing',
+          totalArticles: 3,
+          deduplicatedArticles: 2,
+          signature: 'sig-live-7',
+        },
+        {
+          generatedAt: now - 86_400_000,
+          windowDays: 7,
+          headline: 'Saved 65-Story Snapshot',
+          totalArticles: 65,
+          deduplicatedArticles: 65,
+          signature: 'sig-saved-65',
+        },
+      ],
+    });
+    const liveSevenDay = makeBriefingFixture({
+      generatedAt: now,
+      windowDays: 7,
+      signature: 'sig-live-7',
+      isHistorical: false,
+      headline: 'Live 7-Day Briefing',
+      history: savedSnapshot.history,
+    });
+
+    let isOffline = false;
+    const fetchedSearches: string[] = [];
+
+    const ctx = await mountDigestPage(
+      async (url) => {
+        fetchedSearches.push(url.search);
+        if (isOffline) {
+          throw new TypeError('Failed to fetch');
+        }
+        const sig = url.searchParams.get('signature');
+        if (sig === 'sig-saved-65') {
+          return Response.json(savedSnapshot);
+        }
+        return Response.json(liveSevenDay);
+      },
+      {
+        initialUrl:
+          'http://localhost/digest?days=7&signature=sig-saved-65&refresh=1',
+        ssrData: savedSnapshot,
+      },
+    );
+    await ctx.flushUi();
+
+    // SSR ?signature= with &refresh=1 must NOT trigger a redundant client fetch on mount
+    expect(fetchedSearches).toEqual([]);
+    expect(ctx.target.querySelector('[data-snapshot-banner]')).not.toBeNull();
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Saved 65-Story Snapshot',
+    );
+
+    // Return to live briefing while online -> caches live 7d without overwriting sig-saved-65
+    ctx.activateButton(ctx.findButtonByText('Return to live briefing'));
+    await ctx.flushUi();
+    expect(fetchedSearches).toEqual(['?days=7']);
+    expect(ctx.target.querySelector('[data-snapshot-banner]')).toBeNull();
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Live 7-Day Briefing',
+    );
+
+    // Go offline and click Saved 65-Story Snapshot in Briefing history -> restores exact 1..60 order and membership!
+    isOffline = true;
+    const savedHistoryBtn = ctx.target.querySelector(
+      'button[data-history-signature="sig-saved-65"]',
+    ) as HTMLButtonElement;
+    expect(savedHistoryBtn).not.toBeNull();
+    ctx.activateButton(savedHistoryBtn);
+    await ctx.flushUi();
+
+    expect(ctx.target.querySelector('[data-offline-banner]')).not.toBeNull();
+    expect(ctx.target.querySelector('[data-snapshot-banner]')).not.toBeNull();
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Saved 65-Story Snapshot',
+    );
+
+    const browseBtn = [
+      ...ctx.target.querySelectorAll(
+        'section[aria-labelledby="all-included"] button',
+      ),
+    ].find((btn) => btn.textContent?.includes('Browse')) as HTMLButtonElement;
+    expect(browseBtn?.textContent?.trim()).toBe('Browse 60');
+    ctx.activateButton(browseBtn);
+    await ctx.flushUi();
+
+    const renderedIncludedIds = [
+      ...ctx.target.querySelectorAll(
+        'section[aria-labelledby="all-included"] article[data-article-id]',
+      ),
+    ].map((el) => el.getAttribute('data-article-id'));
+    expect(renderedIncludedIds).toEqual(
+      Array.from({ length: 60 }, (_, idx) => `snap-${idx + 1}`),
+    );
+
+    // Clicking the latest history item (sig-live-7, cached with isHistorical: false) while offline still renders [data-snapshot-banner],
+    // and Return to live briefing restores the live cached 7d briefing without [data-snapshot-banner]!
+    const latestHistoryBtn = ctx.target.querySelector(
+      'button[data-history-signature="sig-live-7"]',
+    ) as HTMLButtonElement;
+    ctx.activateButton(latestHistoryBtn);
+    await ctx.flushUi();
+    expect(ctx.target.querySelector('[data-snapshot-banner]')).not.toBeNull();
+
+    ctx.activateButton(ctx.findButtonByText('Return to live briefing'));
+    await ctx.flushUi();
+    expect(ctx.target.querySelector('[data-snapshot-banner]')).toBeNull();
+    expect(ctx.target.querySelector('[data-offline-banner]')).not.toBeNull();
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Live 7-Day Briefing',
+    );
+
+    await ctx.unmountPage();
+  });
 });

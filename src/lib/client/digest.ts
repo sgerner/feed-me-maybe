@@ -229,6 +229,7 @@ export function findMatchingCachedBriefing<T extends { payload: unknown }>(
   const expectedCategory = scope?.category ?? null;
   const expectedFeedId = scope?.feedId ?? null;
   const matchesScope = (payload: Partial<WeeklyDigest>): boolean =>
+    !payload.isHistorical &&
     payload.windowDays === selectedDays &&
     (payload.category ?? null) === expectedCategory &&
     (payload.feedId ?? null) === expectedFeedId;
@@ -274,7 +275,9 @@ export function selectCachedBriefing<
   const expectedFeedId = query.feedId ?? null;
   const sameScope = cached.filter((item) => {
     const payload = item?.payload as Partial<WeeklyDigest> | null;
-    if (!payload || typeof payload !== 'object') return false;
+    if (!payload || typeof payload !== 'object' || payload.isHistorical) {
+      return false;
+    }
     return (
       (payload.category ?? null) === expectedCategory &&
       (payload.feedId ?? null) === expectedFeedId

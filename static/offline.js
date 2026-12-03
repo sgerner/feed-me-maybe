@@ -1157,7 +1157,7 @@
         isElementNode(/** @type {Node} */ (event.target))
           ? event.target
           : null;
-      const anchor = target ? target.closest('a') : null;
+      const anchor = target ? target.closest('a[href]') : null;
       if (!anchor) return;
       const href = anchor.getAttribute('href') || '';
       if (extractSameDocumentFragment(href, article.url) !== null) {
@@ -1195,12 +1195,45 @@
   }
 
   /**
+   * @param {CachedDigest} entry
+   * @returns {boolean}
+   */
+  function isAuthoritativeDigestEntry(entry) {
+    if (isAiDigestEntry(entry)) return true;
+    const payload = entry.payload;
+    return (
+      payload !== null &&
+      typeof payload === 'object' &&
+      !Array.isArray(payload) &&
+      (payload.synthesisStatus === 'heuristic' ||
+        (payload.aiEnabled === false && payload.synthesisStatus !== 'fallback'))
+    );
+  }
+
+  /**
+   * @param {CachedDigest} entry
+   * @returns {boolean}
+   */
+  function isHistoricalDigestEntry(entry) {
+    const payload = entry.payload;
+    return (
+      payload !== null &&
+      typeof payload === 'object' &&
+      !Array.isArray(payload) &&
+      payload.isHistorical === true
+    );
+  }
+
+  /**
    * @param {CachedDigest[]} digests
    */
   function renderDigest(digests) {
     const sorted = digests.sort(
       (left, right) =>
-        Number(isAiDigestEntry(right)) - Number(isAiDigestEntry(left)) ||
+        Number(isAuthoritativeDigestEntry(right)) -
+          Number(isAuthoritativeDigestEntry(left)) ||
+        Number(!isHistoricalDigestEntry(right)) -
+          Number(!isHistoricalDigestEntry(left)) ||
         right.updatedAt - left.updatedAt,
     );
     const searchParams = new URLSearchParams(location.search);
@@ -1223,7 +1256,10 @@
           );
         })
       : null;
-    const windowMatches = sorted.filter((entry) => {
+    const liveCandidates = sorted.filter(
+      (entry) => !isHistoricalDigestEntry(entry),
+    );
+    const windowMatches = liveCandidates.filter((entry) => {
       const payload = entry.payload;
       if (
         payload !== null &&
@@ -1245,9 +1281,31 @@
         entry.id === 'briefing-' + requestedDays
       );
     });
+    const sameScopeFallbacks =
+      requestedCategory || requestedFeedId
+        ? liveCandidates.filter((entry) => {
+            const payload = entry.payload;
+            if (
+              payload === null ||
+              typeof payload !== 'object' ||
+              Array.isArray(payload)
+            ) {
+              return false;
+            }
+            const entryCat =
+              typeof payload.category === 'string' ? payload.category : '';
+            const entryFeed =
+              typeof payload.feedId === 'string' ? payload.feedId : '';
+            return (
+              entryCat === requestedCategory && entryFeed === requestedFeedId
+            );
+          })
+        : liveCandidates;
     const matched = requestedSignature
       ? signatureMatch
-      : windowMatches.find(isAiDigestEntry) || windowMatches[0] || sorted[0];
+      : windowMatches.find(isAuthoritativeDigestEntry) ||
+        windowMatches[0] ||
+        sameScopeFallbacks[0];
     const rawPayload = matched?.payload;
     const digest =
       rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)

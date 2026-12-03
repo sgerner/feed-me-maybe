@@ -3250,7 +3250,8 @@ export function getCachedOfflineDigests(
     value: string;
     updated_at: number;
   }>;
-  if (rows.length === 0) return [];
+  const history = loadHistory(db);
+  if (rows.length === 0 && history.length === 0) return [];
 
   const bySlot = new Map<
     string,
@@ -3303,7 +3304,7 @@ export function getCachedOfflineDigests(
     }
   }
 
-  if (bySlot.size === 0) return [];
+  if (bySlot.size === 0 && history.length === 0) return [];
   const orderedSlots = [...bySlot.entries()].sort(([, left], [, right]) => {
     const aiDiff =
       Number(isPreservedAiCachePayload(right.cached)) -
@@ -3321,8 +3322,8 @@ export function getCachedOfflineDigests(
   });
 
   const aiState = getAiCacheState(db, { skipCredentialDecryption: true });
-  const history = loadHistory(db);
   const digests: OfflineDigest[] = [];
+  const seenSignatures = new Set<string>();
 
   for (const [
     slotId,
@@ -3349,9 +3350,51 @@ export function getCachedOfflineDigests(
     if (hydrated.totalArticles === 0 || hydrated.synthesisStatus === 'empty') {
       continue;
     }
+    if (cached.signature) {
+      seenSignatures.add(cached.signature);
+    }
     const projected = projectDigestResponse(hydrated);
     digests.push({
       id: slotId,
+      generatedAt: projected.generatedAt,
+      payload: JSON.parse(JSON.stringify(projected)) as OfflineJsonValue,
+    });
+  }
+
+  for (const entry of history) {
+    if (digests.length >= maxDigests) break;
+    if (
+      !entry?.raw ||
+      !entry.signature ||
+      seenSignatures.has(entry.signature)
+    ) {
+      continue;
+    }
+    const normalizedRaw = normalizeStoredDigestRaw(entry.raw);
+    if (!normalizedRaw) continue;
+    const hydrated = hydrateSnapshotDigest(
+      db,
+      {
+        signature: entry.signature,
+        generatedAt: entry.generatedAt,
+        windowDays: normalizeWindowDays(entry.windowDays),
+        category: normalizeScopeValue(entry.category),
+        feedId: normalizeScopeValue(entry.feedId),
+        articleIds: entry.articleIds,
+        source: entry.source,
+        raw: normalizedRaw,
+      },
+      aiState.enabled,
+      history,
+      true,
+    );
+    if (hydrated.totalArticles === 0 || hydrated.synthesisStatus === 'empty') {
+      continue;
+    }
+    seenSignatures.add(entry.signature);
+    const projected = projectDigestResponse(hydrated);
+    digests.push({
+      id: `briefing-snap-${encodeURIComponent(entry.signature)}`,
       generatedAt: projected.generatedAt,
       payload: JSON.parse(JSON.stringify(projected)) as OfflineJsonValue,
     });
