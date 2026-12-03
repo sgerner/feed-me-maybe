@@ -162,6 +162,7 @@ export function shouldExtractArticleFullText(article: {
   content?: unknown;
   saved?: unknown;
   feed_css_selector?: unknown;
+  feed_remove_selector?: unknown;
 }): boolean {
   const rawContent = typeof article.content === 'string' ? article.content : '';
   if (
@@ -184,7 +185,11 @@ export function shouldExtractArticleFullText(article: {
     typeof article.feed_css_selector === 'string'
       ? article.feed_css_selector
       : null;
-  return shouldCrawlArticleBody(origin, cssSelector);
+  const removeSelector =
+    typeof article.feed_remove_selector === 'string'
+      ? article.feed_remove_selector
+      : null;
+  return shouldCrawlArticleBody(origin, cssSelector, removeSelector);
 }
 
 export function getArticleCrawlRow(
@@ -248,6 +253,164 @@ export function getArticlePublisherTargetUrl(
   row: Pick<ArticleCrawlRow, 'url' | 'external_url'>,
 ): string {
   return (row.external_url || '').trim() || row.url;
+}
+
+export type PublisherFetchOutcome =
+  | {
+      ok: true;
+      title: string;
+      content: string;
+      imageUrl?: string;
+      selectorMatched?: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+      retryable?: boolean;
+      retryAt?: number;
+      httpStatus?: number;
+      ssrfBlocked?: boolean;
+    };
+
+export const MIN_SHORTER_SELECTOR_EXTRACTION_CHARS = 80;
+
+export async function fetchArticlePublisherOutcome(
+  row: Pick<
+    ArticleCrawlRow,
+    'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
+  >,
+): Promise<PublisherFetchOutcome> {
+  const targetUrl = getArticlePublisherTargetUrl(row);
+  if (!targetUrl) {
+    return { ok: false, error: 'Article has no publisher URL' };
+  }
+  const proxyBaseUrl = row.feed_use_proxy
+    ? getConfiguredProxyBaseUrl()
+    : undefined;
+  const cssSelector = row.feed_css_selector?.trim() || undefined;
+
+  let rawExtracted: Awaited<
+    ReturnType<typeof archiveModule.fetchPublisherArticle>
+  > = null;
+  let capturedFailure: archiveModule.PublisherFetchFailure | null = null;
+  let captureFn: typeof archiveModule.capturePublisherFetchFailure | undefined;
+  try {
+    if (typeof archiveModule.capturePublisherFetchFailure === 'function') {
+      captureFn = archiveModule.capturePublisherFetchFailure;
+    }
+  } catch {
+    captureFn = undefined;
+  }
+
+  try {
+    let invokedCaptureCallback = false;
+    if (captureFn) {
+      const captured = await captureFn(() => {
+        invokedCaptureCallback = true;
+        return archiveModule.fetchPublisherArticle(
+          targetUrl,
+          proxyBaseUrl,
+          cssSelector,
+        );
+      });
+      if (invokedCaptureCallback && captured && typeof captured === 'object') {
+        rawExtracted = captured.value;
+        capturedFailure = captured.failure ?? null;
+      } else if (!invokedCaptureCallback) {
+        rawExtracted = await archiveModule.fetchPublisherArticle(
+          targetUrl,
+          proxyBaseUrl,
+          cssSelector,
+        );
+      }
+    } else {
+      rawExtracted = await archiveModule.fetchPublisherArticle(
+        targetUrl,
+        proxyBaseUrl,
+        cssSelector,
+      );
+    }
+  } catch (error) {
+    const classified = classifyPublisherFetchFailure(error);
+    return {
+      ok: false,
+      error: classified.error,
+      ...(classified.retryable ? { retryable: true } : {}),
+      ...(classified.retryAt !== undefined
+        ? { retryAt: classified.retryAt }
+        : {}),
+      ...(classified.httpStatus !== undefined
+        ? { httpStatus: classified.httpStatus }
+        : {}),
+      ...(classified.ssrfBlocked ? { ssrfBlocked: true } : {}),
+    };
+  }
+
+  if (rawExtracted && hasStoredArticleBody(rawExtracted.content)) {
+    return {
+      ok: true,
+      title: rawExtracted.title,
+      content: rawExtracted.content,
+      ...(rawExtracted.imageUrl !== undefined
+        ? { imageUrl: rawExtracted.imageUrl }
+        : {}),
+      ...(rawExtracted.selectorMatched ? { selectorMatched: true } : {}),
+    };
+  }
+
+  const inlineFailure =
+    rawExtracted && typeof rawExtracted === 'object'
+      ? (rawExtracted as {
+          error?: unknown;
+          retryable?: unknown;
+          retryAt?: unknown;
+          httpStatus?: unknown;
+          ssrfBlocked?: unknown;
+        })
+      : null;
+  if (capturedFailure) {
+    return {
+      ok: false,
+      error: capturedFailure.error,
+      ...(capturedFailure.retryable ? { retryable: true } : {}),
+      ...(capturedFailure.retryAt !== undefined
+        ? { retryAt: Math.round(capturedFailure.retryAt) }
+        : {}),
+      ...(capturedFailure.httpStatus !== undefined
+        ? { httpStatus: capturedFailure.httpStatus }
+        : {}),
+      ...(capturedFailure.ssrfBlocked ? { ssrfBlocked: true } : {}),
+    };
+  }
+  if (
+    inlineFailure &&
+    (inlineFailure.retryable ||
+      typeof inlineFailure.httpStatus === 'number' ||
+      typeof inlineFailure.retryAt === 'number')
+  ) {
+    return {
+      ok: false,
+      error:
+        typeof inlineFailure.error === 'string' && inlineFailure.error
+          ? inlineFailure.error
+          : 'Failed to extract full text from publisher',
+      ...(inlineFailure.retryable ? { retryable: true } : {}),
+      ...(typeof inlineFailure.retryAt === 'number' &&
+      Number.isFinite(inlineFailure.retryAt)
+        ? { retryAt: Math.round(inlineFailure.retryAt) }
+        : {}),
+      ...(typeof inlineFailure.httpStatus === 'number' &&
+      Number.isFinite(inlineFailure.httpStatus)
+        ? { httpStatus: inlineFailure.httpStatus }
+        : {}),
+      ...(inlineFailure.ssrfBlocked ? { ssrfBlocked: true } : {}),
+    };
+  }
+
+  return {
+    ok: false,
+    error: 'Failed to extract full text from publisher',
+  };
 }
 
 export async function fetchArticlePublisherContent(
@@ -406,6 +569,7 @@ export function applyArticleContentUpgrade(
     imageUrl?: string | null;
     archiveUrl?: string | null;
     force?: boolean;
+    selectorMatched?: boolean;
     source?: ArticleContentUpgradeSource;
     interactive?: boolean;
     settleCrawl?: boolean;
@@ -507,6 +671,9 @@ export function applyArticleContentUpgrade(
         alternateSameDocUrl,
       );
       const extractedPlainLength = stripHtml(sanitizedContent).length;
+      const summaryPlainLength = isStoredGarbageText(fresh.summary)
+        ? 0
+        : stripHtml(fresh.summary || '').length;
       const previousLength = getStoredPlainTextLength(
         fresh.content,
         fresh.summary,
@@ -521,11 +688,20 @@ export function applyArticleContentUpgrade(
         Boolean(options.force) &&
         hasStoredArticleBody(sanitizedContent) &&
         !isStoredGarbageText(sanitizedContent) &&
+        (!summaryPlainLength || extractedPlainLength > summaryPlainLength) &&
+        sanitizedContent !== (fresh.content || '');
+      const selectorCleanReplacement =
+        Boolean(options.selectorMatched) &&
+        Boolean(fresh.feed_css_selector?.trim()) &&
+        !isStoredGarbageText(sanitizedContent) &&
+        extractedPlainLength >= MIN_SHORTER_SELECTOR_EXTRACTION_CHARS &&
+        extractedPlainLength > summaryPlainLength &&
         sanitizedContent !== (fresh.content || '');
       const textUpgraded =
         (extractedPlainLength > previousLength && extractedPlainLength > 0) ||
         addsRichMediaBody ||
-        forcedReplacement;
+        forcedReplacement ||
+        selectorCleanReplacement;
       const restoresMissingIds =
         !textUpgraded &&
         Boolean(allowFootnoteRepair) &&
@@ -931,64 +1107,26 @@ export async function crawlAndSaveArticleFullText(
     };
   }
 
-  let extracted: Awaited<ReturnType<typeof fetchArticlePublisherContent>>;
-  let capturedFailure: archiveModule.PublisherFetchFailure | null = null;
-  let captureFn: typeof archiveModule.capturePublisherFetchFailure | undefined;
-  try {
-    if (typeof archiveModule.capturePublisherFetchFailure === 'function') {
-      captureFn = archiveModule.capturePublisherFetchFailure;
-    }
-  } catch {
-    captureFn = undefined;
-  }
-  try {
-    let invokedCaptureCallback = false;
-    if (captureFn) {
-      const captured = await captureFn(() => {
-        invokedCaptureCallback = true;
-        return fetchArticlePublisherContent(initial);
-      });
-      if (invokedCaptureCallback && captured && typeof captured === 'object') {
-        extracted = captured.value;
-        capturedFailure = captured.failure ?? null;
-      } else if (!invokedCaptureCallback) {
-        extracted = await fetchArticlePublisherContent(initial);
-      } else {
-        extracted = null;
-      }
-    } else {
-      extracted = await fetchArticlePublisherContent(initial);
-    }
-  } catch (error) {
-    return classifyPublisherFetchFailure(error);
-  }
-  if (!extracted) {
-    if (capturedFailure) {
-      return {
-        status: 'failed',
-        upgraded: false,
-        error: capturedFailure.error,
-        ...(capturedFailure.retryable ? { retryable: true } : {}),
-        ...(capturedFailure.retryAt !== undefined
-          ? { retryAt: Math.round(capturedFailure.retryAt) }
-          : {}),
-        ...(capturedFailure.httpStatus !== undefined
-          ? { httpStatus: capturedFailure.httpStatus }
-          : {}),
-        ...(capturedFailure.ssrfBlocked ? { ssrfBlocked: true } : {}),
-      };
-    }
+  const fetched = await fetchArticlePublisherOutcome(initial);
+  if (!fetched.ok) {
     return {
       status: 'failed',
       upgraded: false,
-      error: 'Failed to extract full text from publisher',
+      error: fetched.error,
+      ...(fetched.retryable ? { retryable: true } : {}),
+      ...(fetched.retryAt !== undefined ? { retryAt: fetched.retryAt } : {}),
+      ...(fetched.httpStatus !== undefined
+        ? { httpStatus: fetched.httpStatus }
+        : {}),
+      ...(fetched.ssrfBlocked ? { ssrfBlocked: true } : {}),
     };
   }
 
   const committed = applyArticleContentUpgrade(articleId, {
-    content: extracted.content,
-    imageUrl: extracted.imageUrl,
+    content: fetched.content,
+    imageUrl: fetched.imageUrl,
     force: Boolean(options.force),
+    selectorMatched: Boolean(fetched.selectorMatched),
     interactive: options.interactive,
     source:
       options.source ?? (options.interactive ? 'app_open' : 'background_crawl'),

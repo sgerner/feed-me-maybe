@@ -1091,5 +1091,101 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
         )
         .get('art-force-clean'),
     ).toEqual({ analysis_status: 'ready', processed_at: null });
+
+    // 5) Revisiting a previously hide_on_open-hidden article with failed AI metadata in ?mode=iframe queues 1 initial interactive ai_process job while preserving jev_score
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, jev_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES ('art-hoo-iframe-failed', 'feed-inline-full', 'https://example.com/iframe-failed', 'Iframe Failed Recovery', 'Lead paragraph.', ?, 1, 1, 0.85, 82, ?, ?, ?)`,
+    ).run(inlineFullHtml, now, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-hoo-iframe', 'art-hoo-iframe-failed', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run(now - 500);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, created_at)
+       VALUES ('meta-hoo-iframe', 'art-hoo-iframe-failed', '', 'failed', 'Transient provider timeout', ?)`,
+    ).run(now - 500);
+
+    await load({
+      params: { id: 'art-hoo-iframe-failed' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-hoo-iframe-failed?mode=iframe',
+      ),
+    } as never);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, analysis_error FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hoo-iframe-failed'),
+    ).toEqual({ analysis_status: 'pending', analysis_error: '' });
+    expect(
+      db
+        .prepare(
+          "SELECT status, json_extract(payload, '$.interactive') AS interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-hoo-iframe-failed'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued', interactive: 1 });
+    await runDueJobs();
+    await runDueJobs();
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hoo-iframe-failed'),
+    ).toEqual({ analysis_status: 'ready' });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('art-hoo-iframe-failed'),
+    ).toEqual({ jev_score: 0.85 });
+
+    // 6) Opening an unanalyzed hide_on_open stub during active Retry-After crawl cooldown promotes crawl without premature stub AI, then runs 1 full-text AI enrichment after cooldown
+    const cooldownRetryAt = now + 60_000;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, jev_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES ('art-hoo-cooldown', 'feed-inline-full', 'https://example.com/hoo-cooldown', 'Cooldown Hidden Story', 'Short teaser.', '<p>Short teaser.</p>', 0.86, 84, ?, ?, ?)`,
+    ).run(now, now, now);
+    enqueueArticleCrawl('art-hoo-cooldown', {
+      feedId: 'feed-inline-full',
+      now,
+      scheduledAt: cooldownRetryAt,
+      retryAt: cooldownRetryAt,
+    });
+
+    vi.mocked(fetchPublisherArticle).mockClear();
+    await load({
+      params: { id: 'art-hoo-cooldown' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-hoo-cooldown?mode=app'),
+    } as never);
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-hoo-cooldown'",
+        )
+        .get(),
+    ).toEqual({ count: 0 });
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Cooldown Hidden Story',
+      content:
+        '<article><p>Full publisher story extracted after Retry-After cooldown elapsed for a hide_on_open article.</p></article>',
+      imageUrl: undefined,
+    });
+    const llmCallsBeforeCooldown = llmCalls;
+    const jevCallsBeforeCooldown = jevCalls;
+    await runDueJobs({ now: cooldownRetryAt + 1 });
+    await runDueJobs({ now: cooldownRetryAt + 2 });
+    expect(llmCalls - llmCallsBeforeCooldown).toBe(1);
+    expect(jevCalls - jevCallsBeforeCooldown).toBe(0);
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('art-hoo-cooldown'),
+    ).toEqual({ jev_score: 0.86 });
   });
 });

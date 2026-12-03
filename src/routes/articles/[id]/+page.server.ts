@@ -4,7 +4,10 @@ import {
   isArticleOpenMode,
   type ArticleOpenMode,
 } from '#lib/constants/article-open-modes.ts';
-import { isArticleEligibleForInteractiveAi } from '#lib/server/ai/eligibility.ts';
+import {
+  hasPreferenceModelAutoHide,
+  isArticleEligibleForInteractiveAi,
+} from '#lib/server/ai/eligibility.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
@@ -353,9 +356,7 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
           interactive: true,
           now,
           scheduledAt: retrySchedule,
-          ...(outcome.retryAt !== undefined
-            ? { retryAt: outcome.retryAt }
-            : {}),
+          retryAt: retrySchedule,
         });
       } else if (outcome.status !== 'upgraded') {
         settleArticleCrawlJob(
@@ -507,9 +508,9 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
   if (
     !upgradedInApp &&
     !upgradedInArchive &&
-    (effectiveMode === 'app' || effectiveMode === 'archive') &&
-    wasOpenable &&
     Boolean(article.hidden) &&
+    (Boolean(article.read) || Boolean(article.saved)) &&
+    (Boolean(article.saved) || !hasPreferenceModelAutoHide(params.id, db)) &&
     isAiProcessingConfigured() &&
     hasArticleAnalysisText(
       (article.summary as string | null) ?? null,

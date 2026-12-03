@@ -817,4 +817,90 @@ describe('POST /api/articles/[id]/content', () => {
         .all(),
     ).toEqual([{ articleId: 'art-unanalyzed-lead', interactive: 1 }]);
   });
+
+  it('supports shorter clean CSS-selector replacements and persists HTTP 429 Retry-After cooldowns on 502', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const db = getDb();
+    const now = Date.now();
+    const retryAt = now + 90_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-clean-sel',
+      'https://example.com/clean.xml',
+      'Clean Selector Feed',
+      '.article-main',
+      now,
+      now,
+    );
+
+    const bloatedContent = `<div class="nav">${'Site navigation links and newsletter promo boilerplate. '.repeat(14)}</div><p>Core post.</p>`;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-sel-shorter', 'feed-clean-sel', 'https://example.com/sel-shorter', 'Selector Shorter Story', 'Short feed teaser.', ?, 1, ?, ?, ?),
+         ('art-manual-429', 'feed-clean-sel', 'https://example.com/manual-429', 'Rate Limited Manual Story', 'Short feed teaser.', '<p>Short feed teaser.</p>', 0, ?, ?, ?)`,
+    ).run(bloatedContent, now, now, now, now, now, now);
+
+    const cleanSelectorHtml =
+      '<article class="article-main"><p>Focused technical post extracted cleanly via the configured CSS selector without surrounding navigation clutter.</p></article>';
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Selector Shorter Story',
+      content: cleanSelectorHtml,
+      imageUrl: undefined,
+      selectorMatched: true,
+    });
+
+    const shorterRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-sel-shorter' },
+    } as Parameters<typeof POST>[0]);
+    expect(shorterRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .pluck()
+        .get('art-sel-shorter'),
+    ).toContain('Focused technical post extracted cleanly');
+
+    vi.mocked(fetchPublisherArticle).mockRejectedValueOnce(
+      new ProviderHttpError('Publisher rate limited', 429, retryAt),
+    );
+    const rateLimitRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-manual-429' },
+      request: new Request(
+        'http://localhost/api/articles/art-manual-429/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(rateLimitRes.status).toBe(502);
+    expect(await rateLimitRes.json()).toMatchObject({
+      retryable: true,
+      httpStatus: 429,
+      retryAt: Math.round(retryAt),
+    });
+
+    const queuedCrawl = db
+      .prepare(
+        `SELECT status, scheduled_at, result
+         FROM jobs
+         WHERE type = 'article_crawl'
+           AND json_extract(payload, '$.articleId') = 'art-manual-429'`,
+      )
+      .get() as { status: string; scheduled_at: number; result: string };
+    expect(queuedCrawl.status).toBe('queued');
+    expect(queuedCrawl.scheduled_at).toBeGreaterThanOrEqual(retryAt);
+    expect(JSON.parse(queuedCrawl.result)).toMatchObject({
+      retryAt: Math.round(retryAt),
+    });
+  });
 });

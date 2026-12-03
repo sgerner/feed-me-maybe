@@ -41,7 +41,17 @@ describe('article body origin provenance', () => {
     }
 
     expect(hasStoredArticleBody('<div>   </div>')).toBe(false);
+    expect(hasStoredArticleBody('<div>   </div>', 'Summary fallback')).toBe(
+      true,
+    );
     expect(inferBodyOriginFromText('', '<div>   </div>')).toBe('empty');
+    expect(
+      inferBodyOriginFromText('', '<pre><code>&lt;Button /&gt;</code></pre>'),
+    ).toBe('full');
+    expect(inferBodyOriginFromText('', '<p>Vec&lt;String&gt; note</p>')).toBe(
+      'summary',
+    );
+    expect(shouldCrawlArticleBody('full', '', '.newsletter-cta')).toBe(true);
   });
 
   it('distinguishes multi-block and >=480-char full bodies from <1200-char ellipsis teasers', () => {
