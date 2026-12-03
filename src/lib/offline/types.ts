@@ -113,6 +113,7 @@ export interface OfflineLibrarySnapshot {
   articles?: OfflineArticle[];
   savedArticles?: OfflineArticle[];
   digests?: OfflineDigest[];
+  serverRevision?: number;
 }
 
 export interface OfflineSyncStatus {

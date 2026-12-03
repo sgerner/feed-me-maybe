@@ -1,13 +1,12 @@
 <script lang="ts">
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
-  import { goto } from '$app/navigation';
-  import { page as pageStore } from '$app/state';
+  import type { ArticleSort } from '#lib/constants/article-sort.ts';
   import { syncFeeds } from '#lib/feeds.ts';
 
-  type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
     id: string;
     url: string;
@@ -15,18 +14,13 @@
     feed_open_mode?: string | null;
   };
 
-  const SORT_OPTIONS: Array<{ value: ArticleSort; label: string }> = [
-    { value: 'ranked', label: 'Ranked' },
-    { value: 'newest', label: 'Newest' },
-    { value: 'oldest', label: 'Oldest' },
-  ];
-
   let { data: pageData } = $props<{
     data: {
       category?: string;
       sort?: ArticleSort;
       articles: Article[];
       initialHasMore: boolean;
+      nextCursor?: string | null;
       page: number;
       snapshotAt: number;
     };
@@ -55,17 +49,6 @@
     }
   });
 
-  function setSort(nextSort: ArticleSort) {
-    const next = new URL(pageStore.url.href);
-    if (nextSort === 'ranked') {
-      next.searchParams.delete('sort');
-    } else {
-      next.searchParams.set('sort', nextSort);
-    }
-    next.searchParams.delete('page');
-    void goto(`${next.pathname}${next.search}`, { reset: false });
-  }
-
   async function handleSync() {
     if (syncing) return;
     syncing = true;
@@ -87,22 +70,13 @@
     srOnly={!pageData.category}
   />
   <FeedToolbar>
-    <div class="feed-sort-tabs" role="group" aria-label="Sort articles">
-      {#each SORT_OPTIONS as option (option.value)}
-        <button
-          type="button"
-          class="feed-sort-tab"
-          class:feed-sort-tab-active={currentSort === option.value}
-          aria-pressed={currentSort === option.value}
-          onclick={() => setSort(option.value)}>{option.label}</button
-        >
-      {/each}
-    </div>
+    <ArticleSortPills sort={currentSort} ariaLabel="Sort articles" />
   </FeedToolbar>
   {#key `${pageData.category || ''}:${currentSort}`}
     <ArticleList
       bind:articles
       initialHasMore={pageData.initialHasMore}
+      initialNextCursor={pageData.nextCursor}
       initialPage={pageData.page}
       liveUpdates
       {loadMoreSearchParams}

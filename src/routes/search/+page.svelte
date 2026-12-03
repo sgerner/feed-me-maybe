@@ -1161,6 +1161,7 @@
         readDismissedQueueIds(
           sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
           canonicalOrigin,
+          String(pageStore.data.userId || 'admin'),
         ),
       );
       const restoredArticles =

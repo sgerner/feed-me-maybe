@@ -26,10 +26,13 @@
   } from '#lib/offline/index.ts';
   import {
     buildReaderArticleHref,
+    canSkipServerNeighbors,
+    normalizeReaderQueue,
     READER_QUEUE_STORAGE_KEY,
     readDismissedQueueIds,
     serializeReaderQueue,
     validateStreamOrigin,
+    type ReaderQueue,
   } from '#lib/reader-queue.ts';
 
   type HideReason =
@@ -107,6 +110,7 @@
   let reasonCounts = $state<RecoveryReasonCounts>({ ...EMPTY_COUNTS });
   let feeds = $state<RecoveryFeedOption[]>([]);
   let selectedReason = $state<RecoveryReasonFilter>('actionable');
+  let selectedKind = $state<'hidden' | null>(null);
   let selectedFeedId = $state('');
   let searchInput = $state('');
   let appliedQuery = $state('');
@@ -137,7 +141,11 @@
   let scrollSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
 
   const openCachedArticle = getContext<
-    ((article: OfflineArticle) => Promise<void>) | undefined
+    | ((
+        article: OfflineArticle,
+        options?: { origin?: string | null },
+      ) => Promise<void>)
+    | undefined
   >('openCachedArticle');
 
   const selectableArticles = $derived(articles.slice(0, MAX_BATCH_RESTORE));
@@ -165,11 +173,14 @@
 
   function buildRecoveryOrigin(opts: {
     reason: RecoveryReasonFilter;
+    kind?: 'hidden' | null;
     feedId: string;
     query: string;
   }): string {
     const params = new SvelteURLSearchParams();
-    if (opts.reason !== 'actionable') {
+    if (opts.kind === 'hidden') {
+      params.set('kind', 'hidden');
+    } else if (opts.reason !== 'actionable') {
       params.set('reason', opts.reason);
     }
     if (opts.feedId) {
@@ -185,6 +196,7 @@
   const canonicalRecoveryOrigin = $derived(
     buildRecoveryOrigin({
       reason: selectedReason,
+      kind: selectedKind,
       feedId: selectedFeedId,
       query: appliedQuery,
     }),
@@ -309,15 +321,22 @@
     restoringRecoveryScroll = false;
   }
 
-  function recoveryArticleHref(articleId: string): string {
-    return buildReaderArticleHref(articleId, { from: recoverySource });
+  function recoveryArticleHref(
+    articleId: string,
+    options: { queued?: boolean } = {},
+  ): string {
+    return buildReaderArticleHref(articleId, {
+      from: recoverySource,
+      queued: options.queued,
+    });
   }
 
-  function writeRecoveryReaderQueue(): void {
+  function writeRecoveryReaderQueue(): ReaderQueue | null {
     try {
-      const serialized = serializeReaderQueue({
+      const queue = normalizeReaderQueue({
         ids: articles.map((item) => item.id),
         source: recoverySource,
+        scope: offlineScope(),
         pagination:
           !offlineFallback && nextCursor
             ? {
@@ -325,16 +344,21 @@
                 nextCursor,
                 limit: PAGE_LIMIT,
                 feedId: selectedFeedId || null,
-                reason: selectedReason,
+                ...(selectedKind === 'hidden'
+                  ? { kindFilter: 'hidden' as const }
+                  : { reason: selectedReason }),
                 query: appliedQuery.trim(),
               }
             : null,
       });
-      if (serialized) {
-        sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
-      }
+      if (!queue) return null;
+      const serialized = serializeReaderQueue(queue);
+      if (!serialized) return null;
+      sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
+      return queue;
     } catch {
       // Direct reader navigation still works without session storage.
+      return null;
     }
   }
 
@@ -419,10 +443,16 @@
       rawReason &&
       REASON_OPTIONS.some((option) => option.value === rawReason)
     ) {
+      selectedKind = null;
       selectedReason = rawReason as RecoveryReasonFilter;
+    } else if (rawKind === 'hidden') {
+      selectedKind = 'hidden';
+      selectedReason = 'all';
     } else if (rawKind === 'rejected') {
+      selectedKind = null;
       selectedReason = 'rejected';
     } else if (rawKind === 'all') {
+      selectedKind = null;
       selectedReason = 'all';
     }
     const rawFeedId = searchParams.get('feedId')?.trim();
@@ -438,7 +468,9 @@
 
   async function syncUrlFilters() {
     const params = new SvelteURLSearchParams();
-    if (selectedReason !== 'actionable') {
+    if (selectedKind === 'hidden') {
+      params.set('kind', 'hidden');
+    } else if (selectedReason !== 'actionable') {
       params.set('reason', selectedReason);
     }
     if (selectedFeedId) {
@@ -530,7 +562,9 @@
       reasonCounts = nextCounts;
 
       articles = feedAndQueryMatched.filter((item) =>
-        matchesActiveReason(effectiveHideReason(item), selectedReason),
+        selectedKind === 'hidden'
+          ? item.hidden
+          : matchesActiveReason(effectiveHideReason(item), selectedReason),
       );
       nextCursor = null;
       offlineFallback = true;
@@ -593,8 +627,12 @@
       }
       const params = new SvelteURLSearchParams({
         limit: String(PAGE_LIMIT),
-        reason: selectedReason,
       });
+      if (selectedKind === 'hidden') {
+        params.set('kind', 'hidden');
+      } else {
+        params.set('reason', selectedReason);
+      }
       if (selectedFeedId) params.set('feedId', selectedFeedId);
       if (appliedQuery.trim()) params.set('q', appliedQuery.trim());
       if (append && nextCursor) params.set('cursor', nextCursor);
@@ -730,7 +768,14 @@
     nextReason: RecoveryReasonFilter,
     emptyStateTrigger?: HTMLElement | null,
   ) {
-    if (selectedReason === nextReason && !loading && !errorMessage) return;
+    if (
+      selectedKind === null &&
+      selectedReason === nextReason &&
+      !loading &&
+      !errorMessage
+    ) {
+      return;
+    }
     const focusGuard = emptyStateTrigger
       ? createFocusGuard(emptyStateTrigger)
       : null;
@@ -739,6 +784,7 @@
       searchDebounceTimer = null;
     }
     appliedQuery = searchInput.trim();
+    selectedKind = null;
     selectedReason = nextReason;
     resetPaginationAndSelection();
     void syncUrlFilters();
@@ -807,6 +853,7 @@
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
     }
+    selectedKind = null;
     selectedReason = 'actionable';
     selectedFeedId = '';
     searchInput = '';
@@ -907,8 +954,9 @@
     article: RecoveryArticle,
   ) {
     flushRecoverySnapshot();
-    writeRecoveryReaderQueue();
+    const writtenQueue = writeRecoveryReaderQueue();
     if (
+      event.defaultPrevented ||
       event.button !== 0 ||
       event.metaKey ||
       event.ctrlKey ||
@@ -936,8 +984,16 @@
           hidden: article.hidden,
           thumbs_down: article.thumbsDown,
         },
+        { origin: recoverySource },
       );
+      return;
     }
+    event.preventDefault();
+    await goto(
+      recoveryArticleHref(article.id, {
+        queued: canSkipServerNeighbors(writtenQueue, article.id),
+      }),
+    );
   }
 
   async function removeArticlesAndRefocus(
@@ -975,6 +1031,7 @@
     operationId: string,
     snapshotArticles: RecoveryArticle[],
     restoreFilters: {
+      kind: 'hidden' | null;
       reason: RecoveryReasonFilter;
       feedId: string;
       query: string;
@@ -1009,6 +1066,7 @@
       }
 
       const filtersChanged =
+        selectedKind !== restoreFilters.kind ||
         selectedReason !== restoreFilters.reason ||
         selectedFeedId !== restoreFilters.feedId ||
         appliedQuery.trim() !== restoreFilters.query;
@@ -1071,6 +1129,7 @@
 
     const targetIds = pendingArticles.map((item) => item.id);
     const restoreFilters = {
+      kind: selectedKind,
       reason: selectedReason,
       feedId: selectedFeedId,
       query: appliedQuery.trim(),
@@ -1267,10 +1326,12 @@
       ...readDismissedQueueIds(
         sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
         targetOrigin,
+        offlineScope(),
       ),
       ...readDismissedQueueIds(
         sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
         canonicalRecoveryOrigin,
+        offlineScope(),
       ),
     ]);
     const kept: RecoveryArticle[] = [];

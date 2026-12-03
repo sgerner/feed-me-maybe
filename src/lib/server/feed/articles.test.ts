@@ -387,5 +387,185 @@ describe('feed article queries', () => {
       articles: Array<{ id: string }>;
     };
     expect(excluded.articles.map((a) => a.id)).toEqual(['f1-old-unread']);
+
+    // thumbs_down = 1 articles are excluded from getFeedArticles and GET /api/articles?feedId=...
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, read, thumbs_down, heuristic_score, published_at, fetched_at, created_at, updated_at)
+       VALUES ('f1-thumbs-down', 'feed-one', 'https://example.com/1/td', 'Rejected Story', 0, 1, 99, ?, ?, ?, ?)`,
+    ).run(now - 50, now - 50, now, now);
+
+    const pagedFeedIds: string[] = [];
+    let nextCursor: string | null = null;
+    do {
+      const pageUrl = new URL(
+        `http://localhost/api/articles?feedId=feed-one&sort=ranked&limit=1&snapshotAt=${now}`,
+      );
+      if (nextCursor) pageUrl.searchParams.set('cursor', nextCursor);
+      const res = await GET({
+        locals: { sessionId: 'sess' },
+        url: pageUrl,
+      } as never);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        articles: Array<{ id: string }>;
+        nextCursor: string | null;
+      };
+      pagedFeedIds.push(...body.articles.map((a) => a.id));
+      nextCursor = body.nextCursor;
+    } while (nextCursor);
+
+    expect(pagedFeedIds).toEqual(['f1-read', 'f1-old-unread', 'f1-new-unread']);
+    expect(pagedFeedIds).not.toContain('f1-thumbs-down');
+  });
+
+  it('matches /?page=2 prolific feed_rank 6..10 via Page 1 cursor, supports single-feed cursors, and returns 400 on invalid cursors', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { GET } = await import('../../../routes/api/articles/+server');
+    const { load: homeLoad } = await import('../../../routes/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('prolific-api', 'https://prolific.example/rss', 'Prolific', now, now);
+    for (let f = 1; f <= 25; f += 1) {
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        `other-${f}`,
+        `https://other-${f}.example/rss`,
+        `Other ${f}`,
+        now,
+        now,
+      );
+    }
+
+    for (let i = 1; i <= 10; i += 1) {
+      const ts = now - i * 1000;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, heuristic_score, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'prolific-api', ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        `p-${i}`,
+        `https://prolific.example/${i}`,
+        `Prolific ${i}`,
+        101 - i,
+        ts,
+        ts,
+        now,
+        now,
+      );
+    }
+    for (let f = 1; f <= 25; f += 1) {
+      const score = f <= 20 ? 85 : 80;
+      const ts = now - (20 + f) * 1000;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, heuristic_score, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        `o-${f}`,
+        `other-${f}`,
+        `https://other-${f}.example/story`,
+        `Other ${f}`,
+        score,
+        ts,
+        ts,
+        now,
+        now,
+      );
+    }
+
+    const ssrPage2 = (await homeLoad({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/?page=2'),
+    } as never)) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+
+    const page1Res = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL(`http://localhost/api/articles?limit=25&snapshotAt=${now}`),
+    } as never);
+    expect(page1Res.status).toBe(200);
+    const page1 = (await page1Res.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(page1.articles).toHaveLength(25);
+    expect(page1.nextCursor).toBeTruthy();
+
+    const page2Res = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/api/articles?limit=25&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+      ),
+    } as never);
+    expect(page2Res.status).toBe(200);
+    const page2 = (await page2Res.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+
+    expect(page2.articles.map((a) => a.id)).toEqual([
+      'p-6',
+      'o-21',
+      'o-22',
+      'o-23',
+      'o-24',
+      'o-25',
+      'p-7',
+      'p-8',
+      'p-9',
+      'p-10',
+    ]);
+    expect(page2.articles.map((a) => a.id)).toEqual(
+      ssrPage2.articles.map((a) => a.id),
+    );
+    expect(page2.nextCursor).toBeNull();
+
+    for (const sort of ['ranked', 'newest', 'oldest'] as const) {
+      const seenFeedIds: string[] = [];
+      let cursor: string | null = null;
+      do {
+        const params = new URLSearchParams({
+          feedId: 'prolific-api',
+          limit: '4',
+          sort,
+        });
+        if (cursor) params.set('cursor', cursor);
+        else params.set('snapshotAt', String(now));
+        const res = await GET({
+          locals: { sessionId: 'sess' },
+          url: new URL(`http://localhost/api/articles?${params.toString()}`),
+        } as never);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          articles: Array<{ id: string }>;
+          nextCursor: string | null;
+        };
+        seenFeedIds.push(...body.articles.map((a) => a.id));
+        cursor = body.nextCursor;
+      } while (cursor);
+
+      const expected = Array.from({ length: 10 }, (_, idx) => `p-${idx + 1}`);
+      expect(seenFeedIds).toEqual(
+        sort === 'oldest' ? [...expected].reverse() : expected,
+      );
+    }
+
+    for (const badQuery of [
+      'cursor=!!!malformed!!!',
+      'cursor=',
+      `sort=newest&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+      `sort=invalid&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+      `snapshotAt=${now + 1}&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+    ]) {
+      const badRes = await GET({
+        locals: { sessionId: 'sess' },
+        url: new URL(`http://localhost/api/articles?${badQuery}`),
+      } as never);
+      expect(badRes.status).toBe(400);
+    }
   });
 });

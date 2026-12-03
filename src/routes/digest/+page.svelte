@@ -16,10 +16,13 @@
   import LoadingState from '#lib/components/LoadingState.svelte';
   import {
     buildReaderArticleHref,
+    canSkipServerNeighbors,
     deduplicateArticleIds,
+    normalizeReaderQueue,
     READER_QUEUE_STORAGE_KEY,
     serializeReaderQueue,
     validateStreamOrigin,
+    type ReaderQueue,
   } from '#lib/reader-queue.ts';
   import {
     EMPTY_DIGEST,
@@ -62,7 +65,11 @@
   let abortController: AbortController | null = null;
   let usingCachedFallback = $state(false);
   const openCachedArticle = getContext<
-    ((article: OfflineArticle) => Promise<void>) | undefined
+    | ((
+        article: OfflineArticle,
+        options?: { origin?: string | null },
+      ) => Promise<void>)
+    | undefined
   >('openCachedArticle');
 
   function offlineScope(): string {
@@ -238,25 +245,35 @@
     return { daysChanged };
   }
 
-  function digestArticleHref(articleId: string): string {
+  function digestArticleHref(
+    articleId: string,
+    options: { queued?: boolean } = {},
+  ): string {
     return buildReaderArticleHref(articleId, {
       mode: 'app',
       from: digestSource,
+      queued: options.queued,
     });
   }
 
-  function writeDigestSectionQueue(sectionIds: readonly string[]): void {
+  function writeDigestSectionQueue(
+    sectionIds: readonly string[],
+  ): ReaderQueue | null {
     try {
-      const serialized = serializeReaderQueue({
+      const queue = normalizeReaderQueue({
         ids: deduplicateArticleIds(sectionIds),
         source: digestSource,
+        scope: offlineScope(),
         pagination: null,
       });
-      if (serialized) {
-        sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
-      }
+      if (!queue) return null;
+      const serialized = serializeReaderQueue(queue);
+      if (!serialized) return null;
+      sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
+      return queue;
     } catch {
       // Direct reader navigation still works without session storage.
+      return null;
     }
   }
 
@@ -276,8 +293,9 @@
     },
     sectionIds: readonly string[],
   ) {
-    writeDigestSectionQueue(sectionIds);
+    const writtenQueue = writeDigestSectionQueue(sectionIds);
     if (
+      event.defaultPrevented ||
       event.button !== 0 ||
       event.metaKey ||
       event.ctrlKey ||
@@ -306,8 +324,16 @@
           saved: isTrue(article.saved),
           hidden: isTrue(article.hidden),
         },
+        { origin: digestSource },
       );
+      return;
     }
+    event.preventDefault();
+    await goto(
+      digestArticleHref(article.id, {
+        queued: canSkipServerNeighbors(writtenQueue, article.id),
+      }),
+    );
   }
 
   function renderDigestMarkdown(text: string | null | undefined): string {

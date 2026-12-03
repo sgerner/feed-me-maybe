@@ -17,7 +17,13 @@ import {
   normalizeFtsSearchQuery,
   SearchQueryError,
 } from '#lib/server/search.ts';
+import {
+  bumpServerStateRevision,
+  getServerStateRevision,
+} from '#lib/server/state-revision.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
+
+export { getServerStateRevision };
 
 export const ARTICLE_STATE_ACTIONS = [
   'read',
@@ -70,6 +76,7 @@ export type StateMutationResult = {
   operationId: string;
   idempotencyKey: string;
   idempotent: boolean;
+  serverRevision: number;
   changes: StateChange[];
 };
 
@@ -77,6 +84,7 @@ export type UndoResult = {
   operationId: string;
   idempotencyKey: string;
   alreadyUndone: boolean;
+  serverRevision: number;
   restoredArticleIds: string[];
   conflicts: string[];
 };
@@ -704,6 +712,7 @@ function existingMutation(
     operationId: rows[0].operation_id,
     idempotencyKey,
     idempotent: true,
+    serverRevision: getServerStateRevision(db),
     changes: rows.map(mapHistoryRow),
   };
 }
@@ -1023,6 +1032,7 @@ export function applyArticleState(
       ? Math.min(now, input.queuedAt)
       : now;
   let shouldWakePoller = false;
+  let serverRevision = 0;
   const changes = db.transaction(() => {
     const beforeStates = getStatesMap(articleIds);
     for (const articleId of articleIds) {
@@ -1331,6 +1341,7 @@ export function applyArticleState(
         }
       }
     }
+    serverRevision = bumpServerStateRevision(db, now);
     return output;
   })();
 
@@ -1392,7 +1403,13 @@ export function applyArticleState(
       }
     }
   }
-  return { operationId, idempotencyKey, idempotent: false, changes };
+  return {
+    operationId,
+    idempotencyKey,
+    idempotent: false,
+    serverRevision,
+    changes,
+  };
 }
 
 function markOperationInteractionsUndoneBatch(
@@ -1588,6 +1605,7 @@ export function undoArticleState(
       operationId: rows[0].operation_id,
       idempotencyKey: rows[0].idempotency_key,
       alreadyUndone: true,
+      serverRevision: getServerStateRevision(db),
       restoredArticleIds: [],
       conflicts: [],
     };
@@ -1596,6 +1614,7 @@ export function undoArticleState(
   const undoOperationId = crypto.randomUUID();
   const now = Date.now();
   let shouldWakePoller = false;
+  let serverRevision = 0;
   const restoredArticleIds = db.transaction(() => {
     const activeRows = rows.filter((row) => row.undone_at === null);
     const currentStates = getStatesMap(activeRows.map((row) => row.article_id));
@@ -1690,6 +1709,10 @@ export function undoArticleState(
         shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
       }
     }
+    serverRevision =
+      restored.length > 0
+        ? bumpServerStateRevision(db, now)
+        : getServerStateRevision(db);
     return restored;
   })();
 
@@ -1706,6 +1729,7 @@ export function undoArticleState(
     operationId: rows[0].operation_id,
     idempotencyKey: rows[0].idempotency_key,
     alreadyUndone: false,
+    serverRevision,
     restoredArticleIds,
     conflicts: [...new Set(conflicts)],
   };
@@ -1874,35 +1898,52 @@ function decodeRecoveryCursor(value: string): RecoveryCursor {
 export type RecoveryKind = 'all' | 'hidden' | 'rejected';
 
 export function buildRecoveryHideReasonExpression(alias: string): string {
-  const safeMeta =
-    "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+  const metaFor = (uAlias: string) =>
+    `CASE WHEN json_valid(${uAlias}.metadata) THEN ${uAlias}.metadata ELSE '{}' END`;
+  const manualOrReversalPredicate = (uAlias: string) => `
+    ${uAlias}.article_id = ${alias}.id
+    AND ${uAlias}.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+    AND (
+      ${uAlias}.interaction_type != 'hide'
+      OR COALESCE(json_extract(${metaFor(uAlias)}, '$.auto'), 0) = 0
+    )
+    AND COALESCE(json_extract(${metaFor(uAlias)}, '$.undone_at'), 0) = 0
+  `;
+  const anyVisibilityPredicate = (uAlias: string) => `
+    ${uAlias}.article_id = ${alias}.id
+    AND ${uAlias}.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+    AND COALESCE(json_extract(${metaFor(uAlias)}, '$.undone_at'), 0) = 0
+  `;
+  const safeUiMeta = metaFor('ui');
   return `
     CASE
       WHEN ${alias}.rejected = 1 OR ${alias}.thumbs_down = 1 THEN 'rejected'
       WHEN COALESCE((
         SELECT ui.interaction_type
         FROM user_interactions ui
-        WHERE ui.article_id = ${alias}.id
-          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
-          AND (
-            ui.interaction_type != 'hide'
-            OR COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
+        WHERE ${manualOrReversalPredicate('ui')}
+          AND NOT EXISTS (
+            SELECT 1
+            FROM user_interactions ui2
+            WHERE ${manualOrReversalPredicate('ui2')}
+              AND (ui2.timestamp > ui.timestamp OR (ui2.timestamp = ui.timestamp AND ui2.rowid > ui.rowid))
           )
-          AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
-        ORDER BY ui.timestamp DESC, ui.rowid DESC
         LIMIT 1
       ), '') = 'hide' THEN 'manual_hide'
       ELSE COALESCE((
         SELECT CASE
           WHEN ui.interaction_type != 'hide' THEN 'manual_hide'
-          WHEN json_extract(${safeMeta}, '$.reason') = 'preference_model' THEN 'preference_model'
+          WHEN json_extract(${safeUiMeta}, '$.reason') = 'preference_model' THEN 'preference_model'
           ELSE 'hide_on_open'
         END
         FROM user_interactions ui
-        WHERE ui.article_id = ${alias}.id
-          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
-          AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
-        ORDER BY ui.timestamp DESC, ui.rowid DESC
+        WHERE ${anyVisibilityPredicate('ui')}
+          AND NOT EXISTS (
+            SELECT 1
+            FROM user_interactions ui2
+            WHERE ${anyVisibilityPredicate('ui2')}
+              AND (ui2.timestamp > ui.timestamp OR (ui2.timestamp = ui.timestamp AND ui2.rowid > ui.rowid))
+          )
         LIMIT 1
       ), 'manual_hide')
     END

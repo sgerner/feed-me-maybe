@@ -12,6 +12,11 @@ import {
   type OfflineArticle,
   type OfflineMutationType,
 } from '#lib/offline/index.ts';
+import {
+  beginOnlineSave,
+  clearSettledOnlineSave,
+  recordSettledOnlineSave,
+} from '#lib/offline/online-saves.ts';
 
 export type TriageAction =
   | 'read'
@@ -96,30 +101,81 @@ export async function executeArticleTriage(options: {
     return { mode: 'offline' };
   }
 
-  const res = await fetchWithCsrf('/api/article-state', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      articleId,
-      action: toStateAction(action),
-      ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
-    }),
-  });
-  if (res.status === 401) {
-    await redirectToLoginOnUnauthorized();
-    throw new UnauthorizedError();
+  if (action === 'unsave') {
+    clearSettledOnlineSave(scope, articleId);
   }
-  if (!res.ok) {
-    throw new Error('Request failed');
+  const finishOnlineSave =
+    action === 'save' ? beginOnlineSave(scope, articleId) : null;
+  if (action === 'save') {
+    if (cacheSnapshot) {
+      void cacheArticles(scope, [{ ...cacheSnapshot, saved: true }]).catch(
+        () => undefined,
+      );
+    } else {
+      void applyMutationToCachedArticle(scope, articleId, 'save').catch(
+        () => undefined,
+      );
+    }
   }
 
-  const result = (await res.json()) as {
+  let res: Response;
+  try {
+    res = await fetchWithCsrf('/api/article-state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        articleId,
+        action: toStateAction(action),
+        ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
+      }),
+    });
+    if (res.status === 401) {
+      if (finishOnlineSave) {
+        finishOnlineSave({ committed: false });
+        void applyMutationToCachedArticle(scope, articleId, 'unsave').catch(
+          () => undefined,
+        );
+      }
+      await redirectToLoginOnUnauthorized();
+      throw new UnauthorizedError();
+    }
+    if (!res.ok) {
+      throw new Error('Request failed');
+    }
+  } catch (error) {
+    if (finishOnlineSave) {
+      finishOnlineSave({ committed: false });
+      void applyMutationToCachedArticle(scope, articleId, 'unsave').catch(
+        () => undefined,
+      );
+    }
+    throw error;
+  }
+
+  let result: {
     operationId: string;
+    serverRevision?: number;
     changes: Array<{
       changed: boolean;
       after?: ArticleStatePayload;
     }>;
   };
+  try {
+    result = (await res.json()) as {
+      operationId: string;
+      serverRevision?: number;
+      changes: Array<{
+        changed: boolean;
+        after?: ArticleStatePayload;
+      }>;
+    };
+  } catch (error) {
+    if (finishOnlineSave) {
+      finishOnlineSave({ committed: false });
+    }
+    throw error;
+  }
+
   const change = result.changes[0];
   const after = change?.after;
   const changed = result.changes.some((item) => item.changed);
@@ -128,12 +184,35 @@ export async function executeArticleTriage(options: {
     cacheSnapshot &&
     (action === 'save' || action === 'thumbs_up' || action === 'boost')
   ) {
-    void cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
-  } else {
-    void applyMutationToCachedArticle(scope, articleId, offlineType).catch(
+    const nextSnapshot =
+      action === 'save'
+        ? { ...cacheSnapshot, saved: after?.saved ?? true }
+        : cacheSnapshot;
+    const writePromise = cacheArticles(scope, [nextSnapshot]).catch(
       () => undefined,
     );
+    if (action === 'save') {
+      await writePromise;
+    } else {
+      void writePromise;
+    }
+  } else {
+    const updatePromise = applyMutationToCachedArticle(
+      scope,
+      articleId,
+      offlineType,
+    ).catch(() => undefined);
+    if (action === 'save') {
+      await updatePromise;
+    } else {
+      void updatePromise;
+    }
   }
+
+  finishOnlineSave?.({
+    committed: after ? after.saved : true,
+    serverRevision: result.serverRevision,
+  });
 
   invalidateReaderCounts();
 
@@ -156,6 +235,7 @@ export async function executeArticleTriage(options: {
           const outcome = (await undoRes.json()) as {
             restoredArticleIds: string[];
             conflicts?: string[];
+            serverRevision?: number;
           };
           if (
             outcome.conflicts?.length ||
@@ -163,6 +243,49 @@ export async function executeArticleTriage(options: {
           ) {
             addToast('Article changed since this action', 'warning');
             return;
+          }
+          if (action === 'save') {
+            clearSettledOnlineSave(scope, articleId);
+            await applyMutationToCachedArticle(
+              scope,
+              articleId,
+              'unsave',
+            ).catch(() => undefined);
+          } else if (action === 'unsave') {
+            recordSettledOnlineSave(scope, articleId, outcome.serverRevision);
+            if (cacheSnapshot) {
+              await cacheArticles(scope, [
+                { ...cacheSnapshot, saved: true },
+              ]).catch(() => undefined);
+            } else {
+              await applyMutationToCachedArticle(
+                scope,
+                articleId,
+                'save',
+              ).catch(() => undefined);
+            }
+          } else {
+            const inverseMutation: OfflineMutationType | null =
+              action === 'read'
+                ? 'unread'
+                : action === 'unread'
+                  ? 'read'
+                  : action === 'hide' || action === 'thumbs_down'
+                    ? 'restore'
+                    : action === 'restore' || action === 'unhide'
+                      ? 'hide'
+                      : action === 'thumbs_up' || action === 'boost'
+                        ? 'unthumbs_up'
+                        : action === 'unthumbs_up'
+                          ? 'thumbs_up'
+                          : null;
+            if (inverseMutation) {
+              void applyMutationToCachedArticle(
+                scope,
+                articleId,
+                inverseMutation,
+              ).catch(() => undefined);
+            }
           }
           await onUndo();
           invalidateReaderCounts();

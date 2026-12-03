@@ -10,6 +10,16 @@ export {
   reconcileCachedFeed,
 } from './store';
 export {
+  beginOnlineSave,
+  clearOnlineSaves,
+  clearSettledOnlineSave,
+  getProtectedOnlineSaveIds,
+  getProtectedOnlineSaveKeys,
+  hasInFlightOnlineSaves,
+  recordSettledOnlineSave,
+  waitForInFlightOnlineSaves,
+} from './online-saves';
+export {
   enqueueOfflineMutation,
   getOfflineSyncStatus,
   retryBlockedOfflineMutations,

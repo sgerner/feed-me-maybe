@@ -11,6 +11,7 @@ import {
   refreshRankingAfterProfileMutation,
   refreshRankingAfterReversal,
 } from '#lib/server/ranking-freshness.ts';
+import { bumpServerStateRevision } from '#lib/server/state-revision.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 
 export type InteractionType =
@@ -316,6 +317,7 @@ export function recordInteraction(
             supersededTypes.includes('thumbs_down') ||
             supersededTypes.includes('hide'),
         });
+        bumpServerStateRevision(db, now);
         return { skipped: false as const };
       }
 
@@ -323,6 +325,7 @@ export function recordInteraction(
         // A prior unread action may have changed the heuristic inputs since the
         // first open, even though this visit adds no new preference evidence.
         updateHeuristicScore(articleId);
+        bumpServerStateRevision(db, now);
         return { skipped: false as const };
       }
 
@@ -359,6 +362,7 @@ export function recordInteraction(
       } else {
         updateHeuristicScore(articleId);
       }
+      bumpServerStateRevision(db, now);
       return { skipped: false as const };
     })
     .immediate();

@@ -1189,6 +1189,7 @@ export function reversePreferenceMemoryDeltasBatch(
 }
 
 type StoredPreferenceRow = {
+  id?: string;
   type: string;
   label: string;
   polarity: string;
@@ -1201,6 +1202,7 @@ function computePreferenceStateFromFeatures(
   features: Feature[],
   prefRowsByKey: Map<string, StoredPreferenceRow[]>,
   now: number,
+  ignoredById?: Map<string, { delta: number; count: number }>,
 ): PreferenceState {
   if (!features.length) return { adjustment: 0, totalNegativeEvidence: 0 };
 
@@ -1228,13 +1230,22 @@ function computePreferenceStateFromFeatures(
       negDecayedEvidence: 0,
     };
     for (const row of rows) {
+      const ignored = row.id ? ignoredById?.get(row.id) : undefined;
+      const effectiveEvidence = Math.max(
+        0,
+        Number(row.evidence_count || 0) - (ignored?.count || 0),
+      );
+      if (effectiveEvidence === 0 && ignored) continue;
+      const effectiveStrength = Math.max(
+        0,
+        Number(row.strength || 0) - (ignored?.delta || 0),
+      );
       const decayMultiplier = getDecayMultiplier(row.last_reinforced || 0, now);
       const decayedStrength = Math.max(
         0,
-        Math.min(1, Number(row.strength || 0) * decayMultiplier),
+        Math.min(1, effectiveStrength * decayMultiplier),
       );
-      const decayedEvidence =
-        Math.max(0, Number(row.evidence_count || 0)) * decayMultiplier;
+      const decayedEvidence = effectiveEvidence * decayMultiplier;
       const contribution = weight * decayedStrength;
       if (row.polarity === 'negative') {
         current.negContribution += contribution;
@@ -1269,6 +1280,7 @@ function computePreferenceStateFromFeatures(
 
 export function getPreferenceStateForArticle(
   articleId: string,
+  options: { ignoreDeltas?: unknown } = {},
 ): PreferenceState {
   const ctx = getArticleContext(articleId);
   if (!ctx) return { adjustment: 0, totalNegativeEvidence: 0 };
@@ -1277,12 +1289,32 @@ export function getPreferenceStateForArticle(
   const features = extractFeatures(ctx);
   if (!features.length) return { adjustment: 0, totalNegativeEvidence: 0 };
 
+  const ignoredById = new Map<string, { delta: number; count: number }>();
+  if (Array.isArray(options.ignoreDeltas)) {
+    for (const item of options.ignoreDeltas) {
+      if (!item || typeof item !== 'object') continue;
+      const d = item as Partial<PreferenceMemoryDelta>;
+      if (
+        typeof d.preferenceId === 'string' &&
+        typeof d.delta === 'number' &&
+        Number.isFinite(d.delta) &&
+        d.delta > 0
+      ) {
+        const prev = ignoredById.get(d.preferenceId) ?? { delta: 0, count: 0 };
+        ignoredById.set(d.preferenceId, {
+          delta: prev.delta + d.delta,
+          count: prev.count + 1,
+        });
+      }
+    }
+  }
+
   const placeholders = features.map(() => '(?, ?)').join(', ');
   const params = features.flatMap((feature) => [feature.type, feature.label]);
   const rows = db
     .prepare(
       `
-    SELECT type, label, polarity, strength, evidence_count, last_reinforced
+    SELECT id, type, label, polarity, strength, evidence_count, last_reinforced
     FROM user_preference_memory
     WHERE (type, label) IN (${placeholders})
   `,
@@ -1301,6 +1333,7 @@ export function getPreferenceStateForArticle(
     features,
     prefRowsByKey,
     Date.now(),
+    ignoredById.size > 0 ? ignoredById : undefined,
   );
 }
 
@@ -1479,52 +1512,43 @@ export function reconcileAutoHiddenArticles(): number {
 }
 
 export function getExplicitlyHiddenArticleIds(
-  articleIds: string[],
+  articleIds: readonly string[],
 ): Set<string> {
-  const result = new Set<string>();
-  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
-  if (!uniqueIds.length) return result;
-  const db = getDb();
+  const uniqueIds = [...new Set(articleIds.filter(Boolean))];
+  if (uniqueIds.length === 0) return new Set();
 
-  for (
-    let offset = 0;
-    offset < uniqueIds.length;
-    offset += SQLITE_IN_CHUNK_SIZE
-  ) {
-    const chunk = uniqueIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
-    const rows = db
-      .prepare(
-        `
-        SELECT article_id, interaction_type
-        FROM (
-          SELECT article_id, interaction_type,
-                 ROW_NUMBER() OVER (
-                   PARTITION BY article_id
-                   ORDER BY timestamp DESC, rowid DESC
-                 ) AS rn
-          FROM user_interactions
-          WHERE article_id IN (${chunk.map(() => '?').join(', ')})
-            AND interaction_type IN ('hide', 'unhide', 'restore', 'boost')
-            AND (interaction_type != 'hide' OR COALESCE(json_extract(
-              CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-              '$.auto'
-            ), 0) = 0)
-            AND COALESCE(json_extract(
-              CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-              '$.undone_at'
-            ), 0) = 0
-        )
-        WHERE rn = 1
-      `,
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `
+      WITH ranked AS (
+        SELECT ui.article_id,
+               ui.interaction_type,
+               ROW_NUMBER() OVER (
+                 PARTITION BY ui.article_id
+                 ORDER BY ui.timestamp DESC, ui.rowid DESC
+               ) AS rn
+        FROM user_interactions ui
+        WHERE ui.article_id IN (SELECT value FROM json_each(?))
+          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'boost')
+          AND (ui.interaction_type != 'hide' OR COALESCE(json_extract(
+            CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+            '$.auto'
+          ), 0) = 0)
+          AND COALESCE(json_extract(
+            CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+            '$.undone_at'
+          ), 0) = 0
       )
-      .all(...chunk) as Array<{ article_id: string; interaction_type: string }>;
-    for (const row of rows) {
-      if (row.interaction_type === 'hide') {
-        result.add(row.article_id);
-      }
-    }
-  }
-  return result;
+      SELECT article_id
+      FROM ranked
+      WHERE rn = 1 AND interaction_type = 'hide'
+    `,
+    )
+    .pluck()
+    .all(JSON.stringify(uniqueIds)) as string[];
+
+  return new Set(rows);
 }
 
 export function hasExplicitHide(articleId: string): boolean {

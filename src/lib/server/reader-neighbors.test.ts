@@ -1051,4 +1051,573 @@ describe('stream-aware reader server neighbors', () => {
     expect(loaded.article).not.toHaveProperty('content_type');
     expect(loaded.article).not.toHaveProperty('explanation');
   });
+
+  it('treats removed current items strictly as ordering anchors without distorting diversity penalties, showHidden=1 caps, or 3-story digest themes', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { queryGlobalArticlePage } = await import('#lib/server/ranking.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'false', now);
+
+    // 1. Global ranked stream: prolific feed has 4 items (`pro-1`..`pro-4`) and peer feed has `peer-mid` (score 78)
+    // Live diversity order after hiding `pro-1` (score 95):
+    //   `pro-2` (82, rank 1 -> 82), `pro-3` (81, rank 2 -> 78.5), `pro-4` (80, rank 3 -> 75) ALL beat `peer-mid` (74)!
+    //   If `pro-1` polluted `ranked_article_ids`, `pro-4` would become rank 4 (`80 - 7.5 = 72.5`) and fall behind `peer-mid`!
+    const proFeed = insertTestFeed(db, {
+      id: 'anchor-pro',
+      title: 'Prolific Anchor',
+      now,
+    });
+    const peerFeed = insertTestFeed(db, {
+      id: 'anchor-peer',
+      title: 'Peer Anchor',
+      now,
+    });
+    for (const [id, feedId, score, offsetSec, hidden] of [
+      ['pro-1', proFeed, 95, 1, 1],
+      ['pro-2', proFeed, 82, 2, 0],
+      ['pro-3', proFeed, 81, 3, 0],
+      ['pro-4', proFeed, 80, 4, 0],
+      ['peer-mid', peerFeed, 74, 5, 0],
+    ] as const) {
+      const ts = now - offsetSec * 1_000;
+      insertTestArticle(db, {
+        id,
+        feedId,
+        title: id,
+        heuristicScore: score,
+        publishedAt: ts,
+        fetchedAt: ts,
+        hidden,
+        now,
+      });
+      db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+        score,
+        id,
+      );
+    }
+
+    const liveRanked = queryGlobalArticlePage<{ id: string }>(db, {
+      sort: 'ranked',
+      limit: 10,
+    }).articles.map((a) => a.id);
+    expect(liveRanked).toEqual(['pro-2', 'pro-3', 'pro-4', 'peer-mid']);
+
+    // Anchor `pro-1` (score 95) sits ahead of `pro-2`, and `pro-3`'s next neighbor is `pro-4` (NOT `peer-mid`)
+    const fromPro1 = (await load({
+      params: { id: 'pro-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/pro-1?from=%2F'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(fromPro1.neighbors).toEqual({ previous: null, next: 'pro-2' });
+
+    // Now test anchor `pro-3` when `pro-3` is hidden (`pro-1` deleted so only `pro-2` and `pro-4` are live):
+    // Live stream has `pro-2` (82, rank 1), `pro-4` (80, rank 2 -> 80), `peer-mid` (78).
+    // With `pro-2` ahead of `pro-3` (81), `pro-3` has anchor score 81 -> `{ previous: 'pro-2', next: 'pro-4' }`.
+    db.prepare('DELETE FROM articles WHERE id = ?').run('pro-1');
+    db.prepare('UPDATE articles SET hidden = 1 WHERE id = ?').run('pro-3');
+    // Also add `pro-1b` (83) and `pro-2b` (82.5) so 3 live siblings (`pro-1b`, `pro-2b`, `pro-4`) exist:
+    // Live ranks: `pro-1b` (1 -> 83), `pro-2b` (2 -> 82.5), `pro-4` (3 -> 80 > `peer-mid` 78)!
+    // If hidden `pro-3` (81) had been counted in `ranked_article_ids`, `pro-4` would get rank 4 (`80 - 5 = 75 < 78`), flipping `pro-3.next` to `peer-mid`!
+    for (const [id, score, offsetSec] of [
+      ['pro-1b', 83, 1],
+      ['pro-2b', 82.5, 2],
+    ] as const) {
+      const ts = now - offsetSec * 1_000;
+      insertTestArticle(db, {
+        id,
+        feedId: proFeed,
+        title: id,
+        heuristicScore: score,
+        publishedAt: ts,
+        fetchedAt: ts,
+        now,
+      });
+      db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+        score,
+        id,
+      );
+    }
+    db.prepare('DELETE FROM articles WHERE id = ?').run('pro-2');
+
+    const fromHiddenPro3 = (await load({
+      params: { id: 'pro-3' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/pro-3?from=%2F'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(fromHiddenPro3.neighbors).toEqual({
+      previous: 'pro-2b',
+      next: 'pro-4',
+    });
+
+    // 2. `/feeds/[id]?showHidden=1`: 30 live `preference_model` items (`ah-01`..`ah-30`) + 1 restored `ah-restored` between `ah-29` and `ah-30` + 1 never-auto-hidden `ah-never`
+    const showHiddenFeed = insertTestFeed(db, {
+      id: 'anchor-show-hidden',
+      title: 'Show Hidden Feed',
+      now,
+    });
+    for (let i = 1; i <= 30; i += 1) {
+      const id = `ah-${String(i).padStart(2, '0')}`;
+      const ts = now - i * 2_000;
+      insertTestArticle(db, {
+        id,
+        feedId: showHiddenFeed,
+        title: `Auto Hidden ${i}`,
+        publishedAt: ts,
+        fetchedAt: ts,
+        hidden: 1,
+        now,
+      });
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        `ui-${id}`,
+        id,
+        'hide',
+        ts,
+        JSON.stringify({ auto: true, reason: 'preference_model' }),
+      );
+    }
+
+    const restoredTs = now - 29 * 2_000 - 1_000; // strictly between `ah-29` and `ah-30`
+    insertTestArticle(db, {
+      id: 'ah-restored',
+      feedId: showHiddenFeed,
+      title: 'Restored Auto Hidden',
+      publishedAt: restoredTs,
+      fetchedAt: restoredTs,
+      hidden: 0,
+      now,
+    });
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-ah-restored',
+      'ah-restored',
+      'hide',
+      restoredTs,
+      JSON.stringify({ auto: true, reason: 'preference_model' }),
+    );
+
+    insertTestArticle(db, {
+      id: 'ah-never',
+      feedId: showHiddenFeed,
+      title: 'Ordinary Visible Item',
+      publishedAt: restoredTs - 100,
+      fetchedAt: restoredTs - 100,
+      hidden: 0,
+      now,
+    });
+
+    const restoredShowHidden = (await load({
+      params: { id: 'ah-restored' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/ah-restored?from=%2Ffeeds%2Fanchor-show-hidden%3FshowHidden%3D1',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    // Row #30 (`ah-30`) is NOT evicted by restored anchor `ah-restored`!
+    expect(restoredShowHidden.neighbors).toEqual({
+      previous: 'ah-29',
+      next: 'ah-30',
+    });
+
+    const neverShowHidden = (await load({
+      params: { id: 'ah-never' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/ah-never?from=%2Ffeeds%2Fanchor-show-hidden%3FshowHidden%3D1',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(neverShowHidden.neighbors).toEqual({ previous: null, next: null });
+
+    // 3. `/digest` & `/digest?all=1` / `/digest?all=true`: hiding/disliking 1st story in a 4-article theme does NOT evict 3rd live theme story (`th-4`)
+    // Isolate digest window by clearing earlier test articles in this case
+    db.prepare('DELETE FROM articles').run();
+    const digestFeed = insertTestFeed(db, {
+      id: 'anchor-digest-feed',
+      title: 'Digest Anchor Feed',
+      now,
+    });
+    const digestTitles = [
+      'Rust Borrow Checker Deep Dive',
+      'Postgres Btree Page Split Analysis',
+      'WebAssembly Component Model Runtime',
+      'Linux IoUring Zero Copy Networking',
+    ];
+    insertTestArticle(db, {
+      id: 'top-lead',
+      feedId: digestFeed,
+      title: 'Solar Neutrino Observatory Calibration',
+      heuristicScore: 99,
+      publishedAt: now - 500,
+      fetchedAt: now - 500,
+      read: 1,
+      hidden: 0,
+      now,
+    });
+    db.prepare('UPDATE articles SET combined_score = 99 WHERE id = ?').run(
+      'top-lead',
+    );
+    for (let i = 1; i <= 4; i += 1) {
+      const id = `th-${i}`;
+      const ts = now - i * 1_000;
+      insertTestArticle(db, {
+        id,
+        feedId: digestFeed,
+        title: digestTitles[i - 1]!,
+        heuristicScore: 90 - i,
+        publishedAt: ts,
+        fetchedAt: ts,
+        read: 1,
+        hidden: i === 1 ? 1 : 0,
+        now,
+      });
+      db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+        90 - i,
+        id,
+      );
+    }
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, NULL)',
+    ).run('ui-th-1-open', 'th-1', 'open', now + 100);
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, NULL)',
+    ).run('ui-th-1-hide', 'th-1', 'hide', now + 200);
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run(
+      'weekly_digest_cache',
+      JSON.stringify({
+        signature: 'fp-theme',
+        generatedAt: now,
+        windowDays: 7,
+        source: 'ai',
+        raw: {
+          headline: 'Kernel Week',
+          summary: 'Summary',
+          takeaways: [],
+          themes: [
+            {
+              name: 'Kernel Theme',
+              summary: 'Four stories in theme',
+              articleIds: ['th-1', 'th-2', 'th-3', 'th-4'],
+            },
+          ],
+          topStories: [{ articleId: 'top-lead', reason: 'Lead story' }],
+          topSignal: [{ articleId: 'top-lead', reason: 'Lead story' }],
+          worthYourTime: [{ articleId: 'top-lead', reason: 'Lead story' }],
+          whatChanged: [{ articleId: 'top-lead', reason: 'Lead story' }],
+          missedStories: [],
+        },
+      }),
+      now,
+    );
+
+    // `th-3` is the 2nd live story in the theme, so its `next` MUST be `th-4` (3rd live story, not evicted by hidden `th-1`)!
+    const themeThird = (await load({
+      params: { id: 'th-3' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/th-3?from=%2Fdigest'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(themeThird.neighbors).toEqual({
+      previous: 'th-2',
+      next: 'th-4',
+    });
+
+    // Hidden `th-1` acts strictly as an ordering anchor between `top-lead` and `th-2` in `?from=/digest?all=1` and `?from=/digest?all=true`
+    for (const flag of ['1', 'true']) {
+      const allDigest = (await load({
+        params: { id: 'th-1' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          `http://localhost/articles/th-1?from=%2Fdigest%3Fall%3D${flag}`,
+        ),
+      } as never)) as {
+        neighbors: { previous: string | null; next: string | null };
+      };
+      expect(allDigest.neighbors).toEqual({
+        previous: 'top-lead',
+        next: 'th-2',
+      });
+    }
+  });
+
+  it('enforces exact /recovery?kind=hidden scope, rejects cleared items, and retracts neighbors on Undo across /saved, /recovery, and /search', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { applyArticleState, undoArticleState } =
+      await import('#lib/server/article-state.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('hide_on_open', 'false', now);
+
+    const feedId = insertTestFeed(db, {
+      id: 'scope-undo-feed',
+      title: 'Scope Undo Feed',
+      now,
+    });
+
+    // Seed `/recovery` items:
+    // - `rec-manual` (hidden=1, manual_hide, ts = now - 1000)
+    // - `rec-hoo-restored` (restored hide_on_open item, hidden=0, prior hide_on_open at ts = now - 2000)
+    // - `rec-rejected-only` (hidden=0, thumbs_down=1, ts = now - 2500)
+    // - `rec-pref` (hidden=1, preference_model, ts = now - 3000)
+    // - `rec-cleared` (cleared_at != null, hidden=0, thumbs_down=0)
+    insertTestArticle(db, {
+      id: 'rec-manual',
+      feedId,
+      title: 'Manual Hidden',
+      hidden: 1,
+      now,
+    });
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 1_000,
+      'rec-manual',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, NULL)',
+    ).run('ui-rec-manual', 'rec-manual', 'hide', now - 1_000);
+
+    insertTestArticle(db, {
+      id: 'rec-hoo-restored',
+      feedId,
+      title: 'Restored Hide On Open',
+      hidden: 0,
+      now,
+    });
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-rec-hoo',
+      'rec-hoo-restored',
+      'hide',
+      now - 2_000,
+      JSON.stringify({ auto: true, reason: 'hide_on_open' }),
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, NULL)',
+    ).run('ui-rec-hoo-unhide', 'rec-hoo-restored', 'unhide', now - 1_500);
+
+    insertTestArticle(db, {
+      id: 'rec-rejected-only',
+      feedId,
+      title: 'Rejected Unhidden',
+      hidden: 0,
+      thumbsDown: 1,
+      now,
+    });
+    db.prepare('UPDATE articles SET updated_at = ? WHERE id = ?').run(
+      now - 2_500,
+      'rec-rejected-only',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, NULL)',
+    ).run('ui-rec-rej', 'rec-rejected-only', 'thumbs_down', now - 2_500);
+
+    insertTestArticle(db, {
+      id: 'rec-pref',
+      feedId,
+      title: 'Pref Auto Hidden',
+      hidden: 1,
+      now,
+    });
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      now - 3_000,
+      'rec-pref',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-rec-pref',
+      'rec-pref',
+      'hide',
+      now - 3_000,
+      JSON.stringify({ auto: true, reason: 'preference_model' }),
+    );
+
+    insertTestArticle(db, {
+      id: 'rec-cleared',
+      feedId,
+      title: 'Cleared Only',
+      hidden: 0,
+      now,
+    });
+    db.prepare('UPDATE articles SET cleared_at = ? WHERE id = ?').run(
+      now - 500,
+      'rec-cleared',
+    );
+
+    // `?from=/recovery?kind=hidden` includes `hide_on_open` anchor `rec-hoo-restored` and skips unhidden `rec-rejected-only`!
+    const kindHiddenFromRestored = (await load({
+      params: { id: 'rec-hoo-restored' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/rec-hoo-restored?from=%2Frecovery%3Fkind%3Dhidden',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(kindHiddenFromRestored.neighbors).toEqual({
+      previous: 'rec-manual',
+      next: 'rec-pref',
+    });
+
+    // Default `?from=/recovery` (`actionable`) rejects restored `hide_on_open` item!
+    const defaultFromHooRestored = (await load({
+      params: { id: 'rec-hoo-restored' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/rec-hoo-restored?from=%2Frecovery',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(defaultFromHooRestored.neighbors).toEqual({
+      previous: null,
+      next: null,
+    });
+
+    // Cleared item (`cleared_at !== null`) without hidden/rejected recovery history returns `{ previous: null, next: null }`
+    const fromCleared = (await load({
+      params: { id: 'rec-cleared' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/rec-cleared?from=%2Frecovery'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(fromCleared.neighbors).toEqual({ previous: null, next: null });
+
+    // Undo tests:
+    // Seed two live saved bookmarks (`bm-top`, `bm-bottom`) bracketing `undo-target`
+    for (const [id, savedAt] of [
+      ['bm-top', now + 60_000],
+      ['bm-bottom', now - 60_000],
+    ] as const) {
+      insertTestArticle(db, {
+        id,
+        feedId,
+        title: `Bookmark ${id}`,
+        saved: 1,
+        now,
+      });
+      db.prepare(
+        'UPDATE articles SET saved_at = ?, updated_at = ? WHERE id = ?',
+      ).run(savedAt, savedAt, id);
+    }
+    insertTestArticle(db, {
+      id: 'undo-target',
+      feedId,
+      title: 'Undo Target',
+      content: 'searchable undo target content',
+      saved: 0,
+      hidden: 0,
+      now,
+    });
+
+    // 1. Save -> Undo retracts `'save'` so `/saved` and `/search?q=is:saved` return `{ previous: null, next: null }`
+    const saveRes = applyArticleState({
+      articleIds: ['undo-target'],
+      action: 'save',
+    });
+    const undoSave = undoArticleState(saveRes.operationId);
+    expect(undoSave.restoredArticleIds).toEqual(['undo-target']);
+
+    const savedAfterUndo = (await load({
+      params: { id: 'undo-target' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/undo-target?from=%2Fsaved'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(savedAfterUndo.neighbors).toEqual({ previous: null, next: null });
+
+    const searchSavedAfterUndo = (await load({
+      params: { id: 'undo-target' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/undo-target?from=%2Fsearch%3Fq%3Dis%253Asaved',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(searchSavedAfterUndo.neighbors).toEqual({
+      previous: null,
+      next: null,
+    });
+
+    // 2. Save (committed) -> Unsave -> Undo restores `saved = 1` and `/saved` neighbors!
+    applyArticleState({
+      articleIds: ['undo-target'],
+      action: 'save',
+    });
+    const unsaveRes = applyArticleState({
+      articleIds: ['undo-target'],
+      action: 'unsave',
+    });
+    const undoUnsave = undoArticleState(unsaveRes.operationId);
+    expect(undoUnsave.restoredArticleIds).toEqual(['undo-target']);
+
+    const savedAfterUndoUnsave = (await load({
+      params: { id: 'undo-target' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/undo-target?from=%2Fsaved'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(savedAfterUndoUnsave.neighbors).toEqual({
+      previous: 'bm-top',
+      next: 'bm-bottom',
+    });
+
+    // 3. Hide -> Undo retracts `'hide'` so `/recovery` and `/search?q=is:hidden` return `{ previous: null, next: null }`
+    const hideRes = applyArticleState({
+      articleIds: ['undo-target'],
+      action: 'hide',
+    });
+    const undoHide = undoArticleState(hideRes.operationId);
+    expect(undoHide.restoredArticleIds).toEqual(['undo-target']);
+
+    const recoveryAfterUndoHide = (await load({
+      params: { id: 'undo-target' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/undo-target?from=%2Frecovery'),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(recoveryAfterUndoHide.neighbors).toEqual({
+      previous: null,
+      next: null,
+    });
+
+    const searchHiddenAfterUndoHide = (await load({
+      params: { id: 'undo-target' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/undo-target?from=%2Fsearch%3Fq%3Dis%253Ahidden',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(searchHiddenAfterUndoHide.neighbors).toEqual({
+      previous: null,
+      next: null,
+    });
+  });
 });

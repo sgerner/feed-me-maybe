@@ -1,4 +1,9 @@
 import { getDb } from '#lib/server/db/index.ts';
+import {
+  queryKeysetNeighbors,
+  queryWindowNeighbors,
+} from '#lib/server/neighbor-window.ts';
+import { effectiveTimestampExpression } from '#lib/server/ranking.ts';
 
 export const DEFAULT_SEARCH_LIMIT = 25;
 export const MAX_SEARCH_LIMIT = 100;
@@ -304,7 +309,7 @@ function decodeCursor(value: string, sort: SearchSort): SearchCursor {
 }
 
 function dateExpression(): string {
-  return 'COALESCE(a.published_at, a.fetched_at)';
+  return effectiveTimestampExpression('a');
 }
 
 type QueryParts = {
@@ -316,10 +321,9 @@ type QueryParts = {
 
 function buildQueryParts(
   parsed: ParsedSearchQuery,
-  includeUnreadArticleId?: string,
+  anchorArticleId?: string,
 ): QueryParts {
   const { filters } = parsed;
-  const anchorArticleId = includeUnreadArticleId;
   const params: Array<string | number> = [];
   const where: string[] = ['1 = 1'];
   const standaloneNegation = parsed.text
@@ -565,6 +569,39 @@ export function countSearchMatches(rawQuery: string): SearchMatchCounts {
   };
 }
 
+function buildMatchedOrderBy(
+  hasPositiveFts: boolean,
+  sort: SearchSort,
+  options: { rowAlias?: string; idColumn?: string } = {},
+): string {
+  const prefix = options.rowAlias ? `${options.rowAlias}.` : '';
+  const idColumn = options.idColumn ?? `${prefix}id`;
+  const relevancePrefix =
+    hasPositiveFts && sort === 'relevance' ? `${prefix}relevance ASC, ` : '';
+  return `${relevancePrefix}${prefix}effective_date DESC, ${idColumn} DESC`;
+}
+
+function buildMatchedSearchCte(
+  parts: QueryParts,
+  sort: SearchSort,
+  options: { cursorWhere?: string; paginated?: boolean } = {},
+): string {
+  const selectColumns = [
+    ...(options.paginated ? ['a.rowid AS article_rowid'] : []),
+    'a.id',
+    ...(parts.hasPositiveFts ? ['bm25(article_search) AS relevance'] : []),
+    `${dateExpression()} AS effective_date`,
+  ].join(',\n             ');
+  const paginationTail = options.paginated
+    ? `\n      ORDER BY ${buildMatchedOrderBy(parts.hasPositiveFts, sort, { idColumn: 'a.id' })}\n      LIMIT ?`
+    : '';
+  return `matched AS (
+      SELECT ${selectColumns}
+      ${parts.from}
+      WHERE ${parts.where}${options.cursorWhere ?? ''}${paginationTail}
+    )`;
+}
+
 export function searchArticles(
   options: {
     query?: string;
@@ -623,21 +660,21 @@ export function searchArticles(
         .prepare(`SELECT COUNT(*) AS total ${parts.from} WHERE ${parts.where}`)
         .get(...parts.params) as { total: number });
 
+  const matchedCte = buildMatchedSearchCte(parts, sort, {
+    cursorWhere,
+    paginated: true,
+  });
+  const outerOrderBy = buildMatchedOrderBy(parts.hasPositiveFts, sort, {
+    rowAlias: 'm',
+    idColumn: 'a.id',
+  });
+
   // Defer highlight() and snippet() evaluation until after LIMIT so FTS5 only
   // formats the paginated page rather than every matched row entering ORDER BY.
   const rows = parts.hasPositiveFts
     ? (db
         .prepare(
-          `WITH matched AS (
-             SELECT a.rowid AS article_rowid,
-                    a.id,
-                    bm25(article_search) AS relevance,
-                    ${expression} AS effective_date
-             ${parts.from}
-             WHERE ${parts.where}${cursorWhere}
-             ORDER BY ${sort === 'relevance' ? 'relevance ASC, ' : ''}effective_date DESC, a.id DESC
-             LIMIT ?
-           )
+          `WITH ${matchedCte}
            SELECT ${BASE_ARTICLE_COLUMNS},
                   highlight(article_search, 1, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS title_highlight,
                   highlight(article_search, 2, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS author_highlight,
@@ -651,7 +688,7 @@ export function searchArticles(
            JOIN feeds f ON f.id = a.feed_id
            JOIN article_search ON article_search.rowid = m.article_rowid
            WHERE article_search MATCH ?
-           ORDER BY ${sort === 'relevance' ? 'm.relevance ASC, ' : ''}m.effective_date DESC, a.id DESC`,
+           ORDER BY ${outerOrderBy}`,
         )
         .all(
           ...parts.params,
@@ -661,15 +698,7 @@ export function searchArticles(
         ) as Record<string, unknown>[])
     : (db
         .prepare(
-          `WITH matched AS (
-             SELECT a.rowid AS article_rowid,
-                    a.id,
-                    ${expression} AS effective_date
-             ${parts.from}
-             WHERE ${parts.where}${cursorWhere}
-             ORDER BY effective_date DESC, a.id DESC
-             LIMIT ?
-           )
+          `WITH ${matchedCte}
            SELECT ${BASE_ARTICLE_COLUMNS},
                   NULL AS title_highlight,
                   NULL AS author_highlight,
@@ -681,7 +710,7 @@ export function searchArticles(
            FROM matched m
            JOIN articles a ON a.rowid = m.article_rowid
            JOIN feeds f ON f.id = a.feed_id
-           ORDER BY m.effective_date DESC, a.id DESC`,
+           ORDER BY ${outerOrderBy}`,
         )
         .all(...parts.params, ...cursorParams, limit + 1) as Record<
         string,
@@ -714,74 +743,188 @@ export function searchArticles(
   };
 }
 
+const ACTIVE_INTERACTION_SQL =
+  "COALESCE(json_extract(CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.undone_at'), 0) = 0";
+
+function hadPriorSearchState(
+  db: ReturnType<typeof getDb>,
+  articleId: string,
+  stateField: 'read' | 'saved' | 'hidden' | 'rejected',
+): boolean {
+  const historyExpr =
+    stateField === 'rejected'
+      ? "(json_extract(ash.before_state, '$.rejected') = 1 OR json_extract(ash.before_state, '$.thumbsDown') = 1)"
+      : `json_extract(ash.before_state, '$.${stateField}') = 1`;
+  const interactionTypes =
+    stateField === 'rejected'
+      ? "('thumbs_down', 'unhide')"
+      : stateField === 'saved'
+        ? "('save', 'unsave')"
+        : stateField === 'hidden'
+          ? "('hide', 'unhide')"
+          : "('read', 'unread', 'open')";
+
+  const row = db
+    .prepare(
+      `
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM article_state_history ash
+          WHERE ash.article_id = ?
+            AND json_valid(ash.before_state) = 1
+            AND ${historyExpr}
+            AND ash.undone_at IS NULL
+        ) AS had_history,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions ui
+          WHERE ui.article_id = ?
+            AND ui.interaction_type IN ${interactionTypes}
+            AND ${ACTIVE_INTERACTION_SQL}
+        ) AS had_interaction
+    `,
+    )
+    .get(articleId, articleId) as
+    { had_history: number; had_interaction: number } | undefined;
+  return Boolean(row?.had_history || row?.had_interaction);
+}
+
+function hadPriorUnreadSearchState(
+  db: ReturnType<typeof getDb>,
+  articleId: string,
+): boolean {
+  const row = db
+    .prepare(
+      `
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM article_state_history ash
+          WHERE ash.article_id = ?
+            AND json_valid(ash.before_state) = 1
+            AND json_extract(ash.before_state, '$.read') = 0
+            AND ash.undone_at IS NULL
+        ) AS had_history,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions ui
+          WHERE ui.article_id = ?
+            AND ui.interaction_type IN ('open', 'read')
+            AND ${ACTIVE_INTERACTION_SQL}
+        ) AS had_interaction
+    `,
+    )
+    .get(articleId, articleId) as
+    { had_history: number; had_interaction: number } | undefined;
+  return Boolean(row?.had_history || row?.had_interaction);
+}
+
 export function findSearchNeighbors(
   articleId: string,
   options: { query?: string; sort?: string | null } = {},
 ): { previous: string | null; next: string | null } {
   try {
+    const db = getDb();
     const rawQuery = options.query || '';
     const parsed = parseSearchQuery(rawQuery);
-    const parts = buildQueryParts(parsed, articleId);
+    const liveParts = buildQueryParts(parsed);
+    const anchoredParts = buildQueryParts(parsed, articleId);
     const rawSort = options.sort;
-    const sort: SearchSort =
-      rawSort === 'recent' || rawSort === 'relevance'
+    const sort: SearchSort = !liveParts.hasPositiveFts
+      ? 'recent'
+      : rawSort === 'recent' || rawSort === 'relevance'
         ? rawSort
-        : parts.hasPositiveFts
-          ? 'relevance'
-          : 'recent';
-    if (sort === 'relevance' && !parsed.text) {
+        : 'relevance';
+
+    const target = db
+      .prepare(
+        `
+        SELECT ${dateExpression()} AS ts,
+               a.read,
+               a.saved,
+               a.hidden,
+               a.rejected,
+               a.thumbs_down
+        ${anchoredParts.from}
+        WHERE a.id = ? AND ${anchoredParts.where}
+      `,
+      )
+      .get(articleId, ...anchoredParts.params) as
+      | {
+          ts: number;
+          read: number;
+          saved: number;
+          hidden: number;
+          rejected: number;
+          thumbs_down: number;
+        }
+      | undefined;
+    if (!target) {
       return { previous: null, next: null };
     }
 
-    const expression = dateExpression();
-    const db = getDb();
-    const row = parts.hasPositiveFts
-      ? (db
-          .prepare(
-            `WITH matched AS (
-               SELECT a.id,
-                      bm25(article_search) AS relevance,
-                      ${expression} AS effective_date
-               ${parts.from}
-               WHERE ${parts.where}
-             ),
-             ordered AS (
-               SELECT id,
-                      LAG(id) OVER (
-                        ORDER BY ${sort === 'relevance' ? 'relevance ASC, ' : ''}effective_date DESC, id DESC
-                      ) AS previous_id,
-                      LEAD(id) OVER (
-                        ORDER BY ${sort === 'relevance' ? 'relevance ASC, ' : ''}effective_date DESC, id DESC
-                      ) AS next_id
-               FROM matched
-             )
-             SELECT previous_id, next_id FROM ordered WHERE id = ?`,
-          )
-          .get(...parts.params, articleId) as
-          { previous_id: string | null; next_id: string | null } | undefined)
-      : (db
-          .prepare(
-            `WITH matched AS (
-               SELECT a.id,
-                      ${expression} AS effective_date
-               ${parts.from}
-               WHERE ${parts.where}
-             ),
-             ordered AS (
-               SELECT id,
-                      LAG(id) OVER (ORDER BY effective_date DESC, id DESC) AS previous_id,
-                      LEAD(id) OVER (ORDER BY effective_date DESC, id DESC) AS next_id
-               FROM matched
-             )
-             SELECT previous_id, next_id FROM ordered WHERE id = ?`,
-          )
-          .get(...parts.params, articleId) as
-          { previous_id: string | null; next_id: string | null } | undefined);
+    const { filters } = parsed;
+    if (filters.unread && filters.read) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.unread &&
+      target.read &&
+      !hadPriorUnreadSearchState(db, articleId)
+    ) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.saved &&
+      !target.saved &&
+      !hadPriorSearchState(db, articleId, 'saved')
+    ) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.hidden &&
+      !target.hidden &&
+      !hadPriorSearchState(db, articleId, 'hidden')
+    ) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.rejected &&
+      !target.rejected &&
+      !target.thumbs_down &&
+      !hadPriorSearchState(db, articleId, 'rejected')
+    ) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.read &&
+      !target.read &&
+      !hadPriorSearchState(db, articleId, 'read')
+    ) {
+      return { previous: null, next: null };
+    }
 
-    return {
-      previous: row?.previous_id ?? null,
-      next: row?.next_id ?? null,
-    };
+    if (!liveParts.hasPositiveFts) {
+      const fromWithoutKeyword = liveParts.from.replace(/^FROM\s+/i, '');
+      return queryKeysetNeighbors(db, {
+        fromClause: fromWithoutKeyword,
+        whereClause: liveParts.where,
+        whereParams: liveParts.params,
+        sortExpr: dateExpression(),
+        idExpr: 'a.id',
+        targetSortValue: target.ts,
+        articleId,
+      });
+    }
+
+    return queryWindowNeighbors(db, {
+      withCtes: [buildMatchedSearchCte(anchoredParts, sort)],
+      fromClause: 'matched',
+      orderBy: buildMatchedOrderBy(anchoredParts.hasPositiveFts, sort),
+      params: anchoredParts.params,
+      articleId,
+    });
   } catch {
     return { previous: null, next: null };
   }
