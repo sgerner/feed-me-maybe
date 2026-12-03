@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
+import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { SafeFetchError } from '#lib/server/network.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { recordAppError } from '#lib/server/logging.ts';
@@ -1909,21 +1910,36 @@ class FeedJobError extends Error {
   }
 }
 
+function collectErrorChain(error: unknown): unknown[] {
+  const chain: unknown[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current !== undefined && current !== null && !seen.has(current)) {
+    seen.add(current);
+    chain.push(current);
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return chain;
+}
+
 function failOrRetryJob(
   job: JobRecord,
   error: unknown,
   now: number,
 ): 'retried' | 'failed' {
   const db = getDb();
-  const message =
+  const rawMessage =
     error instanceof Error
       ? error.message
       : String(error || 'Unknown job error');
-  const cause = error instanceof Error ? error.cause : undefined;
-  const providerRejection = error instanceof ProviderHttpError ? error : cause;
+  const message = redactSecrets(rawMessage);
+  const chain = collectErrorChain(error);
+  const providerRejection = chain.find(
+    (item): item is ProviderHttpError => item instanceof ProviderHttpError,
+  );
   if (
     (job.type === AI_PROCESS_JOB_TYPE || job.type === JEV_PROCESS_JOB_TYPE) &&
-    providerRejection instanceof ProviderHttpError &&
+    providerRejection &&
     [400, 401, 402, 403, 404, 429].includes(providerRejection.status)
   ) {
     setProviderCooldown(
@@ -1932,23 +1948,21 @@ function failOrRetryJob(
       now,
     );
   }
-  const networkError = error instanceof SafeFetchError ? error : cause;
-  const permanentFlag =
-    (error instanceof Error &&
-      (error as { permanent?: unknown }).permanent === true) ||
-    (cause instanceof Error &&
-      (cause as { permanent?: unknown }).permanent === true);
+  const networkError = chain.find(
+    (item): item is SafeFetchError => item instanceof SafeFetchError,
+  );
+  const permanentFlag = chain.some(
+    (item) =>
+      item instanceof Error &&
+      (item as { permanent?: unknown }).permanent === true,
+  );
   const exhausted =
     job.attempts >= job.maxAttempts ||
     permanentFlag ||
-    (providerRejection instanceof ProviderHttpError &&
-      providerRejection.permanent) ||
+    Boolean(providerRejection?.permanent) ||
     (networkError instanceof SafeFetchError &&
       networkError.code !== 'dns_failure');
-  const retryAt =
-    providerRejection instanceof ProviderHttpError
-      ? providerRejection.retryAt
-      : undefined;
+  const retryAt = providerRejection?.retryAt;
   const feedRetryAt = error instanceof FeedJobError ? error.retryAt : undefined;
   const effectiveRetryAt = retryAt ?? feedRetryAt;
   const scheduledAt = Math.max(
