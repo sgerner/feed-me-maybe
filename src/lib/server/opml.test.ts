@@ -5,13 +5,13 @@ import {
   exportOpml,
   parseOpml,
   importOpml,
-  importOpmlDetailed,
   OpmlValidationError,
   parseMinifluxRemoveSelector,
   redactUrlCredentials,
 } from './opml';
 import { getDb } from './db';
 import { createTestDb, type TestDbHandle } from './db/test-db';
+import { wakePoller } from './poller';
 
 let testDb: TestDbHandle;
 
@@ -270,6 +270,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: 5,
       errors: [],
+      updatedFeeds: [],
     });
 
     const roundTripped = db
@@ -297,6 +298,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [],
     });
     expect(
       db
@@ -340,6 +342,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: 7,
       errors: [],
+      updatedFeeds: [],
     });
 
     expect(
@@ -367,6 +370,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [],
     });
 
     expect(
@@ -435,6 +439,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: 10,
       errors: [],
+      updatedFeeds: [],
     });
 
     for (const [idx, category] of prototypeCategories.entries()) {
@@ -491,6 +496,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: 15,
       errors: [],
+      updatedFeeds: [],
     });
 
     const imported = db
@@ -536,6 +542,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [],
     });
     expect(
       db
@@ -553,6 +560,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: 1,
       errors: [],
+      updatedFeeds: [],
     });
     expect(
       db.prepare('SELECT icon_url FROM feeds WHERE id = ?').get(imported.id),
@@ -624,6 +632,15 @@ describe('parseOpml', () => {
       updated: 1,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [
+        {
+          id: 'reimport-feed-1',
+          enabled: true,
+          title: 'Locked Custom Name',
+          category: 'NewCat',
+          openMode: 'app',
+        },
+      ],
     });
     expect(
       db
@@ -671,6 +688,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: totalFeedsBeforeNoop,
       errors: [],
+      updatedFeeds: [],
     });
     const afterNoop = db
       .prepare('SELECT updated_at FROM feeds WHERE id = ?')
@@ -688,6 +706,15 @@ describe('parseOpml', () => {
       updated: 1,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [
+        {
+          id: 'reimport-feed-1',
+          enabled: false,
+          title: 'Paused Custom',
+          category: 'NewCat',
+          openMode: 'app',
+        },
+      ],
     });
     expect(
       db
@@ -714,6 +741,15 @@ describe('parseOpml', () => {
       updated: 1,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [
+        {
+          id: 'reimport-feed-1',
+          enabled: true,
+          title: 'Recovered Feed',
+          category: 'Tech',
+          openMode: 'tab',
+        },
+      ],
     });
 
     expect(wakePoller).toHaveBeenCalledTimes(1);
@@ -794,6 +830,15 @@ describe('parseOpml', () => {
       updated: 1,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [
+        {
+          id: 'legacy-selfhosted',
+          enabled: true,
+          title: 'Selfhosted New JSON',
+          category: 'Homelab',
+          openMode: null,
+        },
+      ],
     });
 
     const selfhostedRows = db
@@ -912,6 +957,15 @@ describe('parseOpml', () => {
       updated: 1,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [
+        {
+          id: 'opml-paused-reconcile',
+          enabled: true,
+          title: 'Paused Reconcile Feed',
+          category: '',
+          openMode: null,
+        },
+      ],
     });
 
     // Disliked unread item hidden synchronously; visible stale item cleared and queued for crawl, AI, refresh, and feed_fetch
@@ -1009,6 +1063,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: expect.any(Number),
       errors: [],
+      updatedFeeds: [],
     });
     // Even when another attribute changes on the pre-fetch backup outline, fetched title is preserved
     const toggledPreFetchBackup = preFetchBackup.replace(
@@ -1021,6 +1076,15 @@ describe('parseOpml', () => {
       updated: 1,
       unchanged: expect.any(Number),
       errors: [],
+      updatedFeeds: [
+        {
+          id: 'prefetch-feed',
+          enabled: true,
+          title: 'Fetched Security Journal',
+          category: 'Security',
+          openMode: null,
+        },
+      ],
     });
     expect(
       db
@@ -1056,6 +1120,15 @@ describe('parseOpml', () => {
       updated: 1,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [
+        {
+          id: 'prefetch-feed',
+          enabled: true,
+          title: 'Fetched Security Journal',
+          category: 'Security',
+          openMode: null,
+        },
+      ],
     });
     expect(
       db
@@ -1092,6 +1165,15 @@ describe('parseOpml', () => {
       updated: 1,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [
+        {
+          id: 'prefetch-feed',
+          enabled: true,
+          title: 'Fetched Security Journal',
+          category: '',
+          openMode: null,
+        },
+      ],
     });
     expect(
       db
@@ -1145,6 +1227,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: 1,
       errors: [],
+      updatedFeeds: [],
     });
 
     // 2. Flat third-party OPML re-import with updated title updates title but keeps feeds.category and article_search.category intact
@@ -1158,6 +1241,15 @@ describe('parseOpml', () => {
       updated: 1,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [
+        {
+          id: 'flat-preserve-feed',
+          enabled: true,
+          title: 'Renamed Third-Party Title',
+          category: 'Curated Folder',
+          openMode: null,
+        },
+      ],
     });
     expect(
       db
@@ -1189,6 +1281,15 @@ describe('parseOpml', () => {
       updated: 1,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [
+        {
+          id: 'flat-preserve-feed',
+          enabled: true,
+          title: 'Renamed Third-Party Title',
+          category: '',
+          openMode: null,
+        },
+      ],
     });
     expect(
       db
@@ -1216,6 +1317,15 @@ describe('parseOpml', () => {
       updated: 1,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [
+        {
+          id: 'flat-preserve-feed',
+          enabled: true,
+          title: 'Renamed Third-Party Title',
+          category: '',
+          openMode: null,
+        },
+      ],
     });
     expect(
       db
@@ -1351,6 +1461,15 @@ describe('parseOpml', () => {
       updated: 1,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [
+        {
+          id: 'resume-opml-feed',
+          enabled: true,
+          title: 'Paused Crawled Feed',
+          category: '',
+          openMode: null,
+        },
+      ],
     });
 
     const refreshedArticle = db
@@ -1389,7 +1508,7 @@ describe('parseOpml', () => {
     expect(fetchJobCount).toBe(1);
   });
 
-  it('preserves fetched publisher titles on pre-fetch fallback URL re-imports, inherits folder over empty nested category="", and skips resume reconciliation if re-disabled in the same OPML', () => {
+  it('preserves fetched publisher titles on pre-fetch fallback URL re-imports, inherits folder over empty nested category="", and skips resume reconciliation if re-disabled in the same OPML', async () => {
     const db = getDb();
     const now = Date.now();
     const fallbackFeedUrl = 'https://fallback-title.example/feed.xml';
@@ -1405,6 +1524,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: 0,
       errors: [],
+      updatedFeeds: [],
     });
 
     const inserted = db
@@ -1454,6 +1574,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: 1,
       errors: [],
+      updatedFeeds: [],
     });
 
     // 3. Re-importing flat external OPML with URL fallback text also preserves Fetched Security Journal
@@ -1467,6 +1588,7 @@ describe('parseOpml', () => {
       updated: 0,
       unchanged: 1,
       errors: [],
+      updatedFeeds: [],
     });
 
     expect(
@@ -1485,51 +1607,284 @@ describe('parseOpml', () => {
       feed_title: 'Fetched Security Journal',
     });
 
-    // 4. Duplicate outlines in one OPML that enable then re-disable a paused feed do not leave queued resume work
+    // 4. Single OPML import that re-enables then re-disables the same paused feed does not run resume reconciliation, wipe error state, wake poller, or leave queued fetch/crawl/refresh work
     const flipUrl = 'https://flip-resume.example/rss.xml';
+    const flipInitialUpdatedAt = now - 30_000;
     db.prepare(
       `INSERT INTO feeds (
-        id, url, title, enabled, fetch_full_text, created_at, updated_at
-      ) VALUES (?, ?, ?, 0, 1, ?, ?)`,
-    ).run('flip-resume-feed', flipUrl, 'Flip Feed', now - 30_000, now - 30_000);
+        id, url, title, category, enabled, fetch_full_text, error_count, last_error, last_fetch_status, created_at, updated_at
+      ) VALUES (?, ?, ?, 'Security', 0, 1, 2, 'HTTP 503', 'error', ?, ?)`,
+    ).run(
+      'flip-resume-feed',
+      flipUrl,
+      'Flip Feed',
+      flipInitialUpdatedAt,
+      flipInitialUpdatedAt,
+    );
     db.prepare(
       `INSERT INTO articles (
-        id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'Teaser', '<p>Teaser</p>', ?, ?, ?)`,
+        id, feed_id, url, title, summary, content, jev_score, jev_processed_at, combined_score, heuristic_score, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'Teaser', '<p>Teaser</p>', 84, ?, 79, 60, ?, ?, ?)`,
     ).run(
       'flip-resume-article',
       'flip-resume-feed',
       'https://flip-resume.example/p1',
       'Flip Post',
-      now - 30_000,
-      now - 30_000,
-      now - 30_000,
+      flipInitialUpdatedAt,
+      flipInitialUpdatedAt,
+      flipInitialUpdatedAt,
+      flipInitialUpdatedAt,
     );
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('flip-resume-feedback', 'flip-resume-article', 'thumbs_up', ?, '{}')`,
+    ).run(now - 5_000);
 
-    const flipSummary = importOpmlDetailed(
+    vi.mocked(wakePoller).mockClear();
+
+    // 4a. Pure enable -> disable flip in one OPML with no net attribute changes stays unchanged & untouched
+    const pureFlipSummary = importOpml(
       `<opml version="1.0"><body>
-        <outline text="Flip Feed" xmlUrl="${flipUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/>
-        <outline text="Flip Feed" xmlUrl="${flipUrl}" fmmEnabled="false" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/>
+        <outline text="Security"><outline text="Flip Feed" xmlUrl="${flipUrl}" fmmEnabled="true" fmmUseProxy="true" fmmFetchFullText="true" fmmPollIntervalMins="15" fmmCustomTitle="false"/></outline>
+        <outline text="Security"><outline text="Flip Feed" xmlUrl="${flipUrl}" fmmEnabled="false" fmmUseProxy="false" fmmFetchFullText="true" fmmPollIntervalMins="15" fmmCustomTitle="false"/></outline>
       </body></opml>`,
     );
-    expect(flipSummary.updatedFeeds).toEqual([
-      {
-        id: 'flip-resume-feed',
-        enabled: false,
-        title: 'Flip Feed',
-        openMode: null,
-      },
-    ]);
-    const flipCrawlCount = db
+    expect(pureFlipSummary).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 1,
+      errors: [],
+      updatedFeeds: [],
+    });
+    expect(wakePoller).not.toHaveBeenCalled();
+    expect(
+      db
+        .prepare(
+          'SELECT enabled, category, error_count, last_error, last_fetch_status, updated_at FROM feeds WHERE id = ?',
+        )
+        .get('flip-resume-feed'),
+    ).toEqual({
+      enabled: 0,
+      category: 'Security',
+      error_count: 2,
+      last_error: 'HTTP 503',
+      last_fetch_status: 'error',
+      updated_at: flipInitialUpdatedAt,
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('flip-resume-article'),
+    ).toEqual({ jev_score: 84 });
+
+    // 4b. Enable -> disable flip in one OPML that also updates category reports updatedFeeds with enabled: false and zero queued work
+    const categoryFlipSummary = importOpml(
+      `<opml version="1.0"><body>
+        <outline text="Security"><outline text="Flip Feed" xmlUrl="${flipUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/></outline>
+        <outline text="Archive"><outline text="Flip Feed" xmlUrl="${flipUrl}" fmmEnabled="false" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/></outline>
+      </body></opml>`,
+    );
+    expect(categoryFlipSummary).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'flip-resume-feed',
+          enabled: false,
+          title: 'Flip Feed',
+          category: 'Archive',
+          openMode: null,
+        },
+      ],
+    });
+    expect(wakePoller).not.toHaveBeenCalled();
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('flip-resume-article'),
+    ).toEqual({ jev_score: 84 });
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .pluck()
+        .get('flip-resume-article'),
+    ).toBe(0);
+    const flipQueuedJobs = db
       .prepare(
-        "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'flip-resume-article'",
+        `SELECT COUNT(*) FROM jobs
+         WHERE status = 'queued'
+           AND (
+             json_extract(payload, '$.feedId') = 'flip-resume-feed'
+             OR json_extract(payload, '$.articleId') = 'flip-resume-article'
+           )`,
       )
       .pluck()
       .get();
-    expect(flipCrawlCount).toBe(0);
+    expect(flipQueuedJobs).toBe(0);
+
+    // 4c. Sequential imports: re-enable import runs resume reconciliation, then re-disable import cancels queued article & refresh work
+    const reEnableSummary = importOpml(
+      `<opml version="1.0"><body><outline text="Security"><outline text="Flip Feed" xmlUrl="${flipUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmOpenMode="tab" fmmCustomTitle="false"/></outline></body></opml>`,
+    );
+    expect(reEnableSummary).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'flip-resume-feed',
+          enabled: true,
+          title: 'Flip Feed',
+          category: 'Security',
+          openMode: 'tab',
+        },
+      ],
+    });
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('flip-resume-article'),
+    ).toEqual({ jev_score: null });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'flip-resume-article'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .pluck()
+        .get('flip-resume-article'),
+    ).toBe(1);
+
+    vi.mocked(wakePoller).mockClear();
+    const reDisableSummary = importOpml(
+      `<opml version="1.0"><body><outline text="Flip Feed" xmlUrl="${flipUrl}" fmmEnabled="false" fmmUseProxy="false" fmmFetchFullText="true" fmmOpenMode="tab" fmmCustomTitle="false"/></body></opml>`,
+    );
+    expect(reDisableSummary).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'flip-resume-feed',
+          enabled: false,
+          title: 'Flip Feed',
+          category: '',
+          openMode: 'tab',
+        },
+      ],
+    });
+    expect(wakePoller).not.toHaveBeenCalled();
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type IN ('article_crawl', 'ai_process', 'jev_process') AND status = 'queued' AND json_extract(payload, '$.articleId') = 'flip-resume-article'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id = ?',
+        )
+        .pluck()
+        .get('flip-resume-article'),
+    ).toBe(0);
+
+    // 4d. Newly added feed enabled then disabled in the same OPML ends disabled with zero queued fetch jobs and no poller wake
+    vi.mocked(wakePoller).mockClear();
+    const addedFlipUrl = 'https://flip-added.example/rss.xml';
+    const addedFlipSummary = importOpml(
+      `<opml version="1.0"><body>
+        <outline text="New Flip Feed" xmlUrl="${addedFlipUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/>
+        <outline text="New Flip Feed" xmlUrl="${addedFlipUrl}" fmmEnabled="false" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/>
+      </body></opml>`,
+    );
+    expect(addedFlipSummary).toEqual({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [],
+    });
+    expect(wakePoller).not.toHaveBeenCalled();
+    const addedFlipRow = db
+      .prepare('SELECT id, enabled FROM feeds WHERE url = ?')
+      .get(addedFlipUrl) as { id: string; enabled: number };
+    expect(addedFlipRow.enabled).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = ?",
+        )
+        .pluck()
+        .get(addedFlipRow.id),
+    ).toBe(0);
+
+    // 4e. POST /api/opml/import re-enabling then re-disabling the same Reddit feed across URL aliases settles on net changes
+    const { POST: importOpmlPost } =
+      await import('../../routes/api/opml/import/+server');
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, source_type, source_metadata, enabled, fetch_full_text, created_at, updated_at
+      ) VALUES (?, 'https://www.reddit.com/r/netsec', 'r/netsec', 'Security', 'reddit', '{"originalUrl":"https://www.reddit.com/r/netsec/.rss"}', 0, 1, ?, ?)`,
+    ).run('flip-reddit-feed', flipInitialUpdatedAt, flipInitialUpdatedAt);
+    vi.mocked(wakePoller).mockClear();
+    const routeFlipRes = await importOpmlPost({
+      request: new Request('http://localhost/api/opml/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          opml: `<opml version="1.0"><body>
+            <outline text="Security"><outline text="r/netsec" xmlUrl="https://www.reddit.com/r/netsec/.rss" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/></outline>
+            <outline text="Paused Security"><outline text="r/netsec" xmlUrl="https://old.reddit.com/r/netsec.rss" fmmEnabled="false" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/></outline>
+          </body></opml>`,
+        }),
+      }),
+      locals: { sessionId: 'sess-opml-flip' },
+    } as Parameters<typeof importOpmlPost>[0]);
+    expect(routeFlipRes.status).toBe(200);
+    expect(await routeFlipRes.json()).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+      updatedFeeds: [
+        {
+          id: 'flip-reddit-feed',
+          enabled: false,
+          title: 'r/netsec',
+          category: 'Paused Security',
+          openMode: null,
+        },
+      ],
+    });
+    expect(wakePoller).not.toHaveBeenCalled();
   });
 
-  it('coordinates OPML rewrite_rules / fmmRemoveSelector parsing (#162) and redacts embedded credentials and FreshRSS auth attributes (#172)', () => {
+  it('coordinates OPML rewrite_rules / fmmRemoveSelector parsing (#162) and redacts embedded credentials in imports, URL attributes, and exported fallback labels (#172)', async () => {
+    const publicCreds = ['reader', 'leak-me-not'].join(':');
+    const privateCreds = ['admin', 'top-secret-pass'].join(':');
     const opmlWithRulesAndAuth = `<?xml version="1.0" encoding="UTF-8"?>
 <opml version="2.0" xmlns:frss="https://freshrss.org/opml">
   <body>
@@ -1548,11 +1903,11 @@ describe('parseOpml', () => {
     />
     <outline
       text="Embedded Credential Public Feed"
-      xmlUrl="https://reader:leak-me-not@example.com/private-rss.xml"
+      xmlUrl="https://${publicCreds}@example.com/private-rss.xml"
     />
     <outline
       text="Embedded Credential Private Feed"
-      xmlUrl="http://admin:top-secret-pass@127.0.0.1/internal.xml"
+      xmlUrl="http://${privateCreds}@127.0.0.1/internal.xml"
     />
   </body>
 </opml>`;
@@ -1580,44 +1935,175 @@ describe('parseOpml', () => {
     expect(parseMinifluxRemoveSelector('remove("div[")')).toBe('');
 
     expect(
-      redactUrlCredentials('https://reader:leak-me-not@example.com/feed.xml'),
+      redactUrlCredentials(`https://${publicCreds}@example.com/feed.xml`),
     ).toBe('https://example.com/feed.xml');
+    expect(
+      redactUrlCredentials('https://malformed-user:p@ss-secret@[bad]/feed.xml'),
+    ).toBe('https://[bad]/feed.xml');
 
-    const detailed = importOpmlDetailed(opmlWithRulesAndAuth);
-    expect(detailed.added).toBe(2);
-    expect(detailed.errors).toEqual([
-      'Error importing https://example.com/private-rss.xml: URLs with embedded credentials are not supported',
-      'Error importing http://127.0.0.1/internal.xml: URLs with embedded credentials are not supported',
-    ]);
+    const summary = importOpml(opmlWithRulesAndAuth);
+    expect(summary).toEqual({
+      imported: 2,
+      added: 2,
+      updated: 0,
+      unchanged: 0,
+      errors: [
+        'Error importing https://example.com/private-rss.xml: URLs with embedded credentials are not supported',
+        'Error importing http://127.0.0.1/internal.xml: URLs with embedded credentials are not supported',
+      ],
+      updatedFeeds: [],
+    });
 
-    const serializedPayload = JSON.stringify(detailed);
+    const serializedPayload = JSON.stringify(summary);
     expect(serializedPayload).not.toContain('leak-me-not');
     expect(serializedPayload).not.toContain('top-secret-pass');
     expect(serializedPayload).not.toContain('super-secret-cookie');
 
-    // Verify defense-in-depth redaction on exportOpml() if a legacy row contains embedded URL credentials
+    // Verify defense-in-depth redaction on exportOpml() and GET /api/opml/export across URL attributes AND exported fallback labels using distinct secrets
+    const { GET: exportOpmlGet } =
+      await import('../../routes/api/opml/export/+server');
     const db = getDb();
     const now = Date.now();
-    const legacySecret = ['legacy-user', 'do-not-export'].join(':');
-    db.prepare(
+    const storedHttpLabelCreds = ['title-http-user', 'title-http-secret'].join(
+      ':',
+    );
+    const storedSchemeLabelCreds = [
+      'title-scheme-user',
+      'title-scheme-secret',
+    ].join(':');
+    const xmlUrlAttrCreds = ['xml-attr-user', 'xml-attr-secret'].join(':');
+    const htmlUrlAttrCreds = ['html-attr-user', 'html-attr-secret'].join(':');
+    const iconUrlAttrCreds = ['icon-attr-user', 'icon-attr-secret'].join(':');
+    const emptyTitleFallbackCreds = [
+      'empty-label-user',
+      'empty-label-secret',
+    ].join(':');
+    const nullTitleFallbackCreds = [
+      'null%40label-user',
+      'null%3Alabel-secret',
+    ].join(':');
+    const redditSecret = ['reddit-user', 'reddit-pass'].join(':');
+    const insertLegacyFeed = db.prepare(
       `INSERT INTO feeds (
-        id, url, title, site_url, category, source_type, source_metadata, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'Private', 'rss', '{}', ?, ?)`,
-    ).run(
-      'legacy-cred-feed',
-      `https://${legacySecret}@legacy-export.example/rss.xml`,
-      `https://${legacySecret}@legacy-export.example/rss.xml`,
-      `https://${legacySecret}@legacy-export.example/home`,
+        id, url, title, site_url, icon_url, category, source_type, source_metadata, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'Private', ?, ?, ?, ?)`,
+    );
+
+    // 1. Legacy row with clean url but stored https:// fallback label containing credentials
+    insertLegacyFeed.run(
+      'legacy-cred-clean-url-dirty-title',
+      'https://legacy-export.example/clean-feed.xml',
+      `https://${storedHttpLabelCreds}@legacy-export.example/clean-feed.xml`,
+      '',
+      '',
+      'rss',
+      '{}',
       now,
       now,
     );
+
+    // 2. Legacy row with stored feed:// scheme fallback label AND distinct credentials in xmlUrl, htmlUrl, and fmmIconUrl
+    insertLegacyFeed.run(
+      'legacy-cred-url-attrs-and-scheme-label',
+      `https://${xmlUrlAttrCreds}@legacy-export.example/url-attrs.xml`,
+      `feed://${storedSchemeLabelCreds}@legacy-export.example/url-attrs.xml`,
+      `https://${htmlUrlAttrCreds}@legacy-export.example/home`,
+      `https://${iconUrlAttrCreds}@legacy-export.example/favicon.ico`,
+      'rss',
+      '{}',
+      now,
+      now,
+    );
+
+    // 3. Legacy row with empty title falling back to credentialed xmlUrl for text="..."
+    insertLegacyFeed.run(
+      'legacy-cred-empty-title',
+      `https://${emptyTitleFallbackCreds}@legacy-export.example/empty-title.xml`,
+      '',
+      '',
+      '',
+      'rss',
+      '{}',
+      now,
+      now,
+    );
+
+    // 4. Legacy row with NULL title falling back to percent-encoded credentialed xmlUrl for text="..."
+    insertLegacyFeed.run(
+      'legacy-cred-null-title',
+      `https://${nullTitleFallbackCreds}@legacy-export.example/null-title.xml`,
+      null,
+      '',
+      '',
+      'rss',
+      '{}',
+      now,
+      now,
+    );
+
+    // 5. Legacy Reddit row with whitespace title falling back to source_metadata.originalUrl
+    insertLegacyFeed.run(
+      'legacy-cred-reddit-fallback',
+      'https://www.reddit.com/r/rust',
+      '   ',
+      '',
+      '',
+      'reddit',
+      JSON.stringify({
+        originalUrl: `https://${redditSecret}@old.reddit.com/r/rust/.rss`,
+      }),
+      now,
+      now,
+    );
+
     const exported = exportOpml();
+    const exportRouteRes = await exportOpmlGet({
+      locals: { sessionId: 'sess-opml-export' },
+    } as Parameters<typeof exportOpmlGet>[0]);
+    expect(exportRouteRes.status).toBe(200);
+    const exportedViaRoute = await exportRouteRes.text();
+    expect(exportedViaRoute).toBe(exported);
+
     expect(exported).toContain(
-      'xmlUrl="https://legacy-export.example/rss.xml"',
+      'text="https://legacy-export.example/clean-feed.xml" type="rss" xmlUrl="https://legacy-export.example/clean-feed.xml"',
     );
-    expect(exported).toContain('text="https://legacy-export.example/rss.xml"');
+    expect(exported).toContain(
+      'text="feed://legacy-export.example/url-attrs.xml" type="rss" xmlUrl="https://legacy-export.example/url-attrs.xml"',
+    );
     expect(exported).toContain('htmlUrl="https://legacy-export.example/home"');
-    expect(exported).not.toContain('do-not-export');
-    expect(exported).not.toContain('legacy-user');
+    expect(exported).toContain(
+      'fmmIconUrl="https://legacy-export.example/favicon.ico"',
+    );
+    expect(exported).toContain(
+      'text="https://legacy-export.example/empty-title.xml" type="rss" xmlUrl="https://legacy-export.example/empty-title.xml"',
+    );
+    expect(exported).toContain(
+      'text="https://legacy-export.example/null-title.xml" type="rss" xmlUrl="https://legacy-export.example/null-title.xml"',
+    );
+    expect(exported).toContain(
+      'text="https://old.reddit.com/r/rust/.rss" type="rss" xmlUrl="https://old.reddit.com/r/rust/.rss"',
+    );
+    for (const secretFragment of [
+      'title-http-user',
+      'title-http-secret',
+      'title-scheme-user',
+      'title-scheme-secret',
+      'xml-attr-user',
+      'xml-attr-secret',
+      'html-attr-user',
+      'html-attr-secret',
+      'icon-attr-user',
+      'icon-attr-secret',
+      'empty-label-user',
+      'empty-label-secret',
+      'null%40label-user',
+      'null@label-user',
+      'null%3Alabel-secret',
+      'null:label-secret',
+      'reddit-user',
+      'reddit-pass',
+    ]) {
+      expect(exported).not.toContain(secretFragment);
+    }
   });
 });

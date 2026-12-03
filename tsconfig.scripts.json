@@ -19,5 +19,15 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["scripts/**/*.ts", "scripts/**/*.js", "scripts/**/*.mjs"]
+  "include": [
+    "scripts/**/*.ts",
+    "scripts/**/*.js",
+    "scripts/**/*.mjs",
+    "reddit-proxy/**/*.ts",
+    "vite.config.ts",
+    "vitest.config.ts",
+    "drizzle.config.ts",
+    "eslint.config.js"
+  ],
+  "exclude": ["reddit-proxy/**/*.d.ts"]
 }

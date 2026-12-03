@@ -15,6 +15,8 @@ import {
   DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
   DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
   FEED_FETCH_JOB_TYPE,
+  getProviderCooldown,
+  JEV_PROCESS_JOB_TYPE,
   MAX_RETRY_DELAY_MS,
   type AiProcessJobPayload,
   type ArticleCrawlJobPayload,
@@ -224,9 +226,18 @@ export function reconcileResumedFeeds(
   const rankingConfigured = isRankingProviderConfigured(
     rankingProviderSnapshot.provider,
   );
+  getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now);
+  getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now);
 
   // Restore decayed preference_model auto-hides before selection and scoring.
-  reconcileAutoHiddenArticles({ feedIds: uniqueFeedIds, now, db });
+  // Skip immediate score writes here because reconcileFeedArticlesPreferences
+  // scores all visible items (including newly unhidden rows) in one pass below.
+  reconcileAutoHiddenArticles({
+    feedIds: uniqueFeedIds,
+    now,
+    db,
+    skipScoreUpdate: true,
+  });
 
   const recentCutoff = now - RECENT_RESUME_WINDOW_MS;
   const jobRetentionCutoff = now - JOB_HISTORY_RETENTION_MS;
@@ -680,7 +691,14 @@ export function reconcileResumedFeeds(
         `
           UPDATE jobs
           SET attempts = 0,
-              scheduled_at = MAX(MIN(COALESCE(scheduled_at, ?), ?), COALESCE(json_extract(result, '$.retryAt'), 0)),
+              scheduled_at = MAX(
+                MIN(COALESCE(scheduled_at, ?), ?),
+                CASE
+                  WHEN json_valid(result) = 1
+                  THEN COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0)
+                  ELSE 0
+                END
+              ),
               error_message = '',
               payload = json_set(payload, '$.force', json('true'))
           WHERE id IN (${chunk.map(() => '?').join(', ')})
