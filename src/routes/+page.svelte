@@ -6,6 +6,11 @@
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { syncFeeds } from '#lib/feeds.ts';
+  import {
+    getCachedArticles,
+    matchesOfflineVisibility,
+  } from '#lib/offline/index.ts';
+  import { buildCategoryStreamHref } from '#lib/utils/sidebar-state.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
@@ -55,6 +60,43 @@
     }
   });
 
+  $effect(() => {
+    const activeCategory = pageData.category?.trim() || '';
+    if (
+      typeof navigator === 'undefined' ||
+      navigator.onLine !== false ||
+      loadedArticles.length > 0
+    ) {
+      return;
+    }
+    const feedCategoryById: Record<string, string> = Object.create(null);
+    if (Array.isArray(pageStore.data.feeds)) {
+      for (const feed of pageStore.data.feeds) {
+        if (feed?.id && typeof feed.category === 'string') {
+          feedCategoryById[feed.id] = feed.category.trim();
+        }
+      }
+    }
+    void getCachedArticles(String(pageStore.data.userId || 'admin'), {
+      limit: 150,
+    })
+      .then((cached) => {
+        if (loadedArticles.length > 0) return;
+        articles = cached.filter((article) => {
+          const effectiveArticle =
+            article.feed_category === undefined &&
+            article.feed_id &&
+            feedCategoryById[article.feed_id] !== undefined
+              ? { ...article, feed_category: feedCategoryById[article.feed_id] }
+              : article;
+          return matchesOfflineVisibility(effectiveArticle, {
+            category: activeCategory,
+          });
+        });
+      })
+      .catch(() => undefined);
+  });
+
   function setSort(nextSort: ArticleSort) {
     const next = new URL(pageStore.url.href);
     if (nextSort === 'ranked') {
@@ -63,14 +105,30 @@
       next.searchParams.set('sort', nextSort);
     }
     next.searchParams.delete('page');
-    void goto(`${next.pathname}${next.search}`, { reset: false });
+    void goto(`${next.pathname}${next.search}`, {
+      replace: true,
+      reset: false,
+    });
+  }
+
+  function setCategoryUnreadMode(unreadOnly: boolean) {
+    if (!pageData.category || !unreadOnly) return;
+    const target = buildCategoryStreamHref(
+      pageData.category,
+      true,
+      currentSort,
+    );
+    void goto(target, {
+      replace: true,
+      reset: false,
+    });
   }
 
   async function handleSync() {
-    if (syncing) return;
+    if (syncing) return false;
     syncing = true;
     try {
-      await syncFeeds();
+      return await syncFeeds();
     } finally {
       syncing = false;
     }
@@ -83,10 +141,31 @@
 
 <PullToRefresh onSync={handleSync} {syncing} mobileOnly>
   <StreamHeader
+    eyebrow={pageData.category ? 'Category' : undefined}
     title={pageData.category || 'All Articles'}
     srOnly={!pageData.category}
   />
   <FeedToolbar>
+    {#if pageData.category}
+      <div
+        class="feed-sort-tabs"
+        role="group"
+        aria-label="Filter category articles"
+      >
+        <button
+          type="button"
+          class="feed-sort-tab feed-sort-tab-active"
+          aria-pressed={true}
+          onclick={() => setCategoryUnreadMode(false)}>All</button
+        >
+        <button
+          type="button"
+          class="feed-sort-tab"
+          aria-pressed={false}
+          onclick={() => setCategoryUnreadMode(true)}>Unread</button
+        >
+      </div>
+    {/if}
     <div class="feed-sort-tabs" role="group" aria-label="Sort articles">
       {#each SORT_OPTIONS as option (option.value)}
         <button

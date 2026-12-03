@@ -30,6 +30,61 @@ describe('offline article visibility', () => {
     ).toBe(true);
   });
 
+  it('filters cached articles by category option case-insensitively while excluding paused and cleared unsaved items', () => {
+    const engineeringArticle = {
+      hidden: false,
+      thumbs_down: false,
+      feed_enabled: true,
+      feed_category: 'Engineering',
+      saved: false,
+    };
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'Engineering' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'engineering' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(engineeringArticle, { category: 'Tech' }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { hidden: false, thumbs_down: false, feed_category: null },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { hidden: false, thumbs_down: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, feed_enabled: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, cleared_at: 1000, saved: false },
+        { category: 'Engineering' },
+      ),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, cleared_at: 1000, saved: true },
+        { category: 'Engineering' },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...engineeringArticle, hidden: true },
+        { filter: 'hidden', category: 'Engineering' },
+      ),
+    ).toBe(true);
+  });
+
   it('restores hidden and rejected cached articles and coalesces rejection intent', () => {
     const restored = applyMutationToArticle(
       {
@@ -161,7 +216,49 @@ describe('offline article visibility', () => {
     );
 
     expect(hideEnabledEnvelope).toContain('"tab",true');
+    expect(hideEnabledEnvelope).toContain('"feedCategories":1');
+    expect(hideEnabledEnvelope).toContain('"savedSearches":1');
     expect(hideDisabledEnvelope).toContain('"app",false');
+  });
+
+  it('filters cached articles by feed_category when category options are provided', () => {
+    const techArticle = {
+      hidden: false,
+      thumbs_down: false,
+      feed_category: 'Tech',
+    };
+    const newsArticle = {
+      hidden: false,
+      thumbs_down: false,
+      feed_category: 'News',
+    };
+    const uncategorized = {
+      hidden: false,
+      thumbs_down: false,
+      feed_category: null,
+    };
+
+    expect(matchesOfflineVisibility(techArticle, { category: 'Tech' })).toBe(
+      true,
+    );
+    expect(
+      matchesOfflineVisibility(techArticle, { category: '\u3000tech\u00A0' }),
+    ).toBe(true);
+    expect(matchesOfflineVisibility(newsArticle, { category: 'Tech' })).toBe(
+      false,
+    );
+    expect(matchesOfflineVisibility(uncategorized, { category: 'Tech' })).toBe(
+      false,
+    );
+    expect(matchesOfflineVisibility(uncategorized, { category: '' })).toBe(
+      true,
+    );
+    expect(
+      matchesOfflineVisibility(
+        { hidden: true, thumbs_down: false, feed_category: 'Tech' },
+        { filter: 'hidden', category: 'Tech' },
+      ),
+    ).toBe(true);
   });
 
   it('preserves preference_model and hide_on_open reasons across non-visibility mutations and updates on explicit hide/reject/restore', () => {

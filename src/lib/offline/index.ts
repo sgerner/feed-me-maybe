@@ -12,9 +12,17 @@ export {
   getCachedOfflineGlobalSettings,
   getCachedSavedArticles,
   getOfflineGlobalSettings,
+  OFFLINE_ARTICLES_CHANGED_EVENT,
   persistOfflineGlobalSettings,
   reconcileCachedFeed,
+  reconcileCachedFeeds,
+  reconcileCachedFeedUpdates,
   refreshOfflineArticleBodies,
+  syncOfflineFeedAction,
+  syncOfflineFeedUpdates,
+  type ReconcileCachedFeedAction,
+  type ReconcileCachedFeedUpdateEntry,
+  type SyncOfflineFeedActionOptions,
 } from './store';
 export {
   clearSupersededOfflineMutations,
@@ -42,9 +50,13 @@ export {
   parseStoredHideOnOpen,
   resolveOfflineHideReason,
   supersedesMutationType,
+  type OfflineVisibilityFilter,
+  type OfflineVisibilityOptions,
 } from './state';
 export type {
+  GetCachedArticlesOptions,
   OfflineArticle,
+  OfflineArticleSort,
   OfflineGlobalSettings,
   OfflineHideReason,
   OfflineJsonValue,

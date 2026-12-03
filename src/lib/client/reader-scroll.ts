@@ -295,6 +295,142 @@ export function escapeCssIdent(value: string): string {
   return value.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
 }
 
+export function openClosedDetailsAncestors(
+  startEl: Element | null | undefined,
+  boundary?: Element | null,
+): void {
+  let ancestor = startEl?.parentElement ?? null;
+  while (ancestor && ancestor !== boundary) {
+    if (ancestor.tagName.toUpperCase() === 'DETAILS') {
+      const details = ancestor as HTMLDetailsElement;
+      if (!details.open) {
+        details.open = true;
+      }
+      if (!details.hasAttribute('open')) {
+        details.setAttribute('open', '');
+      }
+    }
+    ancestor = ancestor.parentElement;
+  }
+}
+
+export function getReaderScrollBehavior(
+  win: Pick<Window, 'matchMedia'> | undefined = typeof window !== 'undefined'
+    ? window
+    : undefined,
+): ScrollBehavior {
+  const prefersReducedMotion = Boolean(
+    win?.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
+  );
+  return prefersReducedMotion ? 'auto' : 'smooth';
+}
+
+export function scrollElementTo(
+  container: HTMLElement,
+  top: number,
+  behavior: ScrollBehavior,
+): void {
+  if (typeof container.scrollTo === 'function') {
+    container.scrollTo({ top, behavior });
+  }
+  if (
+    (behavior === 'auto' && container.scrollTop !== top) ||
+    typeof container.scrollTo !== 'function'
+  ) {
+    container.scrollTop = top;
+  }
+}
+
+export type ScrollIntoContainerOptions = {
+  behavior?: ScrollBehavior;
+  fallbackBlock?: ScrollLogicalPosition;
+  fallbackTarget?: HTMLElement;
+  clampToMax?: 'always' | 'when-positive' | 'never';
+  getTopOffset?: (containerRect: DOMRect) => number;
+  comfortBand?: {
+    topOffset: number;
+    getBottomLimit: (containerRect: DOMRect) => number;
+  };
+  beforeContainerScroll?: (
+    container: HTMLElement,
+    nextTop: number,
+    maxScroll: number,
+    behavior: ScrollBehavior,
+  ) => void;
+  beforeFallbackScroll?: (behavior: ScrollBehavior) => void;
+};
+
+export function scrollElementIntoContainer(
+  container: HTMLElement | null | undefined,
+  targetEl: HTMLElement,
+  options: ScrollIntoContainerOptions = {},
+): boolean {
+  const behavior = options.behavior ?? getReaderScrollBehavior();
+  if (container) {
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = targetEl.getBoundingClientRect();
+    if (options.comfortBand) {
+      const topComfort = containerRect.top + options.comfortBand.topOffset;
+      const bottomComfort = options.comfortBand.getBottomLimit(containerRect);
+      if (targetRect.top >= topComfort && targetRect.bottom <= bottomComfort) {
+        return false;
+      }
+    }
+    const topOffset = options.getTopOffset
+      ? options.getTopOffset(containerRect)
+      : 0;
+    const rawTop = Math.max(
+      0,
+      container.scrollTop + (targetRect.top - containerRect.top) - topOffset,
+    );
+    const maxScroll = Math.max(
+      0,
+      container.scrollHeight - container.clientHeight,
+    );
+    const clampMode = options.clampToMax ?? 'never';
+    const nextTop =
+      clampMode === 'always'
+        ? Math.min(maxScroll, rawTop)
+        : clampMode === 'when-positive' && maxScroll > 0
+          ? Math.min(maxScroll, rawTop)
+          : rawTop;
+    options.beforeContainerScroll?.(container, nextTop, maxScroll, behavior);
+    scrollElementTo(container, nextTop, behavior);
+    return true;
+  }
+  options.beforeFallbackScroll?.(behavior);
+  (options.fallbackTarget ?? targetEl).scrollIntoView({
+    behavior,
+    block: options.fallbackBlock ?? 'start',
+  });
+  return true;
+}
+
+export function computeSpeechComfortBottomLimit(
+  mainRect: Pick<DOMRect, 'top' | 'bottom'>,
+  doc:
+    Pick<ParentNode, 'querySelector'> | null | undefined = typeof document !==
+  'undefined'
+    ? document
+    : null,
+): number {
+  let limit = mainRect.bottom - 116;
+  if (!doc) return limit;
+  const barTop = doc
+    .querySelector<HTMLElement>('.reader-action-bar')
+    ?.getBoundingClientRect().top;
+  if (typeof barTop === 'number' && barTop > mainRect.top) {
+    limit = Math.min(limit, barTop - 16);
+  }
+  const statusRect = doc
+    .querySelector<HTMLElement>('.mobile-status-strip')
+    ?.getBoundingClientRect();
+  if (statusRect && statusRect.height > 0 && statusRect.top > mainRect.top) {
+    limit = Math.min(limit, statusRect.top - 16);
+  }
+  return limit;
+}
+
 export function normalizeHeadingComparisonText(
   value: string | null | undefined,
 ): string {
