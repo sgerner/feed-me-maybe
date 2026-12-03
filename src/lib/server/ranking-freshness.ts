@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   getPreferenceFeatureKeysForArticles,
@@ -150,21 +151,74 @@ function getFeedbackTargets(
     .all() as Array<{ article_id: string }>;
   const processingIds = processingRows.map((row) => row.article_id);
 
+  const aiConfigured = isAiProcessingConfigured();
   const recentCutoff = now - RECENT_ARTICLE_WINDOW_MS;
   const unscoredRows = db
     .prepare(
-      `SELECT a.id FROM articles a
-       JOIN feeds f ON f.id = a.feed_id
-       WHERE f.enabled = 1
-         AND a.jev_score IS NULL
-         AND COALESCE(a.hidden, 0) = 0
-         AND COALESCE(a.rejected, 0) = 0
-         AND COALESCE(a.thumbs_down, 0) = 0
-         AND a.fetched_at >= ?
-       ORDER BY a.fetched_at DESC, a.id DESC
+      `SELECT id FROM (
+         SELECT a.id, a.fetched_at,
+                ROW_NUMBER() OVER (
+                  PARTITION BY a.feed_id
+                  ORDER BY a.fetched_at DESC, a.id DESC
+                ) AS feed_rank
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE f.enabled = 1
+           AND a.jev_score IS NULL
+           AND COALESCE(a.hidden, 0) = 0
+           AND COALESCE(a.rejected, 0) = 0
+           AND COALESCE(a.thumbs_down, 0) = 0
+           AND a.fetched_at >= ?
+           AND NOT EXISTS (
+             SELECT 1 FROM jobs crawl
+             WHERE crawl.type = 'article_crawl'
+               AND crawl.status IN ('queued', 'processing')
+               AND CASE WHEN json_valid(crawl.payload) = 1
+                        THEN json_extract(crawl.payload, '$.articleId') END = +a.id
+           )
+           AND (? = 0 OR (
+             NOT EXISTS (
+               SELECT 1 FROM jobs ai
+               WHERE ai.type = 'ai_process'
+                 AND ai.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(ai.payload) = 1
+                          THEN json_extract(ai.payload, '$.articleId') END = +a.id
+             )
+             AND (
+               NOT EXISTS (
+                 SELECT 1 FROM jobs ai_wave
+                 WHERE ai_wave.type = 'ai_process'
+                   AND ai_wave.status IN ('queued', 'processing')
+               )
+               OR NOT EXISTS (
+                 SELECT 1 FROM articles a_ai
+                 LEFT JOIN article_ai_metadata am ON am.article_id = a_ai.id
+                 WHERE a_ai.id = a.id
+                   AND (COALESCE(a_ai.read, 0) = 0 OR COALESCE(a_ai.saved, 0) = 1)
+                   AND (COALESCE(TRIM(a_ai.summary), '') != '' OR COALESCE(TRIM(a_ai.content), '') != '')
+                   AND (
+                     am.analysis_status = 'pending'
+                     OR (
+                       am.article_id IS NULL
+                       AND NOT EXISTS (
+                         SELECT 1 FROM jobs ai_prior
+                         WHERE ai_prior.type = 'ai_process'
+                           AND ai_prior.status IN ('completed', 'failed')
+                           AND CASE WHEN json_valid(ai_prior.payload) = 1
+                                    THEN json_extract(ai_prior.payload, '$.articleId') END = +a_ai.id
+                       )
+                     )
+                   )
+               )
+             )
+           ))
+       ) ranked
+       ORDER BY ranked.feed_rank ASC, ranked.fetched_at DESC, ranked.id DESC
        LIMIT ?`,
     )
-    .all(recentCutoff, RECENT_UNSCORED_LIMIT) as Array<{ id: string }>;
+    .all(recentCutoff, aiConfigured ? 1 : 0, RECENT_UNSCORED_LIMIT) as Array<{
+    id: string;
+  }>;
 
   const affectedRows = db
     .prepare(
@@ -580,10 +634,22 @@ export function refreshRankingAfterReversal(input: {
 export async function flushRankingRefreshQueue(
   now = Date.now(),
   limit = 8,
+  options: { aiWaveOverflow?: boolean } = {},
 ): Promise<number> {
   const db = getDb();
   const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
   const rankingProviderConfigured = isRankingProviderConfigured();
+  const aiConfigured = isAiProcessingConfigured();
+  let aiWaveOverflow = false;
+  if (aiConfigured) {
+    if (options.aiWaveOverflow !== undefined) {
+      aiWaveOverflow = options.aiWaveOverflow;
+    } else {
+      const { isAiBackfillWaveOverflowActive } =
+        await import('#lib/server/feed/job-queue.ts');
+      aiWaveOverflow = isAiBackfillWaveOverflowActive(db);
+    }
+  }
   // Normally the foreign key removes these with their articles. Clean up
   // leftovers from databases where foreign-key enforcement was disabled so
   // they cannot keep the poller waking on work that can never be processed.
@@ -610,12 +676,55 @@ export async function flushRankingRefreshQueue(
          WHERE (? = 0 OR f.enabled = 0 OR q.not_before <= ?)
            AND (
              f.enabled = 0
-             OR NOT EXISTS (
-               SELECT 1 FROM jobs crawl
-               WHERE crawl.type = 'article_crawl'
-                 AND crawl.status IN ('queued', 'processing')
-                 AND CASE WHEN json_valid(crawl.payload) = 1
-                          THEN json_extract(crawl.payload, '$.articleId') END = q.article_id
+             OR (
+               NOT EXISTS (
+                 SELECT 1 FROM jobs crawl
+                 WHERE crawl.type = 'article_crawl'
+                   AND crawl.status IN ('queued', 'processing')
+                   AND CASE WHEN json_valid(crawl.payload) = 1
+                            THEN json_extract(crawl.payload, '$.articleId') END = +q.article_id
+               )
+               AND (? = 0 OR (
+                 NOT EXISTS (
+                   SELECT 1 FROM jobs ai
+                   WHERE ai.type = 'ai_process'
+                     AND ai.status IN ('queued', 'processing')
+                     AND CASE WHEN json_valid(ai.payload) = 1
+                              THEN json_extract(ai.payload, '$.articleId') END = +q.article_id
+                 )
+                 AND (
+                   NOT EXISTS (
+                     SELECT 1 FROM jobs ai_wave
+                     WHERE ai_wave.type = 'ai_process'
+                       AND ai_wave.status IN ('queued', 'processing')
+                   )
+                   OR NOT EXISTS (
+                     SELECT 1 FROM article_ai_metadata am
+                     WHERE am.article_id = a.id
+                       AND am.analysis_status = 'pending'
+                       AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+                       AND (COALESCE(TRIM(a.summary), '') != '' OR COALESCE(TRIM(a.content), '') != '')
+                   )
+                 )
+                 AND (
+                   ? = 0
+                   OR NOT (
+                     (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+                     AND (COALESCE(TRIM(a.summary), '') != '' OR COALESCE(TRIM(a.content), '') != '')
+                     AND NOT EXISTS (
+                       SELECT 1 FROM article_ai_metadata am2
+                       WHERE am2.article_id = a.id
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM jobs ai_prior
+                       WHERE ai_prior.type = 'ai_process'
+                         AND ai_prior.status IN ('completed', 'failed')
+                         AND CASE WHEN json_valid(ai_prior.payload) = 1
+                                  THEN json_extract(ai_prior.payload, '$.articleId') END = +a.id
+                     )
+                   )
+                 )
+               ))
              )
            )
        ) ranked
@@ -628,6 +737,8 @@ export async function flushRankingRefreshQueue(
     .all(
       rankingProviderConfigured ? 1 : 0,
       now,
+      aiConfigured ? 1 : 0,
+      aiWaveOverflow ? 1 : 0,
       Math.max(1, Math.floor(limit)),
     ) as Array<{
     article_id: string;

@@ -11,10 +11,10 @@ import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
 const jevMocks = vi.hoisted(() => ({
   isRankingProviderConfigured: vi.fn(() => true),
-  processJevArticle: vi.fn(async () => undefined),
+  processJevArticle: vi.fn(async (_articleId: string) => undefined),
 }));
 const aiMocks = vi.hoisted(() => ({
-  processArticle: vi.fn(async (): Promise<void> => undefined),
+  processArticle: vi.fn(async (_articleId: string): Promise<void> => undefined),
 }));
 
 vi.mock('#lib/server/ai/jev.ts', () => jevMocks);
@@ -4232,5 +4232,280 @@ describe('feed job queue', () => {
       attempts: 4,
     });
     expect(enqueueJevBackfill({ now: now + 7_000, limit: 10 })).toBe(0);
+  });
+
+  it('coordinates canceled fetch logs during recovery, unchanged/upgraded crawl handoff, AiTruncationError non-retryable failure, active-processing getNextQueuedJobAt guard, and 16,383-feed json_each cancellation', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { AiTruncationError } = await import('#lib/server/ai/client.ts');
+    const {
+      FAILED_AI_BACKFILL_COOLDOWN_MS,
+      FEED_FETCH_LEASE_MS,
+      cancelQueuedArticleWorkForFeeds,
+      enqueueArticleCrawl,
+      enqueueAiBackfill,
+      enqueueAiProcess,
+      enqueueJevProcess,
+      getJob,
+      getNextQueuedJobAt,
+      isArticleReadyForRanking,
+      reclaimInterruptedProcessingJobs,
+      runDueJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+    const prevSecret = process.env.APP_SECRET;
+    const prevJev = process.env.JEV_API_KEY;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    process.env.JEV_API_KEY = 'test-jev-coord-key';
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-coord-key' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'jq-coord-cfg',
+      'openai',
+      'gpt-4o-mini',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+
+    const fetchPubSpy = vi.spyOn(archiveMod, 'fetchPublisherArticle');
+
+    try {
+      // 1. EXPLAIN QUERY PLAN verifies idx_jobs_article_lookup is sought for active article lookups
+      const articlePlan = db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT id FROM jobs
+           WHERE type = 'article_crawl'
+             AND status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.articleId') END = 'art-1'`,
+        )
+        .all() as Array<{ detail: string }>;
+      expect(
+        articlePlan.some((row) =>
+          row.detail.includes('idx_jobs_article_lookup'),
+        ),
+      ).toBe(true);
+
+      // 2. Startup recovery skips feeds whose post-start fetch log was marked 'canceled' (#117 + #231)
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, error_count, last_fetch_status, created_at, updated_at)
+         VALUES ('feed-canceled-rec', 'https://canceled-rec.example/rss', 'Canceled Rec', 0, 0, 'never', ?, ?)`,
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+         VALUES ('log-canceled-rec', 'feed-canceled-rec', 'canceled', ?, ?, ?)`,
+      ).run(now - 500, now - 100, now - 500);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+         VALUES ('job-canceled-rec', 'feed_fetch', 'processing', '{"feedId":"feed-canceled-rec"}', 1, 4, ?, ?)`,
+      ).run(now - 500, now - 500);
+
+      const rec = reclaimInterruptedProcessingJobs(now);
+      expect(rec.jobsRequeued).toBe(1);
+      expect(
+        db
+          .prepare(
+            'SELECT error_count, last_fetch_status FROM feeds WHERE id = ?',
+          )
+          .get('feed-canceled-rec'),
+      ).toEqual({ error_count: 0, last_fetch_status: 'never' });
+      // Clean up disabled feed's requeued job before testing active-processing getNextQueuedJobAt guard
+      db.prepare("DELETE FROM jobs WHERE id = 'job-canceled-rec'").run();
+
+      // 3. getNextQueuedJobAt ignores queued feed_fetch jobs whose feed already has an active processing feed_fetch (#125) and schedules wakeup at lease expiry (#231)
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('feed-inflight-guard', 'https://inflight-guard.example/rss', 'Inflight Guard', 1, ?, ?)`,
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, started_at, created_at)
+         VALUES ('proc-fetch-guard', 'feed_fetch', 'processing', '{"feedId":"feed-inflight-guard"}', 1, 4, ?, ?, ?),
+                ('queued-fetch-guard', 'feed_fetch', 'queued', '{"feedId":"feed-inflight-guard"}', 0, 4, ?, NULL, ?)`,
+      ).run(now - 100, now - 100, now - 100, now + 50, now);
+      expect(getNextQueuedJobAt(now)).toBe(now - 100 + FEED_FETCH_LEASE_MS);
+      db.prepare(
+        "DELETE FROM jobs WHERE id IN ('proc-fetch-guard', 'queued-fetch-guard')",
+      ).run();
+
+      // 4. Unchanged crawl still hands off to AI + Jev; upgraded crawl clears prior failed ai_process; AiTruncationError fails in 1 attempt
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+         VALUES ('feed-handoff', 'https://handoff.example/rss', 'Handoff', 1, 1, ?, ?)`,
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES ('art-unchanged-crawl', 'feed-handoff', 'https://handoff.example/unchanged', 'Unchanged Crawl', 'Readable teaser summary for AI.', '<p>Readable teaser summary for AI.</p>', ?, ?, ?),
+                ('art-upgraded-crawl', 'feed-handoff', 'https://handoff.example/upgraded', 'Upgraded Crawl', 'Short teaser.', '<p>Short teaser.</p>', ?, ?, ?),
+                ('art-trunc-ai', 'feed-handoff', 'https://handoff.example/trunc', 'Truncated Story', 'Readable prose that hits output token truncation.', '<p>Readable prose that hits output token truncation.</p>', ?, ?, ?)`,
+      ).run(now - 30, now, now, now - 20, now, now, now - 10, now, now);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+         VALUES ('prior-failed-ai-up', 'ai_process', 'failed', '{"articleId":"art-upgraded-crawl","feedId":"feed-handoff"}', 3, 3, ?, ?),
+                ('done-crawl-trunc', 'article_crawl', 'completed', '{"articleId":"art-trunc-ai","feedId":"feed-handoff"}', 1, 2, ?, ?)`,
+      ).run(now - 5_000, now - 5_000, now - 5_000, now - 5_000);
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+         VALUES ('meta-prior-fail', 'art-upgraded-crawl', 'failed', 'Old stub timeout', ?, ?)`,
+      ).run(now - 5_000, now - 5_000);
+
+      expect(isArticleReadyForRanking('art-unchanged-crawl')).toBe(false);
+
+      enqueueArticleCrawl('art-unchanged-crawl', {
+        feedId: 'feed-handoff',
+        now,
+      });
+      enqueueArticleCrawl('art-upgraded-crawl', {
+        feedId: 'feed-handoff',
+        now,
+      });
+      const truncJob = enqueueAiProcess('art-trunc-ai', {
+        feedId: 'feed-handoff',
+        now,
+      })!;
+
+      fetchPubSpy.mockImplementation(async (url) => {
+        if (url.endsWith('/unchanged')) {
+          return {
+            title: 'Unchanged Crawl',
+            content: '<p>Short.</p>',
+            imageUrl: undefined,
+          };
+        }
+        return {
+          title: 'Upgraded Crawl',
+          content:
+            '<p>Short teaser plus full publisher body that upgrades the stub and clears prior failed AI history.</p>',
+          imageUrl: undefined,
+        };
+      });
+
+      aiMocks.processArticle.mockImplementation(async (articleId: string) => {
+        if (articleId === 'art-trunc-ai') {
+          throw new AiTruncationError('Model response hit output token limit');
+        }
+        db.prepare(
+          `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+           VALUES (?, ?, 'Summary', 'ready', '', ?, ?)
+           ON CONFLICT(article_id) DO UPDATE SET
+             summary = excluded.summary,
+             analysis_status = 'ready',
+             analysis_error = '',
+             processed_at = excluded.processed_at`,
+        ).run(`meta-${articleId}`, articleId, now + 100, now + 100);
+        enqueueJevProcess(articleId, {
+          feedId: 'feed-handoff',
+          now: now + 100,
+        });
+      });
+
+      jevMocks.processJevArticle.mockImplementation(
+        async (articleId: string) => {
+          db.prepare(
+            'UPDATE articles SET jev_score = 0.77, jev_processed_at = ? WHERE id = ?',
+          ).run(Date.now(), articleId);
+        },
+      );
+
+      await runDueJobs({ now: now + 100, maxJobs: 12 });
+      await runDueJobs({ now: now + 200, maxJobs: 12 });
+
+      // Truncated story failed immediately on attempt 1 without burning 3 retries
+      expect(getJob(truncJob.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+        result: { truncation: true },
+      });
+
+      // Both unchanged and upgraded crawl articles completed AI and Jev scoring!
+      expect(
+        db
+          .prepare(
+            `SELECT article_id, analysis_status FROM article_ai_metadata
+             WHERE article_id IN ('art-unchanged-crawl', 'art-upgraded-crawl')
+             ORDER BY article_id`,
+          )
+          .all(),
+      ).toEqual([
+        { article_id: 'art-unchanged-crawl', analysis_status: 'ready' },
+        { article_id: 'art-upgraded-crawl', analysis_status: 'ready' },
+      ]);
+      expect(isArticleReadyForRanking('art-unchanged-crawl')).toBe(true);
+      expect(isArticleReadyForRanking('art-upgraded-crawl')).toBe(true);
+      expect(
+        db
+          .prepare(
+            `SELECT COUNT(*) FROM articles
+             WHERE id IN ('art-unchanged-crawl', 'art-upgraded-crawl') AND jev_score = 0.77`,
+          )
+          .pluck()
+          .get(),
+      ).toBe(2);
+
+      // 5. enqueueAiBackfill defers active full-text crawls and enforces FAILED_AI_BACKFILL_COOLDOWN_MS while keeping permanent truncations skipped
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES ('art-active-crawl-ai', 'feed-handoff', 'https://handoff.example/active-crawl', 'Active Crawl Stub', 'Short stub teaser.', '<p>Short stub teaser.</p>', ?, ?, ?),
+                ('art-transient-ai-cd', 'feed-handoff', 'https://handoff.example/transient-cd', 'Transient Cooldown', 'Full prose body that does not need publisher extraction because content exceeds summary.', '<p>Full prose body that does not need publisher extraction because content exceeds summary and is ready for AI.</p>', ?, ?, ?)`,
+      ).run(now - 5, now, now, now - 4, now, now);
+      enqueueArticleCrawl('art-active-crawl-ai', {
+        feedId: 'feed-handoff',
+        now,
+      });
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+         VALUES ('meta-transient-cd', 'art-transient-ai-cd', 'failed', 'Temporary 503 upstream', ?, ?),
+                ('meta-trunc-perm', 'art-trunc-ai', 'failed', 'Model response hit output token limit', ?, ?)`,
+      ).run(now + 100, now + 100, now + 100, now + 100);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, error_message, attempts, max_attempts, completed_at, created_at)
+         VALUES ('job-transient-cd', 'ai_process', 'failed', '{"articleId":"art-transient-ai-cd","feedId":"feed-handoff"}', 'Temporary 503 upstream', 3, 3, ?, ?)`,
+      ).run(now + 100, now + 100);
+
+      // Within cooldown: active crawl, recent transient failure, and permanent truncation are all skipped
+      expect(enqueueAiBackfill({ now: now + 500, limit: 10 })).toBe(0);
+
+      // After FAILED_AI_BACKFILL_COOLDOWN_MS: transient failure is recovered, while active crawl and permanent truncation stay skipped
+      expect(
+        enqueueAiBackfill({
+          now: now + 100 + FAILED_AI_BACKFILL_COOLDOWN_MS + 1,
+          limit: 10,
+        }),
+      ).toBe(1);
+      expect(
+        db
+          .prepare(
+            "SELECT json_extract(payload, '$.articleId') AS articleId FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+          )
+          .all(),
+      ).toEqual([{ articleId: 'art-transient-ai-cd' }]);
+      db.prepare(
+        "DELETE FROM jobs WHERE type IN ('ai_process', 'article_crawl') AND status = 'queued'",
+      ).run();
+
+      // 6. #256 SQL helper deleteFeedMatchingJobs handles 16,383 feed IDs via json_each(?) without hitting SQLite bind parameter limits
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+         VALUES ('large-feed-set-crawl', 'article_crawl', 'queued', '{"articleId":"art-unchanged-crawl","feedId":"feed-16382"}', 0, 2, ?)`,
+      ).run(now);
+      const largeFeedSet = Array.from(
+        { length: 16_383 },
+        (_, idx) => `feed-${idx}`,
+      );
+      expect(cancelQueuedArticleWorkForFeeds(largeFeedSet, db)).toBe(1);
+      expect(getJob('large-feed-set-crawl')).toBeNull();
+    } finally {
+      fetchPubSpy.mockRestore();
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
+      if (prevJev === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = prevJev;
+    }
   });
 });

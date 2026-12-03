@@ -1343,4 +1343,83 @@ describe('parseOpml', () => {
     expect(exported).not.toContain('do-not-export');
     expect(exported).not.toContain('legacy-user');
   });
+
+  it('runs reconcileResumedFeeds on OPML re-enable, cancels active fetch logs on OPML disable, and preserves category/title on fallback URL outlines', async () => {
+    const { wakePoller } = await import('./poller');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, fetch_full_text, last_fetch_status, created_at, updated_at
+      ) VALUES
+        ('opml-paused', 'https://opml-paused.example/rss', 'Curated Paused Title', 'Systems', 0, 1, 'error', ?, ?),
+        ('opml-active', 'https://opml-active.example/rss', 'Active Feed', 'Security', 1, 1, 'fetching', ?, ?)`,
+    ).run(now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('opml-paused-art', 'opml-paused', 'https://opml-paused.example/1', 'Paused Story', 'Teaser', '<p>Teaser</p>', ?, ?, ?),
+              ('opml-active-art', 'opml-active', 'https://opml-active.example/1', 'Active Story', 'Teaser', '<p>Teaser</p>', ?, ?, ?)`,
+    ).run(now - 100, now, now, now - 100, now, now);
+
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('opml-active-log', 'opml-active', 'fetching', ?, ?)`,
+    ).run(now - 50, now - 50);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('opml-active-crawl', 'article_crawl', 'queued', '{"articleId":"opml-active-art","feedId":"opml-active"}', 0, 2, ?)`,
+    ).run(now - 50);
+
+    vi.mocked(wakePoller).mockClear();
+
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="https://opml-paused.example/rss" xmlUrl="https://opml-paused.example/rss" fmmEnabled="true" />
+    <outline text="Active Feed" xmlUrl="https://opml-active.example/rss" fmmEnabled="false" />
+  </body>
+</opml>`;
+
+    expect(importOpml(xml)).toMatchObject({ imported: 2, errors: [] });
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+
+    expect(
+      db
+        .prepare('SELECT title, category, enabled FROM feeds WHERE id = ?')
+        .get('opml-paused'),
+    ).toEqual({
+      title: 'Curated Paused Title',
+      category: 'Systems',
+      enabled: 1,
+    });
+
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'opml-paused-art'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'opml-paused'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+
+    expect(
+      db
+        .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+        .pluck()
+        .get('opml-active-log'),
+    ).toBe('canceled');
+    expect(
+      db.prepare('SELECT id FROM jobs WHERE id = ?').get('opml-active-crawl'),
+    ).toBeUndefined();
+  });
 });

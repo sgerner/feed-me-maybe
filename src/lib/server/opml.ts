@@ -9,6 +9,7 @@ import {
 } from './feed/job-queue';
 import { reconcileResumedFeeds } from './feed/resume';
 import {
+  cancelActiveFetchLogsForFeeds,
   findExistingRedditFeedId,
   normalizeFeedUrl,
   parseRedditSourceMetadata,
@@ -1124,6 +1125,7 @@ export function importOpmlDetailed(xml: string): OpmlDetailedImportSummary {
             }
 
             if (disabledNow) {
+              cancelActiveFetchLogsForFeeds([existing.id], now, db);
               cancelQueuedArticleWorkForFeeds([existing.id], db);
             } else if (fullTextDisabledNow) {
               cancelQueuedCrawlWorkForFeeds([existing.id], db);

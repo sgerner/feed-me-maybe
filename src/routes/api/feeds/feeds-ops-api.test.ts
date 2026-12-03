@@ -1403,4 +1403,123 @@ describe('feed settings, refresh, and batch APIs', () => {
       scheduledAt: retryAt,
     });
   });
+
+  it('supports batch retry/refresh with resetAttempts and Retry-After preservation, no-op batch enable, active fetch log cancellation, and full-text toggle crawl backfill', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: batchPost } = await import('./batch/+server');
+    const { getJob } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+    const retryAt = now + 300_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, error_count, last_error, last_fetch_status, created_at, updated_at)
+       VALUES ('batch-err-1', 'https://batch-err-1.example/rss', 'Batch Err 1', 1, 0, 3, 'HTTP 503', 'error', ?, ?),
+              ('batch-429-1', 'https://batch-429-1.example/rss', 'Batch 429', 1, 0, 2, 'HTTP 429', 'error', ?, ?),
+              ('batch-paused-1', 'https://batch-paused.example/rss', 'Batch Paused', 0, 0, 1, 'Old err', 'error', ?, ?),
+              ('fulltext-toggle-1', 'https://fulltext-toggle.example/rss', 'Fulltext Toggle', 1, 0, 0, NULL, 'fetching', ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('q-batch-err', 'feed_fetch', 'queued', '{"feedId":"batch-err-1"}', '{}', 3, 4, ?, ?),
+              ('q-batch-429', 'feed_fetch', 'queued', '{"feedId":"batch-429-1"}', ?, 2, 4, ?, ?)`,
+    ).run(
+      now + 120_000,
+      now - 1_000,
+      JSON.stringify({ retryAt }),
+      retryAt,
+      now - 1_000,
+    );
+
+    pollerMocks.wakePoller.mockClear();
+    const retryRes = await batchPost(
+      requestEvent('POST', {
+        feedIds: ['batch-err-1', 'batch-429-1', 'batch-paused-1'],
+        action: 'retry',
+      }),
+    );
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toEqual({
+      success: true,
+      action: 'retry',
+      updated: 2,
+      queued: 2,
+    });
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+
+    const errJob = getJob('q-batch-err')!;
+    expect(errJob.attempts).toBe(0);
+    expect(errJob.scheduledAt).toBeLessThanOrEqual(Date.now() + 1_000);
+    expect(errJob.payload).toMatchObject({
+      feedId: 'batch-err-1',
+      force: true,
+    });
+
+    const rateLimitedJob = getJob('q-batch-429')!;
+    expect(rateLimitedJob.attempts).toBe(0);
+    expect(rateLimitedJob.scheduledAt).toBe(retryAt);
+
+    pollerMocks.wakePoller.mockClear();
+    const noopEnableRes = await batchPost(
+      requestEvent('POST', {
+        feedIds: ['batch-err-1', 'fulltext-toggle-1'],
+        action: 'enable',
+      }),
+    );
+    expect(await noopEnableRes.json()).toEqual({
+      success: true,
+      action: 'enable',
+      updated: 0,
+    });
+    expect(pollerMocks.wakePoller).not.toHaveBeenCalled();
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('ft-art-1', 'fulltext-toggle-1', 'https://fulltext-toggle.example/1', 'Stub Story', 'Short teaser', '<p>Short teaser</p>', ?, ?, ?)`,
+    ).run(now - 50, now, now);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('ft-active-log', 'fulltext-toggle-1', 'fetching', ?, ?)`,
+    ).run(now - 20, now - 20);
+
+    pollerMocks.wakePoller.mockClear();
+    const enableFtRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { fetch_full_text: true },
+        { id: 'fulltext-toggle-1' },
+      ),
+    );
+    expect(enableFtRes.status).toBe(200);
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'ft-art-1'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+
+    const disablePatchRes = await PATCH(
+      requestEvent('PATCH', { enabled: false }, { id: 'fulltext-toggle-1' }),
+    );
+    expect(disablePatchRes.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+        .pluck()
+        .get('ft-active-log'),
+    ).toBe('canceled');
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'ft-art-1'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+  });
 });

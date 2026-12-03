@@ -2383,4 +2383,243 @@ describe('feed ingester identity and duplicate handling', () => {
       { guid: 'reddit_dup1', title: 'Dup Old' },
     ]);
   });
+
+  it('recovers stale pending and fetching logs with null started_at via created_at fallback instead of wedging on already_running', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const staleCreatedAt = now - 10 * 60 * 1000 - 1;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, created_at, updated_at) VALUES (?, ?, ?, ?)',
+    ).run('feed-null-log-lease', 'https://example.com/null-log.xml', now, now);
+
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('fresh-null-log', 'feed-null-log-lease', 'pending', NULL, ?)`,
+    ).run(now - 5_000);
+
+    const active = await ingestFeed({ feedId: 'feed-null-log-lease' });
+    expect(active).toMatchObject({
+      success: true,
+      skipped: true,
+      status: 'already_running',
+    });
+
+    db.prepare(
+      `UPDATE feed_fetch_logs SET created_at = ? WHERE id = 'fresh-null-log'`,
+    ).run(staleCreatedAt);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('stale-fetching-null-log', 'feed-null-log-lease', 'fetching', NULL, ?)`,
+    ).run(staleCreatedAt);
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({ success: true, items: [] });
+    const recovered = await ingestFeed({ feedId: 'feed-null-log-lease' });
+    expect(recovered).toMatchObject({
+      success: true,
+      status: 'completed',
+    });
+
+    const expiredStatuses = db
+      .prepare(
+        `SELECT id, status FROM feed_fetch_logs
+         WHERE id IN ('fresh-null-log', 'stale-fetching-null-log')
+         ORDER BY id`,
+      )
+      .all();
+    expect(expiredStatuses).toEqual([
+      { id: 'fresh-null-log', status: 'error' },
+      { id: 'stale-fetching-null-log', status: 'error' },
+    ]);
+  });
+
+  it('marks mid-fetch disabled or URL-changed polls as canceled without advancing last_fetch_at and clears prior ai_process jobs on content updates', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const priorSuccessAt = now - 600_000;
+    const prevSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    try {
+      db.prepare("DELETE FROM app_settings WHERE key = 'ai_enabled'").run();
+      const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-reset-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'ing-ai-cfg',
+        'openai',
+        'gpt-4o-mini',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, last_fetch_at, last_fetch_status, created_at, updated_at)
+         VALUES ('feed-mid-disable', 'https://example.com/mid-disable.xml', 'Mid Disable', 1, ?, 'success', ?, ?),
+                ('feed-mid-url', 'https://example.com/mid-url-old.xml', 'Mid URL', 1, ?, 'success', ?, ?),
+                ('feed-ai-reset', 'https://example.com/ai-reset.xml', 'AI Reset', 1, ?, 'success', ?, ?)`,
+      ).run(
+        priorSuccessAt,
+        now,
+        now,
+        priorSuccessAt,
+        now,
+        now,
+        priorSuccessAt,
+        now,
+        now,
+      );
+
+      // 1. Feed disabled while fetchFeed is in flight -> log is 'canceled', last_fetch_at unchanged, 0 articles inserted
+      vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+        db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+          'feed-mid-disable',
+        );
+        return {
+          success: true,
+          items: [
+            {
+              guid: 'mid-disable-1',
+              url: 'https://example.com/mid-disable/1',
+              title: 'Should Not Commit',
+              categories: [],
+            },
+          ],
+        };
+      });
+
+      const disabledResult = await ingestFeed({ feedId: 'feed-mid-disable' });
+      expect(disabledResult).toMatchObject({
+        success: true,
+        skipped: true,
+        status: 'completed',
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT last_fetch_at, last_fetch_status FROM feeds WHERE id = ?',
+          )
+          .get('feed-mid-disable'),
+      ).toEqual({
+        last_fetch_at: priorSuccessAt,
+        last_fetch_status: 'success',
+      });
+      expect(
+        db
+          .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+          .pluck()
+          .get('feed-mid-disable'),
+      ).toBe(0);
+      expect(
+        db
+          .prepare(
+            'SELECT status, completed_at IS NOT NULL AS done FROM feed_fetch_logs WHERE feed_id = ?',
+          )
+          .get('feed-mid-disable'),
+      ).toEqual({ status: 'canceled', done: 1 });
+
+      // 2. Feed URL changed while fetchFeed is in flight -> log is 'canceled', new URL's state untouched
+      vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+        db.prepare(
+          "UPDATE feeds SET url = 'https://example.com/mid-url-new.xml', last_fetch_at = NULL, last_fetch_status = 'never' WHERE id = ?",
+        ).run('feed-mid-url');
+        return {
+          success: true,
+          items: [
+            {
+              guid: 'mid-url-1',
+              url: 'https://example.com/mid-url/1',
+              title: 'Stale Old URL Item',
+              categories: [],
+            },
+          ],
+        };
+      });
+
+      const urlChangedResult = await ingestFeed({ feedId: 'feed-mid-url' });
+      expect(urlChangedResult).toMatchObject({
+        success: true,
+        status: 'completed',
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT url, last_fetch_at, last_fetch_status FROM feeds WHERE id = ?',
+          )
+          .get('feed-mid-url'),
+      ).toEqual({
+        url: 'https://example.com/mid-url-new.xml',
+        last_fetch_at: null,
+        last_fetch_status: 'never',
+      });
+      expect(
+        db
+          .prepare('SELECT status FROM feed_fetch_logs WHERE feed_id = ?')
+          .pluck()
+          .get('feed-mid-url'),
+      ).toBe('canceled');
+
+      // 3. Upstream article body update (>50 chars longer) resets article_ai_metadata to 'pending' and clears prior completed/failed ai_process jobs
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES ('art-ai-reset-1', 'feed-ai-reset', 'guid-ai-1', 'https://example.com/ai-reset/1', 'Original Title', 'Short teaser', '<p>Short teaser</p>', ?, ?, ?)`,
+      ).run(now - 1_000, now - 1_000, now - 1_000);
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, summary, processed_at, created_at)
+         VALUES ('meta-ai-1', 'art-ai-reset-1', 'ready', 'Old AI summary', ?, ?)`,
+      ).run(now - 500, now - 500);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES ('done-ai-job-1', 'ai_process', 'completed', '{"articleId":"art-ai-reset-1","feedId":"feed-ai-reset"}', '{"processed":true}', 1, 3, ?, ?),
+                ('fail-ai-job-1', 'ai_process', 'failed', '{"articleId":"art-ai-reset-1","feedId":"feed-ai-reset"}', '{}', 3, 3, ?, ?)`,
+      ).run(now - 500, now - 500, now - 400, now - 400);
+
+      const expandedBody =
+        '<p>Expanded upstream summary with fresh details and substantial additional prose exceeding the 50-character upgrade threshold.</p>';
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            guid: 'guid-ai-1',
+            url: 'https://example.com/ai-reset/1',
+            title: 'Updated Upstream Title',
+            summary: 'Expanded upstream summary with fresh details',
+            content: expandedBody,
+            categories: ['engineering'],
+          },
+        ],
+      });
+
+      const updatedPoll = await ingestFeed({ feedId: 'feed-ai-reset' });
+      expect(updatedPoll.success).toBe(true);
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .pluck()
+          .get('art-ai-reset-1'),
+      ).toBe('pending');
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status IN ('completed', 'failed') AND json_extract(payload, '$.articleId') = 'art-ai-reset-1'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+    } finally {
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
+    }
+  });
 });

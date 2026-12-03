@@ -5,7 +5,9 @@ import {
   getNextQueuedJobAt,
   reclaimInterruptedProcessingJobs,
   recoverAbandonedJobs,
+  refillAiBackfillWave,
   runDueJobs,
+  setFeedFetchSettledHandler,
   wakeActiveWorker,
   type JobRecord,
   type RunJobsResult,
@@ -40,6 +42,11 @@ export type PollCycleResult = {
 export function startPolling(): void {
   if (building || pollStarted) return;
   pollStarted = true;
+  setFeedFetchSettledHandler(() => {
+    if (pollStarted && activePollCycles === 0) {
+      scheduleNextPoll();
+    }
+  });
   console.log('[poller] Starting background feed polling loop');
   if (!startupReclaimed) {
     startupReclaimed = true;
@@ -56,6 +63,7 @@ export function stopPolling(): void {
   pollStarted = false;
   wakeRequested = false;
   startupReclaimed = false;
+  setFeedFetchSettledHandler(null);
   if (pollTimer) {
     clearTimeout(pollTimer);
     pollTimer = null;
@@ -166,6 +174,7 @@ async function runPollCycle(
     }
   }
 
+  refillAiBackfillWave({ now });
   const worker = await runDueJobs({
     ...(explicitNow !== undefined ? { now: explicitNow } : {}),
     maxJobs: Math.max(DEFAULT_JOB_BATCH_SIZE, dueJobs.length),
@@ -173,6 +182,7 @@ async function runPollCycle(
       if (pollStarted) scheduleNextPoll();
     },
   });
+  refillAiBackfillWave({ now });
 
   return {
     checked: feeds.length,
@@ -195,5 +205,8 @@ export function pollFeeds(now?: number): Promise<PollCycleResult> {
   activePollCycles += 1;
   return runPollCycle(effectiveNow, now).finally(() => {
     activePollCycles = Math.max(0, activePollCycles - 1);
+    if (pollStarted && activePollCycles === 0) {
+      scheduleNextPoll();
+    }
   });
 }

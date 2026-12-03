@@ -622,4 +622,68 @@ describe('AI configuration API', () => {
       decryptProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
     ).toEqual({ apiKey: 'sk-rotated-during-outage' });
   });
+
+  it('preserves permanent truncation tombstones across credential rotation while resetting them on model changes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-first' },
+    });
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('trunc-cfg-feed', 'https://example.com/trunc-cfg', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, fetched_at, created_at, updated_at)
+       VALUES ('art-trunc-perm', 'trunc-cfg-feed', 'https://example.com/trunc/1', 'Truncated', 'Readable summary prose', ?, ?, ?),
+              ('art-transient-fail', 'trunc-cfg-feed', 'https://example.com/trunc/2', 'Transient', 'Readable summary prose', ?, ?, ?)`,
+    ).run(now - 10, now, now, now - 20, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('m-trunc', 'art-trunc-perm', 'failed', 'Token limit hit', ?, ?),
+              ('m-trans', 'art-transient-fail', 'failed', 'HTTP 401', ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('j-trunc', 'ai_process', 'failed', '{"articleId":"art-trunc-perm","feedId":"trunc-cfg-feed"}', '{"truncation":true}', 1, 3, ?, ?),
+              ('j-trans', 'ai_process', 'failed', '{"articleId":"art-transient-fail","feedId":"trunc-cfg-feed"}', '{}', 3, 3, ?, ?)`,
+    ).run(now, now, now, now);
+
+    // 1. Credential rotation on the SAME model clears transient failure but keeps permanent truncation tombstone
+    const sameModelRotate = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-second' },
+    });
+    expect(sameModelRotate.status).toBe(200);
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'j-trunc'").get(),
+    ).toEqual({ id: 'j-trunc' });
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'j-trans'").get(),
+    ).toBeUndefined();
+
+    // 2. Switching to a different model clears even truncation tombstones so the new model can analyze the article
+    const modelSwitch = await post({
+      providerId: 'test-provider',
+      modelId: 'local-llama:8b',
+      config: { TEST_API_KEY: 'sk-second' },
+      customBaseUrl: 'http://127.0.0.1:11434/v1',
+    });
+    expect(modelSwitch.status).toBe(200);
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'j-trunc'").get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'art-trunc-perm'",
+        )
+        .get(),
+    ).toEqual({ status: 'queued' });
+  });
 });

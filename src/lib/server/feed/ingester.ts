@@ -41,6 +41,7 @@ interface IngestOptions {
   feedId: string;
   force?: boolean;
   countFailure?: boolean;
+  now?: number | (() => number);
 }
 
 interface IngestResult {
@@ -225,8 +226,12 @@ export async function ingestFeed(
     };
   }
 
-  const startedAt = Date.now();
-  const logId = db
+  const readNow = (): number =>
+    typeof options.now === 'function'
+      ? options.now()
+      : (options.now ?? Date.now());
+  const startedAt = readNow();
+  const startState = db
     .transaction(() => {
       const staleBefore = startedAt - 10 * 60 * 1000;
       db.prepare(
@@ -240,6 +245,32 @@ export async function ingestFeed(
         `,
       ).run(startedAt, feedId, staleBefore);
 
+      const currentFeed = db
+        .prepare(
+          'SELECT url, enabled, last_fetch_status, last_fetch_at, error_count FROM feeds WHERE id = ?',
+        )
+        .get(feedId) as
+        | {
+            url: string;
+            enabled: number | null;
+            last_fetch_status: string | null;
+            last_fetch_at: number | null;
+            error_count: number | null;
+          }
+        | undefined;
+      if (
+        !currentFeed ||
+        !currentFeed.enabled ||
+        currentFeed.url !== feedRecord.url
+      ) {
+        return {
+          logId: null,
+          abortedBeforeStart: true,
+          disabled: !currentFeed?.enabled,
+          priorFetchStatus: 'never',
+        };
+      }
+
       const activeFetch = db
         .prepare(
           `
@@ -249,20 +280,63 @@ export async function ingestFeed(
           `,
         )
         .get(feedId) as { id: string } | undefined;
-      if (activeFetch) return null;
+      if (activeFetch) {
+        return {
+          logId: null,
+          abortedBeforeStart: false,
+          disabled: false,
+          priorFetchStatus: 'never',
+        };
+      }
+
+      let priorFetchStatus: string;
+      if (
+        currentFeed.last_fetch_status &&
+        currentFeed.last_fetch_status !== 'fetching'
+      ) {
+        priorFetchStatus = currentFeed.last_fetch_status;
+      } else if (Number(currentFeed.error_count || 0) > 0) {
+        priorFetchStatus = 'error';
+      } else {
+        const hasSuccessLog = Boolean(
+          db
+            .prepare(
+              "SELECT 1 FROM feed_fetch_logs WHERE feed_id = ? AND status = 'success' LIMIT 1",
+            )
+            .get(feedId),
+        );
+        priorFetchStatus =
+          hasSuccessLog || currentFeed.last_fetch_at != null
+            ? 'success'
+            : 'never';
+      }
 
       const nextLogId = crypto.randomUUID();
       db.prepare(
         'INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at) VALUES (?, ?, ?, ?, ?)',
       ).run(nextLogId, feedId, 'fetching', startedAt, startedAt);
       db.prepare(
-        "UPDATE feeds SET last_fetch_status = 'fetching', last_fetch_at = ?, updated_at = ? WHERE id = ?",
-      ).run(startedAt, startedAt, feedId);
-      return nextLogId;
+        "UPDATE feeds SET last_fetch_status = 'fetching', updated_at = ? WHERE id = ?",
+      ).run(startedAt, feedId);
+      return {
+        logId: nextLogId,
+        abortedBeforeStart: false,
+        disabled: false,
+        priorFetchStatus,
+      };
     })
-    .immediate() as string | null;
+    .immediate();
 
-  if (!logId) {
+  if (!startState.logId) {
+    if (startState.abortedBeforeStart) {
+      return {
+        success: true,
+        articlesFound: 0,
+        articlesNew: 0,
+        ...(startState.disabled ? { skipped: true } : {}),
+        status: 'completed',
+      };
+    }
     return {
       success: true,
       articlesFound: 0,
@@ -272,6 +346,16 @@ export async function ingestFeed(
       error: 'Feed refresh already in progress',
     };
   }
+
+  const { logId, priorFetchStatus } = startState;
+  const cancelInFlightFetch = db.transaction((completedAt: number) => {
+    db.prepare(
+      'UPDATE feed_fetch_logs SET status = ?, completed_at = COALESCE(completed_at, ?) WHERE id = ?',
+    ).run('canceled', completedAt, logId);
+    db.prepare(
+      "UPDATE feeds SET last_fetch_status = ?, updated_at = ? WHERE id = ? AND last_fetch_status = 'fetching'",
+    ).run(priorFetchStatus, completedAt, feedId);
+  });
 
   const sourceType = feedRecord.source_type || 'rss';
   try {
@@ -323,9 +407,7 @@ export async function ingestFeed(
       .prepare('SELECT url, enabled FROM feeds WHERE id = ?')
       .get(feedId) as { url: string; enabled: number | null } | undefined;
     if (!current || !current.enabled || current.url !== feedRecord.url) {
-      db.prepare(
-        'UPDATE feed_fetch_logs SET status = ?, completed_at = ? WHERE id = ?',
-      ).run('success', Date.now(), logId);
+      cancelInFlightFetch.immediate(Math.max(readNow(), startedAt));
       return {
         success: true,
         articlesFound: 0,
@@ -344,7 +426,7 @@ export async function ingestFeed(
         if (!duplicateFeed) {
           db.prepare(
             'UPDATE feeds SET url = ?, updated_at = ? WHERE id = ?',
-          ).run(normalizedUrl, Date.now(), feedId);
+          ).run(normalizedUrl, readNow(), feedId);
         }
       }
     } else if (feedRecord.url !== canonicalUrl) {
@@ -354,21 +436,23 @@ export async function ingestFeed(
       if (!duplicateFeed) {
         db.prepare('UPDATE feeds SET url = ?, updated_at = ? WHERE id = ?').run(
           canonicalUrl,
-          Date.now(),
+          readNow(),
           feedId,
         );
       }
     }
 
     if (fetchResult.notModified) {
+      const finishedAt = Math.max(readNow(), startedAt);
       db.prepare(
         'UPDATE feed_fetch_logs SET status = ?, articles_found = 0, articles_new = 0, completed_at = ? WHERE id = ?',
-      ).run('success', Date.now(), logId);
+      ).run('success', finishedAt, logId);
       db.prepare(
-        "UPDATE feeds SET last_fetch_status = 'success', error_count = 0, last_error = '', fetch_count_since_change = ?, updated_at = ? WHERE id = ?",
+        "UPDATE feeds SET last_fetch_status = 'success', last_fetch_at = ?, error_count = 0, last_error = '', fetch_count_since_change = ?, updated_at = ? WHERE id = ?",
       ).run(
+        finishedAt,
         (feedRecord?.fetch_count_since_change || 0) + 1,
-        Date.now(),
+        finishedAt,
         feedId,
       );
       return {
@@ -380,15 +464,17 @@ export async function ingestFeed(
     }
 
     if (!fetchResult.success) {
+      const failedAt = Math.max(readNow(), startedAt);
       db.prepare(
         'UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ?',
-      ).run('error', fetchResult.error || 'Unknown error', Date.now(), logId);
+      ).run('error', fetchResult.error || 'Unknown error', failedAt, logId);
       db.prepare(
-        "UPDATE feeds SET last_fetch_status = 'error', last_error = ?, error_count = COALESCE(error_count, 0) + ?, updated_at = ? WHERE id = ?",
+        "UPDATE feeds SET last_fetch_status = 'error', last_fetch_at = ?, last_error = ?, error_count = COALESCE(error_count, 0) + ?, updated_at = ? WHERE id = ?",
       ).run(
+        failedAt,
         fetchResult.error || 'Unknown error',
         options.countFailure === false ? 0 : 1,
-        Date.now(),
+        failedAt,
         feedId,
       );
       recordAppError({
@@ -415,25 +501,43 @@ export async function ingestFeed(
       };
     }
 
+    const commitNow = Math.max(readNow(), startedAt);
     return commitFetchedFeedResult({
       feedId,
       fetchResult,
       logId,
+      startedAt,
+      now: commitNow,
       customTitle: Boolean(feedRecord?.custom_title),
       fetchCountSinceChange: feedRecord?.fetch_count_since_change || 0,
     });
   } catch (err) {
+    const current = db
+      .prepare('SELECT url, enabled FROM feeds WHERE id = ?')
+      .get(feedId) as { url: string; enabled: number | null } | undefined;
+    if (!current || !current.enabled || current.url !== feedRecord.url) {
+      cancelInFlightFetch.immediate(Math.max(readNow(), startedAt));
+      return {
+        success: true,
+        articlesFound: 0,
+        articlesNew: 0,
+        ...(!current?.enabled ? { skipped: true } : {}),
+        status: 'completed',
+      };
+    }
+    const failedAt = Math.max(readNow(), startedAt);
     const errorMessage =
       err instanceof Error ? err.message : 'Feed ingestion failed';
     db.prepare(
       'UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ?',
-    ).run('error', errorMessage, Date.now(), logId);
+    ).run('error', errorMessage, failedAt, logId);
     db.prepare(
-      "UPDATE feeds SET last_fetch_status = 'error', last_error = ?, error_count = COALESCE(error_count, 0) + ?, updated_at = ? WHERE id = ?",
+      "UPDATE feeds SET last_fetch_status = 'error', last_fetch_at = ?, last_error = ?, error_count = COALESCE(error_count, 0) + ?, updated_at = ? WHERE id = ?",
     ).run(
+      failedAt,
       errorMessage,
       options.countFailure === false ? 0 : 1,
-      Date.now(),
+      failedAt,
       feedId,
     );
     recordAppError({
@@ -456,12 +560,18 @@ export function commitFetchedFeedResult(options: {
   fetchResult: FetchResult;
   logId?: string | null;
   startedAt?: number;
+  now?: number | (() => number);
   customTitle?: boolean;
   fetchCountSinceChange?: number;
 }): IngestResult {
   const db = getDb();
   const { feedId, fetchResult } = options;
-  const startedAt = options.startedAt ?? Date.now();
+  const resolveCommitNow = (): number =>
+    typeof options.now === 'function'
+      ? options.now()
+      : (options.now ?? Date.now());
+  const startedAt = options.startedAt ?? resolveCommitNow();
+  const commitNow = Math.max(resolveCommitNow(), startedAt);
 
   const coercedTitle = coerceText(fetchResult.title) || undefined;
   const coercedDescription = coerceText(fetchResult.description) || undefined;
@@ -519,7 +629,7 @@ export function commitFetchedFeedResult(options: {
     }
 
     let articlesNew = 0;
-    const batchFetchedAt = Date.now();
+    const batchFetchedAt = commitNow;
     type ExistingArticle = {
       id: string;
       url: string;
@@ -1171,6 +1281,9 @@ export function commitFetchedFeedResult(options: {
         }
       }
 
+      const allowExistingAutomaticAi =
+        queueAi && (!existing.read || Boolean(existing.saved));
+
       if (rankingInputChanged) {
         db.prepare(
           `UPDATE articles
@@ -1183,11 +1296,17 @@ export function commitFetchedFeedResult(options: {
              AND CASE WHEN json_valid(payload) = 1
                       THEN json_extract(payload, '$.articleId') END = ?`,
         ).run(existing.id);
-        if (queueAi) {
+        if (allowExistingAutomaticAi) {
           db.prepare(
             `UPDATE article_ai_metadata
              SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
              WHERE article_id = ?`,
+          ).run(existing.id);
+          db.prepare(
+            `DELETE FROM jobs
+             WHERE type = 'ai_process' AND status IN ('completed', 'failed')
+               AND CASE WHEN json_valid(payload) = 1
+                        THEN json_extract(payload, '$.articleId') END = ?`,
           ).run(existing.id);
         }
         if (
@@ -1219,7 +1338,7 @@ export function commitFetchedFeedResult(options: {
       }
 
       const shouldQueueAi =
-        queueAi &&
+        allowExistingAutomaticAi &&
         existingVisible &&
         rankingInputChanged &&
         (Boolean(existing.has_content) ||
@@ -1474,10 +1593,14 @@ export function commitFetchedFeedResult(options: {
     }
 
     if (crawlCandidateIds.length > 0) {
-      enqueueArticleCrawlBatch(crawlCandidateIds, { feedId });
+      enqueueArticleCrawlBatch(crawlCandidateIds, {
+        feedId,
+        now: commitNow,
+        db,
+      });
     }
     if (aiCandidateIds.length > 0) {
-      enqueueAiProcessBatch(aiCandidateIds, { feedId });
+      enqueueAiProcessBatch(aiCandidateIds, { feedId, now: commitNow, db });
     }
 
     if (
@@ -1511,18 +1634,21 @@ export function commitFetchedFeedResult(options: {
       }
     }
 
-    const completedAt = Date.now();
+    const completedAt =
+      options.now !== undefined
+        ? Math.max(commitNow, startedAt)
+        : Math.max(Date.now(), batchFetchedAt, startedAt);
     db.prepare(
       'UPDATE feed_fetch_logs SET status = ?, articles_found = ?, articles_new = ?, completed_at = ? WHERE id = ?',
     ).run('success', fetchResult.items.length, articlesNew, completedAt, logId);
 
     const feedUpdates: string[] = [
       "last_fetch_status = 'success'",
-      'last_fetch_at = COALESCE(last_fetch_at, ?)',
+      'last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?)',
       'error_count = 0',
       "last_error = ''",
     ];
-    const feedValues: (string | number | null)[] = [startedAt];
+    const feedValues: (string | number | null)[] = [completedAt];
     if (articlesNew > 0) {
       feedUpdates.push('last_changed_at = ?', 'fetch_count_since_change = 0');
       feedValues.push(completedAt);
@@ -1571,7 +1697,7 @@ export function commitFetchedFeedResult(options: {
   }
   if (jevArticleIds.length > 0) {
     try {
-      enqueueJevProcessBatch(jevArticleIds, { feedId });
+      enqueueJevProcessBatch(jevArticleIds, { feedId, now: commitNow });
     } catch (err) {
       recordAppError({
         source: 'feed.ingester.jev.enqueue',

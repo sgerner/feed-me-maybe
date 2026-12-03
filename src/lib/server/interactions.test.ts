@@ -477,4 +477,48 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('refreshes ranking when unhiding an unscored article', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+    const prevJev = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-unhide-key';
+
+    try {
+      db.prepare(
+        'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-unhide',
+        'https://example.com/unhide.xml',
+        'Unhide',
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, hidden_at, jev_score, fetched_at, created_at, updated_at)
+         VALUES ('art-unhide-1', 'feed-unhide', 'https://example.com/unhide/1', 'Unhidden Story', 'Readable summary', 1, ?, NULL, ?, ?, ?)`,
+      ).run(now - 500, now, now, now);
+
+      recordInteraction('art-unhide-1', 'unhide');
+
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .pluck()
+          .get('art-unhide-1'),
+      ).toBe(0);
+      expect(
+        db
+          .prepare(
+            'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+          )
+          .get('art-unhide-1'),
+      ).toEqual({ article_id: 'art-unhide-1' });
+    } finally {
+      if (prevJev === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = prevJev;
+    }
+  });
 });

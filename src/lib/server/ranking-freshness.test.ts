@@ -40,7 +40,7 @@ describe('ranking freshness after explicit feedback', () => {
     testDb.reset();
     const db = testDb.db;
     db.prepare(
-      "DELETE FROM app_settings WHERE key = 'ranking_feedback_revision'",
+      "DELETE FROM app_settings WHERE key IN ('ranking_feedback_revision', 'ai_enabled')",
     ).run();
     const now = Date.now();
     db.prepare(
@@ -942,5 +942,93 @@ describe('ranking freshness after explicit feedback', () => {
     expect(deferred.revision).toBe(result.revision + 1);
     expect(deferred.enabledArticleIds).toHaveLength(5);
     expect(wakePoller).not.toHaveBeenCalled();
+  });
+
+  it('holds unscored feedback targets and refresh queue items while crawl or AI waves are active and interleaves refresh flushes across feeds', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { recordInteraction } = await import('./interactions');
+    const { flushRankingRefreshQueue, markArticleForRankingRefresh } =
+      await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+    const prevSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    try {
+      const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'rf-ai-cfg',
+        'test-provider',
+        'test-model',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, created_at, updated_at)
+         VALUES ('rf-feed-a', 'https://rf-a.example/rss', 'RF A', ?, ?),
+                ('rf-feed-b', 'https://rf-b.example/rss', 'RF B', ?, ?)`,
+      ).run(now, now, now, now);
+
+      await article('feedback-seed');
+      await article('unscored-ready', { score: null });
+      await article('unscored-crawl-active', { score: null });
+      await article('unscored-ai-queued', { score: null });
+
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+         VALUES ('job-crawl-hold', 'article_crawl', 'queued', '{"articleId":"unscored-crawl-active"}', 0, 2, ?),
+                ('job-ai-hold', 'ai_process', 'queued', '{"articleId":"unscored-ai-queued"}', 0, 3, ?)`,
+      ).run(now, now);
+
+      recordInteraction('feedback-seed', 'thumbs_up');
+
+      const feedbackQueuedIds = db
+        .prepare('SELECT article_id FROM ranking_refresh_queue')
+        .pluck()
+        .all() as string[];
+      expect(feedbackQueuedIds).toContain('unscored-ready');
+      expect(feedbackQueuedIds).not.toContain('unscored-crawl-active');
+      expect(feedbackQueuedIds).not.toContain('unscored-ai-queued');
+
+      db.prepare('DELETE FROM ranking_refresh_queue').run();
+      db.prepare('DELETE FROM jobs').run();
+
+      for (let i = 0; i < 3; i += 1) {
+        db.prepare(
+          `INSERT INTO articles (id, feed_id, url, title, jev_score, fetched_at, created_at, updated_at)
+           VALUES (?, 'rf-feed-a', ?, 'Feed A Story', NULL, ?, ?, ?)`,
+        ).run(
+          `rf-interleave-a-${i}`,
+          `https://rf-a.example/${i}`,
+          now - i,
+          now,
+          now,
+        );
+        markArticleForRankingRefresh(`rf-interleave-a-${i}`);
+      }
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, jev_score, fetched_at, created_at, updated_at)
+         VALUES ('rf-interleave-b-0', 'rf-feed-b', 'https://rf-b.example/0', 'Feed B Story', NULL, ?, ?, ?)`,
+      ).run(now - 10, now, now);
+      markArticleForRankingRefresh('rf-interleave-b-0');
+
+      expect(await flushRankingRefreshQueue(now + 20_000, 2)).toBe(2);
+      const flushedFeeds = db
+        .prepare(
+          "SELECT DISTINCT json_extract(payload, '$.feedId') FROM jobs WHERE type = 'jev_process'",
+        )
+        .pluck()
+        .all() as string[];
+      expect(flushedFeeds.sort()).toEqual(['rf-feed-a', 'rf-feed-b']);
+    } finally {
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
+    }
   });
 });

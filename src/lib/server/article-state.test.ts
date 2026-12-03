@@ -1413,6 +1413,75 @@ describe('article state foundation', () => {
     });
   });
 
+  it('restores unread state on undo when preference_model auto-hides an article after a read mutation while still flagging manual hide conflicts', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState, undoArticleState } =
+      await import('./article-state');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR IGNORE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-undo-pref',
+      'https://undo-pref.example/rss',
+      'Undo Pref Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, read, hidden, fetched_at, created_at, updated_at)
+       VALUES ('art-undo-auto', 'feed-undo-pref', 'https://undo-pref.example/1', 'Auto Hidden Story', 0, 0, ?, ?, ?),
+              ('art-undo-manual', 'feed-undo-pref', 'https://undo-pref.example/2', 'Manually Hidden Story', 0, 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const applied = applyArticleState({
+      articleIds: ['art-undo-auto', 'art-undo-manual'],
+      action: 'read',
+      idempotencyKey: 'undo-pref-divergence-read',
+    });
+    expect(applied.changes.every((c) => c.changed)).toBe(true);
+
+    // Simulate background preference reconciliation auto-hiding art-undo-auto while user manually hides art-undo-manual
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('auto-hide-1', 'art-undo-auto', 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+    ).run(now + 10);
+    db.prepare(
+      `UPDATE articles
+       SET hidden = 1, hidden_at = ?, state_version = state_version + 1, updated_at = ?
+       WHERE id = 'art-undo-auto'`,
+    ).run(now + 10, now + 10);
+    applyArticleState({
+      articleIds: ['art-undo-manual'],
+      action: 'hide',
+      idempotencyKey: 'manual-hide-after-read',
+    });
+
+    const undone = undoArticleState({ operationId: applied.operationId });
+    expect(undone.restoredArticleIds).toEqual(['art-undo-auto']);
+    expect(undone.conflicts).toEqual(['art-undo-manual']);
+
+    // art-undo-auto reverted read -> false and cleared the intervening preference_model auto-hide
+    expect(getArticleState('art-undo-auto')).toMatchObject({
+      read: false,
+      hidden: false,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(metadata, '$.undone_at') IS NOT NULL AS undone FROM user_interactions WHERE id = 'auto-hide-1'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+    // art-undo-manual remained untouched due to manual hide conflict
+    expect(getArticleState('art-undo-manual')).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+  });
+
   it('replays offline save, read, hide, and restore with HTTP 200 after SSR opens and preference_model auto-hides', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applyArticleState, getArticleState } =

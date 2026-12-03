@@ -371,4 +371,77 @@ describe('feed management', () => {
       spy.mockRestore();
     }
   });
+
+  it('cancels active fetch logs cleanly and prioritizes error/stale health ahead of queued retry jobs', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      cancelActiveFetchLogsForFeeds,
+      getFeedHealth,
+      getLatestFeedFetchLog,
+    } = await import('./feed-management');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, poll_interval_mins, last_fetch_at, last_fetch_status, error_count, last_error, created_at, updated_at)
+       VALUES ('fm-cancel-never', 'https://fm-never.example/rss', 'Never', 1, 15, NULL, 'fetching', 0, NULL, ?, ?),
+              ('fm-cancel-success', 'https://fm-ok.example/rss', 'Prior OK', 1, 15, ?, 'fetching', 0, NULL, ?, ?),
+              ('fm-cancel-err', 'https://fm-err.example/rss', 'Prior Err', 1, 15, ?, 'fetching', 2, 'HTTP 502', ?, ?)`,
+    ).run(now, now, now - 40 * 60_000, now, now, now - 5 * 60_000, now, now);
+
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('log-never-1', 'fm-cancel-never', 'fetching', ?, NULL, ?),
+              ('log-ok-prev', 'fm-cancel-success', 'success', ?, ?, ?),
+              ('log-ok-active', 'fm-cancel-success', 'pending', NULL, NULL, ?),
+              ('log-err-active', 'fm-cancel-err', 'fetching', ?, NULL, ?)`,
+    ).run(
+      now - 1_000,
+      now - 1_000,
+      now - 40 * 60_000,
+      now - 40 * 60_000,
+      now - 40 * 60_000,
+      now - 500,
+      now - 500,
+      now - 500,
+    );
+
+    const canceled = cancelActiveFetchLogsForFeeds(
+      ['fm-cancel-never', 'fm-cancel-success', 'fm-cancel-err'],
+      now,
+      db,
+    );
+    expect(canceled).toBe(3);
+
+    expect(getLatestFeedFetchLog('fm-cancel-never')?.status).toBe('canceled');
+    expect(getLatestFeedFetchLog('fm-cancel-success')?.status).toBe('canceled');
+    expect(getLatestFeedFetchLog('fm-cancel-err')?.status).toBe('canceled');
+
+    const insJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+       VALUES (?, 'feed_fetch', 'queued', ?, 1, 4, ?, ?)`,
+    );
+    insJob.run(
+      'q-never',
+      JSON.stringify({ feedId: 'fm-cancel-never' }),
+      now + 30_000,
+      now,
+    );
+    insJob.run(
+      'q-stale',
+      JSON.stringify({ feedId: 'fm-cancel-success' }),
+      now + 30_000,
+      now,
+    );
+    insJob.run(
+      'q-err',
+      JSON.stringify({ feedId: 'fm-cancel-err' }),
+      now + 30_000,
+      now,
+    );
+
+    expect(getFeedHealth('fm-cancel-never', now)?.status).toBe('queued');
+    expect(getFeedHealth('fm-cancel-success', now)?.status).toBe('stale');
+    expect(getFeedHealth('fm-cancel-err', now)?.status).toBe('error');
+  });
 });

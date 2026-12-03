@@ -376,7 +376,7 @@ describe('poller scheduling and startup reclaim', () => {
             <outline text="Imported Live Feed" xmlUrl="https://opml-live.example/feed.xml" />
           </body>
         </opml>`);
-      expect(opmlResult).toEqual({ imported: 1, errors: [] });
+      expect(opmlResult).toMatchObject({ imported: 1, errors: [] });
       expect(wakeSpy).toHaveBeenCalledTimes(1);
       await vi.waitFor(() =>
         expect(fetchedUrls).toContain('https://opml-live.example/feed.xml'),
@@ -614,6 +614,244 @@ describe('poller scheduling and startup reclaim', () => {
       await workerPromise?.catch(() => undefined);
       fetchPubSpy.mockRestore();
       ingestSpy.mockRestore();
+    }
+  });
+
+  it('handles concurrent wake, retry resetAttempts, mid-fetch cancellation (#117), and resumed-feed enrichment (#232/#246) while preserving per-feed fairness', async () => {
+    vi.useRealTimers();
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const fetcherMod = await import('#lib/server/feed/fetcher.ts');
+    const { cancelActiveFetchLogsForFeeds } =
+      await import('#lib/server/feed-management.ts');
+    const {
+      cancelQueuedArticleWorkForFeeds,
+      enqueueArticleCrawl,
+      enqueueFeedFetch,
+      getJob,
+      runDueJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const { startPolling, stopPolling, wakePoller } = await import('./poller');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, error_count, last_error, last_fetch_at, last_fetch_status, created_at, updated_at)
+       VALUES ('conc-slow-crawl', 'https://conc-slow.example/rss', 'Slow Crawl', 1, 1, 0, NULL, ?, 'success', ?, ?),
+              ('conc-mid-cancel', 'https://conc-cancel.example/rss', 'Mid Cancel', 1, 1, 0, NULL, ?, 'success', ?, ?),
+              ('conc-retry-err', 'https://conc-retry.example/rss', 'Retry Err', 1, 0, 3, 'HTTP 503', ?, 'error', ?, ?),
+              ('conc-resume-a', 'https://conc-res-a.example/rss', 'Resume A', 0, 1, 0, NULL, ?, 'success', ?, ?),
+              ('conc-resume-b', 'https://conc-res-b.example/rss', 'Resume B', 0, 1, 0, NULL, ?, 'success', ?, ?)`,
+    ).run(
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('conc-slow-1', 'conc-slow-crawl', 'https://conc-slow.example/1', 'Slow 1', 'Teaser', '<p>Teaser</p>', ?, ?, ?),
+              ('conc-slow-2', 'conc-slow-crawl', 'https://conc-slow.example/2', 'Slow 2', 'Teaser', '<p>Teaser</p>', ?, ?, ?),
+              ('conc-res-a-1', 'conc-resume-a', 'https://conc-res-a.example/1', 'Res A 1', 'Teaser', '<p>Teaser</p>', ?, ?, ?),
+              ('conc-res-b-1', 'conc-resume-b', 'https://conc-res-b.example/1', 'Res B 1', 'Teaser', '<p>Teaser</p>', ?, ?, ?)`,
+    ).run(
+      now - 40,
+      now,
+      now,
+      now - 30,
+      now,
+      now,
+      now - 20,
+      now,
+      now,
+      now - 10,
+      now,
+      now,
+    );
+
+    enqueueArticleCrawl('conc-slow-1', { feedId: 'conc-slow-crawl', now });
+    enqueueArticleCrawl('conc-slow-2', { feedId: 'conc-slow-crawl', now });
+    enqueueFeedFetch('conc-mid-cancel', { force: true, now });
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('conc-retry-job', 'feed_fetch', 'queued', '{"feedId":"conc-retry-err"}', 3, 4, ?, ?)`,
+    ).run(now + 120_000, now - 1_000);
+
+    let slowCrawlInFlight = false;
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let midFetchInFlight = false;
+    let releaseMidFetch!: () => void;
+    const midFetchGate = new Promise<void>((resolve) => {
+      releaseMidFetch = resolve;
+    });
+
+    const slowActive = { current: 0, peak: 0 };
+    const crawledUrls: string[] = [];
+    const fetchedFeedUrls: string[] = [];
+
+    const fetchPubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url) => {
+        crawledUrls.push(url);
+        if (url.includes('conc-slow.example')) {
+          slowActive.current += 1;
+          slowActive.peak = Math.max(slowActive.peak, slowActive.current);
+          slowCrawlInFlight = true;
+          try {
+            await slowGate;
+            return {
+              title: 'Slow Extracted',
+              content: '<p>Teaser plus slow extracted body.</p>',
+              imageUrl: undefined,
+            };
+          } finally {
+            slowActive.current -= 1;
+          }
+        }
+        return {
+          title: 'Fast Resumed Extracted',
+          content: '<p>Teaser plus resumed extracted body.</p>',
+          imageUrl: undefined,
+        };
+      });
+
+    const fetchFeedSpy = vi
+      .spyOn(fetcherMod, 'fetchFeed')
+      .mockImplementation(async (url) => {
+        fetchedFeedUrls.push(url);
+        if (url.includes('conc-cancel.example')) {
+          midFetchInFlight = true;
+          await midFetchGate;
+          return {
+            success: true,
+            items: [
+              {
+                guid: 'canceled-item-1',
+                url: 'https://conc-cancel.example/1',
+                title: 'Must Not Commit After Disable',
+                categories: [],
+              },
+            ],
+          };
+        }
+        return { success: true, items: [] };
+      });
+
+    try {
+      startPolling();
+
+      await vi.waitFor(
+        () => {
+          expect(slowCrawlInFlight).toBe(true);
+          expect(midFetchInFlight).toBe(true);
+        },
+        { timeout: 5_000 },
+      );
+      expect(slowActive.peak).toBe(1);
+
+      // 1. Mid-fetch cancellation (#117): disable conc-mid-cancel while fetchFeed is in flight
+      const actionNow = Date.now();
+      db.prepare(
+        'UPDATE feeds SET enabled = 0, updated_at = ? WHERE id = ?',
+      ).run(actionNow, 'conc-mid-cancel');
+      cancelActiveFetchLogsForFeeds(['conc-mid-cancel'], actionNow, db);
+      cancelQueuedArticleWorkForFeeds(['conc-mid-cancel'], db);
+      releaseMidFetch();
+
+      // 2. Concurrent retry (#117) + resume of two feeds (#232) + wakePoller (#125/#220) while slow crawl is still parked!
+      db.prepare(
+        `UPDATE feeds
+         SET error_count = 0, last_error = NULL, last_fetch_status = 'never', updated_at = ?
+         WHERE id = 'conc-retry-err'`,
+      ).run(actionNow);
+      const retriedJob = enqueueFeedFetch('conc-retry-err', {
+        force: true,
+        resetAttempts: true,
+        now: actionNow,
+      });
+      expect(retriedJob.id).toBe('conc-retry-job');
+      expect(retriedJob.attempts).toBe(0);
+
+      db.prepare(
+        `UPDATE feeds SET enabled = 1, updated_at = ?
+         WHERE id IN ('conc-resume-a', 'conc-resume-b')`,
+      ).run(actionNow);
+      const resumed = reconcileResumedFeeds(
+        ['conc-resume-a', 'conc-resume-b'],
+        { now: actionNow, db },
+      );
+      expect(resumed.crawlJobsQueued).toBe(2);
+      expect(resumed.fetchJobsQueued).toBe(2);
+
+      wakePoller();
+
+      // Retried feed AND both resumed feeds complete fetches + crawls BEFORE slow crawl releases!
+      await vi.waitFor(
+        () => {
+          expect(getJob('conc-retry-job')?.status).toBe('completed');
+          expect(crawledUrls).toContain('https://conc-res-a.example/1');
+          expect(crawledUrls).toContain('https://conc-res-b.example/1');
+          expect(fetchedFeedUrls).toContain('https://conc-retry.example/rss');
+          expect(fetchedFeedUrls).toContain('https://conc-res-a.example/rss');
+          expect(fetchedFeedUrls).toContain('https://conc-res-b.example/rss');
+        },
+        { timeout: 5_000 },
+      );
+
+      expect(
+        db
+          .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+          .pluck()
+          .get('conc-mid-cancel'),
+      ).toBe(0);
+      expect(
+        db
+          .prepare('SELECT status FROM feed_fetch_logs WHERE feed_id = ?')
+          .pluck()
+          .get('conc-mid-cancel'),
+      ).toBe('canceled');
+      expect(slowActive.peak).toBe(1);
+
+      releaseSlow();
+      await vi.waitFor(
+        () => {
+          expect(
+            db
+              .prepare(
+                "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status IN ('queued', 'processing')",
+              )
+              .pluck()
+              .get(),
+          ).toBe(0);
+        },
+        { timeout: 5_000 },
+      );
+      await runDueJobs({ maxJobs: 4 });
+      expect(slowActive.peak).toBe(1);
+    } finally {
+      releaseMidFetch();
+      releaseSlow();
+      stopPolling();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      fetchPubSpy.mockRestore();
+      fetchFeedSpy.mockRestore();
     }
   });
 });
