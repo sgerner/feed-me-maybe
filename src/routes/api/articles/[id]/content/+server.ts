@@ -1,94 +1,96 @@
 import type { RequestHandler } from './$types';
-import { MIN_CSS_SELECTOR_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
-import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
-import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
+import { MIN_EXTRACTED_ARTICLE_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
-  fetchArticlePublisherContentWithDiagnostics,
+  broadcastArticleUpdated,
+  fetchArticlePublisherOutcome,
   getArticleCrawlRow,
   updateArticleExtractedContent,
 } from '#lib/server/feed/article-crawl.ts';
+import { resolveArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import {
+  ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
   enqueueAiProcess,
-  enqueueJevProcess,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
+import { refreshRankingAfterProfileMutation } from '#lib/server/ranking-freshness.ts';
 import { wakePoller } from '#lib/server/poller.ts';
-import { refreshRankingAfterProfileMutations } from '#lib/server/ranking-freshness.ts';
-import { broadcast } from '#lib/server/realtime.ts';
+import { readJsonObject } from '#lib/server/request-body.ts';
 import { restoresUserContentIds, stripHtmlToText } from '#lib/utils/format.ts';
 
-async function parseOptionalForceBody(
-  request: Request | undefined,
-): Promise<{ ok: true; force: boolean } | { ok: false; error: string }> {
-  if (!request) return { ok: true, force: false };
-  const raw = await request.text();
-  if (!raw.trim()) return { ok: true, force: false };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return { ok: false, error: 'Invalid request body' };
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { ok: false, error: 'Invalid request body' };
-  }
-  return {
-    ok: true,
-    force: (parsed as { force?: unknown }).force === true,
-  };
-}
+const MAX_SSE_ARTICLE_CONTENT_CHARS = 250_000;
 
 export const POST: RequestHandler = async ({ locals, params, request }) => {
-  if (!locals.sessionId) {
+  if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
-  }
 
-  const bodyResult = await parseOptionalForceBody(request);
-  if (!bodyResult.ok) {
-    return Response.json({ error: bodyResult.error }, { status: 400 });
-  }
-  const { force } = bodyResult;
+  const body = request ? await readJsonObject(request) : null;
+  const force = body?.force === true;
 
   const db = getDb();
   const article = getArticleCrawlRow(params.id, db);
-  if (!article) {
+  if (!article)
     return Response.json({ error: 'Article not found' }, { status: 404 });
-  }
 
-  const existingPlain = stripHtmlToText(article.content);
-  const summaryPlain = stripHtmlToText(article.summary);
-  const existingLength = Math.max(existingPlain.length, summaryPlain.length);
+  const initialLength = Math.max(
+    stripHtmlToText(article.content).length,
+    stripHtmlToText(article.summary).length,
+  );
+  const hasCustomSelector = Boolean(article.feed_css_selector?.trim());
 
-  const now = Date.now();
-  const { value: result, failure } =
-    await fetchArticlePublisherContentWithDiagnostics(article, { now });
-
-  if (!result) {
-    if (!force) {
-      const freshAfterFailure = getArticleCrawlRow(params.id, db);
-      if (
-        freshAfterFailure &&
-        freshAfterFailure.content !== article.content &&
-        freshAfterFailure.body_origin === 'crawled' &&
-        stripHtmlToText(freshAfterFailure.content).length > existingLength
-      ) {
-        return Response.json({
-          content: freshAfterFailure.content || '',
-          imageUrl: freshAfterFailure.image_url || '',
-        });
-      }
+  const { extracted, failure } = await fetchArticlePublisherOutcome(article);
+  if (!extracted || !extracted.content.trim()) {
+    const freshAfterEmpty = getArticleCrawlRow(params.id, db);
+    if (
+      freshAfterEmpty?.content &&
+      stripHtmlToText(freshAfterEmpty.content).length > initialLength
+    ) {
+      return Response.json({
+        content: freshAfterEmpty.content,
+        ...(freshAfterEmpty.image_url
+          ? { imageUrl: freshAfterEmpty.image_url }
+          : {}),
+      });
     }
 
-    const headers: Record<string, string> = {};
-    if (
-      failure?.retryable &&
-      typeof failure.retryAt === 'number' &&
-      Number.isFinite(failure.retryAt) &&
-      failure.retryAt > now
-    ) {
-      headers['Retry-After'] = String(
-        Math.max(1, Math.ceil((failure.retryAt - now) / 1000)),
+    if (failure?.retryable === true && failure.error) {
+      const failedAt = Date.now();
+      settleArticleCrawlJob(params.id, 'failed', {
+        feedId: article.feed_id,
+        recordIfMissing: true,
+        now: failedAt,
+        errorMessage: failure.error,
+        result: {
+          upgraded: false,
+          status: 'failed',
+          source: 'manual',
+          retryable: true,
+          permanent: false,
+          cooldownUntil: Math.max(
+            failedAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+            failure.retryAt ?? 0,
+          ),
+          ...(failure.retryAt !== undefined
+            ? { retryAt: failure.retryAt }
+            : {}),
+          ...(failure.httpStatus !== undefined
+            ? { httpStatus: failure.httpStatus }
+            : {}),
+        },
+      });
+      return Response.json(
+        {
+          error: failure.error,
+          retryable: true,
+          ...(failure.httpStatus !== undefined
+            ? { httpStatus: failure.httpStatus }
+            : {}),
+          ...(failure.retryAt !== undefined
+            ? { retryAt: failure.retryAt }
+            : {}),
+        },
+        { status: 502 },
       );
     }
 
@@ -96,36 +98,121 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
       {
         error:
           failure?.error ||
-          'The publisher did not return readable article text.',
+          (hasCustomSelector
+            ? 'Configured CSS selector did not return readable article text. Check the feed’s CSS selector rule.'
+            : 'The publisher did not return readable article text.'),
       },
-      {
-        status: failure?.retryable ? 502 : 422,
-        headers,
-      },
+      { status: 422 },
     );
   }
 
-  const nextPlain = stripHtmlToText(result.content);
+  const selectorMatched = Boolean(extracted.selectorMatched);
+  const nextPlain = stripHtmlToText(extracted.content);
   const nextLength = nextPlain.length;
-  const restoresMissingIds = restoresUserContentIds(
-    result.content,
-    article.content,
-    existingLength,
-  );
-  const allowShorterReplacement = Boolean(
-    (result.selectorMatched && (force || nextPlain !== existingPlain)) ||
-    (force &&
-      nextLength >= MIN_CSS_SELECTOR_TEXT_LENGTH &&
-      nextLength > summaryPlain.length &&
-      nextPlain !== existingPlain),
-  );
 
-  if (
-    existingLength > 0 &&
-    nextLength <= existingLength &&
-    !restoresMissingIds &&
-    !allowShorterReplacement
-  ) {
+  const outcome = db
+    .transaction(() => {
+      const fresh = getArticleCrawlRow(params.id, db);
+      if (!fresh) {
+        return { kind: 'not_found' as const };
+      }
+
+      const freshContentPlain = stripHtmlToText(fresh.content);
+      const freshSummaryPlain = stripHtmlToText(fresh.summary);
+      const freshExistingLength = Math.max(
+        freshContentPlain.length,
+        freshSummaryPlain.length,
+      );
+      const restoresMissingIds = restoresUserContentIds(
+        extracted.content,
+        fresh.content,
+        freshExistingLength,
+      );
+      const allowShorterRefresh =
+        (selectorMatched && (force || nextPlain !== freshContentPlain)) ||
+        (force &&
+          nextLength >= MIN_EXTRACTED_ARTICLE_TEXT_LENGTH &&
+          nextLength > freshSummaryPlain.length &&
+          nextPlain !== freshContentPlain);
+
+      if (
+        freshExistingLength > 0 &&
+        nextLength <= freshExistingLength &&
+        !restoresMissingIds &&
+        !allowShorterRefresh
+      ) {
+        if (fresh.content && freshContentPlain.length > initialLength) {
+          return {
+            kind: 'concurrent_upgrade' as const,
+            content: fresh.content,
+            imageUrl: fresh.image_url || undefined,
+          };
+        }
+        const origin = resolveArticleBodyOrigin({
+          bodyOrigin: fresh.body_origin,
+          summary: fresh.summary,
+          content: fresh.content,
+        });
+        if (hasCustomSelector && (origin === 'empty' || origin === 'summary')) {
+          return { kind: 'selector_too_short' as const };
+        }
+        return { kind: 'already_full_text' as const };
+      }
+
+      const applied = updateArticleExtractedContent(
+        params.id,
+        {
+          content: extracted.content,
+          imageUrl: extracted.imageUrl,
+          expectedContent: fresh.content,
+          resetAiMetadata: true,
+        },
+        db,
+      );
+      if (!applied) {
+        return { kind: 'not_found' as const };
+      }
+      settleArticleCrawlJob(params.id, 'completed', {
+        feedId: fresh.feed_id,
+        recordIfMissing: true,
+        result: {
+          upgraded: true,
+          source: 'manual',
+          ...(selectorMatched ? { selectorMatched: true } : {}),
+        },
+      });
+      refreshRankingAfterProfileMutation(params.id);
+      if (isAiProcessingConfigured()) {
+        enqueueAiProcess(params.id);
+      }
+      return {
+        kind: 'upgraded' as const,
+        feedId: fresh.feed_id,
+        imageUrl: extracted.imageUrl || fresh.image_url || undefined,
+      };
+    })
+    .immediate();
+
+  if (outcome.kind === 'not_found') {
+    return Response.json({ error: 'Article not found' }, { status: 404 });
+  }
+  if (outcome.kind === 'concurrent_upgrade') {
+    return Response.json({
+      content: outcome.content,
+      ...(outcome.imageUrl ? { imageUrl: outcome.imageUrl } : {}),
+    });
+  }
+  if (outcome.kind === 'selector_too_short') {
+    return Response.json(
+      {
+        error:
+          'Configured CSS selector did not return more text than the feed summary. Check the feed’s CSS selector rule.',
+        alreadyFullText: false,
+      },
+      { status: 422 },
+    );
+  }
+  if (outcome.kind === 'already_full_text') {
     return Response.json(
       {
         error:
@@ -136,95 +223,20 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
     );
   }
 
-  const queueAi = isAiProcessingConfigured();
-  const txResult = db
-    .transaction(() => {
-      const fresh = getArticleCrawlRow(params.id, db);
-      if (!fresh) return { status: 'not_found' as const };
-
-      if (
-        fresh.content !== article.content &&
-        fresh.body_origin === 'crawled' &&
-        !force &&
-        stripHtmlToText(fresh.content).length >= nextLength
-      ) {
-        return {
-          status: 'concurrent_upgrade' as const,
-          content: fresh.content || '',
-          imageUrl: fresh.image_url || '',
-        };
-      }
-
-      const applied = updateArticleExtractedContent(
-        params.id,
-        {
-          content: result.content,
-          imageUrl: result.imageUrl,
-          now,
-          clearJev: true,
-          expectedContent: fresh.content,
-          resetAiMetadata: true,
-        },
-        db,
-      );
-      if (!applied) return { status: 'conflict' as const };
-
-      const nextImageUrl =
-        fresh.image_url?.trim() || result.imageUrl?.trim() || '';
-
-      settleArticleCrawlJob(params.id, 'completed', {
-        feedId: fresh.feed_id,
-        recordIfMissing: true,
-        now,
-        result: { upgraded: true, source: 'manual' },
-      });
-      refreshRankingAfterProfileMutations([params.id], { wakePoller: false });
-      if (queueAi && hasArticleAnalysisText(fresh.summary, result.content)) {
-        enqueueAiProcess(params.id, { feedId: fresh.feed_id, now });
-      } else if (
-        fresh.cleared_at == null &&
-        !fresh.hidden &&
-        !fresh.rejected &&
-        !fresh.thumbs_down
-      ) {
-        enqueueJevProcess(params.id, { feedId: fresh.feed_id, now });
-      }
-      return {
-        status: 'updated' as const,
-        feedId: fresh.feed_id,
-        content: result.content,
-        imageUrl: nextImageUrl,
-      };
-    })
-    .immediate();
-
-  if (txResult.status === 'not_found') {
-    return Response.json({ error: 'Article not found' }, { status: 404 });
-  }
-  if (txResult.status === 'conflict') {
-    return Response.json(
-      { error: 'The article changed while fetching text. Try again.' },
-      { status: 409 },
-    );
-  }
-  if (txResult.status === 'concurrent_upgrade') {
-    return Response.json({
-      content: txResult.content,
-      imageUrl: txResult.imageUrl,
-    });
-  }
-
-  broadcast('article_updated', {
+  broadcastArticleUpdated({
     articleId: params.id,
-    feedId: txResult.feedId,
+    feedId: outcome.feedId,
     status: 'upgraded',
     upgraded: true,
-    content: txResult.content,
-    imageUrl: txResult.imageUrl,
+    ...(extracted.content.length <= MAX_SSE_ARTICLE_CONTENT_CHARS
+      ? { content: extracted.content }
+      : {}),
+    ...(outcome.imageUrl ? { imageUrl: outcome.imageUrl } : {}),
+    bodyOrigin: 'crawled',
   });
   wakePoller();
   return Response.json({
-    content: txResult.content,
-    imageUrl: txResult.imageUrl,
+    content: extracted.content,
+    ...(extracted.imageUrl ? { imageUrl: extracted.imageUrl } : {}),
   });
 };

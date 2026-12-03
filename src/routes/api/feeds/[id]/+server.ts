@@ -22,12 +22,11 @@ import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
-  clearFailedCrawlWorkForFeed,
-  clearFinishedCrawlJobsForFeed,
   deleteJobsForFeeds,
   enqueueFeedFetch,
   enqueueUnreadStubCrawlsForFeed,
   FEED_FETCH_JOB_TYPE,
+  stampLegacyCrawlJobSettingsForFeed,
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
@@ -67,7 +66,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      'SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, poll_interval_mins FROM feeds WHERE id = ?',
+      'SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, poll_interval_mins, error_count FROM feeds WHERE id = ?',
     )
     .get(params.id) as
     | {
@@ -80,6 +79,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         fetch_full_text: number;
         css_selector: string | null;
         poll_interval_mins: number | null;
+        error_count: number | null;
       }
     | undefined;
   if (!existing) {
@@ -98,9 +98,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let explicitTitleCleared = false;
   let nextEnabled = Boolean(existing.enabled);
   let nextFetchFullText = Boolean(existing.fetch_full_text);
-  const existingCssSelector = (existing.css_selector ?? '').trim();
   let useProxyChanged = false;
-  let fetchFullTextChanged = false;
   let fullTextEnabledNow = false;
   let fullTextDisabledNow = false;
   let cssSelectorChanged = false;
@@ -177,8 +175,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     nextFetchFullText = body.fetch_full_text;
-    fetchFullTextChanged =
-      body.fetch_full_text !== Boolean(existing.fetch_full_text);
     fullTextEnabledNow = !existing.fetch_full_text && body.fetch_full_text;
     fullTextDisabledNow =
       Boolean(existing.fetch_full_text) && !body.fetch_full_text;
@@ -186,6 +182,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(body.fetch_full_text ? 1 : 0);
   }
 
+  let nextCssSelector = (existing.css_selector ?? '').trim();
   if (body.css_selector !== undefined) {
     if (body.css_selector !== null && typeof body.css_selector !== 'string') {
       return Response.json(
@@ -200,7 +197,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         { status: 400 },
       );
     }
-    cssSelectorChanged = validation.normalized !== existingCssSelector;
+    nextCssSelector = validation.normalized;
+    cssSelectorChanged =
+      validation.normalized !== (existing.css_selector ?? '').trim();
     updates.push('css_selector = ?');
     values.push(validation.normalized);
   }
@@ -463,12 +462,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const now = Date.now();
   const disabledNow = Boolean(existing.enabled) && !nextEnabled;
-  const crawlRulesUpdated = fullTextEnabledNow || cssSelectorChanged;
-  let crawlsQueued = 0;
   updates.push('updated_at = ?');
   values.push(now);
   values.push(params.id);
 
+  let crawlsQueued = 0;
   try {
     const changed = db
       .transaction(() => {
@@ -483,12 +481,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else if (fullTextDisabledNow) {
           cancelQueuedCrawlWorkForFeeds([params.id], db);
-        }
-
-        if (crawlRulesUpdated) {
-          clearFinishedCrawlJobsForFeed(params.id, db);
-        } else if (useProxyChanged || fetchFullTextChanged) {
-          clearFailedCrawlWorkForFeed(params.id, db);
         }
 
         if (urlChanged) {
@@ -518,19 +510,34 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           if (reEnabled && nextEnabled) {
             reconcileResumedFeeds([params.id], { now, db });
           } else if (useProxyChanged && nextEnabled) {
-            enqueueFeedFetch(params.id, { force: true, now });
+            enqueueFeedFetch(params.id, {
+              force: Boolean(existing.error_count),
+              now,
+            });
           }
-
           if (
             nextEnabled &&
             nextFetchFullText &&
-            (crawlRulesUpdated || useProxyChanged)
+            (fullTextEnabledNow || cssSelectorChanged || useProxyChanged)
           ) {
+            if (cssSelectorChanged || useProxyChanged) {
+              stampLegacyCrawlJobSettingsForFeed(
+                params.id,
+                {
+                  cssSelector: existing.css_selector,
+                  useProxy: existing.use_proxy,
+                },
+                db,
+              );
+            }
             crawlsQueued = enqueueUnreadStubCrawlsForFeed(params.id, {
-              force: cssSelectorChanged,
-              clearFailed: true,
               now,
-              db,
+              clearTombstones: Boolean(
+                fullTextEnabledNow || cssSelectorChanged,
+              ),
+              reextractCrawledWithSelector: Boolean(
+                cssSelectorChanged && nextCssSelector,
+              ),
             });
           }
         }

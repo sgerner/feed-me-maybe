@@ -11,7 +11,7 @@
   };
 
   type RecentError = {
-    id?: string;
+    id?: string | number;
     source: string;
     message: string;
     path?: string | null;
@@ -20,37 +20,36 @@
     created_at: number;
   };
 
-  type CrawlLeaseItem = {
-    id: string;
-    articleId: string;
-    articleTitle: string;
-    feedId: string;
-    feedTitle: string;
-    attempts: number;
-    maxAttempts: number;
-    startedAt: number | null;
-    leaseExpiresAt: number | null;
-  };
-
   type CrawlFailureItem = {
     id: string;
     status: string;
-    articleId: string;
-    articleTitle: string;
-    feedId: string;
-    feedTitle: string;
     attempts: number;
     maxAttempts: number;
+    scheduledAt: number | null;
+    completedAt: number | null;
+    createdAt: number;
     errorMessage: string;
     httpStatus: number | null;
-    retryable: boolean;
+    retryable: boolean | null;
     cooldownUntil: number | null;
-    scheduledAt: number | null;
-    failedAt: number;
+    articleId: string | null;
+    articleTitle: string | null;
+    feedId: string | null;
+    feedTitle: string | null;
   };
 
   let { data: pageData } = $props<{
     data: {
+      crawl?: {
+        counts: {
+          queued: number;
+          processing: number;
+          completed: number;
+          failed: number;
+        };
+        retryableFailedCount: number;
+        recentFailures: CrawlFailureItem[];
+      };
       jev?: {
         configured: boolean;
         activeProvider?: 'jev' | 'subq';
@@ -87,18 +86,6 @@
         last_error: string;
         error_count: number;
       }>;
-      crawl?: {
-        jobs: Array<{ status: string; count: number }>;
-        counts: {
-          queued: number;
-          processing: number;
-          completed: number;
-          failed: number;
-        };
-        retryableFailedCount: number;
-        activeLeases?: CrawlLeaseItem[];
-        recentFailures: CrawlFailureItem[];
-      };
       recentErrors?: RecentError[];
     };
   }>();
@@ -106,22 +93,34 @@
   let refreshing = $state<string | null>(null);
   let retryingCrawls = $state(false);
   async function retryFeed(id: string) {
-    if (refreshing || retryingCrawls) return;
+    if (refreshing) return;
     refreshing = id;
     try {
       const result = await syncFeed(id);
-      if (result) await refreshAll();
+      if (result) {
+        try {
+          await refreshAll();
+        } catch {
+          // Preserve feed sync toast even if background reload fails.
+        }
+      }
     } finally {
       refreshing = null;
     }
   }
 
   async function handleRetryFailedCrawls() {
-    if (retryingCrawls || refreshing !== null) return;
+    if (retryingCrawls) return;
     retryingCrawls = true;
     try {
-      const result = await retryFailedCrawls();
-      if (result) await refreshAll();
+      const queued = await retryFailedCrawls();
+      if (queued !== false) {
+        try {
+          await refreshAll();
+        } catch {
+          // Preserve retry toast even if background reload fails.
+        }
+      }
     } finally {
       retryingCrawls = false;
     }
@@ -184,7 +183,7 @@
           type="button"
           class="btn preset-filled-surface-200-800"
           aria-label="Retry {feed.title || 'Untitled feed'}"
-          disabled={refreshing !== null || retryingCrawls}
+          disabled={refreshing !== null}
           onclick={() => retryFeed(feed.id)}
         >
           {refreshing === feed.id ? 'Queuing…' : 'Retry'}
@@ -196,7 +195,7 @@
 
 {#if pageData.crawl}
   <h3 class="mb-3 mt-8 text-sm font-semibold">Full-Text Crawling</h3>
-  <div class="glass-card space-y-2 p-3 text-xs">
+  <div class="glass-card space-y-3 p-3 text-xs">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <p>
         <span class="mr-3">{pageData.crawl.counts.queued} queued</span>
@@ -206,104 +205,79 @@
       </p>
       <button
         type="button"
-        class="btn preset-filled-surface-200-800 btn-sm"
-        disabled={retryingCrawls ||
-          refreshing !== null ||
-          pageData.crawl.retryableFailedCount === 0}
+        class="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
+        disabled={retryingCrawls || pageData.crawl.retryableFailedCount === 0}
+        aria-busy={retryingCrawls}
         onclick={handleRetryFailedCrawls}
       >
-        {retryingCrawls ? 'Queuing…' : 'Retry failed crawls'}
+        {retryingCrawls
+          ? 'Queuing crawl retries…'
+          : pageData.crawl.retryableFailedCount > 0
+            ? `Retry failed crawls (${pageData.crawl.retryableFailedCount})`
+            : 'Retry failed crawls'}
       </button>
     </div>
     <p style="color: var(--color-surface-300);">
-      Transient rate limits and server errors retry automatically with backoff.
-      Manual retries queue up to 25 failed articles on active full-text feeds.
+      Publisher full-text crawls run separately from feed polling so extraction
+      errors never increment feed error backoff.
     </p>
-    {#if (pageData.crawl.activeLeases ?? []).length > 0}
-      <div class="space-y-2 border-t border-white/10 pt-2">
-        <p class="font-medium">Active crawl leases</p>
-        {#each pageData.crawl.activeLeases ?? [] as lease (lease.id)}
-          <div
-            class="space-y-0.5 border-t border-white/5 pt-2 first:border-t-0 first:pt-0"
-          >
-            <p>
-              {#if lease.articleId}
-                <a class="underline" href="/articles/{lease.articleId}"
-                  >{lease.articleTitle || lease.articleId}</a
-                >
-              {:else}
-                <span>{lease.articleTitle || 'Unknown article'}</span>
-              {/if}
-              {#if lease.feedId}
-                · <a
-                  class="underline"
-                  style="color: var(--color-surface-300);"
-                  href="/feeds/{lease.feedId}"
-                  >{lease.feedTitle || lease.feedId}</a
-                >
-              {/if}
-            </p>
-            <p style="color: var(--color-surface-300);">
-              {[
-                'processing',
-                `attempt ${lease.attempts}/${lease.maxAttempts}`,
-                ...(lease.leaseExpiresAt !== null
-                  ? [
-                      `lease expires ${new Date(lease.leaseExpiresAt).toLocaleString()}`,
-                    ]
-                  : []),
-              ].join(' · ')}
-            </p>
-          </div>
-        {/each}
-      </div>
-    {/if}
     {#if pageData.crawl.recentFailures.length > 0}
       <div class="space-y-2 border-t border-white/10 pt-2">
-        <p class="font-medium">Recent crawl failures</p>
-        {#each pageData.crawl.recentFailures as item (item.id)}
-          <div
-            class="space-y-0.5 border-t border-white/5 pt-2 first:border-t-0 first:pt-0"
-          >
-            <p>
-              {#if item.articleId}
-                <a class="underline" href="/articles/{item.articleId}"
-                  >{item.articleTitle || item.articleId}</a
+        <p class="font-medium">Recent crawl issues</p>
+        {#each pageData.crawl.recentFailures as failure (failure.id)}
+          <div class="border-t border-white/5 pt-2 first:border-t-0 first:pt-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                class="inline-flex items-center px-1.5 py-0.5 font-medium"
+                style={failure.retryable === false
+                  ? 'background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--color-error-300); border-radius: 2px;'
+                  : 'background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;'}
+              >
+                {failure.status === 'queued'
+                  ? 'retrying'
+                  : failure.retryable === false
+                    ? 'permanent'
+                    : 'failed'}
+              </span>
+              {#if failure.httpStatus}
+                <span style="color: var(--color-surface-300);">
+                  HTTP {failure.httpStatus}
+                </span>
+              {/if}
+              <span style="color: var(--color-surface-300);">
+                attempt {failure.attempts}/{failure.maxAttempts}
+              </span>
+              {#if failure.status === 'queued' && failure.scheduledAt}
+                <span style="color: var(--color-surface-300);">
+                  next retry {new Date(failure.scheduledAt).toLocaleString()}
+                </span>
+              {:else if failure.cooldownUntil}
+                <span style="color: var(--color-surface-300);">
+                  cooldown until {new Date(
+                    failure.cooldownUntil,
+                  ).toLocaleString()}
+                </span>
+              {/if}
+            </div>
+            <p class="mt-1">
+              {#if failure.articleId}
+                <a class="underline" href="/articles/{failure.articleId}"
+                  >{failure.articleTitle || 'Untitled article'}</a
                 >
               {:else}
-                <span>{item.articleTitle || 'Unknown article'}</span>
+                {failure.articleTitle || 'Untitled article'}
               {/if}
-              {#if item.feedId}
-                · <a
-                  class="underline"
-                  style="color: var(--color-surface-300);"
-                  href="/feeds/{item.feedId}">{item.feedTitle || item.feedId}</a
+              {#if failure.feedId}
+                ·
+                <a
+                  class="underline text-surface-300"
+                  href="/feeds/{failure.feedId}"
+                  >{failure.feedTitle || 'Feed'}</a
                 >
               {/if}
             </p>
-            <p style="color: var(--color-surface-300);">
-              {[
-                item.status,
-                `attempt ${item.attempts}/${item.maxAttempts}`,
-                ...(item.httpStatus !== null
-                  ? [`HTTP ${item.httpStatus}`]
-                  : []),
-                item.retryable ? 'transient' : 'permanent',
-                ...(item.status === 'queued' && item.scheduledAt
-                  ? [
-                      `next retry ${new Date(item.scheduledAt).toLocaleString()}`,
-                    ]
-                  : item.status === 'failed' &&
-                      item.retryable &&
-                      item.cooldownUntil
-                    ? [
-                        `cooldown until ${new Date(item.cooldownUntil).toLocaleString()}`,
-                      ]
-                    : []),
-              ].join(' · ')}
-            </p>
-            {#if item.errorMessage}
-              <p class="text-error-300">{item.errorMessage}</p>
+            {#if failure.errorMessage}
+              <p class="mt-0.5 text-error-300">{failure.errorMessage}</p>
             {/if}
           </div>
         {/each}

@@ -724,6 +724,119 @@ describe('offline article cache', () => {
     ).toBeLessThanOrEqual(300);
   });
 
+  it('protects cached crawled bodies against feed teaser regressions while accepting shorter CSS-selector crawled replacements and coalescing debounced body refreshes', async () => {
+    const {
+      cancelScheduledOfflineArticleBodyRefresh,
+      scheduleOfflineArticleBodyRefresh,
+    } = await import('./store');
+    vi.useFakeTimers();
+    try {
+      const crawledFullBody =
+        '<article><p>Publisher crawled full text with complete paragraphs that must survive subsequent feed snapshots.</p></article>';
+      await cacheArticles('reader', [
+        {
+          ...cachedArticle('art-crawled-guard', 1000),
+          content: crawledFullBody,
+          body_origin: 'crawled',
+        },
+      ]);
+
+      // Routine feed snapshot carrying a shorter or even noisy non-crawled body must NOT overwrite cached crawled text
+      await cacheArticles('reader', [
+        {
+          ...cachedArticle('art-crawled-guard', 2000),
+          content: '<p>Short feed summary teaser on repoll.</p>',
+          body_origin: 'summary',
+        },
+      ]);
+      expect((await getCachedArticles('reader'))[0]).toMatchObject({
+        id: 'art-crawled-guard',
+        content: crawledFullBody,
+      });
+
+      // Authoritative shorter CSS-selector extraction (body_origin === 'crawled') DOES replace a longer noisy body (#170)
+      const cleanSelectorBody =
+        '<p>Clean CSS-selector extracted prose without boilerplate.</p>';
+      await cacheSavedArticles('reader', [
+        {
+          ...cachedArticle('art-crawled-guard', 3000),
+          saved: true,
+          content: cleanSelectorBody,
+          body_origin: 'crawled',
+        },
+      ]);
+      expect((await getCachedSavedArticles('reader'))[0]).toMatchObject({
+        id: 'art-crawled-guard',
+        content: cleanSelectorBody,
+        body_origin: 'crawled',
+      });
+
+      // Debounced scheduleOfflineArticleBodyRefresh coalesces rapid SSE bursts into a single fetch
+      let resolveFirstFetch: ((res: Response) => void) | null = null;
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockImplementationOnce(
+          () =>
+            new Promise<Response>((resolve) => {
+              resolveFirstFetch = resolve;
+            }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            articles: [
+              {
+                ...cachedArticle('art-crawled-guard', 4000),
+                saved: true,
+                content:
+                  '<p>Refreshed full crawled article body after SSE reconnect.</p>',
+                body_origin: 'crawled',
+              },
+            ],
+            savedArticles: [
+              {
+                ...cachedArticle('art-crawled-guard', 4000),
+                saved: true,
+                content:
+                  '<p>Refreshed full crawled article body after SSE reconnect.</p>',
+                body_origin: 'crawled',
+              },
+            ],
+          }),
+        );
+
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 200,
+        fetchImpl: fetchMock,
+      });
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 200,
+        fetchImpl: fetchMock,
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Trigger another refresh while first fetch is still in flight -> schedules a single trailing refresh
+      scheduleOfflineArticleBodyRefresh('reader', {
+        delayMs: 200,
+        fetchImpl: fetchMock,
+      });
+      resolveFirstFetch!(
+        Response.json({
+          articles: [],
+          savedArticles: [],
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(250);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect((await getCachedSavedArticles('reader'))[0]?.content).toContain(
+        'Refreshed full crawled article body after SSE reconnect.',
+      );
+    } finally {
+      cancelScheduledOfflineArticleBodyRefresh();
+      vi.useRealTimers();
+    }
+  });
+
   it('retains a bounded 100-item recovery slice ordered by actionable reason and state_changed_at and applies batched mutations in one write', async () => {
     const { DEFAULT_OFFLINE_LIMITS } = await import('./types');
     const { applyMutationsToCachedArticles } = await import('./store');
@@ -956,84 +1069,5 @@ describe('offline article cache', () => {
     expect(afterSnapshot[0]?.updatedAt).toBe(afterSnapshot[1]?.updatedAt);
     expect(afterSnapshot.map((item) => item.id)).not.toContain('art-ghost');
     expect(await getCachedSavedArticles('reader')).toEqual([]);
-  });
-
-  it('debounces scheduleOfflineArticleBodyRefresh, cancels pending timers, and updates cached bodies with crawled content', async () => {
-    const {
-      cancelScheduledOfflineArticleBodyRefresh,
-      scheduleOfflineArticleBodyRefresh,
-    } = await import('./store');
-    vi.useFakeTimers();
-    try {
-      await cacheArticles('reader', [
-        {
-          id: 'art-crawl-sync',
-          url: 'https://example.com/art-crawl-sync',
-          title: 'Stub Before Crawl',
-          summary: '<p>Short teaser.</p>',
-          content: '<p>Short teaser.</p>',
-          body_origin: 'summary',
-          read: false,
-          saved: false,
-          hidden: false,
-        },
-      ]);
-
-      const fetchImpl = vi.fn().mockResolvedValue(
-        Response.json({
-          articles: [
-            {
-              id: 'art-crawl-sync',
-              url: 'https://example.com/art-crawl-sync',
-              title: 'Stub Before Crawl',
-              summary: '<p>Short teaser.</p>',
-              content:
-                '<p>Full extracted publisher body synced to IndexedDB.</p>',
-              body_origin: 'crawled',
-              read: false,
-              saved: false,
-              hidden: false,
-            },
-          ],
-          savedArticles: [],
-        }),
-      );
-
-      // Cancelled refresh never fires fetch
-      scheduleOfflineArticleBodyRefresh('reader', {
-        delayMs: 100,
-        fetchImpl: fetchImpl as unknown as typeof fetch,
-      });
-      cancelScheduledOfflineArticleBodyRefresh();
-      await vi.advanceTimersByTimeAsync(150);
-      expect(fetchImpl).not.toHaveBeenCalled();
-
-      // Rapid SSE bursts coalesce into one /api/offline/articles fetch and update body_origin/content
-      scheduleOfflineArticleBodyRefresh('reader', {
-        delayMs: 100,
-        fetchImpl: fetchImpl as unknown as typeof fetch,
-      });
-      scheduleOfflineArticleBodyRefresh('reader', {
-        delayMs: 100,
-        fetchImpl: fetchImpl as unknown as typeof fetch,
-      });
-      await vi.advanceTimersByTimeAsync(120);
-
-      expect(fetchImpl).toHaveBeenCalledTimes(1);
-      await vi.waitFor(async () => {
-        const refreshed = await getCachedArticles('reader');
-        expect(refreshed).toMatchObject([
-          {
-            id: 'art-crawl-sync',
-            content:
-              '<p>Full extracted publisher body synced to IndexedDB.</p>',
-            body_origin: 'crawled',
-          },
-        ]);
-      });
-    } finally {
-      cancelScheduledOfflineArticleBodyRefresh();
-      vi.useRealTimers();
-    }
   });
 });

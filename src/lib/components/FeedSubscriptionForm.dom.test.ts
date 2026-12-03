@@ -384,6 +384,11 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     expect(
       env.container.querySelectorAll('input[type="checkbox"]'),
     ).toHaveLength(0);
+    const resetFullTextSwitch = env.document.getElementById(
+      'modal-feed-fetch-full-text',
+    ) as HTMLButtonElement;
+    expect(resetFullTextSwitch).toBeTruthy();
+    expect(resetFullTextSwitch.getAttribute('aria-checked')).toBe('false');
     expect(env.document.getElementById('modal-feed-error')).toBeNull();
     expect(env.container.querySelector('[role="alert"]')).toBeNull();
     expect(env.container.textContent).not.toContain('Failed to add feed');

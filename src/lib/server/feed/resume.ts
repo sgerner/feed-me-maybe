@@ -18,6 +18,7 @@ import {
   DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
   DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
   FEED_FETCH_JOB_TYPE,
+  getArticleCrawlBatchDelayMs,
   MAX_RETRY_DELAY_MS,
   normalizeCrawlSettings,
   type AiProcessJobPayload,
@@ -440,12 +441,10 @@ export function reconcileResumedFeeds(
           cssSelector: row.css_selector,
           useProxy: row.use_proxy,
         });
-        const effectiveSelector =
-          row.saved === 1 ? '' : crawlSettings.cssSelector;
         const olderThanJobRetention =
           row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
         const shouldCrawl = isArticleBodyOrigin(row.body_origin)
-          ? shouldCrawlArticleBody(row.body_origin, effectiveSelector)
+          ? shouldCrawlArticleBody(row.body_origin, crawlSettings.cssSelector)
           : !olderThanJobRetention
             ? true
             : (() => {
@@ -457,6 +456,8 @@ export function reconcileResumedFeeds(
                 );
               })();
         if (shouldCrawl) {
+          const scheduledAt =
+            now + getArticleCrawlBatchDelayMs(crawlJobsQueued);
           queuedJobsToInsert.push({
             id: crypto.randomUUID(),
             type: ARTICLE_CRAWL_JOB_TYPE,
@@ -465,10 +466,12 @@ export function reconcileResumedFeeds(
               feedId: row.feed_id,
               cssSelector: crawlSettings.cssSelector,
               useProxy: crawlSettings.useProxy,
-              ...(effectiveSelector ? { force: true } : {}),
+              ...(crawlSettings.cssSelector && row.body_origin === 'full'
+                ? { force: true }
+                : {}),
             } satisfies ArticleCrawlJobPayload),
             maxAttempts: DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS,
-            scheduledAt: now,
+            scheduledAt,
             createdAt: now,
           });
           crawlJobsQueued += 1;

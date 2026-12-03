@@ -569,13 +569,14 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
       ? permalink
       : undefined;
 
-  const resolvedExternalUrl =
+  const externalUrl =
     candidateExternalUrl &&
     !areEquivalentRedditTargetUrls(candidateExternalUrl, permalink)
       ? candidateExternalUrl
       : undefined;
+
   const bodyOrigin: ArticleBodyOrigin =
-    cleanContent && !resolvedExternalUrl
+    cleanContent && !externalUrl
       ? 'full'
       : cleanContent || summary
         ? 'summary'
@@ -590,7 +591,7 @@ export function parseRedditPost(post: any, kind?: string): FetchedItem {
     content: cleanContent,
     bodyOrigin,
     imageUrl: extractBestRedditImage(post),
-    externalUrl: resolvedExternalUrl,
+    externalUrl,
     commentsUrl,
     categories,
     publishedAt: post.created_utc

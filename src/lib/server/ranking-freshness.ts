@@ -606,25 +606,24 @@ export async function flushRankingRefreshQueue(
        WHERE (? = 0 OR f.enabled = 0 OR q.not_before <= ?)
          AND (
            f.enabled = 0
-           OR NOT EXISTS (
-             SELECT 1 FROM jobs crawl
-             WHERE crawl.type = 'article_crawl'
-               AND crawl.status IN ('queued', 'processing')
-               AND CASE WHEN json_valid(crawl.payload) = 1
-                        THEN json_extract(crawl.payload, '$.articleId') END = q.article_id
-           )
-         )
-         AND (
-           f.enabled = 0
-           OR NOT EXISTS (
-             SELECT 1 FROM jobs ai
-             WHERE ai.type = 'ai_process'
-               AND (
-                 ai.status = 'processing'
-                 OR (? = 1 AND ai.status = 'queued' AND ai.attempts < ai.max_attempts)
-               )
-               AND CASE WHEN json_valid(ai.payload) = 1
-                        THEN json_extract(ai.payload, '$.articleId') END = q.article_id
+           OR (
+             NOT EXISTS (
+               SELECT 1 FROM jobs crawl
+               WHERE crawl.type = 'article_crawl'
+                 AND crawl.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(crawl.payload) = 1
+                          THEN json_extract(crawl.payload, '$.articleId') END = q.article_id
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs ai
+               WHERE ai.type = 'ai_process'
+                 AND (
+                   ai.status = 'processing'
+                   OR (? = 1 AND ai.status = 'queued' AND ai.attempts < ai.max_attempts)
+                 )
+                 AND CASE WHEN json_valid(ai.payload) = 1
+                          THEN json_extract(ai.payload, '$.articleId') END = q.article_id
+             )
            )
          )
        ORDER BY q.created_at ASC, q.article_id ASC

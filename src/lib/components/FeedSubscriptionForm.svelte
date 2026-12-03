@@ -1144,27 +1144,27 @@
       role="switch"
       aria-checked={fetchFullText}
       aria-describedby="{idPrefix}-fetch-full-text-help"
-      aria-disabled={formDisabled}
+      aria-disabled={formDisabled ? 'true' : undefined}
       onclick={(event) => {
         if (guardAriaDisabledClick(event, formDisabled)) return;
         fetchFullText = !fetchFullText;
       }}
       onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
-      class="flex w-full items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/[0.03] px-3 py-2.5 text-left transition hover:border-white/20"
+      class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/[0.03] px-3 py-2 text-left transition hover:border-white/20"
     >
       <span class="text-sm font-medium text-surface-200">
         Fetch full text automatically
       </span>
       <span
         aria-hidden="true"
-        class="inline-flex h-5 w-9 shrink-0 items-center rounded-full border p-0.5 transition {fetchFullText
-          ? 'border-primary-400/60 bg-primary-500/35 justify-end'
-          : 'border-white/15 bg-white/10 justify-start'}"
+        class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition {fetchFullText
+          ? 'bg-primary-500'
+          : 'bg-white/20'}"
       >
         <span
-          class="h-3.5 w-3.5 rounded-full transition {fetchFullText
-            ? 'bg-primary-200'
-            : 'bg-surface-300'}"
+          class="h-4 w-4 rounded-full bg-white shadow-xs transition-transform {fetchFullText
+            ? 'translate-x-4'
+            : 'translate-x-0'}"
         ></span>
       </span>
     </button>

@@ -220,29 +220,10 @@ function findRawTagEnd(source: string, searchFrom: number): number {
   return -1;
 }
 
-const ENTITY_ENCODED_HTML_MARKUP_RE =
-  /&(?:#0*60|#x0*3c|lt);(?:!--|!doctype\b|\/?(?:a|abbr|address|article|aside|audio|b|blockquote|body|br|canvas|caption|cite|code|col|colgroup|data|dd|del|details|dfn|dialog|div|dl|dt|em|embed|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|i|iframe|img|input|ins|kbd|label|legend|li|link|main|map|mark|math|menu|meta|meter|nav|noscript|object|ol|optgroup|option|output|p|picture|pre|progress|q|rp|rt|ruby|s|samp|script|search|section|select|small|source|span|strong|style|sub|summary|sup|svg|table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|track|u|ul|var|video|wbr)(?:[\s/>]|&(?:#0*62|#x0*3e|gt);|$))/i;
-
-function hasRawHtmlMarkup(source: string): boolean {
-  let scanPos = 0;
-  while (scanPos < source.length) {
-    const lt = source.indexOf('<', scanPos);
-    if (lt === -1 || lt + 1 >= source.length) return false;
-    if (source.startsWith('<!--', lt)) return true;
-    const c1 = source.charCodeAt(lt + 1);
-    const tagNameChar = c1 === 0x2f ? source.charCodeAt(lt + 2) : c1;
-    if (isAsciiAlpha(tagNameChar) || tagNameChar === 0x21) {
-      return true;
-    }
-    scanPos = lt + 1;
-  }
-  return false;
-}
-
-function stripRawHtmlMarkup(value: string): string {
+export function stripHtml(value: string): string {
   let firstLt = value.indexOf('<');
   if (firstLt === -1) {
-    return value;
+    return decodeHtmlEntities(value).replace(/\s+/g, ' ').trim();
   }
 
   const chunks: string[] = [];
@@ -359,30 +340,8 @@ function stripRawHtmlMarkup(value: string): string {
     chunks.push(value.slice(textStart));
   }
 
-  return chunks.length === 1 ? chunks[0] : chunks.join('');
-}
-
-export function stripHtml(value: string): string {
-  if (hasRawHtmlMarkup(value)) {
-    return decodeHtmlEntities(stripRawHtmlMarkup(value))
-      .replace(/\s+/g, ' ')
-      .trim();
-  }
-
-  if (
-    value.includes('&') &&
-    (ENTITY_ENCODED_HTML_MARKUP_RE.test(value) ||
-      /&(?:#0*60|#x0*3c|lt);\/?(?:button|BUTTON)(?:[\s/>]|&(?:#0*62|#x0*3e|gt);|$)/.test(
-        value,
-      ))
-  ) {
-    const decoded = decodeHtmlEntities(value);
-    return decodeHtmlEntities(stripRawHtmlMarkup(decoded))
-      .replace(/\s+/g, ' ')
-      .trim();
-  }
-
-  return decodeHtmlEntities(value).replace(/\s+/g, ' ').trim();
+  const withoutTags = chunks.length === 1 ? chunks[0] : chunks.join('');
+  return decodeHtmlEntities(withoutTags).replace(/\s+/g, ' ').trim();
 }
 
 export function truncateSummary(value: string, maxLength = 500): string {

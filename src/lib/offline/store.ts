@@ -97,11 +97,21 @@ export async function activateOfflineUser(userScope: string): Promise<string> {
 function preserveArticleContent(
   incomingContent: string | null | undefined,
   previousContent: string | null | undefined,
-  options: { allowShorter?: boolean } = {},
+  incomingBodyOrigin?: string | null,
+  previousBodyOrigin?: string | null,
 ): string | null | undefined {
   if (typeof incomingContent === 'string' && incomingContent.length > 0) {
+    if (incomingBodyOrigin === 'crawled') {
+      return incomingContent;
+    }
     if (
-      !options.allowShorter &&
+      previousBodyOrigin === 'crawled' &&
+      typeof previousContent === 'string' &&
+      previousContent.length > 0
+    ) {
+      return previousContent;
+    }
+    if (
       typeof previousContent === 'string' &&
       previousContent.length > incomingContent.length
     ) {
@@ -152,9 +162,12 @@ function mergeArticleWithPrevious(
     ...previous,
     ...incoming,
     ...extra,
-    content: preserveArticleContent(incoming.content, previous?.content, {
-      allowShorter: incoming.body_origin === 'crawled',
-    }),
+    content: preserveArticleContent(
+      incoming.content,
+      previous?.content,
+      incoming.body_origin,
+      previous?.body_origin,
+    ),
     ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
     ...(stateChangedAt !== undefined
       ? { state_changed_at: stateChangedAt }

@@ -799,11 +799,11 @@ const migrations: Migration[] = [
               OR COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
             )
             AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0;
-        CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order
-          ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
-          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
         CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order
           ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
+        CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order
+          ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
           WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
       `);
     },
@@ -813,32 +813,73 @@ const migrations: Migration[] = [
     name: 'article_body_origin_provenance',
     apply: (db) => {
       ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
-      const legacyExtractedCheck = hasColumn(
-        db,
-        'articles',
-        'content_extracted',
-      )
-        ? 'COALESCE(content_extracted, 0) = 1 OR '
-        : '';
-      const legacyContentSourceCase = hasColumn(
-        db,
-        'articles',
-        'content_source',
-      )
-        ? `WHEN LOWER(TRIM(COALESCE(content_source, ''))) IN ('crawled', 'extracted') THEN 'crawled'
-          WHEN LOWER(TRIM(COALESCE(content_source, ''))) IN ('full', 'feed', 'feed_full') THEN 'full'
-          WHEN LOWER(TRIM(COALESCE(content_source, ''))) IN ('summary', 'feed_summary', 'feed_excerpt') THEN 'summary'
-          WHEN LOWER(TRIM(COALESCE(content_source, ''))) = 'empty' THEN 'empty'`
-        : '';
+
+      if (hasColumn(db, 'articles', 'content_source')) {
+        db.exec(`
+          UPDATE articles
+          SET body_origin = CASE
+            WHEN EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.type = 'article_crawl'
+                AND j.status = 'completed'
+                AND json_valid(j.payload) = 1
+                AND json_extract(j.payload, '$.articleId') = articles.id
+                AND json_valid(j.result) = 1
+                AND json_extract(j.result, '$.upgraded') = 1
+            )
+            THEN 'crawled'
+            WHEN content_source IN ('extracted', 'crawled') THEN 'crawled'
+            WHEN content_source = 'empty' THEN 'empty'
+            WHEN content_source IN ('feed', 'feed_full') THEN
+              CASE
+                WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+                 AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+                THEN 'empty'
+                ELSE 'full'
+              END
+            WHEN content_source IN ('summary', 'feed_summary', 'feed_excerpt') THEN
+              CASE
+                WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+                 AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+                 AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+                THEN 'empty'
+                ELSE 'summary'
+              END
+            ELSE body_origin
+          END
+          WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')
+            AND COALESCE(content_source, '') IN (
+              'extracted', 'crawled', 'feed', 'feed_full',
+              'summary', 'feed_summary', 'feed_excerpt', 'empty'
+            );
+        `);
+      }
+
+      if (hasColumn(db, 'articles', 'content_extracted')) {
+        db.exec(`
+          UPDATE articles
+          SET body_origin = 'crawled'
+          WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')
+            AND COALESCE(content_extracted, 0) = 1;
+        `);
+      }
+
       db.exec(`
         UPDATE articles
         SET body_origin = CASE
-          ${legacyContentSourceCase}
-          WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
-           AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
-           AND COALESCE(TRIM(COALESCE(content, '')), '') = ''
-          THEN 'empty'
-          WHEN ${legacyExtractedCheck}EXISTS (
+          WHEN body_origin = 'extracted' THEN 'crawled'
+          WHEN EXISTS (
             SELECT 1 FROM jobs j
             WHERE j.type = 'article_crawl'
               AND j.status = 'completed'
@@ -848,12 +889,95 @@ const migrations: Migration[] = [
               AND json_extract(j.result, '$.upgraded') = 1
           )
           THEN 'crawled'
-          WHEN length(TRIM(strip_html(COALESCE(content, '')))) <=
-               length(TRIM(strip_html(COALESCE(summary, ''))))
+          WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
+           AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+          THEN 'empty'
+          WHEN body_origin IN ('feed', 'feed_full') THEN 'full'
+          WHEN body_origin IN ('feed_summary', 'feed_excerpt') THEN 'summary'
+          WHEN EXISTS (
+            SELECT 1 FROM jobs j
+            WHERE j.type = 'article_crawl'
+              AND j.status = 'completed'
+              AND json_valid(j.payload) = 1
+              AND json_extract(j.payload, '$.articleId') = articles.id
+              AND json_valid(j.result) = 1
+              AND json_extract(j.result, '$.upgraded') = 0
+          )
+           AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+           AND (
+             length(TRIM(strip_html(COALESCE(content, '')))) <
+               length(TRIM(strip_html(COALESCE(summary, '')))) + 50
+             OR (
+               LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+               AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+             )
+           )
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
+          THEN 'summary'
+          WHEN (
+            length(TRIM(strip_html(COALESCE(content, '')))) <=
+              length(TRIM(strip_html(COALESCE(summary, ''))))
+            OR (
+              length(TRIM(strip_html(COALESCE(summary, '')))) >= 480
+              AND length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')) >= 470
+              AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
+              AND substr(
+                TRIM(strip_html(COALESCE(content, ''))),
+                1,
+                length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…'))
+              ) = rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
+              AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
+            )
+          )
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
+           AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
           THEN 'summary'
           ELSE 'full'
         END
-        WHERE COALESCE(body_origin, '') = '';
+        WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled');
+
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        CREATE INDEX IF NOT EXISTS idx_articles_recovery_uncleared_order
+          ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+          WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
       `);
     },
   },
@@ -872,6 +996,9 @@ function runVersionedMigrations(): void {
   const db = getDb();
   db.prepare(
     'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)',
+  ).run();
+  db.prepare(
+    "DELETE FROM schema_migrations WHERE name = 'article_body_origin_provenance' AND version != 17",
   ).run();
 
   for (const migration of migrations) {
@@ -918,8 +1045,8 @@ export function initializeDatabase(): void {
   // rows do not crowd the reader's recovery queue.
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
-  ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
   db.prepare(
     "CREATE TABLE IF NOT EXISTS article_ai_metadata (id TEXT PRIMARY KEY, article_id TEXT NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE, summary TEXT DEFAULT '', topics TEXT DEFAULT '[]', entities TEXT DEFAULT '[]', content_type TEXT DEFAULT '', ai_relevance_score REAL DEFAULT 0, novelty_score REAL DEFAULT 0, quality_score REAL DEFAULT 0, likely_user_interest TEXT DEFAULT '', signals TEXT DEFAULT '[]', explanation TEXT DEFAULT '', analysis_status TEXT NOT NULL DEFAULT 'pending', analysis_error TEXT NOT NULL DEFAULT '', processed_at INTEGER, created_at INTEGER NOT NULL)",

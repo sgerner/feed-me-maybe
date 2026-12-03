@@ -386,7 +386,7 @@ describe('interaction side effects', () => {
     ).toEqual({ evidence_count: 1 });
   });
 
-  it('returns non-blocking pending status on app-mode open while preserving publisher Retry-After, recovers expired transient cooldowns, and sets body_origin = crawled in archive mode', async () => {
+  it('immediately extracts and saves full text when opening a pending article in app mode', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const { load } = await import('../../routes/articles/[id]/+page.server');
@@ -405,8 +405,8 @@ describe('interaction side effects', () => {
       now,
     );
     db.prepare(
-      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, body_origin, state_version, fetched_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'summary', 0, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
     ).run(
       'article-pending-app',
       'feed-app-open',
@@ -418,23 +418,25 @@ describe('interaction side effects', () => {
       now,
       now,
     );
-    const retryDeadline = now + 120_000;
     db.prepare(
-      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, created_at)
-       VALUES ('pending-crawl-job', 'article_crawl', 'queued', ?, ?, 1, 3, ?, ?)`,
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('pending-crawl-job', 'article_crawl', 'queued', ?, 0, 2, ?)`,
     ).run(
       JSON.stringify({
         articleId: 'article-pending-app',
         feedId: 'feed-app-open',
-        cssSelector: '.story-content',
-        useProxy: false,
       }),
-      JSON.stringify({ retryAt: retryDeadline }),
-      retryDeadline,
       now,
     );
 
-    const spy = vi.spyOn(archiveMod, 'fetchPublisherArticle');
+    const spy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValueOnce({
+        title: 'Pending Story',
+        content:
+          '<p>Immediate app mode extracted full article body with rich details saved directly to SQLite.</p>',
+        imageUrl: 'https://example.com/story-cover.jpg',
+      });
 
     try {
       const loaded = (await load({
@@ -442,117 +444,257 @@ describe('interaction side effects', () => {
         locals: { sessionId: 'sess' },
         url: new URL('http://localhost/articles/article-pending-app?mode=app'),
       } as never)) as {
-        article: { content: string; read: number };
-        crawlStatus: string;
+        article: { content: string; image_url: string; read: number };
       };
 
-      // Reader SSR never blocks on network fetch
-      expect(spy).not.toHaveBeenCalled();
-      expect(loaded.crawlStatus).toBe('pending');
-      expect(loaded.article.content).toBe('<p>Short RSS teaser.</p>');
+      expect(spy).toHaveBeenCalledWith(
+        'https://example.com/pending-story',
+        undefined,
+        '.story-content',
+      );
+      expect(loaded.article.content).toContain(
+        'Immediate app mode extracted full article body',
+      );
+      expect(loaded.article.image_url).toBe(
+        'https://example.com/story-cover.jpg',
+      );
 
-      // Interactive promotion marks interactive + force while honoring publisher Retry-After floor
-      const promotedJob = db
-        .prepare('SELECT status, scheduled_at, payload FROM jobs WHERE id = ?')
-        .get('pending-crawl-job') as {
-        status: string;
-        scheduled_at: number;
-        payload: string;
-      };
-      expect(promotedJob.status).toBe('queued');
-      expect(promotedJob.scheduled_at).toBe(retryDeadline);
-      expect(JSON.parse(promotedJob.payload)).toMatchObject({
-        articleId: 'article-pending-app',
-        interactive: true,
-        force: true,
+      expect(
+        db
+          .prepare('SELECT content, image_url FROM articles WHERE id = ?')
+          .get('article-pending-app'),
+      ).toEqual({
+        content:
+          '<p>Immediate app mode extracted full article body with rich details saved directly to SQLite.</p>',
+        image_url: 'https://example.com/story-cover.jpg',
+      });
+      expect(
+        db
+          .prepare("SELECT status FROM jobs WHERE id = 'pending-crawl-job'")
+          .get(),
+      ).toEqual({ status: 'completed' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('gates app-mode extraction on persisted body_origin, protects saved bodies, and retries when crawl settings changed', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, use_proxy, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, 0, ?, ?, ?)',
+    ).run(
+      'feed-origin-open',
+      'https://example.com/origin-open.xml',
+      'Origin Open Feed',
+      '',
+      'app',
+      now,
+      now,
+    );
+
+    const longTeaser = 'Long summary teaser '.repeat(35);
+    db.prepare(
+      `INSERT OR REPLACE INTO articles (
+        id, feed_id, url, title, summary, content, body_origin, saved, state_version, fetched_at, created_at, updated_at
+      ) VALUES
+        ('art-open-long-teaser', 'feed-origin-open', 'https://example.com/open-teaser', 'Long Teaser', ?, ?, 'summary', 0, 0, ?, ?, ?),
+        ('art-open-full', 'feed-origin-open', 'https://example.com/open-full', 'Full Inline', 'Short', '<p>Full inline RSS body.</p>', 'full', 0, 0, ?, ?, ?),
+        ('art-open-saved', 'feed-origin-open', 'https://example.com/open-saved', 'Saved Body', 'Short', '<p>Saved body text.</p>', 'summary', 1, 0, ?, ?, ?)`,
+    ).run(
+      longTeaser.slice(0, 500),
+      `<p>${longTeaser}</p>`,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    // Stale failed crawl tombstone recorded before css_selector changed
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+       VALUES ('stale-tombstone', 'article_crawl', 'failed', ?, 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-open-long-teaser',
+        feedId: 'feed-origin-open',
+        cssSelector: '.legacy-selector',
+        useProxy: false,
+      }),
+      now - 50,
+      now - 100,
+    );
+
+    const spy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValue({
+        title: 'Long Teaser',
+        content: `<p>${longTeaser} Expanded publisher full article body with many additional paragraphs.</p>`,
       });
 
-      // Active transient cooldown keeps crawlStatus = 'failed' without re-queuing
-      db.prepare("DELETE FROM jobs WHERE id = 'pending-crawl-job'").run();
-      db.prepare(
-        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
-         VALUES ('cooldown-crawl-job', 'article_crawl', 'failed', ?, ?, 'HTTP 429', 3, 3, ?, ?)`,
-      ).run(
-        JSON.stringify({
-          articleId: 'article-pending-app',
-          feedId: 'feed-app-open',
-          cssSelector: '.story-content',
-          useProxy: false,
-        }),
-        JSON.stringify({
-          retryable: true,
-          cooldownUntil: now + 600_000,
-        }),
-        now,
-        now,
-      );
-
-      const inCooldown = (await load({
-        params: { id: 'article-pending-app' },
+    try {
+      // Skips full inline body when no css_selector is configured
+      await load({
+        params: { id: 'art-open-full' },
         locals: { sessionId: 'sess' },
-        url: new URL('http://localhost/articles/article-pending-app?mode=app'),
-      } as never)) as { crawlStatus: string; crawlError: string };
-      expect(inCooldown.crawlStatus).toBe('failed');
-      expect(inCooldown.crawlError).toBe('HTTP 429');
+        url: new URL('http://localhost/articles/art-open-full?mode=app'),
+      } as never);
+      expect(spy).not.toHaveBeenCalled();
 
-      // Expired transient cooldown recovers and enqueues an interactive retry on reader open
-      db.prepare(
-        'UPDATE jobs SET result = ?, completed_at = ? WHERE id = ?',
-      ).run(
+      // Skips saved article that already has body text
+      await load({
+        params: { id: 'art-open-saved' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-open-saved?mode=app'),
+      } as never);
+      expect(spy).not.toHaveBeenCalled();
+
+      // Extracts >500-char summary teaser and ignores stale-selector tombstone
+      const loaded = (await load({
+        params: { id: 'art-open-long-teaser' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/art-open-long-teaser?mode=app'),
+      } as never)) as { article: { content: string; body_origin: string } };
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(loaded.article.content).toContain(
+        'Expanded publisher full article body',
+      );
+      expect(loaded.article.body_origin).toBe('crawled');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('defers app-mode reader extraction while publisher Retry-After is active and extracts once Retry-After expires (#159/#215)', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+    const futureRetryAt = now + 10 * 60 * 1000;
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, fetch_full_text, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?, ?)',
+    ).run(
+      'feed-reader-retryafter',
+      'https://reader-retryafter.example/rss',
+      'Reader Retry-After Feed',
+      'app',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO articles (
+         id, feed_id, url, title, summary, content, body_origin, state_version, fetched_at, created_at, updated_at
+       ) VALUES
+         ('art-queued-retryafter', 'feed-reader-retryafter', 'https://reader-retryafter.example/q', 'Queued 429', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?),
+         ('art-failed-retryafter', 'feed-reader-retryafter', 'https://reader-retryafter.example/f', 'Settled 429', 'Teaser', '<p>Teaser</p>', 'summary', 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, completed_at, created_at)
+       VALUES
+         ('q-429', 'article_crawl', 'queued', ?, ?, 1, 3, ?, NULL, ?),
+         ('f-429', 'article_crawl', 'failed', ?, ?, 3, 3, NULL, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-queued-retryafter',
+        feedId: 'feed-reader-retryafter',
+        cssSelector: '',
+        useProxy: false,
+      }),
+      JSON.stringify({
+        retryable: true,
+        httpStatus: 429,
+        retryAt: futureRetryAt,
+      }),
+      futureRetryAt,
+      now,
+      JSON.stringify({
+        articleId: 'art-failed-retryafter',
+        feedId: 'feed-reader-retryafter',
+        cssSelector: '',
+        useProxy: false,
+      }),
+      JSON.stringify({
+        retryable: true,
+        httpStatus: 429,
+        retryAt: futureRetryAt,
+      }),
+      now,
+      now,
+    );
+
+    const spy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValue({
+        title: 'Recovered After Window',
+        content:
+          '<p>Recovered full publisher text after the Retry-After window elapsed.</p>',
+      });
+
+    try {
+      // 1. Queued retry job with future Retry-After -> returns crawlStatus='pending' without hitting publisher
+      const queuedLoad = (await load({
+        params: { id: 'art-queued-retryafter' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          'http://localhost/articles/art-queued-retryafter?mode=app',
+        ),
+      } as never)) as { crawlStatus: string };
+      expect(queuedLoad.crawlStatus).toBe('pending');
+      expect(spy).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare("SELECT scheduled_at, attempts FROM jobs WHERE id = 'q-429'")
+          .get(),
+      ).toEqual({ scheduled_at: futureRetryAt, attempts: 1 });
+
+      // 2. Settled failed job still inside Retry-After -> returns crawlStatus='failed' without hitting publisher
+      const failedLoad = (await load({
+        params: { id: 'art-failed-retryafter' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          'http://localhost/articles/art-failed-retryafter?mode=app',
+        ),
+      } as never)) as { crawlStatus: string };
+      expect(failedLoad.crawlStatus).toBe('failed');
+      expect(spy).not.toHaveBeenCalled();
+
+      // 3. Once Retry-After has elapsed, opening the reader extracts full text immediately
+      db.prepare(`UPDATE jobs SET result = ? WHERE id = 'f-429'`).run(
         JSON.stringify({
           retryable: true,
+          httpStatus: 429,
+          retryAt: now - 1_000,
           cooldownUntil: now - 1_000,
         }),
-        now - 1_200_000,
-        'cooldown-crawl-job',
       );
-      const afterCooldown = (await load({
-        params: { id: 'article-pending-app' },
+      const recoveredLoad = (await load({
+        params: { id: 'art-failed-retryafter' },
         locals: { sessionId: 'sess' },
-        url: new URL('http://localhost/articles/article-pending-app?mode=app'),
-      } as never)) as { crawlStatus: string };
-      expect(afterCooldown.crawlStatus).toBe('pending');
-
-      db.prepare(
-        `INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, content, state_version, fetched_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-      ).run(
-        'article-archive-mode',
-        'feed-app-open',
-        'https://example.com/archive-story',
-        'Archive Story',
-        'Short teaser.',
-        '<p>Short teaser.</p>',
-        now,
-        now,
-        now,
+        url: new URL(
+          'http://localhost/articles/art-failed-retryafter?mode=app',
+        ),
+      } as never)) as {
+        crawlStatus: string;
+        article: { content: string; body_origin: string };
+      };
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(recoveredLoad.crawlStatus).toBe('idle');
+      expect(recoveredLoad.article.body_origin).toBe('crawled');
+      expect(recoveredLoad.article.content).toContain(
+        'Recovered full publisher text',
       );
-      const archiveSpy = vi
-        .spyOn(archiveMod, 'fetchArchivedArticle')
-        .mockResolvedValueOnce({
-          title: 'Archive Story',
-          content:
-            '<p>Archived full article body with expanded historical details that exceed the short feed teaser.</p>',
-          archiveUrl: 'https://archive.example.org/story',
-          imageUrl: 'https://archive.example.org/cover.jpg',
-        });
-      try {
-        await load({
-          params: { id: 'article-archive-mode' },
-          locals: { sessionId: 'sess' },
-          url: new URL(
-            'http://localhost/articles/article-archive-mode?mode=archive',
-          ),
-        } as never);
-        expect(
-          db
-            .prepare('SELECT body_origin FROM articles WHERE id = ?')
-            .pluck()
-            .get('article-archive-mode'),
-        ).toBe('crawled');
-      } finally {
-        archiveSpy.mockRestore();
-      }
     } finally {
       spy.mockRestore();
     }
