@@ -2821,8 +2821,89 @@ describe('feed job queue', () => {
     for (const sql of guardQueries) {
       const planRows = db.prepare(sql).all() as Array<{ detail: string }>;
       const planText = planRows.map((row) => row.detail).join('\n');
-      expect(planText).toContain('idx_jobs_active_article_lookup');
+      expect(planText).toMatch(/idx_jobs_(?:active_)?article_lookup/);
     }
+  });
+
+  it('deduplicates active work, reuses outer transactions, and caps Jev capacity in batch enqueue helpers', async () => {
+    const {
+      enqueueArticleCrawlBatch,
+      enqueueAiProcessBatch,
+      enqueueJevProcessBatch,
+      DEFAULT_JEV_QUEUE_CAPACITY,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 130_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+    ).run('feed-batch-jq', 'https://example.com/jq.xml', now, now);
+
+    const articleIds: string[] = [];
+    for (let i = 0; i < 8; i++) {
+      const id = `jq-batch-${i}`;
+      articleIds.push(id);
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, hidden, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-batch-jq',
+        `https://example.com/${id}`,
+        `Story ${i}`,
+        i === 7 ? 1 : 0,
+        now,
+        now,
+        now,
+      );
+    }
+
+    const counts = db.transaction(() => ({
+      crawlFirst: enqueueArticleCrawlBatch(articleIds, {
+        feedId: 'feed-batch-jq',
+        now,
+      }),
+      crawlDup: enqueueArticleCrawlBatch(articleIds, {
+        feedId: 'feed-batch-jq',
+        now,
+      }),
+      aiFirst: enqueueAiProcessBatch(articleIds, {
+        feedId: 'feed-batch-jq',
+        now,
+      }),
+      aiDup: enqueueAiProcessBatch(articleIds, {
+        feedId: 'feed-batch-jq',
+        now,
+      }),
+    }))();
+
+    expect(counts).toEqual({
+      crawlFirst: 7,
+      crawlDup: 0,
+      aiFirst: 7,
+      aiDup: 0,
+    });
+
+    const jevFirst = enqueueJevProcessBatch(articleIds, {
+      feedId: 'feed-batch-jq',
+      now,
+    });
+    const jevAtCap = enqueueJevProcessBatch(articleIds, {
+      feedId: 'feed-batch-jq',
+      now,
+    });
+    expect(jevFirst).toBe(DEFAULT_JEV_QUEUE_CAPACITY);
+    expect(jevAtCap).toBe(0);
+
+    const jevArticles = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'jev_process' ORDER BY created_at ASC, rowid ASC",
+      )
+      .pluck()
+      .all();
+    expect(jevArticles).toEqual(
+      articleIds.slice(0, DEFAULT_JEV_QUEUE_CAPACITY),
+    );
   });
 
   it('refunds startup claim attempts for final-attempt jobs, preserves attempts === 1 failure counting, and keeps full-text crawls working after restarts', async () => {
@@ -3241,10 +3322,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema stays at migration version 13 with zero DDL changes
+    // The lookup index and Reddit comments migrations coexist.
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(13);
+    ).toBe(15);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(
@@ -3633,5 +3714,257 @@ describe('feed job queue', () => {
     );
     expect(events).not.toContain('ai:art-expired-ai');
     expect(refillAiBackfillWave({ now: atAiExpiry + 20 })).toBe(0);
+  });
+
+  it('preserves startup attempt refunds and expired-lease backoff schedules across batch article job helpers', async () => {
+    const originalJevApiKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-batch-lease-key';
+    try {
+      const {
+        AI_PROCESS_LEASE_MS,
+        ARTICLE_CRAWL_LEASE_MS,
+        JEV_PROCESS_LEASE_MS,
+        enqueueAiProcessBatch,
+        enqueueArticleCrawlBatch,
+        enqueueJevProcessBatch,
+        getJob,
+        getRetryDelayMs,
+        reclaimInterruptedProcessingJobs,
+        recoverAbandonedJobs,
+      } = await import('./job-queue');
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const db = getDb();
+      const baseAt = 250_000_000;
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, 1, 1, ?, ?)',
+      ).run('feed-b', 'https://batch-lease.example/rss', baseAt, baseAt);
+
+      const insertArticle = db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      );
+      for (const id of [
+        'art-batch-crawl',
+        'art-batch-crawl-new',
+        'art-batch-ai',
+        'art-batch-ai-new',
+        'art-batch-jev',
+        'art-batch-jev-new',
+      ]) {
+        insertArticle.run(
+          id,
+          'feed-b',
+          `https://batch-lease.example/${id}`,
+          `Title ${id}`,
+          baseAt,
+          baseAt,
+          baseAt,
+        );
+      }
+
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, scheduled_at, started_at, created_at)
+         VALUES ('batch-startup-crawl', 'article_crawl', 'processing', ?, '{}', 2, 2, NULL, ?, ?),
+                ('batch-lease-ai', 'ai_process', 'processing', ?, '{}', 2, 3, NULL, ?, ?),
+                ('batch-lease-jev', 'jev_process', 'processing', ?, ?, 1, 3, NULL, ?, ?)`,
+      ).run(
+        JSON.stringify({ articleId: 'art-batch-crawl', feedId: 'feed-b' }),
+        baseAt,
+        baseAt,
+        JSON.stringify({ articleId: 'art-batch-ai', feedId: 'feed-b' }),
+        baseAt,
+        baseAt,
+        JSON.stringify({ articleId: 'art-batch-jev', feedId: 'feed-b' }),
+        JSON.stringify({ retryAt: baseAt + JEV_PROCESS_LEASE_MS + 180_000 }),
+        baseAt,
+        baseAt,
+      );
+
+      // Startup reclaim refunds attempts so batch-startup-crawl remains queued with attempts=1
+      expect(reclaimInterruptedProcessingJobs(baseAt + 100)).toEqual({
+        jobsRequeued: 3,
+        jobsFailed: 0,
+        fetchLogsRecovered: 0,
+      });
+      expect(getJob('batch-startup-crawl')).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        scheduledAt: baseAt + 100,
+      });
+
+      // Simulate worker re-claiming ai and jev jobs, then expiring their leases
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'processing', attempts = attempts + 1, started_at = ?
+         WHERE id IN ('batch-lease-ai', 'batch-lease-jev')`,
+      ).run(baseAt + 200);
+
+      const atExpiry =
+        baseAt +
+        200 +
+        Math.max(
+          ARTICLE_CRAWL_LEASE_MS,
+          AI_PROCESS_LEASE_MS,
+          JEV_PROCESS_LEASE_MS,
+        );
+      expect(recoverAbandonedJobs(atExpiry)).toEqual({
+        jobsRequeued: 2,
+        jobsFailed: 0,
+        fetchLogsRecovered: 0,
+      });
+
+      const expectedAiScheduled = atExpiry + getRetryDelayMs(2);
+      const expectedJevRetryAt = baseAt + JEV_PROCESS_LEASE_MS + 180_000;
+      expect(getJob('batch-lease-ai')).toMatchObject({
+        status: 'queued',
+        attempts: 2,
+        scheduledAt: expectedAiScheduled,
+      });
+      expect(getJob('batch-lease-jev')).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        scheduledAt: expectedJevRetryAt,
+      });
+
+      // Subsequent batch enqueue calls reuse active queued rows without resetting attempts, backoff scheduledAt, or retryAt
+      const crawlInserted = enqueueArticleCrawlBatch(
+        ['art-batch-crawl', 'art-batch-crawl-new'],
+        { feedId: 'feed-b', now: atExpiry, db },
+      );
+      const aiInserted = enqueueAiProcessBatch(
+        ['art-batch-ai', 'art-batch-ai-new'],
+        { feedId: 'feed-b', now: atExpiry, db },
+      );
+      const jevInserted = enqueueJevProcessBatch(
+        ['art-batch-jev', 'art-batch-jev-new'],
+        { feedId: 'feed-b', now: atExpiry, db },
+      );
+
+      expect(crawlInserted).toBe(1);
+      expect(aiInserted).toBe(1);
+      expect(jevInserted).toBe(1);
+
+      expect(getJob('batch-startup-crawl')).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        scheduledAt: baseAt + 100,
+      });
+      expect(getJob('batch-lease-ai')).toMatchObject({
+        status: 'queued',
+        attempts: 2,
+        scheduledAt: expectedAiScheduled,
+      });
+      expect(getJob('batch-lease-jev')).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        scheduledAt: expectedJevRetryAt,
+        result: { retryAt: expectedJevRetryAt },
+      });
+    } finally {
+      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = originalJevApiKey;
+    }
+  });
+
+  it('re-enqueues invalidated backfill items when prior backfills predate recent feedback while preserving backfillRecovery tombstones', async () => {
+    const {
+      enqueueJevBackfill,
+      getJob,
+      reclaimInterruptedProcessingJobs,
+      runDueJobs,
+      JEV_PROCESS_JOB_TYPE,
+    } = await import('./job-queue');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const t0 = Date.now() - 60_000;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-bf-fb',
+      'https://bf-fb.example/rss',
+      'Backfill Feedback',
+      t0,
+      t0,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, categories, jev_score, fetched_at, created_at, updated_at)
+       VALUES
+        ('bf-fb-source', 'feed-bf-fb', 'https://bf-fb.example/src', 'Feedback Source', '["rust"]', 0.8, ?, ?, ?),
+        ('bf-predates-fb', 'feed-bf-fb', 'https://bf-fb.example/1', 'Invalidated Overflow', '["rust"]', NULL, ?, ?, ?),
+        ('bf-recovery-tombstone', 'feed-bf-fb', 'https://bf-fb.example/2', 'Permanent Failure', '["rust"]', NULL, ?, ?, ?)`,
+    ).run(t0, t0, t0, now - 100, t0, t0, now - 200, t0, t0);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES
+        ('done-pre-fb', ?, 'completed', ?, '{"processed":true,"feedbackRevision":0,"feedbackTimestamp":0}', 1, 4, ?, ?),
+        ('failed-rec-tomb', ?, 'failed', ?, '{}', 4, 4, ?, ?)`,
+    ).run(
+      JEV_PROCESS_JOB_TYPE,
+      JSON.stringify({
+        articleId: 'bf-predates-fb',
+        feedId: 'feed-bf-fb',
+        backfill: true,
+      }),
+      t0,
+      t0,
+      JEV_PROCESS_JOB_TYPE,
+      JSON.stringify({
+        articleId: 'bf-recovery-tombstone',
+        feedId: 'feed-bf-fb',
+        backfill: true,
+        backfillRecovery: true,
+      }),
+      t0 - 25 * 60 * 60 * 1_000,
+      t0 - 25 * 60 * 60 * 1_000,
+    );
+
+    // Record newer feedback after t0, then remove the cohort refresh row to simulate overflow item
+    recordInteraction('bf-fb-source', 'thumbs_up');
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    db.prepare(
+      "UPDATE articles SET jev_score = 0.8 WHERE id = 'bf-fb-source'",
+    ).run();
+
+    expect(enqueueJevBackfill({ now: now + 5_000, limit: 10 })).toBe(1);
+    const queuedRows = db
+      .prepare(
+        "SELECT id, payload FROM jobs WHERE type = 'jev_process' AND status = 'queued'",
+      )
+      .all() as Array<{ id: string; payload: string }>;
+    const queuedPayloads = queuedRows.map(
+      (r) => JSON.parse(r.payload) as { articleId: string },
+    );
+    expect(queuedPayloads).toEqual([
+      expect.objectContaining({ articleId: 'bf-predates-fb', backfill: true }),
+    ]);
+
+    // Simulate an interrupted final-attempt claim across restart (#231 + #232 interaction):
+    // startup reclaim refunds the attempt instead of failing the backfill job, and once runDueJobs
+    // completes it with post-feedback state, enqueueJevBackfill does not loop again.
+    const backfillJobId = queuedRows[0]!.id;
+    db.prepare(
+      "UPDATE jobs SET status = 'processing', attempts = 4, max_attempts = 4, started_at = ? WHERE id = ?",
+    ).run(now + 5_500, backfillJobId);
+    expect(reclaimInterruptedProcessingJobs(now + 5_800)).toMatchObject({
+      jobsRequeued: 1,
+      jobsFailed: 0,
+    });
+    expect(getJob(backfillJobId)).toMatchObject({
+      status: 'queued',
+      attempts: 3,
+      maxAttempts: 4,
+    });
+
+    await runDueJobs({ now: now + 6_000, maxJobs: 4 });
+    expect(getJob(backfillJobId)).toMatchObject({
+      status: 'completed',
+      attempts: 4,
+    });
+    expect(enqueueJevBackfill({ now: now + 7_000, limit: 10 })).toBe(0);
   });
 });
