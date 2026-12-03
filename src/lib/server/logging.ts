@@ -97,12 +97,12 @@ export function pruneOperationalHistory(now: number): void {
        WHERE status NOT IN ('pending', 'fetching') AND created_at < ?
          AND id NOT IN (
            SELECT id FROM (
-             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY created_at DESC, id DESC) AS newest
+             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY created_at DESC, rowid DESC) AS newest
              FROM feed_fetch_logs
            ) WHERE newest = 1
            UNION
            SELECT id FROM (
-             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY completed_at DESC, id DESC) AS newest
+             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY completed_at DESC, rowid DESC) AS newest
              FROM feed_fetch_logs WHERE status = 'success'
            ) WHERE newest = 1
          )`,

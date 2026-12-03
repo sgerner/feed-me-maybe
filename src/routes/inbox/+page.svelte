@@ -8,7 +8,10 @@
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { syncFeeds } from '#lib/feeds.ts';
-  import { getCachedArticles } from '#lib/offline/index.ts';
+  import {
+    getCachedArticles,
+    matchesOfflineVisibility,
+  } from '#lib/offline/index.ts';
   import { buildUnreadSearchQuery } from '#lib/search-query.ts';
 
   type ArticleSort = 'ranked' | 'newest' | 'oldest';
@@ -149,10 +152,10 @@
   }
 
   async function handleSync() {
-    if (syncing) return;
+    if (syncing) return false;
     syncing = true;
     try {
-      await syncFeeds();
+      return await syncFeeds();
     } finally {
       syncing = false;
     }
@@ -168,8 +171,7 @@
           const unread = cached.filter(
             (article) =>
               article.read !== true &&
-              article.hidden !== true &&
-              article.thumbs_down !== true,
+              matchesOfflineVisibility(article, { category: data.category }),
           );
           articles = unread;
           baseUnreadCount = unread.length;

@@ -19,9 +19,14 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   const sort = parseArticleSort(url.searchParams.get('sort'));
   const snapshotAt = Date.now();
 
-  // Verify feed exists
-  const rawFeed = db.prepare('SELECT * FROM feeds WHERE id = ?').get(feedId) as
-    Record<string, unknown> | undefined;
+  // Verify feed exists and load saved bookmark count for delete/clear confirmations
+  const rawFeed = db
+    .prepare(
+      `SELECT f.*,
+              (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND COALESCE(a.saved, 0) = 1) AS saved_count
+       FROM feeds f WHERE f.id = ?`,
+    )
+    .get(feedId) as Record<string, unknown> | undefined;
   if (!rawFeed) {
     throw error(404, 'Feed not found');
   }
