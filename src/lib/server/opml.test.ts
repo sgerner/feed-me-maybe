@@ -5,7 +5,10 @@ import {
   exportOpml,
   parseOpml,
   importOpml,
+  importOpmlDetailed,
+  OpmlValidationError,
   parseMinifluxRemoveSelector,
+  redactUrlCredentials,
 } from './opml';
 import { getDb } from './db';
 import { createTestDb, type TestDbHandle } from './db/test-db';
@@ -261,7 +264,13 @@ describe('parseOpml', () => {
 
     const exported = exportOpml();
     db.prepare('DELETE FROM feeds WHERE id = ?').run('fmm-attrs-feed');
-    expect(importOpml(exported)).toEqual({ imported: 1, errors: [] });
+    expect(importOpml(exported)).toEqual({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 5,
+      errors: [],
+    });
 
     const roundTripped = db
       .prepare(
@@ -282,7 +291,13 @@ describe('parseOpml', () => {
       importOpml(
         `<outline text="External Title" type="rss" xmlUrl="${externalUrl}"/>`,
       ),
-    ).toEqual({ imported: 1, errors: [] });
+    ).toEqual({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 0,
+      errors: [],
+    });
     expect(
       db
         .prepare('SELECT title, custom_title FROM feeds WHERE url = ?')
@@ -319,7 +334,13 @@ describe('parseOpml', () => {
     );
 
     db.prepare('DELETE FROM feeds WHERE id = ?').run('fulltext-opml-feed');
-    expect(importOpml(exported)).toEqual({ imported: 1, errors: [] });
+    expect(importOpml(exported)).toEqual({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 7,
+      errors: [],
+    });
 
     expect(
       db
@@ -340,7 +361,13 @@ describe('parseOpml', () => {
     <outline text="Miniflux Teaser Only" xmlUrl="https://miniflux-plain.example/rss" crawler="false" scraper_rules="div[" />
   </body>
 </opml>`;
-    expect(importOpml(minifluxOpml)).toEqual({ imported: 2, errors: [] });
+    expect(importOpml(minifluxOpml)).toEqual({
+      imported: 2,
+      added: 2,
+      updated: 0,
+      unchanged: 0,
+      errors: [],
+    });
 
     expect(
       db
@@ -361,90 +388,6 @@ describe('parseOpml', () => {
     ).toEqual({
       fetch_full_text: 0,
       css_selector: '',
-    });
-  });
-
-  it('imports Basic Auth xmlUrl credentials and FreshRSS user-agent/cookie attributes encrypted, while exporting only fmmUserAgent and omitting all secrets', async () => {
-    const { revealFeedSecret } = await import('./feed-auth');
-    const db = getDb();
-
-    const freshRssOpml = `<?xml version="1.0" encoding="UTF-8"?>
-<opml version="2.0" xmlns:frss="https://freshrss.org/opml">
-  <body>
-    <outline
-      text="Private Members Feed"
-      type="rss"
-      xmlUrl="https://member%40site.test:s3cr3t%3Apass@private-opml.example/feed.xml"
-      frss:CURLOPT_USERAGENT="FreshRSS-Compat/1.2"
-      frss:CURLOPT_COOKIE="sid=cookie-secret-123; paid=1"
-    />
-    <outline
-      text="Private SSRF Attempt"
-      type="rss"
-      xmlUrl="http://admin:leak-me-not@127.0.0.1/internal.xml"
-    />
-  </body>
-</opml>`;
-
-    const importRes = importOpml(freshRssOpml);
-    expect(importRes.imported).toBe(1);
-    expect(importRes.errors).toHaveLength(1);
-    expect(importRes.errors[0]).not.toContain('leak-me-not');
-    expect(importRes.errors[0]).not.toContain('admin');
-
-    const stored = db
-      .prepare(
-        'SELECT url, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE url = ?',
-      )
-      .get('https://private-opml.example/feed.xml') as {
-      url: string;
-      auth_username: string;
-      auth_password: string;
-      cookie_header: string;
-      user_agent: string;
-    };
-
-    expect(stored.url).toBe('https://private-opml.example/feed.xml');
-    expect(stored.auth_username).toBe('member@site.test');
-    expect(stored.auth_password.startsWith('v1:')).toBe(true);
-    expect(stored.auth_password).not.toContain('s3cr3t:pass');
-    expect(revealFeedSecret(stored.auth_password)).toBe('s3cr3t:pass');
-    expect(stored.cookie_header.startsWith('v1:')).toBe(true);
-    expect(stored.cookie_header).not.toContain('cookie-secret-123');
-    expect(revealFeedSecret(stored.cookie_header)).toBe(
-      'sid=cookie-secret-123; paid=1',
-    );
-    expect(stored.user_agent).toBe('FreshRSS-Compat/1.2');
-
-    // Export writes non-secret fmmUserAgent and omits all usernames, passwords, and cookies
-    const exported = exportOpml();
-    expect(exported).toContain(
-      'xmlUrl="https://private-opml.example/feed.xml"',
-    );
-    expect(exported).toContain('fmmUserAgent="FreshRSS-Compat/1.2"');
-    expect(exported).not.toContain('member@site.test');
-    expect(exported).not.toContain('member%40site.test');
-    expect(exported).not.toContain('s3cr3t');
-    expect(exported).not.toContain('cookie-secret-123');
-    expect(exported).not.toContain('CURLOPT_COOKIE');
-    expect(exported).not.toContain('v1:');
-
-    // Re-importing exported OPML preserves fmmUserAgent without secrets
-    db.prepare('DELETE FROM feeds WHERE url = ?').run(
-      'https://private-opml.example/feed.xml',
-    );
-    expect(importOpml(exported).errors).toEqual([]);
-    expect(
-      db
-        .prepare(
-          'SELECT auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE url = ?',
-        )
-        .get('https://private-opml.example/feed.xml'),
-    ).toEqual({
-      auth_username: '',
-      auth_password: '',
-      cookie_header: '',
-      user_agent: 'FreshRSS-Compat/1.2',
     });
   });
 
@@ -488,6 +431,9 @@ describe('parseOpml', () => {
 
     expect(importOpml(exported)).toEqual({
       imported: prototypeCategories.length,
+      added: prototypeCategories.length,
+      updated: 0,
+      unchanged: 10,
       errors: [],
     });
 
@@ -539,7 +485,13 @@ describe('parseOpml', () => {
     });
 
     db.prepare('DELETE FROM feeds WHERE id = ?').run('paused-meta-feed');
-    expect(importOpml(exported)).toEqual({ imported: 1, errors: [] });
+    expect(importOpml(exported)).toEqual({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 15,
+      errors: [],
+    });
 
     const imported = db
       .prepare(
@@ -578,7 +530,13 @@ describe('parseOpml', () => {
       importOpml(
         `<outline text="Unsafe Icon" xmlUrl="${unsafeInsertUrl}" fmmIconUrl="javascript:alert(1)"/>`,
       ),
-    ).toEqual({ imported: 1, errors: [] });
+    ).toEqual({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 0,
+      errors: [],
+    });
     expect(
       db
         .prepare('SELECT icon_url FROM feeds WHERE url = ?')
@@ -589,7 +547,13 @@ describe('parseOpml', () => {
       importOpml(
         `<outline text="Paused Metadata Feed" xmlUrl="${pausedUrl}" category="Reading" fmmIconUrl="data:image/svg+xml,<svg/>"/>`,
       ),
-    ).toEqual({ imported: 0, errors: [] });
+    ).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 1,
+      errors: [],
+    });
     expect(
       db.prepare('SELECT icon_url FROM feeds WHERE id = ?').get(imported.id),
     ).toEqual({ icon_url: 'https://paused-meta.example/icon.png' });
@@ -654,7 +618,13 @@ describe('parseOpml', () => {
     const externalUpdate = importOpml(
       `<outline text="NewCat"><outline text="External Publisher Name" xmlUrl="${feedUrl}"/></outline>`,
     );
-    expect(externalUpdate).toEqual({ imported: 1, errors: [] });
+    expect(externalUpdate).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+    });
     expect(
       db
         .prepare(
@@ -689,10 +659,19 @@ describe('parseOpml', () => {
 
     // 2. Identical no-op re-import skips UPDATE and returns imported: 0 without changing updated_at.
     const exportedSnapshot = exportOpml();
+    const totalFeedsBeforeNoop = Number(
+      db.prepare('SELECT COUNT(*) FROM feeds').pluck().get(),
+    );
     const beforeNoop = db
       .prepare('SELECT updated_at FROM feeds WHERE id = ?')
       .get('reimport-feed-1') as { updated_at: number };
-    expect(importOpml(exportedSnapshot)).toEqual({ imported: 0, errors: [] });
+    expect(importOpml(exportedSnapshot)).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: totalFeedsBeforeNoop,
+      errors: [],
+    });
     const afterNoop = db
       .prepare('SELECT updated_at FROM feeds WHERE id = ?')
       .get('reimport-feed-1') as { updated_at: number };
@@ -703,7 +682,13 @@ describe('parseOpml', () => {
       importOpml(
         `<outline text="NewCat"><outline text="Paused Custom" xmlUrl="${feedUrl}" fmmCustomTitle="true" fmmEnabled="false"/></outline>`,
       ),
-    ).toEqual({ imported: 1, errors: [] });
+    ).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+    });
     expect(
       db
         .prepare(
@@ -723,7 +708,13 @@ describe('parseOpml', () => {
       importOpml(
         `<outline text="Tech"><outline text="Recovered Feed" xmlUrl="${feedUrl}" description="Updated desc" htmlUrl="https://reimport-sync.example/blog" fmmIconUrl="https://reimport-sync.example/new.png" fmmEnabled="true" fmmUseProxy="true" fmmFetchFullText="false" fmmOpenMode="tab" fmmPollIntervalMins="60" fmmCustomTitle="false"/></outline>`,
       ),
-    ).toEqual({ imported: 1, errors: [] });
+    ).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+    });
 
     expect(wakePoller).toHaveBeenCalledTimes(1);
     expect(
@@ -797,7 +788,13 @@ describe('parseOpml', () => {
 </opml>`;
 
     const result = importOpml(duplicateRedditOpml);
-    expect(result).toEqual({ imported: 3, errors: [] });
+    expect(result).toEqual({
+      imported: 3,
+      added: 2,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+    });
 
     const selfhostedRows = db
       .prepare(
@@ -826,12 +823,534 @@ describe('parseOpml', () => {
     ]);
   });
 
+  it('preserves existing category and article_search.category on flat third-party re-import while clearing top-level full FMM backup and explicit empty category', () => {
+    const db = getDb();
+    const now = Date.now();
+    const feedUrl = 'https://flat-preserve.example/rss.xml';
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, custom_title, category, enabled, use_proxy,
+        fetch_full_text, created_at, updated_at
+      ) VALUES (?, ?, ?, 0, ?, 1, 0, 0, ?, ?)`,
+    ).run(
+      'flat-preserve-feed',
+      feedUrl,
+      'Original Title',
+      'Curated Folder',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, categories, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'flat-preserve-art',
+      'flat-preserve-feed',
+      'https://flat-preserve.example/post-1',
+      'Curated Post',
+      'TagOne',
+      now,
+      now,
+      now,
+    );
+
+    // 1. Flat third-party OPML re-import with identical title is a no-op (unchanged) and preserves category
+    expect(
+      importOpml(
+        `<opml version="2.0"><body><outline text="Original Title" type="rss" xmlUrl="${feedUrl}"/></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 1,
+      errors: [],
+    });
+
+    // 2. Flat third-party OPML re-import with updated title updates title but keeps feeds.category and article_search.category intact
+    expect(
+      importOpml(
+        `<opml version="2.0"><body><outline text="Renamed Third-Party Title" type="rss" xmlUrl="${feedUrl}"/></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+    });
+    expect(
+      db
+        .prepare('SELECT title, category FROM feeds WHERE id = ?')
+        .get('flat-preserve-feed'),
+    ).toEqual({
+      title: 'Renamed Third-Party Title',
+      category: 'Curated Folder',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT feed_title, category FROM article_search WHERE article_id = ?',
+        )
+        .get('flat-preserve-art'),
+    ).toEqual({
+      feed_title: 'Renamed Third-Party Title',
+      category: 'Curated Folder TagOne',
+    });
+
+    // 3. Top-level full Feed Me Maybe backup outline clears feeds.category to '' (Unsorted)
+    expect(
+      importOpml(
+        `<opml version="1.0"><body><outline text="Renamed Third-Party Title" type="rss" xmlUrl="${feedUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false"/></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+    });
+    expect(
+      db
+        .prepare('SELECT category FROM feeds WHERE id = ?')
+        .get('flat-preserve-feed'),
+    ).toEqual({ category: '' });
+    expect(
+      db
+        .prepare('SELECT category FROM article_search WHERE article_id = ?')
+        .get('flat-preserve-art'),
+    ).toEqual({ category: 'TagOne' });
+
+    // Restore folder, then verify explicit empty category="" attribute also clears category
+    db.prepare('UPDATE feeds SET category = ? WHERE id = ?').run(
+      'Restored Folder',
+      'flat-preserve-feed',
+    );
+    expect(
+      importOpml(
+        `<opml version="2.0"><body><outline text="Renamed Third-Party Title" xmlUrl="${feedUrl}" category=""/></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+    });
+    expect(
+      db
+        .prepare('SELECT category FROM feeds WHERE id = ?')
+        .get('flat-preserve-feed'),
+    ).toEqual({ category: '' });
+  });
+
+  it('rejects broken XML, RSS/Atom/JSON feeds, HTML pages, and empty OPML files with actionable OpmlValidationError messages', () => {
+    const invalidInputs: Array<[string, RegExp]> = [
+      ['   ', /empty/i],
+      [
+        '<opml><body><outline text="Unclosed" xmlUrl="https://a.example/rss"></body></opml>',
+        /not valid XML/i,
+      ],
+      [
+        '<opml><body><outline text="Broken quote xmlUrl="https://a.example/rss"/></body></opml>',
+        /not valid XML/i,
+      ],
+      [
+        '<opml><body><outline text="Unescaped & ampersand" xmlUrl="https://a.example/rss"/></body></opml>',
+        /not valid XML/i,
+      ],
+      [
+        '<?xml version="1.0"?><rss version="2.0"><channel><title>Single Feed</title></channel></rss>',
+        /single RSS or Atom feed.*Add feed/i,
+      ],
+      [
+        '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atom Feed</title></feed>',
+        /single RSS or Atom feed.*Add feed/i,
+      ],
+      [
+        '{"version":"https://jsonfeed.org/version/1.1","title":"JSON Feed","items":[]}',
+        /single JSON Feed.*Add feed/i,
+      ],
+      [
+        '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Blog</title></head><body>Hello</body></html>',
+        /HTML web page.*opml/i,
+      ],
+      [
+        '<html><body><a href="https://example.com/rss">Subscribe</a></body></html>',
+        /HTML web page.*opml/i,
+      ],
+      [
+        '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>',
+        /not an OPML subscription list/i,
+      ],
+      [
+        '<opml version="2.0"><head><title>Empty</title></head><body></body></opml>',
+        /No feed subscriptions were found/i,
+      ],
+      [
+        '<opml version="2.0"><body><outline text="Empty Folder"/></body></opml>',
+        /No feed subscriptions were found/i,
+      ],
+    ];
+
+    for (const [input, expectedPattern] of invalidInputs) {
+      let caught: unknown;
+      try {
+        importOpml(input);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(OpmlValidationError);
+      expect((caught as Error).message).toMatch(expectedPattern);
+    }
+  });
+
+  it('calls reconcileResumedFeeds when OPML transitions feeds.enabled from 0 to 1, clearing stale jev_score and queueing crawl and refresh work', () => {
+    const db = getDb();
+    const baseNow = Date.now();
+    const pausedTime = baseNow - 60_000;
+    const feedbackTime = baseNow - 10_000;
+    const resumeFeedUrl = 'https://resume-opml.example/feed.xml';
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, created_at, updated_at
+      ) VALUES (?, ?, ?, 0, 1, ?, ?)`,
+    ).run(
+      'resume-opml-feed',
+      resumeFeedUrl,
+      'Paused Crawled Feed',
+      pausedTime,
+      pausedTime,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, read, saved,
+        jev_score, jev_processed_at, combined_score, heuristic_score,
+        fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 82, ?, 78, 60, ?, ?, ?)`,
+    ).run(
+      'resume-opml-article',
+      'resume-opml-feed',
+      'https://resume-opml.example/post-1',
+      'Missed Post While Paused',
+      'Short teaser summary',
+      '<p>Short teaser summary</p>',
+      pausedTime,
+      pausedTime,
+      pausedTime,
+      pausedTime,
+    );
+
+    // Record user ranking feedback newer than jev_processed_at so jev_score is stale
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'feedback-anchor-article',
+      'resume-opml-feed',
+      'https://resume-opml.example/anchor',
+      'Anchor',
+      pausedTime,
+      pausedTime,
+      pausedTime,
+    );
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, 'thumbs_up', ?, '{}')`,
+    ).run('resume-opml-feedback-1', 'feedback-anchor-article', feedbackTime);
+
+    const result = importOpml(
+      `<opml version="1.0"><body><outline text="Paused Crawled Feed" type="rss" xmlUrl="${resumeFeedUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/></body></opml>`,
+    );
+    expect(result).toEqual({
+      imported: 1,
+      added: 0,
+      updated: 1,
+      unchanged: 0,
+      errors: [],
+    });
+
+    const refreshedArticle = db
+      .prepare(
+        'SELECT jev_score, jev_processed_at, combined_score FROM articles WHERE id = ?',
+      )
+      .get('resume-opml-article') as {
+      jev_score: number | null;
+      jev_processed_at: number | null;
+      combined_score: number | null;
+    };
+    expect(refreshedArticle.jev_score).toBeNull();
+    expect(refreshedArticle.jev_processed_at).toBeNull();
+
+    const queuedRefresh = db
+      .prepare(
+        'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+      )
+      .get('resume-opml-article');
+    expect(queuedRefresh).toEqual({ article_id: 'resume-opml-article' });
+
+    const crawlJobCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'resume-opml-article'",
+      )
+      .pluck()
+      .get();
+    expect(crawlJobCount).toBe(1);
+
+    const fetchJobCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'resume-opml-feed' AND json_extract(payload, '$.force') = 1",
+      )
+      .pluck()
+      .get();
+    expect(fetchJobCount).toBe(1);
+  });
+
+  it('preserves fetched publisher titles on pre-fetch fallback URL re-imports, inherits folder over empty nested category="", and skips resume reconciliation if re-disabled in the same OPML', () => {
+    const db = getDb();
+    const now = Date.now();
+    const fallbackFeedUrl = 'https://fallback-title.example/feed.xml';
+
+    // 1. New non-custom-title feed whose outline text is just its URL stores empty title so first fetch populates publisher title
+    expect(
+      importOpml(
+        `<opml version="1.0"><body><outline text="Tech"><outline text="${fallbackFeedUrl}" xmlUrl="${fallbackFeedUrl}" category="" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false"/></outline></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 0,
+      errors: [],
+    });
+
+    const inserted = db
+      .prepare(
+        'SELECT id, title, custom_title, category FROM feeds WHERE url = ?',
+      )
+      .get(fallbackFeedUrl) as {
+      id: string;
+      title: string;
+      custom_title: number;
+      category: string;
+    };
+    expect(inserted).toEqual({
+      id: expect.any(String),
+      title: '',
+      custom_title: 0,
+      category: 'Tech',
+    });
+
+    // Simulate ingester populating real publisher title and indexing an article
+    db.prepare('UPDATE feeds SET title = ? WHERE id = ?').run(
+      'Fetched Security Journal',
+      inserted.id,
+    );
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'fallback-title-article',
+      inserted.id,
+      'https://fallback-title.example/post-1',
+      'Kernel Advisory',
+      now,
+      now,
+      now,
+    );
+
+    // 2. Re-importing pre-fetch FMM backup (text === xmlUrl, fmmCustomTitle="false") preserves Fetched Security Journal
+    expect(
+      importOpml(
+        `<opml version="1.0"><body><outline text="Tech"><outline text="${fallbackFeedUrl}" type="rss" xmlUrl="${fallbackFeedUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false"/></outline></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 1,
+      errors: [],
+    });
+
+    // 3. Re-importing flat external OPML with URL fallback text also preserves Fetched Security Journal
+    expect(
+      importOpml(
+        `<opml version="2.0"><body><outline text="https://FALLBACK-TITLE.EXAMPLE:443/feed.xml" xmlUrl="${fallbackFeedUrl}"/></body></opml>`,
+      ),
+    ).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 1,
+      errors: [],
+    });
+
+    expect(
+      db
+        .prepare('SELECT title, category FROM feeds WHERE id = ?')
+        .get(inserted.id),
+    ).toEqual({
+      title: 'Fetched Security Journal',
+      category: 'Tech',
+    });
+    expect(
+      db
+        .prepare('SELECT feed_title FROM article_search WHERE article_id = ?')
+        .get('fallback-title-article'),
+    ).toEqual({
+      feed_title: 'Fetched Security Journal',
+    });
+
+    // 4. Duplicate outlines in one OPML that enable then re-disable a paused feed do not leave queued resume work
+    const flipUrl = 'https://flip-resume.example/rss.xml';
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, created_at, updated_at
+      ) VALUES (?, ?, ?, 0, 1, ?, ?)`,
+    ).run('flip-resume-feed', flipUrl, 'Flip Feed', now - 30_000, now - 30_000);
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'Teaser', '<p>Teaser</p>', ?, ?, ?)`,
+    ).run(
+      'flip-resume-article',
+      'flip-resume-feed',
+      'https://flip-resume.example/p1',
+      'Flip Post',
+      now - 30_000,
+      now - 30_000,
+      now - 30_000,
+    );
+
+    const flipSummary = importOpmlDetailed(
+      `<opml version="1.0"><body>
+        <outline text="Flip Feed" xmlUrl="${flipUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/>
+        <outline text="Flip Feed" xmlUrl="${flipUrl}" fmmEnabled="false" fmmUseProxy="false" fmmFetchFullText="true" fmmCustomTitle="false"/>
+      </body></opml>`,
+    );
+    expect(flipSummary.updatedFeeds).toEqual([
+      {
+        id: 'flip-resume-feed',
+        enabled: false,
+        title: 'Flip Feed',
+        openMode: null,
+      },
+    ]);
+    const flipCrawlCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'flip-resume-article'",
+      )
+      .pluck()
+      .get();
+    expect(flipCrawlCount).toBe(0);
+  });
+
+  it('imports Basic Auth xmlUrl credentials and FreshRSS user-agent/cookie attributes encrypted, while exporting only fmmUserAgent and omitting all secrets', async () => {
+    const { revealFeedSecret } = await import('./feed-auth');
+    const db = getDb();
+    const memberCreds = ['member%40site.test', 's3cr3t%3Apass'].join(':');
+    const ssrfCreds = ['admin', 'leak-me-not'].join(':');
+
+    const freshRssOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0" xmlns:frss="https://freshrss.org/opml">
+  <body>
+    <outline
+      text="Private Members Feed"
+      type="rss"
+      xmlUrl="https://${memberCreds}@private-opml.example/feed.xml"
+      frss:CURLOPT_USERAGENT="FreshRSS-Compat/1.2"
+      frss:CURLOPT_COOKIE="sid=cookie-secret-123; paid=1"
+    />
+    <outline
+      text="Private SSRF Attempt"
+      type="rss"
+      xmlUrl="http://${ssrfCreds}@127.0.0.1/internal.xml"
+    />
+  </body>
+</opml>`;
+
+    const importRes = importOpml(freshRssOpml);
+    expect(importRes).toMatchObject({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 0,
+    });
+    expect(importRes.errors).toHaveLength(1);
+    expect(importRes.errors[0]).not.toContain('leak-me-not');
+    expect(importRes.errors[0]).not.toContain('admin');
+
+    const stored = db
+      .prepare(
+        'SELECT url, auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE url = ?',
+      )
+      .get('https://private-opml.example/feed.xml') as {
+      url: string;
+      auth_username: string;
+      auth_password: string;
+      cookie_header: string;
+      user_agent: string;
+    };
+
+    expect(stored.url).toBe('https://private-opml.example/feed.xml');
+    expect(stored.auth_username).toBe('member@site.test');
+    expect(stored.auth_password.startsWith('v1:')).toBe(true);
+    expect(stored.auth_password).not.toContain('s3cr3t:pass');
+    expect(revealFeedSecret(stored.auth_password)).toBe('s3cr3t:pass');
+    expect(stored.cookie_header.startsWith('v1:')).toBe(true);
+    expect(stored.cookie_header).not.toContain('cookie-secret-123');
+    expect(revealFeedSecret(stored.cookie_header)).toBe(
+      'sid=cookie-secret-123; paid=1',
+    );
+    expect(stored.user_agent).toBe('FreshRSS-Compat/1.2');
+
+    // Export writes non-secret fmmUserAgent and omits all usernames, passwords, and cookies
+    const exported = exportOpml();
+    expect(exported).toContain(
+      'xmlUrl="https://private-opml.example/feed.xml"',
+    );
+    expect(exported).toContain('fmmUserAgent="FreshRSS-Compat/1.2"');
+    expect(exported).not.toContain('member@site.test');
+    expect(exported).not.toContain('member%40site.test');
+    expect(exported).not.toContain('s3cr3t');
+    expect(exported).not.toContain('cookie-secret-123');
+    expect(exported).not.toContain('CURLOPT_COOKIE');
+    expect(exported).not.toContain('v1:');
+
+    // Re-importing exported OPML preserves fmmUserAgent without secrets
+    db.prepare('DELETE FROM feeds WHERE url = ?').run(
+      'https://private-opml.example/feed.xml',
+    );
+    expect(importOpml(exported).errors).toEqual([]);
+    expect(
+      db
+        .prepare(
+          'SELECT auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE url = ?',
+        )
+        .get('https://private-opml.example/feed.xml'),
+    ).toEqual({
+      auth_username: '',
+      auth_password: '',
+      cookie_header: '',
+      user_agent: 'FreshRSS-Compat/1.2',
+    });
+  });
+
   it('never leaks usernames, passwords, cookies, ciphertexts, or legacy URL credentials in GET /api/opml/export responses', async () => {
     const { GET: exportOpmlGet } =
       await import('../../routes/api/opml/export/+server');
     const { protectFeedSecret } = await import('./feed-auth');
     const db = getDb();
     const now = Date.now();
+    const legacyUrlCreds = ['legacy-user', 'legacy-pass'].join(':');
+    const siteUrlCreds = ['site-user', 'site-pass'].join(':');
     const redditUrlCreds = ['reddit-user', 'reddit-pass'].join(':');
     const titleUrlCreds = ['title-user', 'title-pass'].join(':');
 
@@ -846,9 +1365,9 @@ describe('parseOpml', () => {
         (?, ?, ?, ?, ?, 'reddit', ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       'opml-secret-rss',
-      'https://legacy-user:legacy-pass@vault.example.com/feed.xml',
+      `https://${legacyUrlCreds}@vault.example.com/feed.xml`,
       'Vault Dispatch',
-      'https://site-user:site-pass@vault.example.com/home',
+      `https://${siteUrlCreds}@vault.example.com/home`,
       'Private',
       'explicit-vault-user',
       protectFeedSecret('explicit-vault-password'),
@@ -928,6 +1447,7 @@ describe('parseOpml', () => {
   it('redacts URL-shaped outline titles on import and parses remove-selector / Miniflux rewrite rules', () => {
     const db = getDb();
     const outlineTitleCreds = ['outline-user', 'outline-pass'].join(':');
+    const customTitleCreds = ['custom-user', 'custom-pass'].join(':');
     const opml = `<?xml version="1.0" encoding="UTF-8"?>
 <opml version="2.0">
   <body>
@@ -937,11 +1457,16 @@ describe('parseOpml', () => {
       fmmRemoveSelector=".promo, .newsletter"
       rewrite_rules='add_dynamic_image|remove(".ad-banner, .paywall")|remove(.related-links)'
     />
+    <outline
+      text="https://${customTitleCreds}@imported.example.com/custom.xml"
+      xmlUrl="https://${customTitleCreds}@imported.example.com/custom.xml"
+      fmmCustomTitle="true"
+    />
   </body>
 </opml>`;
 
     const parsed = parseOpml(opml);
-    expect(parsed).toHaveLength(1);
+    expect(parsed).toHaveLength(2);
     expect(parsed[0]).toMatchObject({
       fmmRemoveSelector: '.promo, .newsletter',
       rewriteRules:
@@ -958,23 +1483,149 @@ describe('parseOpml', () => {
     ).toBe('');
 
     const res = importOpml(opml);
-    expect(res).toEqual({ imported: 1, errors: [] });
+    expect(res).toEqual({
+      imported: 2,
+      added: 2,
+      updated: 0,
+      unchanged: 0,
+      errors: [],
+    });
 
-    const row = db
+    const fallbackRow = db
       .prepare('SELECT url, title, auth_username FROM feeds WHERE url = ?')
-      .get('https://imported.example.com/feed.xml') as {
-      url: string;
-      title: string;
-      auth_username: string;
-    };
-    expect(row).toEqual({
+      .get('https://imported.example.com/feed.xml');
+    expect(fallbackRow).toEqual({
       url: 'https://imported.example.com/feed.xml',
-      title: 'https://imported.example.com/feed.xml',
+      title: '',
       auth_username: 'outline-user',
     });
 
+    const customRow = db
+      .prepare('SELECT url, title, auth_username FROM feeds WHERE url = ?')
+      .get('https://imported.example.com/custom.xml');
+    expect(customRow).toEqual({
+      url: 'https://imported.example.com/custom.xml',
+      title: 'https://imported.example.com/custom.xml',
+      auth_username: 'custom-user',
+    });
+
     const reExported = exportOpml();
+    expect(reExported).toContain(
+      'text="https://imported.example.com/feed.xml"',
+    );
+    expect(reExported).toContain(
+      'text="https://imported.example.com/custom.xml"',
+    );
     expect(reExported).not.toContain('outline-user');
     expect(reExported).not.toContain('outline-pass');
+    expect(reExported).not.toContain('custom-user');
+    expect(reExported).not.toContain('custom-pass');
+  });
+
+  it('coordinates OPML rewrite_rules / fmmRemoveSelector parsing (#162) and encrypts/redacts embedded credentials and FreshRSS auth attributes (#172)', async () => {
+    const { revealFeedSecret } = await import('./feed-auth');
+    const readerCreds = ['reader', 'leak-me-not'].join(':');
+    const adminCreds = ['admin', 'top-secret-pass'].join(':');
+    const opmlWithRulesAndAuth = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0" xmlns:frss="https://freshrss.org/opml">
+  <body>
+    <outline
+      text="Miniflux Cleaned Feed"
+      xmlUrl="https://miniflux-rules.example/rss"
+      fmmRemoveSelector=".promo-banner"
+      rewrite_rules='add_image_title|remove(".ads, #sidebar")|remove(".newsletter-box")'
+      fmmUserAgent="FeedMeMaybeBot/1.0"
+    />
+    <outline
+      text="FreshRSS Cookie Feed"
+      xmlUrl="https://freshrss-auth.example/feed.xml"
+      frss:CURLOPT_USERAGENT="FreshRSS/1.24"
+      frss:CURLOPT_COOKIE="session=super-secret-cookie; theme=dark"
+    />
+    <outline
+      text="Embedded Credential Public Feed"
+      xmlUrl="https://${readerCreds}@example.com/private-rss.xml"
+    />
+    <outline
+      text="Embedded Credential Private Feed"
+      xmlUrl="http://${adminCreds}@127.0.0.1/internal.xml"
+    />
+  </body>
+</opml>`;
+
+    const parsed = parseOpml(opmlWithRulesAndAuth);
+    expect(parsed[0]).toMatchObject({
+      text: 'Miniflux Cleaned Feed',
+      fmmRemoveSelector: '.promo-banner',
+      rewriteRules:
+        'add_image_title|remove(".ads, #sidebar")|remove(".newsletter-box")',
+      fmmUserAgent: 'FeedMeMaybeBot/1.0',
+    });
+    expect(parsed[1]).toMatchObject({
+      text: 'FreshRSS Cookie Feed',
+      frssUserAgent: 'FreshRSS/1.24',
+      frssCookie: 'session=super-secret-cookie; theme=dark',
+    });
+
+    expect(parseMinifluxRemoveSelector(parsed[0].rewriteRules)).toBe(
+      '.ads, #sidebar, .newsletter-box',
+    );
+    expect(
+      parseMinifluxRemoveSelector('replace("remove(\\"not-a-rule\\")"|"safe")'),
+    ).toBe('');
+    expect(parseMinifluxRemoveSelector('remove("div[")')).toBe('');
+
+    expect(
+      redactUrlCredentials(`https://${readerCreds}@example.com/feed.xml`),
+    ).toBe('https://example.com/feed.xml');
+
+    const detailed = importOpmlDetailed(opmlWithRulesAndAuth);
+    expect(detailed.added).toBe(3);
+    expect(detailed.errors).toHaveLength(1);
+    expect(detailed.errors[0]).toMatch(
+      /^Error importing http:\/\/127\.0\.0\.1\/internal\.xml:/,
+    );
+
+    const serializedPayload = JSON.stringify(detailed);
+    expect(serializedPayload).not.toContain('leak-me-not');
+    expect(serializedPayload).not.toContain('top-secret-pass');
+    expect(serializedPayload).not.toContain('super-secret-cookie');
+
+    const db = getDb();
+    const publicCredRow = db
+      .prepare('SELECT auth_username, auth_password FROM feeds WHERE url = ?')
+      .get('https://example.com/private-rss.xml') as {
+      auth_username: string;
+      auth_password: string;
+    };
+    expect(publicCredRow.auth_username).toBe('reader');
+    expect(publicCredRow.auth_password.startsWith('v1:')).toBe(true);
+    expect(revealFeedSecret(publicCredRow.auth_password)).toBe('leak-me-not');
+
+    // Verify defense-in-depth redaction on exportOpml() if a legacy row contains embedded URL credentials
+    const now = Date.now();
+    const legacySecret = ['legacy-user', 'do-not-export'].join(':');
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, site_url, category, source_type, source_metadata, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'Private', 'rss', '{}', ?, ?)`,
+    ).run(
+      'legacy-cred-feed',
+      `https://${legacySecret}@legacy-export.example/rss.xml`,
+      `https://${legacySecret}@legacy-export.example/rss.xml`,
+      `https://${legacySecret}@legacy-export.example/home`,
+      now,
+      now,
+    );
+    const exported = exportOpml();
+    expect(exported).toContain(
+      'xmlUrl="https://legacy-export.example/rss.xml"',
+    );
+    expect(exported).toContain('text="https://legacy-export.example/rss.xml"');
+    expect(exported).toContain('htmlUrl="https://legacy-export.example/home"');
+    expect(exported).not.toContain('do-not-export');
+    expect(exported).not.toContain('legacy-user');
+    expect(exported).not.toContain('leak-me-not');
+    expect(exported).not.toContain('super-secret-cookie');
   });
 });

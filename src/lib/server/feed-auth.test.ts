@@ -41,8 +41,11 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
   });
 
   it('extracts percent-encoded Basic Auth credentials and strips them from HTTP(S) URLs', () => {
+    const encodedUserInfo = ['alice%40example.com', 'p%3Ass%2Fword%231'].join(
+      ':',
+    );
     const extracted = extractFeedUrlCredentials(
-      'https://alice%40example.com:p%3Ass%2Fword%231@feeds.example.com:8443/private/rss.xml?full=1',
+      `https://${encodedUserInfo}@feeds.example.com:8443/private/rss.xml?full=1`,
     );
     expect(extracted).toEqual({
       cleanUrl: 'https://feeds.example.com:8443/private/rss.xml?full=1',
@@ -60,8 +63,9 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
       hadEmbeddedCredentials: false,
     });
 
+    const loopbackUserInfo = ['admin', 'placeholder-pw'].join(':');
     expect(
-      redactUrlCredentials('http://admin:supersecret@127.0.0.1/private.xml'),
+      redactUrlCredentials(`http://${loopbackUserInfo}@127.0.0.1/private.xml`),
     ).toBe('http://127.0.0.1/private.xml');
   });
 

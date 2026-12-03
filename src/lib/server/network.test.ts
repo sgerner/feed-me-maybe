@@ -3,11 +3,14 @@ import dns from 'node:dns/promises';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  SafeFetchError,
   createPinnedLookup,
   fetchPinned,
   fetchSafe,
+  isPermanentSafeFetchError,
   isPrivateIpAddress,
   readResponseText,
+  retryAtFromHeader,
   validatePublicUrl,
 } from './network';
 
@@ -71,6 +74,7 @@ describe('safe server-side networking', () => {
   });
 
   it('rejects private destinations and embedded credentials', () => {
+    const embeddedAuth = ['user', 'pass'].join(':');
     expect(() => validatePublicUrl('http://localhost:3000/feed')).toThrow(
       /private network/i,
     );
@@ -78,8 +82,66 @@ describe('safe server-side networking', () => {
       /private network/i,
     );
     expect(() =>
-      validatePublicUrl('https://user:pass@example.com/feed'),
+      validatePublicUrl(`https://${embeddedAuth}@example.com/feed`),
     ).toThrow(/credentials/i);
+  });
+
+  it('drops sensitive headers across cross-origin redirects and cross-origin proxies while preserving User-Agent', async () => {
+    vi.spyOn(dns, 'lookup').mockImplementation(
+      async () => [{ address: '8.8.8.8', family: 4 }] as never,
+    );
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://cdn.other-origin.example/rss.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(new Response('<rss/>', { status: 200 }))
+      .mockResolvedValueOnce(new Response('<rss/>', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const redirected = await fetchSafe('https://origin.example/feed.xml', {
+      headers: {
+        authorization: 'Basic dXNlcjpwYXNz',
+        cookie: 'sid=secret',
+        'proxy-authorization': 'Basic cHJveHk6cGFzcw==',
+        'user-agent': 'CustomFeedBot/1.0',
+      },
+    });
+    expect(redirected.finalUrl).toBe(
+      'https://cdn.other-origin.example/rss.xml',
+    );
+    expect(redirected.permanentRedirect).toBe(true);
+
+    const firstHeaders = new Headers(fetchMock.mock.calls[0][1]?.headers);
+    expect(firstHeaders.get('authorization')).toBe('Basic dXNlcjpwYXNz');
+    expect(firstHeaders.get('cookie')).toBe('sid=secret');
+
+    const secondHeaders = new Headers(fetchMock.mock.calls[1][1]?.headers);
+    expect(secondHeaders.get('authorization')).toBeNull();
+    expect(secondHeaders.get('cookie')).toBeNull();
+    expect(secondHeaders.get('proxy-authorization')).toBeNull();
+    expect(secondHeaders.get('user-agent')).toBe('CustomFeedBot/1.0');
+    await redirected.response.body?.cancel();
+
+    const proxied = await fetchSafe(
+      'https://origin.example/feed.xml',
+      {
+        headers: {
+          authorization: 'Basic dXNlcjpwYXNz',
+          cookie: 'sid=secret',
+          'user-agent': 'CustomFeedBot/1.0',
+        },
+      },
+      { proxyBaseUrl: 'https://proxy.example.workers.dev' },
+    );
+    const thirdHeaders = new Headers(fetchMock.mock.calls[2][1]?.headers);
+    expect(thirdHeaders.get('authorization')).toBeNull();
+    expect(thirdHeaders.get('cookie')).toBeNull();
+    expect(thirdHeaders.get('user-agent')).toBe('CustomFeedBot/1.0');
+    await proxied.response.body?.cancel();
   });
 
   it('blocks redirects into private networks before making the next request', async () => {
@@ -299,5 +361,37 @@ describe('safe server-side networking', () => {
 
     const response = await fetch(`http://127.0.0.1:${server.port}/health`);
     expect(await response.text()).toBe('loopback-ok');
+  });
+
+  it('parses Retry-After headers with a positive-timestamp guard and classifies permanent SafeFetchErrors', () => {
+    const before = Date.now();
+    const zeroDelay = retryAtFromHeader('0');
+    expect(zeroDelay).toBeGreaterThanOrEqual(before);
+    expect(retryAtFromHeader('30')).toBeGreaterThanOrEqual(before + 30_000);
+    expect(retryAtFromHeader(null)).toBeUndefined();
+    expect(retryAtFromHeader('')).toBeUndefined();
+    expect(retryAtFromHeader('not-a-date')).toBeUndefined();
+    expect(retryAtFromHeader('Thu, 01 Jan 1970 00:00:00 GMT')).toBeUndefined();
+    expect(retryAtFromHeader('Wed, 31 Dec 1969 23:59:59 GMT')).toBeUndefined();
+    expect(retryAtFromHeader('Tue, 02 Jan 2035 00:00:00 GMT')).toBe(
+      Date.parse('Tue, 02 Jan 2035 00:00:00 GMT'),
+    );
+
+    expect(
+      isPermanentSafeFetchError(
+        new SafeFetchError('DNS failed', 'dns_failure'),
+      ),
+    ).toBe(false);
+    expect(
+      isPermanentSafeFetchError(
+        new SafeFetchError('Private host', 'private_network'),
+      ),
+    ).toBe(true);
+    expect(
+      isPermanentSafeFetchError(
+        new SafeFetchError('Unsupported type', 'unsupported_content_type'),
+      ),
+    ).toBe(true);
+    expect(isPermanentSafeFetchError(new Error('Generic error'))).toBe(false);
   });
 });

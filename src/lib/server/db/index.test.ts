@@ -212,6 +212,7 @@ describe('Database initialization', () => {
     expect(db.pragma('table_info(articles)')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'external_url' }),
+        expect.objectContaining({ name: 'comments_url' }),
       ]),
     );
     expect(db.pragma('table_info(feeds)')).toEqual(
@@ -311,7 +312,7 @@ describe('Database initialization', () => {
         .pluck()
         .all();
       expect(versions).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 172,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 172,
       ]);
       const articleIndexes = db
         .prepare(
@@ -322,6 +323,13 @@ describe('Database initialization', () => {
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const jobIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
+        )
+        .pluck()
+        .all();
+      expect(jobIndexes).toContain('idx_jobs_article_lookup');
       initializeDatabase();
       expect(
         db
@@ -330,15 +338,11 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual(versions);
 
-      // Verify Migration 172 applies cleanly when peer PR migrations (14..18, 162, 222) already exist
+      // Verify Migration 172 applies cleanly when peer PR migrations (16..18, 162, 222) already exist
       db.prepare('DELETE FROM schema_migrations WHERE version = 172').run();
       db.prepare(
-        'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (14, ?, ?), (15, ?, ?), (16, ?, ?), (17, ?, ?), (18, ?, ?), (162, ?, ?), (222, ?, ?)',
+        'INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (16, ?, ?), (17, ?, ?), (18, ?, ?), (162, ?, ?), (222, ?, ?)',
       ).run(
-        'peer_migration_14',
-        now,
-        'peer_migration_15',
-        now,
         'peer_migration_16',
         now,
         'peer_migration_17',
@@ -361,7 +365,7 @@ describe('Database initialization', () => {
         222,
       ]);
       db.prepare(
-        'DELETE FROM schema_migrations WHERE version IN (14, 15, 16, 17, 18, 162, 222)',
+        'DELETE FROM schema_migrations WHERE version IN (16, 17, 18, 162, 222)',
       ).run();
 
       // Live DB stays in WAL mode with header bytes 2, 2.
@@ -594,8 +598,7 @@ describe('Database initialization', () => {
   });
 
   it('upgrades a released v13 schema database to migration v172 while preserving feeds, articles, and encrypted secret round-trips', async () => {
-    const { closeDb, getDb, registerDbFunctions } = await import('./index');
-    const { initializeDatabase } = await import('./migrate');
+    const { closeDb, registerDbFunctions } = await import('./index');
     const { protectFeedSecret, redactFeedSecrets, revealFeedSecret } =
       await import('../feed-auth');
 
@@ -604,7 +607,7 @@ describe('Database initialization', () => {
     const previousDbUrl = process.env.DATABASE_URL;
     const now = Date.now();
 
-    // Build a genuine released-schema (v13) SQLite database with all v1..v13 tables, indexes, and FTS5 triggers, minus v172 auth columns
+    // Build a genuine released-schema (v13) SQLite database with all v1..v13 tables, indexes, and FTS5 triggers, minus v14+ changes
     try {
       closeDb();
       process.env.DATABASE_URL = v13DbPath;
@@ -619,6 +622,8 @@ describe('Database initialization', () => {
     try {
       registerDbFunctions(seedDb);
       seedDb.exec(`
+        DROP INDEX IF EXISTS idx_jobs_article_lookup;
+        ALTER TABLE articles DROP COLUMN comments_url;
         ALTER TABLE feeds DROP COLUMN auth_username;
         ALTER TABLE feeds DROP COLUMN auth_password;
         ALTER TABLE feeds DROP COLUMN cookie_header;
@@ -689,7 +694,7 @@ describe('Database initialization', () => {
           .prepare('SELECT version FROM schema_migrations ORDER BY version')
           .pluck()
           .all(),
-      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 172]);
+      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 172]);
 
       const upgradedFeed = upgradedDb
         .prepare(
@@ -764,5 +769,46 @@ describe('Database initialization', () => {
       initializeDatabase();
       rmSync(upgradeDir, { recursive: true, force: true });
     }
+  });
+
+  it('backfills comments_url for existing Reddit /comments/ rows during migration 15', () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'v15-backfill-feed',
+      'https://www.reddit.com/r/rust/.rss',
+      'r/rust',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, comments_url, title, fetched_at, created_at, updated_at)
+       VALUES
+         ('v15-reddit-post', 'v15-backfill-feed', 'https://www.reddit.com/r/rust/comments/abc123/story/', '', 'Reddit Story', ?, ?, ?),
+         ('v15-regular-post', 'v15-backfill-feed', 'https://example.com/blog/post', '', 'Regular Post', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // Simulate re-running migration 15 after upgrade from v14
+    db.prepare('DELETE FROM schema_migrations WHERE version = 15').run();
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          "SELECT id, comments_url FROM articles WHERE id IN ('v15-reddit-post', 'v15-regular-post') ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: 'v15-reddit-post',
+        comments_url: 'https://www.reddit.com/r/rust/comments/abc123/story/',
+      },
+      {
+        id: 'v15-regular-post',
+        comments_url: '',
+      },
+    ]);
   });
 });

@@ -10,6 +10,7 @@ import {
 } from '#lib/server/feed-auth.ts';
 import {
   discoverAndValidateFeedSource,
+  normalizeFeedInputUrl,
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
 import {
@@ -50,7 +51,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
 
-  const extractedUrl = extractFeedUrlCredentials(requestedUrl.trim());
+  const extractedUrl = extractFeedUrlCredentials(
+    normalizeFeedInputUrl(requestedUrl),
+  );
   let url: string;
   try {
     url = normalizeFeedUrl(validatePublicUrl(extractedUrl.cleanUrl).href);

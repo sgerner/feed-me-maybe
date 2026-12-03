@@ -12,6 +12,8 @@ export const MAX_FEED_RESPONSE_BYTES = 5 * 1024 * 1024;
 export const MAX_HTML_RESPONSE_BYTES = 10 * 1024 * 1024;
 export const MAX_JSON_RESPONSE_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_MAX_REDIRECTS = 4;
+export const BROWSER_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 const HTTP_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const PERMANENT_REDIRECT_STATUSES = new Set([301, 308]);
@@ -34,6 +36,18 @@ export class SafeFetchError extends Error {
     this.code = code;
     this.name = 'SafeFetchError';
   }
+}
+
+export function isPermanentSafeFetchError(err: unknown): err is SafeFetchError {
+  return err instanceof SafeFetchError && err.code !== 'dns_failure';
+}
+
+export function retryAtFromHeader(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const time = /^\d+$/.test(value)
+    ? Date.now() + Number(value) * 1000
+    : Date.parse(value);
+  return Number.isSafeInteger(time) && time > 0 ? time : undefined;
 }
 
 const PRIVATE_IP_BLOCKLIST = new net.BlockList();
@@ -384,6 +398,14 @@ export type SafeFetchOptions = {
   allowedContentTypes?: readonly string[];
 };
 
+function stripSensitiveOutboundHeaders(init: RequestInit): RequestInit {
+  const headers = new Headers(init.headers);
+  headers.delete('authorization');
+  headers.delete('cookie');
+  headers.delete('proxy-authorization');
+  return { ...init, headers };
+}
+
 export async function fetchSafe(
   targetUrl: string,
   init: RequestInit = {},
@@ -395,10 +417,14 @@ export async function fetchSafe(
 }> {
   const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   let target = await resolvePublicNetworkUrl(targetUrl);
-  const proxy = options.proxyBaseUrl
-    ? validatePublicUrl(options.proxyBaseUrl).href
+  const proxyUrl = options.proxyBaseUrl
+    ? validatePublicUrl(options.proxyBaseUrl)
     : undefined;
-  let requestInit = init;
+  const proxy = proxyUrl?.href;
+  let requestInit =
+    proxyUrl && proxyUrl.origin !== target.url.origin && init.headers
+      ? stripSensitiveOutboundHeaders(init)
+      : init;
   let allPermanentRedirects = true;
 
   for (let redirectCount = 0; ; redirectCount += 1) {
@@ -432,11 +458,7 @@ export async function fetchSafe(
         new URL(location, target.url),
       );
       if (target.url.origin !== nextTarget.url.origin) {
-        const headers = new Headers(requestInit.headers);
-        headers.delete('authorization');
-        headers.delete('cookie');
-        headers.delete('proxy-authorization');
-        requestInit = { ...requestInit, headers };
+        requestInit = stripSensitiveOutboundHeaders(requestInit);
       }
       target = nextTarget;
       continue;
