@@ -445,10 +445,37 @@ describe('settings API mutations', () => {
     expect(loaded.preferences[1]?.id).toBe('stale-p2');
     expect(loaded.preferences[1]!.strength).toBeLessThan(0.2);
 
+    const executedSqls: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'all' || prop === 'get') {
+            return (...args: unknown[]) => {
+              executedSqls.push(sql);
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
     applySettingsMutation('delete_pref_del-p1', 'true');
     expect(
-      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('auto-hide-1'),
-    ).toEqual({ hidden: 0 });
+      executedSqls.some((sql) =>
+        sql.includes('WITH recovered(id, heuristic_score, combined_score)'),
+      ),
+    ).toBe(false);
+    expect(
+      db
+        .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+        .get('auto-hide-1'),
+    ).toEqual({ hidden: 0, heuristic_score: 50 });
     expect(
       db
         .prepare('SELECT hidden FROM articles WHERE id = ?')
@@ -468,10 +495,19 @@ describe('settings API mutations', () => {
       now + 1,
       '{"auto":true,"reason":"preference_model"}',
     );
+    executedSqls.length = 0;
     applySettingsMutation('reset_training', 'true');
+    prepareSpy.mockRestore();
     expect(
-      db.prepare('SELECT hidden FROM articles WHERE id = ?').get('auto-hide-1'),
-    ).toEqual({ hidden: 0 });
+      executedSqls.some((sql) =>
+        sql.includes('WITH recovered(id, heuristic_score, combined_score)'),
+      ),
+    ).toBe(false);
+    expect(
+      db
+        .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+        .get('auto-hide-1'),
+    ).toEqual({ hidden: 0, heuristic_score: 50 });
     expect(
       db
         .prepare('SELECT hidden FROM articles WHERE id = ?')
@@ -1855,5 +1891,532 @@ describe('settings API mutations', () => {
         .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
         .get('sp-archive-hidden'),
     ).toEqual({ heuristic_score: 50 });
+    expect(calculateHeuristicScore('sp-archive-hidden')).toBe(50);
+
+    // Subsequent profile mutations keep pre-reset visibility markers neutral (50) while new manual hides apply -10 (40)
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, hidden, hidden_at, fetched_at, created_at, updated_at)
+       VALUES ('sp-post-reset-hidden', 'single-pass-feed', 'https://example.com/sp-post-hide', 'Post Reset Hide', 'Summary', 1, ?, ?, ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('ui-sp-post-hide', 'sp-post-reset-hidden', 'hide', now + 10, '{}');
+    db.prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
+       VALUES ('pref-post-reset-tmp', 'topic:transient', 'topic', 'negative', 0.5, 0.5, 2, ?, '', ?)`,
+    ).run(now + 10, now + 10);
+    applySettingsMutation('delete_pref_pref-post-reset-tmp', 'true');
+
+    expect(
+      db
+        .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+        .get('sp-archive-hidden'),
+    ).toEqual({
+      heuristic_score: calculateHeuristicScore('sp-archive-hidden'),
+    });
+    expect(calculateHeuristicScore('sp-archive-hidden')).toBe(50);
+    expect(
+      db
+        .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+        .get('sp-post-reset-hidden'),
+    ).toEqual({
+      heuristic_score: calculateHeuristicScore('sp-post-reset-hidden'),
+    });
+    expect(calculateHeuristicScore('sp-post-reset-hidden')).toBe(40);
+  });
+
+  it('maintains per-article score parity, deduplicates auto-hide recovery writes, and purges stale refresh queues while preserving in-flight jobs', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { calculateHeuristicScore } =
+      await import('#lib/server/preferences.ts');
+    const { refreshCombinedScore } = await import('#lib/server/scoring.ts');
+    const { getRankingFeedbackRevision, RANKING_REFRESH_RATE_LIMIT_MS } =
+      await import('#lib/server/ranking-freshness.ts');
+    const db = getDb();
+    db.exec(`
+      DELETE FROM ranking_refresh_queue;
+      DELETE FROM article_ai_metadata;
+      DELETE FROM user_interactions;
+      DELETE FROM jobs;
+      DELETE FROM articles;
+      DELETE FROM feeds;
+      DELETE FROM user_preference_memory;
+    `);
+
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ranking_provider', 'jev', ?)
+       ON CONFLICT(key) DO UPDATE SET value = 'jev', updated_at = excluded.updated_at`,
+    ).run(now);
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES
+         ('parity-enabled-feed', 'https://example.com/parity-enabled.xml', 'Parity Enabled', 1, ?, ?),
+         ('parity-paused-feed', 'https://example.com/parity-paused.xml', 'Parity Paused', 0, ?, ?)`,
+    ).run(now, now, now, now);
+
+    const lastRefreshed = now - 2_000;
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, categories, read, saved, hidden, thumbs_up, thumbs_down, rejected, cleared_at,
+          jev_score, heuristic_score, combined_score, ranking_refreshed_at, fetched_at, created_at, updated_at)
+       VALUES
+         ('p-recent-ready', 'parity-enabled-feed', 'https://example.com/p-recent-ready', 'Systems programming deep dive', '["Systems","Obits"]', 1, 0, 0, 1, 0, 0, NULL, 0.91, 50, 88, ?, ?, ?, ?),
+         ('p-recent-pending', 'parity-enabled-feed', 'https://example.com/p-recent-pending', 'Systems memory safety', '["Systems"]', 0, 0, 0, 0, 0, 0, NULL, 0.77, 50, 74, NULL, ?, ?, ?),
+         ('p-recovered-auto', 'parity-enabled-feed', 'https://example.com/p-recovered-auto', 'Systems obituary roundup', '["Systems","Obits"]', 0, 0, 1, 0, 0, 0, NULL, 0.65, 30, 62, NULL, ?, ?, ?),
+         ('p-old-saved', 'parity-enabled-feed', 'https://example.com/p-old-saved', 'Saved systems reference', '["Systems"]', 1, 1, 0, 0, 0, 0, NULL, 0.84, 50, 81, NULL, ?, ?, ?),
+         ('p-manual-hidden', 'parity-enabled-feed', 'https://example.com/p-manual-hidden', 'Manually hidden item', '["Systems"]', 0, 0, 1, 0, 0, 0, NULL, 0.72, 40, 68, NULL, ?, ?, ?),
+         ('p-recent-rejected', 'parity-enabled-feed', 'https://example.com/p-recent-rejected', 'Rejected item', '["Obits"]', 0, 0, 0, 0, 1, 1, NULL, 0.25, 30, 35, NULL, ?, ?, ?),
+         ('p-recent-cleared', 'parity-enabled-feed', 'https://example.com/p-recent-cleared', 'Cleared item', '["Systems"]', 0, 0, 0, 0, 0, 0, ?, 0.61, 50, 65, NULL, ?, ?, ?),
+         ('p-paused-recent', 'parity-paused-feed', 'https://example.com/p-paused-recent', 'Paused feed item', '["Systems"]', 0, 0, 0, 0, 0, 0, NULL, 0.8, 50, 76, NULL, ?, ?, ?),
+         ('p-archive-clamped', 'parity-enabled-feed', 'https://example.com/p-archive-clamped', 'Archived clamped metadata', '[]', 0, 0, 0, 1, 0, 0, NULL, 0.95, 75, 92, NULL, ?, ?, ?)`,
+    ).run(
+      lastRefreshed,
+      now - 1_000,
+      now,
+      now,
+      now - 2_000,
+      now,
+      now,
+      now - 3_000,
+      now,
+      now,
+      now - 95 * dayMs,
+      now,
+      now,
+      now - 4_000,
+      now,
+      now,
+      now - 5_000,
+      now,
+      now,
+      now,
+      now - 6_000,
+      now,
+      now,
+      now - 7_000,
+      now,
+      now,
+      now - 100 * dayMs,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+         (id, article_id, topics, ai_relevance_score, quality_score, novelty_score, analysis_status, created_at)
+       VALUES
+         ('m-recent-ready', 'p-recent-ready', '["systems"]', 0.85, 0.75, 0.65, 'ready', ?),
+         ('m-recent-pending', 'p-recent-pending', '["systems"]', 0.9, 0.8, 0.7, 'pending', ?),
+         ('m-recovered-auto', 'p-recovered-auto', '["systems"]', 0.7, 0.6, 0.5, 'ready', ?),
+         ('m-old-saved', 'p-old-saved', '["systems"]', 0.8, 0.9, 0.6, 'ready', ?),
+         ('m-manual-hidden', 'p-manual-hidden', '[]', 0.5, 0.5, 0.5, 'ready', ?),
+         ('m-archive-clamped', 'p-archive-clamped', '[]', 1.5, 1.2, -0.4, 'ready', ?)`,
+    ).run(now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES
+         ('ui-auto-hide', 'p-recovered-auto', 'hide', ?, '{"auto":true,"reason":"preference_model"}'),
+         ('ui-manual-hide', 'p-manual-hidden', 'hide', ?, '{}')`,
+    ).run(now, now);
+
+    db.prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
+       VALUES
+         ('pref-pos-systems', 'topic:systems', 'topic', 'positive', 0.85, 0.85, 5, ?, '', ?),
+         ('pref-neg-systems', 'topic:systems', 'topic', 'negative', 0.25, 0.25, 1, ?, '', ?),
+         ('pref-neg-obits', 'topic:obits', 'topic', 'negative', 1.0, 1.5, 5, ?, '', ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const seedStaleQueuesAndJobs = () => {
+      db.prepare('DELETE FROM ranking_refresh_queue').run();
+      db.prepare('DELETE FROM jobs').run();
+      db.prepare(
+        `INSERT INTO ranking_refresh_queue
+           (article_id, requested_revision, heuristic_revision, not_before, created_at)
+         VALUES
+           ('p-manual-hidden', 0, 0, ?, ?),
+           ('p-paused-recent', 0, 0, ?, ?),
+           ('p-recent-cleared', 0, 0, ?, ?),
+           ('p-archive-clamped', 0, 0, ?, ?)`,
+      ).run(
+        now - 5_000,
+        now - 5_000,
+        now - 5_000,
+        now - 5_000,
+        now - 5_000,
+        now - 5_000,
+        now - 5_000,
+        now - 5_000,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, payload, status, scheduled_at, started_at, created_at)
+         VALUES
+           ('job-jev-queued', 'jev_process', '{"articleId":"p-archive-clamped"}', 'queued', ?, NULL, ?),
+           ('job-jev-failed', 'jev_process', '{"articleId":"p-paused-recent"}', 'failed', ?, NULL, ?),
+           ('job-jev-inflight', 'jev_process', '{"articleId":"p-recent-ready"}', 'processing', ?, ?, ?),
+           ('job-crawl-queued', 'article_crawl', '{"articleId":"p-recent-pending"}', 'queued', ?, NULL, ?)`,
+      ).run(now, now, now, now, now, now, now, now, now);
+    };
+
+    const assertCombinedParityAll = () => {
+      const ids = db
+        .prepare('SELECT id FROM articles ORDER BY id ASC')
+        .pluck()
+        .all() as string[];
+      for (const id of ids) {
+        const before = db
+          .prepare(
+            'SELECT jev_score, combined_score FROM articles WHERE id = ?',
+          )
+          .get(id) as {
+          jev_score: number | null;
+          combined_score: number | null;
+        };
+        expect(before.jev_score).toBeNull();
+        const recomputed = refreshCombinedScore(id, db);
+        expect(before.combined_score).toBe(recomputed);
+      }
+    };
+
+    // 1. Provider switch: purges stale queues/jobs, preserves processing & non-jev jobs,
+    //    bypasses rate-limit cooldown, and matches refreshCombinedScore across all rows.
+    seedStaleQueuesAndJobs();
+    const switchRes = applySettingsMutation('ranking_provider', 'subq');
+    expect(switchRes).toMatchObject({
+      success: true,
+      changed: true,
+      provider: 'subq',
+    });
+    assertCombinedParityAll();
+
+    const postSwitchJobs = db
+      .prepare('SELECT id, status FROM jobs ORDER BY id ASC')
+      .all() as Array<{ id: string; status: string }>;
+    expect(postSwitchJobs).toEqual([
+      { id: 'job-crawl-queued', status: 'queued' },
+      { id: 'job-jev-inflight', status: 'processing' },
+    ]);
+
+    const postSwitchQueue = db
+      .prepare(
+        'SELECT article_id, requested_revision, heuristic_revision, not_before FROM ranking_refresh_queue ORDER BY article_id ASC',
+      )
+      .all() as Array<{
+      article_id: string;
+      requested_revision: number;
+      heuristic_revision: number | null;
+      not_before: number;
+    }>;
+    expect(postSwitchQueue.map((r) => r.article_id)).toEqual([
+      'p-recent-pending',
+      'p-recent-ready',
+    ]);
+    expect(
+      postSwitchQueue.find((r) => r.article_id === 'p-recent-ready')!
+        .not_before,
+    ).toBeLessThan(lastRefreshed + RANKING_REFRESH_RATE_LIMIT_MS);
+
+    // 2. delete_pref_*: recovers p-recovered-auto without WITH recovered(...) score writes,
+    //    purges stale queues/jobs, queues recovered item at new revision respecting rate limit,
+    //    and matches per-article calculateHeuristicScore + refreshCombinedScore.
+    seedStaleQueuesAndJobs();
+    db.exec(`
+      CREATE TEMP TABLE _parity_writes (article_id TEXT PRIMARY KEY, writes INTEGER NOT NULL);
+      CREATE TEMP TRIGGER _track_parity_writes AFTER UPDATE OF heuristic_score, combined_score ON main.articles
+      BEGIN
+        INSERT INTO _parity_writes (article_id, writes) VALUES (NEW.id, 1)
+        ON CONFLICT(article_id) DO UPDATE SET writes = writes + 1;
+      END;
+    `);
+    const deleteSqls: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      deleteSqls.push(sql);
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    try {
+      const delRes = applySettingsMutation(
+        'delete_pref_pref-neg-obits',
+        'true',
+      );
+      expect(delRes.success).toBe(true);
+    } finally {
+      spy.mockRestore();
+      db.exec('DROP TRIGGER IF EXISTS temp._track_parity_writes;');
+    }
+
+    expect(
+      deleteSqls.some((sql) =>
+        sql.includes('WITH recovered(id, heuristic_score, combined_score)'),
+      ),
+    ).toBe(false);
+
+    const writeCounts = new Map(
+      (
+        db
+          .prepare('SELECT article_id, writes FROM _parity_writes')
+          .all() as Array<{ article_id: string; writes: number }>
+      ).map((row) => [row.article_id, row.writes]),
+    );
+    db.exec('DROP TABLE IF EXISTS temp._parity_writes;');
+    expect(writeCounts.get('p-recovered-auto')).toBe(1);
+    expect(writeCounts.get('p-recent-ready')).toBe(1);
+    expect(writeCounts.get('p-old-saved')).toBe(1);
+    expect(writeCounts.get('p-manual-hidden')).toBe(1);
+
+    const revAfterDelete = getRankingFeedbackRevision();
+    const postDeleteQueue = db
+      .prepare(
+        'SELECT article_id, requested_revision, heuristic_revision, not_before FROM ranking_refresh_queue ORDER BY article_id ASC',
+      )
+      .all() as Array<{
+      article_id: string;
+      requested_revision: number;
+      heuristic_revision: number | null;
+      not_before: number;
+    }>;
+    expect(postDeleteQueue.map((r) => r.article_id)).toEqual([
+      'p-recent-pending',
+      'p-recent-ready',
+      'p-recovered-auto',
+    ]);
+    expect(
+      postDeleteQueue.every(
+        (r) =>
+          r.requested_revision === revAfterDelete &&
+          r.heuristic_revision === revAfterDelete,
+      ),
+    ).toBe(true);
+    expect(
+      postDeleteQueue.find((r) => r.article_id === 'p-recent-ready')!
+        .not_before,
+    ).toBeGreaterThanOrEqual(lastRefreshed + RANKING_REFRESH_RATE_LIMIT_MS);
+
+    for (const id of [
+      'p-recent-ready',
+      'p-recent-pending',
+      'p-recovered-auto',
+      'p-old-saved',
+      'p-manual-hidden',
+    ]) {
+      const actual = db
+        .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+        .get(id) as { heuristic_score: number };
+      const expected =
+        id === 'p-manual-hidden' ? 40 : calculateHeuristicScore(id, { db });
+      expect(actual.heuristic_score).toBe(expected);
+    }
+    assertCombinedParityAll();
+
+    // 3. reset_training: purges stale queues/jobs, preserves processing & non-jev jobs,
+    //    and matches per-article calculateHeuristicScore + refreshCombinedScore everywhere.
+    seedStaleQueuesAndJobs();
+    const resetRes = applySettingsMutation('reset_training', 'true');
+    expect(resetRes.success).toBe(true);
+    const revAfterReset = getRankingFeedbackRevision();
+    expect(revAfterReset).toBe(revAfterDelete + 1);
+
+    const allIds = db
+      .prepare('SELECT id FROM articles ORDER BY id ASC')
+      .pluck()
+      .all() as string[];
+    for (const id of allIds) {
+      const actual = db
+        .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+        .get(id) as { heuristic_score: number };
+      expect(actual.heuristic_score).toBe(calculateHeuristicScore(id, { db }));
+    }
+    assertCombinedParityAll();
+
+    const postResetQueue = db
+      .prepare(
+        'SELECT article_id, requested_revision, heuristic_revision FROM ranking_refresh_queue ORDER BY article_id ASC',
+      )
+      .all() as Array<{
+      article_id: string;
+      requested_revision: number;
+      heuristic_revision: number | null;
+    }>;
+    expect(postResetQueue).toEqual([
+      {
+        article_id: 'p-recent-pending',
+        requested_revision: revAfterReset,
+        heuristic_revision: revAfterReset,
+      },
+      {
+        article_id: 'p-recent-ready',
+        requested_revision: revAfterReset,
+        heuristic_revision: revAfterReset,
+      },
+      {
+        article_id: 'p-recovered-auto',
+        requested_revision: revAfterReset,
+        heuristic_revision: revAfterReset,
+      },
+    ]);
+    expect(
+      db.prepare('SELECT id, status FROM jobs ORDER BY id ASC').all(),
+    ).toEqual([
+      { id: 'job-crawl-queued', status: 'queued' },
+      { id: 'job-jev-inflight', status: 'processing' },
+    ]);
+  });
+
+  it('prunes stale cleared, hidden, rejected, and paused-feed entries during flushRankingRefreshQueue', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { flushRankingRefreshQueue } =
+      await import('#lib/server/ranking-freshness.ts');
+    const db = getDb();
+    const now = Date.now();
+    const prevJevKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-key';
+
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ranking_provider', 'jev', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(now);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'stale-q-active-feed',
+      'https://example.com/stale-q-active.xml',
+      'Stale Queue Active',
+      1,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'stale-q-paused-feed',
+      'https://example.com/stale-q-paused.xml',
+      'Stale Queue Paused',
+      0,
+      now,
+      now,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, hidden, rejected, thumbs_down, cleared_at, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertArt.run(
+      'sq-cleared',
+      'stale-q-active-feed',
+      'https://example.com/sq-cleared',
+      'Cleared Queued',
+      0,
+      0,
+      0,
+      now,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'sq-hidden',
+      'stale-q-active-feed',
+      'https://example.com/sq-hidden',
+      'Hidden Queued',
+      1,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'sq-rejected',
+      'stale-q-active-feed',
+      'https://example.com/sq-rejected',
+      'Rejected Queued',
+      0,
+      1,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'sq-paused',
+      'stale-q-paused-feed',
+      'https://example.com/sq-paused',
+      'Paused Queued',
+      0,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'sq-live',
+      'stale-q-active-feed',
+      'https://example.com/sq-live',
+      'Live Queued',
+      0,
+      0,
+      0,
+      null,
+      now,
+      now,
+      now,
+    );
+
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    db.prepare("DELETE FROM jobs WHERE type = 'jev_process'").run();
+
+    const insertQueue = db.prepare(
+      `INSERT INTO ranking_refresh_queue
+         (article_id, requested_revision, heuristic_revision, not_before, created_at)
+       VALUES (?, 99, NULL, ?, ?)`,
+    );
+    for (const id of [
+      'sq-cleared',
+      'sq-hidden',
+      'sq-rejected',
+      'sq-paused',
+      'sq-live',
+    ]) {
+      insertQueue.run(id, now - 1000, now - 1000);
+    }
+
+    try {
+      const flushed = await flushRankingRefreshQueue(now, 10);
+      expect(flushed).toBe(1);
+      expect(
+        db
+          .prepare(
+            'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id',
+          )
+          .all(),
+      ).toEqual([]);
+      expect(
+        db
+          .prepare(
+            "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'jev_process'",
+          )
+          .all(),
+      ).toEqual([{ article_id: 'sq-live' }]);
+    } finally {
+      if (prevJevKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = prevJevKey;
+      db.prepare("DELETE FROM jobs WHERE type = 'jev_process'").run();
+    }
   });
 });

@@ -290,6 +290,8 @@ export function applySettingsMutation(
       ).run(now);
       db.prepare('DELETE FROM user_preference_memory').run();
       const reconciled = reconcileAutoHiddenArticlesWithDetails({
+        now,
+        db,
         skipHeuristicUpdate: true,
       });
 

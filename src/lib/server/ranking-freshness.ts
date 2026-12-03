@@ -693,6 +693,7 @@ export async function flushRankingRefreshQueue(
          JOIN feeds f ON f.id = a.feed_id
          WHERE a.id = ?
            AND f.enabled = 1
+           AND a.cleared_at IS NULL
            AND COALESCE(a.hidden, 0) = 0
            AND COALESCE(a.rejected, 0) = 0
            AND COALESCE(a.thumbs_down, 0) = 0`,
@@ -1046,6 +1047,10 @@ export function refreshRankingAfterGlobalProfileMutation(
                      AND (ui.interaction_type != 'hide' OR COALESCE(json_extract(
                        CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
                        '$.auto'
+                     ), 0) = 0)
+                     AND (ui.interaction_type != 'hide' OR COALESCE(json_extract(
+                       CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+                       '$.training_reset_at'
                      ), 0) = 0)
                      AND COALESCE(json_extract(
                        CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,

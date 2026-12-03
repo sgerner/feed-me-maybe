@@ -308,7 +308,12 @@ describe('Database initialization', () => {
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all();
-      expect(versions).toEqual(Array.from({ length: 17 }, (_, i) => i + 1));
+      const expectedVersions = [
+        ...Array.from({ length: 16 }, (_, i) => i + 1),
+        20,
+        21,
+      ];
+      expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
         expect.arrayContaining([expect.objectContaining({ name: 'boosted' })]),
       );
@@ -320,7 +325,23 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_recovery_uncleared_order');
+      expect(articleIndexes).toContain(
+        'idx_articles_feed_recovery_uncleared_order',
+      );
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const interactionIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'user_interactions'",
+        )
+        .pluck()
+        .all();
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_active',
+      );
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_visibility_manual',
+      );
       const jobIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'",
@@ -335,6 +356,35 @@ describe('Database initialization', () => {
           .pluck()
           .all(),
       ).toEqual(versions);
+
+      // Verify Migration 16 applies cleanly on databases upgrading from v15
+      db.exec(`
+        DELETE FROM schema_migrations WHERE version = 16;
+        DROP INDEX IF EXISTS idx_articles_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_articles_feed_recovery_uncleared_order;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_active;
+        DROP INDEX IF EXISTS idx_user_interactions_visibility_manual;
+      `);
+      initializeDatabase();
+      expect(
+        db
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual(expectedVersions);
+      expect(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_articles_recovery_uncleared_order', 'idx_articles_feed_recovery_uncleared_order', 'idx_user_interactions_visibility_active', 'idx_user_interactions_visibility_manual') ORDER BY name",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([
+        'idx_articles_feed_recovery_uncleared_order',
+        'idx_articles_recovery_uncleared_order',
+        'idx_user_interactions_visibility_active',
+        'idx_user_interactions_visibility_manual',
+      ]);
 
       // Live DB stays in WAL mode with header bytes 2, 2.
       expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
@@ -606,7 +656,7 @@ describe('Database initialization', () => {
     ]);
   });
 
-  it('backfills raw_mass and caps unbounded strength to 1.0 in migration 16', async () => {
+  it('backfills raw_mass and caps unbounded strength to 1.0 in migration 20', async () => {
     const { getDb } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
     const db = getDb();
@@ -639,7 +689,7 @@ describe('Database initialization', () => {
       '',
       now,
     );
-    db.prepare('DELETE FROM schema_migrations WHERE version = 16').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 20').run();
     db.prepare(
       "UPDATE app_settings SET value = 'false' WHERE key = 'ranking_rebuild_pending'",
     ).run();
@@ -669,7 +719,7 @@ describe('Database initialization', () => {
     expect(rebuildPending?.value).toBe('true');
   });
 
-  it('backfills articles.boosted from active boost interactions during migration 17', async () => {
+  it('backfills articles.boosted from active boost interactions during migration 21', async () => {
     const { getDb } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
     const db = getDb();
@@ -677,15 +727,15 @@ describe('Database initialization', () => {
 
     db.prepare(
       'INSERT OR REPLACE INTO feeds (id, url, created_at, updated_at) VALUES (?, ?, ?, ?)',
-    ).run('mig17-feed', 'https://example.com/mig17.xml', now, now);
+    ).run('mig21-feed', 'https://example.com/mig21.xml', now, now);
 
     const insertArticle = db.prepare(
       'INSERT OR REPLACE INTO articles (id, feed_id, url, thumbs_up, thumbs_down, rejected, boosted, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)',
     );
     insertArticle.run(
-      'mig17-active-boost',
-      'mig17-feed',
-      'https://example.com/mig17-1',
+      'mig21-active-boost',
+      'mig21-feed',
+      'https://example.com/mig21-1',
       1,
       0,
       0,
@@ -694,9 +744,9 @@ describe('Database initialization', () => {
       now,
     );
     insertArticle.run(
-      'mig17-undone-boost',
-      'mig17-feed',
-      'https://example.com/mig17-2',
+      'mig21-undone-boost',
+      'mig21-feed',
+      'https://example.com/mig21-2',
       1,
       0,
       0,
@@ -705,9 +755,9 @@ describe('Database initialization', () => {
       now,
     );
     insertArticle.run(
-      'mig17-plain-like',
-      'mig17-feed',
-      'https://example.com/mig17-3',
+      'mig21-plain-like',
+      'mig21-feed',
+      'https://example.com/mig21-3',
       1,
       0,
       0,
@@ -720,46 +770,505 @@ describe('Database initialization', () => {
       'INSERT OR REPLACE INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
     );
     insertInteraction.run(
-      'mig17-i1',
-      'mig17-active-boost',
+      'mig21-i1',
+      'mig21-active-boost',
       'boost',
       now - 1000,
       '{}',
     );
     insertInteraction.run(
-      'mig17-i2',
-      'mig17-undone-boost',
+      'mig21-i2',
+      'mig21-undone-boost',
       'boost',
       now - 1000,
       JSON.stringify({ undone_at: now - 500 }),
     );
     insertInteraction.run(
-      'mig17-i3',
-      'mig17-plain-like',
+      'mig21-i3',
+      'mig21-plain-like',
       'thumbs_up',
       now - 1000,
       '{}',
     );
 
-    db.prepare('DELETE FROM schema_migrations WHERE version = 17').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 21').run();
     initializeDatabase();
 
     expect(
       db
         .prepare(
-          "SELECT id, boosted FROM articles WHERE id LIKE 'mig17-%' ORDER BY id",
+          "SELECT id, boosted FROM articles WHERE id LIKE 'mig21-%' ORDER BY id",
         )
         .all(),
     ).toEqual([
-      { id: 'mig17-active-boost', boosted: 1 },
-      { id: 'mig17-plain-like', boosted: 0 },
-      { id: 'mig17-undone-boost', boosted: 0 },
+      { id: 'mig21-active-boost', boosted: 1 },
+      { id: 'mig21-plain-like', boosted: 0 },
+      { id: 'mig21-undone-boost', boosted: 0 },
     ]);
     expect(
       db
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .pluck()
         .all(),
-    ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
+    ).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 21]);
+  });
+
+  it('upgrades a populated v16 database to v20/v21 while preserving recovery indexes, archive preferences, and unoccupied v17-v19 slots', async () => {
+    const upgradeDir = mkdtempSync(join(tmpdir(), 'feed-db-v16-upgrade-'));
+    const upgradeDbPath = join(upgradeDir, 'populated-v16.db');
+    const prevDbUrl = process.env.DATABASE_URL;
+    const { closeDb, getDb } = await import('./index');
+    const {
+      ensureDatabaseInitialized,
+      initializeDatabase,
+      runPendingRankingRepair,
+    } = await import('./migrate');
+    const now = 1_735_000_000_000;
+
+    try {
+      const legacyDb = new Database(upgradeDbPath);
+      try {
+        legacyDb.exec(`
+          CREATE TABLE schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at INTEGER NOT NULL
+          );
+          CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL DEFAULT 'admin',
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+          );
+          CREATE TABLE app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE feeds (
+            id TEXT PRIMARY KEY,
+            url TEXT NOT NULL UNIQUE,
+            title TEXT DEFAULT '',
+            custom_title INTEGER NOT NULL DEFAULT 0,
+            description TEXT DEFAULT '',
+            site_url TEXT DEFAULT '',
+            category TEXT DEFAULT '',
+            icon_url TEXT DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            error_count INTEGER NOT NULL DEFAULT 0,
+            last_fetch_status TEXT DEFAULT 'never',
+            last_fetch_at INTEGER,
+            last_error TEXT DEFAULT '',
+            etag TEXT,
+            last_modified_header TEXT,
+            poll_interval_mins INTEGER DEFAULT 15,
+            open_mode TEXT,
+            last_changed_at INTEGER,
+            fetch_count_since_change INTEGER DEFAULT 0,
+            source_metadata TEXT DEFAULT '{}',
+            source_type TEXT DEFAULT 'rss',
+            use_proxy INTEGER NOT NULL DEFAULT 0,
+            fetch_full_text INTEGER NOT NULL DEFAULT 0,
+            css_selector TEXT DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE articles (
+            id TEXT PRIMARY KEY,
+            feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+            guid TEXT DEFAULT '',
+            url TEXT NOT NULL,
+            external_url TEXT DEFAULT '',
+            comments_url TEXT DEFAULT '',
+            title TEXT NOT NULL DEFAULT 'Untitled',
+            author TEXT DEFAULT '',
+            summary TEXT DEFAULT '',
+            content TEXT DEFAULT '',
+            image_url TEXT DEFAULT '',
+            categories TEXT DEFAULT '',
+            published_at INTEGER,
+            fetched_at INTEGER NOT NULL,
+            read INTEGER NOT NULL DEFAULT 0,
+            read_at INTEGER,
+            saved INTEGER NOT NULL DEFAULT 0,
+            saved_at INTEGER,
+            hidden INTEGER NOT NULL DEFAULT 0,
+            hidden_at INTEGER,
+            thumbs_up INTEGER NOT NULL DEFAULT 0,
+            thumbs_down INTEGER NOT NULL DEFAULT 0,
+            rejected INTEGER NOT NULL DEFAULT 0,
+            rejected_at INTEGER,
+            state_version INTEGER NOT NULL DEFAULT 0,
+            cleared_at INTEGER,
+            heuristic_score REAL DEFAULT 0,
+            combined_score REAL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE user_interactions (
+            id TEXT PRIMARY KEY,
+            article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+            interaction_type TEXT NOT NULL,
+            timestamp INTEGER NOT NULL,
+            metadata TEXT DEFAULT '{}'
+          );
+          CREATE TABLE user_preference_memory (
+            id TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            type TEXT NOT NULL,
+            polarity TEXT NOT NULL DEFAULT 'positive',
+            strength REAL NOT NULL DEFAULT 0.5,
+            evidence_count INTEGER NOT NULL DEFAULT 1,
+            last_reinforced INTEGER NOT NULL,
+            explanation TEXT DEFAULT '',
+            created_at INTEGER NOT NULL
+          );
+          CREATE TABLE user_preference_memory_archive (
+            original_id TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            type TEXT NOT NULL,
+            polarity TEXT NOT NULL,
+            strength REAL NOT NULL,
+            evidence_count INTEGER NOT NULL,
+            last_reinforced INTEGER NOT NULL,
+            explanation TEXT DEFAULT '',
+            created_at INTEGER NOT NULL,
+            archive_reason TEXT NOT NULL,
+            archived_at INTEGER NOT NULL
+          );
+          CREATE TABLE provider_configs (
+            id TEXT PRIMARY KEY,
+            provider_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            api_key_encrypted TEXT DEFAULT '',
+            api_key_nonce TEXT DEFAULT '',
+            custom_base_url TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+          CREATE INDEX idx_user_interactions_visibility_active
+            ON user_interactions (article_id, timestamp DESC)
+            WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+              AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) = 0;
+          CREATE INDEX idx_user_interactions_visibility_manual
+            ON user_interactions (article_id, timestamp DESC)
+            WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+              AND (
+                interaction_type != 'hide'
+                OR COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
+              )
+              AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) = 0;
+          CREATE INDEX idx_articles_recovery_uncleared_order
+            ON articles (COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+            WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
+          CREATE INDEX idx_articles_feed_recovery_uncleared_order
+            ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC)
+            WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1);
+        `);
+
+        const insertMig = legacyDb.prepare(
+          'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
+        );
+        for (let v = 1; v <= 16; v += 1) {
+          insertMig.run(
+            v,
+            v === 16
+              ? 'recovery_visibility_and_uncleared_indexes'
+              : `legacy_v${v}`,
+            now - (20 - v) * 1000,
+          );
+        }
+
+        legacyDb
+          .prepare(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES ('setup_complete', 'true', ?), ('poll_interval_mins', '30', ?), ('ranking_rebuild_pending', 'false', ?)",
+          )
+          .run(now, now, now);
+
+        legacyDb
+          .prepare(
+            'INSERT INTO feeds (id, url, title, category, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+          )
+          .run(
+            'u-feed',
+            'https://example.com/upgrade.xml',
+            'Upgrade Dispatch',
+            'Systems',
+            now,
+            now,
+          );
+
+        const insertArt = legacyDb.prepare(
+          `INSERT INTO articles (
+             id, feed_id, url, title, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at,
+             heuristic_score, combined_score, fetched_at, created_at, updated_at
+           ) VALUES (?, 'u-feed', ?, ?, ?, ?, ?, ?, ?, ?, 50, 0, ?, ?, ?)`,
+        );
+        insertArt.run(
+          'u-boosted',
+          'https://example.com/u1',
+          'Active Boost Story',
+          0,
+          null,
+          1,
+          0,
+          0,
+          null,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'u-overridden-boost',
+          'https://example.com/u2',
+          'Overridden Boost Story',
+          0,
+          null,
+          0,
+          0,
+          0,
+          null,
+          now,
+          now,
+          now,
+        );
+        insertArt.run(
+          'u-auto-hidden',
+          'https://example.com/u3',
+          'Auto Hidden Recovery Story',
+          1,
+          now - 500,
+          0,
+          0,
+          0,
+          null,
+          now,
+          now,
+          now,
+        );
+
+        const insertUi = legacyDb.prepare(
+          'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+        );
+        insertUi.run('ui-1', 'u-boosted', 'boost', now - 2000, '{}');
+        insertUi.run('ui-2', 'u-overridden-boost', 'boost', now - 2000, '{}');
+        insertUi.run(
+          'ui-3',
+          'u-overridden-boost',
+          'unthumbs_up',
+          now - 1000,
+          '{}',
+        );
+        insertUi.run(
+          'ui-4',
+          'u-auto-hidden',
+          'hide',
+          now - 500,
+          JSON.stringify({ auto: 1, reason: 'preference_model' }),
+        );
+
+        legacyDb
+          .prepare(
+            'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          )
+          .run(
+            'u-pref-live',
+            'topic:distributed-systems',
+            'topic',
+            'positive',
+            3.75,
+            6,
+            now,
+            'High signal',
+            now,
+          );
+        legacyDb
+          .prepare(
+            'INSERT INTO user_preference_memory_archive (original_id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at, archive_reason, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          )
+          .run(
+            'u-pref-archived',
+            'topic:crypto',
+            'topic',
+            'negative',
+            2.2,
+            4,
+            now - 10_000,
+            'Archived signal',
+            now - 20_000,
+            'user_deleted',
+            now - 5_000,
+          );
+        legacyDb
+          .prepare(
+            'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+          )
+          .run(
+            'u-provider-1',
+            'openai',
+            'gpt-5-mini',
+            'enc-ciphertext',
+            'enc-nonce',
+            now,
+            now,
+          );
+      } finally {
+        legacyDb.close();
+      }
+
+      closeDb();
+      process.env.DATABASE_URL = upgradeDbPath;
+
+      initializeDatabase();
+      const upgraded = getDb();
+
+      expect(
+        upgraded
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 21,
+      ]);
+
+      expect(
+        upgraded
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_articles_recovery_uncleared_order', 'idx_articles_feed_recovery_uncleared_order', 'idx_user_interactions_visibility_active', 'idx_user_interactions_visibility_manual') ORDER BY name",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([
+        'idx_articles_feed_recovery_uncleared_order',
+        'idx_articles_recovery_uncleared_order',
+        'idx_user_interactions_visibility_active',
+        'idx_user_interactions_visibility_manual',
+      ]);
+
+      expect(
+        upgraded
+          .prepare(
+            'SELECT strength, raw_mass FROM user_preference_memory WHERE id = ?',
+          )
+          .get('u-pref-live'),
+      ).toEqual({ strength: 1, raw_mass: 3.75 });
+      expect(
+        upgraded
+          .prepare(
+            'SELECT strength, raw_mass, archive_reason FROM user_preference_memory_archive WHERE original_id = ?',
+          )
+          .get('u-pref-archived'),
+      ).toEqual({
+        strength: 1,
+        raw_mass: 2.2,
+        archive_reason: 'user_deleted',
+      });
+      expect(
+        upgraded
+          .prepare(
+            'SELECT provider_id, model_id, api_key_encrypted, enabled FROM provider_configs WHERE id = ?',
+          )
+          .get('u-provider-1'),
+      ).toEqual({
+        provider_id: 'openai',
+        model_id: 'gpt-5-mini',
+        api_key_encrypted: 'enc-ciphertext',
+        enabled: 1,
+      });
+
+      expect(
+        upgraded.prepare('SELECT id, boosted FROM articles ORDER BY id').all(),
+      ).toEqual([
+        { id: 'u-auto-hidden', boosted: 0 },
+        { id: 'u-boosted', boosted: 1 },
+        { id: 'u-overridden-boost', boosted: 0 },
+      ]);
+
+      expect(
+        upgraded
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'poll_interval_mins'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('30');
+      expect(
+        upgraded
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'ranking_rebuild_pending'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('true');
+
+      let repairCalls = 0;
+      expect(
+        runPendingRankingRepair(() => {
+          repairCalls += 1;
+          return 3;
+        }),
+      ).toBe(3);
+      expect(repairCalls).toBe(1);
+      expect(
+        runPendingRankingRepair(() => {
+          repairCalls += 1;
+          return 3;
+        }),
+      ).toBe(0);
+      expect(repairCalls).toBe(1);
+
+      const { getArticleState, listRecoveryArticles } =
+        await import('#lib/server/article-state.ts');
+      expect(getArticleState('u-boosted')).toMatchObject({
+        thumbsUp: true,
+        boosted: true,
+        hidden: false,
+      });
+      expect(getArticleState('u-overridden-boost')).toMatchObject({
+        thumbsUp: false,
+        boosted: false,
+      });
+      const recoveryAfterUpgrade = listRecoveryArticles({
+        reason: 'actionable',
+        limit: 10,
+      });
+      expect(recoveryAfterUpgrade.reasonCounts).toEqual({
+        actionable: 1,
+        all: 1,
+        preference_model: 1,
+        manual_hide: 0,
+        rejected: 0,
+        hide_on_open: 0,
+      });
+      expect(recoveryAfterUpgrade.articles.map((a) => a.id)).toEqual([
+        'u-auto-hidden',
+      ]);
+      expect(recoveryAfterUpgrade.articles[0]?.hideReason).toBe(
+        'preference_model',
+      );
+
+      // Re-running initialization is idempotent.
+      ensureDatabaseInitialized();
+      initializeDatabase();
+      expect(
+        upgraded
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 21,
+      ]);
+    } finally {
+      closeDb();
+      if (prevDbUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = prevDbUrl;
+      }
+      initializeDatabase();
+      testDb.db = getDb();
+      rmSync(upgradeDir, { recursive: true, force: true });
+    }
   });
 });

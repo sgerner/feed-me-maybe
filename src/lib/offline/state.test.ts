@@ -156,7 +156,7 @@ describe('offline article visibility', () => {
           ...openHidden,
           id: 'cleared-hidden',
           cleared_at: 12345,
-          hide_reason: 'cleared',
+          hide_reason: 'hide_on_open',
         },
         'unread',
       ),
@@ -164,7 +164,7 @@ describe('offline article visibility', () => {
       read: false,
       hidden: true,
       cleared_at: 12345,
-      hide_reason: 'cleared',
+      hide_reason: 'hide_on_open',
     });
   });
 
@@ -205,6 +205,52 @@ describe('offline article visibility', () => {
       hidden: true,
       thumbs_up: true,
       thumbs_down: false,
+    });
+  });
+
+  it('preserves preference_model and hide_on_open reasons across non-visibility mutations and updates on explicit hide/reject/restore', () => {
+    const autoHidden = {
+      id: 'pref-1',
+      url: 'https://example.com/pref',
+      title: 'Auto-hidden story',
+      read: false,
+      saved: false,
+      hidden: true,
+      thumbs_up: false,
+      thumbs_down: false,
+      hide_reason: 'preference_model' as const,
+    };
+
+    expect(applyMutationToArticle(autoHidden, 'read')).toMatchObject({
+      read: true,
+      hidden: true,
+      hide_reason: 'preference_model',
+    });
+    expect(applyMutationToArticle(autoHidden, 'save')).toMatchObject({
+      saved: true,
+      hidden: true,
+      hide_reason: 'preference_model',
+    });
+
+    const explicitlyHidden = applyMutationToArticle(autoHidden, 'hide');
+    expect(explicitlyHidden).toMatchObject({
+      hidden: true,
+      hide_reason: 'manual_hide',
+    });
+
+    const rejected = applyMutationToArticle(autoHidden, 'thumbs_down');
+    expect(rejected).toMatchObject({
+      hidden: true,
+      thumbs_down: true,
+      rejected: true,
+      hide_reason: 'rejected',
+    });
+
+    expect(applyMutationToArticle(rejected, 'restore')).toMatchObject({
+      hidden: false,
+      thumbs_down: false,
+      rejected: false,
+      hide_reason: null,
     });
   });
 });
