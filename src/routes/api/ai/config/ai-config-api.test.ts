@@ -927,4 +927,290 @@ describe('AI configuration API', () => {
       decryptProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
     ).toEqual({ apiKey: 'sk-rotated-during-outage' });
   });
+
+  it('prevents stale worker completions or errors from overwriting new provider config while keeping loopback opt-in scoped to AI requests', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { validatePublicUrl, SafeFetchError } =
+      await import('#lib/server/network.ts');
+    const { decryptProviderCredentials } =
+      await import('#lib/server/ai/credentials.ts');
+    const { enqueueAiProcess, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // General network SSRF helper still rejects loopback HTTP; loopback opt-in in AI config save does not weaken validatePublicUrl or fetchSafe.
+    expect(() => validatePublicUrl('http://127.0.0.1:11434/v1')).toThrow(
+      SafeFetchError,
+    );
+
+    // 1. Configure initial OpenRouter provider with a custom gateway URL.
+    const initialSave = await post({
+      providerId: 'openrouter',
+      modelId: 'openrouter/auto',
+      config: { OPENROUTER_API_KEY: 'sk-old-openrouter' },
+      customBaseUrl: 'https://openrouter-gateway.example/v1',
+    });
+    expect(initialSave.status).toBe(200);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('coord-feed', 'https://example.com/coord', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'stale-ok-article',
+      'coord-feed',
+      'guid-stale-ok',
+      'https://example.com/coord/1',
+      'Coordination Story One',
+      'Detailed article summary with enough text for background AI enrichment.',
+      '<p>Detailed article content with enough text for background AI enrichment.</p>',
+      now,
+      now,
+      now,
+    );
+    const job1 = enqueueAiProcess('stale-ok-article', { feedId: 'coord-feed' });
+    expect(job1).not.toBeNull();
+
+    // Mid-flight during Provider A's 200 OK call, user switches to DeepSeek.
+    const fetchCalls: Array<{ url: string; auth: string | null }> = [];
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        fetchCalls.push({ url, auth: headers.get('authorization') });
+
+        if (fetchCalls.length === 1) {
+          const switched = await post({
+            providerId: 'deepseek',
+            modelId: 'deepseek-chat',
+            config: { DEEPSEEK_API_KEY: 'sk-new-deepseek' },
+          });
+          expect(switched.status).toBe(200);
+
+          return Response.json({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: 'Stale OpenRouter summary that must be discarded',
+                    topics: ['stale'],
+                    entities: [],
+                    contentType: 'news',
+                    relevanceScore: 0.2,
+                    noveltyScore: 0.2,
+                    qualityScore: 0.2,
+                    likelyUserInterest: 'low',
+                    signals: [],
+                    explanation: 'Stale result',
+                  }),
+                },
+              },
+            ],
+          });
+        }
+
+        if (fetchCalls.length === 2) {
+          return Response.json({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: 'Fresh DeepSeek summary',
+                    topics: ['fresh'],
+                    entities: ['DeepSeek'],
+                    contentType: 'analysis',
+                    relevanceScore: 0.85,
+                    noveltyScore: 0.75,
+                    qualityScore: 0.9,
+                    likelyUserInterest: 'high',
+                    signals: ['technical_depth'],
+                    explanation: 'Enriched by DeepSeek',
+                  }),
+                },
+              },
+            ],
+          });
+        }
+
+        if (fetchCalls.length === 3) {
+          const switchedAgain = await post({
+            providerId: 'generic-provider',
+            modelId: 'generic-model',
+            config: { apiKey: 'sk-final-generic' },
+          });
+          expect(switchedAgain.status).toBe(200);
+          return new Response(
+            JSON.stringify({ error: { message: 'Rate limit exceeded' } }),
+            { status: 429, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        return Response.json({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: 'Final Generic Provider summary',
+                  topics: ['verified'],
+                  entities: [],
+                  contentType: 'news',
+                  relevanceScore: 0.8,
+                  noveltyScore: 0.7,
+                  qualityScore: 0.8,
+                  likelyUserInterest: 'high',
+                  signals: [],
+                  explanation: 'Enriched by Generic Provider',
+                }),
+              },
+            },
+          ],
+        });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Tick 1: Stale 200 OK from OpenRouter is discarded; DeepSeek config stays intact; job is requeued.
+    await runDueJobs({ maxJobs: 1 });
+    expect(fetchCalls[0]).toEqual({
+      url: 'https://openrouter-gateway.example/v1/chat/completions',
+      auth: 'Bearer sk-old-openrouter',
+    });
+
+    const activeAfterStaleOk = db
+      .prepare(
+        'SELECT provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce FROM provider_configs',
+      )
+      .all() as Array<{
+      provider_id: string;
+      model_id: string;
+      custom_base_url: string | null;
+      api_key_encrypted: string;
+      api_key_nonce: string;
+    }>;
+    expect(activeAfterStaleOk).toHaveLength(1);
+    expect(activeAfterStaleOk[0]).toMatchObject({
+      provider_id: 'deepseek',
+      model_id: 'deepseek-chat',
+      custom_base_url: null,
+    });
+    expect(
+      decryptProviderCredentials(
+        activeAfterStaleOk[0].api_key_encrypted,
+        activeAfterStaleOk[0].api_key_nonce,
+      ),
+    ).toEqual({ DEEPSEEK_API_KEY: 'sk-new-deepseek' });
+
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('stale-ok-article'),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare('SELECT status, attempts FROM jobs WHERE id = ?')
+        .get(job1!.id),
+    ).toEqual({ status: 'queued', attempts: 0 });
+
+    // Tick 2: Requeued job runs against DeepSeek and persists fresh metadata.
+    await runDueJobs({ maxJobs: 1 });
+    expect(fetchCalls[1]).toEqual({
+      url: 'https://8.8.8.8/v1/chat/completions',
+      auth: 'Bearer sk-new-deepseek',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('stale-ok-article'),
+    ).toEqual({
+      summary: 'Fresh DeepSeek summary',
+      analysis_status: 'ready',
+    });
+
+    // 2. Enqueue a second article; mid-flight 429 from DeepSeek is superseded by saving Generic Provider.
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'stale-err-article',
+      'coord-feed',
+      'guid-stale-err',
+      'https://example.com/coord/2',
+      'Coordination Story Two',
+      'Another article with sufficient text to run through the enrichment worker.',
+      '<p>Another article with sufficient text to run through the enrichment worker.</p>',
+      now,
+      now,
+      now,
+    );
+    const job2 = enqueueAiProcess('stale-err-article', {
+      feedId: 'coord-feed',
+    });
+    expect(job2).not.toBeNull();
+
+    // Tick 3: Stale 429 from DeepSeek cannot set cooldown, mark failed, or overwrite Generic Provider config.
+    await runDueJobs({ maxJobs: 1 });
+    expect(fetchCalls[2]).toEqual({
+      url: 'https://8.8.8.8/v1/chat/completions',
+      auth: 'Bearer sk-new-deepseek',
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        )
+        .get(),
+    ).toBeUndefined();
+    const activeAfterStaleErr = db
+      .prepare(
+        'SELECT provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce FROM provider_configs',
+      )
+      .all() as Array<{
+      provider_id: string;
+      model_id: string;
+      custom_base_url: string | null;
+      api_key_encrypted: string;
+      api_key_nonce: string;
+    }>;
+    expect(activeAfterStaleErr).toHaveLength(1);
+    expect(activeAfterStaleErr[0]).toMatchObject({
+      provider_id: 'generic-provider',
+      model_id: 'generic-model',
+      custom_base_url: null,
+    });
+    expect(
+      decryptProviderCredentials(
+        activeAfterStaleErr[0].api_key_encrypted,
+        activeAfterStaleErr[0].api_key_nonce,
+      ),
+    ).toEqual({ apiKey: 'sk-final-generic' });
+    expect(
+      db
+        .prepare('SELECT status, attempts FROM jobs WHERE id = ?')
+        .get(job2!.id),
+    ).toEqual({ status: 'queued', attempts: 0 });
+
+    // Tick 4: Requeued job succeeds immediately on Generic Provider.
+    await runDueJobs({ maxJobs: 1 });
+    expect(fetchCalls[3]).toEqual({
+      url: 'https://1.0.0.1/v1/chat/completions',
+      auth: 'Bearer sk-final-generic',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('stale-err-article'),
+    ).toEqual({
+      summary: 'Final Generic Provider summary',
+      analysis_status: 'ready',
+    });
+  });
 });

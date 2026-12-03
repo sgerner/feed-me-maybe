@@ -73,5 +73,5 @@ export function advanceAiConfigRevision(
     return getAiConfigRevision(db);
   });
 
-  return tx();
+  return tx.immediate();
 }

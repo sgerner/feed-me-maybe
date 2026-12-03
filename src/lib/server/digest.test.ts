@@ -1,5 +1,6 @@
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -52,6 +53,10 @@ describe('weekly digest', () => {
         "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled', 'ai_config_revision')",
       )
       .run();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   afterAll(() => {
@@ -1782,6 +1787,197 @@ describe('weekly digest', () => {
     } finally {
       dnsSpy.mockRestore();
       fetchSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
+
+  it('renders AI digest with inner triple backticks and <think> draft fences, sets cooldown on HTTP 200 429, and avoids cooldown on refusal', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { extractDigestJson, getWeeklyDigestArticles } =
+      await import('./digest');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    mocks.getProvider.mockImplementation(async (id: string) =>
+      id === 'openrouter'
+        ? ({
+            id: 'openrouter',
+            name: 'OpenRouter',
+            baseUrl: 'https://openrouter.ai/api/v1',
+            requiredEnvVars: ['OPENROUTER_API_KEY'],
+            models: [{ id: 'qwen/qwen3-32b', temperature: true }],
+          } as never)
+        : undefined,
+    );
+
+    try {
+      const complexDigestPayload = [
+        '<think>',
+        'Drafting {scratch} and an early fence:',
+        '```json',
+        '{"headline":"Draft to discard","summary":"Ignore"}',
+        '```',
+        '</think>',
+        'Here is the {briefing} payload:',
+        '```json',
+        JSON.stringify({
+          headline: 'Technical Briefing',
+          summary:
+            'Key snippet:\n```ts\nfunction check() { return { ok: true }; }\n```\nReviewed across sources.',
+          takeaways: [
+            'Use ```bash\nnpm test\n``` to verify balanced `{}` extraction.',
+          ],
+          themes: [
+            {
+              name: 'Compiler Updates',
+              summary: 'Type checking improvements.',
+              articleIds: ['tech-1'],
+            },
+          ],
+          topSignal: [
+            {
+              articleId: 'tech-1',
+              reason: 'Includes ```ts\nconst n = 1;\n``` example.',
+              status: 'new',
+            },
+          ],
+          worthYourTime: [],
+          whatChanged: [],
+          uncertainty: [],
+        }),
+        '```',
+      ].join('\n');
+
+      expect(extractDigestJson(complexDigestPayload)).toMatchObject({
+        headline: 'Technical Briefing',
+      });
+
+      const db = getDb();
+      const now = Date.now();
+      const creds = encrypt(JSON.stringify({ apiKey: 'digest-secret-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'digest-or-cfg',
+        'openrouter',
+        'qwen/qwen3-32b',
+        'https://1.1.1.1/v1',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run('feed-tech', 'https://example.com/tech.xml', 'Tech Feed', now, now);
+      db.prepare(
+        'INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, read, saved, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?, 90, 90, ?, ?, ?)',
+      ).run(
+        'tech-1',
+        'feed-tech',
+        'https://example.com/tech-1',
+        'TypeScript Parser Release',
+        'Details on balanced scanning and code fences.',
+        now - 1000,
+        now - 1000,
+        '["typescript"]',
+        now,
+        now,
+      );
+
+      const chatResponseQueue: Array<Record<string, unknown>> = [
+        {
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: { content: complexDigestPayload },
+            },
+          ],
+        },
+        {
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: { content: null, refusal: 'Refused single digest' },
+            },
+          ],
+        },
+        {
+          error: {
+            code: 429,
+            message: 'Rate limit exceeded for digest-secret-key',
+          },
+        },
+      ];
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url.includes('models.dev')) {
+            return Response.json({
+              openrouter: {
+                name: 'OpenRouter',
+                npm: '@openrouter/ai-sdk-provider',
+                api: 'https://openrouter.ai/api/v1',
+                env: ['OPENROUTER_API_KEY'],
+                models: {
+                  'qwen/qwen3-32b': {
+                    name: 'Qwen3 32B',
+                    reasoning: true,
+                    limit: { context: 32768 },
+                    modalities: { input: ['text'], output: ['text'] },
+                  },
+                },
+              },
+            });
+          }
+          const nextPayload = chatResponseQueue.shift() ?? {};
+          return Response.json(nextPayload);
+        }),
+      );
+
+      const aiResult = await getWeeklyDigestArticles({
+        now,
+        forceRefresh: true,
+      });
+      expect(aiResult.aiGenerated).toBe(true);
+      expect(aiResult.headline).toBe('Technical Briefing');
+      expect(aiResult.summary).toContain('```ts');
+
+      db.prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%'",
+      ).run();
+      const refusalResult = await getWeeklyDigestArticles({
+        now: now + 2_000,
+        forceRefresh: true,
+      });
+      expect(refusalResult.aiGenerated).toBe(false);
+      const cooldownAfterRefusal = db
+        .prepare(
+          "SELECT CAST(value AS INTEGER) AS due FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        )
+        .get() as { due: number } | undefined;
+      expect(cooldownAfterRefusal?.due ?? 0).toBe(0);
+
+      db.prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%'",
+      ).run();
+      const rateLimitFallback = await getWeeklyDigestArticles({
+        now: now + 5_000,
+        forceRefresh: true,
+      });
+      expect(rateLimitFallback.aiGenerated).toBe(false);
+      const cooldownAfter429 = db
+        .prepare(
+          "SELECT CAST(value AS INTEGER) AS due FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        )
+        .get() as { due: number } | undefined;
+      expect(cooldownAfter429?.due ?? 0).toBeGreaterThanOrEqual(
+        now + 5_000 + 60_000,
+      );
+    } finally {
       if (originalSecret === undefined) delete process.env.APP_SECRET;
       else process.env.APP_SECRET = originalSecret;
     }
