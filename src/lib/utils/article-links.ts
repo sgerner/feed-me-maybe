@@ -1,0 +1,128 @@
+import { isRedditUrl } from '#lib/reddit-comments.ts';
+
+export type ArticleLinkRecord = {
+  url: string;
+  external_url?: string | null;
+  comments_url?: string | null;
+};
+
+function safeHttpHref(value: string | null | undefined): string {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  try {
+    const parsed = new URL(value.trim());
+    if (!['http:', 'https:'].includes(parsed.protocol)) return '';
+    if (parsed.username || parsed.password) return '';
+    return parsed.href;
+  } catch {
+    return '';
+  }
+}
+
+function normalizeComparableUrl(value: string): string {
+  const safe = safeHttpHref(value);
+  if (!safe) return '';
+  try {
+    const parsed = new URL(safe);
+    parsed.hash = '';
+    if (parsed.pathname.length > 1) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+    }
+    return parsed.href;
+  } catch {
+    return safe;
+  }
+}
+
+export function isRedditCommentsPermalink(
+  value: string | null | undefined,
+): boolean {
+  const safe = safeHttpHref(value);
+  if (!safe || !isRedditUrl(safe)) return false;
+  try {
+    return new URL(safe).pathname.toLowerCase().includes('/comments/');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves the outbound destination for "open original link" actions (`v`
+ * shortcut, `tab` open mode, embedded iframe/proxy mode, and reader Original
+ * action), preferring `external_url` on link-aggregator items (HN, Lobsters,
+ * Reddit link posts, linkblogs) and falling back to `article.url`.
+ */
+export function resolveArticlePrimaryExternalUrl(
+  article: ArticleLinkRecord,
+): string {
+  return safeHttpHref(article.external_url) || safeHttpHref(article.url);
+}
+
+export const resolveArticlePublisherUrl = resolveArticlePrimaryExternalUrl;
+
+/**
+ * Resolves a distinct discussion thread URL when present (`comments_url`,
+ * `article.url` on link-aggregator items that also carry a distinct
+ * `external_url`, or a Reddit `/comments/` thread URL), returning `''` when
+ * no separate discussion link exists.
+ */
+export function resolveArticleDiscussionUrl(
+  article: ArticleLinkRecord,
+): string {
+  const explicitComments = safeHttpHref(article.comments_url);
+  const entryUrl = safeHttpHref(article.url);
+  const externalUrl = safeHttpHref(article.external_url);
+
+  if (explicitComments) {
+    if (
+      externalUrl &&
+      normalizeComparableUrl(explicitComments) ===
+        normalizeComparableUrl(externalUrl)
+    ) {
+      return '';
+    }
+    return explicitComments;
+  }
+
+  if (
+    externalUrl &&
+    entryUrl &&
+    normalizeComparableUrl(externalUrl) !== normalizeComparableUrl(entryUrl)
+  ) {
+    return entryUrl;
+  }
+
+  if (isRedditCommentsPermalink(entryUrl)) {
+    return entryUrl;
+  }
+
+  return '';
+}
+
+/**
+ * Resolves the canonical Reddit `/comments/` thread URL for inline comment
+ * loading in the reader, checking `comments_url` first and `url` second.
+ */
+export function resolveRedditThreadPermalink(
+  article: ArticleLinkRecord,
+): string {
+  for (const candidate of [article.comments_url, article.url]) {
+    const safe = safeHttpHref(candidate);
+    if (safe && isRedditCommentsPermalink(safe)) {
+      return safe;
+    }
+  }
+  return '';
+}
+
+export const resolveRedditCommentsUrl = resolveRedditThreadPermalink;
+
+/**
+ * Returns the extra pixel height (`48px` for one `.article-menu-item` plus
+ * `gap-1`) needed by the fallback card overflow menu height estimate before a
+ * closed `<details>` menu has laid out its DOM children.
+ */
+export function resolveOverflowMenuDiscussionHeightAllowance(
+  article: ArticleLinkRecord,
+): number {
+  return resolveArticleDiscussionUrl(article) ? 48 : 0;
+}

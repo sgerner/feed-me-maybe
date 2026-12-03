@@ -5,6 +5,7 @@ import {
   ensureHttpsWww,
   isRedditUrl,
   normalizeRedditCommentsUrl,
+  parseRedditCommentsPayload,
   parseRedditCommentsResponse,
 } from './reddit-comments';
 import { formatContent } from './utils/format';
@@ -95,5 +96,164 @@ describe('reddit-comments', () => {
         'https://notreddit.com:8443/r/test/comments/1/a/#x',
       ),
     ).toBe('https://www.reddit.com/r/test/comments/1/a.json');
+  });
+
+  it('fast-paths plain strings without & and decodes decimal, hex, and named entities accurately', () => {
+    const plain =
+      'Plain markdown comment with **bold**, `code`, and no entities.';
+    expect(decodeRedditCommentEntities('')).toBe('');
+
+    const origReplace = String.prototype.replace;
+    let replaceInvocations = 0;
+    String.prototype.replace = function (...args: unknown[]) {
+      replaceInvocations += 1;
+      return origReplace.apply(
+        this,
+        args as unknown as Parameters<typeof origReplace>,
+      );
+    };
+    try {
+      expect(decodeRedditCommentEntities(plain)).toBe(plain);
+      expect(replaceInvocations).toBe(0);
+
+      expect(
+        decodeRedditCommentEntities(
+          'A&#x2F;B &#47; &#65; &#x1F680; &nbsp;&apos;ok&apos; &unknown;',
+        ),
+      ).toBe("A/B / A 🚀  'ok' &unknown;");
+      expect(replaceInvocations).toBe(1);
+    } finally {
+      String.prototype.replace = origReplace;
+    }
+  });
+
+  it('extracts isSubmitter, comment permalinks, nested and top-level more counts, and continueThread placeholders', () => {
+    const payload = [
+      {
+        kind: 'Listing',
+        data: {
+          children: [
+            {
+              kind: 't3',
+              data: {
+                id: 'post1',
+                permalink: '/r/rust/comments/post1/thread_title/',
+              },
+            },
+          ],
+        },
+      },
+      {
+        kind: 'Listing',
+        data: {
+          children: [
+            {
+              kind: 't1',
+              data: {
+                id: 'c_op',
+                author: 'op_user',
+                is_submitter: true,
+                permalink: '/r/rust/comments/post1/thread_title/c_op/',
+                body: 'Author note here.',
+                score: 88,
+                created_utc: 1700000100,
+                replies: {
+                  kind: 'Listing',
+                  data: {
+                    children: [
+                      {
+                        kind: 't1',
+                        data: {
+                          id: 'c_reply',
+                          author: 'reader',
+                          is_submitter: false,
+                          body: 'Deep reply',
+                          score: 12,
+                          created_utc: 1700000200,
+                          replies: {
+                            kind: 'Listing',
+                            data: {
+                              children: [
+                                {
+                                  kind: 'more',
+                                  data: { id: '_', count: 0, children: [] },
+                                },
+                              ],
+                            },
+                          },
+                        },
+                      },
+                      {
+                        kind: 'more',
+                        data: {
+                          id: 'm1',
+                          count: 5,
+                          children: ['a', 'b', 'c', 'd', 'e'],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            {
+              kind: 'more',
+              data: {
+                id: 'm_top',
+                count: 14,
+                children: ['x', 'y'],
+              },
+            },
+          ],
+        },
+      },
+    ];
+
+    const parsed = parseRedditCommentsPayload(payload);
+    expect(parsed.threadUrl).toBe(
+      'https://www.reddit.com/r/rust/comments/post1/thread_title/',
+    );
+    expect(parsed.moreCount).toBe(14);
+    expect(parsed.comments).toHaveLength(1);
+    expect(parsed.comments[0]).toMatchObject({
+      id: 'c_op',
+      author: 'op_user',
+      isSubmitter: true,
+      permalink:
+        'https://www.reddit.com/r/rust/comments/post1/thread_title/c_op/',
+      moreCount: 5,
+    });
+    expect(parsed.comments[0]?.replies[0]).toMatchObject({
+      id: 'c_reply',
+      isSubmitter: false,
+      permalink:
+        'https://www.reddit.com/r/rust/comments/post1/thread_title/c_reply/',
+      continueThread: true,
+    });
+  });
+
+  it('normalizes sort query parameters on Reddit comment JSON URLs', () => {
+    expect(
+      normalizeRedditCommentsUrl(
+        'https://old.reddit.com/r/rust/comments/post1/thread_title/',
+        'top',
+      ),
+    ).toBe(
+      'https://www.reddit.com/r/rust/comments/post1/thread_title.json?sort=top',
+    );
+    expect(
+      normalizeRedditCommentsUrl(
+        'https://www.reddit.com/r/rust/comments/post1/thread_title.json',
+        'best',
+      ),
+    ).toBe(
+      'https://www.reddit.com/r/rust/comments/post1/thread_title.json?sort=confidence',
+    );
+    expect(() =>
+      normalizeRedditCommentsUrl(
+        'https://www.reddit.com/r/rust/comments/post1/thread_title/',
+        'invalid-sort',
+      ),
+    ).toThrow(/Invalid Reddit comment sort/);
   });
 });

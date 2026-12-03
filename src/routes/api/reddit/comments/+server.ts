@@ -9,8 +9,10 @@ import {
 } from '#lib/server/network.ts';
 import {
   isRedditUrl,
+  normalizeRedditCommentSort,
   normalizeRedditCommentsUrl,
-  parseRedditCommentsResponse,
+  parseRedditCommentsPayload,
+  type RedditCommentSort,
 } from '#lib/reddit-comments.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import { getRedditUserAgent } from '#lib/server/sources/reddit.ts';
@@ -73,9 +75,19 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return Response.json({ error: 'URL is required' }, { status: 400 });
   }
 
+  const rawSort = body.sort;
+  let requestedSort: RedditCommentSort | undefined;
+  if (rawSort !== undefined && rawSort !== null && rawSort !== '') {
+    const normalizedSort = normalizeRedditCommentSort(rawSort);
+    if (!normalizedSort) {
+      return Response.json({ error: 'Invalid comment sort' }, { status: 400 });
+    }
+    requestedSort = normalizedSort;
+  }
+
   let jsonUrl: string;
   try {
-    jsonUrl = normalizeRedditCommentsUrl(url);
+    jsonUrl = normalizeRedditCommentsUrl(url, requestedSort);
   } catch {
     return Response.json({ error: 'Invalid URL' }, { status: 400 });
   }
@@ -90,6 +102,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     url,
     jsonUrl,
     targetUrl: jsonUrl,
+    sort: requestedSort ?? null,
     useProxy: Boolean(body.useProxy),
     proxyConfigured: Boolean(proxyBaseUrl),
   };
@@ -145,7 +158,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
 
-    return Response.json({ comments: parseRedditCommentsResponse(data) });
+    return Response.json(parseRedditCommentsPayload(data, url));
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Fetch failed';
     return upstreamCommentsErrorResponse(err, msg, errorDetails);

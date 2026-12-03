@@ -224,4 +224,73 @@ describe('POST /api/reddit/comments', () => {
       errorName: 'SafeFetchError',
     });
   });
+
+  it('forwards validated sort parameter, returns moreCount and threadUrl, and rejects invalid sorts with 400', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify([
+          {
+            kind: 'Listing',
+            data: {
+              children: [
+                {
+                  kind: 't3',
+                  data: { permalink: '/r/rust/comments/post1/thread_title/' },
+                },
+              ],
+            },
+          },
+          {
+            kind: 'Listing',
+            data: {
+              children: [
+                {
+                  kind: 'more',
+                  data: { id: 'm1', count: 3, children: ['a', 'b', 'c'] },
+                },
+              ],
+            },
+          },
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const badSortRes = await POST({
+      request: new Request('http://localhost/api/reddit/comments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://www.reddit.com/r/rust/comments/post1/thread_title/',
+          sort: 'bogus',
+        }),
+      }),
+      locals: { sessionId: 'sess-1' },
+    } as Parameters<typeof POST>[0]);
+    expect(badSortRes.status).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const okRes = await POST({
+      request: new Request('http://localhost/api/reddit/comments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://www.reddit.com/r/rust/comments/post1/thread_title/',
+          sort: 'qa',
+        }),
+      }),
+      locals: { sessionId: 'sess-1' },
+    } as Parameters<typeof POST>[0]);
+    expect(okRes.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://www.reddit.com/r/rust/comments/post1/thread_title.json?sort=qa',
+      expect.any(Object),
+    );
+    await expect(okRes.json()).resolves.toEqual({
+      comments: [],
+      moreCount: 3,
+      threadUrl: 'https://www.reddit.com/r/rust/comments/post1/thread_title/',
+    });
+  });
 });

@@ -2,7 +2,8 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { parseHTML } from 'linkedom';
-import { describe, expect, it } from 'vitest';
+import { marked } from 'marked';
+import { describe, expect, it, vi } from 'vitest';
 import {
   MAX_OPEN_TAG_DEPTH,
   countUserContentIds,
@@ -26,6 +27,49 @@ describe('formatContent', () => {
     expect(html).toContain(
       '<a href="https://example.com" target="_blank" rel="noopener noreferrer">link</a>',
     );
+  });
+
+  it('reuses a module-scoped marked.Renderer without per-call allocations while preserving link and GFM behavior', () => {
+    const parseSpy = vi.spyOn(marked, 'parse');
+    try {
+      const seenRenderers = new Set<unknown>();
+
+      const first = formatContent(
+        'See [section](#intro "Intro") and [Reddit](/r/sveltejs "Subreddit")\nline two',
+        'https://www.reddit.com',
+      );
+      const second = formatContent(
+        'Autolink https://example.org/docs and `inline` **markdown**',
+        'https://www.reddit.com',
+      );
+
+      expect(parseSpy).toHaveBeenCalledTimes(2);
+      for (const [, options] of parseSpy.mock.calls) {
+        expect(options).toMatchObject({
+          gfm: true,
+          breaks: true,
+          async: false,
+        });
+        seenRenderers.add((options as { renderer?: unknown })?.renderer);
+      }
+      expect(seenRenderers.size).toBe(1);
+
+      expect(first).toContain(
+        '<a href="#user-content-intro" title="Intro">section</a>',
+      );
+      expect(first).not.toContain('href="#user-content-intro" target="_blank"');
+      expect(first).toContain(
+        '<a href="https://www.reddit.com/r/sveltejs" title="Subreddit" target="_blank" rel="noopener noreferrer">Reddit</a>',
+      );
+      expect(first).toContain('<br />');
+      expect(second).toContain(
+        '<a href="https://example.org/docs" target="_blank" rel="noopener noreferrer">https://example.org/docs</a>',
+      );
+      expect(second).toContain('<code>inline</code>');
+      expect(second).toContain('<strong>markdown</strong>');
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 
   it('preserves literal HTML while normalizing links', () => {
