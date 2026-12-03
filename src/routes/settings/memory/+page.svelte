@@ -4,6 +4,11 @@
   import { invalidateAll } from '$app/navigation';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
+    createFocusGuard,
+    findElementById,
+    focusElement,
+  } from '#lib/utils/focus.ts';
+  import {
     formatPreferenceLabel,
     formatPreferenceType,
   } from '#lib/utils/preference-format.ts';
@@ -75,26 +80,26 @@
     confirmingReset = false;
     confirmingDeleteId = id;
     await tick();
-    document.getElementById(`confirm-delete-pref-${id}`)?.focus();
+    focusElement(() => findElementById(`confirm-delete-pref-${id}`));
   }
 
   async function cancelDeletePreference(id: string) {
     confirmingDeleteId = null;
     await tick();
-    document.getElementById(`delete-pref-${id}`)?.focus();
+    focusElement(() => findElementById(`delete-pref-${id}`));
   }
 
   async function promptResetTraining() {
     confirmingDeleteId = null;
     confirmingReset = true;
     await tick();
-    document.getElementById('confirm-reset-training')?.focus();
+    focusElement(() => findElementById('confirm-reset-training'));
   }
 
   async function cancelResetTraining() {
     confirmingReset = false;
     await tick();
-    document.getElementById('reset-training-trigger')?.focus();
+    focusElement(() => findElementById('reset-training-trigger'));
   }
 
   async function refreshMemoryData() {
@@ -105,8 +110,18 @@
     }
   }
 
-  async function updateTraining(key: string, id?: string) {
+  async function updateTraining(
+    key: string,
+    id?: string,
+    trigger?: HTMLElement | null,
+  ) {
     if (pending) return;
+    const focusGuard = createFocusGuard(
+      trigger ??
+        (id
+          ? findElementById(`confirm-delete-pref-${id}`)
+          : findElementById('confirm-reset-training')),
+    );
     pending = true;
     msg = '';
     failed = false;
@@ -159,30 +174,40 @@
       confirmingDeleteId = null;
       confirmingReset = false;
       msg = id ? 'Preference removed.' : 'Training data reset.';
+      pending = false;
       await refreshMemoryData();
       await tick();
       if (id) {
         const nextPref =
           preferences[Math.min(oldIndex, preferences.length - 1)];
-        const nextTarget = nextPref
-          ? document.getElementById(`delete-pref-${nextPref.id}`)
-          : document.getElementById('memory-preferences-heading');
-        nextTarget?.focus();
+        focusGuard.restore([
+          nextPref ? () => findElementById(`delete-pref-${nextPref.id}`) : null,
+          () => findElementById('memory-preferences-heading'),
+        ]);
       } else {
-        document.getElementById('memory-preferences-heading')?.focus();
+        focusGuard.restore(() => findElementById('memory-preferences-heading'));
       }
     } catch {
       failed = true;
       msg = id
         ? 'Could not remove preference.'
         : 'Could not reset training data.';
+      pending = false;
+      await tick();
+      focusGuard.retain(() => findElementById('memory-preferences-heading'));
     } finally {
       pending = false;
     }
   }
 
-  async function restorePreference(item: ArchivedPreferenceItem) {
+  async function restorePreference(
+    item: ArchivedPreferenceItem,
+    trigger?: HTMLElement | null,
+  ) {
     if (pending) return;
+    const focusGuard = createFocusGuard(
+      trigger ?? findElementById(`restore-pref-${item.id}`),
+    );
     pending = true;
     msg = '';
     failed = false;
@@ -203,24 +228,33 @@
         (a, b) => b.strength - a.strength,
       );
       msg = 'Preference restored.';
+      pending = false;
       await refreshMemoryData();
       await tick();
       const nextArchived =
         archivedPreferences[Math.min(oldIndex, archivedPreferences.length - 1)];
-      const nextTarget = nextArchived
-        ? document.getElementById(`restore-pref-${nextArchived.id}`)
-        : document.getElementById('memory-preferences-heading');
-      nextTarget?.focus();
+      focusGuard.restore([
+        nextArchived
+          ? () => findElementById(`restore-pref-${nextArchived.id}`)
+          : null,
+        () => findElementById('memory-preferences-heading'),
+      ]);
     } catch {
       failed = true;
       msg = 'Could not restore preference.';
+      pending = false;
+      await tick();
+      focusGuard.retain(() => findElementById('memory-preferences-heading'));
     } finally {
       pending = false;
     }
   }
 
-  async function restoreAllArchived() {
+  async function restoreAllArchived(trigger?: HTMLElement | null) {
     if (pending || archivedPreferences.length === 0) return;
+    const focusGuard = createFocusGuard(
+      trigger ?? findElementById('restore-all-archived-prefs'),
+    );
     pending = true;
     msg = '';
     failed = false;
@@ -243,12 +277,16 @@
         restoreCount === 1
           ? '1 preference restored.'
           : `${restoreCount} preferences restored.`;
+      pending = false;
       await refreshMemoryData();
       await tick();
-      document.getElementById('memory-preferences-heading')?.focus();
+      focusGuard.restore(() => findElementById('memory-preferences-heading'));
     } catch {
       failed = true;
       msg = 'Could not restore archived preferences.';
+      pending = false;
+      await tick();
+      focusGuard.retain(() => findElementById('memory-preferences-heading'));
     } finally {
       pending = false;
     }
@@ -439,7 +477,12 @@
                 id="confirm-delete-pref-{p.id}"
                 class="btn preset-tonal-error px-2.5 py-1 text-xs font-semibold"
                 aria-label={`Confirm delete preference "${label}"`}
-                onclick={() => updateTraining(`delete_pref_${p.id}`, p.id)}
+                onclick={(event) =>
+                  updateTraining(
+                    `delete_pref_${p.id}`,
+                    p.id,
+                    event.currentTarget,
+                  )}
                 disabled={pending}
               >
                 Confirm
@@ -601,7 +644,8 @@
           type="button"
           id="confirm-reset-training"
           class="btn preset-tonal-error px-3 py-1.5 text-xs font-semibold"
-          onclick={() => updateTraining('reset_training')}
+          onclick={(event) =>
+            updateTraining('reset_training', undefined, event.currentTarget)}
           disabled={pending}
         >
           Confirm reset all training
@@ -666,7 +710,7 @@
           type="button"
           id="restore-all-archived-prefs"
           class="btn preset-tonal px-3 py-1.5 text-xs font-semibold"
-          onclick={restoreAllArchived}
+          onclick={(event) => restoreAllArchived(event.currentTarget)}
           disabled={pending}
         >
           Restore all ({archivedPreferences.length})
@@ -739,7 +783,8 @@
                 id="restore-pref-{item.id}"
                 class="btn preset-tonal px-3 py-1.5 text-xs font-semibold"
                 aria-label={`Restore preference "${label}"`}
-                onclick={() => restorePreference(item)}
+                onclick={(event) =>
+                  restorePreference(item, event.currentTarget)}
                 disabled={pending}
               >
                 Restore
