@@ -5,6 +5,7 @@ import {
   buildReaderArticleHref,
   getQueueDismissalChange,
   isActiveArticleReaderPage,
+  isSavedStreamOrigin,
   MAX_OVERLAPPING_QUEUE_PAGES,
   parseStoredReaderQueue,
   queueCanLoadMore,
@@ -72,6 +73,11 @@ describe('reader stream origin validation and returnPath routing', () => {
       '/feeds/feed-1?unread=1&sort=oldest',
     );
     expect(validateStreamOrigin('/saved')).toBe('/saved');
+    expect(isSavedStreamOrigin('/saved')).toBe(true);
+    expect(isSavedStreamOrigin('/saved?page=2')).toBe(true);
+    expect(isSavedStreamOrigin('/inbox')).toBe(false);
+    expect(isSavedStreamOrigin('/search?q=is%3Asaved')).toBe(false);
+    expect(isSavedStreamOrigin('//evil.example/saved')).toBe(false);
     expect(validateStreamOrigin('/digest')).toBe('/digest');
     expect(validateStreamOrigin('/recovery?kind=hidden')).toBe(
       '/recovery?kind=hidden',
@@ -313,6 +319,83 @@ describe('stale-queue rejection and cross-page reader queues', () => {
       hasMore: false,
     });
     expect(shouldPrefetchReaderQueue(finalQueue, 'id-51')).toBe(false);
+  });
+
+  it('prefetches /saved queues with saved=1, adjusts for unsaved dismissals, and protects pagination params', () => {
+    const savedPageIds = Array.from(
+      { length: 25 },
+      (_, idx) => `saved-${idx + 1}`,
+    );
+    const savedQueue: ReaderQueue = {
+      ids: savedPageIds,
+      source: '/saved',
+      pagination: {
+        kind: 'articles',
+        hasMore: true,
+        page: 1,
+        limit: 25,
+        removedCount: 0,
+        initialPage: 1,
+        feedId: null,
+        params: {
+          saved: '0',
+          snapshotAt: '1700000000500',
+          page: '99',
+          offset: '999',
+          limit: '5',
+          excludeIds: 'tampered-id',
+          excludeId: 'tampered-id-2',
+          feedId: 'tampered-feed',
+        },
+      },
+    };
+
+    expect(shouldPrefetchReaderQueue(savedQueue, 'saved-21')).toBe(false);
+    expect(shouldPrefetchReaderQueue(savedQueue, 'saved-22')).toBe(true);
+
+    // Unsaving `saved-4` and `saved-10` marks them dismissed and reduces offset to 23
+    const dismissedUnsaved = ['saved-4', 'saved-10'];
+    const requestUrl = buildQueueNextPageRequest(savedQueue, dismissedUnsaved);
+    expect(requestUrl).toBeTruthy();
+
+    const parsed = new URL(requestUrl!, 'http://localhost');
+    expect(parsed.pathname).toBe('/api/articles');
+    expect(parsed.searchParams.get('saved')).toBe('1');
+    expect(parsed.searchParams.get('snapshotAt')).toBe('1700000000500');
+    expect(parsed.searchParams.get('page')).toBe('2');
+    expect(parsed.searchParams.get('offset')).toBe('23');
+    expect(parsed.searchParams.get('limit')).toBe('25');
+    expect(parsed.searchParams.get('feedId')).toBeNull();
+    expect(parsed.searchParams.get('excludeId')).toBeNull();
+
+    const excluded = parsed.searchParams.get('excludeIds')?.split(',') ?? [];
+    expect(excluded).toHaveLength(23);
+    expect(excluded).not.toContain('saved-4');
+    expect(excluded).not.toContain('saved-10');
+    expect(excluded).not.toContain('tampered-id');
+
+    const appended = applyQueuePageResponse(
+      savedQueue,
+      {
+        articles: [
+          { id: 'saved-25' },
+          { id: 'saved-4' },
+          { id: 'saved-26' },
+          { id: 'saved-27' },
+        ],
+      },
+      dismissedUnsaved,
+    );
+    expect(appended.ids.slice(-3)).toEqual([
+      'saved-25',
+      'saved-26',
+      'saved-27',
+    ]);
+    expect(appended.pagination).toMatchObject({
+      kind: 'articles',
+      page: 2,
+      hasMore: false,
+    });
   });
 
   it('paginates cursor queues for /api/search and /api/article-state/recovery', () => {
@@ -564,5 +647,64 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     }
     loopingQueue = applyQueuePageResponse(loopingQueue, allFiftyOverlap);
     expect(queueCanLoadMore(loopingQueue)).toBe(false);
+  });
+
+  it('combines /saved?page=2 saved=1 pagination, unsave dismissal persistence, and overlapping page progression', () => {
+    const pageTwoSavedIds = Array.from(
+      { length: 25 },
+      (_, idx) => `bm-${idx + 26}`,
+    );
+    expect(isSavedStreamOrigin('/saved?page=2')).toBe(true);
+    expect(getQueueDismissalChange('/saved?page=2', 'unsave')).toBe(true);
+    expect(getQueueDismissalChange('/saved?page=2', 'save')).toBe(false);
+    expect(getQueueDismissalChange('/saved?page=2', 'hide')).toBeNull();
+
+    // Unsaving `bm-30` on `/saved?page=2` persists `dismissedIds` across reload
+    const serialized = serializeReaderQueue({
+      ids: pageTwoSavedIds,
+      dismissedIds: ['bm-30'],
+      source: '/saved?page=2',
+      pagination: {
+        kind: 'articles',
+        hasMore: true,
+        page: 2,
+        limit: 25,
+        removedCount: 0,
+        initialPage: 2,
+        params: { saved: '0', snapshotAt: '1700000000900' },
+      },
+    });
+    const hydrated = parseStoredReaderQueue(serialized, {
+      articleId: 'bm-30',
+      rawFrom: '/saved?page=2',
+    });
+    expect(hydrated).not.toBeNull();
+    expect(hydrated?.dismissedIds).toEqual(['bm-30']);
+
+    // Overlapping full page of already-known IDs advances overlapPages while keeping saved=1
+    const afterOverlap = applyQueuePageResponse(hydrated!, {
+      articles: pageTwoSavedIds.map((id) => ({ id })),
+    });
+    expect(queueCanLoadMore(afterOverlap)).toBe(true);
+    expect(afterOverlap.pagination).toMatchObject({
+      kind: 'articles',
+      page: 3,
+      hasMore: true,
+      overlapPages: 1,
+    });
+
+    const nextSavedUrl = new URL(
+      buildQueueNextPageRequest(afterOverlap)!,
+      'http://localhost',
+    );
+    expect(nextSavedUrl.pathname).toBe('/api/articles');
+    expect(nextSavedUrl.searchParams.get('saved')).toBe('1');
+    expect(nextSavedUrl.searchParams.get('snapshotAt')).toBe('1700000000900');
+    expect(nextSavedUrl.searchParams.get('page')).toBe('4');
+    // initialOffset (25) + activeIds (24) + overlapOffset (25) = 74
+    expect(nextSavedUrl.searchParams.get('offset')).toBe('74');
+    expect(
+      nextSavedUrl.searchParams.get('excludeIds')?.split(','),
+    ).not.toContain('bm-30');
   });
 });
