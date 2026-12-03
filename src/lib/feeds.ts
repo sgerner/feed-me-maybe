@@ -1,6 +1,13 @@
+import { tick } from 'svelte';
 import { addToast } from '#lib/stores/toast.svelte.ts';
 import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
+import {
+  createFocusGuard,
+  isBodyOrMissingFocus,
+  type FocusableElement,
+  type FocusTargetResolver,
+} from '#lib/utils/focus.ts';
 
 let syncRequest: Promise<boolean> | null = null;
 let lastSilentSyncAt = 0;
@@ -18,6 +25,173 @@ function prefersReducedNetworkActivity() {
     }
   ).connection;
   return connection?.saveData === true;
+}
+
+export type OpmlImportResult = {
+  imported: number;
+  errors: string[];
+};
+
+export type OpmlImportOptions = {
+  isBusy?: () => boolean;
+  setBusy?: (busy: boolean) => void;
+  onStart?: () => void;
+  onSuccess?: (result: OpmlImportResult) => void | Promise<void>;
+  onHttpError?: (message?: string) => void | Promise<void>;
+  onNetworkError?: (error: unknown) => void | Promise<void>;
+  trigger?: FocusTargetResolver;
+  fallbackFocus?: FocusTargetResolver | ReadonlyArray<FocusTargetResolver>;
+};
+
+export type OpmlToastImportOptions = {
+  isBusy?: () => boolean;
+  setBusy?: (busy: boolean) => void;
+  onImported?: (result: OpmlImportResult) => void | Promise<void>;
+  trigger?: FocusTargetResolver;
+  fallbackFocus?: FocusTargetResolver | ReadonlyArray<FocusTargetResolver>;
+};
+
+function resolveOpmlFocusOrigin(
+  trigger?: FocusTargetResolver,
+): FocusableElement | undefined {
+  const candidate = typeof trigger === 'function' ? trigger() : trigger;
+  if (candidate && typeof candidate === 'object') {
+    return candidate;
+  }
+  const active: unknown = document.activeElement;
+  if (
+    !isBodyOrMissingFocus(active, document) &&
+    active &&
+    typeof active === 'object' &&
+    typeof (active as FocusableElement).focus === 'function'
+  ) {
+    return active as FocusableElement;
+  }
+  return undefined;
+}
+
+export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
+  if (typeof document === 'undefined' || options.isBusy?.()) return;
+
+  const capturedOrigin = resolveOpmlFocusOrigin(options.trigger);
+  const focusGuard = createFocusGuard(capturedOrigin);
+
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.opml,.xml';
+
+  let inFlight = false;
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file || inFlight || options.isBusy?.()) return;
+
+    inFlight = true;
+    let redirectedUnauthorized = false;
+    options.setBusy?.(true);
+    options.onStart?.();
+
+    try {
+      const text = await file.text();
+      const response = await fetchWithCsrf('/api/opml/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ opml: text }),
+      });
+
+      if (response.status === 401) {
+        redirectedUnauthorized = true;
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
+
+      if (!response.ok) {
+        const errorBody = (await response.json().catch(() => null)) as {
+          error?: unknown;
+        } | null;
+        const errorMessage =
+          typeof errorBody?.error === 'string' && errorBody.error
+            ? errorBody.error
+            : undefined;
+        await options.onHttpError?.(errorMessage);
+        return;
+      }
+
+      const raw = (await response.json()) as {
+        imported?: unknown;
+        errors?: unknown;
+      } | null;
+      if (!raw || typeof raw !== 'object') {
+        throw new Error('Invalid OPML import response');
+      }
+
+      const imported =
+        typeof raw.imported === 'number' &&
+        Number.isInteger(raw.imported) &&
+        raw.imported > 0
+          ? raw.imported
+          : 0;
+      const errors = Array.isArray(raw.errors)
+        ? raw.errors.filter(
+            (message): message is string => typeof message === 'string',
+          )
+        : [];
+
+      await options.onSuccess?.({ imported, errors });
+    } catch (error) {
+      await options.onNetworkError?.(error);
+    } finally {
+      inFlight = false;
+      options.setBusy?.(false);
+      if (!redirectedUnauthorized && focusGuard.shouldRestore()) {
+        await tick();
+        const fallbackTargets = Array.isArray(options.fallbackFocus)
+          ? options.fallbackFocus
+          : [options.fallbackFocus];
+        focusGuard.restore([
+          options.trigger ?? capturedOrigin,
+          ...fallbackTargets,
+        ]);
+      }
+    }
+  };
+
+  input.click();
+}
+
+export function importOpmlWithToasts(
+  options: OpmlToastImportOptions = {},
+): void {
+  openOpmlImportPicker({
+    isBusy: options.isBusy,
+    setBusy: options.setBusy,
+    trigger: options.trigger,
+    fallbackFocus: options.fallbackFocus,
+    onHttpError: (message) => {
+      addToast(message || 'Could not import OPML.', 'error');
+    },
+    onNetworkError: () => {
+      addToast('Could not import OPML. Please try again.', 'error');
+    },
+    onSuccess: async (result) => {
+      const importedMessage =
+        result.imported > 0
+          ? `Imported ${result.imported} feed${result.imported === 1 ? '' : 's'}.`
+          : 'No new feeds were imported.';
+
+      if (result.errors.length > 0) {
+        addToast(
+          `${importedMessage} ${result.errors[0]}`,
+          result.imported > 0 ? 'warning' : 'error',
+        );
+      } else {
+        addToast(importedMessage, result.imported > 0 ? 'success' : 'info');
+      }
+
+      if (result.imported > 0) {
+        await options.onImported?.(result);
+      }
+    },
+  });
 }
 
 export async function syncFeeds(options: { silent?: boolean } = {}) {

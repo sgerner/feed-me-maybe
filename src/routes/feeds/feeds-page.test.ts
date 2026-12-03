@@ -4,6 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseHTML } from 'linkedom';
 import { compile, preprocess } from 'svelte/compiler';
+import { render } from 'svelte/server';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import {
   afterAll,
@@ -17,8 +18,10 @@ import {
 } from 'vitest';
 import {
   hasShortcutModifiers,
+  isEditableTarget,
   isModalTargetOrOpen,
 } from '#lib/utils/keyboard-shortcuts.ts';
+import FeedsPage from './+page.svelte';
 
 type TestFeed = {
   id: string;
@@ -43,9 +46,11 @@ type TestFeed = {
 type FeedsPageMocks = {
   refreshAll: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
+  importOpmlWithToasts: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   openAddFeed: ReturnType<typeof vi.fn>;
   hasShortcutModifiers: typeof hasShortcutModifiers;
+  isEditableTarget: typeof isEditableTarget;
   isModalTargetOrOpen: typeof isModalTargetOrOpen;
 };
 
@@ -58,6 +63,183 @@ let tempDir = '';
 let svelteClient: typeof import('svelte');
 let FeedsPageComponent: Parameters<typeof import('svelte').mount>[0];
 let resetActiveElement: () => void = () => {};
+
+function makeFeedsFixture() {
+  const now = Date.now();
+  return [
+    {
+      id: 'feed-healthy',
+      url: 'https://healthy.example.com/rss.xml',
+      title: 'Healthy Engineering Weekly',
+      category: 'Distributed Systems & Infrastructure Architecture',
+      icon_url: null,
+      enabled: 1,
+      error_count: 0,
+      last_fetch_status: 'success',
+      last_fetch_at: now - 5 * 60_000,
+      last_error: null,
+      health_status: 'healthy',
+      health_stale: false,
+      unread_count: 12,
+      saved_count: 4,
+      visible_count: 28,
+    },
+    {
+      id: 'feed-never-synced',
+      url: 'https://neversynced.example.com/atom.xml',
+      title: 'Pending First Sync Feed',
+      category: null,
+      icon_url: null,
+      enabled: 1,
+      error_count: 0,
+      last_fetch_status: null,
+      last_fetch_at: null,
+      last_error: null,
+      health_status: 'never',
+      health_stale: false,
+      unread_count: 0,
+      saved_count: 0,
+      visible_count: 0,
+    },
+    {
+      id: 'feed-errored',
+      url: 'https://broken.example.com/feed.xml',
+      title: 'Broken Upstream Feed',
+      category: 'Operations',
+      icon_url: null,
+      enabled: 1,
+      error_count: 3,
+      last_fetch_status: 'error',
+      last_fetch_at: now - 45 * 60_000,
+      last_error:
+        'Upstream HTTP 503 Service Unavailable while fetching XML feed payload from origin server',
+      health_status: 'error',
+      health_stale: false,
+      unread_count: 2,
+      saved_count: 1,
+      visible_count: 9,
+    },
+  ];
+}
+
+describe('/feeds +page.svelte category button target sizing and spacing', () => {
+  it('renders Edit category with .btn and 24x24px minimum target utilities across healthy, Never synced, and last_error cards', () => {
+    const feeds = makeFeedsFixture();
+    const { body } = render(FeedsPage, {
+      props: {
+        data: {
+          feeds,
+        },
+      },
+      context: new Map([['openAddFeed', () => undefined]]),
+    });
+
+    const { document } = parseHTML(
+      `<!doctype html><html><body>${body}</body></html>`,
+    );
+
+    expect(document.body.textContent).toContain('Healthy');
+    expect(document.body.textContent).toContain('Never synced');
+    expect(document.body.textContent).toContain(
+      'Upstream HTTP 503 Service Unavailable',
+    );
+
+    const editButtons = Array.from(document.querySelectorAll('button')).filter(
+      (btn) => btn.textContent?.trim() === 'Edit category',
+    );
+    expect(editButtons).toHaveLength(3);
+
+    for (const button of editButtons) {
+      expect(button.getAttribute('type')).toBe('button');
+      const classes = new Set(
+        (button.getAttribute('class') ?? '').split(/\s+/).filter(Boolean),
+      );
+      for (const expectedClass of [
+        'btn',
+        'preset-tonal',
+        'inline-flex',
+        'min-h-6',
+        'min-w-6',
+        'shrink-0',
+        'items-center',
+        'justify-center',
+        'px-2.5',
+        'py-1',
+        'text-xs',
+      ]) {
+        expect(classes.has(expectedClass)).toBe(true);
+      }
+      expect(classes.has('hover:underline')).toBe(false);
+
+      const row = button.parentElement;
+      expect(row).not.toBeNull();
+      const rowClasses = new Set(
+        (row?.getAttribute('class') ?? '').split(/\s+/).filter(Boolean),
+      );
+      expect(rowClasses.has('flex')).toBe(true);
+      expect(rowClasses.has('items-center')).toBe(true);
+      expect(rowClasses.has('justify-between')).toBe(true);
+      expect(rowClasses.has('gap-2')).toBe(true);
+
+      const labelSpan = row?.querySelector('span');
+      expect(labelSpan).not.toBeNull();
+      const labelClasses = new Set(
+        (labelSpan?.getAttribute('class') ?? '').split(/\s+/).filter(Boolean),
+      );
+      expect(labelClasses.has('min-w-0')).toBe(true);
+      expect(labelClasses.has('truncate')).toBe(true);
+
+      const wrapper = row?.parentElement;
+      expect(wrapper).not.toBeNull();
+      const wrapperClasses = new Set(
+        (wrapper?.getAttribute('class') ?? '').split(/\s+/).filter(Boolean),
+      );
+      expect(wrapperClasses.has('my-3')).toBe(true);
+      expect(wrapperClasses.has('mt-3')).toBe(false);
+
+      const card = wrapper?.parentElement;
+      expect(card).not.toBeNull();
+      const cardClasses = new Set(
+        (card?.getAttribute('class') ?? '').split(/\s+/).filter(Boolean),
+      );
+      expect(cardClasses.has('min-w-0')).toBe(true);
+
+      const statsLink = wrapper?.nextElementSibling;
+      expect(statsLink?.tagName.toLowerCase()).toBe('a');
+      expect(statsLink?.getAttribute('href')).toMatch(/^\/feeds\/feed-/);
+      const statsClasses = new Set(
+        (statsLink?.getAttribute('class') ?? '').split(/\s+/).filter(Boolean),
+      );
+      expect(statsClasses.has('mt-auto')).toBe(true);
+    }
+  });
+
+  it('keeps min-h-6 and min-w-6 on inline category Save and Cancel buttons', () => {
+    const template = fs.readFileSync(
+      path.join(repoRoot, 'src/routes/feeds/+page.svelte'),
+      'utf8',
+    );
+    const saveMatch = template.match(
+      /<button\s+type="submit"\s+class="([^"]+)"\s+disabled=\{savingCategory\}\s*>\s*Save\s*<\/button>/,
+    );
+    const cancelMatch = template.match(
+      /<button\s+type="button"\s+class="([^"]+)"\s+onclick=\{cancelCategoryEdit\}\s+disabled=\{savingCategory\}\s*>\s*Cancel\s*<\/button>/,
+    );
+
+    expect(saveMatch).not.toBeNull();
+    expect(cancelMatch).not.toBeNull();
+
+    const saveClasses = new Set(saveMatch![1].split(/\s+/).filter(Boolean));
+    expect(saveClasses.has('btn')).toBe(true);
+    expect(saveClasses.has('min-h-6')).toBe(true);
+    expect(saveClasses.has('min-w-6')).toBe(true);
+
+    const cancelClasses = new Set(cancelMatch![1].split(/\s+/).filter(Boolean));
+    expect(cancelClasses.has('btn')).toBe(true);
+    expect(cancelClasses.has('min-h-6')).toBe(true);
+    expect(cancelClasses.has('min-w-6')).toBe(true);
+  });
+});
 
 function createDomEnvironment() {
   const dom = parseHTML(
@@ -123,6 +305,36 @@ function createDomEnvironment() {
   dom.HTMLElement.prototype.blur = function (this: HTMLElement) {
     if (activeEl === this) {
       setActiveElement(dom.document.body);
+    }
+  };
+
+  dom.HTMLElement.prototype.click = function (this: HTMLElement) {
+    const isDisabled =
+      (this as unknown as { disabled?: boolean }).disabled === true ||
+      this.hasAttribute('disabled');
+    if (isDisabled || !this.isConnected) return;
+
+    const clickEvent = new dom.Event('click', {
+      bubbles: true,
+      cancelable: true,
+    }) as MouseEvent;
+    Object.assign(clickEvent, { button: 0 });
+    this.dispatchEvent(clickEvent);
+
+    if (
+      !clickEvent.defaultPrevented &&
+      this.tagName.toUpperCase() === 'BUTTON' &&
+      (this.getAttribute('type') ?? 'submit').toLowerCase() === 'submit'
+    ) {
+      const form = this.closest('form');
+      if (form) {
+        const submitEvent = new dom.Event('submit', {
+          bubbles: true,
+          cancelable: true,
+        });
+        Object.assign(submitEvent, { submitter: this });
+        form.dispatchEvent(submitEvent);
+      }
     }
   };
 
@@ -299,6 +511,42 @@ function toggleCheckbox(input: HTMLInputElement, checked: boolean) {
   input.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
+function setInputValue(input: HTMLInputElement, value: string) {
+  input.value = value;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function dispatchEnterSubmit(input: HTMLElement) {
+  const keydownEvent = new Event('keydown', {
+    bubbles: true,
+    cancelable: true,
+  }) as KeyboardEvent;
+  Object.assign(keydownEvent, {
+    key: 'Enter',
+    shiftKey: false,
+    ctrlKey: false,
+    altKey: false,
+    metaKey: false,
+    isComposing: false,
+    repeat: false,
+  });
+  input.dispatchEvent(keydownEvent);
+  if (!keydownEvent.defaultPrevented) {
+    const form = input.closest('form');
+    if (form) {
+      const submitEvent = new Event('submit', {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.assign(submitEvent, {
+        submitter: form.querySelector('button[type="submit"]'),
+      });
+      form.dispatchEvent(submitEvent);
+    }
+  }
+  return keydownEvent;
+}
+
 function dispatchEscape(
   target: EventTarget = document.activeElement ?? document.body,
   extra: Partial<{
@@ -355,6 +603,9 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const svelteReactivityUrl = pathToFileURL(
       path.join(repoRoot, 'node_modules/svelte/src/reactivity/index-client.js'),
     ).href;
+    const focusModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/utils/focus.ts'),
+    ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
 
@@ -367,8 +618,10 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const fly = () => ({ duration: 0 });',
         'export const refreshAll = (...args) => globalThis.__feedsPageTestMocks.refreshAll(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
+        'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
         'export const addToast = (...args) => globalThis.__feedsPageTestMocks.addToast(...args);',
         'export const hasShortcutModifiers = (...args) => globalThis.__feedsPageTestMocks.hasShortcutModifiers(...args);',
+        'export const isEditableTarget = (...args) => globalThis.__feedsPageTestMocks.isEditableTarget(...args);',
         'export const isModalTargetOrOpen = (...args) => globalThis.__feedsPageTestMocks.isModalTargetOrOpen(...args);',
       ].join('\n'),
       'utf8',
@@ -423,8 +676,16 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         `from ${JSON.stringify(stubsUrl)}`,
       )
       .replace(
+        /from\s+['"]#lib\/feeds\.ts['"]/g,
+        `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
         /from\s+['"]#lib\/stores\/toast\.svelte\.ts['"]/g,
         `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
+        /from\s+['"]#lib\/utils\/focus\.ts['"]/g,
+        `from ${JSON.stringify(focusModuleUrl)}`,
       )
       .replace(
         /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,
@@ -458,9 +719,11 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         ok: true,
         json: async () => ({ updated: 1 }),
       }),
+      importOpmlWithToasts: vi.fn(),
       addToast: vi.fn(),
       openAddFeed: vi.fn(),
       hasShortcutModifiers,
+      isEditableTarget,
       isModalTargetOrOpen,
     };
     globalThis.__feedsPageTestMocks = mocks;
@@ -730,5 +993,409 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(target.querySelector('[role="alertdialog"]')).toBeNull();
     expect(deleteButton.disabled).toBe(false);
     expect(document.activeElement).toBe(deleteButton);
+  });
+
+  it('manages focus across inline category Edit, Cancel, Escape, Save, Enter, and filter-hidden fallbacks', async () => {
+    const target = mountFeedsPage();
+
+    const editButton = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    expect(editButton).not.toBeNull();
+    editButton.focus();
+    editButton.click();
+    await flushUi();
+
+    // Opening category edit focuses #feed-category-input-feed-1
+    let categoryInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+    expect(categoryInput).not.toBeNull();
+    expect(document.activeElement).toBe(categoryInput);
+
+    // Dismissing via Cancel restores focus to #feed-edit-category-feed-1
+    const cancelBtn = findButtonByText(target, 'Cancel');
+    cancelBtn.focus();
+    cancelBtn.click();
+    await flushUi();
+
+    expect(document.getElementById('feed-category-input-feed-1')).toBeNull();
+    const restoredAfterCancel = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(restoredAfterCancel);
+
+    // Reopen and dismiss via Escape from inside the category input
+    restoredAfterCancel.click();
+    await flushUi();
+    categoryInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+    expect(document.activeElement).toBe(categoryInput);
+
+    const escapeFromInput = dispatchEscape(categoryInput);
+    await flushUi();
+    expect(escapeFromInput.defaultPrevented).toBe(true);
+    expect(document.getElementById('feed-category-input-feed-1')).toBeNull();
+    const restoredAfterEscape = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(restoredAfterEscape);
+
+    // Save button submits PATCH and restores focus to Edit category (even if refreshAll rejects)
+    mocks.refreshAll.mockRejectedValueOnce(new Error('Refresh failed'));
+    restoredAfterEscape.click();
+    await flushUi();
+    categoryInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+    setInputValue(categoryInput, 'Security');
+    await flushUi();
+
+    const saveBtn = findButtonByText(target, 'Save');
+    saveBtn.focus();
+    saveBtn.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ category: 'Security' }),
+      }),
+    );
+    expect(mocks.addToast).toHaveBeenCalledWith('Category updated', 'success');
+    const restoredAfterSave = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(restoredAfterSave);
+
+    // Enter key submits PATCH and restores focus to Edit category
+    restoredAfterSave.click();
+    await flushUi();
+    categoryInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+    setInputValue(categoryInput, 'Systems');
+    await flushUi();
+
+    dispatchEnterSubmit(categoryInput);
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ category: 'Systems' }),
+      }),
+    );
+    const restoredAfterEnter = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(restoredAfterEnter);
+
+    // Falls back to Search feeds when an active query hides the card before save completes
+    restoredAfterEnter.click();
+    await flushUi();
+    categoryInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+
+    let resolveFilteredSave!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFilteredSave = resolve;
+        }),
+    );
+    dispatchEnterSubmit(categoryInput);
+    await flushUi();
+
+    const searchInput = target.querySelector(
+      'input[placeholder="Search feeds"]',
+    ) as HTMLInputElement;
+    setInputValue(searchInput, 'Beta Dispatch');
+    await flushUi();
+
+    resolveFilteredSave({ ok: true, json: async () => ({ ok: true }) });
+    await flushUi();
+    expect(document.getElementById('feed-edit-category-feed-1')).toBeNull();
+    expect(document.activeElement).toBe(searchInput);
+  });
+
+  it('restores the active control on 400 category errors, respects user focus navigation, and guards Escape against modals and Search feeds', async () => {
+    const target = mountFeedsPage();
+
+    const editButton = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    editButton.focus();
+    editButton.click();
+    await flushUi();
+
+    const categoryInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+    expect(document.activeElement).toBe(categoryInput);
+
+    // 1. Escape guards: modal overlays, Search feeds input, and savingCategory=true
+    const modalOverlay = document.createElement('div');
+    modalOverlay.setAttribute('role', 'dialog');
+    modalOverlay.setAttribute('aria-modal', 'true');
+    document.body.appendChild(modalOverlay);
+    const modalEscape = dispatchEscape(categoryInput);
+    await flushUi();
+    expect(modalEscape.defaultPrevented).toBe(false);
+    expect(
+      document.getElementById('feed-category-input-feed-1'),
+    ).not.toBeNull();
+    modalOverlay.remove();
+
+    const nativeDialog = document.createElement('dialog');
+    nativeDialog.setAttribute('open', '');
+    document.body.appendChild(nativeDialog);
+    const dialogEscape = dispatchEscape(categoryInput);
+    await flushUi();
+    expect(dialogEscape.defaultPrevented).toBe(false);
+    expect(
+      document.getElementById('feed-category-input-feed-1'),
+    ).not.toBeNull();
+    nativeDialog.remove();
+
+    const searchInput = target.querySelector(
+      'input[placeholder="Search feeds"]',
+    ) as HTMLInputElement;
+    searchInput.focus();
+    const searchEscape = dispatchEscape(searchInput);
+    await flushUi();
+    expect(searchEscape.defaultPrevented).toBe(false);
+    expect(
+      document.getElementById('feed-category-input-feed-1'),
+    ).not.toBeNull();
+    expect(document.activeElement).toBe(searchInput);
+
+    // 2. 400 error via Enter restores focus to categoryInput (even after browser disabled blur)
+    categoryInput.focus();
+    let resolveEnter400!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveEnter400 = resolve;
+        }),
+    );
+    dispatchEnterSubmit(categoryInput);
+    await flushUi();
+
+    // While savingCategory is true, Escape does not cancel the edit
+    expect(categoryInput.disabled).toBe(true);
+    const savingEscape = dispatchEscape(categoryInput);
+    expect(savingEscape.defaultPrevented).toBe(false);
+    // Simulate browser dropping focus to BODY when focused input becomes disabled
+    categoryInput.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    resolveEnter400({
+      ok: false,
+      status: 400,
+      json: async () => ({ error: 'Category too long' }),
+    });
+    await flushUi();
+
+    expect(mocks.addToast).toHaveBeenCalledWith('Category too long', 'error');
+    expect(categoryInput.disabled).toBe(false);
+    expect(document.activeElement).toBe(categoryInput);
+
+    // 3. 400 error via Save button restores focus to Save button
+    const saveButton = findButtonByText(target, 'Save');
+    saveButton.focus();
+    let resolveSave400!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSave400 = resolve;
+        }),
+    );
+    saveButton.click();
+    await flushUi();
+    saveButton.blur();
+
+    resolveSave400({
+      ok: false,
+      status: 400,
+      json: async () => ({ error: 'Invalid category name' }),
+    });
+    await flushUi();
+
+    expect(saveButton.disabled).toBe(false);
+    expect(document.activeElement).toBe(saveButton);
+
+    // 4. User tabbing to Add feed during in-flight save keeps focus on Add feed
+    const addFeedButton = findButtonByText(target, 'Add feed');
+    let resolveNavigatedSave!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveNavigatedSave = resolve;
+        }),
+    );
+    saveButton.click();
+    await flushUi();
+    addFeedButton.focus();
+
+    resolveNavigatedSave({ ok: true, json: async () => ({ ok: true }) });
+    await flushUi();
+    expect(document.activeElement).toBe(addFeedButton);
+  });
+
+  it('restores focus across Clear, Enable, Pause, Set category, 500 batch errors, Clear filters, and aria-disabled Import OPML', async () => {
+    const target = mountFeedsPage();
+    const alphaCheckbox = target.querySelector(
+      'input[aria-label="Select Alpha News"]',
+    ) as HTMLInputElement;
+    const feedsHeading = document.getElementById(
+      'feeds-heading',
+    ) as HTMLElement;
+    const searchInput = target.querySelector(
+      'input[placeholder="Search feeds"]',
+    ) as HTMLInputElement;
+
+    // 1. Clear restores Select shown
+    toggleCheckbox(alphaCheckbox, true);
+    await flushUi();
+    const clearButton = findButtonByText(target, 'Clear');
+    clearButton.focus();
+    clearButton.click();
+    await flushUi();
+
+    const selectShownButton = findButtonByText(target, 'Select shown');
+    expect(document.activeElement).toBe(selectShownButton);
+
+    // 2. Enable 500 error restores Enable; Enable success focuses Feeds heading
+    toggleCheckbox(alphaCheckbox, true);
+    await flushUi();
+    const enableButton = findButtonByText(target, 'Enable');
+    enableButton.focus();
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: 'Enable failed' }),
+    });
+    enableButton.click();
+    enableButton.blur();
+    await flushUi();
+    expect(enableButton.disabled).toBe(false);
+    expect(document.activeElement).toBe(enableButton);
+
+    enableButton.click();
+    await flushUi();
+    expect(document.activeElement).toBe(feedsHeading);
+
+    // 3. Pause 500 error restores Pause; Pause success focuses Feeds heading (even if refreshAll rejects)
+    toggleCheckbox(alphaCheckbox, true);
+    await flushUi();
+    const pauseButton = findButtonByText(target, 'Pause');
+    pauseButton.focus();
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: 'Pause failed' }),
+    });
+    pauseButton.click();
+    pauseButton.blur();
+    await flushUi();
+    expect(pauseButton.disabled).toBe(false);
+    expect(document.activeElement).toBe(pauseButton);
+
+    mocks.refreshAll.mockRejectedValueOnce(new Error('Refresh error'));
+    pauseButton.click();
+    await flushUi();
+    expect(document.activeElement).toBe(feedsHeading);
+
+    // 4. Set category 500 error restores Set category; Set category success focuses Feeds heading
+    toggleCheckbox(alphaCheckbox, true);
+    await flushUi();
+    const batchCategoryInput = target.querySelector(
+      'input[aria-label="Category for selected feeds"]',
+    ) as HTMLInputElement;
+    setInputValue(batchCategoryInput, 'Infra');
+    await flushUi();
+
+    const setCategoryButton = findButtonByText(target, 'Set category');
+    setCategoryButton.focus();
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: 'Category batch failed' }),
+    });
+    setCategoryButton.click();
+    setCategoryButton.blur();
+    await flushUi();
+    expect(setCategoryButton.disabled).toBe(false);
+    expect(document.activeElement).toBe(setCategoryButton);
+
+    setCategoryButton.click();
+    await flushUi();
+    expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/feeds/batch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          feedIds: ['feed-1'],
+          action: 'set_category',
+          category: 'Infra',
+        }),
+      }),
+    );
+    expect(document.activeElement).toBe(feedsHeading);
+
+    // 5. Clear filters restores Search feeds
+    setInputValue(searchInput, 'no-matching-feed-anywhere');
+    await flushUi();
+    const clearFiltersButton = findButtonByText(target, 'Clear filters');
+    clearFiltersButton.focus();
+    clearFiltersButton.click();
+    await flushUi();
+    expect(searchInput.value).toBe('');
+    expect(document.activeElement).toBe(searchInput);
+
+    // 6. Import OPML uses aria-disabled instead of disabled, keeps focus, and blocks duplicate clicks while busy
+    let capturedSetBusy: ((busy: boolean) => void) | undefined;
+    mocks.importOpmlWithToasts.mockImplementationOnce(
+      (opts: {
+        setBusy?: (busy: boolean) => void;
+        trigger?: () => unknown;
+        fallbackFocus?: Array<() => unknown>;
+      }) => {
+        capturedSetBusy = opts.setBusy;
+        expect(opts.trigger?.()).toBe(importOpmlButton);
+        expect(opts.fallbackFocus?.map((fn) => fn())).toEqual([
+          searchInput,
+          feedsHeading,
+        ]);
+        opts.setBusy?.(true);
+      },
+    );
+
+    const importOpmlButton = findButtonByText(target, 'Import OPML');
+    expect(importOpmlButton.hasAttribute('disabled')).toBe(false);
+    expect(importOpmlButton.getAttribute('aria-disabled')).toBe('false');
+    importOpmlButton.focus();
+    importOpmlButton.click();
+    await flushUi();
+
+    expect(mocks.importOpmlWithToasts).toHaveBeenCalledTimes(1);
+    expect(importOpmlButton.hasAttribute('disabled')).toBe(false);
+    expect(importOpmlButton.getAttribute('aria-disabled')).toBe('true');
+    expect(importOpmlButton.getAttribute('aria-busy')).toBe('true');
+    expect(document.activeElement).toBe(importOpmlButton);
+
+    // Duplicate click while aria-disabled="true" is ignored
+    importOpmlButton.click();
+    expect(mocks.importOpmlWithToasts).toHaveBeenCalledTimes(1);
+
+    capturedSetBusy?.(false);
+    await flushUi();
+    expect(importOpmlButton.getAttribute('aria-disabled')).toBe('false');
+    expect(importOpmlButton.getAttribute('aria-busy')).toBe('false');
   });
 });

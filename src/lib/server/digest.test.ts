@@ -1,5 +1,6 @@
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -39,9 +40,13 @@ describe('weekly digest', () => {
     testDb.reset();
     testDb.db
       .prepare(
-        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key IN ('calm_daily_briefing_history', 'ai_enabled', 'provider_cooldown_ai_process')",
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled')",
       )
       .run();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   afterAll(() => {
@@ -1261,6 +1266,558 @@ describe('weekly digest', () => {
     expect(empty.aiGenerated).toBe(false);
     expect(empty.synthesisStatus).toBe('empty');
     expect(empty.inclusionCounts.eligibleArticles).toBe(0);
+    expect('clusters' in empty).toBe(false);
+  });
+
+  it('batches explicit-hide checks into at most one user_interactions query on warm 30-day requests', async () => {
+    const { vi } = await import('vitest');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const preferences = await import('#lib/server/preferences.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const { GET } = await import('../../routes/api/digest/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-batch',
+      'https://example.com/batch.xml',
+      'Batch Feed',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, read, hidden, thumbs_down, rejected,
+          published_at, fetched_at, heuristic_score, combined_score, categories,
+          created_at, updated_at)
+       VALUES (?, 'feed-batch', ?, ?, ?, ?, ?, ?, ?, ?, ?, 80, 80, '["news"]', ?, ?)`,
+    );
+    const insertInteraction = db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    );
+
+    const cases: Array<{
+      id: string;
+      read: number;
+      hidden: number;
+      thumbsDown?: number;
+      rejected?: number;
+      interactions?: Array<{
+        id: string;
+        type: string;
+        ts: number;
+        meta: string;
+      }>;
+    }> = [
+      { id: 'visible-unread', read: 0, hidden: 0 },
+      { id: 'hidden-unread', read: 0, hidden: 1 },
+      { id: 'thumbs-down-hidden-read', read: 1, hidden: 1, thumbsDown: 1 },
+      { id: 'rejected-hidden-read', read: 1, hidden: 1, rejected: 1 },
+      {
+        id: 'auto-hide-open',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          {
+            id: 'i-open',
+            type: 'hide',
+            ts: now - 500,
+            meta: '{"auto":true,"reason":"hide_on_open"}',
+          },
+        ],
+      },
+      {
+        id: 'manual-hide-active',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          { id: 'i-manual', type: 'hide', ts: now - 500, meta: '{}' },
+        ],
+      },
+      {
+        id: 'manual-hide-unhidden',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          { id: 'i-mh-1', type: 'hide', ts: now - 600, meta: '{}' },
+          { id: 'i-mh-2', type: 'unhide', ts: now - 400, meta: '{}' },
+        ],
+      },
+      {
+        id: 'manual-hide-restored-same-ts',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          { id: 'i-tie-1', type: 'hide', ts: now - 300, meta: '{}' },
+          { id: 'i-tie-2', type: 'restore', ts: now - 300, meta: '{}' },
+        ],
+      },
+      {
+        id: 'manual-hide-rehidden-same-ts',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          { id: 'i-tie-3', type: 'unhide', ts: now - 300, meta: '{}' },
+          { id: 'i-tie-4', type: 'hide', ts: now - 300, meta: 'not-json' },
+        ],
+      },
+      {
+        id: 'manual-hide-undone',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          {
+            id: 'i-undone',
+            type: 'hide',
+            ts: now - 200,
+            meta: JSON.stringify({ undone_at: now - 100 }),
+          },
+        ],
+      },
+    ];
+
+    for (let idx = 0; idx < 25; idx += 1) {
+      cases.push({
+        id: `bulk-open-${idx}`,
+        read: 1,
+        hidden: 1,
+        interactions: [
+          {
+            id: `i-bulk-${idx}`,
+            type: 'hide',
+            ts: now - 1000 - idx,
+            meta: '{"auto":true,"reason":"hide_on_open"}',
+          },
+        ],
+      });
+    }
+
+    for (const item of cases) {
+      insertArticle.run(
+        item.id,
+        `https://example.com/${item.id}`,
+        `Distinct story ${item.id.replace(/-/g, ' ')}`,
+        `Summary for ${item.id}`,
+        item.read,
+        item.hidden,
+        item.thumbsDown ?? 0,
+        item.rejected ?? 0,
+        now - 2_000,
+        now - 2_000,
+        now,
+        now,
+      );
+      for (const interaction of item.interactions ?? []) {
+        insertInteraction.run(
+          interaction.id,
+          item.id,
+          interaction.type,
+          interaction.ts,
+          interaction.meta,
+        );
+      }
+    }
+
+    const expectedEligibleIds = cases
+      .filter(
+        (item) =>
+          !item.thumbsDown &&
+          !item.rejected &&
+          (!item.hidden ||
+            (Boolean(item.read) && !preferences.hasExplicitHide(item.id))),
+      )
+      .map((item) => item.id)
+      .sort();
+
+    const explicitHideSpy = vi.spyOn(preferences, 'hasExplicitHide');
+    try {
+      const cold = await getWeeklyDigestArticles({
+        now,
+        windowDays: 30,
+        forceRefresh: true,
+      });
+      expect(explicitHideSpy).not.toHaveBeenCalled();
+      expect(cold.allArticles.map((a) => a.id).sort()).toEqual(
+        expectedEligibleIds,
+      );
+      expect(cold.inclusionCounts).toEqual(
+        expect.objectContaining({
+          windowArticles: cases.length,
+          eligibleArticles: expectedEligibleIds.length,
+          excludedThumbsDown: 1,
+          excludedRejected: 1,
+          excludedHiddenUnread: 3,
+        }),
+      );
+
+      let interactionQueries = 0;
+      const originalPrepare = db.prepare.bind(db);
+      const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+        sql: string,
+      ) => {
+        if (sql.includes('user_interactions')) {
+          interactionQueries += 1;
+        }
+        return originalPrepare(sql);
+      }) as typeof db.prepare);
+
+      try {
+        const url = new URL('http://localhost/api/digest?days=30');
+        const response = await GET({
+          locals: { sessionId: 'sess', userId: 'admin' },
+          url,
+          request: new Request(url),
+        } as never);
+        expect(response.status).toBe(200);
+        const body = await response.json();
+        expect(body.cacheHit).toBe(true);
+        expect(explicitHideSpy).not.toHaveBeenCalled();
+        expect(interactionQueries).toBeLessThanOrEqual(1);
+        expect(
+          body.allArticles.map((a: { id: string }) => a.id).sort(),
+        ).toEqual(expectedEligibleIds);
+      } finally {
+        prepareSpy.mockRestore();
+      }
+    } finally {
+      explicitHideSpy.mockRestore();
+    }
+  });
+
+  it('projects GET /api/digest articles to 10 UI fields, caps theme articles to 3, omits clusters, and shrinks payload bytes by >75%', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const { GET } = await import('../../routes/api/digest/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, open_mode, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-proj',
+      'https://feed.example.com/long-rss-feed-endpoint.xml',
+      'Projection Feed',
+      'app',
+      now,
+      now,
+    );
+
+    const longSummary =
+      `${'Detailed investigative paragraph covering climate grid storage policy and regional transmission upgrades. '.repeat(22)}`.trim();
+    const categories = JSON.stringify([
+      'climate-grid-storage',
+      'regional-transmission',
+      'energy-policy',
+      'infrastructure-planning',
+    ]);
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, author, summary, image_url, categories,
+          read, saved, hidden, published_at, fetched_at,
+          heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, 'feed-proj', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    const topicNouns = [
+      'summit',
+      'ledger',
+      'corridor',
+      'turbine',
+      'battery',
+      'reactor',
+      'harbor',
+      'valley',
+      'station',
+      'charter',
+    ];
+    const topicVerbs = [
+      'expands',
+      'revises',
+      'launches',
+      'audits',
+      'finances',
+      'permits',
+      'connects',
+      'upgrades',
+    ];
+    for (let i = 0; i < 80; i += 1) {
+      const score = 95 - (i % 40);
+      const noun = topicNouns[i % topicNouns.length];
+      const verb = topicVerbs[Math.floor(i / topicNouns.length)];
+      insertArticle.run(
+        `proj-${i}`,
+        `https://articles.example.com/2026/11/story-${i}`,
+        `Climate grid ${noun} ${verb} ${i}`,
+        'Staff Reporter With Extended Byline',
+        longSummary,
+        `https://cdn.example.com/images/high-res-hero-${i}.webp`,
+        categories,
+        i % 3 === 0 ? 1 : 0,
+        i % 7 === 0 ? 1 : 0,
+        now - i * 60_000,
+        now - i * 60_000,
+        score,
+        score,
+        now,
+        now,
+      );
+    }
+
+    const unprojected = await getWeeklyDigestArticles({
+      now,
+      windowDays: 30,
+      forceRefresh: true,
+    });
+    expect(
+      unprojected.themes.some((theme) => theme.articles.length === 4),
+    ).toBe(true);
+
+    const url = new URL('http://localhost/api/digest?days=30');
+    const response = await GET({
+      locals: { sessionId: 'sess', userId: 'admin' },
+      url,
+      request: new Request(url),
+    } as never);
+    expect(response.status).toBe(200);
+    const projectedText = await response.text();
+    const projected = JSON.parse(projectedText);
+
+    expect('clusters' in projected).toBe(false);
+    expect(projected.themes.length).toBeGreaterThan(0);
+    for (const theme of projected.themes) {
+      expect(theme.articles.length).toBeLessThanOrEqual(3);
+    }
+
+    const expectedKeys = [
+      'feed_id',
+      'feed_title',
+      'fetched_at',
+      'hidden',
+      'id',
+      'published_at',
+      'read',
+      'saved',
+      'title',
+      'url',
+    ];
+    const embeddedArticles = [
+      ...projected.allArticles,
+      ...projected.themes.flatMap((t: { articles: unknown[] }) => t.articles),
+      ...projected.topStories.map((s: { article: unknown }) => s.article),
+      ...projected.missedStories.map((s: { article: unknown }) => s.article),
+      ...projected.briefing.topSignal.map(
+        (s: { article: unknown }) => s.article,
+      ),
+      ...projected.briefing.worthYourTime.map(
+        (s: { article: unknown }) => s.article,
+      ),
+      ...projected.briefing.whatChanged.map(
+        (s: { article: unknown }) => s.article,
+      ),
+    ];
+    expect(embeddedArticles.length).toBeGreaterThan(80);
+    for (const article of embeddedArticles) {
+      expect(Object.keys(article as object).sort()).toEqual(expectedKeys);
+      expect((article as { feed_id: string }).feed_id).toBe('feed-proj');
+    }
+
+    const unprojectedBytes = Buffer.byteLength(JSON.stringify(unprojected));
+    const projectedBytes = Buffer.byteLength(projectedText);
+    expect(projectedBytes).toBeLessThan(unprojectedBytes * 0.25);
+  });
+
+  it('renders AI digest with inner triple backticks and <think> draft fences, sets cooldown on HTTP 200 429, and avoids cooldown on refusal', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { extractDigestJson, getWeeklyDigestArticles } =
+      await import('./digest');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    mocks.getProvider.mockImplementation(async (id: string) =>
+      id === 'openrouter'
+        ? ({
+            id: 'openrouter',
+            name: 'OpenRouter',
+            baseUrl: 'https://openrouter.ai/api/v1',
+            requiredEnvVars: ['OPENROUTER_API_KEY'],
+            models: [{ id: 'qwen/qwen3-32b', temperature: true }],
+          } as never)
+        : undefined,
+    );
+
+    try {
+      const complexDigestPayload = [
+        '<think>',
+        'Drafting {scratch} and an early fence:',
+        '```json',
+        '{"headline":"Draft to discard","summary":"Ignore"}',
+        '```',
+        '</think>',
+        'Here is the {briefing} payload:',
+        '```json',
+        JSON.stringify({
+          headline: 'Technical Briefing',
+          summary:
+            'Key snippet:\n```ts\nfunction check() { return { ok: true }; }\n```\nReviewed across sources.',
+          takeaways: [
+            'Use ```bash\nnpm test\n``` to verify balanced `{}` extraction.',
+          ],
+          themes: [
+            {
+              name: 'Compiler Updates',
+              summary: 'Type checking improvements.',
+              articleIds: ['tech-1'],
+            },
+          ],
+          topSignal: [
+            {
+              articleId: 'tech-1',
+              reason: 'Includes ```ts\nconst n = 1;\n``` example.',
+              status: 'new',
+            },
+          ],
+          worthYourTime: [],
+          whatChanged: [],
+          uncertainty: [],
+        }),
+        '```',
+      ].join('\n');
+
+      expect(extractDigestJson(complexDigestPayload)).toMatchObject({
+        headline: 'Technical Briefing',
+      });
+
+      const db = getDb();
+      const now = Date.now();
+      const creds = encrypt(JSON.stringify({ apiKey: 'digest-secret-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'digest-or-cfg',
+        'openrouter',
+        'qwen/qwen3-32b',
+        'https://1.1.1.1/v1',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run('feed-tech', 'https://example.com/tech.xml', 'Tech Feed', now, now);
+      db.prepare(
+        'INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, read, saved, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?, 90, 90, ?, ?, ?)',
+      ).run(
+        'tech-1',
+        'feed-tech',
+        'https://example.com/tech-1',
+        'TypeScript Parser Release',
+        'Details on balanced scanning and code fences.',
+        now - 1000,
+        now - 1000,
+        '["typescript"]',
+        now,
+        now,
+      );
+
+      const chatResponseQueue: Array<Record<string, unknown>> = [
+        {
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: { content: complexDigestPayload },
+            },
+          ],
+        },
+        {
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: { content: null, refusal: 'Refused single digest' },
+            },
+          ],
+        },
+        {
+          error: {
+            code: 429,
+            message: 'Rate limit exceeded for digest-secret-key',
+          },
+        },
+      ];
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url.includes('models.dev')) {
+            return Response.json({
+              openrouter: {
+                name: 'OpenRouter',
+                npm: '@openrouter/ai-sdk-provider',
+                api: 'https://openrouter.ai/api/v1',
+                env: ['OPENROUTER_API_KEY'],
+                models: {
+                  'qwen/qwen3-32b': {
+                    name: 'Qwen3 32B',
+                    reasoning: true,
+                    limit: { context: 32768 },
+                    modalities: { input: ['text'], output: ['text'] },
+                  },
+                },
+              },
+            });
+          }
+          const nextPayload = chatResponseQueue.shift() ?? {};
+          return Response.json(nextPayload);
+        }),
+      );
+
+      const aiResult = await getWeeklyDigestArticles({
+        now,
+        forceRefresh: true,
+      });
+      expect(aiResult.aiGenerated).toBe(true);
+      expect(aiResult.headline).toBe('Technical Briefing');
+      expect(aiResult.summary).toContain('```ts');
+
+      db.prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%'",
+      ).run();
+      const refusalResult = await getWeeklyDigestArticles({
+        now: now + 2_000,
+        forceRefresh: true,
+      });
+      expect(refusalResult.aiGenerated).toBe(false);
+      const cooldownAfterRefusal = db
+        .prepare(
+          "SELECT CAST(value AS INTEGER) AS due FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        )
+        .get() as { due: number } | undefined;
+      expect(cooldownAfterRefusal?.due ?? 0).toBe(0);
+
+      db.prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%'",
+      ).run();
+      const rateLimitFallback = await getWeeklyDigestArticles({
+        now: now + 5_000,
+        forceRefresh: true,
+      });
+      expect(rateLimitFallback.aiGenerated).toBe(false);
+      const cooldownAfter429 = db
+        .prepare(
+          "SELECT CAST(value AS INTEGER) AS due FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+        )
+        .get() as { due: number } | undefined;
+      expect(cooldownAfter429?.due ?? 0).toBeGreaterThanOrEqual(
+        now + 5_000 + 60_000,
+      );
+    } finally {
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
   });
 
   it('reuses AI cache across tail articles, duplicates, fetched_at, and read/save/score updates while rehydrating live stats, and invalidates on prompted content or model config changes', async () => {
