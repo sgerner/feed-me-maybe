@@ -840,6 +840,84 @@ describe('article state foundation', () => {
     expect(openPage2NoCounts.nextCursor).toBeNull();
     expect('reasonCounts' in openPage2NoCounts).toBe(false);
     expect('feeds' in openPage2NoCounts).toBe(false);
+
+    // Multi-page append requests with includeCounts=0 preserve exact cursor ordering and id DESC tie-breaking
+    const tiedTimestamp = now - 500;
+    for (const [id, reasonMeta] of [
+      ['tie-rec-c', '{"auto":true,"reason":"preference_model"}'],
+      ['tie-rec-b', '{"auto":true,"reason":"hide_on_open"}'],
+      ['tie-rec-a', '{}'],
+    ] as const) {
+      db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, hidden, hidden_at, rejected, thumbs_down, rejected_at,
+           fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-state', ?, ?, 1, ?, 0, 0, NULL, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        `Tie ${id}`,
+        tiedTimestamp,
+        tiedTimestamp,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(`i-${id}`, id, 'hide', tiedTimestamp, reasonMeta);
+    }
+
+    for (const reasonFilter of ['actionable', 'all', 'hide_on_open'] as const) {
+      const withCountsIds: string[] = [];
+      const withCountsCursors: Array<string | null> = [];
+      let cursorWithCounts: string | undefined;
+      do {
+        const res = await getStateRecovery({
+          url: new URL(
+            `http://localhost/api/article-state/recovery?reason=${reasonFilter}&limit=2${cursorWithCounts ? `&cursor=${encodeURIComponent(cursorWithCounts)}` : ''}`,
+          ),
+          locals: { sessionId: 'sess' },
+        } as never);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          articles: Array<{ id: string }>;
+          nextCursor: string | null;
+        };
+        withCountsIds.push(...body.articles.map((a) => a.id));
+        withCountsCursors.push(body.nextCursor);
+        cursorWithCounts = body.nextCursor ?? undefined;
+      } while (cursorWithCounts && withCountsCursors.length < 6);
+
+      const appendIds: string[] = [];
+      const appendCursors: Array<string | null> = [];
+      let cursorAppend: string | undefined;
+      let pageIndex = 0;
+      do {
+        const isAppend = pageIndex > 0;
+        const res = await getStateRecovery({
+          url: new URL(
+            `http://localhost/api/article-state/recovery?reason=${reasonFilter}&limit=2${isAppend ? '&includeCounts=0' : ''}${cursorAppend ? `&cursor=${encodeURIComponent(cursorAppend)}` : ''}`,
+          ),
+          locals: { sessionId: 'sess' },
+        } as never);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as Record<string, unknown> & {
+          articles: Array<{ id: string }>;
+          nextCursor: string | null;
+        };
+        if (isAppend) {
+          expect('reasonCounts' in body).toBe(false);
+          expect('feeds' in body).toBe(false);
+        }
+        appendIds.push(...body.articles.map((a) => a.id));
+        appendCursors.push(body.nextCursor);
+        cursorAppend = body.nextCursor ?? undefined;
+        pageIndex += 1;
+      } while (cursorAppend && appendCursors.length < 6);
+
+      expect(appendIds).toEqual(withCountsIds);
+      expect(appendCursors).toEqual(withCountsCursors);
+    }
   });
 
   it('filters recovery by paused feeds and normalized FTS5 search queries with cursor pagination', async () => {
