@@ -4,22 +4,10 @@ import { normalizeSourceUrl } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   fetchFeed,
+  getRawFetchedItemBodies,
   type FetchResult,
-  type FetchedItem,
-  type RawFetchedBodies,
 } from '#lib/server/feed/fetcher.ts';
-
-const RAW_FETCHED_BODIES = Symbol.for('feed-me-maybe.raw-fetched-bodies');
-const MAX_AUTHOR_LENGTH = 512;
-
-function getRawFetchedItemBodies(
-  item: FetchedItem,
-): RawFetchedBodies | undefined {
-  return (item as FetchedItem & { [RAW_FETCHED_BODIES]?: RawFetchedBodies })[
-    RAW_FETCHED_BODIES
-  ];
-}
-import { SafeFetchError } from '#lib/server/network.ts';
+import { isPermanentSafeFetchError } from '#lib/server/network.ts';
 import {
   isRedditUrl,
   normalizeRedditUrl,
@@ -50,8 +38,13 @@ import {
   resolveArticleBodyOrigin,
   shouldCrawlArticleBody,
 } from '#lib/server/feed/body-origin.ts';
-import { normalizeFeedUrl } from '#lib/server/feed-management.ts';
+import {
+  normalizeFeedUrl,
+  parseRedditSourceMetadata,
+} from '#lib/server/feed-management.ts';
 import crypto from 'node:crypto';
+
+const MAX_AUTHOR_LENGTH = 512;
 
 interface IngestOptions {
   feedId: string;
@@ -82,6 +75,26 @@ function normalizeGuid(value: string | undefined): string {
   return String(value || '').trim();
 }
 
+function getRedditCanonicalIdSuffix(guid: string): string | null {
+  const match = /^t[13]_([a-z0-9_-]+)$/i.exec(guid.trim());
+  return match ? match[1].toLowerCase() : null;
+}
+
+function getRedditLegacyIdSuffix(guid: string): string | null {
+  const match = /^reddit_([a-z0-9_-]+)$/i.exec(guid.trim());
+  return match ? match[1].toLowerCase() : null;
+}
+
+function areRedditGuidAliases(guidA: string, guidB: string): boolean {
+  if (!guidA || !guidB) return false;
+  const canonicalA = getRedditCanonicalIdSuffix(guidA);
+  const legacyB = getRedditLegacyIdSuffix(guidB);
+  if (canonicalA && legacyB && canonicalA === legacyB) return true;
+  const legacyA = getRedditLegacyIdSuffix(guidA);
+  const canonicalB = getRedditCanonicalIdSuffix(guidB);
+  return Boolean(legacyA && canonicalB && legacyA === canonicalB);
+}
+
 export function generateArticleId(
   feedId: string,
   url: string,
@@ -106,17 +119,6 @@ function legacyArticleId(url: string, title: string, guid?: string): string {
     .update(identity)
     .digest('hex')
     .substring(0, 32);
-}
-
-function parseSourceMetadata(value: string | null | undefined): {
-  originalUrl?: string;
-} {
-  if (!value) return {};
-  try {
-    return JSON.parse(value) as { originalUrl?: string };
-  } catch {
-    return {};
-  }
 }
 
 const ARTICLE_INSERT_CHUNK_SIZE = 50;
@@ -283,7 +285,9 @@ export async function ingestFeed(
 
   const sourceType = feedRecord.source_type || 'rss';
   try {
-    const sourceMetadata = parseSourceMetadata(feedRecord.source_metadata);
+    const sourceMetadata = parseRedditSourceMetadata(
+      feedRecord.source_metadata,
+    );
     const canonicalUrl =
       sourceType === 'reddit'
         ? sourceMetadata.originalUrl || feedRecord.url
@@ -453,9 +457,7 @@ export async function ingestFeed(
       articlesFound: 0,
       articlesNew: 0,
       error: errorMessage,
-      ...(err instanceof SafeFetchError && err.code !== 'dns_failure'
-        ? { permanentFailure: true }
-        : {}),
+      ...(isPermanentSafeFetchError(err) ? { permanentFailure: true } : {}),
     };
   }
 }
@@ -507,6 +509,7 @@ export function commitFetchedFeedResult(options: {
   const rankingArticleIds = new Set<string>();
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
+  const supportsCommentsUrl = hasArticleColumn('comments_url');
   const supportsBodyOrigin = hasArticleColumn('body_origin');
   const supportsCssSelector = hasFeedColumn('css_selector');
   const supportsUseProxy = hasFeedColumn('use_proxy');
@@ -567,6 +570,7 @@ export function commitFetchedFeedResult(options: {
       author: string | null;
       categories: string | null;
       external_url: string | null;
+      comments_url: string | null;
       body_origin: string | null;
     };
 
@@ -607,6 +611,7 @@ export function commitFetchedFeedResult(options: {
                  COALESCE(thumbs_down, 0) AS thumbs_down,
                  author, categories,
                  ${supportsExternalUrl ? 'external_url' : "'' AS external_url"},
+                 ${supportsCommentsUrl ? 'comments_url' : "'' AS comments_url"},
                  ${supportsBodyOrigin ? 'body_origin' : "'' AS body_origin"}
           FROM articles WHERE feed_id = ?
         `,
@@ -617,6 +622,8 @@ export function commitFetchedFeedResult(options: {
     );
     const existingByUrl = new Map<string, ExistingArticle[]>();
     const existingByGuid = new Map<string, ExistingArticle>();
+    const existingByRedditLegacySuffix = new Map<string, ExistingArticle>();
+    const existingCanonicalRedditSuffixes = new Set<string>();
     const existingById = new Map<string, ExistingArticle>();
     const addToUrlIndex = (normalizedUrl: string, row: ExistingArticle) => {
       if (!normalizedUrl) return;
@@ -643,7 +650,17 @@ export function commitFetchedFeedResult(options: {
       existingById.set(row.id, row);
       addToUrlIndex(normalizeArticleUrl(row.url), row);
       const guid = normalizeGuid(row.guid || undefined);
-      if (guid && !existingByGuid.has(guid)) existingByGuid.set(guid, row);
+      if (guid) {
+        if (!existingByGuid.has(guid)) existingByGuid.set(guid, row);
+        const canonicalSuffix = getRedditCanonicalIdSuffix(guid);
+        if (canonicalSuffix) {
+          existingCanonicalRedditSuffixes.add(canonicalSuffix);
+        }
+        const legacySuffix = getRedditLegacyIdSuffix(guid);
+        if (legacySuffix && !existingByRedditLegacySuffix.has(legacySuffix)) {
+          existingByRedditLegacySuffix.set(legacySuffix, row);
+        }
+      }
     }
 
     const guidToUrls = new Map<string, Set<string>>();
@@ -733,13 +750,44 @@ export function commitFetchedFeedResult(options: {
       );
     };
 
+    const findGuidMatch = (guid: string): ExistingArticle | undefined => {
+      const exact = existingByGuid.get(guid);
+      if (exact) return exact;
+
+      const canonicalSuffix = getRedditCanonicalIdSuffix(guid);
+      if (
+        canonicalSuffix &&
+        !existingCanonicalRedditSuffixes.has(canonicalSuffix)
+      ) {
+        const legacyRow = existingByRedditLegacySuffix.get(canonicalSuffix);
+        if (
+          legacyRow &&
+          getRedditLegacyIdSuffix(
+            normalizeGuid(legacyRow.guid || undefined),
+          ) === canonicalSuffix
+        ) {
+          return legacyRow;
+        }
+      }
+
+      const legacySuffix = getRedditLegacyIdSuffix(guid);
+      if (legacySuffix) {
+        return (
+          existingByGuid.get(`t3_${legacySuffix}`) ||
+          existingByGuid.get(`t1_${legacySuffix}`)
+        );
+      }
+
+      return undefined;
+    };
+
     const matchedPairs: Array<{
       existing: ExistingArticle;
       prepared: PreparedItem;
     }> = [];
     for (const prepared of preparedItems) {
       const match = prepared.guid
-        ? existingByGuid.get(prepared.guid) ||
+        ? findGuidMatch(prepared.guid) ||
           existingById.get(prepared.articleId) ||
           existingById.get(prepared.legacyId) ||
           findUrlMatch(
@@ -843,6 +891,7 @@ export function commitFetchedFeedResult(options: {
       const rawBodies = getRawFetchedItemBodies(item);
       let needsUpdate = false;
       let rankingInputChanged = false;
+      let upgradedLegacyRedditGuid = false;
       const articleUpdates: string[] = [];
       const params: unknown[] = [];
 
@@ -855,7 +904,8 @@ export function commitFetchedFeedResult(options: {
         return storedContentById.get(existing.id) ?? null;
       };
 
-      const effectiveGuid = normalizeGuid(existing.guid || undefined) || guid;
+      const existingGuidBefore = normalizeGuid(existing.guid || undefined);
+      const effectiveGuid = existingGuidBefore || guid;
       if (existing.url !== normalizedUrl) {
         const urlCollision = effectiveGuid
           ? undefined
@@ -876,12 +926,33 @@ export function commitFetchedFeedResult(options: {
         }
       }
 
-      if (!normalizeGuid(existing.guid || undefined) && guid) {
+      if (!existingGuidBefore && guid) {
         articleUpdates.push('guid = ?');
         params.push(guid);
         needsUpdate = true;
         existing.guid = guid;
         existingByGuid.set(guid, existing);
+        const canonicalSuffix = getRedditCanonicalIdSuffix(guid);
+        if (canonicalSuffix) {
+          existingCanonicalRedditSuffixes.add(canonicalSuffix);
+        }
+      } else if (
+        existingGuidBefore &&
+        guid &&
+        getRedditLegacyIdSuffix(existingGuidBefore) &&
+        getRedditCanonicalIdSuffix(guid) &&
+        areRedditGuidAliases(existingGuidBefore, guid)
+      ) {
+        upgradedLegacyRedditGuid = true;
+        const legacySuffix = getRedditLegacyIdSuffix(existingGuidBefore)!;
+        articleUpdates.push('guid = ?');
+        params.push(guid);
+        needsUpdate = true;
+        existingByGuid.delete(existingGuidBefore);
+        existingByRedditLegacySuffix.delete(legacySuffix);
+        existing.guid = guid;
+        existingByGuid.set(guid, existing);
+        existingCanonicalRedditSuffixes.add(legacySuffix);
       }
 
       const isPopulatedGuidMatch =
@@ -907,11 +978,15 @@ export function commitFetchedFeedResult(options: {
         (!existing.author && boundedAuthor) ||
         (isPopulatedGuidMatch &&
           boundedAuthor &&
-          boundedAuthor !== existing.author)
+          boundedAuthor !== existing.author) ||
+        (upgradedLegacyRedditGuid &&
+          !boundedAuthor &&
+          (existing.author === 'u/[deleted]' ||
+            existing.author === 'u/[removed]'))
       ) {
         articleUpdates.push('author = ?');
         params.push(boundedAuthor);
-        existing.author = boundedAuthor;
+        existing.author = boundedAuthor || null;
         needsUpdate = true;
         rankingInputChanged = true;
       }
@@ -920,7 +995,11 @@ export function commitFetchedFeedResult(options: {
       const hasCandidateContent = rawBodies
         ? Boolean(rawBodies.rawContent)
         : Boolean(item.content);
-      if (hasCandidateContent && !(existing.saved && existing.has_content)) {
+      if (
+        hasCandidateContent &&
+        ((upgradedLegacyRedditGuid && !existing.is_crawled_body) ||
+          !(existing.saved && existing.has_content))
+      ) {
         if (!existing.has_content) {
           const newLen = item.content?.length || 0;
           shouldUpgradeContent = newLen > 0;
@@ -1001,7 +1080,8 @@ export function commitFetchedFeedResult(options: {
           ? Boolean(rawBodies ? rawSummaryCandidate : item.summary)
           : isPopulatedGuidMatch &&
             Boolean(rawBodies ? rawSummaryCandidate : item.summary) &&
-            (!rawBodies ||
+            (upgradedLegacyRedditGuid ||
+              !rawBodies ||
               (rawSummaryCandidate !== existingSummary &&
                 (!isLongTagFreeSummary ||
                   stripHtml(rawSummaryCandidate || '')
@@ -1041,7 +1121,8 @@ export function commitFetchedFeedResult(options: {
         const serializedCategories = JSON.stringify(item.categories);
         if (
           !hasExistingCategories ||
-          (isPopulatedGuidMatch && existing.categories !== serializedCategories)
+          (isPopulatedGuidMatch &&
+            serializedCategories !== (existing.categories || ''))
         ) {
           articleUpdates.push('categories = ?');
           params.push(serializedCategories);
@@ -1073,6 +1154,13 @@ export function commitFetchedFeedResult(options: {
         articleUpdates.push('external_url = ?');
         params.push(item.externalUrl);
         existing.external_url = item.externalUrl;
+        needsUpdate = true;
+      }
+
+      if (supportsCommentsUrl && !existing.comments_url && item.commentsUrl) {
+        articleUpdates.push('comments_url = ?');
+        params.push(item.commentsUrl);
+        existing.comments_url = item.commentsUrl;
         needsUpdate = true;
       }
 
@@ -1218,7 +1306,7 @@ export function commitFetchedFeedResult(options: {
         continue;
       }
       const guidMatch =
-        existingByGuid.get(prepared.guid) ||
+        findGuidMatch(prepared.guid) ||
         existingById.get(prepared.articleId) ||
         existingById.get(prepared.legacyId);
       if (guidMatch) {
@@ -1228,7 +1316,7 @@ export function commitFetchedFeedResult(options: {
       }
     }
 
-    const articleColumnNames = [
+    const articleColumns = [
       'id',
       'feed_id',
       'guid',
@@ -1240,14 +1328,14 @@ export function commitFetchedFeedResult(options: {
       ...(supportsBodyOrigin ? ['body_origin'] : []),
       'image_url',
       ...(supportsExternalUrl ? ['external_url'] : []),
+      ...(supportsCommentsUrl ? ['comments_url'] : []),
       'categories',
       'published_at',
       'fetched_at',
       'created_at',
       'updated_at',
     ];
-    const articleColumns = articleColumnNames.join(', ');
-    const rowPlaceholder = `(${articleColumnNames.map(() => '?').join(', ')})`;
+    const rowPlaceholder = `(${articleColumns.map(() => '?').join(', ')})`;
     const pendingInsertRows: Array<Array<string | number | null>> = [];
     const newlyInsertedMeta: Array<{
       articleId: string;
@@ -1263,7 +1351,7 @@ export function commitFetchedFeedResult(options: {
         flatParams.push(...rowValues);
       }
       db.prepare(
-        `INSERT INTO articles (${articleColumns}) VALUES ${valuesSql}`,
+        `INSERT INTO articles (${articleColumns.join(', ')}) VALUES ${valuesSql}`,
       ).run(...flatParams);
       pendingInsertRows.length = 0;
     };
@@ -1301,7 +1389,7 @@ export function commitFetchedFeedResult(options: {
         ? item.author.slice(0, MAX_AUTHOR_LENGTH)
         : '';
 
-      const articleValues: Array<string | number | null> = [
+      pendingInsertRows.push([
         articleId,
         feedId,
         guid,
@@ -1313,13 +1401,13 @@ export function commitFetchedFeedResult(options: {
         ...(supportsBodyOrigin ? [bodyOrigin] : []),
         item.imageUrl || '',
         ...(supportsExternalUrl ? [item.externalUrl || ''] : []),
+        ...(supportsCommentsUrl ? [item.commentsUrl || ''] : []),
         JSON.stringify(item.categories),
         storedPublishedAt,
         fetchedAt,
         batchFetchedAt,
         batchFetchedAt,
-      ];
-      pendingInsertRows.push(articleValues);
+      ]);
       if (pendingInsertRows.length >= ARTICLE_INSERT_CHUNK_SIZE) {
         flushPendingInserts();
       }
@@ -1354,11 +1442,22 @@ export function commitFetchedFeedResult(options: {
           ? JSON.stringify(item.categories)
           : '[]',
         external_url: item.externalUrl || null,
+        comments_url: item.commentsUrl || null,
         body_origin: bodyOrigin,
       };
       existingById.set(articleId, inserted);
       addToUrlIndex(normalizedUrl, inserted);
-      if (guid) existingByGuid.set(guid, inserted);
+      if (guid) {
+        existingByGuid.set(guid, inserted);
+        const canonicalSuffix = getRedditCanonicalIdSuffix(guid);
+        if (canonicalSuffix) {
+          existingCanonicalRedditSuffixes.add(canonicalSuffix);
+        }
+        const legacySuffix = getRedditLegacyIdSuffix(guid);
+        if (legacySuffix && !existingByRedditLegacySuffix.has(legacySuffix)) {
+          existingByRedditLegacySuffix.set(legacySuffix, inserted);
+        }
+      }
       articlesNew++;
     }
 

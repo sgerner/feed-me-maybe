@@ -32,7 +32,14 @@ const proxyMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('#lib/server/poller.ts', () => pollerMocks);
-vi.mock('#lib/server/feed/fetcher.ts', () => fetcherMocks);
+vi.mock('#lib/server/feed/fetcher.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/feed/fetcher.ts')>();
+  return {
+    ...actual,
+    ...fetcherMocks,
+  };
+});
 vi.mock('#lib/server/sources/reddit.ts', () => redditMocks);
 vi.mock('#lib/server/proxy.ts', () => proxyMocks);
 
@@ -1182,7 +1189,6 @@ describe('feed settings, refresh, and batch APIs', () => {
         proxyBaseUrl: 'https://proxy.test',
       },
     ]);
->>>>>>> origin/master
   });
 
   it('counts in-flight forced refreshes under alreadyActive and reuses active forced jobs across refresh endpoints', async () => {

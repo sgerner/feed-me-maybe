@@ -79,6 +79,7 @@ export const articles = sqliteTable(
     bodyOrigin: text('body_origin').notNull().default(''),
     imageUrl: text('image_url').default(''),
     externalUrl: text('external_url').default(''),
+    commentsUrl: text('comments_url').default(''),
     categories: text('categories').default(''), // JSON array of category strings
     publishedAt: integer('published_at', { mode: 'timestamp' }),
     fetchedAt: integer('fetched_at', { mode: 'timestamp' }).notNull(),

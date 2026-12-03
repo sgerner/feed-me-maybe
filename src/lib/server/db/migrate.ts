@@ -768,28 +768,20 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 138,
-    name: 'rebuild_fts_preserved_escaped_code',
+    version: 15,
+    name: 'articles_comments_url',
     apply: (db) => {
-      const hasFts = db
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'article_search'",
-        )
-        .get();
-      if (!hasFts) return;
+      ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
       db.exec(`
-        DELETE FROM article_search;
-        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-        SELECT a.rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
-               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
-               COALESCE(f.title, ''),
-               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
-        FROM articles a JOIN feeds f ON f.id = a.feed_id;
+        UPDATE articles
+        SET comments_url = url
+        WHERE (comments_url IS NULL OR comments_url = '')
+          AND url LIKE '%reddit.com/%/comments/%'
       `);
     },
   },
   {
-    version: 160,
+    version: 16,
     name: 'article_body_origin_provenance',
     apply: (db) => {
       ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
@@ -825,6 +817,27 @@ const migrations: Migration[] = [
           ELSE 'full'
         END
         WHERE COALESCE(body_origin, '') = '';
+      `);
+    },
+  },
+  {
+    version: 17,
+    name: 'rebuild_fts_preserved_escaped_code',
+    apply: (db) => {
+      const hasFts = db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'article_search'",
+        )
+        .get();
+      if (!hasFts) return;
+      db.exec(`
+        DELETE FROM article_search;
+        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+        SELECT a.rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+               COALESCE(f.title, ''),
+               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
+        FROM articles a JOIN feeds f ON f.id = a.feed_id;
       `);
     },
   },
@@ -889,6 +902,7 @@ export function initializeDatabase(): void {
   // rows do not crowd the reader's recovery queue.
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
+  ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'body_origin', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
   db.prepare(

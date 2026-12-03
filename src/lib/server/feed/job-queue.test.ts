@@ -3407,10 +3407,10 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Schema includes unique migration versions up through 160
+    // The lookup index, Reddit comments, provenance, and FTS migrations coexist.
     expect(
       db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get(),
-    ).toBe(160);
+    ).toBe(17);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(

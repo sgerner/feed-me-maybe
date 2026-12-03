@@ -270,6 +270,23 @@ describe('feed management', () => {
     }
   });
 
+  it('returns an empty object from parseRedditSourceMetadata for JSON "null" and non-string originalUrl values', async () => {
+    const { parseRedditSourceMetadata } = await import('./feed-management');
+
+    expect(parseRedditSourceMetadata('null')).toEqual({});
+    expect(parseRedditSourceMetadata(null)).toEqual({});
+    expect(parseRedditSourceMetadata(undefined)).toEqual({});
+    expect(parseRedditSourceMetadata('')).toEqual({});
+    expect(parseRedditSourceMetadata('[]')).toEqual({});
+    expect(parseRedditSourceMetadata('{"originalUrl":123}')).toEqual({});
+    expect(parseRedditSourceMetadata('{invalid')).toEqual({});
+    expect(
+      parseRedditSourceMetadata(
+        '{"originalUrl":"https://old.reddit.com/r/sveltejs"}',
+      ),
+    ).toEqual({ originalUrl: 'https://old.reddit.com/r/sveltejs' });
+  });
+
   it('fetches directly without HTML autodiscovery when discover is false and retries via proxy with a fresh attempt deadline', async () => {
     const fetcher = await import('#lib/server/feed/fetcher.ts');
     const { vi } = await import('vitest');
