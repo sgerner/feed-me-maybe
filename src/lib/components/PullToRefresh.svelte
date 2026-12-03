@@ -6,11 +6,13 @@
     onSync,
     syncing,
     mobileOnly = false,
+    disabled = false,
     children,
   }: {
     onSync: () => Promise<void>;
     syncing: boolean;
     mobileOnly?: boolean;
+    disabled?: boolean;
     children: Snippet;
   } = $props();
 
@@ -25,6 +27,7 @@
   }
 
   async function sync() {
+    if (disabled) return;
     syncAnnouncement = 'Syncing feeds.';
     try {
       await onSync();
@@ -37,9 +40,10 @@
 
   function handleTouchStart(e: TouchEvent) {
     if (
-      mobileOnly &&
-      typeof window !== 'undefined' &&
-      window.matchMedia('(min-width: 768px)').matches
+      disabled ||
+      (mobileOnly &&
+        typeof window !== 'undefined' &&
+        window.matchMedia('(min-width: 768px)').matches)
     ) {
       touchStartedAtTop = false;
       isPulling = false;

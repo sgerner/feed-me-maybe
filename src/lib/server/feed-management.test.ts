@@ -154,6 +154,41 @@ describe('feed management', () => {
     expect(getEffectivePollIntervalMins(5, 11, 15)).toBe(10);
     expect(getEffectivePollIntervalMins(5, 51, 15)).toBe(20);
     expect(getEffectivePollIntervalMins(null, 0, 15, 2)).toBe(60);
+    expect(getEffectivePollIntervalMins(null, 0, 15, 0, 'error')).toBe(30);
+  });
+
+  it('refuses dispatchFeedRefresh on paused feeds without queueing feed_fetch jobs', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { dispatchFeedRefresh } = await import('./feed-management');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+    ).run(
+      'feed-paused-dispatch',
+      'https://example.com/paused-dispatch',
+      'Paused',
+      now,
+      now,
+    );
+
+    const res = dispatchFeedRefresh('feed-paused-dispatch', { force: true });
+    expect(res).toMatchObject({
+      success: false,
+      queued: false,
+      skipped: true,
+      reason: 'feed_disabled',
+      job: null,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND json_extract(payload, '$.feedId') = ?",
+        )
+        .pluck()
+        .get('feed-paused-dispatch'),
+    ).toBe(0);
   });
 
   it('reports healthy, stale, and error feed states with next due time', async () => {
@@ -200,6 +235,161 @@ describe('feed management', () => {
     expect(errorState?.status).toBe('error');
     expect(errorState?.errorCount).toBe(2);
     expect(errorState?.lastError).toBe('HTTP error 503');
+  });
+
+  it('ranks error and overdue staleness ahead of queued jobs and preserves 72h freshness across failed polls', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { enqueueFeedFetch } = await import('#lib/server/feed/job-queue.ts');
+    const { getAllFeedHealth, getFeedHealth } =
+      await import('./feed-management');
+    const { load: loadFeedsPage } =
+      await import('../../routes/feeds/+page.server');
+    const db = getDb();
+    const now = Date.now();
+    const seventyTwoHoursAgo = now - 72 * 60 * 60 * 1000;
+
+    db.prepare(
+      `
+        INSERT OR REPLACE INTO feeds (
+          id, url, title, enabled, poll_interval_mins, fetch_count_since_change,
+          error_count, last_fetch_status, last_fetch_at, last_error,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, 1, 15, 0, 1, 'error', ?, 'Upstream 502', ?, ?)
+      `,
+    ).run(
+      'feed-backoff-err',
+      'https://example.com/backoff-err.xml',
+      'Backoff Errored Feed',
+      now,
+      seventyTwoHoursAgo,
+      now,
+    );
+    db.prepare(
+      `
+        INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+        VALUES ('log-ok-72h', 'feed-backoff-err', 'success', ?, ?, ?),
+               ('log-err-now', 'feed-backoff-err', 'error', ?, ?, ?)
+      `,
+    ).run(
+      seventyTwoHoursAgo - 500,
+      seventyTwoHoursAgo,
+      seventyTwoHoursAgo - 500,
+      now - 200,
+      now,
+      now - 200,
+    );
+    enqueueFeedFetch('feed-backoff-err', { now });
+
+    db.prepare(
+      `
+        INSERT OR REPLACE INTO feeds (
+          id, url, title, enabled, poll_interval_mins, fetch_count_since_change,
+          error_count, last_fetch_status, last_fetch_at, last_error,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, 1, 15, 0, 0, 'success', ?, '', ?, ?)
+      `,
+    ).run(
+      'feed-overdue-queued',
+      'https://example.com/overdue.xml',
+      'Overdue Queued Feed',
+      seventyTwoHoursAgo,
+      seventyTwoHoursAgo,
+      now,
+    );
+    db.prepare(
+      `
+        INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+        VALUES ('log-overdue-ok', 'feed-overdue-queued', 'success', ?, ?, ?)
+      `,
+    ).run(
+      seventyTwoHoursAgo - 500,
+      seventyTwoHoursAgo,
+      seventyTwoHoursAgo - 500,
+    );
+    enqueueFeedFetch('feed-overdue-queued', { now });
+
+    db.prepare(
+      `
+        INSERT OR REPLACE INTO feeds (
+          id, url, title, enabled, poll_interval_mins, fetch_count_since_change,
+          error_count, last_fetch_status, last_fetch_at, last_error,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, 1, 15, 0, 0, 'never', NULL, '', ?, ?)
+      `,
+    ).run(
+      'feed-never-queued',
+      'https://example.com/never-queued.xml',
+      'Never Synced Queued Feed',
+      now,
+      now,
+    );
+    enqueueFeedFetch('feed-never-queued', { now });
+
+    db.prepare(
+      `
+        INSERT OR REPLACE INTO feeds (
+          id, url, title, enabled, poll_interval_mins, fetch_count_since_change,
+          error_count, last_fetch_status, last_fetch_at, last_error,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, 1, 15, 0, 0, 'success', ?, '', ?, ?)
+      `,
+    ).run(
+      'feed-fresh-queued',
+      'https://example.com/fresh-queued.xml',
+      'Fresh Queued Feed',
+      now - 2 * 60_000,
+      now,
+      now,
+    );
+    enqueueFeedFetch('feed-fresh-queued', { force: true, now });
+
+    const errHealth = getFeedHealth('feed-backoff-err', now);
+    expect(errHealth).toMatchObject({
+      status: 'error',
+      stale: true,
+      ageMs: 72 * 60 * 60 * 1000,
+      ageMins: 72 * 60,
+      lastSuccessAt: seventyTwoHoursAgo,
+      lastFetchAt: now,
+    });
+    expect(errHealth?.activeJob?.status).toBe('queued');
+
+    const overdueHealth = getFeedHealth('feed-overdue-queued', now);
+    expect(overdueHealth?.status).toBe('stale');
+    expect(overdueHealth?.stale).toBe(true);
+
+    const neverQueuedHealth = getFeedHealth('feed-never-queued', now);
+    expect(neverQueuedHealth?.status).toBe('queued');
+    expect(neverQueuedHealth?.lastSuccessAt).toBeNull();
+
+    const freshQueuedHealth = getFeedHealth('feed-fresh-queued', now);
+    expect(freshQueuedHealth?.status).toBe('queued');
+    expect(freshQueuedHealth?.stale).toBe(false);
+
+    const byId = new Map(
+      getAllFeedHealth(now).map((entry) => [entry.feedId, entry]),
+    );
+    expect(byId.get('feed-backoff-err')?.status).toBe('error');
+    expect(byId.get('feed-overdue-queued')?.status).toBe('stale');
+    expect(byId.get('feed-never-queued')?.status).toBe('queued');
+    expect(byId.get('feed-fresh-queued')?.status).toBe('queued');
+
+    const pageData = (await loadFeedsPage({
+      locals: { sessionId: 'sess-1' },
+    } as never)) as {
+      feeds: Array<{
+        id: string;
+        last_success_at: number | null;
+        health_status: string;
+        health_stale: boolean;
+      }>;
+    };
+    const card = pageData.feeds.find((f) => f.id === 'feed-backoff-err');
+    expect(card).toMatchObject({
+      last_success_at: seventyTwoHoursAgo,
+      health_status: 'error',
+      health_stale: true,
+    });
   });
 
   it('normalizes multi-feed discovery candidates while preserving descriptive link titles and formats', async () => {
@@ -370,5 +560,49 @@ describe('feed management', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('restores last_fetch_status to never instead of fabricating success when canceling a retried failed-only feed', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { cancelActiveFetchLogsForFeeds, getFeedHealth } =
+      await import('./feed-management');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `
+        INSERT OR REPLACE INTO feeds (
+          id, url, title, enabled, poll_interval_mins,
+          error_count, last_fetch_status, last_fetch_at, last_error,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, 1, 15, 0, 'fetching', ?, NULL, ?, ?)
+      `,
+    ).run(
+      'feed-retried-err-only',
+      'https://example.com/retried-err-only.xml',
+      'Retried Error Only Feed',
+      now - 60_000,
+      now - 120_000,
+      now,
+    );
+    db.prepare(
+      `
+        INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+        VALUES ('log-err-1', 'feed-retried-err-only', 'error', ?, ?, ?),
+               ('log-active-retry', 'feed-retried-err-only', 'fetching', ?, NULL, ?)
+      `,
+    ).run(now - 65_000, now - 60_000, now - 65_000, now - 1_000, now - 1_000);
+
+    expect(
+      cancelActiveFetchLogsForFeeds(['feed-retried-err-only'], now, db),
+    ).toBe(1);
+    const row = db
+      .prepare('SELECT last_fetch_status FROM feeds WHERE id = ?')
+      .get('feed-retried-err-only') as { last_fetch_status: string };
+    expect(row.last_fetch_status).toBe('never');
+    expect(getFeedHealth('feed-retried-err-only', now)).toMatchObject({
+      status: 'never',
+      lastSuccessAt: null,
+    });
   });
 });

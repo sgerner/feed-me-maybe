@@ -113,7 +113,7 @@ export const load: PageServerLoad = async ({ locals }) => {
   const failingFeeds = db
     .prepare(
       `SELECT id, title, last_error, error_count
-     FROM feeds WHERE enabled = 1 AND error_count > 0
+     FROM feeds WHERE enabled = 1 AND (error_count > 0 OR last_fetch_status = 'error')
      ORDER BY error_count DESC, id LIMIT 25`,
     )
     .all() as Array<{
@@ -127,7 +127,7 @@ export const load: PageServerLoad = async ({ locals }) => {
       `SELECT id, feed_id, status, articles_found, articles_new,
               error_message, started_at, completed_at, created_at
        FROM feed_fetch_logs
-       ORDER BY created_at DESC LIMIT 10`,
+       ORDER BY created_at DESC, rowid DESC LIMIT 10`,
     )
     .all();
   const recentErrors = (
@@ -135,7 +135,7 @@ export const load: PageServerLoad = async ({ locals }) => {
       .prepare(
         `SELECT id, source, message, details, path, method, created_at
          FROM app_error_logs
-         ORDER BY created_at DESC LIMIT 10`,
+         ORDER BY created_at DESC, rowid DESC LIMIT 10`,
       )
       .all() as Array<{ details?: string | null; [key: string]: unknown }>
   ).map((row) => ({

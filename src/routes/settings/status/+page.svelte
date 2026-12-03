@@ -114,13 +114,14 @@
   <h3 class="mb-3 mt-8 text-sm font-semibold">Failing feeds</h3>
   <ul class="glass-card divide-y divide-white/10 px-3">
     {#each pageData.failingFeeds as feed (feed.id)}
+      {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
       <li class="flex items-center justify-between gap-3 py-3 text-sm">
         <div class="min-w-0 break-words">
           <a class="underline" href="/feeds/{feed.id}"
             >{feed.title || 'Untitled feed'}</a
           >
           <p class="text-error-300">
-            {feed.error_count} failed {feed.error_count === 1
+            {displayErrorCount} failed {displayErrorCount === 1
               ? 'attempt'
               : 'attempts'}{feed.last_error ? ` · ${feed.last_error}` : ''}
           </p>
@@ -250,7 +251,9 @@
           class="inline-flex items-center gap-1 px-2 py-0.5 font-medium"
           style={job.status === 'success'
             ? 'background: color-mix(in oklch, var(--color-success-500) 12%, transparent); color: var(--color-success-300); border-radius: 2px;'
-            : 'background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--color-warning-300); border-radius: 2px;'}
+            : job.status === 'canceled'
+              ? 'background: color-mix(in oklch, var(--color-surface-200) 12%, transparent); color: var(--color-surface-300); border-radius: 2px;'
+              : 'background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--color-warning-300); border-radius: 2px;'}
         >
           {#if job.status === 'success'}
             <svg
@@ -261,6 +264,22 @@
               fill="none"
               stroke="currentColor"
               stroke-width="3"><path d="M20 6 9 17l-5-5" /></svg
+            >
+          {:else if job.status === 'canceled'}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="10"
+              height="10"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="3"
+              ><circle cx="12" cy="12" r="10" /><line
+                x1="8"
+                y1="12"
+                x2="16"
+                y2="12"
+              /></svg
             >
           {:else}
             <svg

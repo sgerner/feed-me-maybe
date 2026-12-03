@@ -40,7 +40,7 @@ describe('ranking freshness after explicit feedback', () => {
     testDb.reset();
     const db = testDb.db;
     db.prepare(
-      "DELETE FROM app_settings WHERE key = 'ranking_feedback_revision'",
+      "DELETE FROM app_settings WHERE key IN ('ranking_feedback_revision', 'ai_enabled')",
     ).run();
     const now = Date.now();
     db.prepare(
@@ -1095,6 +1095,203 @@ describe('ranking freshness after explicit feedback', () => {
       isJevSpy.mockRestore();
       if (originalSecret === undefined) delete process.env.APP_SECRET;
       else process.env.APP_SECRET = originalSecret;
+    }
+  });
+
+  it('excludes unscored candidates with active crawl or AI jobs in getFeedbackTargets and releases when AI is disabled', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+    const prevSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    try {
+      const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'rf-ai-cfg',
+        'test-provider',
+        'test-model',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+
+      await article('feedback-seed');
+      await article('unscored-ready', { score: null });
+      await article('unscored-crawl-active', { score: null });
+      await article('unscored-ai-queued', { score: null });
+      await article('unscored-ai-processing', { score: null });
+
+      const insJob = db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+         VALUES (?, ?, ?, ?, 0, 3, ?, ?)`,
+      );
+      insJob.run(
+        'job-crawl-active',
+        'article_crawl',
+        'queued',
+        JSON.stringify({ articleId: 'unscored-crawl-active' }),
+        null,
+        now,
+      );
+      insJob.run(
+        'job-ai-queued',
+        'ai_process',
+        'queued',
+        JSON.stringify({ articleId: 'unscored-ai-queued' }),
+        null,
+        now,
+      );
+      insJob.run(
+        'job-ai-proc',
+        'ai_process',
+        'processing',
+        JSON.stringify({ articleId: 'unscored-ai-processing' }),
+        now,
+        now,
+      );
+
+      recordInteraction('feedback-seed', 'thumbs_up');
+
+      const queuedIds = db
+        .prepare('SELECT article_id FROM ranking_refresh_queue')
+        .pluck()
+        .all() as string[];
+      expect(queuedIds).toContain('unscored-ready');
+      expect(queuedIds).not.toContain('unscored-crawl-active');
+      expect(queuedIds).not.toContain('unscored-ai-queued');
+      expect(queuedIds).not.toContain('unscored-ai-processing');
+
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ai_enabled', 'false', ?)
+         ON CONFLICT(key) DO UPDATE SET value = 'false', updated_at = excluded.updated_at`,
+      ).run(now + 1);
+
+      recordInteraction('feedback-seed', 'boost');
+      const releasedIds = db
+        .prepare('SELECT article_id FROM ranking_refresh_queue')
+        .pluck()
+        .all() as string[];
+      expect(releasedIds).toContain('unscored-ai-queued');
+      expect(releasedIds).toContain('unscored-ai-processing');
+      expect(releasedIds).not.toContain('unscored-crawl-active');
+    } finally {
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
+    }
+  });
+
+  it('retains ranking_refresh_queue requests while AI enrichment is active and dispatches one jev_process call after AI finishes, skips, fails, or disables', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { flushRankingRefreshQueue, markArticleForRankingRefresh } =
+      await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+    const prevSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    try {
+      const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'rf-flush-ai-cfg',
+        'test-provider',
+        'test-model',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+
+      for (const id of [
+        'rf-ai-ready',
+        'rf-ai-failed',
+        'rf-ai-skipped',
+        'rf-ai-disabled',
+      ]) {
+        await article(id, { score: null });
+        markArticleForRankingRefresh(id);
+        db.prepare(
+          `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+           VALUES (?, 'ai_process', 'queued', ?, 0, 3, ?)`,
+        ).run(`job-${id}`, JSON.stringify({ articleId: id }), now);
+      }
+
+      expect(await flushRankingRefreshQueue(now + 20_000, 8)).toBe(0);
+      expect(
+        db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
+      ).toBe(4);
+      expect(
+        db
+          .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'jev_process'")
+          .pluck()
+          .get(),
+      ).toBe(0);
+
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
+         VALUES ('m-ready', 'rf-ai-ready', 'ready', ?, ?)`,
+      ).run(now + 1, now + 1);
+      markArticleForRankingRefresh('rf-ai-ready');
+      db.prepare(
+        "UPDATE jobs SET status = 'completed' WHERE id = 'job-rf-ai-ready'",
+      ).run();
+
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+         VALUES ('m-failed', 'rf-ai-failed', 'failed', 'Boom', ?, ?)`,
+      ).run(now + 1, now + 1);
+      db.prepare(
+        "UPDATE jobs SET status = 'failed' WHERE id = 'job-rf-ai-failed'",
+      ).run();
+
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+         VALUES ('m-skipped', 'rf-ai-skipped', 'skipped', 'Empty text', ?, ?)`,
+      ).run(now + 1, now + 1);
+      db.prepare(
+        "UPDATE jobs SET status = 'completed' WHERE id = 'job-rf-ai-skipped'",
+      ).run();
+
+      expect(await flushRankingRefreshQueue(now + 20_000, 8)).toBe(3);
+      const dispatchedFirstThree = db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'jev_process' ORDER BY json_extract(payload, '$.articleId')",
+        )
+        .pluck()
+        .all() as string[];
+      expect(dispatchedFirstThree).toEqual([
+        'rf-ai-failed',
+        'rf-ai-ready',
+        'rf-ai-skipped',
+      ]);
+      expect(
+        db
+          .prepare('SELECT article_id FROM ranking_refresh_queue')
+          .pluck()
+          .all(),
+      ).toEqual(['rf-ai-disabled']);
+
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ai_enabled', 'false', ?)
+         ON CONFLICT(key) DO UPDATE SET value = 'false', updated_at = excluded.updated_at`,
+      ).run(now + 2);
+      expect(await flushRankingRefreshQueue(now + 20_000, 8)).toBe(1);
+      expect(
+        db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
+      ).toBe(0);
+    } finally {
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
     }
   });
 });

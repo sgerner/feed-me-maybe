@@ -10,8 +10,8 @@ import {
   updateArticleExtractedContent,
 } from '#lib/server/feed/article-crawl.ts';
 import {
-  ARTICLE_CRAWL_JOB_TYPE,
   settleArticleCrawlJob,
+  shouldExtractArticleCrawlInAppMode,
 } from '#lib/server/feed/job-queue.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { recordInteraction } from '#lib/server/interactions.ts';
@@ -39,30 +39,13 @@ function shouldExtractImmediatelyInAppMode(
   db: ReturnType<typeof getDb>,
   article: Record<string, unknown>,
   articleId: string,
+  now = Date.now(),
 ): boolean {
-  const existingJobs = db
-    .prepare(
-      `
-        SELECT status FROM jobs
-        WHERE type = ?
-          AND CASE WHEN json_valid(payload) = 1
-                   THEN json_extract(payload, '$.articleId') END = ?
-        ORDER BY created_at DESC
-      `,
-    )
-    .all(ARTICLE_CRAWL_JOB_TYPE, articleId) as Array<{ status: string }>;
-
-  if (existingJobs.some((job) => job.status === 'queued')) {
+  const decision = shouldExtractArticleCrawlInAppMode(articleId, now, db);
+  if (decision === 'extract_queued') {
     return true;
   }
-  if (
-    existingJobs.some(
-      (job) =>
-        job.status === 'processing' ||
-        job.status === 'completed' ||
-        job.status === 'failed',
-    )
-  ) {
+  if (decision === 'skip') {
     return false;
   }
 
@@ -125,7 +108,14 @@ export const load: PageServerLoad = async ({ params, locals, url }) => {
           status: outcome.status,
           source: 'app_open',
         },
-        ...(outcome.status === 'failed' ? { errorMessage: outcome.error } : {}),
+        ...(outcome.status === 'failed'
+          ? {
+              errorMessage: outcome.error,
+              retryable: outcome.retryable,
+              retryAt: outcome.retryAt,
+              httpStatus: outcome.httpStatus,
+            }
+          : {}),
       },
     );
     if (outcome.status === 'upgraded') {

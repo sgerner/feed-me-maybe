@@ -1,6 +1,6 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
-import { fetchPublisherArticle } from '#lib/server/archive.ts';
+import * as archiveModule from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   enqueueAiProcess,
@@ -40,6 +40,10 @@ export type ArticleCrawlOutcome =
       status: 'failed';
       upgraded: false;
       error: string;
+      retryable: boolean;
+      httpStatus?: number;
+      retryAt?: number;
+      failureReason?: archiveModule.PublisherFetchFailure['reason'];
     };
 
 export type ArticleCrawlRow = {
@@ -125,7 +129,7 @@ export async function fetchArticlePublisherContent(
     ? getConfiguredProxyBaseUrl()
     : undefined;
   const cssSelector = row.feed_css_selector?.trim() || undefined;
-  const extracted = await fetchPublisherArticle(
+  const extracted = await archiveModule.fetchPublisherArticle(
     targetUrl,
     proxyBaseUrl,
     cssSelector,
@@ -261,15 +265,32 @@ export async function crawlAndSaveArticleFullText(
       status: 'failed',
       upgraded: false,
       error: 'Article has no publisher URL',
+      retryable: false,
     };
   }
 
-  const extracted = await fetchArticlePublisherContent(initial);
+  const runPublisherFetch = () => fetchArticlePublisherContent(initial);
+  const { value: extracted, failure } =
+    'withPublisherFetchDiagnostics' in archiveModule &&
+    typeof archiveModule.withPublisherFetchDiagnostics === 'function'
+      ? await archiveModule.withPublisherFetchDiagnostics(runPublisherFetch, {
+          now: options.now,
+        })
+      : {
+          value: await runPublisherFetch(),
+          failure: undefined,
+        };
   if (!extracted) {
     return {
       status: 'failed',
       upgraded: false,
-      error: 'Failed to extract full text from publisher',
+      error: failure?.error || 'Failed to extract full text from publisher',
+      retryable: failure?.retryable ?? false,
+      ...(failure?.httpStatus !== undefined
+        ? { httpStatus: failure.httpStatus }
+        : {}),
+      ...(failure?.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
+      ...(failure?.reason ? { failureReason: failure.reason } : {}),
     };
   }
 

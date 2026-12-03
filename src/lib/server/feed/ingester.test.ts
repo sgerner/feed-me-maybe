@@ -740,7 +740,10 @@ describe('feed ingester identity and duplicate handling', () => {
         .pluck()
         .get('cat-art'),
     ).toBe('["systems","rust"]');
-    expect(applyPreferenceModelToArticle).toHaveBeenCalledWith('cat-art');
+    expect(applyPreferenceModelToArticle).toHaveBeenCalledWith(
+      'cat-art',
+      expect.objectContaining({ db, now: expect.any(Number) }),
+    );
   });
 
   it('defers sanitizeHtml on unchanged articles during repeated polls and does not overwrite Readability content with HTML-inflated stubs', async () => {
@@ -1285,11 +1288,8 @@ describe('feed ingester identity and duplicate handling', () => {
       const { commitFetchedFeedResult, ingestFeed } =
         await import('./ingester');
       const { fetchFeed } = await import('./fetcher');
-      const {
-        enqueueJevProcessBatch,
-        settleArticleCrawlJob,
-        DEFAULT_JEV_QUEUE_CAPACITY,
-      } = await import('./job-queue');
+      const { settleArticleCrawlJob, DEFAULT_JEV_QUEUE_CAPACITY } =
+        await import('./job-queue');
       const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
       const actualFetcher =
         await vi.importActual<typeof import('./fetcher')>('./fetcher');
@@ -1509,7 +1509,7 @@ describe('feed ingester identity and duplicate handling', () => {
             )
             .pluck()
             .get(),
-        ).toBe(0);
+        ).toBe(DEFAULT_JEV_QUEUE_CAPACITY);
 
         // Verify idx_jobs_article_lookup covering-index and idx_jobs_active_article_lookup query plans without sqlite_stat1
         const jobIndexNames = db
@@ -1660,21 +1660,6 @@ describe('feed ingester identity and duplicate handling', () => {
           articlesNew: 0,
         });
         expect(pollSql.length).toBeLessThanOrEqual(15);
-
-        expect(
-          enqueueJevProcessBatch(
-            first100Articles.map((art) => art.id),
-            { feedId: 'feed-batch-200' },
-          ),
-        ).toBe(DEFAULT_JEV_QUEUE_CAPACITY);
-        expect(
-          db
-            .prepare(
-              "SELECT COUNT(*) FROM jobs WHERE type = 'jev_process' AND status = 'queued'",
-            )
-            .pluck()
-            .get(),
-        ).toBe(DEFAULT_JEV_QUEUE_CAPACITY);
 
         // Verify same-batch duplicate URL flush + webhook delivery when article.ingested webhook is enabled
         db.prepare(
@@ -2604,5 +2589,97 @@ describe('feed ingester identity and duplicate handling', () => {
       { guid: 't3_dup1', title: 'Dup Canon Updated' },
       { guid: 'reddit_dup1', title: 'Dup Old' },
     ]);
+  });
+
+  it('counts failure when feeds.error_count is 0 even with countFailure=false and skips disabled feeds in commitFetchedFeedResult', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { commitFetchedFeedResult, ingestFeed } = await import('./ingester');
+    const { broadcast } = await import('#lib/server/realtime.ts');
+    const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    vi.mocked(broadcast).mockClear();
+    vi.mocked(dispatchWebhookEvent).mockClear();
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, error_count, created_at, updated_at) VALUES (?, ?, 1, 0, ?, ?)',
+    ).run('feed-floor', 'https://example.com/floor.xml', now, now);
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      error: 'HTTP error 503',
+      httpStatus: 503,
+    });
+    await ingestFeed({ feedId: 'feed-floor', countFailure: false });
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get('feed-floor'),
+    ).toEqual({ error_count: 1, last_fetch_status: 'error' });
+
+    // Once error_count >= 1, countFailure=false keeps error_count unchanged
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      error: 'HTTP error 503',
+      httpStatus: 503,
+    });
+    await ingestFeed({ feedId: 'feed-floor', countFailure: false });
+    expect(
+      db
+        .prepare('SELECT error_count FROM feeds WHERE id = ?')
+        .pluck()
+        .get('feed-floor'),
+    ).toBe(1);
+
+    // Disabled feed guard inside commitFetchedFeedResult inserts and broadcasts zero articles
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)',
+    ).run(
+      'feed-paused-commit',
+      'https://example.com/paused-commit.xml',
+      now,
+      now,
+    );
+
+    const commitRes = commitFetchedFeedResult({
+      feedId: 'feed-paused-commit',
+      fetchResult: {
+        success: true,
+        etag: '"paused-etag"',
+        lastModified: 'Wed, 21 Oct 2026 07:28:00 GMT',
+        items: [
+          {
+            guid: 'paused-item-1',
+            url: 'https://example.com/paused-1',
+            title: 'Should Not Commit',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(commitRes).toMatchObject({
+      success: true,
+      skipped: true,
+      articlesNew: 0,
+      articlesFound: 0,
+    });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('feed-paused-commit'),
+    ).toBe(0);
+    expect(
+      db
+        .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
+        .get('feed-paused-commit'),
+    ).toEqual({ etag: null, last_modified_header: null });
+    expect(broadcast).not.toHaveBeenCalled();
+    expect(dispatchWebhookEvent).not.toHaveBeenCalled();
   });
 });

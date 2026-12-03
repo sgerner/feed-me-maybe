@@ -636,6 +636,11 @@ export async function flushRankingRefreshQueue(
   limit = 8,
 ): Promise<number> {
   const db = getDb();
+  const hasAny = db
+    .prepare('SELECT 1 FROM ranking_refresh_queue LIMIT 1')
+    .get();
+  if (!hasAny) return 0;
+
   const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
   const rankingProviderConfigured = isRankingProviderConfigured();
   const aiConfigured = isAiProcessingConfigured();
@@ -648,6 +653,8 @@ export async function flushRankingRefreshQueue(
        SELECT 1 FROM articles a WHERE a.id = ranking_refresh_queue.article_id
      )`,
   ).run();
+  const maxQueued = Math.max(1, Math.floor(limit));
+  const scanLimit = Math.max(32, maxQueued * 4);
   const rows = db
     .prepare(
       `SELECT article_id, requested_revision, heuristic_revision,
@@ -655,6 +662,7 @@ export async function flushRankingRefreshQueue(
        FROM (
          SELECT q.article_id, q.requested_revision, q.heuristic_revision,
                 q.not_before, q.created_at, a.feed_id,
+                CASE WHEN f.enabled = 0 THEN 0 ELSE 1 END AS disabled_first,
                 ROW_NUMBER() OVER (
                   PARTITION BY a.feed_id
                   ORDER BY q.not_before ASC, q.created_at ASC, q.article_id ASC
@@ -721,14 +729,18 @@ export async function flushRankingRefreshQueue(
              )
            )
        ) ranked
-       ORDER BY ranked.feed_rank ASC, ranked.not_before ASC, ranked.created_at ASC, ranked.article_id ASC
+       ORDER BY ranked.disabled_first ASC,
+                ranked.feed_rank ASC,
+                ranked.not_before ASC,
+                ranked.created_at ASC,
+                ranked.article_id ASC
        LIMIT ?`,
     )
     .all(
       rankingProviderConfigured ? 1 : 0,
       now,
       aiConfigured ? 1 : 0,
-      Math.max(1, Math.floor(limit)),
+      scanLimit,
     ) as Array<{
     article_id: string;
     requested_revision: number;
@@ -738,7 +750,18 @@ export async function flushRankingRefreshQueue(
   }>;
   if (!rows.length) return 0;
 
-  const { enqueueJevProcess } = await import('#lib/server/feed/job-queue.ts');
+  const jobQueue = await import('#lib/server/feed/job-queue.ts');
+  const { enqueueJevProcess } = jobQueue;
+  const checkCanEnqueueRefresh =
+    'canEnqueueRankingRefreshJevJob' in jobQueue &&
+    typeof jobQueue.canEnqueueRankingRefreshJevJob === 'function'
+      ? jobQueue.canEnqueueRankingRefreshJevJob
+      : null;
+  const checkReadyForRanking =
+    'isArticleReadyForRanking' in jobQueue &&
+    typeof jobQueue.isArticleReadyForRanking === 'function'
+      ? jobQueue.isArticleReadyForRanking
+      : null;
 
   let queued = 0;
   for (const row of rows) {
@@ -810,6 +833,20 @@ export async function flushRankingRefreshQueue(
       continue;
     }
 
+    if (
+      checkCanEnqueueRefresh &&
+      !checkCanEnqueueRefresh(row.article_id, row.feed_id, db)
+    ) {
+      continue;
+    }
+
+    if (
+      checkReadyForRanking &&
+      !checkReadyForRanking(row.article_id, { waveAware: true })
+    ) {
+      continue;
+    }
+
     const job = enqueueJevProcess(row.article_id, {
       feedId: row.feed_id,
       now,
@@ -822,7 +859,10 @@ export async function flushRankingRefreshQueue(
         'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ? AND heuristic_revision = ?',
       )
       .run(row.article_id, revision, revision);
-    if (deleted.changes === 1) queued += 1;
+    if (deleted.changes === 1) {
+      queued += 1;
+      if (queued >= maxQueued) break;
+    }
   }
   return queued;
 }
